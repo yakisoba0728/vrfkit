@@ -8,13 +8,39 @@ pub const INDEX_MASK: u64 = (1u64 << 62) - 1;
 
 /// A script object's global index: its path hashed, top two bits cleared.
 pub fn hash_path(path: &str) -> u64 {
-    hash_package_name(&path.replace(['.', ':'], "/")) & INDEX_MASK
+    hash_name(path, true) & INDEX_MASK
 }
 
 /// A package's id, all 64 bits: an `ExportBundleData` chunk id carries it.
 pub fn hash_package_name(name: &str) -> u64 {
-    let lowered: String = name.chars().map(lower).collect();
-    let bytes: Vec<u8> = lowered.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    hash_name(name, false)
+}
+
+fn hash_name(name: &str, fold_separators: bool) -> u64 {
+    // Short ASCII names need just the low byte of each UTF-16LE unit.
+    let mut buf = [0u8; 192];
+    if name.len() <= buf.len() / 2 && name.is_ascii() {
+        let words = &mut buf[..name.len() * 2];
+        for (pair, byte) in words.chunks_exact_mut(2).zip(name.bytes()) {
+            pair[0] = match byte {
+                b'.' | b':' if fold_separators => b'/',
+                c => c.to_ascii_lowercase(),
+            };
+        }
+        return cityhasher::hash(words);
+    }
+
+    // Encode directly without allocating separator or lowercase copies.
+    let mut bytes = Vec::with_capacity(name.len() * 2);
+    for ch in name.chars() {
+        let value = match ch {
+            '.' | ':' if fold_separators => '/',
+            c => lower(c),
+        };
+        for unit in value.encode_utf16(&mut [0; 2]) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
     cityhasher::hash(bytes)
 }
 
@@ -95,5 +121,36 @@ mod tests {
             hash_path("/Script/ShooterGame.AresInventor")
         );
         assert_eq!(hash_path("/Script/X.Y") >> 62, 0);
+    }
+
+    /// U+0130 expands on lowercasing and must stay unchanged. The astral
+    /// letter changes case, and only script paths fold the separators.
+    #[test]
+    fn unicode_folding_and_separators_pin_the_utf16le_bytes() {
+        let path = "/Script/\u{dc}.\u{130}:\u{10400}";
+        let folded: Vec<u8> = "/script/\u{fc}/\u{130}/\u{10428}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let package: Vec<u8> = "/script/\u{fc}.\u{130}:\u{10428}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            hash_path(path),
+            cityhasher::hash::<u64>(&folded) & INDEX_MASK
+        );
+        assert_eq!(hash_package_name(path), cityhasher::hash::<u64>(&package));
+        for len in [0, 95, 96, 97, 512] {
+            let text = "X.:".repeat(len / 3 + 1);
+            let expected: Vec<u8> = "x//".repeat(len / 3 + 1)[..len]
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(
+                hash_path(&text[..len]),
+                cityhasher::hash::<u64>(expected) & INDEX_MASK
+            );
+        }
     }
 }

@@ -36,6 +36,14 @@ impl Table for EventsTable {
         "payload_tag",
         "payload_name",
     ];
+    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+    fn retained_bytes(row: &EventRecord) -> usize {
+        row.id.len()
+            + row.group.len()
+            + row.metadata.len()
+            + row.raw_payload.len()
+            + row.payload_name.as_ref().map_or(0, String::len)
+    }
     fn schema() -> Arc<Schema> {
         events_schema_ref()
     }
@@ -43,6 +51,6 @@ impl Table for EventsTable {
         256
     }
     fn build_batch(rows: &[EventRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), EventRecord::columns(rows.iter()))
+        batch(Self::schema(), EventRecord::columns(rows.iter())?)
     }
 }

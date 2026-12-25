@@ -31,7 +31,7 @@ impl Table for PartialsTable {
         256
     }
     fn build_batch(rows: &[PartialRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), PartialRecord::columns(rows.iter()))
+        batch(Self::schema(), PartialRecord::columns(rows.iter())?)
     }
 }
 

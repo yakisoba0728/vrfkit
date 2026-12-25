@@ -83,10 +83,6 @@ all six array routes, including the extra player and observer slots.
   `crates/vrf-net/src/packet.rs`). Nothing in the workspace reads it, but
   `RawPacketReader::read_packet` and `PacketReadResult::partial_error_count`
   are published API; deleting it would leave a field that is always 0.
-- **Retiring a live actor whose channel a refused or discarded partial
-  fragment reopened.** Every other arm that stops an open before it is read
-  retires the displaced actor (`retire_after_failed_open`); this one needs a
-  rule per discard mode inside a path the verdict leaves unscored.
 - **Counting the bits after a cleanly read package-map export list.**
   `process_complete_payload` returns after the exports, so what follows is
   never read. No replay carries such a bunch to check reading on or a bit
@@ -101,7 +97,7 @@ all six array routes, including the extra player and observer slots.
   check covers more fields: it would put private replay content in this
   public repository. The machine-local corpus sweeps cover them.
 
-The reopen and package-map items have no input: over the 1,018 exports of the common audit,
+The package-map item has no input: over the 1,018 exports of the common audit,
 `package_map_exports`, `must_be_mapped_guids`, `bunch_header_failures`,
 `channel_state_limit_failures`, `channel_reopens_while_open` and
 `partial_errors` are 0 on 563,030,549 main and 4,346,884 checkpoint bunches;

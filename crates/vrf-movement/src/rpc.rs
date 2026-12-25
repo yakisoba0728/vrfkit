@@ -8,7 +8,7 @@ use crate::error::MovementError;
 use crate::moves::parse_movement_section;
 use crate::types::{MovementContext, MovementMove, MovementMoveRaw, MovementWire, RpcDecodeResult};
 
-/// Maximum number of character updates in a single RPC batch.
+/// Maximum declared capacity of one updates array.
 const MAX_REMOTE_CHARACTER_UPDATES: u32 = 256;
 
 const INPUT_MAGIC: u8 = 0xA3;
@@ -127,7 +127,7 @@ fn decode_updates_array<const RAW: bool>(
     if update_count > MAX_REMOTE_CHARACTER_UPDATES {
         return Err(MovementError::TooManyUpdates(update_count));
     }
-    result.update_count = update_count;
+    result.update_count = result.update_count.saturating_add(update_count);
 
     let mut update_ordinal = 0;
     loop {

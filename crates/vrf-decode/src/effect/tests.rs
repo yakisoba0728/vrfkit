@@ -225,6 +225,56 @@ fn a_bit_length_past_the_buffer_is_an_error_not_a_panic() {
     );
 }
 
+#[test]
+fn validation_matches_json_at_every_bit_cut_in_unaligned_windows() {
+    use vrf_testkit::{BitWrite, BitWriter};
+    for (kind, hex) in [
+        (EffectArrayKind::Float, FLOATS_4368),
+        (EffectArrayKind::Object, OBJECTS_4368),
+        (EffectArrayKind::Vector, VECTORS_4368),
+        (EffectArrayKind::Float, "000000"),
+    ] {
+        let raw = decode_hex(hex);
+        for offset in 0..8 {
+            let mut bits = BitWriter::new();
+            bits.repeat(true, offset).bytes(&raw).u8(255);
+            let (bytes, _) = bits.finish();
+            let mut reader = BitReader::new(&bytes);
+            reader.skip_bits(offset as u64).unwrap();
+            for cut in 0..=raw.len() as u32 * 8 {
+                let window = reader.clone().sub_reader(u64::from(cut)).unwrap();
+                let actual = validate_effect_blob_reader(kind, window);
+                let expected = decode_effect_blob_json(kind, &raw, cut).map(drop);
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "{kind:?}/{offset}/{cut}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_json_uses_wire_indices_and_checks_structure_before_numbers() {
+    let mut raw = decode_hex("0604102039041240 0000803f 000000");
+    let kind = EffectArrayKind::Float;
+    assert_eq!(
+        decode_effect_blob_json(kind, &raw, 112).unwrap(),
+        r#"[{"tag":null,"value":null},{"tag":284,"value":1},{"tag":null,"value":null}]"#
+    );
+    raw[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+    let check = |n| validate_effect_blob_reader(kind, BitReader::with_bit_len(&raw, n).unwrap());
+    assert!(matches!(
+        check(104),
+        Err(EffectBlobError::MissingTerminator { .. })
+    ));
+    assert!(matches!(
+        check(115),
+        Err(EffectBlobError::NonFiniteFloat { index: 1 })
+    ));
+}
+
 /// JSON has no literal for NaN or an infinity, and `null` or `0` would
 /// fabricate, so the blob is rejected and the caller counts it.
 #[test]

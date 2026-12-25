@@ -1,19 +1,15 @@
 //! The file front end reuses slice parsing, including failure precedence.
 
+#![forbid(unsafe_code)]
+
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use vrf_container::{ContainerError, PreambleReadError, parse_preamble, read_preamble};
 use vrf_testkit::*;
 
-fn preamble() -> Vec<u8> {
-    let mut bytes = replay_info(&Info::default());
-    bytes.extend(chunk(0, &header_payload()));
-    bytes
-}
-
 #[test]
 fn every_truncated_preamble_matches_the_slice_error() {
-    let bytes = preamble();
+    let bytes = replay_preamble();
     for end in 0..bytes.len() {
         let expected = parse_preamble(&bytes[..end]).unwrap_err().to_string();
         let actual = read_preamble(&mut Cursor::new(&bytes[..end])).unwrap_err();
@@ -93,7 +89,7 @@ fn maximum_info_and_large_header_are_bounded_and_match_slice_parsing() {
 
 #[test]
 fn small_metadata_does_not_read_a_large_following_replay() {
-    let mut bytes = preamble();
+    let mut bytes = replay_preamble();
     let end = bytes.len();
     bytes.extend(vec![0; 2 * 1024 * 1024]);
     let mut input = Counted {

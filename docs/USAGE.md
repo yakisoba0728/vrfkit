@@ -214,19 +214,21 @@ reported as a file that passed.
 - Other counted transport failures fail the verdict: unfinished partials,
   resource limits, bunches dropped because their channel had no open actor, and
   package-map export bunches (`Package map exports:`; nothing after the exports
-  is read). That holds even when the channel's open arrived in a rejected
-  partial fragment (the fragment stays unscored, the complete bunches dropped
-  after it count as loss), except a rejected fragment that reopened a channel
-  still holding a live actor: it retires nothing, so later bunches are framed
-  under that actor (see [FOLLOWUP.md](FOLLOWUP.md)).
+  is read). A rejected partial open remains outside the block score. If it
+  displaced a live actor, that actor is retired. Later complete bunches dropped
+  on the unopened channel count as loss. An older partial open that fails on
+  completion cannot retire a newer actor. An explicit close on the final
+  fragment still closes the channel.
 - A pass means each measured block was decoded or explicitly preserved, not that
   values have known types or meanings; `RPC unresolved/raw` includes whole
   unparsed tails as well as unresolved standalone RPC blocks.
-- `validate` always prints up to 32 stream-failure lines
-  (`=== Stream failures (N shown) ===`) and the
-  `=== Diagnostic Events (N total) ===` header with its skip breakdown, both at
-  zero too. `--diagnostics` adds every logged diagnostic event, up to 16,384,
-  with the shown and dropped counts once the cap is reached.
+- Validation prints up to 32 stream failures
+  (`=== Stream failures (N shown) ===`) and always prints the
+  `=== Diagnostic Events (N total) ===` header, even for an empty log. The
+  diagnostic log stops at 16,384 events or before actor and archetype path text
+  would exceed 8 MiB. After the first omission the header reports the retained
+  and dropped counts. The skip breakdown covers retained events only.
+  `--diagnostics` prints each retained event in full.
 
 Rejected partial fragments and abandoned accumulators are preserved in
 [`partials.parquet`](#partialsparquet); they stay unresolved and never enter
@@ -1357,7 +1359,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1136 Rust tests (Windows), 1135 Rust tests (non-Windows), and 4127 Python tests.
+1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 4127 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

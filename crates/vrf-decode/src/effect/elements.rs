@@ -30,7 +30,7 @@ pub type EffectDataObject = EffectData<u32>;
 pub type EffectDataVector = EffectData<FVector>;
 
 /// A value type the shared element loop can read.
-trait EffectValue: Copy {
+pub(super) trait EffectValue: Copy {
     /// Names the element type in [`EffectBlobError::TooManyFields`] and
     /// [`EffectBlobError::MissingTerminator`].
     const CONTEXT: &'static str;
@@ -81,14 +81,26 @@ fn decode_elements<V: EffectValue>(
     handles: EffectHandles,
 ) -> Result<Vec<EffectData<V>>> {
     let count = read_array_count(reader, MAX_ARRAY_COUNT)?;
+    let mut elements = Vec::with_capacity(count as usize);
+    walk_elements(reader, handles, count, |_, element| elements.push(element))?;
+    Ok(elements)
+}
+
+/// Visit every slot in wire-index order. JSON export and validation can
+/// consume each element directly without building a temporary vector.
+pub(super) fn walk_elements<V: EffectValue>(
+    reader: &mut BitReader<'_>,
+    handles: EffectHandles,
+    count: u32,
+    mut emit: impl FnMut(usize, EffectData<V>),
+) -> Result<()> {
     let absent = EffectData {
         tag_index: None,
         value: None,
     };
-    let mut elements = vec![absent; count as usize];
     // Terminators are required, not inferred; see `MissingTerminator`.
     let mut array_terminated = false;
-    let mut previous: Option<u32> = None;
+    let mut next = 0;
 
     while !reader.at_end() {
         let Some(index) = read_element_index(reader, count)? else {
@@ -96,12 +108,17 @@ fn decode_elements<V: EffectValue>(
             array_terminated = true;
             break;
         };
-        if let Some(previous) = previous.filter(|&p| index <= p) {
-            return Err(EffectBlobError::NonAscendingIndex { index, previous });
+        if index < next {
+            return Err(EffectBlobError::NonAscendingIndex {
+                index,
+                previous: next - 1,
+            });
         }
-        previous = Some(index);
+        for skipped in next..index {
+            emit(skipped as usize, absent);
+        }
 
-        let elem = &mut elements[index as usize];
+        let mut elem = absent;
         let mut field_count = 0u32;
         let mut element_terminated = false;
 
@@ -134,6 +151,8 @@ fn decode_elements<V: EffectValue>(
                 context: V::CONTEXT,
             });
         }
+        emit(index as usize, elem);
+        next = index + 1;
     }
 
     // A zero-count array carries no elements and no terminator -- the count
@@ -144,7 +163,10 @@ fn decode_elements<V: EffectValue>(
         });
     }
 
-    Ok(elements)
+    for skipped in next..count {
+        emit(skipped as usize, absent);
+    }
+    Ok(())
 }
 
 /// Decode a `TArray<FEffectDataFloat>` (`reader` at the start of the blob)

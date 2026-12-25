@@ -3,6 +3,7 @@
 //! its table's `DICTIONARY_COLUMNS`. Gated on the five main table features (the
 //! default), so `--no-default-features` still builds this target.
 
+#![forbid(unsafe_code)]
 #![cfg(all(
     feature = "fields",
     feature = "movement",
@@ -100,6 +101,38 @@ fn zero_row_group_size_returns_a_controlled_error() {
     assert!(FieldWriter::with_row_group_size(file, 0).is_err());
 }
 
+#[cfg(feature = "checkpoint-context")]
+#[test]
+fn repeated_checkpoint_id_cannot_overflow_an_arrow_string_column() {
+    use vrf_export::{
+        CheckpointActorRecord, CheckpointActorsTable, CheckpointIdentity, ExportError,
+    };
+
+    // One shared allocation, but the Arrow column would need 2^31 bytes.
+    let row = CheckpointActorRecord {
+        checkpoint: CheckpointIdentity::new(0, "x".repeat(256 * 1024)),
+        actor: ActorRecord::default(),
+    };
+    let rows = vec![row; 8192];
+    assert!(matches!(
+        CheckpointActorsTable::build_batch(&rows),
+        Err(ExportError::Usage(_))
+    ));
+}
+
+#[cfg(feature = "checkpoint-context")]
+#[test]
+fn streamed_checkpoint_ids_count_once_per_row_even_when_shared() {
+    use vrf_export::{CheckpointActorRecord, CheckpointActorsTable, CheckpointIdentity};
+
+    let row = CheckpointActorRecord {
+        checkpoint: CheckpointIdentity::new(0, "x".repeat(256 * 1024)),
+        actor: ActorRecord::default(),
+    };
+    let path = write_rows::<CheckpointActorsTable>("long_id", 8192, vec![row; 33], true);
+    assert_eq!(row_groups(&path), [32, 1]);
+}
+
 /// Read all record batches from a Parquet file.
 fn read_all_batches(path: &Path) -> Vec<RecordBatch> {
     let file = fs::File::open(path).unwrap();
@@ -174,6 +207,20 @@ fn field_null_preservation() {
                 value: FieldValue::Str("hello".into()),
                 ..make_field_record(1)
             },
+            // A zero-bit recovered RPC can have an empty body, while a
+            // zero-bit marker can omit the payload entirely.
+            FieldRecord {
+                bit_count: 0,
+                raw_bits: Some(Default::default()),
+                value: FieldValue::None,
+                ..make_field_record(2)
+            },
+            FieldRecord {
+                bit_count: 0,
+                raw_bits: None,
+                value: FieldValue::None,
+                ..make_field_record(3)
+            },
         ],
     );
 
@@ -189,6 +236,16 @@ fn field_null_preservation() {
     let raw_bits = col(&batch, "raw_bits").as_binary::<i32>();
     assert!(raw_bits.is_null(0));
     assert_eq!(raw_bits.value(1), &[0xAB]);
+    assert!(!raw_bits.is_null(2));
+    assert!(raw_bits.value(2).is_empty());
+    assert!(raw_bits.is_null(3));
+    let bits = col(&batch, "bit_count").as_primitive::<UInt32Type>();
+    for row in [2, 3] {
+        assert_eq!(bits.value(row), 0);
+        for name in ["value_i64", "value_f64", "value_bool", "value_str"] {
+            assert!(col(&batch, name).is_null(row), "{name} on row {row}");
+        }
+    }
 
     let value_i64 = col(&batch, "value_i64").as_primitive::<Int64Type>();
     assert!(!value_i64.is_null(0));
@@ -679,6 +736,26 @@ fn make_event_record(i: u32) -> EventRecord {
     }
 }
 
+#[test]
+fn an_oversized_event_occupies_its_own_row_group_with_all_payload_bytes() {
+    let size = 8 * 1024 * 1024 + 1;
+    let mut big = make_event_record(1);
+    big.payload_size = size as i32;
+    big.raw_payload = vec![0xa5; size];
+    let rows = [make_event_record(0), big, make_event_record(2)];
+    let path = write_rows::<EventsTable>("large_event", 8192, rows, false);
+    assert_eq!(row_groups(&path), [1, 1, 1]);
+    let batches = read_all_batches(&path);
+    let payload = batches
+        .iter()
+        .flat_map(|batch| col(batch, "raw_payload").as_binary::<i32>().iter())
+        .nth(1)
+        .flatten()
+        .unwrap();
+    assert_eq!(payload.len(), size);
+    assert!(payload.iter().all(|&b| b == 0xa5));
+}
+
 /// Every row group's row count in file order, after checking that the whole
 /// file reads back with that many rows.
 fn row_groups(path: &Path) -> Vec<i64> {
@@ -835,12 +912,41 @@ mod dictionary_encoding {
             "{table}: one row group expected"
         );
 
-        let expected_checked = T::schema()
+        // A 32-bit Rust reader can accept a misaligned dictionary ID that
+        // PyArrow rejects. Check each multi-dictionary footer against the
+        // portable IPC message recorded from its public schema on x86_64.
+        let schema = T::schema();
+        let mut problems = Vec::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/ipc/{table}.b64"));
+        let dictionaries = schema
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.data_type(), DataType::Dictionary(..)))
+            .count();
+        assert_eq!(
+            fixture.is_file(),
+            dictionaries > 1,
+            "{table}: check IPC fixture coverage"
+        );
+        if dictionaries > 1 {
+            let expected = fs::read_to_string(fixture).unwrap();
+            let ipc = metadata
+                .file_metadata()
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .find(|kv| kv.key == parquet::arrow::ARROW_SCHEMA_META_KEY)
+                .and_then(|kv| kv.value.as_deref());
+            if ipc != Some(expected.trim_end()) {
+                problems.push(format!("{table}: nonportable Arrow schema"));
+            }
+        }
+
+        let expected_checked = schema
             .fields()
             .iter()
             .filter(|field| field.data_type() != &DataType::Boolean)
             .count();
-        let mut problems = Vec::new();
         let mut checked = 0;
         for column in metadata.row_group(0).columns() {
             let name = column.column_descr().name();
@@ -1105,7 +1211,7 @@ mod dictionary_encoding {
         .concat();
         assert!(
             problems.is_empty(),
-            "{} problem(s) with DICTIONARY_COLUMNS:\n  {}",
+            "{} dictionary problem(s):\n  {}",
             problems.len(),
             problems.join("\n  ")
         );

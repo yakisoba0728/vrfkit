@@ -118,14 +118,17 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
         ));
     }
 
-    let imported_public_export_hashes = u64_array(
-        bytes,
-        public_hashes_at,
-        import_map_at,
+    let mut hashes = u64_map(
+        &bytes[public_hashes_at..import_map_at],
         "public export hashes",
     )?;
-    // Not used here, but read so its size is checked like every other region.
-    u64_array(bytes, import_map_at, export_map_at, "import map")?;
+    let mut imported_public_export_hashes = Vec::with_capacity(hashes.remaining() / 8);
+    while hashes.remaining() > 0 {
+        imported_public_export_hashes.push(hashes.u64()?);
+    }
+    // Each import is an opaque u64. The offsets already bound the region,
+    // so a whole-record length proves that every entry fits.
+    u64_map(&bytes[import_map_at..export_map_at], "import map")?;
 
     let export_bytes = export_map_at..bundle_entries_at;
     if export_bytes.len() % EXPORT_ENTRY_SIZE != 0 {
@@ -182,19 +185,14 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
     })
 }
 
-fn u64_array(bytes: &[u8], start: usize, end: usize, what: &'static str) -> Result<Vec<u64>> {
-    if (end - start) % 8 != 0 {
+fn u64_map<'a>(bytes: &'a [u8], what: &'static str) -> Result<Cursor<'a>> {
+    if bytes.len() % 8 != 0 {
         return fail(format!(
             "package summary: {what} is {} bytes, not a multiple of 8",
-            end - start
+            bytes.len()
         ));
     }
-    let mut c = Cursor::at(&bytes[..end], start, what)?;
-    let mut out = Vec::with_capacity((end - start) / 8);
-    while c.remaining() > 0 {
-        out.push(c.u64()?);
-    }
-    Ok(out)
+    Ok(Cursor::new(bytes, what))
 }
 
 impl PackageHeader {
@@ -355,7 +353,22 @@ pub(crate) mod tests {
         assert!(parse_package_header(&bytes).is_err());
     }
 
-    /// Refused by the order check, not a panic in `u64_array`: a scan worker's
+    #[test]
+    fn a_map_length_that_is_not_a_multiple_of_eight_is_refused() {
+        for (at, map) in [(28, "public export hashes"), (32, "import map")] {
+            let mut bytes = build_package(&sample());
+            let old = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            bytes[at..at + 4].copy_from_slice(&(old + 1).to_le_bytes());
+            let err = parse_package_header(&bytes).unwrap_err();
+            assert!(
+                err.0
+                    .contains(&format!("{map} is 9 bytes, not a multiple of 8")),
+                "{err}"
+            );
+        }
+    }
+
+    /// Refused by the order check, before slicing a map: a scan worker's
     /// panic would end the run with no row and no summary.
     #[test]
     fn an_offset_past_the_header_end_is_refused_not_a_panic() {

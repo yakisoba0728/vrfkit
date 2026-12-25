@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use vrf_bitio::BitReader;
 use vrf_net::pipeline::{StreamFailure, StreamFailureCause, StreamKind};
 use vrf_net::stats::NetStats;
 use vrf_schema::FxHashMap;
@@ -139,9 +140,8 @@ impl FailureAggregate {
         }
     }
 
-    /// Count one failure. Samples come only from [`Self::note_payload`], whose
-    /// callers hold the decoded bytes. Preservation is read from `failure`, so
-    /// the key and the reconciled counter cannot disagree.
+    /// Count one failure. The payload callbacks attach samples separately.
+    /// Source both the key and the reconciled count from `failure`.
     pub fn note_failure(&mut self, failure: &StreamFailure, group_path: Arc<str>) {
         let key = FailureKey::new(failure, group_path);
         let cell = Self::cell(&mut self.cells, key).unwrap_or(&mut self.overflow);
@@ -155,27 +155,64 @@ impl FailureAggregate {
         }
     }
 
-    /// Attach one real-payload sample to a cell, from the three payload
-    /// callbacks framing makes after a block's `on_stream_failure`. Never
-    /// counts: that is one [`Self::note_failure`] per failure.
-    pub fn note_payload(&mut self, failure: &StreamFailure, group_path: Arc<str>, payload: &[u8]) {
+    /// Sample a byte slice already materialized by framing.
+    pub fn note_payload(&mut self, failure: &StreamFailure, group_path: &Arc<str>, payload: &[u8]) {
+        self.note_sample(failure, group_path, payload.len(), |take| {
+            Some(hex(&payload[..take]))
+        });
+    }
+
+    /// A tail can start at any bit. Require the entire declared window even
+    /// when only its prefix will be sampled. Leave the raw row untouched.
+    pub fn note_tail(
+        &mut self,
+        failure: &StreamFailure,
+        group_path: &Arc<str>,
+        mut reader: BitReader<'_>,
+    ) {
+        let bits = u64::from(failure.bit_count);
+        if bits == 0 || bits > reader.bits_remaining() {
+            return;
+        }
+        self.note_sample(failure, group_path, bits.div_ceil(8) as usize, |take| {
+            let mut prefix = [0; MAX_SAMPLE_PAYLOAD_BYTES];
+            let sample = &mut prefix[..take];
+            reader
+                .copy_bits_to(sample, bits.min((take * 8) as u64))
+                .ok()?;
+            Some(hex(sample))
+        });
+    }
+
+    /// Copy or render bytes only for a sample we will keep. All failures
+    /// have already been counted, including overflow and full cells.
+    fn note_sample(
+        &mut self,
+        failure: &StreamFailure,
+        group_path: &Arc<str>,
+        bytes: usize,
+        encode: impl FnOnce(usize) -> Option<String>,
+    ) {
         if !self.retain_payloads {
             return;
         }
-        let Some(cell) = Self::cell(&mut self.cells, FailureKey::new(failure, group_path)) else {
+        let key = FailureKey::new(failure, Arc::clone(group_path));
+        let Some(cell) = Self::cell(&mut self.cells, key) else {
             return;
         };
         if cell.samples.len() >= MAX_SAMPLES_PER_CELL {
             return;
         }
-        let take = payload.len().min(MAX_SAMPLE_PAYLOAD_BYTES);
+        let Some(payload_hex) = encode(bytes.min(MAX_SAMPLE_PAYLOAD_BYTES)) else {
+            return;
+        };
         cell.samples.push(FailureSample {
             actor_net_guid: failure.actor_net_guid.0,
             bit_count: failure.bit_count,
             abandoned_bits: failure.remaining_bits,
             record_offset: failure.record_offset,
-            payload_hex: Some(hex(&payload[..take])),
-            payload_truncated: payload.len() > MAX_SAMPLE_PAYLOAD_BYTES,
+            payload_hex: Some(payload_hex),
+            payload_truncated: bytes > MAX_SAMPLE_PAYLOAD_BYTES,
         });
     }
 
@@ -260,7 +297,9 @@ impl FailureAggregate {
 
 /// Lowercase hex without separators.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut output = String::with_capacity(bytes.len() * 2);
+    output.extend(crate::json::hex_digits(bytes));
+    output
 }
 
 #[cfg(test)]
@@ -346,12 +385,12 @@ mod tests {
         );
         let mut main = FailureAggregate::new(true);
         for _ in 0..4 {
-            main.note_payload(&f, Arc::clone(&path), &[0xAA]);
+            main.note_payload(&f, &path, &[0xAA]);
             main.note_failure(&f, Arc::clone(&path));
         }
         let mut cp = FailureAggregate::new(true);
         for _ in 0..6 {
-            cp.note_payload(&f, Arc::clone(&path), &[0xBB]);
+            cp.note_payload(&f, &path, &[0xBB]);
             cp.note_failure(&f, Arc::clone(&path));
         }
         main.absorb(&mut cp);
@@ -370,7 +409,7 @@ mod tests {
         let mut agg = FailureAggregate::new(true);
         let f = failure(StreamKind::Rpc, StreamFailureCause::ReadError, 0);
         for len in [MAX_SAMPLE_PAYLOAD_BYTES, MAX_SAMPLE_PAYLOAD_BYTES + 1, 2000] {
-            agg.note_payload(&f, Arc::from("Group"), &vec![0x7a; len]);
+            agg.note_payload(&f, &Arc::from("Group"), &vec![0x7a; len]);
         }
         let samples = &agg.cells[&FailureKey::new(&f, Arc::from("Group"))].samples;
         let kept: Vec<_> = (samples.iter())
@@ -385,7 +424,7 @@ mod tests {
     fn default_does_not_retain_payloads() {
         let mut agg = FailureAggregate::default();
         let f = failure(StreamKind::Rpc, StreamFailureCause::ReadError, 0);
-        agg.note_payload(&f, Arc::from("Group"), &[0xAA]);
+        agg.note_payload(&f, &Arc::from("Group"), &[0xAA]);
         agg.note_failure(&f, Arc::from("Group"));
         assert!(agg.cells_sorted()[0].1.samples.is_empty());
     }

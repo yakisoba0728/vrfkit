@@ -90,7 +90,7 @@ pub(crate) fn declared_body<'a>(
     Ok((&payload[header_end..header_end + size], available - size))
 }
 
-/// `max_bytes`: `MAX_FRIENDLY_NAME_BYTES` for the friendly name, else `MAX_FSTRING_BYTES`.
+/// `max_bytes`: `MAX_FRIENDLY_NAME_BYTES` for the friendly name, else `MAX_ARCHIVE_FSTRING_BYTES`.
 pub(crate) fn read_fstring(
     reader: &mut BitReader<'_>,
     context: &'static str,

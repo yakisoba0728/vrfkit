@@ -37,6 +37,13 @@ pub enum Error {
 /// The caller checks that the field belongs to the measured PlayerState
 /// groups. Only the observed 408-bit uncompressed string form is supported.
 pub fn decode(raw: &[u8], bit_count: u32) -> Result<RiotUniqueNetId<'_>, Error> {
+    let bytes = subject_bytes(raw, bit_count)?;
+    let value = std::str::from_utf8(bytes).map_err(|_| Error::Identifier)?;
+    Ok(RiotUniqueNetId(value))
+}
+
+/// A connection-status change stores the validated ASCII bytes inline.
+pub(crate) fn subject_bytes(raw: &[u8], bit_count: u32) -> Result<&[u8; 36], Error> {
     // Flags byte followed by two narrow FStrings. Both signed lengths
     // include their NUL. Check these before borrowing any identifier.
     if bit_count != 408
@@ -49,7 +56,7 @@ pub fn decode(raw: &[u8], bit_count: u32) -> Result<RiotUniqueNetId<'_>, Error> 
     {
         return Err(Error::Framing);
     }
-    let identifier = &raw[14..50];
+    let identifier: &[u8; 36] = raw[14..50].try_into().map_err(|_| Error::Framing)?;
     for (index, byte) in identifier.iter().copied().enumerate() {
         let valid = match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -59,8 +66,7 @@ pub fn decode(raw: &[u8], bit_count: u32) -> Result<RiotUniqueNetId<'_>, Error> 
             return Err(Error::Identifier);
         }
     }
-    let value = std::str::from_utf8(identifier).map_err(|_| Error::Identifier)?;
-    Ok(RiotUniqueNetId(value))
+    Ok(identifier)
 }
 
 #[cfg(test)]

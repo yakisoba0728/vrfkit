@@ -5,7 +5,7 @@
 //! `data[i >> 3] >> (i & 7) & 1`, and a multi-bit read shifts right and masks.
 //!
 //! [`BitReader::read_int_packed`], [`BitReader::read_serialized_int`],
-//! [`BitReader::read_quantized_vector`] and [`BitReader::read_fstring`] consume
+//! [`BitReader::read_quantized_vector`] and [`BitReader::validate_fstring`] consume
 //! a width that depends on the value, so a wrong count desynchronises the rest
 //! of the stream instead of failing; each is pinned by tests. Every read is
 //! bounds-checked: truncation is a [`BitError`], never a zero.
@@ -13,8 +13,8 @@
 //! # Features
 //!
 //! The crate is `no_std` whenever it is not being tested. `alloc` (default)
-//! only adds `read_fstring`, the one read that allocates; [`BitError`] keeps
-//! its shape either way.
+//! adds the two allocating string readers, `read_fstring` and
+//! `read_terminated_fstring`. Both validators work without `alloc`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), no_std)]
@@ -26,11 +26,15 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt;
 
+/// Shared limit on an archive FString body, in bytes including any final
+/// null. Container metadata, schema paths, streaming levels and channel names
+/// use this limit. The readers take an explicit limit because individual
+/// fields such as the friendly name have tighter bounds.
+pub const MAX_ARCHIVE_FSTRING_BYTES: i64 = 1024 * 1024;
+
 /// Five 7-bit chunks cover a `u32` (35 bits); a sixth means a malformed stream.
 const MAX_INT_PACKED_BYTES: u32 = 5;
 
-/// Bits of a longest packed integer: the window the register path needs.
-const INT_PACKED_REGISTER_BITS: u64 = 8 * MAX_INT_PACKED_BYTES as u64;
 const LAST_INT_PACKED_SHIFT: u32 = 7 * (MAX_INT_PACKED_BYTES - 1);
 
 /// The final chunk's largest legal payload: at shift 28 a `u32` has 4 bits left.
@@ -150,18 +154,29 @@ impl core::error::Error for BitError {}
 /// Result alias for bit reads.
 pub type Result<T> = core::result::Result<T, BitError>;
 
-/// A cursor over a borrowed bit stream. Sub-readers are views, not copies, so
-/// framing a bunch into blocks and a block into fields allocates nothing; a
-/// window may start mid-byte, the normal case for field payloads.
-#[derive(Debug, Clone)]
+/// A cursor over a borrowed bit stream. Sub-readers share the buffer, so
+/// framing a bunch into blocks and a block into fields allocates nothing.
+/// Each window reports positions from its start, which may be mid-byte.
+#[derive(Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
-    /// Absolute bit index in `data` where the window begins.
+    // Absolute offsets let each read index the backing slice directly.
+    // The invariant is start_bit <= cursor <= end <= data.len() * 8.
     start_bit: u64,
-    /// Bits consumed, relative to `start_bit`.
-    pos: u64,
-    /// Window length in bits.
-    len: u64,
+    cursor: u64,
+    end: u64,
+}
+
+// Preserve the window-relative fields used in debug output.
+impl fmt::Debug for BitReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitReader")
+            .field("data", &self.data)
+            .field("start_bit", &self.start_bit)
+            .field("pos", &self.position())
+            .field("len", &self.len_bits())
+            .finish()
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -204,8 +219,8 @@ impl<'a> BitReader<'a> {
         Self {
             data,
             start_bit: 0,
-            pos: 0,
-            len: (data.len() as u64) * 8,
+            cursor: 0,
+            end: (data.len() as u64) * 8,
         }
     }
 
@@ -224,8 +239,8 @@ impl<'a> BitReader<'a> {
         Ok(Self {
             data,
             start_bit: 0,
-            pos: 0,
-            len: bit_len,
+            cursor: 0,
+            end: bit_len,
         })
     }
 
@@ -233,28 +248,28 @@ impl<'a> BitReader<'a> {
     #[must_use]
     #[inline]
     pub const fn position(&self) -> u64 {
-        self.pos
+        self.cursor - self.start_bit
     }
 
     /// Total window length in bits.
     #[must_use]
     #[inline]
     pub const fn len_bits(&self) -> u64 {
-        self.len
+        self.end - self.start_bit
     }
 
     /// Bits left to read.
     #[must_use]
     #[inline]
     pub const fn bits_remaining(&self) -> u64 {
-        self.len - self.pos
+        self.end - self.cursor
     }
 
     /// Whether the window is fully consumed.
     #[must_use]
     #[inline]
     pub const fn at_end(&self) -> bool {
-        self.pos >= self.len
+        self.cursor >= self.end
     }
 
     #[inline]
@@ -263,8 +278,8 @@ impl<'a> BitReader<'a> {
             // Inline on purpose: a #[cold] builder taking &self cost ~2%; see
             // docs/PERFORMANCE_NOTES.md#cold-path-builders-stay-free-functions.
             return Err(BitError::Eof {
-                position: self.pos,
-                length: self.len,
+                position: self.position(),
+                length: self.len_bits(),
                 requested: bits,
             });
         }
@@ -285,12 +300,12 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_bit(&mut self) -> Result<bool> {
         self.need(1)?;
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         // In range (`need`, and the window lies inside `data`). `get` only
         // spares the hottest function a panic path: `unwrap_or` is unreachable.
         let byte = self.data.get((abs >> 3) as usize).copied().unwrap_or(0);
         let bit = (byte >> (abs & 7)) & 1;
-        self.pos += 1;
+        self.cursor += 1;
         Ok(bit != 0)
     }
 
@@ -306,7 +321,7 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         self.need(u64::from(count))?;
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         let byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
 
@@ -322,7 +337,7 @@ impl<'a> BitReader<'a> {
             let high = u64::from(self.data.get(byte + 8).copied().unwrap_or(0));
             (low | (high << got)) & mask_u64(count)
         };
-        self.pos += u64::from(count);
+        self.cursor += u64::from(count);
         Ok(value)
     }
 
@@ -375,74 +390,78 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>> {
         // One load covers a one-byte handle and a one- or two-byte width.
-        // Bytes after a short header can be anything, including payload bits.
-        if self.bits_remaining() >= 24 {
-            let abs = self.start_bit + self.pos;
+        // The word can include bits beyond the window. Check each possible
+        // length before consuming it, even for an eight-bit terminator.
+        let remaining = self.bits_remaining();
+        if remaining >= 8 {
+            let abs = self.cursor;
             let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
             let first = word as u8;
             if first & 1 == 0 {
                 if first == 0 {
-                    self.pos += 8;
+                    self.cursor += 8;
                     return Ok(None);
                 }
                 let handle = u32::from(first >> 1) - 1;
                 let width = (word >> 9) as u32 & 127;
-                if word & 0x100 == 0 {
-                    self.pos += 16;
+                if word & 0x100 == 0 && remaining >= 16 {
+                    self.cursor += 16;
                     return Ok(Some((handle, width)));
                 }
-                if word & 0x1_0000 == 0 {
-                    self.pos += 24;
+                if word & 0x1_0000 == 0 && remaining >= 24 {
+                    self.cursor += 24;
                     let high = (word >> 17) as u32 & 127;
                     return Ok(Some((handle, width | (high << 7))));
                 }
             }
         }
+        self.read_field_header_slow()
+    }
+
+    // Keep the common path small enough to inline. Long and truncated
+    // headers both need the full packed reads from the original position.
+    #[inline(never)]
+    fn read_field_header_slow(&mut self) -> Result<Option<(u32, u32)>> {
         let Some(handle) = self.read_int_packed()?.checked_sub(1) else {
             return Ok(None);
         };
         Ok(Some((handle, self.read_int_packed()?)))
     }
 
-    /// Read Unreal's `SerializeIntPacked`: per byte, 7 payload bits above a
-    /// continuation bit, chunks little-endian. One register load when the
-    /// window holds all five possible bytes, a byte loop otherwise, with the
-    /// same value, error and final position either way; callers classify
-    /// malformed blocks by the byte loop's `requested: 8` EOF. The fifth chunk's overflow
-    /// check (unchecked, `16u32 << 28 == 0` is `Ok(0)`, every property loop's
-    /// terminator) is peeled out of the loop after the continuation test, so a
-    /// runaway wins (docs/PERFORMANCE_NOTES.md#read_int_packed-peeling-the-overflow-check).
+    /// Read Unreal's `SerializeIntPacked`. Each byte carries seven payload
+    /// bits above a continuation bit, least significant chunk first.
+    /// On truncation, consume only complete bytes and report the next
+    /// eight-bit read as EOF. A fifth continuation takes precedence over
+    /// an overflowing fifth payload.
     #[inline]
     pub fn read_int_packed(&mut self) -> Result<u32> {
-        if self.bits_remaining() >= INT_PACKED_REGISTER_BITS {
-            return self.int_packed_in_register();
-        }
-        self.read_int_packed_bytewise()
-    }
-
-    /// [`Self::read_int_packed`] with all five possible bytes in the window:
-    /// one load, the position advanced once, and the same value, error and
-    /// final position as the byte loop. `load_u64` holds at least 57 bits after
-    /// the shift, and the window guarantees the 40 used are real stream bits.
-    #[inline]
-    fn int_packed_in_register(&mut self) -> Result<u32> {
-        let start = self.pos;
-        let abs = self.start_bit + start;
+        let start = self.position();
+        let abs = self.cursor;
         let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
-        // Byte k holds its continuation bit at bit 8k and 7 payload bits above.
-        let more = !word & 0x0101_0101;
-        if more != 0 {
-            // First byte whose continuation bit is clear: 1..=4 bytes, none is
-            // the fifth chunk, so nothing can overflow.
-            let bytes = (more.trailing_zeros() >> 3) + 1;
-            let payload = ((word >> 1) & 0x7F)
-                | ((word >> 2) & (0x7F << 7))
-                | ((word >> 3) & (0x7F << 14))
-                | ((word >> 4) & (0x7F << 21));
-            self.pos = start + u64::from(bytes) * 8;
-            return Ok((payload & ((1u64 << (7 * bytes)) - 1)) as u32);
+        // The first clear continuation bit ends the integer. With all four
+        // set, u32::trailing_zeros returns 32 and we need a fifth byte.
+        let stops = !(word as u32) & 0x0101_0101;
+        let bytes = stops.trailing_zeros() / 8 + 1;
+        let bits = u64::from(bytes) * 8;
+        let remaining = self.bits_remaining();
+        if bits > remaining {
+            // No bit outside the logical window can end a complete byte.
+            self.cursor += remaining & !7;
+            return Err(BitError::Eof {
+                position: self.position(),
+                length: self.len_bits(),
+                requested: 8,
+            });
         }
-        self.pos = start + INT_PACKED_REGISTER_BITS;
+        self.cursor += bits;
+        let low = ((word >> 1) & 0x7F)
+            | ((word >> 2) & (0x7F << 7))
+            | ((word >> 3) & (0x7F << 14))
+            | ((word >> 4) & (0x7F << 21));
+        if bytes < MAX_INT_PACKED_BYTES {
+            return Ok((low & ((1u64 << (7 * bytes)) - 1)) as u32);
+        }
+
         let last = (word >> 32) as u8;
         if last & 1 != 0 {
             return Err(BitError::MalformedIntPacked { position: start });
@@ -451,38 +470,7 @@ impl<'a> BitReader<'a> {
         if chunk > LAST_INT_PACKED_MAX {
             return Err(BitError::IntPackedOverflow { position: start });
         }
-        let low = ((word >> 1) & 0x7F)
-            | ((word >> 2) & (0x7F << 7))
-            | ((word >> 3) & (0x7F << 14))
-            | ((word >> 4) & (0x7F << 21));
         Ok(low as u32 | (chunk << LAST_INT_PACKED_SHIFT))
-    }
-
-    /// The byte loop: the only path within five bytes of the end, where its
-    /// `Eof { requested: 8 }` and the partly advanced position are what
-    /// callers classify.
-    fn read_int_packed_bytewise(&mut self) -> Result<u32> {
-        let start = self.pos;
-        let mut value: u32 = 0;
-        let mut shift: u32 = 0;
-        for _ in 0..MAX_INT_PACKED_BYTES - 1 {
-            let next = self.read_u8()?;
-            value |= u32::from(next >> 1) << shift;
-            if next & 1 == 0 {
-                return Ok(value);
-            }
-            shift += 7;
-        }
-
-        let last = self.read_u8()?;
-        if last & 1 != 0 {
-            return Err(BitError::MalformedIntPacked { position: start });
-        }
-        let chunk = u32::from(last >> 1);
-        if chunk > LAST_INT_PACKED_MAX {
-            return Err(BitError::IntPackedOverflow { position: start });
-        }
-        Ok(value | (chunk << LAST_INT_PACKED_SHIFT))
     }
 
     /// Read Unreal's `FBitReader::SerializeInt`: `floor(log2(max))` bits, plus
@@ -553,7 +541,7 @@ impl<'a> BitReader<'a> {
     /// exact EOF positions, even with more bytes in the backing slice.
     #[inline]
     fn try_small_vector(&mut self) -> Option<([i64; 3], bool)> {
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         let (low, rest) = self
             .data
             .get((abs >> 3) as usize..)?
@@ -569,7 +557,7 @@ impl<'a> BitReader<'a> {
         }
         let shift = offset + 7;
         let packed = (low >> shift) | (u64::from(u16::from_le_bytes(*high)) << (64 - shift));
-        self.pos += u64::from(width);
+        self.cursor += u64::from(width);
         Some((Self::unpack_components(packed, bits), header & 64 != 0))
     }
 
@@ -626,38 +614,64 @@ impl<'a> BitReader<'a> {
         Ok([component()?, component()?, component()?])
     }
 
-    /// Read an Unreal `FString`: a positive length counts UTF-8 bytes, a
-    /// negative one UTF-16 units; `max_bytes` caps the allocation. A trailing
-    /// null is stripped but not required: requiring it would prevent no wrong value.
-    #[cfg(feature = "alloc")]
-    pub fn read_fstring(&mut self, max_bytes: i64) -> Result<String> {
-        let start = self.pos;
+    /// Consume the signed length and check both the byte cap and the
+    /// remaining window. On a length error only the prefix has been read.
+    fn fstring_size<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<(u64, bool)> {
+        let start = self.position();
         let raw = i64::from(self.read_i32()?);
-        let invalid = || BitError::InvalidLength {
-            position: start,
-            length: raw,
-        };
-        if max_bytes < 0 {
-            return Err(invalid());
-        }
-        if raw == 0 {
-            return Ok(String::new());
-        }
         let utf16 = raw < 0;
         // An i32 length is at most 2^31 units, so neither product overflows.
         let units = raw.unsigned_abs();
         let byte_len = if utf16 { units * 2 } else { units };
-        if byte_len > max_bytes as u64 || byte_len * 8 > self.bits_remaining() {
-            return Err(invalid());
+        if max_bytes < 0 || byte_len > max_bytes as u64 || byte_len * 8 > self.bits_remaining() {
+            return Err(BitError::InvalidLength {
+                position: start,
+                length: raw,
+            });
+        }
+        if TERMINATED && byte_len != 0 {
+            let mut probe = self.clone();
+            let unit_bits = if utf16 { 16 } else { 8 };
+            probe.skip_bits(byte_len * 8 - u64::from(unit_bits))?;
+            if probe.read_bits(unit_bits)? != 0 {
+                // Like a bad encoding, a missing NUL consumes the body.
+                self.cursor = probe.cursor;
+                return Err(BitError::InvalidString { position: start });
+            }
+        }
+        Ok((byte_len, utf16))
+    }
+
+    /// Read an Unreal `FString`. A positive length counts UTF-8 bytes and a
+    /// negative one counts UTF-16 units. A trailing null is stripped if present.
+    #[cfg(feature = "alloc")]
+    pub fn read_fstring(&mut self, max_bytes: i64) -> Result<String> {
+        self.read_string::<false>(max_bytes)
+    }
+
+    /// Read an `FString` whose last declared unit must be NUL. A zero
+    /// length is an empty string. A missing NUL consumes the declared
+    /// body and reports [`BitError::InvalidString`] at the length prefix.
+    #[cfg(feature = "alloc")]
+    pub fn read_terminated_fstring(&mut self, max_bytes: i64) -> Result<String> {
+        self.read_string::<true>(max_bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<String> {
+        let start = self.position();
+        let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
+        if byte_len == 0 {
+            return Ok(String::new());
         }
         let bad = BitError::InvalidString { position: start };
         // Byte-aligned strings (every checkpoint FString) decode straight from
         // the borrowed bytes: no temporary buffer, no copy.
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         if abs & 7 == 0 {
             let byte_index = (abs >> 3) as usize;
             let bytes = &self.data[byte_index..byte_index + byte_len as usize];
-            self.pos += byte_len * 8;
+            self.cursor += byte_len * 8;
             return decode_fstring_bytes(bytes, utf16, bad);
         }
         // Fits `usize`: the bytes lie inside the remaining window, in `data`.
@@ -671,6 +685,58 @@ impl<'a> BitReader<'a> {
             }
             String::from_utf8(bytes).map_err(|_| bad)
         }
+    }
+
+    /// Validate and consume one `FString` without allocating. The byte cap,
+    /// optional trailing null, error positions and cursor match `read_fstring`.
+    /// An invalid encoding still consumes the entire declared payload.
+    pub fn validate_fstring(&mut self, max_bytes: i64) -> Result<()> {
+        self.validate_string::<false>(max_bytes)
+    }
+
+    /// Check and consume the same bytes as `read_terminated_fstring`
+    /// without allocating, including the NUL for every nonzero length.
+    pub fn validate_terminated_fstring(&mut self, max_bytes: i64) -> Result<()> {
+        self.validate_string::<true>(max_bytes)
+    }
+
+    fn validate_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<()> {
+        let bad = BitError::InvalidString {
+            position: self.position(),
+        };
+        let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
+        let mut body = self.sub_reader(byte_len * 8)?;
+        // A final null is valid in either encoding and need not be stripped.
+        if utf16 {
+            // The checked body contains a whole number of 16-bit units.
+            let units = core::iter::from_fn(|| body.read_u16().ok());
+            return char::decode_utf16(units)
+                .all(|ch| ch.is_ok())
+                .then_some(())
+                .ok_or(bad);
+        }
+        if body.start_bit & 7 == 0 {
+            let start = (body.start_bit >> 3) as usize;
+            return core::str::from_utf8(&body.data[start..start + byte_len as usize])
+                .map(|_| ())
+                .map_err(|_| bad);
+        }
+
+        // Unaligned strings use a fixed scratch buffer, even for large caps.
+        let mut scratch = [0; 256];
+        while !body.at_end() {
+            let n = ((body.bits_remaining() / 8) as usize).min(scratch.len());
+            body.copy_bits_to(&mut scratch, n as u64 * 8)?;
+            if let Err(err) = core::str::from_utf8(&scratch[..n]) {
+                if body.at_end() || err.error_len().is_some() {
+                    return Err(bad);
+                }
+                // A code point straddles buffers. Re-read its one to three
+                // leading bytes with the continuation in the next buffer.
+                body.cursor -= (n - err.valid_up_to()) as u64 * 8;
+            }
+        }
+        Ok(())
     }
 
     /// Copy `count` bits into `dst`, LSB-first, and advance past them. The final
@@ -692,8 +758,8 @@ impl<'a> BitReader<'a> {
         // Fits `usize`: `dst` holds that many bytes.
         let byte_count = count.div_ceil(8) as usize;
 
-        let abs = self.start_bit + self.pos;
-        self.pos += count;
+        let abs = self.cursor;
+        self.cursor += count;
         let mut byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
 
@@ -743,11 +809,11 @@ impl<'a> BitReader<'a> {
         self.need(count)?;
         let child = BitReader {
             data: self.data,
-            start_bit: self.start_bit + self.pos,
-            pos: 0,
-            len: count,
+            start_bit: self.cursor,
+            cursor: self.cursor,
+            end: self.cursor + count,
         };
-        self.pos += count;
+        self.cursor = child.end;
         Ok(child)
     }
 
@@ -755,14 +821,14 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn skip_bits(&mut self, count: u64) -> Result<()> {
         self.need(count)?;
-        self.pos += count;
+        self.cursor += count;
         Ok(())
     }
 
     /// Skip the rest of the window.
     #[inline]
     pub fn skip_remaining(&mut self) {
-        self.pos = self.len;
+        self.cursor = self.end;
     }
 }
 
@@ -1131,17 +1197,29 @@ mod tests {
                 for (i, &byte) in header.iter().enumerate() {
                     put_bits(&mut data, offset + 8 * i as u64, u64::from(byte), 8);
                 }
+                let mut prefixed = pattern(8);
+                prefixed.extend_from_slice(&data);
                 for bits in 0..=header.len() as u64 * 8 {
-                    let mut parent = BitReader::new(&data);
-                    parent.skip_bits(offset).unwrap();
-                    let mut fast = parent.sub_reader(bits).unwrap();
-                    let mut slow = fast.clone();
-                    assert_eq!(
-                        fast.read_packed_field_header(),
-                        reference(&mut slow),
-                        "{header:?} offset {offset} length {bits}"
-                    );
-                    assert_eq!(fast.position(), slow.position());
+                    // Compare a logical cut with the shortest backing slice.
+                    // A prefix also exercises the final-word padding path.
+                    let end = (offset + bits).div_ceil(8) as usize;
+                    for (backing, start) in [
+                        (&data[..], offset),
+                        (&data[..end], offset),
+                        (&prefixed[..8 + end], 64 + offset),
+                    ] {
+                        let mut parent = BitReader::new(backing);
+                        parent.skip_bits(start).unwrap();
+                        let mut fast = parent.sub_reader(bits).unwrap();
+                        let mut slow = fast.clone();
+                        assert_eq!(
+                            fast.read_packed_field_header(),
+                            reference(&mut slow),
+                            "{header:?} offset {offset} length {bits} backing {}",
+                            backing.len()
+                        );
+                        assert_eq!(fast.position(), slow.position());
+                    }
                 }
             }
         }
@@ -1176,8 +1254,7 @@ mod tests {
             };
             assert_eq!(encoded.len(), expect_len, "{value}");
             for offset in 0..8u64 {
-                // Trailing zeros up to 8 bytes: from "exactly the varint" to
-                // plenty past it, so both sides of the 40-bit threshold run.
+                // Exercise both padded loads and a full backing word.
                 for tail in 0..=8usize {
                     let bits = encoded.len() * 8;
                     let mut buf = vec![0u8; (offset as usize + bits).div_ceil(8) + tail];
@@ -1197,9 +1274,8 @@ mod tests {
 
     #[test]
     fn int_packed_register_path_is_exact_at_every_truncation() {
-        // Every window length around the 40-bit threshold, for varints of all
-        // five lengths and every bit offset: EOF must still be `requested: 8`
-        // at the byte that is missing, with the bytes before it consumed.
+        // Cut every encoding at every bit offset. EOF must request 8 bits
+        // at the first incomplete byte, with all preceding bytes consumed.
         for value in [5u32, 300, 70_000, 20_000_000, u32::MAX] {
             let encoded = encode_int_packed(value);
             for offset in 0..8u64 {
@@ -1459,6 +1535,27 @@ mod tests {
     }
 
     #[cfg(feature = "alloc")]
+    fn unaligned(bytes: &[u8], offset: u64) -> (Vec<u8>, u64) {
+        let width = bytes.len() as u64 * 8;
+        let mut data = vec![0; (offset + width).div_ceil(8) as usize];
+        for pos in 0..width {
+            let at = pos + offset;
+            data[(at >> 3) as usize] |= bit(bytes, pos) << (at & 7);
+        }
+        (data, offset + width)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[track_caller]
+    fn read_checked(reader: &mut BitReader<'_>, cap: i64) -> Result<String> {
+        let mut probe = reader.clone();
+        let read = reader.read_fstring(cap);
+        assert_eq!(probe.validate_fstring(cap), read.clone().map(drop));
+        assert_eq!(probe.position(), reader.position());
+        read
+    }
+
+    #[cfg(feature = "alloc")]
     #[test]
     fn utf16_alignment_preserves_surrogates_terminators_and_error_positions() {
         for (units, expected) in [
@@ -1473,17 +1570,13 @@ mod tests {
         ] {
             let mut bytes = (-(units.len() as i32)).to_le_bytes().to_vec();
             bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
-            let width = bytes.len() as u64 * 8;
             for offset in 0..8 {
-                let mut data = vec![0; bytes.len() + 1];
-                for pos in 0..width {
-                    let at = pos + offset;
-                    data[(at >> 3) as usize] |= bit(&bytes, pos) << (at & 7);
-                }
-                let mut reader = BitReader::with_bit_len(&data, offset + width).unwrap();
+                let (data, bit_len) = unaligned(&bytes, offset);
+                let mut reader = BitReader::with_bit_len(&data, bit_len).unwrap();
                 reader.skip_bits(offset).unwrap();
+                let read = read_checked(&mut reader, 1024);
                 assert_eq!(
-                    reader.read_fstring(1024),
+                    read,
                     expected
                         .map(String::from)
                         .ok_or(BitError::InvalidString { position: offset })
@@ -1495,10 +1588,98 @@ mod tests {
 
     #[cfg(feature = "alloc")]
     #[test]
+    fn utf8_alignment_preserves_terminators_errors_bounds_and_position() {
+        for offset in 0..8u64 {
+            for (payload, expected) in [
+                (&b"abc\0"[..], Ok("abc")),
+                (&b"abc"[..], Ok("abc")),
+                (&b"a\0\0"[..], Ok("a\0")),
+                ("h\u{e9}".as_bytes(), Ok("h\u{e9}")),
+                (
+                    &b"\xc3\x28"[..],
+                    Err(BitError::InvalidString { position: offset }),
+                ),
+            ] {
+                let mut wire = (payload.len() as i32).to_le_bytes().to_vec();
+                wire.extend_from_slice(payload);
+                let (data, bit_len) = unaligned(&wire, offset);
+                let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
+                r.skip_bits(offset).unwrap();
+                let read = read_checked(&mut r, payload.len() as i64);
+                assert_eq!(read, expected.map(String::from));
+                assert_eq!(r.position(), bit_len);
+                assert!(r.at_end());
+            }
+        }
+        let mut wire = 3i32.to_le_bytes().to_vec();
+        wire.extend_from_slice(b"abc");
+        for (cap, bits) in [(2, 59), (3, 58)] {
+            let (data, _) = unaligned(&wire, 3);
+            let mut r = BitReader::with_bit_len(&data, bits).unwrap();
+            r.skip_bits(3).unwrap();
+            let read = read_checked(&mut r, cap);
+            assert_eq!(
+                read.unwrap_err(),
+                BitError::InvalidLength {
+                    position: 3,
+                    length: 3
+                }
+            );
+            assert_eq!(r.position(), 35);
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn validate_fstring_handles_code_points_across_scratch_boundaries() {
+        for start in 253..=255 {
+            let mut payload = vec![b'a'; start];
+            payload.extend_from_slice("\u{1f603}".as_bytes());
+            let cap = payload.len() as i64;
+            for last in [0x83, b'!'] {
+                *payload.last_mut().unwrap() = last;
+                let mut wire = (cap as i32).to_le_bytes().to_vec();
+                wire.extend_from_slice(&payload);
+                for offset in 0..8 {
+                    let (data, len) = unaligned(&wire, offset);
+                    let mut reader = BitReader::with_bit_len(&data, len).unwrap();
+                    reader.skip_bits(offset).unwrap();
+                    assert_eq!(read_checked(&mut reader, cap).is_ok(), last == 0x83);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
     fn fstring_empty() {
         let data = 0i32.to_le_bytes();
         let mut r = BitReader::new(&data);
         assert_eq!(r.read_fstring(1024).unwrap(), "");
+    }
+
+    #[test]
+    fn validation_checks_the_prefix_and_consumes_invalid_text_without_alloc() {
+        for (length, cap) in [(0i32, -1), (i32::MIN, i64::MAX), (3, 2)] {
+            let bytes = length.to_le_bytes();
+            let mut reader = BitReader::new(&bytes);
+            assert_eq!(
+                reader.validate_fstring(cap),
+                Err(BitError::InvalidLength {
+                    position: 0,
+                    length: i64::from(length),
+                })
+            );
+            assert_eq!(reader.position(), 32);
+        }
+        for bytes in [[2, 0, 0, 0, 0xff, 0], [0xff, 0xff, 0xff, 0xff, 0, 0xd8]] {
+            let mut reader = BitReader::new(&bytes);
+            assert_eq!(
+                reader.validate_fstring(2),
+                Err(BitError::InvalidString { position: 0 })
+            );
+            assert!(reader.at_end());
+        }
     }
 
     #[cfg(feature = "alloc")]
@@ -1541,6 +1722,62 @@ mod tests {
                 length: 0,
             }
         );
+    }
+
+    #[test]
+    fn terminated_fstring_checks_the_length_before_the_last_unit() {
+        let bytes = [2, 0, 0, 0, b'a', b'b'];
+        for (cap, width) in [(1, 48), (2, 47)] {
+            let mut reader = BitReader::with_bit_len(&bytes, width).unwrap();
+            assert_eq!(
+                reader.validate_terminated_fstring(cap),
+                Err(BitError::InvalidLength {
+                    position: 0,
+                    length: 2
+                })
+            );
+            assert_eq!(reader.position(), 32);
+        }
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            reader.validate_terminated_fstring(2),
+            Err(BitError::InvalidString { position: 0 })
+        );
+        assert!(reader.at_end());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn terminated_fstring_matches_validation_at_every_alignment() {
+        for (length, body, expected) in [
+            (0_i32, &[][..], Some("")),
+            (2, &[b'a', 0], Some("a")),
+            (2, &[0, 0], Some("\0")),
+            (2, &[0xff, 0], None),
+            (2, &[0, b'a'], None),
+            (-2, &[b'a', 0, 0, 0], Some("a")),
+            (-2, &[0, 0xd8, 0, 0], None),
+            (-2, &[0, 0, 1, 0], None),
+            (-2, &[0, 0, 0, 1], None),
+        ] {
+            let mut wire = length.to_le_bytes().to_vec();
+            wire.extend_from_slice(body);
+            wire.push(0xab);
+            for offset in 0..8 {
+                let (data, width) = unaligned(&wire, offset);
+                let mut reader = BitReader::with_bit_len(&data, width).unwrap();
+                reader.skip_bits(offset).unwrap();
+                let mut check = reader.clone();
+                let value = reader.read_terminated_fstring(4);
+                assert_eq!(
+                    value.as_deref(),
+                    expected.ok_or(&BitError::InvalidString { position: offset })
+                );
+                assert_eq!(check.validate_terminated_fstring(4), value.map(drop));
+                assert_eq!(check.position(), reader.position());
+                assert_eq!(reader.read_u8(), Ok(0xab));
+            }
+        }
     }
 
     #[test]

@@ -154,9 +154,38 @@ pub struct MovementIdentity<'a> {
 #[derive(Debug)]
 struct Lifetime {
     opened: ActorRecord,
-    ended: Option<ActorRecord>,
+    last_channel: u32,
+    ended: Option<u32>,
     previous_end: Option<u32>,
-    conflicting_open: Option<ActorRecord>,
+    conflicting_open: Option<u32>,
+}
+
+impl Lifetime {
+    fn live_before(&self, packet: u32) -> bool {
+        self.ended.is_none_or(|end| end >= packet)
+            && self
+                .conflicting_open
+                .is_none_or(|conflict| conflict >= packet)
+    }
+}
+
+/// All opens stay available for historical queries. A close can also
+/// precede the first observed open, or repeat after a lifetime already ended.
+#[derive(Debug, Default)]
+struct ActorHistory {
+    lifetimes: Vec<Lifetime>,
+    last_end: Option<u32>,
+}
+
+/// Most movement queries follow the latest write. Historical queries and
+/// writes in the requested packet still need the strict earlier boundary.
+fn last_before<T>(history: &[T], packet: u32, at: impl Fn(&T) -> u32) -> Option<&T> {
+    let last = history.last()?;
+    if at(last) < packet {
+        return Some(last);
+    }
+    let end = history.partition_point(|row| at(row) < packet);
+    history[..end].last()
 }
 
 /// Optional main-stream timeline; construct a fresh value for each replay.
@@ -177,9 +206,8 @@ struct Lifetime {
 #[derive(Debug, Default)]
 pub struct MainIdentityTimeline {
     declarations: BTreeMap<u32, Vec<FieldRecord>>,
-    lifetimes: BTreeMap<u32, Vec<Lifetime>>,
+    actors: BTreeMap<u32, ActorHistory>,
     channels: BTreeMap<u32, u32>,
-    last_end: BTreeMap<u32, u32>,
     latest_packet: Option<u32>,
     invalid: bool,
 }
@@ -283,76 +311,76 @@ impl MainIdentityTimeline {
         Ok(())
     }
 
-    fn end_actor(&mut self, guid: u32, evidence: &ActorRecord) {
-        if let Some(last) = self
-            .lifetimes
-            .get_mut(&guid)
-            .and_then(|history| history.last_mut())
-        {
-            if last.ended.is_none() {
-                last.ended = Some(evidence.clone());
-            }
+    fn release_channel(&mut self, channel: u32, guid: u32) {
+        if self.channels.get(&channel) == Some(&guid) {
+            self.channels.remove(&channel);
         }
-        self.last_end.insert(guid, evidence.packet_id);
-        self.channels.retain(|_, occupant| *occupant != guid);
+    }
+
+    fn end_actor(&mut self, guid: u32, packet: u32) {
+        let history = self.actors.entry(guid).or_default();
+        history.last_end = Some(packet);
+        let Some(life) = history
+            .lifetimes
+            .last_mut()
+            .filter(|life| life.ended.is_none())
+        else {
+            return;
+        };
+        life.ended = Some(packet);
+        if life.conflicting_open.is_some() {
+            // Conflicting opens can leave this GUID on multiple channels.
+            self.channels.retain(|_, occupant| *occupant != guid);
+        } else {
+            let channel = life.last_channel;
+            self.release_channel(channel, guid);
+        }
     }
 
     fn observe_actor(&mut self, row: &ActorRecord) {
         let guid = row.actor_net_guid;
+        let channel = row.channel_index;
         match row.event {
-            "close" => self.end_actor(guid, row),
-            "dormant" => {
-                if self.channels.get(&row.channel_index) == Some(&guid) {
-                    self.channels.remove(&row.channel_index);
-                }
-            }
+            "close" => self.end_actor(guid, row.packet_id),
+            "dormant" => self.release_channel(channel, guid),
             "open" => {
-                if let Some(old) = self.channels.get(&row.channel_index).copied() {
+                if let Some(old) = self.channels.get(&channel).copied() {
                     if old != guid {
-                        self.end_actor(old, row);
+                        self.end_actor(old, row.packet_id);
                     }
                 }
-                let already_open = self.channels.values().any(|&actor| actor == guid);
-                let history = self.lifetimes.entry(guid).or_default();
-                if let Some(life) = history.last_mut().filter(|life| life.ended.is_none()) {
-                    if already_open && life.conflicting_open.is_none() {
-                        life.conflicting_open = Some(row.clone());
+                let history = self.actors.entry(guid).or_default();
+                let lives = &mut history.lifetimes;
+                if let Some(life) = lives.last_mut().filter(|life| life.ended.is_none()) {
+                    // Until the first conflict only the last open's channel
+                    // can still hold this GUID. Dormancy leaves the open intact.
+                    if life.conflicting_open.is_none()
+                        && self.channels.get(&life.last_channel) == Some(&guid)
+                    {
+                        life.conflicting_open = Some(row.packet_id);
                     }
+                    life.last_channel = channel;
                 } else {
-                    history.push(Lifetime {
+                    if lives.is_empty() {
+                        lives.reserve_exact(1);
+                    }
+                    lives.push(Lifetime {
                         opened: row.clone(),
+                        last_channel: channel,
                         ended: None,
-                        previous_end: self.last_end.get(&guid).copied(),
+                        previous_end: history.last_end,
                         conflicting_open: None,
                     });
                 }
-                self.channels.insert(row.channel_index, guid);
+                self.channels.insert(channel, guid);
             }
             _ => unreachable!("lifecycle events were validated"),
         }
     }
 
     fn lifetime_before(&self, guid: u32, packet: u32) -> Option<&Lifetime> {
-        let history = self.lifetimes.get(&guid)?;
-        let index = history.partition_point(|life| life.opened.packet_id < packet);
-        history.get(index.checked_sub(1)?)
-    }
-
-    fn live_before(&self, guid: u32, packet: u32) -> Option<&Lifetime> {
-        let life = self.lifetime_before(guid, packet)?;
-        if life
-            .ended
-            .as_ref()
-            .is_some_and(|end| end.packet_id < packet)
-            || life
-                .conflicting_open
-                .as_ref()
-                .is_some_and(|event| event.packet_id < packet)
-        {
-            None
-        } else {
-            Some(life)
-        }
+        let history = &self.actors.get(&guid)?.lifetimes;
+        last_before(history, packet, |life| life.opened.packet_id)
     }
 
     /// Resolve the current relation strictly before a main packet starts.
@@ -379,50 +407,35 @@ impl MainIdentityTimeline {
         {
             return Unresolved(IdentityUnresolved::UnobservedPacket);
         }
-        let mut candidates = Vec::new();
         let mut retired_reference = false;
         let mut ended_reference = false;
-        let character_previous_end = self
-            .lifetime_before(character.net_guid, packet)
-            .and_then(|life| life.previous_end);
-        for history in self.declarations.values() {
-            let index = history.partition_point(|row| row.packet_id < packet);
-            let Some(row) = index.checked_sub(1).and_then(|index| history.get(index)) else {
-                continue;
-            };
-            if row.value_i64() == Some(i64::from(character.net_guid)) {
-                let state_life = self.lifetime_before(row.actor_net_guid, packet);
-                let ended = state_life.is_some_and(|life| {
-                    life.ended
-                        .as_ref()
-                        .is_some_and(|end| end.packet_id < packet)
-                });
-                if ended {
-                    ended_reference = true;
-                    continue;
-                }
-                // Only a strictly later end proves this declaration retired.
-                // Equal-packet field/lifecycle order remains indeterminate.
-                let retired = [
-                    state_life.and_then(|life| life.previous_end),
-                    character_previous_end,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|end| row.packet_id < end);
-                if retired {
-                    retired_reference = true;
-                    continue;
-                }
-                candidates.push(row);
+        let character_life = self.lifetime_before(character.net_guid, packet);
+        let mut candidates = self.declarations.values().filter_map(|history| {
+            let row = last_before(history, packet, |row| row.packet_id)?;
+            if row.value_i64() != Some(i64::from(character.net_guid)) {
+                return None;
             }
-        }
-        if candidates.len() > 1 {
-            return IdentityResolution::Ambiguous {
-                declarations: candidates,
-            };
-        }
-        let Some(declaration) = candidates.first().copied() else {
+            let state_life = self.lifetime_before(row.actor_net_guid, packet);
+            if state_life
+                .and_then(|life| life.ended)
+                .is_some_and(|end| end < packet)
+            {
+                ended_reference = true;
+                return None;
+            }
+            // Only a strictly later end proves this declaration retired.
+            // Equal-packet field/lifecycle order remains indeterminate.
+            if [state_life, character_life]
+                .into_iter()
+                .filter_map(|life| life?.previous_end)
+                .any(|end| row.packet_id < end)
+            {
+                retired_reference = true;
+                return None;
+            }
+            Some((row, state_life))
+        });
+        let Some((declaration, state_life)) = candidates.next() else {
             return Unresolved(if retired_reference {
                 IdentityUnresolved::PreviousLifetime
             } else if ended_reference {
@@ -431,10 +444,15 @@ impl MainIdentityTimeline {
                 IdentityUnresolved::NoReference
             });
         };
-        let Some(state_life) = self.live_before(declaration.actor_net_guid, packet) else {
-            return Unresolved(IdentityUnresolved::Lifecycle);
-        };
-        let Some(character_life) = self.live_before(character.net_guid, packet) else {
+        if let Some((second, _)) = candidates.next() {
+            let mut declarations = vec![declaration, second];
+            declarations.extend(candidates.map(|(row, _)| row));
+            return IdentityResolution::Ambiguous { declarations };
+        }
+        let (Some(state_life), Some(character_life)) = (
+            state_life.filter(|life| life.live_before(packet)),
+            character_life.filter(|life| life.live_before(packet)),
+        ) else {
             return Unresolved(IdentityUnresolved::Lifecycle);
         };
         if declaration.packet_id < state_life.opened.packet_id
@@ -510,22 +528,15 @@ impl MainIdentityTimeline {
                                 || row.value_i64() == Some(i64::from(body.character_net_guid)))
                     })
             });
+            // Completion is the latest observed packet. Any lifetime newer
+            // than the resolved one must therefore open inside this range.
             let lifecycle_change = [body.character_net_guid, body.player_state_net_guid]
                 .iter()
-                .any(|guid| {
-                    self.lifetimes.get(guid).is_some_and(|lives| {
-                        lives.iter().any(|life| {
-                            in_range(life.opened.packet_id)
-                                || life
-                                    .ended
-                                    .as_ref()
-                                    .is_some_and(|event| in_range(event.packet_id))
-                                || life
-                                    .conflicting_open
-                                    .as_ref()
-                                    .is_some_and(|event| in_range(event.packet_id))
-                        })
-                    })
+                .filter_map(|guid| self.actors.get(guid)?.lifetimes.last())
+                .any(|life| {
+                    in_range(life.opened.packet_id)
+                        || life.ended.is_some_and(in_range)
+                        || life.conflicting_open.is_some_and(in_range)
                 });
             if reference_change || lifecycle_change {
                 identity = IdentityResolution::Unresolved(IdentityUnresolved::ConcurrentChange);

@@ -13,7 +13,10 @@ use std::fmt;
 
 use vrf_bitio::{BitError, BitReader};
 
-use crate::unique_net_id;
+use crate::{
+    unique_net_id,
+    wire::{is_zero_padded, read_minimal_packed},
+};
 
 #[cfg(test)]
 mod tests;
@@ -21,13 +24,13 @@ mod tests;
 /// A decoded account subject identifier, redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Subject {
-    value: String,
+    value: [u8; 36],
 }
 
 impl Subject {
     /// The account identifier, for comparison with a separately decoded one.
     pub fn as_str(&self) -> &str {
-        &self.value
+        std::str::from_utf8(&self.value).expect("Subject is validated ASCII")
     }
 }
 
@@ -90,22 +93,14 @@ fn layout(parent: u32) -> Result<(u8, bool), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    let start = r.position();
-    let value = r.read_int_packed()?;
-    let digits = (32 - value.leading_zeros()).div_ceil(7).max(1);
-    if r.position() - start != u64::from(digits) * 8 {
-        return Err(Error::Layout);
-    }
-    Ok(value)
+    read_minimal_packed(r)?.ok_or(Error::Layout)
 }
 
 fn read_subject(r: &mut BitReader<'_>) -> Result<Subject, Error> {
     let mut bytes = [0u8; 51];
     r.copy_bits_to(&mut bytes, u64::from(SUBJECT_BITS))?;
-    let id = unique_net_id::decode(&bytes, SUBJECT_BITS)?;
-    Ok(Subject {
-        value: id.subject().to_owned(),
-    })
+    let value = *unique_net_id::subject_bytes(&bytes, SUBJECT_BITS)?;
+    Ok(Subject { value })
 }
 
 /// Decode one raw parent array window for the given zero-based parent handle.
@@ -139,7 +134,7 @@ pub fn decode_with_observer(
         let same = item
             .subject
             .as_ref()
-            .is_some_and(|s| s.as_str() == observer.subject());
+            .is_some_and(|s| s.value == observer.subject().as_bytes());
         if item.index == max_capacity {
             if !same
                 || item.afk != Some(false)
@@ -185,7 +180,7 @@ pub fn decode_with_roster(
     for id in delta.changes.iter().filter_map(|c| c.subject.as_ref()) {
         let index = roster
             .iter()
-            .position(|x| x.subject() == id.as_str())
+            .position(|x| x.subject().as_bytes() == id.value)
             .ok_or(Error::Value)?;
         if seen[index] {
             return Err(Error::Value);
@@ -197,10 +192,7 @@ pub fn decode_with_roster(
 
 fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta, Error> {
     let (max_capacity, base) = layout(parent)?;
-    if bit_count == 0 || raw.len() != (bit_count as usize).div_ceil(8) {
-        return Err(Error::Window);
-    }
-    if bit_count % 8 != 0 && raw[raw.len() - 1] >> (bit_count % 8) != 0 {
+    if bit_count == 0 || !is_zero_padded(raw, bit_count) {
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(raw, u64::from(bit_count))?;
@@ -209,7 +201,10 @@ fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta
         return Err(Error::Layout);
     }
 
-    let mut changes = Vec::new();
+    // The capacity and final terminator use 16 bits. Each changed slot
+    // needs at least four packed bytes (index, handle, width, end) and a bit.
+    let possible = bit_count.saturating_sub(16) / 33;
+    let mut changes = Vec::with_capacity(capacity.min(possible) as usize);
     let mut previous_index = None;
     loop {
         let encoded_index = packed(&mut r)?;

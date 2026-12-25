@@ -1,5 +1,7 @@
 //! Explicit nonseekable input limits through the existing Reader decoder.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::cell::Cell;
@@ -16,33 +18,8 @@ use vrfkit::{
     SchemaLimits,
 };
 
-fn preamble() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
-fn unresolved_packet() -> Vec<u8> {
-    let mut payload = BitWriter::new();
-    payload
-        .int_packed(3)
-        .extend_bits(&[false, true])
-        .int_packed(7)
-        .extend_bits(&[false; 7]);
-    let mut bits = BitWriter::new();
-    bits.extend_bits(&[true, true, false, false, true])
-        .int_packed(2)
-        .extend_bits(&[false, false, false, false])
-        .bit(true)
-        .int_packed(1)
-        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-        .extend_bits(&payload)
-        .bit(true);
-    pack(&bits)
-}
-
 fn main_input() -> Vec<u8> {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     let frames = frame(9.0, &[], 0, &[&unresolved_packet()]);
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     data
@@ -274,7 +251,7 @@ fn callback_error_keeps_value_and_outranks_later_parse_failure() {
     // The bad byte sits in the same ReplayData chunk, after the packet whose
     // records the callback refuses: the walk parks that error and still
     // reaches the frame failure, which must not replace it.
-    let mut data = preamble();
+    let mut data = replay_preamble();
     let mut frames = frame(9.0, &[], 0, &[&unresolved_packet()]);
     frames.push(0xff);
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
@@ -436,7 +413,7 @@ fn main_schema_limit_keeps_typed_cause() {
         .int_packed(8);
     // No field flag follows: the custom limit must win before that parse error.
     let frames = pack(&frames);
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     let error = ReplayReader
         .read_bounded(
@@ -473,7 +450,7 @@ fn checkpoint_schema_limit_keeps_typed_cause() {
     add_int_packed(&mut tables, 1); // policy refuses before the missing field flag
     let frame_offset_word = tables.len() as u32 - 8;
     tables[..4].copy_from_slice(&frame_offset_word.to_le_bytes());
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(chunk(2, &checkpoint(0, &tables, 0)));
     let error = ReplayReader
         .read_bounded(

@@ -1,10 +1,15 @@
-//! Test-only encoders for the formats vrfkit's crates read: an LSB-first bit
-//! writer, little-endian byte appenders and a minimal uncompressed replay.
+//! Test directories and encoders for the formats vrfkit's crates read.
+//! These include an LSB-first bit writer, little-endian byte appenders
+//! and a minimal uncompressed replay.
 //! Kept out of `vrf-bitio` so a bug mirrored in writer and reader cannot
 //! cancel out; the tests below pin the writer to the bytes `vrf-bitio`'s
 //! reader tests are built from.
 
 #![forbid(unsafe_code)]
+
+pub mod replay;
+mod test_dir;
+pub use test_dir::TestDir;
 
 /// A bit string under construction, least significant bit first: the order
 /// `BitReader` reads. The encoders are [`BitWrite`] methods.
@@ -306,6 +311,14 @@ pub fn header_payload_for_branch(
     add_fstring(&mut buf, "Windows");
     buf.extend_from_slice(&[7, 3]); // build config, build target type
     buf
+}
+
+/// Build a default replay with [`replay_info`] and a single Header chunk
+/// carrying [`header_payload`].
+pub fn replay_preamble() -> Vec<u8> {
+    let mut bytes = replay_info(&Info::default());
+    bytes.extend(chunk(0, &header_payload()));
+    bytes
 }
 
 /// An Oodle archive around one uncompressed Kraken block holding `plain`, then

@@ -348,3 +348,21 @@ fn summary_comes_from_status_three_even_when_two_exceeds_it() {
         assert_eq!(thorne(&t), Err(Error::Summary));
     }
 }
+
+#[test]
+fn late_array_and_node_errors_precede_a_mismatched_summary() {
+    let mut rows = grid();
+    rows[4] = word(4, 2f32.to_bits());
+    assert_eq!(thorne(&rows), Err(Error::Summary));
+    let end = rows[7].2 as usize;
+    let last = 8 + 14 * 260;
+    let mut bad = rows.clone();
+    bad[7].1[(end - 8) / 8] ^= 2 << ((end - 8) % 8);
+    assert_eq!(thorne(&bad), Err(Error::Array));
+    let mut bad = rows.clone();
+    bad[7].1[last / 8] ^= 2 << (last % 8);
+    assert_eq!(thorne(&bad), Err(Error::Array));
+    let mut bad = rows;
+    replace(&mut bad, last + 249, 3, 5);
+    assert_eq!(thorne(&bad), Err(Error::Node));
+}

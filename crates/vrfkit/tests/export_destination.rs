@@ -10,6 +10,7 @@
 //! The replay is an info section and a header and nothing else, which
 //! `export` parses, writes every table empty for, and publishes.
 
+#![forbid(unsafe_code)]
 // Without the `export` feature the binary has no `export` subcommand.
 #![cfg(feature = "export")]
 
@@ -42,12 +43,6 @@ const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_export_fields.parquet",
 ];
 
-fn replay() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
 /// The names in `dir`, sorted.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -71,7 +66,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     fs::create_dir_all(out.join("sub")).expect("create the destination");
     let replay_path = out.join("match.vrf");
     let files = [
-        (replay_path.clone(), replay()),
+        (replay_path.clone(), replay_preamble()),
         (out.join("precious.txt"), b"precious".to_vec()),
         (out.join("sub").join("notes.txt"), b"notes".to_vec()),
     ];
@@ -103,7 +98,39 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     );
     assert_eq!(entries(&out), ["match.vrf", "precious.txt", "sub"]);
     assert_eq!(entries(&dir), ["userdir"], "no staging directory is left");
-    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
+    let dir = scratch("export_destination", "many");
+    let replay_path = dir.join("match.vrf");
+    fs::write(&replay_path, replay_preamble()).unwrap();
+    let out = dir.join("userdir");
+    fs::create_dir(&out).unwrap();
+    let names = ["j", "a", "e", "d", "f", "i", "b", "c", "h", "g"];
+    fs::write(out.join("manifest.json"), b"prior output").unwrap();
+    for name in names {
+        fs::write(out.join(name), name).unwrap();
+    }
+
+    let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "holds 10 entries an export does not write (a, b, c, d, e, f, g, h, and 2 more)"
+        ),
+        "{}",
+        run.stderr
+    );
+    for name in names {
+        assert_eq!(fs::read_to_string(out.join(name)).unwrap(), name);
+    }
+    assert_eq!(entries(&out).len(), names.len() + 1);
+    assert_eq!(
+        fs::read(out.join("manifest.json")).unwrap(),
+        b"prior output"
+    );
+    assert_eq!(entries(&dir), ["match.vrf", "userdir"]);
 }
 
 /// A destination that does not exist yet, or exists and is empty, is
@@ -112,7 +139,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
 fn export_publishes_into_a_missing_or_an_empty_destination() {
     let dir = scratch("export_destination", "fresh");
     let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay()).expect("write the replay");
+    fs::write(&replay_path, replay_preamble()).expect("write the replay");
     let empty = dir.join("empty");
     fs::create_dir(&empty).expect("create the empty destination");
 
@@ -122,7 +149,6 @@ fn export_publishes_into_a_missing_or_an_empty_destination() {
         assert_eq!(entries(&out), MAIN_OUTPUTS);
     }
     assert_eq!(entries(&dir), ["empty", "match.vrf", "missing"]);
-    fs::remove_dir_all(dir).ok();
 }
 
 /// A `--checkpoints` export and then a plain one into the same directory:
@@ -132,7 +158,7 @@ fn export_publishes_into_a_missing_or_an_empty_destination() {
 fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
     let dir = scratch("export_destination", "reexport");
     let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay()).expect("write the replay");
+    fs::write(&replay_path, replay_preamble()).expect("write the replay");
     let out = dir.join("out");
 
     let first = vrfkit(&[
@@ -169,5 +195,4 @@ fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
         ["match.vrf", "out"],
         "no staging or prior-output directory is left"
     );
-    fs::remove_dir_all(dir).ok();
 }

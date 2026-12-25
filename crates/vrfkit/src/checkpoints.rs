@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk};
+use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk_with_id};
 use vrf_decode::OverlayErrorRow;
 use vrf_export::{
     CheckpointBlockRecord, CheckpointExportFieldRecord, CheckpointExportGroupRecord,
@@ -12,7 +12,7 @@ use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::{
     CheckpointReadError, CheckpointTableSink, CheckpointTables, SchemaLimits,
-    read_checkpoint_tables_with_sink,
+    read_checkpoint_tables, read_checkpoint_tables_with_sink,
 };
 
 use crate::error::CliError;
@@ -156,7 +156,7 @@ impl DecodedCheckpoint<'_> {
             block_rows: self.rows.blocks,
             frame_skips: self.pass.frame_skips,
             non_finite_frame_times: self.pass.non_finite_frame_times,
-            network: self.pass.reader.stats().clone(),
+            network: self.pass.reader.into_stats(),
             decode_counters: stats.counters().into_iter().collect(),
             decode_error_count: stats.overlay.error_report.total_errors(),
             decode_errors: stats.overlay.error_report.top_n(32),
@@ -259,14 +259,20 @@ impl<F: FnMut(CheckpointOutput<'_>) -> Result<(), CliError>> CheckpointTableSink
 /// How [`decode_checkpoint`] builds the snapshot's pass, beyond the chunk.
 pub(crate) struct CheckpointDecode<'s> {
     pub schema_limits: SchemaLimits,
-    pub movement_capture: MovementCapture,
-    /// `Some(include_payloads)` turns on the pass's failure aggregate before
-    /// the walk (`diag`).
-    pub failure_aggregate: Option<bool>,
-    pub field_row_offset: u64,
+    pub mode: CheckpointMode,
     /// The decompressed snapshot's buffer, reused from one checkpoint to the
     /// next; its contents on entry are irrelevant.
     pub scratch: &'s mut Vec<u8>,
+}
+
+pub(crate) enum CheckpointMode {
+    Records {
+        movement_capture: MovementCapture,
+        field_row_offset: u64,
+    },
+    Diagnostics {
+        include_payloads: bool,
+    },
 }
 
 /// Shared framing, table ingestion, fresh stream state and packet traversal.
@@ -275,20 +281,22 @@ pub(crate) struct CheckpointDecode<'s> {
 pub(crate) fn decode_checkpoint<'a>(
     payload: &[u8],
     replay: &Replay<'a>,
-    index: u32,
+    completed: u64,
     options: CheckpointDecode<'_>,
     stats: &mut ExportStats,
     mut output: impl FnMut(CheckpointOutput<'_>) -> Result<(), CliError>,
 ) -> Result<DecodedCheckpoint<'a>, CliError> {
+    // Every failure stops the walk, so the number already completed is this
+    // snapshot's zero-based ordinal, even if its wire id is a duplicate.
+    let index = u32::try_from(completed)
+        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
     let CheckpointDecode {
         schema_limits,
-        movement_capture,
-        failure_aggregate,
-        field_row_offset,
+        mode,
         scratch: plain,
     } = options;
-    let cp = parse_checkpoint_chunk(payload)
-        .map_err(|error| CliError::from(error).in_checkpoint(index, None))?;
+    let cp = parse_checkpoint_chunk_with_id(payload)
+        .map_err(|(id, error)| CliError::from(error).in_checkpoint(index, id))?;
     let unread = decompress_checkpoint_into(cp.archive, replay.compressed, replay.encrypted, plain)
         .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp.id)))?;
     let metadata = CheckpointMetadata {
@@ -301,24 +309,88 @@ pub(crate) fn decode_checkpoint<'a>(
         trailing_bytes: (cp.trailing_bytes + unread) as u64,
     };
     let mut pass = Pass::with_schema_limits(replay, schema_limits)?;
-    pass.buffers.movement_capture = movement_capture;
-    if let Some(include_payloads) = failure_aggregate {
-        pass.channels.enable_failure_aggregate(include_payloads);
+    let (tables, rows) = match mode {
+        CheckpointMode::Diagnostics { include_payloads } => {
+            // Use the same table parser with its no-op observer. No declaration
+            // strings, checkpoint blocks or packet records leave this pass.
+            pass.channels.enable_failure_aggregate(include_payloads);
+            pass.channels.discarded_movement_rows = Some(0);
+            let tables = read_checkpoint_tables(plain, &mut pass.cache)
+                .map_err(|error| metadata.schema_error(error))?;
+            let fields = stats.fields_emitted;
+            let actors = stats.actor_opens + stats.actor_closes;
+            pass.walk_for_stats(&plain[tables.frame_offset..], stats)
+                .map_err(|error| metadata.frame_error(error))?;
+            pass.reader.finish();
+            let rows = CheckpointRows {
+                fields: stats.fields_emitted - fields,
+                actors: stats.actor_opens + stats.actor_closes - actors,
+                movement: pass
+                    .channels
+                    .discarded_movement_rows
+                    .expect("count enabled above"),
+                ..CheckpointRows::default()
+            };
+            (tables, rows)
+        }
+        CheckpointMode::Records {
+            movement_capture,
+            field_row_offset,
+        } => {
+            pass.buffers.movement_capture = movement_capture;
+            decode_records(
+                plain,
+                &metadata,
+                &mut pass,
+                field_row_offset,
+                stats,
+                &mut output,
+            )?
+        }
+    };
+    Ok(DecodedCheckpoint {
+        metadata,
+        tables,
+        pass,
+        rows,
+    })
+}
+
+impl CheckpointMetadata {
+    fn schema_error(&self, error: vrf_schema::SchemaError) -> CliError {
+        CliError::CheckpointSchema {
+            checkpoint: self.identity.checkpoint_id.to_string(),
+            error,
+        }
     }
-    output(CheckpointOutput::Metadata(&metadata))?;
+
+    fn frame_error(&self, error: CliError) -> CliError {
+        error.in_checkpoint(
+            self.identity.checkpoint_index,
+            Some(self.identity.checkpoint_id.as_ref()),
+        )
+    }
+}
+
+fn decode_records(
+    plain: &[u8],
+    metadata: &CheckpointMetadata,
+    pass: &mut Pass<'_>,
+    field_row_offset: u64,
+    stats: &mut ExportStats,
+    output: &mut impl FnMut(CheckpointOutput<'_>) -> Result<(), CliError>,
+) -> Result<(CheckpointTables, CheckpointRows), CliError> {
+    output(CheckpointOutput::Metadata(metadata))?;
     let mut declarations = Declarations {
         identity: metadata.identity.clone(),
-        output: &mut output,
+        output,
         guid_rows: 0,
         group_rows: 0,
         field_rows: 0,
     };
     let tables = read_checkpoint_tables_with_sink(plain, &mut pass.cache, &mut declarations)
         .map_err(|error| match error {
-            CheckpointReadError::Schema(error) => CliError::CheckpointSchema {
-                checkpoint: metadata.identity.checkpoint_id.to_string(),
-                error,
-            },
+            CheckpointReadError::Schema(error) => metadata.schema_error(error),
             CheckpointReadError::Sink(error) => error,
         })?;
     if declarations.guid_rows != u64::from(tables.guid_count)
@@ -342,16 +414,11 @@ pub(crate) fn decode_checkpoint<'a>(
         rows.actors += buffers.actors.len() as u64;
         rows.partials += buffers.partials.len() as u64;
         rows.blocks += buffers.checkpoint_blocks.len() as u64;
-        output(CheckpointOutput::Records(&metadata, buffers))
+        output(CheckpointOutput::Records(metadata, buffers))
     };
     pass.walk(&plain[tables.frame_offset..], stats, &mut emit)
-        .map_err(|error| error.in_checkpoint(index, Some(&metadata.identity.checkpoint_id)))?;
+        .map_err(|error| metadata.frame_error(error))?;
     pass.finish();
     emit(&mut pass.buffers)?;
-    Ok(DecodedCheckpoint {
-        metadata,
-        tables,
-        pass,
-        rows,
-    })
+    Ok((tables, rows))
 }

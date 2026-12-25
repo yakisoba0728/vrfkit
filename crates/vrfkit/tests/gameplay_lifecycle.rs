@@ -1,5 +1,7 @@
 //! Public-API regressions for retired versus concurrently written identity evidence.
 
+#![forbid(unsafe_code)]
+
 use vrfkit::gameplay::{ActorReference, IdentityResolution, MainIdentityTimeline};
 use vrfkit::{ActorRecord, FieldRecord, FieldValue};
 

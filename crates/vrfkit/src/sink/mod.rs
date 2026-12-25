@@ -63,6 +63,13 @@ pub struct PlayerIdentity {
     pub character_net_guids: Vec<u32>,
 }
 
+/// A nested container is decoded while the outer walk's fields are borrowed.
+#[derive(Debug, Clone, Default)]
+struct ArrayDecoders {
+    outer: vrf_decode::StructArrayDecoder,
+    nested: vrf_decode::StructArrayDecoder,
+}
+
 /// State that must outlive a packet. `ExportSink` is rebuilt for every packet
 /// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
 /// live here.
@@ -71,10 +78,11 @@ pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
     archetypes: FxHashMap<u32, ChannelArchetype>,
     block_paths: BlockPathMemo,
+    /// Shared by block and RPC parameter lookups on memo misses.
+    path_scratch: String,
     field_names: FieldNameMemo,
-    /// Temporarily taken out while a caller pushes the decoded children.
-    /// An early refusal just drops the scratch and leaves an empty decoder.
-    array_fields: vrf_decode::StructArrayDecoder,
+    /// Reused via `ExportSink::with_array_decoders`, including after a refusal.
+    arrays: ArrayDecoders,
     names: NameInterner,
     effects: rpc::EffectMemo,
     /// One line per block whose inner stream did not walk, capped at
@@ -83,16 +91,13 @@ pub struct ChannelState {
     stream_failures: Vec<String>,
     /// Opt-in for `diag`; `None` elsewhere, so export pays no sampling cost.
     failures: Option<FailureAggregate>,
+    /// Only checkpoint diagnostics report the number of discarded moves.
+    pub(crate) discarded_movement_rows: Option<u64>,
     /// PlayerState actor NetGUID -> [`PlayerIdentity`], filled by `on_field`.
     players: FxHashMap<u32, PlayerIdentity>,
 }
 
 impl ChannelState {
-    fn recycle_fields(&mut self, mut decoder: vrf_decode::StructArrayDecoder) {
-        decoder.trim();
-        self.array_fields = decoder;
-    }
-
     /// Record one stream failure, up to the cap.
     pub fn push_stream_failure(&mut self, line: String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
@@ -267,26 +272,27 @@ pub struct ExportStats {
     pub movement_component_input_headers: u64,
     pub movement_component_discrepancy_headers: u64,
 
-    /// RPC payloads whose parameter loop broke on a malformed read before the
-    /// zero-handle terminator. The walk keeps its rows and reports success, so
-    /// this is the only signal of an abandoned walk. Zero on valid replays.
+    /// RPCs with an unreadable parameter header or a payload length past
+    /// the end of the RPC. The reader keeps any complete parameters and
+    /// preserves the full RPC when capturing rows.
     pub truncated_rpcs: u64,
 
-    /// RPC parameter walks begun (a function name resolved): the work whose
-    /// zero `truncated_rpcs` is evidence of.
+    /// RPC parameter walks begun after resolving a function name and
+    /// reading the property checksum bit.
     pub rpc_param_walks: u64,
 
-    /// Bits after an RPC's zero-handle terminator beyond the one alignment bit
-    /// `FunctionParameters` allows. Counted, not rejected, and not lost: the
-    /// payload also gets a whole-payload row, so every counted bit is in
-    /// `raw_bits`. Nonzero on the main pass of 21 of 24 corpus builds, all from
+    /// Total bits left after the zero-handle terminator in RPCs with more
+    /// than one bit left. A single alignment bit contributes zero. Longer
+    /// suffixes count in full. When capturing rows, the reader preserves
+    /// the entire payload in `raw_bits`, including the suffix.
     /// `ActiveGameplayEffects` on `AresAbilitySystemComponent_ClassNetCache`
-    /// (custom-delta data past the zero handle; see `ActiveGameplayEffects` in
-    /// docs/DATA.md); a suffix on any other handle would be new.
+    /// carries custom-delta data past the zero handle. See the description
+    /// of `ActiveGameplayEffects` in docs/DATA.md.
     pub rpc_suffix_bits_dropped: u64,
 
-    /// Flattened array leaves whose resolved type failed to decode; the raw leaf
-    /// rows are still emitted, this counts the typed values lost.
+    /// Failed typed leaves and clean array walks refused during projection,
+    /// including one refusal per walk with duplicate indices or handles.
+    /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
     /// Typed world-location children emitted from the guarded map-click array.
@@ -386,6 +392,19 @@ export_counters! {
 }
 
 impl ExportStats {
+    // Charge all attempted leaves, including the prefix of a broken walk.
+    // A duplicate is a projection failure only if the framing was clean.
+    fn accept_array<T>(&mut self, walk: &ArrayDecodeStats, rows: Option<T>) -> Option<T> {
+        self.array.merge_from(walk);
+        if !walk.is_clean() {
+            return None;
+        }
+        if rows.is_none() {
+            self.array_leaf_decode_errors += 1;
+        }
+        rows
+    }
+
     /// Count a plain field during validation or diagnostics. There is no
     /// additive pass, identity lookup or output row that needs its value.
     fn check_plain_field(
@@ -517,17 +536,16 @@ mod stats_tests {
         let data = [0x08, 0x20, 0x04, 0, 0];
         let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), 7, 1))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
+        rig.declare_group(
             7,
-            vrf_schema::NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous".into(),
-            },
-        ));
+            path,
+            1,
+            [(
+                0,
+                "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
+                0,
+            )],
+        );
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(path));
         let reader = vrf_bitio::BitReader::with_bit_len(&data, 33).unwrap();
@@ -683,9 +701,9 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
-    /// Only the validation and diagnostic main passes turn this off.
+    /// Only the validation and diagnostic passes turn this off.
     /// Both still run every decoder, including overlay error reporting.
-    pub(crate) retain_fields_and_movement: bool,
+    pub(crate) retain_rows: bool,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -702,9 +720,6 @@ pub struct ExportSink<'a> {
     current_actor_guid: u32,
     /// Subobject GUID of the block being walked; `None` for actor blocks.
     current_object_guid: Option<u32>,
-    /// True only when the replay's direct, pre-remap object path is exactly the
-    /// measured component that carries the chained fc=34 ClassNetCache stream.
-    current_is_abilities_and_buffs: bool,
     /// Interned: a block's rows share one allocation of the path ([`intern`]).
     current_group_path: Arc<str>,
     /// The half-finished overlay key hash for [`current_group_path`](Self::current_group_path),
@@ -743,14 +758,13 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
-            retain_fields_and_movement: true,
+            retain_rows: true,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
             current_channel: 0,
             current_actor_guid: 0,
             current_object_guid: None,
-            current_is_abilities_and_buffs: false,
             current_group_path,
             current_group_hash,
             current_group_resolution_source: "unset",
@@ -809,15 +823,31 @@ impl<'a> ExportSink<'a> {
         self.current_group_path = path;
     }
 
+    /// Lend the decoders separately so the sink can emit the borrowed leaves.
+    /// Route-specific early returns still trim outliers and return the scratch.
+    fn with_array_decoders<T>(
+        &mut self,
+        walk: impl FnOnce(&mut Self, &mut ArrayDecoders) -> T,
+    ) -> T {
+        let mut arrays = std::mem::take(&mut self.channel_state.arrays);
+        let result = walk(self, &mut arrays);
+        arrays.outer.trim();
+        arrays.nested.trim();
+        self.channel_state.arrays = arrays;
+        result
+    }
+
     /// Push one field row, stamped with the current block context. Every
     /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns wrong. A stats-only walk
-    /// counts plain fields directly in [`ExportStats::check_plain_field`].
-    fn push_field(&mut self, row: FieldValues) {
+    /// site can get the six block-context columns wrong. Keep decoding and
+    /// accounting outside `build`. Stats-only walks skip just the row's name,
+    /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
+    fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_fields_and_movement {
+        if !self.retain_rows {
             return;
         }
+        let row = build(&mut self.channel_state.names);
         self.records.fields.push(FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,
@@ -899,6 +929,33 @@ mod test_fixtures {
     }
 
     impl Rig {
+        /// Install the group and its (handle, name, checksum) declarations.
+        pub(super) fn declare_group<'a>(
+            &mut self,
+            index: u32,
+            path: impl Into<String>,
+            capacity: u32,
+            fields: impl IntoIterator<Item = (u32, &'a str, u32)>,
+        ) {
+            self.cache
+                .add_export_group(vrf_schema::NetFieldExportGroup::new(
+                    path.into(),
+                    index,
+                    capacity,
+                ))
+                .unwrap();
+            for (handle, name, compatible_checksum) in fields {
+                assert!(self.cache.set_field_on_group(
+                    index,
+                    vrf_schema::NetFieldExport {
+                        handle,
+                        name: name.into(),
+                        compatible_checksum
+                    },
+                ));
+            }
+        }
+
         pub(super) fn sink(&mut self) -> ExportSink<'_> {
             ExportSink::new(
                 &mut self.cache,
@@ -907,6 +964,19 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    /// One RPC parameter with the checksum flag clear and a zero handle terminator.
+    pub(super) fn rpc_parameter(handle: u32, bits: &[bool]) -> (Vec<u8>, u32) {
+        use vrf_testkit::{BitWrite, BitWriter};
+
+        BitWriter::new()
+            .bit(false)
+            .int_packed(handle + 1)
+            .int_packed(bits.len() as u32)
+            .extend_bits(bits)
+            .int_packed(0)
+            .finish()
     }
 
     pub(super) fn actor_block(has_rep_layout: bool) -> ContentBlockHeader {

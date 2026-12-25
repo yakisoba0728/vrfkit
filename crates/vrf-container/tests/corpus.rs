@@ -5,6 +5,8 @@
 //! corpus, and `VRFKIT_REQUIRE_CORPUS` turns the skip when it is absent into a
 //! failure.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 use vrf_container::{

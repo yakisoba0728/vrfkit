@@ -336,6 +336,35 @@ fn chunk_iter_multiple_chunks() {
 }
 
 #[test]
+fn stream_headers_check_the_extent_and_stop_before_the_payload() {
+    let bytes = chunk(17, &[42, 43]);
+    for remaining in 0..=bytes.len() {
+        // Extra physical bytes must not let a short logical extent through.
+        let mut input = bytes.as_slice();
+        let result = read_chunk_header(&mut input, remaining as u64);
+        let expected = ChunkIterator::new(&bytes[..remaining], 0).next_chunk();
+        match (result, expected) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b.map(|c| (c.chunk_type, c.size_in_bytes as usize))),
+            (Err(ContainerReadError::Container(a)), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string());
+            }
+            pair => panic!("remaining {remaining}: {pair:?}"),
+        }
+        assert_eq!(input, &bytes[if remaining < 8 { 0 } else { 8 }..]);
+    }
+    // Payload extents can exceed usize on 32-bit readers. Real I/O errors
+    // must stay distinguishable from a short declared extent.
+    assert_eq!(
+        read_chunk_header(&mut &bytes[..], u64::MAX).unwrap(),
+        Some((ChunkType::Unknown(17), 2))
+    );
+    assert!(matches!(
+        read_chunk_header(&mut &bytes[..7], 8),
+        Err(ContainerReadError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+}
+
+#[test]
 fn chunk_iter_truncated_header_rejected() {
     let data = [0u8; 6];
     let mut iter = ChunkIterator::new(&data, 0);
@@ -378,8 +407,7 @@ fn chunk_iter_negative_size_rejected() {
 
 #[test]
 fn preamble_valid_file() {
-    let mut data = replay_info(&Info::default());
-    data.extend_from_slice(&chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     let after_header = data.len();
     data.extend_from_slice(&chunk(1, &[0xDE; 16]));
 
@@ -494,8 +522,33 @@ fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
             let mut input = payload.as_slice();
             let actual = read_replay_data(&mut input, cut, compressed, encrypted);
             assert_eq!(input, &payload[cut..]);
+            let mut input = payload.as_slice();
+            let mut out = vec![0xaa; 9];
+            let reused = read_replay_data_into(&mut input, cut, compressed, encrypted, &mut out);
+            assert_eq!(input, &payload[cut..]);
+            if reused.is_err() {
+                assert!(out.is_empty());
+            }
+            let reused = reused.map(|unread| (out, unread));
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{reused:?}"),
+                "boundary {cut}"
+            );
             let expected =
                 decompress_replay_data_with_trailing(&payload[..cut], compressed, encrypted);
+            let mut plain = vec![0xaa; 9];
+            let reused_plain =
+                decompress_replay_data_into(&payload[..cut], compressed, encrypted, &mut plain);
+            if reused_plain.is_err() {
+                assert!(plain.is_empty());
+            }
+            let reused_plain = reused_plain.map(|unread| (plain, unread));
+            assert_eq!(
+                format!("{expected:?}"),
+                format!("{reused_plain:?}"),
+                "boundary {cut}"
+            );
             match (actual, expected) {
                 (Ok(a), Ok(b)) => assert_eq!(a, b),
                 (Err(ContainerReadError::Container(a)), Err(b)) => {
@@ -504,6 +557,41 @@ fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
                 results => panic!("boundary {cut}: {results:?}"),
             }
         }
+    }
+}
+
+#[test]
+fn replay_data_into_reuses_capacity_and_clears_on_a_short_body_or_tail() {
+    let payload = replay_data(3, 3, &[7, 8, 9, 10]);
+    let mut out = Vec::with_capacity(1024);
+    let ptr = out.as_ptr();
+    for missing in [1, 2] {
+        let unread =
+            read_replay_data_into(&payload[..], payload.len(), false, false, &mut out).unwrap();
+        assert_eq!(unread, 1);
+        assert_eq!(out, [7, 8, 9]);
+        assert_eq!(out.as_ptr(), ptr);
+        let short = &payload[..payload.len() - missing];
+        let result = read_replay_data_into(short, payload.len(), false, false, &mut out);
+        assert!(matches!(result, Err(ContainerReadError::Io(e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(out.is_empty());
+    }
+}
+
+#[cfg(feature = "oodle")]
+#[test]
+fn replay_data_into_reuses_the_compressed_output_across_chunks() {
+    let mut out = vec![0xff; 1024];
+    let ptr = out.as_ptr();
+    for bytes in [&[3, 5, 8][..], &[1, 2, 3, 4, 5], &[7]] {
+        let archive = archive_with_unread_input(bytes, 2);
+        let payload = replay_data(archive.len() as i32, bytes.len() as i32, &archive);
+        let unread =
+            read_replay_data_into(&payload[..], payload.len(), true, false, &mut out).unwrap();
+        assert_eq!(unread, 2);
+        assert_eq!(out, bytes);
+        assert_eq!(out.as_ptr(), ptr);
     }
 }
 
@@ -1226,6 +1314,37 @@ mod event_chunks {
                 reference(&inputs),
                 "{case}: layout is the old composition"
             );
+        }
+    }
+
+    #[test]
+    fn known_event_utf16_name_requires_its_terminator_only_in_strict() {
+        let name = "EReplayEventGroup::RoundStart";
+        for (terminated, layout, strict) in [
+            (true, Ok(2), Ok(2)),
+            (false, Ok(2), Err(EventValidationError::Layout)),
+        ] {
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            if terminated {
+                units.push(0);
+            }
+            let mut payload = Vec::new();
+            add_u32(&mut payload, 2);
+            add_u32(&mut payload, 0);
+            add_i32(&mut payload, -(units.len() as i32));
+            for unit in units {
+                add_u16(&mut payload, unit);
+            }
+            add_f32(&mut payload, 1.5);
+            let inputs = EventValidationInputs {
+                group: "roundStarted".into(),
+                time1: 1500,
+                size: payload.len() as i32,
+                trailing: 0,
+                payload,
+            };
+            assert_eq!(validate(&inputs, EventValidation::Layout), layout);
+            assert_eq!(validate(&inputs, EventValidation::Strict), strict);
         }
     }
 

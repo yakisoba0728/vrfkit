@@ -45,56 +45,81 @@ impl Container {
         entry: usize,
         limit: u64,
     ) -> Result<Vec<u8>> {
+        self.read_prefix(ucas, entry, Some(limit))
+    }
+
+    /// Read up to the size the package declares, even when the first eight
+    /// bytes of its summary span several blocks.
+    pub fn read_package_header(
+        &self,
+        ucas: &mut (impl Read + Seek),
+        entry: usize,
+    ) -> Result<Vec<u8>> {
+        self.read_prefix(ucas, entry, None)
+    }
+
+    /// A fixed prefix, or the package header when its size is not known yet.
+    /// Resolve the size while assembling the prefix so each block is decoded
+    /// once. Only reserve space for bytes that have actually been decoded.
+    fn read_prefix(
+        &self,
+        ucas: &mut (impl Read + Seek),
+        entry: usize,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let Some(chunk) = self.toc.chunks.get(entry) else {
             return fail(format!("{}: chunk {entry} out of range", self.name));
         };
-        let want = chunk.length.min(limit);
-        if want == 0 {
+        let size = limit.unwrap_or(chunk.length).min(chunk.length);
+        if size == 0 {
             return Ok(Vec::new());
         }
-        let block_size = u64::from(self.toc.block_size);
-        let first = chunk.offset / block_size;
-        let last = (chunk.offset + want - 1) / block_size;
-        // Grown a block at a time, each reservation checked: `chunk.length` and
-        // the block count come from the TOC, so sizing the buffer from them up
-        // front would let a corrupt entry abort the process.
+        let stride = u64::from(self.toc.block_size);
+        let start = chunk.offset % stride;
+        let mut end = start + size;
+        let mut index = chunk.offset / stride;
         let mut out = Vec::new();
-        for index in first..=last {
+        while (out.len() as u64) < end {
+            let before = out.len() as u64;
             let block = self.read_block(ucas, index as usize)?;
-            // Intermediate blocks must exactly fill their virtual stride; the
-            // last touched block only needs to reach the requested prefix end.
-            let required =
-                usize::try_from((chunk.offset + want - index * block_size).min(block_size))
-                    .map_err(|_| {
-                        Error(format!("{}: block span exceeds address space", self.name))
-                    })?;
-            if block.len() < required || (index < last && block.len() > required) {
+            let decoded = block.len() as u64;
+            if out.is_empty() {
+                out = block;
+            } else {
+                out.try_reserve(block.len()).map_err(|_| {
+                    Error(format!(
+                        "{}: cannot reserve {decoded} bytes for block {index}",
+                        self.name
+                    ))
+                })?;
+                out.extend_from_slice(&block);
+            }
+
+            // Only bytes inside the chunk's virtual stride can contribute
+            // to the summary. A block must never supply a neighbor's bytes.
+            let through = before + decoded.min(stride);
+            if limit.is_none() && before < start + 8 && through.min(end) >= start + 8 {
+                let header_size =
+                    u64::from(crate::zen::declared_header_size(&out[start as usize..])?);
+                if header_size > chunk.length {
+                    return fail(format!(
+                        "header size {header_size} exceeds the {}-byte chunk",
+                        chunk.length
+                    ));
+                }
+                end = start + header_size;
+            }
+            if through < end && decoded != stride {
+                let required = stride.min(end - before);
                 return fail(format!(
-                    "{}: block {index} needs {required} virtual bytes, decoded {}",
-                    self.name,
-                    block.len()
+                    "{}: block {index} needs {required} virtual bytes, decoded {decoded}",
+                    self.name
                 ));
             }
-            out.try_reserve(block.len()).map_err(|_| {
-                Error(format!(
-                    "{}: cannot reserve {} bytes for block {index}",
-                    self.name,
-                    block.len()
-                ))
-            })?;
-            out.extend_from_slice(&block);
+            index += 1;
         }
-        let start = (chunk.offset - first * block_size) as usize;
-        let end = start + want as usize;
-        if end > out.len() {
-            return fail(format!(
-                "{}: chunk {entry} needs {end} bytes of its blocks, they hold {}",
-                self.name,
-                out.len()
-            ));
-        }
-        out.truncate(end);
-        out.drain(..start);
+        out.truncate(end as usize);
+        out.drain(..start as usize);
         Ok(out)
     }
 

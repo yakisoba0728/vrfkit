@@ -1283,8 +1283,12 @@ The three 0.9.0 property arrays are tabled under
 [Structured-array routes](#structured-array-routes).
 
 A reference of 0 is a null reference; a null `value_i64` means nothing was
-decoded. Checkpoint rows also join on `checkpoint_index`. A malformed window
-stays raw and moves `array_leaf_decode_errors`. `TransitionContext`
+decoded. Checkpoint rows also join on `checkpoint_index`. A malformed array
+keeps its raw parent. Framing and preflight failures increment the array error
+counter (`array.errors`). A rejected leaf or a duplicate in an otherwise clean
+structured walk increments the leaf decode error counter
+(`array_leaf_decode_errors`). A repeated index in a single-object preflight
+counts as an array error. `TransitionContext`
 (`EquippableStateMachineComponent`) is a packed NetGUID in `value_i64` too, and
 all its checkpoint observations are 0.
 

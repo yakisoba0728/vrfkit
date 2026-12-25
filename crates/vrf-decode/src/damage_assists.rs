@@ -6,6 +6,7 @@
 //! structural parse alone cannot identify which role a null reference has.
 //! The caller resolves NetGUIDs and tag indices within the source population.
 
+use crate::wire::{is_zero_padded, read_minimal_packed};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -114,9 +115,8 @@ fn packed_field(r: &mut BitReader<'_>, handle: u8) -> Result<u32, Error> {
     expect(r, handle + 1)?;
     let width = small(r)?;
     let mut leaf = r.sub_reader(width.into())?;
-    let value = leaf.read_int_packed()?;
-    let groups = (32 - value.leading_zeros()).max(1).div_ceil(7);
-    if !leaf.at_end() || u32::from(width) != 8 * groups {
+    let value = read_minimal_packed(&mut leaf)?.ok_or(Error::Window)?;
+    if !leaf.at_end() {
         return Err(Error::Window);
     }
     Ok(value)
@@ -132,9 +132,7 @@ pub fn decode(
     route: Route,
 ) -> Result<Vec<Assist>, Error> {
     let (parent, fields) = layout(branch, route)?;
-    if raw.len() != (bit_count as usize).div_ceil(8)
-        || (bit_count % 8 != 0 && raw[raw.len() - 1] >> (bit_count % 8) != 0)
-    {
+    if !is_zero_padded(raw, bit_count) {
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(raw, bit_count.into())?;

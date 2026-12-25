@@ -33,6 +33,6 @@ impl Table for NetGuidsTable {
         4096
     }
     fn build_batch(rows: &[NetGuidRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), NetGuidRecord::columns(rows.iter()))
+        batch(Self::schema(), NetGuidRecord::columns(rows.iter())?)
     }
 }

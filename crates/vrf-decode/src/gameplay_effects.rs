@@ -10,10 +10,11 @@
 //! one component, not to an actor or an ability. The raw row remains the source
 //! for unsupported variants. There is no partial result on error.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
+use crate::wire::{read_minimal_packed, short_field_width};
 
 #[cfg(test)]
 mod tests;
@@ -132,19 +133,35 @@ pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, E
     if header.num_changed > MAX_COUNT || header.num_deletes > MAX_COUNT {
         return Err(Error::Count);
     }
-    let mut deleted_replication_ids = Vec::new();
-    let mut ids = BTreeSet::new();
+    // Most deltas contain only one or two IDs. Use one set across both
+    // lists, with a bounded linear scan for small deltas and hashing above it.
+    let total = (header.num_changed + header.num_deletes) as usize;
+    let mut small = [0; 8];
+    let mut used = 0;
+    let mut large = (total > small.len()).then(|| HashSet::with_capacity(total));
+    let mut insert = |id| {
+        if let Some(ids) = &mut large {
+            return ids.insert(id);
+        }
+        if small[..used].contains(&id) {
+            return false;
+        }
+        small[used] = id;
+        used += 1;
+        true
+    };
+    let mut deleted_replication_ids = Vec::with_capacity(header.num_deletes as usize);
     for _ in 0..header.num_deletes {
         let id = r.read_i32()?;
-        if !ids.insert(id) {
+        if !insert(id) {
             return Err(Error::DuplicateId);
         }
         deleted_replication_ids.push(id);
     }
-    let mut changed_items = Vec::new();
+    let mut changed_items = Vec::with_capacity(header.num_changed.min(8) as usize);
     for _ in 0..header.num_changed {
         let change = item(&mut r)?;
-        if !ids.insert(change.replication_id) {
+        if !insert(change.replication_id) {
             return Err(Error::DuplicateId);
         }
         changed_items.push(change);
@@ -165,13 +182,7 @@ fn end(r: &BitReader<'_>) -> Result<(), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    let start = r.position();
-    let value = r.read_int_packed()?;
-    let bytes = (32 - value.leading_zeros()).max(1).div_ceil(7);
-    if r.position() - start != u64::from(bytes) * 8 {
-        return Err(Error::Packed);
-    }
-    Ok(value)
+    read_minimal_packed(r)?.ok_or(Error::Packed)
 }
 
 fn expect(r: &mut BitReader<'_>, expected: u32) -> Result<(), Error> {
@@ -187,8 +198,12 @@ fn field<T>(
     handle: u32,
     read: impl FnOnce(&mut BitReader<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    expect(r, handle + 1)?;
-    let width = packed(r)?;
+    let width = if let Some(width) = short_field_width(r, handle) {
+        width
+    } else {
+        expect(r, handle + 1)?;
+        packed(r)?
+    };
     let mut value = r.sub_reader(width.into())?;
     let result = read(&mut value)?;
     end(&value)?;
@@ -205,7 +220,7 @@ fn array<T>(
     if count > MAX_COUNT {
         return Err(Error::Count);
     }
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(count.min(16) as usize);
     for index in 0..count {
         expect(r, index + 1)?;
         items.push(read(r)?);

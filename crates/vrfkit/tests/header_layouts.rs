@@ -6,6 +6,8 @@
 //! be placed in one family here, so a new build is a conscious choice, and
 //! each family must parse its own shape and refuse the other.
 
+#![forbid(unsafe_code)]
+
 use vrf_container::parse_preamble;
 use vrf_testkit::{Info, chunk, header_payload_for_branch, replay_info};
 

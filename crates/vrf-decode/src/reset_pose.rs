@@ -6,6 +6,7 @@
 //! declarations and the reciprocal actors. A failed window rejects the whole
 //! reset instead of substituting a plausible pose.
 
+use crate::wire::read_minimal_packed;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -81,9 +82,8 @@ fn character(window: (&[u8], u32)) -> Result<u32, Error> {
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(raw, u64::from(bits))?;
-    let guid = r.read_int_packed()?;
-    let digits = (32 - guid.leading_zeros()).div_ceil(7).max(1);
-    if !r.at_end() || bits != digits * 8 {
+    let guid = read_minimal_packed(&mut r)?.ok_or(Error::Window)?;
+    if !r.at_end() {
         return Err(Error::Window);
     }
     if guid == 0 || guid & 1 != 0 {

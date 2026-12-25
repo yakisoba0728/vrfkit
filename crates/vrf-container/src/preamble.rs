@@ -1,7 +1,7 @@
 //! The replay info and the first (Header) chunk: a caller needs both before one
 //! packet, for the compression flag, the build and the DemoFrame sections.
 
-use crate::chunk::{ChunkIterator, ChunkType};
+use crate::chunk::{ChunkIterator, ChunkType, read_chunk_header};
 use crate::error::ContainerError;
 use crate::header::{self, ReplayHeader};
 use crate::info::{self, ReplayInfo};
@@ -34,23 +34,21 @@ pub fn parse_preamble(data: &[u8]) -> Result<Preamble, ContainerError> {
         .next_chunk()?
         .ok_or(ContainerError::MissingHeaderChunk)?;
 
-    match chunk.chunk_type {
-        ChunkType::Header => {
-            let payload =
-                &data[chunk.data_offset..chunk.data_offset + chunk.size_in_bytes as usize];
-            let replay_header = header::parse_replay_header(payload)?;
-            Ok(Preamble {
-                info: replay_info,
-                header: replay_header,
-                remaining_offset: iter.position(),
-            })
-        }
+    require_header(chunk.chunk_type)?;
+    let payload = &data[chunk.data_offset..iter.position()];
+    Ok(Preamble {
+        info: replay_info,
+        header: header::parse_replay_header(payload)?,
+        remaining_offset: iter.position(),
+    })
+}
+
+// Check kind only after validating the complete declared extent.
+fn require_header(chunk_type: ChunkType) -> Result<(), ContainerError> {
+    match chunk_type {
+        ChunkType::Header => Ok(()),
         ChunkType::ReplayData => Err(ContainerError::DataBeforeHeader),
-        ChunkType::Checkpoint | ChunkType::Event | ChunkType::Unknown(_) => {
-            Err(ContainerError::ChunkBeforeHeader {
-                chunk_type: chunk.chunk_type,
-            })
-        }
+        _ => Err(ContainerError::ChunkBeforeHeader { chunk_type }),
     }
 }
 
@@ -88,43 +86,13 @@ pub fn read_preamble<R: Read + Seek>(reader: &mut R) -> Result<Preamble, Preambl
 
     reader.seek(SeekFrom::Start(info_end as u64))?;
     let available = file_len.saturating_sub(info_end as u64);
-    if available == 0 {
-        return Err(ContainerError::MissingHeaderChunk.into());
-    }
-    if available < 8 {
-        return Err(ContainerError::Truncated {
-            context: "chunk header",
-            needed: 8,
-            available: available as usize,
-        }
-        .into());
-    }
-    let mut wire = [0; 8];
-    reader.read_exact(&mut wire)?;
-    let kind = ChunkType::from_raw(u32::from_le_bytes(wire[..4].try_into().unwrap()));
-    let size = i32::from_le_bytes(wire[4..].try_into().unwrap());
-    if size < 0 {
-        return Err(ContainerError::InvalidChunkSize { size }.into());
-    }
-    let available = available - 8;
-    if size as u64 > available {
-        return Err(ContainerError::Truncated {
-            context: "chunk payload",
-            needed: size as usize,
-            available: available as usize,
-        }
-        .into());
-    }
-    // ChunkIterator verifies the range before rejecting a pre-header kind.
-    match kind {
-        ChunkType::Header => {}
-        ChunkType::ReplayData => return Err(ContainerError::DataBeforeHeader.into()),
-        _ => return Err(ContainerError::ChunkBeforeHeader { chunk_type: kind }.into()),
-    }
+    let (kind, size) =
+        read_chunk_header(reader, available)?.ok_or(ContainerError::MissingHeaderChunk)?;
+    require_header(kind)?;
     if size as u64 > MAX_HEADER_CHUNK_BYTES {
         return Err(ContainerError::CountOverflow {
             field: "header chunk bytes",
-            count: size,
+            count: size as i32,
             max: MAX_HEADER_CHUNK_BYTES as i32,
         }
         .into());
@@ -136,10 +104,10 @@ pub fn read_preamble<R: Read + Seek>(reader: &mut R) -> Result<Preamble, Preambl
         .by_ref()
         .take(size as u64)
         .read_to_end(&mut payload)?;
-    if payload.len() != size as usize {
+    if payload.len() != size {
         return Err(ContainerError::Truncated {
             context: "header chunk payload",
-            needed: size as usize,
+            needed: size,
             available: payload.len(),
         }
         .into());
@@ -147,7 +115,7 @@ pub fn read_preamble<R: Read + Seek>(reader: &mut R) -> Result<Preamble, Preambl
     let header = header::parse_replay_header(&payload)?;
     let remaining_offset = info_end
         .checked_add(8)
-        .and_then(|at| at.checked_add(size as usize))
+        .and_then(|at| at.checked_add(size))
         .ok_or_else(|| std::io::Error::other("preamble offset exceeds the addressable range"))?;
     Ok(Preamble {
         info,

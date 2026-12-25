@@ -270,7 +270,11 @@ fn walk<const DETAIL: bool>(
 
     while !reader.at_end() {
         meta.frame_index = frame_count;
-        frame_count += 1;
+        frame_count = frame_count
+            .checked_add(1)
+            .ok_or(FrameError::CountOverflow {
+                counter: "frame count",
+            })?;
         if DETAIL {
             meta.current_level_index = reader.read_i32()?;
         } else {
@@ -355,17 +359,22 @@ fn walk<const DETAIL: bool>(
             let packet_data = &data[byte_offset..byte_offset + packet_size_usize];
             reader.skip_bits(bit_count)?;
 
+            let index = packet_index;
+            packet_index = packet_index
+                .checked_add(1)
+                .ok_or(FrameError::CountOverflow {
+                    counter: "packet count",
+                })?;
             on_packet(
                 DemoPacket {
                     time_ms,
-                    packet_index,
+                    packet_index: index,
                     data: packet_data,
                 },
                 &meta,
                 seen_level_index,
                 cache,
             );
-            packet_index += 1;
         }
     }
 

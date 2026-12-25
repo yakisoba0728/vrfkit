@@ -1,5 +1,7 @@
 //! Count optional current body relations without printing player identifiers.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use vrfkit::gameplay::{

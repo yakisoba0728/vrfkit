@@ -1,5 +1,7 @@
 //! Opt-in snapshot contracts through real container, schema and packet paths.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;
@@ -13,31 +15,6 @@ use vrfkit::{
 
 fn options() -> ReadOptions {
     ReadOptions::default().with_checkpoints(true)
-}
-
-fn preamble() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
-fn unresolved_packet() -> Vec<u8> {
-    let mut payload = BitWriter::new();
-    payload
-        .int_packed(3)
-        .extend_bits(&[false, true])
-        .int_packed(7)
-        .extend_bits(&[false; 7]);
-    let mut bits = BitWriter::new();
-    bits.extend_bits(&[true, true, false, false, true])
-        .int_packed(2)
-        .extend_bits(&[false, false, false, false])
-        .bit(true)
-        .int_packed(1)
-        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-        .extend_bits(&payload)
-        .bit(true);
-    pack(&bits)
 }
 
 /// Two GUIDs (literal and indexed), one sparse two-slot declaration, frames.
@@ -74,7 +51,7 @@ fn snapshot(path: &str, frames: &[u8]) -> Vec<u8> {
 }
 
 fn input_with_checkpoint(plain: &[u8]) -> Vec<u8> {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(chunk(2, &checkpoint(0, plain, 0)));
     data
 }
@@ -110,7 +87,7 @@ fn legacy_and_default_options_skip_even_malformed_snapshots() {
 #[test]
 fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
     let packet = unresolved_packet();
-    let mut data = preamble();
+    let mut data = replay_preamble();
     let frames = frame(9.0, &[], 0, &[&packet]);
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     for (path, time) in [("SnapshotA", 3.0), ("SnapshotB", 1.0)] {
@@ -193,6 +170,17 @@ fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
             Ok::<(), Infallible>(())
         })
         .unwrap();
+    // Two unresolved samples must survive even though the wire ID repeats.
+    let report = check_diagnostic_counts(&data, result.checkpoints);
+    assert_eq!(json_u64(&report, "guid_entries"), 4);
+    assert_eq!(json_u64(&report, "group_records"), 2);
+    assert_eq!(json_u64(&report, "exported_fields"), 2);
+    let (_, failures) = report.split_once("\"checkpoint\": ").unwrap();
+    assert_eq!(json_u64(failures, "total_failures"), 2);
+    assert_eq!(json_u64(failures, "preserved_unresolved"), 2);
+    assert_eq!(json_u64(failures, "real_loss"), 0);
+    assert!(failures.contains("\"reconciled\": true"));
+    assert_eq!(failures.matches("\"payload_hex\": \"61\"").count(), 2);
     drop(data); // clones survive borrowed input and per-packet buffer reuse
     assert_eq!(
         order,
@@ -283,7 +271,7 @@ fn empty_snapshot_and_empty_frame_each_complete_without_record_callbacks() {
 #[test]
 fn file_input_callbacks_equal_slice_with_reused_payload_and_record_buffers() {
     let packet = unresolved_packet();
-    let mut data = preamble();
+    let mut data = replay_preamble();
     for (index, name) in [(0, "LongSnapshotName"), (1, "X"), (2, "AnotherSnapshot")] {
         data.extend(chunk(
             2,
@@ -321,7 +309,7 @@ fn file_input_callbacks_equal_slice_with_reused_payload_and_record_buffers() {
 fn checkpoint_and_main_partials_finish_in_their_own_namespaces() {
     let packet = unfinished_partial_packet();
     let frames = frame(1.0, &[], 0, &[&packet]);
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     for index in 0..2 {
         data.extend(chunk(2, &checkpoint(index, &checkpoint_tables(&frames), 0)));
@@ -368,7 +356,7 @@ fn first_structural_failure_follows_file_order_even_with_main_prefetch() {
     let dir = scratch("reader-checkpoints", "error-order");
     let path = dir.join("input.vrf");
     for checkpoint_first in [true, false] {
-        let mut data = preamble();
+        let mut data = replay_preamble();
         for bytes in if checkpoint_first {
             [&bad_checkpoint, &bad_main]
         } else {
@@ -406,7 +394,7 @@ fn prefetch_decompression_failure_matches_the_slice_path() {
     add_i32(&mut body, 8); // SizeInBytes: longer than the one byte present
     add_i32(&mut body, 8); // MemorySizeInBytes
     body.push(0xff);
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(chunk(1, &body));
     let dir = scratch("reader-checkpoints", "prefetch-decompress");
     let path = dir.join("input.vrf");
@@ -434,19 +422,30 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
     let packet = unresolved_packet();
     let mut frames = frame(1.0, &[], 0, &[&packet]);
     frames.push(0xff);
-    let mut unparsed = preamble();
+    let mut unparsed = replay_preamble();
     unparsed.extend(chunk(2, &[1, 0]));
-    let mut main = preamble();
+    let mut main = replay_preamble();
     main.extend(chunk(1, &replay_data(&frames, frames.len())));
     let dir = scratch("reader-checkpoints", "snapshot-identity");
     let path = dir.join("input.vrf");
-    for (data, id, prefix) in [
+    let mut short_archive = checkpoint(7, &[1, 2, 3], 0);
+    short_archive.pop();
+    let mut later = input_with_checkpoint(&checkpoint_tables(&[]));
+    later.extend(chunk(2, &short_archive));
+    for (data, index, id, prefix) in [
         (
             input_with_checkpoint(&checkpoint_tables(&frames)),
+            0,
             Some("checkpoint0"),
             "checkpoint checkpoint0: frame error:",
         ),
-        (unparsed, None, "checkpoint #0: container error:"),
+        (unparsed, 0, None, "checkpoint #0: container error:"),
+        (
+            later,
+            1,
+            Some("checkpoint7"),
+            "checkpoint checkpoint7: container error: checkpoint archive:",
+        ),
     ] {
         std::fs::write(&path, &data).unwrap();
         let memory = ReplayReader
@@ -465,12 +464,22 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
         else {
             panic!("snapshot failure lost its identity: {memory:?}");
         };
-        assert_eq!(checkpoint_index, 0);
+        assert_eq!(checkpoint_index, index);
         assert_eq!(checkpoint_id.as_deref(), id);
         assert!(
             matches!(
-                (id, &*error),
-                (Some(_), ReplayError::Frame(_)) | (None, ReplayError::Container(_))
+                (index, id, &*error),
+                (0, Some(_), ReplayError::Frame(_))
+                    | (0, None, ReplayError::Container(_))
+                    | (
+                        1,
+                        Some(_),
+                        ReplayError::Container(vrf_container::ContainerError::Truncated {
+                            context: "checkpoint archive",
+                            needed: 3,
+                            available: 2,
+                        })
+                    )
             ),
             "{error:?}"
         );

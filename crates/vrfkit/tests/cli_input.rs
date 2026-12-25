@@ -1,17 +1,13 @@
 //! File-backed CLI passes must preserve rows, stream separation and publication.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 
 use common::*;
-
-fn preamble() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
 
 fn main_chunk() -> Vec<u8> {
     let frames = frame(1.0, &[], 0, &[]);
@@ -23,7 +19,7 @@ fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     let dir = scratch("cli-input", "validate-sparse");
     let path = dir.join("replay.vrf");
     let mut file = fs::File::create(&path).unwrap();
-    file.write_all(&preamble()).unwrap();
+    file.write_all(&replay_preamble()).unwrap();
     file.write_all(&main_chunk()).unwrap();
     for kind in [2_u32, 99] {
         file.write_all(&kind.to_le_bytes()).unwrap();
@@ -39,7 +35,6 @@ fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     assert_eq!(line_value(&run.stdout, "ReplayData frames:"), "2");
     assert_eq!(line_value(&run.stdout, "Unknown chunks:"), "1");
     assert!(run.stdout.contains("1 Checkpoint"), "{}", run.stdout);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -48,7 +43,7 @@ fn validate_rejects_a_late_invalid_skipped_payload() {
     let path = dir.join("replay.vrf");
     for kind in [0, 2, 99] {
         for size in [-1, 64] {
-            let mut data = preamble();
+            let mut data = replay_preamble();
             data.extend(main_chunk());
             add_u32(&mut data, kind);
             add_i32(&mut data, size);
@@ -63,7 +58,6 @@ fn validate_rejects_a_late_invalid_skipped_payload() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -72,21 +66,14 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
     let dir = scratch("cli-input", "export-sparse");
     let compact = dir.join("compact.vrf");
     let padded = dir.join("padded.vrf");
-    let mut data = preamble();
+    let mut data = replay_preamble();
     let snapshot = checkpoint_tables(&frame(2.0, &[], 0, &[&unfinished_partial_packet()]));
     for index in 0..2 {
         data.extend(main_chunk());
         data.extend(chunk(2, &checkpoint(index, &snapshot, 0)));
     }
     fs::write(&compact, &data).unwrap();
-    let mut file = fs::File::create(&padded).unwrap();
-    file.write_all(&data).unwrap();
-    file.write_all(&99_u32.to_le_bytes()).unwrap();
-    file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
-        .unwrap();
-    file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
-    file.write_all(&chunk(0, &header_payload())).unwrap();
-    drop(file);
+    write_padded_replay(&padded, &data);
 
     let mut outputs = Vec::new();
     for (index, path) in [&compact, &padded].into_iter().enumerate() {
@@ -127,7 +114,6 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
         outputs[0], outputs[1],
         "input padding cannot change any table"
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -136,7 +122,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
     let dir = scratch("cli-input", "export-rollback");
     let path = dir.join("replay.vrf");
     let out = dir.join("out");
-    fs::write(&path, preamble()).unwrap();
+    fs::write(&path, replay_preamble()).unwrap();
     let first = vrfkit(&["export", path_arg(&path), "--out", path_arg(&out)]);
     assert_eq!(first.code, Some(0), "{}", first.stderr);
     let before: Vec<_> = fs::read_dir(&out)
@@ -148,7 +134,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
         .collect();
 
     let snapshot = checkpoint_tables(&frame(2.0, &[], 0, &[]));
-    let mut prefix = preamble();
+    let mut prefix = replay_preamble();
     prefix.extend(main_chunk());
     prefix.extend(chunk(2, &checkpoint(0, &snapshot, 0)));
     let mut bad_header = Vec::new();
@@ -177,7 +163,6 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
         );
         assert_eq!(fs::read(&path).unwrap(), data);
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -194,7 +179,7 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
         let out = dir.join(name.replace('.', "-"));
         fs::create_dir(&out).unwrap();
         let source = out.join(name);
-        let data = preamble();
+        let data = replay_preamble();
         fs::write(&source, &data).unwrap();
         let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
         assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
@@ -215,14 +200,13 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
             let run = vrfkit(&["export", path_arg(input), "--out", path_arg(destination)]);
             assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
             assert!(run.stderr.contains("input replay"), "{}", run.stderr);
-            assert_eq!(fs::read(&source).unwrap(), preamble());
+            assert_eq!(fs::read(&source).unwrap(), replay_preamble());
             assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
         }
         fs::remove_file(input_alias).unwrap();
         fs::remove_file(output_alias).unwrap();
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -234,7 +218,7 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     fs::create_dir(&out).unwrap();
     fs::create_dir(&source_dir).unwrap();
     let source = source_dir.join("fields.parquet");
-    let data = preamble();
+    let data = replay_preamble();
     fs::write(&source, &data).unwrap();
     fs::hard_link(&source, out.join("fields.parquet")).unwrap();
     let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
@@ -247,13 +231,12 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     );
     assert_eq!(fs::read_dir(&out).unwrap().count(), 7);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A replay with one ReplayData chunk and one snapshot, and nothing a streaming
 /// reader would skip.
 fn compact_replay() -> Vec<u8> {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(main_chunk());
     data.extend(chunk(
         2,
@@ -262,16 +245,17 @@ fn compact_replay() -> Vec<u8> {
     data
 }
 
-/// `compact_replay`, then an unknown chunk declaring 128 MiB that is never
-/// written (a sparse hole), then a repeated Header chunk so the declared size
-/// fits the file. Whole-file input would hold all of it in memory.
-fn write_padded_replay(path: &std::path::Path) {
+/// The supplied replay, then an unknown chunk declaring 128 MiB that is never
+/// written (a sparse hole), an empty unknown chunk, then a repeated Header.
+/// Whole-file input would hold all of it in memory.
+fn write_padded_replay(path: &std::path::Path, data: &[u8]) {
     let mut file = fs::File::create(path).unwrap();
-    file.write_all(&compact_replay()).unwrap();
+    file.write_all(data).unwrap();
     file.write_all(&99_u32.to_le_bytes()).unwrap();
     file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
         .unwrap();
     file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
+    file.write_all(&chunk(99, &[])).unwrap();
     file.write_all(&chunk(0, &header_payload())).unwrap();
 }
 
@@ -286,16 +270,16 @@ fn without_lines(text: &str, labels: &[&str]) -> String {
         .join("\n")
 }
 
-/// `inspect` and `diag` read the preamble and chunk headers from the file, and
-/// seek over every payload: a sparse unknown chunk changes only the counts that
-/// describe it, and the reported size is the file's real length.
+/// Both commands skip sparse and empty unknown chunks. Only the counts
+/// describing them and the reported file size change.
 #[test]
 fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     let dir = scratch("cli-input", "inspect-diag-sparse");
     let compact = dir.join("compact.vrf");
     let padded = dir.join("padded.vrf");
-    fs::write(&compact, compact_replay()).unwrap();
-    write_padded_replay(&padded);
+    let data = compact_replay();
+    fs::write(&compact, &data).unwrap();
+    write_padded_replay(&padded, &data);
     let compact_len = fs::metadata(&compact).unwrap().len();
     let padded_len = fs::metadata(&padded).unwrap().len();
     assert!(padded_len > 128 * 1024 * 1024);
@@ -306,7 +290,7 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     );
     for (run, len, unknown, header) in [
         (&control, compact_len, "0 chunks", "0 chunks"),
-        (&run, padded_len, "1 chunks", "1 chunks"),
+        (&run, padded_len, "2 chunks", "1 chunks"),
     ] {
         assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
         assert_eq!(
@@ -325,7 +309,7 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     );
 
     let mut reports = Vec::new();
-    for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 1)] {
+    for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 2)] {
         let json_path = dir.join("diag.json");
         let run = vrfkit(&["diag", path_arg(path), "--json", path_arg(&json_path)]);
         assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
@@ -343,7 +327,6 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
         without_lines(&reports[1], &described),
         "padding changes only the fields that describe it"
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A malformed chunk header after the preamble ends `inspect` and `diag` with
@@ -370,7 +353,7 @@ fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
             "container error: chunk payload: needed 64 bytes, only 0 available",
         ),
     ] {
-        let mut data = preamble();
+        let mut data = replay_preamble();
         data.extend(main_chunk());
         data.extend(suffix);
         fs::write(&path, &data).unwrap();
@@ -398,7 +381,6 @@ fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
         );
         assert!(vrfkit(&["diag", path_arg(&path)]).stdout.is_empty());
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A snapshot failure in `diag` carries the snapshot's zero-based position
@@ -416,9 +398,22 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     let mut bad_tables = checkpoint_tables(&empty_frame);
     bad_tables[..4].copy_from_slice(&u32::MAX.to_le_bytes());
 
+    let mut id_only = Vec::new();
+    add_fstring(&mut id_only, "id-on-wire");
+    let mut short_archive = checkpoint(1, &[1, 2, 3], 0);
+    short_archive.pop();
     for (second, prefix) in [
         // The chunk ends before its own id was read: the position stands in.
         (chunk(2, &[1, 0]), "checkpoint #1: container error: "),
+        // Once read, the id survives every later failure, even in the header.
+        (
+            chunk(2, &id_only),
+            "checkpoint id-on-wire: container error: checkpoint group:",
+        ),
+        (
+            chunk(2, &short_archive),
+            "checkpoint checkpoint1: container error: checkpoint archive:",
+        ),
         // A frame error inside the snapshot, not the main stream.
         (
             chunk(
@@ -433,7 +428,7 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             "checkpoint checkpoint1: checkpoint tables ended at ",
         ),
     ] {
-        let mut data = preamble();
+        let mut data = replay_preamble();
         data.extend(main_chunk());
         data.extend(&good);
         data.extend(second);
@@ -477,7 +472,6 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The same command line spelled with the file first, last, behind `--`, and
@@ -596,5 +590,4 @@ fn export_accepts_the_file_and_options_in_any_order() {
     );
     let run = vrfkit(&["export", "--out", path_arg(&out_e), "--", &dashed]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    fs::remove_dir_all(dir).unwrap();
 }

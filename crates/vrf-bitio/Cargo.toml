@@ -10,5 +10,5 @@ description = "LSB-first bit reader and Unreal Engine wire-format primitives for
 [features]
 default = ["alloc"]
 
-# Only `read_fstring` allocates; see "Features" in src/lib.rs.
+# Only the two string readers allocate. Both validators work without alloc.
 alloc = []

@@ -198,6 +198,34 @@ fn preallocated_groups_use_the_same_budget() {
 }
 
 #[test]
+fn owned_group_merge_overwrites_only_populated_slots() {
+    let field = |handle: u32, name: &str| NetFieldExport {
+        handle,
+        compatible_checksum: handle + 10,
+        name: name.into(),
+    };
+    let mut cache = cache(1, 5);
+    cache.declare_export_group("Same".into(), 1, 3).unwrap();
+    assert!(cache.set_field_on_group(1, field(0, "Old")));
+    assert!(cache.set_field_on_group(1, field(1, "Kept")));
+    let mut incoming = NetFieldExportGroup::new("Same".into(), 1, 5);
+    assert!(incoming.set_field(field(0, "New")));
+    assert!(incoming.set_field(field(4, "Grown")));
+
+    let mut expected = cache.groups()[0].clone();
+    expected.merge_from(&incoming);
+    assert_eq!(expected.get_field(0), Some(&field(0, "New")));
+    assert_eq!(expected.get_field(1), Some(&field(1, "Kept")));
+    assert_eq!(expected.get_field(4), Some(&field(4, "Grown")));
+    let generation = cache.schema_generation();
+    assert_eq!(cache.add_export_group(incoming), Ok(0));
+    let actual = cache.get_group_by_index(1).unwrap();
+    assert_eq!(actual.fields, expected.fields);
+    assert_eq!(cache.field_slot_count(), 5);
+    assert_eq!(cache.schema_generation(), generation + 1);
+}
+
+#[test]
 fn public_mutable_fields_do_not_leave_stale_budget_accounting() {
     let mut cache = cache(2, 7);
     cache.declare_export_group("A".into(), 1, 2).unwrap();
@@ -229,6 +257,48 @@ fn clear_resets_usage_and_preserves_configured_limits() {
     assert_eq!(cache.limits(), limits);
     cache.declare_export_group("B".into(), 2, 4).unwrap();
     assert_eq!(cache.field_slot_count(), 4);
+}
+
+#[test]
+fn redeclaring_after_lookup_release_reuses_the_original_slots() {
+    let mut cache = cache(1, 4);
+    cache.declare_export_group("Thing".into(), 1, 3).unwrap();
+    let field = NetFieldExport {
+        handle: 2,
+        compatible_checksum: 17,
+        name: "Kept".into(),
+    };
+    assert!(cache.set_field_on_group(1, field.clone()));
+    cache.release_group_lookup_tables();
+    let generation = cache.schema_generation();
+    assert_eq!(cache.declare_export_group("Thing".into(), 1, 4), Ok(0));
+    assert_eq!(cache.schema_generation(), generation + 1);
+    assert_eq!(cache.field_slot_count(), 4);
+    let group = cache.get_group_by_path("Default__Thing").unwrap();
+    assert_eq!(group.get_field(2), Some(&field));
+}
+
+#[test]
+fn released_indexes_return_only_on_successful_registration() {
+    let mut cache = cache(3, 8);
+    cache.declare_export_group("First".into(), 1, 2).unwrap();
+    cache.declare_export_group("Second".into(), 2, 1).unwrap();
+    cache.release_lookup_tables();
+    let generation = cache.schema_generation();
+    let add = |name: &str, index| NetFieldExportGroup::new(name.into(), index, 2);
+    assert!(matches!(
+        cache.add_export_group(add("First", 2)),
+        Err(SchemaError::CrossedExportGroupIdentity { .. })
+    ));
+    assert_eq!(cache.schema_generation(), generation);
+    assert!(cache.get_group_by_index(1).is_none());
+    assert!(cache.get_group_by_path("Second").is_none());
+    assert_eq!(cache.add_export_group(add("Default__First", 3)), Ok(0));
+    assert_eq!(cache.group_count(), 2);
+    assert_eq!(cache.field_slot_count(), 3);
+    assert_eq!(cache.get_group_by_index(2).unwrap().path, "Second");
+    assert_eq!(cache.get_group_by_path("First").unwrap().path_name_index, 3);
+    assert!(cache.get_group_by_index(1).is_none());
 }
 
 #[test]

@@ -92,23 +92,22 @@ pub trait Table {
 /// # Usage
 ///
 /// ```no_run
-/// # use vrf_export::{FieldWriter, FieldRecord, ExportError};
-/// # fn example() -> Result<(), ExportError> {
-/// let file = std::fs::File::create("fields.parquet")?;
-/// let mut writer = FieldWriter::new(file)?;
-/// writer.push(FieldRecord {
-///     time_ms: 1000, packet_id: 42, channel_index: 3,
-///     actor_net_guid: 100, object_net_guid: None,
-///     group_path: "PlayerState".into(),
-///     handle: 7, field_name: Some("Health".into()),
-///     compatible_checksum: Some(2_983_776_962),
-///     bit_count: 32, raw_bits: Some(vec![0x64, 0, 0, 0].into()),
-///     value: vrf_export::record::FieldValue::I64(100),
-/// })?;
-/// writer.finish()?;
-/// # Ok(())
-/// # }
+/// use vrf_export::{ExportError, Table, TableWriter};
+///
+/// fn write_table<T: Table>(
+///     file: std::fs::File,
+///     rows: impl IntoIterator<Item = T::Row>,
+/// ) -> Result<(), ExportError> {
+///     let mut writer = TableWriter::<T, _>::new(file)?;
+///     writer.push_batch(rows)?;
+///     writer.finish()
+/// }
 /// ```
+///
+/// The table type selects the row type and the default writer settings.
+/// For one record at a time, call [`Self::push`] for each row. Check the
+/// result of [`Self::finish`] so a failure writing the footer reaches the
+/// caller.
 pub struct TableWriter<T: Table, W: Write + Send> {
     writer: ArrowWriter<W>,
     buffer: Vec<T::Row>,
@@ -140,7 +139,11 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         }
         let schema = T::schema();
         let props = Self::writer_properties(row_group_size);
-        let writer = ArrowWriter::try_new(sink, schema, Some(props))?;
+        let writer = if align_of::<i64>() < 8 {
+            open_writer_with_aligned_ids(sink, schema, props)
+        } else {
+            ArrowWriter::try_new(sink, schema, Some(props))
+        }?;
         let batch_rows = row_group_size.min(MAX_BUFFERED_ROWS);
         Ok(Self {
             writer,
@@ -181,15 +184,32 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Drain a recyclable row buffer in stream order. An aligned full batch
     /// can be converted in place, without copying rows into another buffer.
-    /// Any pending rows, batch-size mismatch or byte budget takes the same
-    /// path as individual pushes, preserving every row-group boundary.
+    /// Pending rows, a batch-size mismatch or a possible byte-budget cut
+    /// take the same path as individual pushes.
     pub fn push_buffer(&mut self, rows: &mut Vec<T::Row>) -> Result<(), ExportError> {
-        if T::MAX_BUFFERED_BYTES != 0 || !self.buffer.is_empty() || rows.len() != self.batch_rows {
+        if !self.buffer.is_empty() || rows.len() != self.batch_rows {
             return self.push_batch(rows.drain(..));
+        }
+        if T::MAX_BUFFERED_BYTES != 0 {
+            // Swap only if the whole batch fits strictly below the budget.
+            // At equality, trailing empty rows belong to the next group.
+            let mut total = self.pending_bytes;
+            for row in rows.iter() {
+                total = total.saturating_add(T::retained_bytes(row));
+                if total >= T::MAX_BUFFERED_BYTES {
+                    return self.push_batch(rows.drain(..));
+                }
+            }
+            self.pending_bytes = total;
         }
         std::mem::swap(rows, &mut self.buffer);
         let result = self.flush_buffer();
-        std::mem::swap(rows, &mut self.buffer);
+        // On a budgeted table, keep a batch that failed conversion with
+        // its pending byte charge, just as push_batch does. Unbudgeted
+        // tables have always returned such a batch to the caller.
+        if T::MAX_BUFFERED_BYTES == 0 || self.buffer.is_empty() {
+            std::mem::swap(rows, &mut self.buffer);
+        }
         result
     }
 
@@ -282,6 +302,54 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     }
 }
 
+// Flatbuffers 25 uses the target's i64 alignment for Arrow dictionary IDs.
+// On i686 this can put the second ID four bytes off its required eight-byte
+// boundary. Rust on i686 reads its own files, but PyArrow rejects them.
+// The first ID is zero and omitted. Only these four built-in schemas have
+// additional IDs. The dictionary roundtrip test checks the actual footers
+// against parquet::arrow::encode_arrow_schema output recorded on x86_64.
+fn portable_ipc(schema: &Schema) -> Option<&'static str> {
+    use crate::schema::*;
+
+    let messages = [
+        (actors_schema_ref(), include_str!("ipc/actors.b64")),
+        (fields_schema_ref(), include_str!("ipc/fields.b64")),
+        (
+            checkpoint_actors_schema_ref(),
+            include_str!("ipc/checkpoint_actors.b64"),
+        ),
+        (
+            checkpoint_fields_schema_ref(),
+            include_str!("ipc/checkpoint_fields.b64"),
+        ),
+    ];
+    messages.into_iter().find_map(|(known, encoded)| {
+        // Arrow equality ignores dictionary ordering. Keep a custom table's
+        // own metadata if its ordering differs from the built-in schema.
+        (schema == known.as_ref() && schema.contains(&known)).then(|| encoded.trim_end())
+    })
+}
+
+fn open_writer_with_aligned_ids<W: Write + Send>(
+    sink: W,
+    schema: Arc<Schema>,
+    props: WriterProperties,
+) -> parquet::errors::Result<ArrowWriter<W>> {
+    use parquet::arrow::ARROW_SCHEMA_META_KEY;
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use parquet::file::metadata::KeyValue;
+
+    let Some(ipc) = portable_ipc(&schema) else {
+        return ArrowWriter::try_new(sink, schema, Some(props));
+    };
+    let options = ArrowWriterOptions::new()
+        .with_properties(props)
+        .with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(sink, schema, options)?;
+    writer.append_key_value_metadata(KeyValue::new(ARROW_SCHEMA_META_KEY.into(), ipc.to_owned()));
+    Ok(writer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,16 +357,61 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
-    /// The byte budget all four budgeted production tables declare.
+    #[test]
+    fn aligned_footers_only_substitute_exact_builtin_schemas() {
+        use crate::schema::*;
+        use parquet::arrow::{ARROW_SCHEMA_META_KEY, encode_arrow_schema};
+
+        // Exercise the i686 path on every host, including x86_64 CI.
+        fn check(schema: Schema, builtin: bool) {
+            let ipc = portable_ipc(&schema);
+            assert_eq!(ipc.is_some(), builtin);
+            let expected = if builtin && align_of::<i64>() < 8 {
+                ipc.unwrap().to_owned()
+            } else {
+                encode_arrow_schema(&schema)
+            };
+            let props = WriterProperties::builder().build();
+            let writer =
+                open_writer_with_aligned_ids(std::io::sink(), schema.into(), props).unwrap();
+            let footer = writer.close().unwrap();
+            let metadata = footer.file_metadata().key_value_metadata().unwrap();
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(metadata[0].key, ARROW_SCHEMA_META_KEY);
+            assert_eq!(metadata[0].value.as_deref(), Some(expected.as_str()));
+        }
+
+        for schema in [
+            actors_schema(),
+            fields_schema(),
+            checkpoint_actors_schema(),
+            checkpoint_fields_schema(),
+        ] {
+            check(schema.clone(), true);
+            let mut ordered = schema.fields.to_vec();
+            let field = ordered
+                .iter_mut()
+                .find(|f| f.dict_is_ordered().is_some())
+                .unwrap();
+            *field = Arc::new(field.as_ref().clone().with_dict_is_ordered(true));
+            check(Schema::new(ordered), false);
+            check(
+                schema.with_metadata([("custom".into(), "value".into())].into()),
+                false,
+            );
+        }
+    }
+
+    /// The byte budget for partials and checkpoint declarations.
     const BUDGET: usize = 8 * 1024 * 1024;
 
     /// A budgeted table whose retained bytes are its payload length, so a test
     /// can compute the row that crosses the budget. Budget and row-group size
     /// match partials and the three checkpoint declaration tables.
-    struct Payload<const BYTES: usize>;
+    struct Payload<const BYTES: usize, const REJECT: bool = false>;
     type Budgeted = Payload<BUDGET>;
 
-    impl<const BYTES: usize> Table for Payload<BYTES> {
+    impl<const BYTES: usize, const REJECT: bool> Table for Payload<BYTES, REJECT> {
         type Row = Vec<u8>;
         const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
         const DICTIONARY_COLUMNS: &'static [&'static str] = &[];
@@ -317,6 +430,9 @@ mod tests {
         }
 
         fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
+            if REJECT {
+                return Err(ExportError::Usage("rejected test batch".into()));
+            }
             RecordBatch::try_new(
                 Self::schema(),
                 vec![Arc::new(BinaryArray::from_iter_values(
@@ -328,33 +444,71 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_budgeted_batch_stays_with_the_writer_and_its_byte_count() {
+        for aligned in [false, true] {
+            let mut writer =
+                TableWriter::<Payload<5, true>, _>::with_row_group_size(Vec::new(), 4).unwrap();
+            let mut rows = vec![vec![1]; 4];
+            let result = if aligned {
+                writer.push_buffer(&mut rows)
+            } else {
+                writer.push_batch(rows.drain(..))
+            };
+            assert!(matches!(result, Err(ExportError::Usage(_))));
+            assert!(rows.is_empty());
+            assert_eq!(writer.buffered_rows(), 4);
+            assert_eq!(writer.pending_bytes, 4);
+            assert!(matches!(writer.finish(), Err(ExportError::Usage(_))));
+        }
+    }
+
+    #[test]
     fn an_aligned_buffer_is_returned_empty_without_growing_another_row_vector() {
-        let mut writer = TableWriter::<Payload<0>, _>::with_row_group_size(Vec::new(), 4).unwrap();
-        writer.buffer = Vec::new();
-        let mut rows = vec![vec![1], vec![2], vec![3], vec![4]];
-        let allocation = rows.as_ptr();
-        writer.push_buffer(&mut rows).unwrap();
-        assert!(rows.is_empty());
-        assert_eq!(rows.as_ptr(), allocation);
-        assert_eq!(writer.buffered_rows(), 0);
-        assert_eq!(writer.buffer.capacity(), 0);
-        writer.finish().unwrap();
+        fn check<const BYTES: usize>() {
+            let mut writer =
+                TableWriter::<Payload<BYTES>, _>::with_row_group_size(Vec::new(), 4).unwrap();
+            writer.buffer = Vec::new();
+            let mut rows = vec![vec![1], vec![2], vec![3], vec![4]];
+            let allocation = rows.as_ptr();
+            writer.push_buffer(&mut rows).unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(rows.as_ptr(), allocation);
+            assert_eq!(writer.buffered_rows(), 0);
+            assert_eq!(writer.buffer.capacity(), 0);
+            writer.finish().unwrap();
+        }
+
+        check::<0>();
+        check::<5>();
     }
 
     #[test]
     fn mixed_buffers_preserve_row_order_group_cuts_and_bytes() {
-        fn encode<const BYTES: usize>(buffers: bool) -> Vec<u8> {
+        fn encode<const BYTES: usize>(buffers: bool, group: usize) -> Vec<u8> {
             let mut file = Vec::new();
             let mut writer =
-                TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, 4).unwrap();
-            // Aligned batch, pending row before a full batch, then a packet
-            // spanning several cuts. A six-byte row exceeds the small budget.
+                TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, group).unwrap();
+            // A small batch lets the byte budget span several batches.
+            writer.batch_rows = 4;
+            // Reaching the budget closes the group before trailing empty
+            // rows, even inside an aligned batch. Then mix packets crossing
+            // multiple cuts with a six-byte row over the small budget.
             let mut next = 0_u8;
-            for count in [4, 1, 4, 0, 11, 3] {
-                let mut rows: Vec<_> = (next..next + count)
+            let packets = [4, 1, 4, 0, 11, 3].into_iter().map(|count| {
+                let rows = (next..next + count)
                     .map(|i| vec![i; usize::from(i % 6 + 1)])
                     .collect();
                 next += count;
+                rows
+            });
+            let exact = vec![vec![1; 5], Vec::new(), Vec::new(), Vec::new()];
+            let small = vec![vec![1], vec![2], vec![3], vec![4]];
+            // A second aligned batch fits even with four bytes pending.
+            let empty = vec![Vec::new(); 4];
+            for mut rows in [small.clone(), empty, small, exact]
+                .into_iter()
+                .chain(packets)
+            {
                 if buffers {
                     writer.push_buffer(&mut rows).unwrap();
                     assert!(rows.is_empty());
@@ -367,8 +521,10 @@ mod tests {
             writer.finish().unwrap();
             file
         }
-        assert_eq!(encode::<0>(true), encode::<0>(false));
-        assert_eq!(encode::<5>(true), encode::<5>(false));
+        for group in [4, 7, 12] {
+            assert_eq!(encode::<0>(true, group), encode::<0>(false, group));
+            assert_eq!(encode::<5>(true, group), encode::<5>(false, group));
+        }
     }
 
     /// Every row group's row count in file order, after pushing `rows`: only
