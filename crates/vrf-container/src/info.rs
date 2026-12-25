@@ -21,7 +21,9 @@
 use vrf_bitio::BitReader;
 
 use crate::error::ContainerError;
-use crate::io::{read_fstring, read_guid, read_i32, read_i64, read_u32};
+use crate::io::{
+    read_bytes, read_count, read_custom_version, read_fstring, read_i32, read_i64, read_u32,
+};
 use crate::limits::{
     EXPECTED_FILE_VERSION, FILE_MAGIC, LOCAL_REPLAY_GUID, LOCAL_REPLAY_VERSION,
     MAX_CUSTOM_VERSION_COUNT, MAX_ENCRYPTION_KEY_BYTES, MAX_FRIENDLY_NAME_BYTES,
@@ -70,42 +72,7 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
         });
     }
 
-    let custom_version_count = read_i32(&mut reader, "custom version count")?;
-    if !(0..=MAX_CUSTOM_VERSION_COUNT).contains(&custom_version_count) {
-        return Err(ContainerError::CountOverflow {
-            field: "custom version count",
-            count: custom_version_count,
-            max: MAX_CUSTOM_VERSION_COUNT,
-        });
-    }
-
-    let mut found_local_replay = false;
-    let mut seen_guids: Vec<[u32; 4]> = Vec::new();
-    let mut custom_versions = Vec::new();
-
-    for _ in 0..custom_version_count {
-        let guid = read_guid(&mut reader)?;
-        let version = read_i32(&mut reader, "custom version")?;
-
-        if seen_guids.contains(&guid) {
-            return Err(ContainerError::DuplicateCustomVersion);
-        }
-        seen_guids.push(guid);
-        custom_versions.push((guid, version));
-
-        if guid == LOCAL_REPLAY_GUID {
-            // The only pin. Other GUIDs are ignored, as Unreal readers do, so an
-            // engine bump that adds one leaves every replay readable.
-            if version != LOCAL_REPLAY_VERSION {
-                return Err(ContainerError::UnsupportedLocalReplayVersion { actual: version });
-            }
-            found_local_replay = true;
-        }
-    }
-
-    if !found_local_replay {
-        return Err(ContainerError::MissingLocalReplayVersion);
-    }
+    let custom_versions = read_custom_versions(&mut reader)?;
 
     let length_in_ms = read_i32(&mut reader, "length_in_ms")?;
     let network_version = read_u32(&mut reader, "network version")?;
@@ -118,20 +85,13 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
     let compressed = read_u32(&mut reader, "compressed")? != 0;
     let encrypted = read_u32(&mut reader, "encrypted")? != 0;
 
-    let key_len = read_i32(&mut reader, "encryption key length")?;
-    if !(0..=MAX_ENCRYPTION_KEY_BYTES).contains(&key_len) {
-        return Err(ContainerError::CountOverflow {
-            field: "encryption key",
-            count: key_len,
-            max: MAX_ENCRYPTION_KEY_BYTES,
-        });
-    }
-    let mut encryption_key = vec![0u8; key_len as usize];
-    for byte in &mut encryption_key {
-        *byte = reader
-            .read_u8()
-            .map_err(|e| ContainerError::BitIo(e.to_string()))?;
-    }
+    let key_len = read_count(
+        &mut reader,
+        "encryption key length",
+        "encryption key",
+        MAX_ENCRYPTION_KEY_BYTES,
+    )?;
+    let encryption_key = read_bytes(&mut reader, key_len)?;
 
     if !is_live && encrypted && encryption_key.is_empty() {
         return Err(ContainerError::EncryptedWithoutKey);
@@ -154,4 +114,43 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
         },
         bytes_consumed,
     ))
+}
+
+/// The custom-version table: no GUID twice, and `LocalReplay` present at its
+/// pinned version. Each entry is judged before the next is read, so a bad one
+/// wins over a table cut short after it.
+fn read_custom_versions(
+    reader: &mut BitReader<'_>,
+) -> Result<Vec<([u32; 4], i32)>, ContainerError> {
+    let count = read_count(
+        reader,
+        "custom version count",
+        "custom version count",
+        MAX_CUSTOM_VERSION_COUNT,
+    )?;
+
+    let mut found_local_replay = false;
+    let mut entries: Vec<([u32; 4], i32)> = Vec::new();
+    for _ in 0..count {
+        let (guid, version) = read_custom_version(reader)?;
+
+        if entries.iter().any(|(seen, _)| *seen == guid) {
+            return Err(ContainerError::DuplicateCustomVersion);
+        }
+        entries.push((guid, version));
+
+        if guid == LOCAL_REPLAY_GUID {
+            // The only pin. Other GUIDs are ignored, as Unreal readers do, so an
+            // engine bump that adds one leaves every replay readable.
+            if version != LOCAL_REPLAY_VERSION {
+                return Err(ContainerError::UnsupportedLocalReplayVersion { actual: version });
+            }
+            found_local_replay = true;
+        }
+    }
+
+    if !found_local_replay {
+        return Err(ContainerError::MissingLocalReplayVersion);
+    }
+    Ok(entries)
 }

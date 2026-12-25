@@ -1,6 +1,7 @@
 //! Error types for the `.vrf` container parser: typed variants, no panics, no
-//! silent zeros. `BitIo` and `OodleDecompression` carry only the lower layer's
-//! message; every other short read names its field and byte counts.
+//! silent zeros. A `Truncated` names its field and byte counts, `FString` its
+//! field and the `BitError`; `BitIo` and `OodleDecompression` carry only a
+//! message.
 
 use thiserror::Error;
 use vrf_bitio::BitError;
@@ -52,7 +53,7 @@ pub enum ContainerError {
     MissingHeaderChunk,
     #[error("invalid chunk size: {size}")]
     InvalidChunkSize { size: i32 },
-    #[error("invalid memory size: {size} (must be 0..256 MiB)")]
+    #[error("invalid memory size: {size} (must be 0..=256 MiB)")]
     InvalidMemorySize { size: i32 },
     #[error("invalid event payload size: {size}")]
     InvalidEventPayloadSize { size: i32 },

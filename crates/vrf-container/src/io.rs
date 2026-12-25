@@ -1,7 +1,7 @@
 //! Fixed-width reads shared by the chunk parsers. A short read becomes
 //! [`ContainerError::Truncated`] naming the field and the bytes left.
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitError, BitReader};
 
 use crate::error::ContainerError;
 
@@ -46,7 +46,7 @@ pub(crate) fn read_f32(
     read_u32(reader, context).map(f32::from_bits)
 }
 
-/// Two `u32` halves, so a short read reports 4 bytes like every other `Truncated`.
+/// Two `u32` halves, so a short read reports `needed: 4`, for the half that failed.
 pub(crate) fn read_i64(
     reader: &mut BitReader<'_>,
     context: &'static str,
@@ -63,6 +63,49 @@ pub(crate) fn read_guid(reader: &mut BitReader<'_>) -> Result<[u32; 4], Containe
         read_u32(reader, "guid")?,
         read_u32(reader, "guid")?,
     ])
+}
+
+/// An `i32` element count in `0..=max`. A short read names `context`, a count
+/// out of range names `field`.
+pub(crate) fn read_count(
+    reader: &mut BitReader<'_>,
+    context: &'static str,
+    field: &'static str,
+    max: i32,
+) -> Result<usize, ContainerError> {
+    let count = read_i32(reader, context)?;
+    if !(0..=max).contains(&count) {
+        return Err(ContainerError::CountOverflow { field, count, max });
+    }
+    Ok(count as usize)
+}
+
+/// One custom-version table entry: GUID words, then version.
+pub(crate) fn read_custom_version(
+    reader: &mut BitReader<'_>,
+) -> Result<([u32; 4], i32), ContainerError> {
+    Ok((read_guid(reader)?, read_i32(reader, "custom version")?))
+}
+
+pub(crate) fn bit_io(error: BitError) -> ContainerError {
+    ContainerError::BitIo(error.to_string())
+}
+
+/// The next `len` bytes, copied at once. A short payload then falls to
+/// `read_u8`, whose error names the first missing byte.
+pub(crate) fn read_bytes(
+    reader: &mut BitReader<'_>,
+    len: usize,
+) -> Result<Vec<u8>, ContainerError> {
+    let mut bytes = vec![0; len];
+    let whole = len.min((reader.bits_remaining() / 8) as usize);
+    reader
+        .copy_bits_to(&mut bytes[..whole], whole as u64 * 8)
+        .map_err(bit_io)?;
+    for byte in &mut bytes[whole..] {
+        *byte = reader.read_u8().map_err(bit_io)?;
+    }
+    Ok(bytes)
 }
 
 /// The `size`-byte body after the header `reader` has read from `payload`,
