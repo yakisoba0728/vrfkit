@@ -205,11 +205,12 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)
+    empty_event = dict.fromkeys(SCHEMA.names)
     for first, parameters in invocations(export, counts):
         function = first["field_name"].split(".", 1)[0]
         counts[function] += 1
         victim = first["actor_net_guid"]
-        out = dict.fromkeys(SCHEMA.names)
+        out = empty_event.copy()
         out.update(time_ms=first["time_ms"], packet_id=first["packet_id"],
                    function=function.rsplit("_", 1)[1], victim_actor_net_guid=victim,
                    victim_class_path=classes.get(victim), victim_subject=bodies.get(victim))
