@@ -261,10 +261,14 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual((by_number[0]["money_low"], by_number[0]["round_number"]), (100, 0))
         self.assertEqual(by_number[2]["money_low"], 50)
 
-    def test_a_round_start_without_a_time_fails_loudly(self):
-        self.write(self.rows(), events=[(None, 0)])
-        with self.assertRaisesRegex(ValueError, "roundStarted event has no usable time"):
-            economy.build(self.export)
+    def test_round_start_requires_a_u32_time_and_an_optional_u32_number(self):
+        self.write(self.rows())
+        for time, number, key in ((None, 0, "time"), (-1, 0, "time"), (1000, 1 << 32, "round number")):
+            with self.subTest(time=time, number=number):
+                events = pa.table({"group": ["roundStarted"], "time1": [time], "word0": [number]})
+                pq.write_table(events, self.export / "events.parquet")
+                with self.assertRaisesRegex(ValueError, "roundStarted event has no usable " + key):
+                    economy.build(self.export)
 
     def test_same_time_component_writes_are_ordered_by_packet_not_by_value(self):
         rows = [*self.base_rows(),

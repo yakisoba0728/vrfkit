@@ -49,10 +49,9 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
-from export_scan import declaration_groups, is_u32
+from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
-from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_parquet,
-                       read_selected, text)
+from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_selected, text)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -162,30 +161,6 @@ def _mask(batch):
     return pc.or_(exact, pc.starts_with(names, ROUND_INFOS + "["))
 
 
-def _rounds(export: Path, counts=None):
-    """([start times], [round numbers]) from the roundStarted events, by time.
-
-    A roundStarted row without a word0 keeps its time boundary with a None
-    round number and is counted; dropping it would shift every later round.
-    A row without an integer time cannot be ordered and fails the run."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = []
-    for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                       table.column("time1").to_pylist(),
-                       table.column("word0").to_pylist()):
-        if g != "roundStarted":
-            continue
-        if type(t) is not int:
-            raise ValueError(f"roundStarted event has no usable time: {t!r}")
-        if n is not None and type(n) is not int:
-            raise ValueError(f"roundStarted event has no usable round number: {n!r}")
-        if n is None and counts is not None:
-            counts["roundStarted events without a round number"] += 1
-        rows.append((t, n))
-    rows.sort(key=lambda row: (row[0], row[1] is not None, row[1] if row[1] is not None else 0))
-    return [t for t, _ in rows], [n for _, n in rows]
-
-
 def _position(time_ms, packet_id):
     """Ordering key with a missing coordinate before any present one."""
     return (time_ms is not None, time_ms if time_ms is not None else 0,
@@ -211,7 +186,8 @@ def build(export: Path) -> dict:
     members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
                                names=set(ROUND_INFO_MEMBERS))
     subjects = manifest_subjects(manifest)
-    starts, round_numbers = _rounds(export, counts)
+    starts, round_numbers = read_round_starts(export)
+    counts["roundStarted events without a round number"] = round_numbers.count(None)
 
     owner, windows = {}, defaultdict(lambda: {"child": {}, "raw": []})
     order, money, purchase, first_owner = [], defaultdict(list), {}, {}
