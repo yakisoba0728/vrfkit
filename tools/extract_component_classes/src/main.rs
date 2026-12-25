@@ -154,6 +154,7 @@ macro_rules! counters {
 
 counters! {
     containers,
+    containers_failed,
     legacy_paks_not_read,
     toc_entries,
     indexed_files,
@@ -227,35 +228,97 @@ fn run(args: &Args) -> Result<i32, String> {
     counts.script_hash_matches = check.hash_matches;
     counts.script_hash_mismatches = check.hash_mismatches;
 
-    let mut containers = Vec::new();
     // Listed although it holds no package this tool reads: every `/Script`
     // path in the output comes from it.
     let mut provenance = vec![provenance_of(&global, &global_path, 0)];
+    let mut failure_lines = Vec::new();
+    let (containers, jobs) =
+        open_containers(&utocs, &mut counts, &mut provenance, &mut failure_lines);
+    if containers.is_empty() && counts.containers_failed == 0 {
+        return Err(format!(
+            "{}: no .utoc containers besides global",
+            args.paks.display()
+        ));
+    }
+
+    let (scans, failures) = scan_all(&containers, &jobs, &script, args.jobs);
+    counts.packages_failed = failures.len();
+    let classes = tally_scans(&scans, &containers, &mut counts);
+    let rows = build_rows(&scans, &containers, &script, &classes, args, &mut counts);
+
+    let text = match args.format {
+        Format::Tsv => render_tsv(&rows),
+        Format::Json => render_json(&rows, &counts, &provenance, &args.paks),
+    };
+    write_output(args.out.as_deref(), &text)?;
+
+    failure_lines.extend(failures.iter().map(|(job, e)| {
+        format!(
+            "{} entry {} ({}): {e}",
+            containers[job.container].name,
+            job.entry,
+            job.file.as_deref().unwrap_or("unindexed")
+        )
+    }));
+    report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
+    if run_failed(&counts) {
+        eprintln!(
+            "FAILED: the listing above is incomplete or a self-check did not hold; \
+             see the counters. Rows that could be read were still written."
+        );
+        return Ok(1);
+    }
+    eprintln!("OK: every package read, every self-check held");
+    Ok(0)
+}
+
+/// A container and its directory index's files: both readable, or an error.
+fn open_listed(utoc: &Path) -> Result<(Container, Vec<(String, u32)>), String> {
+    let container = Container::open(utoc).map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    if !container.toc.directory_index.is_empty() {
+        files = dirindex::parse_directory_index(&container.toc.directory_index)
+            .and_then(|d| d.files())
+            .map_err(|e| format!("{}: {e}", container.name))?;
+    }
+    Ok((container, files))
+}
+
+/// Every container besides `global`, and one job per package chunk. One that
+/// cannot be opened and listed is counted and left out, so a job's container
+/// index names only a returned one.
+fn open_containers(
+    utocs: &[PathBuf],
+    counts: &mut Counts,
+    provenance: &mut Vec<Provenance>,
+    failures: &mut Vec<String>,
+) -> (Vec<Container>, Vec<Job>) {
+    let mut containers = Vec::new();
     let mut jobs = Vec::new();
-    for utoc in &utocs {
+    for utoc in utocs {
         if utoc
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("global.utoc"))
         {
             continue;
         }
-        let container = Container::open(utoc).map_err(|e| e.to_string())?;
-        let ci = containers.len();
+        let (container, files) = match open_listed(utoc) {
+            Ok(opened) => opened,
+            Err(e) => {
+                counts.containers_failed += 1;
+                failures.push(e);
+                continue;
+            }
+        };
         counts.containers += 1;
         counts.toc_entries += container.toc.chunk_ids.len();
-
+        counts.indexed_files += files.len();
         let mut by_entry: HashMap<u32, String> = HashMap::new();
-        if !container.toc.directory_index.is_empty() {
-            let index = dirindex::parse_directory_index(&container.toc.directory_index)
-                .and_then(|d| d.files())
-                .map_err(|e| format!("{}: {e}", container.name))?;
-            counts.indexed_files += index.len();
-            for (path, entry) in index {
-                if entry as usize >= container.toc.chunk_ids.len()
-                    || by_entry.insert(entry, path).is_some()
-                {
-                    counts.indexed_files_dropped += 1;
-                }
+        for (path, entry) in files {
+            if entry as usize >= container.toc.chunk_ids.len()
+                || by_entry.insert(entry, path).is_some()
+            {
+                counts.indexed_files_dropped += 1;
             }
         }
         let mut packages_here = 0usize;
@@ -272,7 +335,7 @@ fn run(args: &Args) -> Result<i32, String> {
                 counts.package_chunks_unindexed += 1;
             }
             jobs.push(Job {
-                container: ci,
+                container: containers.len(),
                 entry,
                 file,
             });
@@ -281,20 +344,14 @@ fn run(args: &Args) -> Result<i32, String> {
         provenance.push(provenance_of(&container, utoc, packages_here));
         containers.push(container);
     }
-    if containers.is_empty() {
-        return Err(format!(
-            "{}: no .utoc containers besides global",
-            args.paks.display()
-        ));
-    }
+    (containers, jobs)
+}
 
-    let (scans, failures) = scan_all(&containers, &jobs, &script, args.jobs);
-    counts.packages_failed = failures.len();
-
-    // Second pass: every class object from every package, so a component
-    // whose class is a Blueprint in another package can be followed there.
+/// Count what was read and collect every class object from every package, so a
+/// component whose class is a Blueprint in another package can be followed there.
+fn tally_scans(scans: &Scanned, containers: &[Container], counts: &mut Counts) -> ClassTable {
     let mut classes = ClassTable::new();
-    for (job, scan) in &scans {
+    for (job, scan) in scans {
         counts.packages_read += 1;
         counts.exports += scan.exports;
         if scan.package_id_matches {
@@ -315,9 +372,21 @@ fn run(args: &Args) -> Result<i32, String> {
             }
         }
     }
+    classes
+}
 
+/// Resolve every candidate and return the rows `--kind` and `--name` keep,
+/// sorted. The counters cover all of them, filtered out or not.
+fn build_rows(
+    scans: &Scanned,
+    containers: &[Container],
+    script: &ScriptObjects,
+    classes: &ClassTable,
+    args: &Args,
+    counts: &mut Counts,
+) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (job, scan) in &scans {
+    for (job, scan) in scans {
         for cand in &scan.candidates {
             match cand.kind {
                 "gen_variable" => counts.gen_variable += 1,
@@ -331,7 +400,7 @@ fn run(args: &Args) -> Result<i32, String> {
                 class_kind,
                 native_class,
                 class_ref,
-            } = resolve(&cand.class, &script, &classes);
+            } = resolve(&cand.class, script, classes);
             *counts.class_kinds.entry(class_kind).or_insert(0) += 1;
             if args.kind.as_deref().is_some_and(|k| k != cand.kind) {
                 continue;
@@ -354,50 +423,31 @@ fn run(args: &Args) -> Result<i32, String> {
         }
     }
     rows.sort();
+    rows
+}
 
-    let text = match args.format {
-        Format::Tsv => render_tsv(&rows),
-        Format::Json => render_json(&rows, &counts, &provenance, &args.paks),
-    };
-    match &args.out {
-        Some(path) => {
-            std::fs::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?
-        }
+/// To `--out`, or to stdout.
+fn write_output(out: Option<&Path>, text: &str) -> Result<(), String> {
+    match out {
+        Some(path) => std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display())),
         None => {
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
+            let mut lock = std::io::stdout().lock();
             lock.write_all(text.as_bytes())
                 .and_then(|_| lock.flush())
-                .map_err(|e| format!("stdout: {e}"))?;
+                .map_err(|e| format!("stdout: {e}"))
         }
     }
+}
 
-    let failure_lines: Vec<String> = failures
-        .iter()
-        .map(|(job, e)| {
-            format!(
-                "{} entry {} ({}): {e}",
-                containers[job.container].name,
-                job.entry,
-                job.file.as_deref().unwrap_or("unindexed")
-            )
-        })
-        .collect();
-    report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
-    let failed = counts.packages_failed > 0
+/// Anything unread, a failed self-check, or a check that had nothing to check.
+fn run_failed(counts: &Counts) -> bool {
+    counts.containers_failed > 0
+        || counts.packages_failed > 0
         || counts.package_id_mismatches > 0
         || counts.script_hash_mismatches > 0
         || counts.script_paths_resolved != counts.script_objects
-        || counts.packages_read == 0;
-    if failed {
-        eprintln!(
-            "FAILED: the listing above is incomplete or a self-check did not hold; \
-             see the counters. Rows that could be read were still written."
-        );
-        return Ok(1);
-    }
-    eprintln!("OK: every package read, every self-check held");
-    Ok(0)
+        || counts.script_objects == 0
+        || counts.packages_read == 0
 }
 
 fn is_package_file(path: &str) -> bool {
@@ -731,20 +781,27 @@ mod tests {
         })
     }
 
+    fn script_a() -> Vec<u8> {
+        crate::script::tests::script_from_paths(&["/Script/A"])
+    }
+
     /// Run the tool with `--format json` over a synthetic Paks directory: a
-    /// global container and one `other` whose single chunk is not a package,
-    /// so the run fails but still reports. Returns the exit code and the JSON.
-    fn run_synthetic(test: &str, other_index: Vec<u8>) -> (Result<i32, String>, String) {
-        use crate::script::tests::script_from_paths;
+    /// global container holding `script`, then `files`, which may replace it.
+    /// Returns the exit code and the JSON, if any was written.
+    fn run_synthetic(
+        test: &str,
+        script: &[u8],
+        files: &[(&str, Vec<u8>)],
+    ) -> (Result<i32, String>, Option<String>) {
         let dir = std::env::temp_dir().join(format!("ecc-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = script_from_paths(&["/Script/A"]);
         let global = stored_toc(script.len(), CHUNK_SCRIPT_OBJECTS, Vec::new());
         std::fs::write(dir.join("global.utoc"), global).unwrap();
-        std::fs::write(dir.join("global.ucas"), &script).unwrap();
-        std::fs::write(dir.join("other.utoc"), stored_toc(4, 2, other_index)).unwrap();
-        std::fs::write(dir.join("other.ucas"), [0u8; 4]).unwrap();
+        std::fs::write(dir.join("global.ucas"), script).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
         let out = dir.join("out.json");
         let args = Args {
             paks: dir.clone(),
@@ -755,15 +812,40 @@ mod tests {
             out: Some(out.clone()),
         };
         let code = run(&args);
-        let json = std::fs::read_to_string(&out);
+        let json = std::fs::read_to_string(&out).ok();
         std::fs::remove_dir_all(&dir).unwrap();
-        (code, json.unwrap())
+        (code, json)
+    }
+
+    /// A container whose single chunk is not a package, so a run over it alone
+    /// fails but still reports.
+    fn other(directory_index: Vec<u8>) -> [(&'static str, Vec<u8>); 2] {
+        [
+            ("other.utoc", stored_toc(4, 2, directory_index)),
+            ("other.ucas", vec![0; 4]),
+        ]
+    }
+
+    /// A container holding the one package `/Game/P`, with one component.
+    fn package(utoc: &'static str, ucas: &'static str) -> [(&'static str, Vec<u8>); 2] {
+        use crate::toc::tests::{build_toc, one_chunk_toc};
+        use crate::zen::tests::{PackageSpec, build_package};
+        let pkg = build_package(&PackageSpec {
+            names: vec!["/Game/P", "X_GEN_VARIABLE"],
+            exports: vec![(1, 0, u64::MAX, 1 << 62, u64::MAX, 0)],
+            ..PackageSpec::default()
+        });
+        let (l, n) = (pkg.len() as u64, pkg.len() as u32);
+        let mut spec = one_chunk_toc(1, (0, l), 0x10000, vec![], &[(0, n, n, 0)]);
+        spec.chunks[0].0.id = crate::cityhash::hash_package_name("/Game/P");
+        [(utoc, build_toc(&spec)), (ucas, pkg)]
     }
 
     #[test]
     fn provenance_lists_the_global_container() {
-        let (code, json) = run_synthetic("provenance", Vec::new());
+        let (code, json) = run_synthetic("provenance", &script_a(), &other(Vec::new()));
         assert_eq!(code, Ok(1));
+        let json = json.unwrap();
         let names: Vec<&str> = json
             .match_indices("\"name\": \"")
             .map(|(at, key)| {
@@ -786,12 +868,73 @@ mod tests {
             &[(0, 1, 0), (1, 2, 0), (2, NONE, 9)],
             &["a.ubulk", "b.ubulk", "c.ubulk"],
         );
-        let (code, json) = run_synthetic("dropped", index);
+        let (code, json) = run_synthetic("dropped", &script_a(), &other(index));
         assert_eq!(code, Ok(1));
+        let json = json.unwrap();
         assert!(json.contains("\"indexed_files\": 3,"), "{json}");
         assert!(json.contains("\"indexed_files_dropped\": 2,"), "{json}");
-        let (_, json) = run_synthetic("none-dropped", Vec::new());
+        let (_, json) = run_synthetic("none-dropped", &script_a(), &other(Vec::new()));
+        let json = json.unwrap();
         assert!(json.contains("\"indexed_files_dropped\": 0,"), "{json}");
+        assert!(json.contains("\"containers_failed\": 0,"), "{json}");
+    }
+
+    /// The bad containers sort first, so the good one is reached only by going
+    /// on past them.
+    #[test]
+    fn an_unreadable_container_is_counted_and_the_rest_are_read() {
+        let mut files = vec![
+            ("a.utoc", b"not a toc".to_vec()),
+            ("b.utoc", stored_toc(4, 2, vec![1])),
+            ("b.ucas", vec![0; 4]),
+        ];
+        files.extend(package("c.utoc", "c.ucas"));
+        let (code, json) = run_synthetic("unreadable", &script_a(), &files);
+        assert_eq!(code, Ok(1));
+        let json = json.unwrap();
+        for part in [
+            "\"containers\": 1,",
+            "\"containers_failed\": 2,",
+            "\"packages_read\": 1,",
+            "\"instance\": \"X\"",
+        ] {
+            assert!(json.contains(part), "{part}: {json}");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_every_container_fails_is_not_a_pass() {
+        let files = [("a.utoc", b"not a toc".to_vec())];
+        let (code, json) = run_synthetic("all-failed", &script_a(), &files);
+        assert_eq!(code, Ok(1));
+        let json = json.unwrap();
+        assert!(json.contains("\"containers\": 0,"), "{json}");
+        assert!(json.contains("\"containers_failed\": 1,"), "{json}");
+    }
+
+    #[test]
+    fn an_unreadable_global_container_is_a_setup_error() {
+        let mut files = vec![("global.utoc", b"not a toc".to_vec())];
+        files.extend(package("a.utoc", "a.ucas"));
+        let (code, json) = run_synthetic("bad-global", &script_a(), &files);
+        assert!(code.unwrap_err().contains("global.utoc"));
+        assert_eq!(json, None);
+    }
+
+    /// The same package over a nonempty map passes, so only the empty map can
+    /// fail the second run.
+    #[test]
+    fn an_empty_script_map_is_not_a_passing_self_check() {
+        let files = package("a.utoc", "a.ucas");
+        let (code, json) = run_synthetic("script", &script_a(), &files);
+        assert_eq!(code, Ok(0));
+        assert!(json.is_some());
+        // An empty name batch and a zero object count.
+        let (code, json) = run_synthetic("no-script", &[0; 8], &files);
+        assert_eq!(code, Ok(1));
+        let json = json.unwrap();
+        assert!(json.contains("\"script_objects\": 0,"), "{json}");
+        assert!(json.contains("\"packages_read\": 1,"), "{json}");
     }
 
     #[test]
