@@ -6,6 +6,7 @@ test, so a reader that is wrong in the same way as its writer would still fail.
 import struct
 import unittest
 import unittest.mock
+import weakref
 
 import numpy as np
 import pyarrow as pa
@@ -716,11 +717,17 @@ class ParquetHelperTests(TempDirTestCase):
         expected = list(wire.iter_selected(path, ["t", "v"], mask))
         calls = []
         original = pq.ParquetFile.iter_batches
+        previous = None
 
         def spy(self_, *args, **kwargs):
+            nonlocal previous
+            if previous is not None:
+                self.assertIsNone(previous(), "previous scan still holds a batch")
             calls.append((tuple(kwargs.get("columns") or ()),
                           tuple(kwargs.get("row_groups") or ())))
-            return original(self_, *args, **kwargs)
+            for batch in original(self_, *args, **kwargs):
+                previous = weakref.ref(batch)
+                yield batch
 
         with unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
             got = list(wire.iter_selected(path, ["t", "v"], mask, probe_columns=["t"]))

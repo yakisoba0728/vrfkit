@@ -1117,6 +1117,9 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                 if presence is not None and len(positions):
                     batch = _with_presence(batch, columns, presence, allow_missing=not as_tuple)
                 yield from rows_at(batch, positions, ordinal, tuple_columns=order)
+                del positions
+            # Both sides of the generator must release a row group before reading the next.
+            del batch, selected
 
 
 def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
@@ -1142,14 +1145,9 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
                 ordinal += meta.num_rows
                 continue
             if probe_columns is not None:
-                hit = False
-                for probe in source.iter_batches(
+                if not any(pc.any(mask(probe)).as_py() for probe in source.iter_batches(
                         batch_size=65536, columns=probe_columns, use_threads=False,
-                        row_groups=[group]):
-                    if pc.any(mask(probe)).as_py():
-                        hit = True
-                        break
-                if not hit:
+                        row_groups=[group])):
                     ordinal += meta.num_rows
                     continue
             options["row_groups"] = [group]
@@ -1157,3 +1155,4 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
                                          use_threads=False, **options):
             yield ordinal, batch, mask(batch)
             ordinal += batch.num_rows
+            del batch
