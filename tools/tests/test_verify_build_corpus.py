@@ -459,7 +459,7 @@ class AuditExecutionTests(TempDirTestCase):
         self.assertEqual(result["failures"], ["FileNotFoundError: see private error.txt"])
         self.assertIsNone(result["bytes"])
         assert_no_private_root(self, result, self.root)
-        self.assertIn(str(missing),
+        self.assertIn(repr(str(missing)),
                       (self.work / digest / "error.txt").read_text(encoding="utf-8"))
         self.assertEqual(result, json.loads(
             (self.work / digest / "result.json").read_text(encoding="utf-8")))
