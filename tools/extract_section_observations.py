@@ -161,15 +161,6 @@ def selected_rows(path, columns, *, as_tuple=False):
                          batch_size=16384, as_tuple=as_tuple)
 
 
-def _strictly_increasing_ordinals(rows):
-    previous = -1
-    for ordinal, _ in rows:
-        if type(ordinal) is not int or ordinal <= previous:
-            return False
-        previous = ordinal
-    return True
-
-
 def array_layout(route, replay_build):
     _, _, _, parent, _, scalar, members, relation = ROUTES[route]
     checksums = VALUE_CHECKSUMS[route]
@@ -241,7 +232,12 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     by = collections.defaultdict(list)
     children = {}
     errors = []
-    for ordinal, r in rows:
+    previous = -1
+    ordered_ordinals = True
+    for item in rows:
+        ordinal, r = item
+        ordered_ordinals = ordered_ordinals and type(ordinal) is int and ordinal > previous
+        previous = ordinal
         if isinstance(r, tuple):
             name = r[_NAME] or ""
             checksum = r[_CHECKSUM]
@@ -288,10 +284,9 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         elif child:
             if checksum is not None: errors.append({"source_row": ordinal, "error": "flattened child has checksum"})
         # Other declared parameters and nested arrays are kept raw, not errors.
-        by[name].append((ordinal, r))
+        by[name].append(item)
     reasons = []
     if segments > 1: reasons.append("disjoint_physical_segments")
-    ordered_ordinals = _strictly_increasing_ordinals(rows)
     if not ordered_ordinals:
         reasons.append("invalid_physical_row_order")
     if any(len(v) > 1 for v in by.values()): reasons.append("duplicate_same_coordinate_member")
@@ -299,7 +294,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     report = {"status": "uninterpreted", "relation": "reset has no expected delta relation" if relation == "reset" else None, "sections": [], "scalar": None}
     try:
         if scalar_name is not None:
-            scalar_rows = by.get(route + "." + scalar_name, [])
+            scalar_rows = by.get(expected_scalar, ())
             if len(scalar_rows) == 1:
                 report["scalar"] = f32(scalar_rows[0][1])
             elif len(scalar_rows) > 1:
@@ -318,27 +313,28 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
             raise IntegrityError("array parent has typed value")
         capacity, elements, leaves = parse_array(payload, bits, set(members))
         emitted = {}
+        order = []
         for name, (index, member) in children.items():
             if len(by[name]) != 1:
                 raise InputError("duplicate emitted child")
             if member not in name_to_handle:
                 raise InputError("unknown section child name")
-            emitted[(int(index), name_to_handle[member])] = by[name][0]
+            identity = int(index), name_to_handle[member]
+            emitted[identity] = by[name][0]
+            order.append(identity)
         parsed = {(i,h):(w,b) for i,h,w,b in leaves}
-        if len(parsed) != len(leaves) or set(parsed) != set(emitted): raise InputError("parent/child leaf set mismatch")
+        if len(parsed) != len(leaves) or parsed.keys() != emitted.keys():
+            raise InputError("parent/child leaf set mismatch")
         if not ordered_ordinals and any(type(ordinal) is not int for ordinal, _ in rows):
             raise InputError("invalid physical row order")
         child_ordinals = sorted(x[0] for x in emitted.values())
         if child_ordinals and (child_ordinals != list(range(child_ordinals[0], child_ordinals[0]+len(child_ordinals))) or parent[0][0] != child_ordinals[-1]+1): raise InputError("children are not contiguous immediately before parent")
-        # Duplicate ordinals are already ambiguous. Never compare their payloads.
-        ordered_rows = rows if ordered_ordinals else sorted(rows, key=itemgetter(0))
-        order = []
-        for _, r in ordered_rows:
-            identity = children.get(r[_NAME] if isinstance(r, tuple) else r.get("field_name"))
-            if identity:
-                index, member = identity
-                order.append((int(index), name_to_handle[member]))
-        if order != [(i,h) for i,h,_,_ in leaves]: raise InputError("child physical order differs from parent wire order")
+        # Children keep first-seen order. Sort only the exceptions by ordinal,
+        # with stable ties so the comparison never depends on payloads.
+        if not ordered_ordinals:
+            order.sort(key=lambda identity: emitted[identity][0])
+        if order != list(parsed):
+            raise InputError("child physical order differs from parent wire order")
         grouped = collections.defaultdict(dict)
         for (index, h), (width, payload) in parsed.items():
             ordinal, child = emitted[(index,h)]
@@ -347,7 +343,9 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                 raise InputError("parent/child raw mismatch")
             value = reference(child) if members[h] == "ChangedComponent" else f32(child) if members[h] in ("LifeResult", "DeltaLife") else boolean(child)
             grouped[index][members[h]] = value
-        if elements != len(grouped) or capacity < elements or any(set(v) != set(members.values()) for v in grouped.values()): raise InputError("section cardinality differs")
+        names = set(members.values())
+        if elements != len(grouped) or capacity < elements or any(v.keys() != names for v in grouped.values()):
+            raise InputError("section cardinality differs")
         sections = [{"index": i, "changed_component_ref": x["ChangedComponent"], "changed_component_path": paths.get(x["ChangedComponent"]), "life_result": x["LifeResult"], "delta_life": x["DeltaLife"], "alive_after_change": x["bAliveAfterChange"]} for i,x in sorted(grouped.items())]
         report.update(status="validated_array", sections=sections, array_capacity=capacity)
         health = [s for s in sections if s["changed_component_path"] == HEALTH_SECTION_PATH]
@@ -355,8 +353,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         # An unresolved component is not evidence that the array lacks Health.
         report["health_section_status"] = ("multiple_exact_health_sections" if len(health) > 1 else "present" if health else "unknown_section_identity" if unknown else "array_without_health_section")
         if scalar_name is not None:
-            q = by.get(route + "." + scalar_name, [])
-            if len(q) != 1: raise InputError("missing or duplicate scalar")
+            if len(scalar_rows) != 1: raise InputError("missing or duplicate scalar")
             scalar = report["scalar"]
             # Both methods reported: f64 accumulated then rounded once, and
             # iterative f32, never silently chosen as the wire rule.
@@ -431,18 +428,21 @@ def _grouped_rows(rows, ordered):
         windows = [rows]
     for window in windows:
         groups = {}
-        segments = collections.Counter()
+        segments = {}
         for item in window:
             ordinal, row = item
-            route = route_name(row[_NAME])
-            key = row[:_NAME]
-            group = groups.setdefault((route, key), [])
-            if (not group or type(ordinal) is not int
-                    or type(group[-1][0]) is not int or group[-1][0] + 1 != ordinal):
-                segments[(route, key)] += 1
+            identity = route_name(row[_NAME]), row[:_NAME]
+            group = groups.get(identity)
+            if group is None:
+                group = groups[identity] = []
+                segments[identity] = 1
+            elif (type(ordinal) is not int or type(group[-1][0]) is not int
+                  or group[-1][0] + 1 != ordinal):
+                segments[identity] += 1
             group.append(item)
-        for route, key in list(groups):
-            yield route, key, groups.pop((route, key)), segments[(route, key)]
+        for identity in list(groups):
+            route, key = identity
+            yield route, key, groups.pop(identity), segments.pop(identity)
 
 
 def _counters(ambiguity):
