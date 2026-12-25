@@ -124,6 +124,13 @@ fn info_truncated_input_rejected() {
             available: 0
         }
     );
+
+    // A 4-byte key cut after two bytes, which must not read as [9, 8, 0, 0].
+    let mut data = replay_info(&Info::default());
+    let key_len = data.len() - 4;
+    data[key_len] = 4;
+    data.extend([9, 8]);
+    assert_err!(info::parse_replay_info(&data), ContainerError::BitIo(_));
 }
 
 #[test]
@@ -871,7 +878,9 @@ fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
     let stream = [0x0C, 0x05, 0x7F, 0xFF, 0x11, 0x3F, 0xFF, 0x80, 0x00];
     let archive = archive_claiming(0x4010, &stream);
     let payload = replay_data(archive.len() as i32, 0x4010, &archive);
-    // The codec repeats the one byte it wrote, then copies zeros.
+    // The codec repeats the one byte it wrote, then copies zeros where the
+    // reference LZ copy would go on repeating it: pinned as deterministic, not
+    // as the right plaintext, so a codec that repeats it may change this.
     let mut expected = vec![0x11; 0x4001];
     expected.resize(0x4010, 0);
 
