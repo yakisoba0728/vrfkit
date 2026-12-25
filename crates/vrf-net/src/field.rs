@@ -87,8 +87,9 @@ fn walk<R>(body: impl FnOnce(&mut u32) -> Result<R>) -> Walk<R> {
 
 /// Parse a RepLayout property stream, emitting every field to the sink.
 ///
-/// Returns the fields emitted and the bits abandoned mid-block (a declared
-/// payload that overran the rest), which the caller adds to `skipped_bits`.
+/// Returns the fields emitted and the bits left unwalked, which the caller adds
+/// to `skipped_bits`: the rest after a declared payload that overran, or after
+/// a zero terminator.
 pub fn parse_rep_layout<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
     sink: &mut S,

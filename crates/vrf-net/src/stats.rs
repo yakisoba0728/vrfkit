@@ -87,7 +87,7 @@ net_stats! {
     /// not read, or a payload past the packet end. The bits after that point
     /// reach no bit counter.
     malformed_packets,
-    /// Bunches whose header read.
+    /// Bunches whose header read and whose payload fit the packet.
     bunches,
     /// Partial reassembly rejections of any cause (sequence, alignment,
     /// resource limit, destructive close). The cause counters partition it;
@@ -318,7 +318,7 @@ pub struct DiagnosticEvent {
     pub bunch_index_in_packet: u32,
     /// Global bunch index within this pass (0-based).
     pub global_bunch_index: u64,
-    /// Per-channel bunch count (how many bunches this channel has seen).
+    /// Per-channel bunch count since the channel's last destroying close.
     pub channel_bunch_index: u64,
     /// Channel index.
     pub channel_index: u32,
