@@ -5,8 +5,8 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.9.0. For changes since 0.7.0,
-read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
+This guide describes release 0.9.0. For changes since 0.7.0, and for what only
+a `main` checkout has, read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
 the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md) and the
 [error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
 The crates are not published to crates.io, so a dependency is always an exact

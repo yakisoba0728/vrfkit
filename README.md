@@ -50,7 +50,8 @@ and the [error, network and publication changes](docs/archive/FINAL_CONSOLIDATIO
 
 These examples target [**0.9.0**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.9.0).
 Build from the tag below for global and China 13.11 support. Record the full source revision
-when reproducing a result or embedding the library.
+when reproducing a result or embedding the library. Tools listed under
+[Unreleased](CHANGELOG.md#unreleased) need a `main` checkout.
 
 ### Download
 
@@ -197,19 +198,11 @@ main and checkpoint array leaf errors ([details](docs/BUILD_VERIFICATION.md#1310
 A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
 exported 49 more replays; two failed the strict checkpoint GUID comparison.
 
-Structured-array child rows are admitted per build and per route. Sixteen routes
-are measured: eleven structured ones, of which all eleven run on 13.01--13.06,
-13.10, 13.11 and china-13.11, ten on 13.08 (no projectile path) and 13.09, and a
-measured subset on 11.06--13.00 (`FocusProjectiles` and
-`ActorListTransitionContext.Actors` where the builds carry them); 0.9.0 adds
-three property-array routes (`SpawnedAttributes`, `AuthUsingCharacters`,
-`VisibleCharacterOverrides`), and the unreleased tree adds
-`SoundTheAlarm.SpottedCharactersOnDeath` (including Swiftplay's game state),
-the nested `EffectLocations`, `ActorListTransitionContext.Actors` and
-`PlayspaceComponent.AuthPlayspaces`, while widening `FocusProjectiles` to every
-character PC group and both declaration layouts. Each is admitted only on builds
-where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
-[0.9.0 routes](docs/DATA.md#structured-array-routes)). Check
+Structured-array child rows are admitted per build and per route, only where a
+replay verified them. There are 18 measured routes: all 18 run on 13.01--13.06,
+13.09--13.11 and china-13.11, 17 on 13.08 (no projectile path) and a subset on
+11.06--13.00 ([routes](docs/DATA.md#structured-array-children),
+[per build](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)). Check
 `totals.blind_coverage_counts` in the player effects output for verified,
 empty, incomplete and unknown deltas; re-export if `missing_or_partial` or
 `blind_orphan_child_rows` is nonzero.
@@ -278,14 +271,10 @@ preserves selected values and row order. It does not infer gameplay events.
 
 ## Status
 
-The current release is **0.9.0**. It hardens chunk, Oodle, protocol and CLI
-bounds, cuts peak RSS (Rust `export --checkpoints` -8.4%, `--low-resource
---checkpoints` -24.8% on the reference replay; Python bundle conversion
--64.3%), compacts `FieldRecord`, adds `inspect --json`, types 16 more fields and
-three property-array routes across 29 builds, and ships three new extractors.
-Measurements and method: [performance notes](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass);
-API changes: the [migration notes](docs/RUST_API.md#migrating-from-082-to-090);
-everything else: the [changelog](CHANGELOG.md).
+The current release is **0.9.0**: see its [changelog](CHANGELOG.md#090---2026-12-18),
+[measurements](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) and
+[Rust API migration](docs/RUST_API.md#migrating-from-082-to-090). Work merged since
+then is under [Unreleased](CHANGELOG.md#unreleased).
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
 **1257 Rust tests (non-Windows)**, with zero failures or ignored tests. The
@@ -402,7 +391,7 @@ prints identically.
 
 Physical value coverage -- `fields.parquet` rows with a non-null `value_*` --
 is a different population from the overlay's input rows: the reference
-baseline has 953,719 typed rows out of 1,298,047 (73.47%), measured from its
+export has 966,560 typed rows out of 1,299,168 (74.40%), measured from its
 columns, and it is not a fraction of all game information understood.
 `Typed`, the overlay counter, the `compatible_checksum` buckets that separate
 "nobody described this" from "we missed this", and
