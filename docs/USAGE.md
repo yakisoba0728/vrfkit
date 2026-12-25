@@ -1332,8 +1332,8 @@ one temporary export at a time and inventories preserved unnamed/raw replicated
 properties: build-level counts, bit widths and anonymous recurrence ranks, never
 replay paths or names, group/actor/object/handle/checksum identifiers, hashes or
 payloads. It exits nonzero if an unnamed property row lacks exact-length
-`raw_bits` and supports `--region {global,china}`. JSON schema version 1 carries
-`scope`, per-build counts and bit-width histograms, recurrence totals and ranks
+`raw_bits`. China builds count apart, as `china-13.11`; select them with
+`--build china-13.11`. JSON schema version 1 carries `scope`, per-build counts and bit-width histograms, recurrence totals and ranks
 and the integrity verdict, with `identifier_redacted: true` and
 `typing_inference_performed: false` explicit: it establishes preservation and
 schema drift, not meaning.
