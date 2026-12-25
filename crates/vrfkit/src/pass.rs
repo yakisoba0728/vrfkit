@@ -66,7 +66,6 @@ pub(crate) enum Chunk<'d> {
     /// (`decompress_replay_data_with_trailing`).
     ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
-    #[cfg_attr(not(feature = "export"), allow(dead_code))]
     Event(&'d [u8]),
 }
 

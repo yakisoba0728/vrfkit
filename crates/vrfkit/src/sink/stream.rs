@@ -2737,7 +2737,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "export")]
     #[test]
     fn checkpoint_block_spans_include_every_emitted_child_and_empty_block() {
         let mut rig = Rig::default();

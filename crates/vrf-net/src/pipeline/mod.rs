@@ -2601,7 +2601,6 @@ mod tests {
         assert_eq!(sink.content_blocks.len(), 1);
         assert_eq!(stats.content_block_framing_failures, 1);
         assert_eq!(stats.skipped_bits, 12, "22 bits, of which 10 framed");
-        #[cfg(feature = "diagnostics")]
         assert_eq!(stats.diagnostics[0].block_index_in_bunch, 1);
     }
 
