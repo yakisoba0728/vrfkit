@@ -24,6 +24,7 @@ class LineTemplate:
     """Interleave constant JSON fragments and token columns into one UTF-8 block."""
 
     def __init__(self, fragments, rows, text_type=pa.string()):
+        self.text_type = text_type
         self._empty = pa.scalar("", type=text_type)
         parts = [pa.scalar(part, type=text_type) for part in fragments]
         # Array inputs avoid broadcasting a dozen scalars on every row.

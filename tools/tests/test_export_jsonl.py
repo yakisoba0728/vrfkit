@@ -483,6 +483,15 @@ class FastPathTests(TempDirTestCase):
                            for row in table.to_pylist())
         self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
 
+    def test_compact_offsets_require_a_bound_for_the_whole_utf8_block(self):
+        choose = export_jsonl._block_text_type
+        for variable in ("hex", "json_string"):
+            self.assertEqual(choose(["", "", ""], ["json_integer", variable]), pa.large_string())
+        with mock.patch.object(export_jsonl, "WRITE_BLOCK_ROWS", 1 << 25):
+            # A 64-byte row would put the final offset exactly at 2**31.
+            self.assertEqual(choose(["a" * 31, ""], ["json_integer"]), pa.string())
+            self.assertEqual(choose(["\u00e9" * 16, ""], ["json_integer"]), pa.large_string())
+
     def test_float_dictionary_groups_keep_nullable_slices_and_projection_order(self):
         rows = export_jsonl.WRITE_BLOCK_ROWS + 13
         data = {"id": pa.array(range(rows), type=pa.int64())}

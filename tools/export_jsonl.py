@@ -170,13 +170,23 @@ def _hex_tokens(column: pa.Array) -> pa.Array:
     return pc.binary_join_element_wise(_QUOTE, digits, _QUOTE, _EMPTY)
 
 
-def _json_tokens(column: pa.Array) -> pa.Array:
+def _block_text_type(parts, encodings):
+    """Use 32-bit offsets only when every joined line has a fixed byte bound."""
+    fixed = {"json_integer", "json_number_finite", "json_boolean", "json_null"}
+    if not fixed.issuperset(encodings):
+        return _TEXT
+    # 32 bytes covers every finite Python float, 64-bit integer, bool and null.
+    row_bytes = sum(len(s.encode("utf-8")) for s in parts) + 32 * len(encodings)
+    return pa.string() if row_bytes * WRITE_BLOCK_ROWS < 1 << 31 else _TEXT
+
+
+def _json_tokens(column: pa.Array, text_type=_TEXT) -> pa.Array:
     """Encode distinct text and native half floats with Python's JSON rules."""
     return pa.array([None if v is None else _ENCODER.encode(v)
-                     for v in column.to_pylist()], type=_TEXT)
+                     for v in column.to_pylist()], type=text_type)
 
 
-def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
+def column_fragments(column: pa.Array, encoding: str, text_type=_TEXT) -> pa.Array:
     """JSON scalar tokens. The final join supplies the literal null for missing cells."""
     if pa.types.is_dictionary(column.type):
         # A Parquet dictionary can span many batches. Only escape values
@@ -184,7 +194,7 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
         used = column.indices.dictionary_encode()
         words = column.dictionary.take(used.dictionary)
         tokens = (_json_tokens(words) if encoding == "json_string"
-                  else column_fragments(words, encoding))
+                  else column_fragments(words, encoding, text_type))
         return tokens.take(used.indices)
     if encoding == "json_string":
         # Plain UTF-8 in Arrow can still repeat for thousands of rows.
@@ -192,21 +202,21 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
         words = column.dictionary_encode()
         return _json_tokens(words.dictionary).take(words.indices)
     if encoding in ("json_integer", "json_boolean"):
-        return pc.cast(column, _TEXT)
+        return pc.cast(column, text_type)
     if column.type == pa.float16():
         # On older Arrow, half floats reach the strict JSON encoder as
         # NumPy scalars. Keep its refusal instead of silently widening them.
-        return _json_tokens(column)
+        return _json_tokens(column, text_type)
     if encoding == "json_number_finite":
         if column.type == pa.float32():
-            tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)
+            tokens, indices = arrow_json.float32_tokens(column, repr, text_type=text_type)
         else:
-            tokens, indices = arrow_json.float64_tokens(column, repr, text_type=_TEXT)
+            tokens, indices = arrow_json.float64_tokens(column, repr, text_type=text_type)
         return tokens.take(indices)
     if encoding == "hex":
         return _hex_tokens(column)
     if encoding == "json_null":
-        return pa.nulls(len(column), type=_TEXT)
+        return pa.nulls(len(column), type=text_type)
     raise ValueError(f"unsupported encoding: {encoding}")
 
 
@@ -214,15 +224,15 @@ def write_block(handle, batch, template, encodings, float_groups) -> None:
     """Join rows directly in Arrow and write the contiguous UTF-8 data once."""
     columns = batch.columns
     shared = {}
+    text_type = template.text_type
     for group in float_groups:
         # Coordinates and angles often repeat. Format each bit pattern
         # once for the group, retaining just slices of the joined text.
-        values = pa.concat_arrays([columns[i] for i in group])
-        text = column_fragments(values, "json_number_finite")
+        text = column_fragments(pa.concat_arrays([columns[i] for i in group]), "json_number_finite", text_type)
         for offset, i in enumerate(group):
             shared[i] = text.slice(offset * batch.num_rows, batch.num_rows)
 
-    tokens = [shared[i] if i in shared else column_fragments(column, encoding)
+    tokens = [shared[i] if i in shared else column_fragments(column, encoding, text_type)
               for i, (column, encoding) in enumerate(zip(columns, encodings, strict=True))]
     template.write(handle, tokens)
 
@@ -264,7 +274,8 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         parts = [('{"type":"row","values":{' if i == 0 else ",") + encode(name) + ":"
                  for i, name in enumerate(names)]
         parts.append("}}\n")
-        template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows), _TEXT)
+        template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows),
+                                           _block_text_type(parts, encodings))
 
         def write(handle):
             nonlocal rows
