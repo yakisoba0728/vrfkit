@@ -29,12 +29,14 @@ class ForceMotion(Movement):
         def ordered(column):
             return self.data[column][self.order]
 
-        t = ordered("time_ms").astype(np.int64)
+        t = ordered("time_ms")
         a = ordered("character_net_guid")
-        self.stamps = ordered("timestamp").astype(np.int64)
+        self.stamps = ordered("timestamp")
         duplicate = self.keys[1:] == self.keys[:-1]
-        valid = ((self.order[1:] > self.order[:-1]) & (a[1:] == a[:-1]) & ~duplicate
-                 & (np.diff(self.stamps) == 1) & (np.diff(t) >= 0) & (np.diff(t) <= 25))
+        valid = (self.order[1:] > self.order[:-1]) & (a[1:] == a[:-1]) & ~duplicate
+        # Unsigned differences wrap at a clock reset. Check order independently.
+        valid &= (self.stamps[1:] > self.stamps[:-1]) & (np.diff(self.stamps) == 1)
+        valid &= (t[1:] >= t[:-1]) & (np.diff(t) <= 25)
         valid[1:] &= ~duplicate[:-1]
         valid[:-1] &= ~duplicate[1:]
         finite = np.ones(len(t), dtype=bool)
