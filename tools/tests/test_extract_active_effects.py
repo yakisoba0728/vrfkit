@@ -13,7 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
+from support import TempDirTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
 import extract_active_effects as effects
 
 
@@ -233,6 +233,8 @@ class TracksTests(TempDirTestCase):
 
     def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
         bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
+               '{"location": false, "linear_velocity":{"x":2}}',
+               '{"location":{"x":1}, "rotation":[]}', '{"linear_velocity":0}',
                '{"location":{"x":"a"},"linear_velocity":[]}']
         for token in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400", "9" * 400):
             bad.extend(MOVEMENT.replace(number, token) for number in ("-339", "954", "515", "643", "-766",
@@ -251,6 +253,18 @@ class TracksTests(TempDirTestCase):
         # "{}" is well formed JSON with no position: null, but not untyped.
         self.assertEqual(dict(untyped), {"Projectile_Wushu_4_Smoke_C": len(bad) - 1,
                                          "Wall_Manager_C": len(wall_bad)})
+
+    def test_non_text_tracks_are_kept_and_counted(self):
+        self._write_tracks([(SMOKE, "ReplicatedMovement", None),
+                            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", None)])
+        for value in (1, False, MOVEMENT.encode(), [1, 2, 3]):
+            with self.subTest(value=value):
+                replace_column_value(self.export / "fields.parquet", "value_str", value)
+                rows, untyped = effects.tracks(self.export)
+                self.assertEqual([row["time_ms"] for row in rows], [0, 1])
+                self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 1, "Wall_Manager_C": 1})
+                for row in rows:
+                    self.assertTrue(all(row[k] is None for k in ("x", "y", "z", "vx", "vy", "vz", "yaw")))
 
     def test_the_cli_writes_the_tracks_and_prints_the_untyped_count(self):
         out = self.root

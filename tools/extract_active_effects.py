@@ -239,6 +239,15 @@ def _number(value):
     raise ValueError("expected a finite coordinate")
 
 
+def _component(movement, key):
+    value = movement.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("expected a movement component")
+    return value
+
+
 def tracks(export: Path) -> tuple[list[dict], Counter]:
     """`(rows, untyped rows by class)` for actor_tracks.parquet, in wire order."""
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
@@ -257,16 +266,17 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                        source=row["field_name"].split(".", 1)[0])
             value = row["value_str"]
             try:
-                if value is None:
-                    raise ValueError("no value")
+                if not isinstance(value, str):
+                    raise ValueError("no text value")
                 if out["source"] == "ReplicatedMovement":
                     movement = json.loads(value)
-                    location = movement.get("location") or {}
-                    velocity = movement.get("linear_velocity") or {}
+                    location = _component(movement, "location")
+                    velocity = _component(movement, "linear_velocity")
+                    rotation = _component(movement, "rotation")
                     out.update(x=_number(location.get("x")), y=_number(location.get("y")),
                                z=_number(location.get("z")), vx=_number(velocity.get("x")),
                                vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
-                               yaw=_number((movement.get("rotation") or {}).get("yaw")))
+                               yaw=_number(rotation.get("yaw")))
                 else:
                     x, y, z = (_number(float(part)) for part in value.strip("()").split(","))
                     out.update(x=x, y=y, z=z)
