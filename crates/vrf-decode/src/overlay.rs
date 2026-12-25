@@ -291,8 +291,9 @@ pub fn resolve_field_type_with_checksum_hashed(
 /// class the table is keyed on: an alias, not duplicated entries that would
 /// drift. Sound while same-name properties have equal widths on both classes,
 /// which `check_decode_errors_corpus.py` tests on the Swiftplay replays.
-/// `_ClassNetCache` and `<Class>:<Function>` forms are not aliased: the table
-/// has no Bomb entries for them.
+/// `_ClassNetCache` and `<Class>:<Function>` forms are not aliased: of the
+/// table's Bomb entries for them only `SoundTheAlarm`'s carries a type, the
+/// rest say `Skip`.
 const GROUP_ALIASES: &[(&str, &str)] = &[
     (
         "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\

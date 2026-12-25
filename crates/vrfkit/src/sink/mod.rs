@@ -301,8 +301,9 @@ pub struct ExportStats {
     pub targeting_world_locations_decoded: u64,
 
     /// Child rows each measured array route emitted ([`Self::route_children`]):
-    /// a route whose layout moved refuses every leaf while the others keep the
-    /// array totals up.
+    /// a route that refuses its array falls to zero here while the others keep
+    /// the array totals up. A leaf that fits no rule is still emitted, untyped,
+    /// and counted, except on the routes that require exact members.
     pub route_children_player_information: u64,
     pub route_children_tracked_rewards: u64,
     pub route_children_selected_v2: u64,
@@ -509,9 +510,9 @@ impl ExportStats {
                     self.movement_rpc_errors = self
                         .movement_rpc_errors
                         .saturating_add(u64::from(error_count));
-                    self.movement_first_error.get_or_insert(format!(
-                        "{error_count} movement decode error(s) in one RPC batch"
-                    ));
+                    self.movement_first_error.get_or_insert_with(|| {
+                        format!("{error_count} movement decode error(s) in one RPC batch")
+                    });
                 }
             }
             Err(e) => {
