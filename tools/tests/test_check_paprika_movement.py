@@ -143,6 +143,25 @@ class AnchorTests(TempDirTestCase):
             self.assertEqual(summary["anchors"], 1)
         self.assertEqual(doc["classes"][E]["aim_1"], 1)
 
+    def test_an_anchor_matching_no_scale_fails_without_require_all(self):
+        """One good anchor cannot hide a miss; a Pull miss that the previous
+        motion's segment brackets is the measured exception (DATA.md)."""
+        status, doc = self.run_check(launch() + pickup(), spawn=(50000., 50000., 50000.))
+        counts = doc["classes"][PROXY]
+        self.assertEqual((status, counts["anchor_unmatched"], counts["contradictions"]), (1, 1, 0))
+        status, doc = self.run_check(launch() + pickup())
+        self.assertEqual((status, doc["classes"][PROXY]["anchor_unmatched"],
+                          doc["classes"][E]["anchor_bracketed"]), (0, 0, 0))
+        rows = launch()
+        rows.insert(3, movement(E, 100, 92, (1147, -2000, 350), (3500, 0, 0)))
+        for x, bracketed in ((1140.25, 1), (1010, 0)):
+            with self.subTest(x=x):
+                rows[-1].update(raw_bits=point(x))
+                status, doc = self.run_check(rows)
+                counts = doc["classes"][E]
+                self.assertEqual((status, counts["anchor_unmatched"], counts["anchor_bracketed"]),
+                                 (1 - bracketed, 1, bracketed))
+
     def test_dictionary_and_sparse_row_groups_match_plain(self):
         rows = launch() + launch(Q, 102) + pickup() + noise()
         expected = self.run_check(rows, "--require-all", "--compare-typed")

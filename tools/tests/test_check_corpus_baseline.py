@@ -385,6 +385,19 @@ class BaselineInputTests(TempDirTestCase):
                 measured.assert_not_called()
                 self.assertFalse(baseline.exists())
 
+    def test_a_corpus_naming_a_file_fails_instead_of_skipping(self):
+        root = self.tmp()
+        corpus = root / "a.vrf"
+        corpus.write_bytes(b"replay")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps(measurement({"a.vrf": CLEAN_ENTRY})), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            code, output, measured = self.run_main(baseline, "--corpus", corpus)
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        measured.assert_not_called()
+
     def test_an_empty_corpus_without_a_baseline_still_uses_the_skip_policy(self):
         root = self.tmp()
         with mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):

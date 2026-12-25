@@ -5,6 +5,7 @@ export of the SAME replay. Counts, IDs and checksums are consistency tests,
 not a source identity. Never mix files. Only the measured stable groups
 and single declaration per field are accepted. A co-occurring command
 alone does not establish an alias or a causal link.
+Exit 1 on any failure, 2 when the export holds no recovered call to check.
 """
 from __future__ import annotations
 
@@ -203,11 +204,12 @@ def main():
     parser.add_argument("--trace", type=Path, required=True)
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.export_dir, args.trace), sort_keys=True))
+        report = check(args.export_dir, args.trace)
     except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
         console(f"check-rpc-frames: {error}", file=sys.stderr)
         return 1
-    return 0
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["calls"] else 2
 
 
 if __name__ == "__main__":
