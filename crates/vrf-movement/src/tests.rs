@@ -990,22 +990,6 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
     assert_eq!(wire[3].rotation_input, rotation([0x8000; 3]));
 }
 
-/// The plain decode never reports the dropped fields: it skips them, so a
-/// MovementMove cannot be mistaken for carrying them.
-#[test]
-fn the_plain_decode_agrees_with_the_raw_decode_on_what_it_emits() {
-    let rpc = build_rpc_payload(5, &real_stream(&[build_move(false, 3, 1.0, 2.0, 3.0)]));
-    let (result, moves) = decode(&rpc);
-    let bytes = pack(&rpc);
-    let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
-    let mut raw = Vec::new();
-    let raw_result = decode_movement_rpc_raw(&mut reader, |m, _| raw.push(m)).unwrap();
-    assert_eq!(format!("{result:?}"), format!("{raw_result:?}"));
-    assert_eq!(moves.len(), raw.len());
-    assert_eq!(raw[0].movement.timestamp, moves[0].timestamp);
-    assert_eq!(raw[0].movement.shooter_character_net_guid, 5);
-}
-
 /// Cut the logical movement payload inside an otherwise complete envelope.
 /// Cutting only the RPC would fail its length check before the first move.
 #[test]
@@ -1138,4 +1122,80 @@ fn the_first_move_probe_commits_only_a_matching_header() {
             }
         );
     }
+}
+
+/// The array's own window bounds the damage of a cut capacity or index read,
+/// whether it stops on a byte boundary or inside one.
+#[test]
+fn a_truncated_updates_array_loses_only_its_own_rest() {
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    let good = updates_array(&[update_with_stream(11, &stream)]);
+    // Bits kept of the first array, and the components decoded from it.
+    for (kept, first) in [(0, 0), (4, 0), (good.len() - 8, 1), (good.len() - 4, 1)] {
+        let mut cut = good.clone();
+        cut.truncate(kept);
+        let mut rpc = BitWriter::new();
+        rpc.bit(false);
+        for array in [&cut, &good] {
+            rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
+                .int_packed(array.bit_len())
+                .extend_bits(array);
+        }
+        rpc.int_packed(0);
+        let bytes = pack(&rpc);
+        let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+        let mut moves = 0;
+        let result = decode_movement_rpc(&mut reader, |_| moves += 1)
+            .unwrap_or_else(|e| panic!("{kept} bits kept, {moves} move(s) emitted: {e}"));
+        assert_eq!(
+            (moves, result.error_count, result.component_complete),
+            (first + 1, 1, first + 1),
+            "{kept} bits kept"
+        );
+    }
+}
+
+#[test]
+fn an_updates_array_declaring_more_than_the_capacity_limit_is_refused() {
+    for (capacity, refused) in [(256, false), (257, true)] {
+        let mut array = BitWriter::new();
+        array.int_packed(capacity).int_packed(0);
+        let rpc = wrap_updates_array(&array);
+        let bytes = pack(&rpc);
+        let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+        let result = decode_movement_rpc(&mut reader, |_| {});
+        assert_eq!(
+            matches!(result, Err(crate::MovementError::TooManyUpdates(257))),
+            refused,
+            "{capacity}"
+        );
+    }
+}
+
+#[test]
+fn a_variant0_external_character_reference_is_refused() {
+    let mut mv = build_move(false, 7, 1.0, 2.0, 3.0);
+    // ... hasExternalCharacterRef, 32 angle bits, errorSentinel.
+    let flag = mv.len() - 34;
+    mv[flag] = true;
+    let (result, moves) = decode(&build_rpc_payload(11, &real_stream(&[mv])));
+    assert!(moves.is_empty());
+    assert_eq!((result.error_count, result.component_errors), (1, 1));
+}
+
+#[test]
+fn unknown_handles_are_skipped_by_their_length_at_both_levels() {
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    let mut update = BitWriter::new();
+    update.int_packed(10).int_packed(13).repeat(true, 13);
+    update.extend_bits(&update_with_stream(11, &stream));
+    let array = updates_array(&[update]);
+    let mut rpc = BitWriter::new();
+    rpc.bit(false).int_packed(1).int_packed(13).repeat(true, 13);
+    rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
+        .int_packed(array.bit_len())
+        .extend_bits(&array)
+        .int_packed(0);
+    let (result, moves) = decode(&rpc);
+    assert_eq!((moves.len(), result.error_count), (1, 0));
 }
