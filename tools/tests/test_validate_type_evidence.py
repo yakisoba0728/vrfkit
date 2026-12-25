@@ -393,6 +393,8 @@ class ExportDiscoveryTests(TempDirTestCase):
         except OSError as exc:
             if not link_denied(exc):
                 raise
+        expected = [*root.rglob("fields.parquet"), *root.rglob("checkpoint_fields.parquet")]
+        self.assertEqual(list(validate_type_evidence.parquet_files(root)), expected)
         spec = root / "spec.json"
         spec.write_text(json.dumps(self.SPEC), encoding="utf-8")
         code, stdout, stderr = run_cli(main, str(root), str(spec), "--export-id", "id")

@@ -510,6 +510,9 @@ def parquet_files(root: Path, export_ids=None, skipped=None):
             if name not in files:
                 continue
             path = files[name]
+            # Python 3.11 matched literal names with a target existence check.
+            if sys.version_info < (3, 12) and not path_exists(path):
+                continue
             leftover = generated_ancestor(path, root)
             if leftover is not None:
                 if skipped is not None:
