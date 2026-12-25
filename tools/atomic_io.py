@@ -152,10 +152,18 @@ def output_entry(path: Path) -> Path:
     return _resolve(path.parent) / path.name if path.name != ".." else _resolve(path)
 
 
-def require_regular_output(path: Path) -> None:
-    """Allow an absent file or a regular file, without following a final link."""
+def _check_parent_creation(path: Path) -> None:
+    if ".." in path.parts and not path.exists() and path_lexists(output_entry(path)):
+        raise FileExistsError(f"creating the parent would expose an existing output: {path}")
+
+
+def require_regular_output(path: Path) -> Path:
+    """Return a new or regular file entry, without following a final link."""
+    _check_parent_creation(path)
+    path = output_entry(path)
     if is_link(path) or (path_exists(path) and not is_file(path)):
         raise ValueError(f"output must be a regular file: {path}")
+    return path
 
 
 def refuse_input_path(out: Path, protected) -> None:
@@ -620,10 +628,7 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
 def atomic_write_file(path: Path, write) -> None:
     """Replace a file atomically with what `write(handle)` writes to a binary
     handle -- `atomic_write_text` for writers such as pq.write_table."""
-    if ".." in path.parts and not path.exists():
-        entry = output_entry(path)
-        if path_lexists(entry):
-            raise FileExistsError(f"creating the parent would expose an existing output: {path}")
+    _check_parent_creation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     parent = _resolve(path.parent)
     target = require_descendant(path, parent)
@@ -666,11 +671,9 @@ def staged_pair(out: Path, other: Path, *, label="output"):
     Each rename is atomic on its own volume. Readers can see the intermediate
     state between renames, and a process that is killed cannot roll back.
     """
-    out, other = output_entry(out), output_entry(other)
+    out, other = require_regular_output(out), require_regular_output(other)
     if out.is_relative_to(other) or other.is_relative_to(out):
         raise ValueError("paired outputs must be separate files")
-    for path in (out, other):
-        require_regular_output(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     other.parent.mkdir(parents=True, exist_ok=True)
     with staging_directory(out.parent) as first, staging_directory(other.parent) as second:

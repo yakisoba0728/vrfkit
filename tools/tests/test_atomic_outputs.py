@@ -276,6 +276,12 @@ class AtomicOutputTests(TempDirTestCase):
                         Path, "exists", lambda p: p != alias and exists(p)))
                     with self.assertRaises(error):
                         atomic_io.atomic_write_text(alias, "new")
+                    peer = root / "peer"
+                    for pair in ((alias, peer), (peer, alias)):
+                        with self.subTest(pair=pair), self.assertRaises(error):
+                            with atomic_io.staged_pair(*pair):
+                                self.fail("a hidden destination must be refused before staging")
+                    self.assertFalse(peer.exists())
                 self.assertEqual(saved.read_bytes(), b"previous")
                 self.assertFalse((root / "missing").exists())
 
