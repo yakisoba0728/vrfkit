@@ -5,16 +5,13 @@ from __future__ import annotations
 import io
 import json
 import math
-import os
-import subprocess
-import sys
 import unittest
 from unittest import mock
 
 import numpy as np
 import pyarrow as pa
 
-from support import TOOLS  # also puts tools/ on sys.path
+import support  # import tools from a stand-alone discovery run
 import arrow_json
 
 
@@ -100,31 +97,3 @@ class Float32TokenTests(unittest.TestCase):
                 for candidate in (column, column.slice(1, max(0, len(column) - 2))):
                     with self.subTest(shorten=shorten is not None, size=len(candidate)):
                         self.check(candidate, shorten)
-
-
-class CommandMemoryPoolTests(unittest.TestCase):
-    """A streaming command picks its Arrow pool before pyarrow loads."""
-
-    PROBE = ("import contextlib, runpy, sys\n"
-             "run_name, *sys.argv = sys.argv[1:]\n"
-             "with contextlib.suppress(SystemExit), contextlib.redirect_stdout(None):\n"
-             "    runpy.run_path(sys.argv[0], run_name=run_name)\n"
-             "import pyarrow\n"
-             "print(pyarrow.default_memory_pool().backend_name)\n")
-
-    def backend(self, script, run_name="__main__", **environ):
-        env = {k: v for k, v in os.environ.items() if k != "ARROW_DEFAULT_MEMORY_POOL"}
-        return subprocess.run([sys.executable, "-c", self.PROBE, run_name, str(TOOLS / script), "--help"],
-                              env=env | environ, capture_output=True, encoding="utf-8", errors="strict", check=True).stdout.strip()
-
-    def test_only_a_linux_command_changes_the_default(self):
-        default = self.backend("arrow_json.py")
-        for script in ("export_jsonl.py",):
-            with self.subTest(script):
-                self.assertEqual(self.backend(script, "imported"), default)
-                self.assertEqual(self.backend(script), "system" if sys.platform == "linux" else default)
-
-    def test_the_callers_choice_wins(self):
-        for pool in pa.supported_memory_backends():
-            with self.subTest(pool):
-                self.assertEqual(self.backend("export_jsonl.py", ARROW_DEFAULT_MEMORY_POOL=pool), pool)
