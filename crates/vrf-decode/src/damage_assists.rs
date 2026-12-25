@@ -122,6 +122,61 @@ fn packed_field(r: &mut BitReader<'_>, handle: u8) -> Result<u32, Error> {
     Ok(value)
 }
 
+/// One element after its index: kind, player, the fields this route carries
+/// and the terminator. A player already in `seen` is refused before the
+/// equippable and tag are read.
+fn read_assist(
+    r: &mut BitReader<'_>,
+    parent: u8,
+    fields: Fields,
+    seen: &[Assist],
+) -> Result<Assist, Error> {
+    expect(r, parent + 2)?;
+    expect(r, 5)?;
+    let code = r.read_bits(5)? as u8;
+    let player = packed_field(r, parent + 2)?;
+    if !(1..=15).contains(&code)
+        || player == 0
+        || player & 1 != 0
+        || seen.iter().any(|x| x.player_state_net_guid == player)
+    {
+        return Err(Error::Value);
+    }
+    let equippable = match fields {
+        Fields::Player => None,
+        Fields::Instance => {
+            let id = packed_field(r, parent + 3)?;
+            if id & 1 != 0 {
+                return Err(Error::Value);
+            }
+            Some(Equippable::Instance(id))
+        }
+        Fields::Class | Fields::Tagged => {
+            let id = packed_field(r, parent + 3)?;
+            if id != 0 && id & 1 == 0 {
+                return Err(Error::Value);
+            }
+            Some(Equippable::Class(id))
+        }
+    };
+    let tag_index = if matches!(fields, Fields::Tagged) {
+        let tag = packed_field(r, parent + 4)?;
+        if !(1..=65535).contains(&tag) {
+            return Err(Error::Value);
+        }
+        Some(tag as u16)
+    } else {
+        None
+    };
+    expect(r, 0)?;
+    Ok(Assist {
+        assist_type: code,
+        player_state_net_guid: player,
+        equippable,
+        tag_index,
+    })
+}
+
 /// Decode one present `AssistsList` from a full `replay_build` string and
 /// measured RPC. An omitted array is not an encoded empty list. Keep the
 /// source bits and the rejection on error.
@@ -143,52 +198,8 @@ pub fn decode(
     let mut result = Vec::with_capacity(count.into());
     for index in 1..=count {
         expect(&mut r, index)?;
-        expect(&mut r, parent + 2)?;
-        expect(&mut r, 5)?;
-        let code = r.read_bits(5)? as u8;
-        let player = packed_field(&mut r, parent + 2)?;
-        if !(1..=15).contains(&code)
-            || player == 0
-            || player & 1 != 0
-            || result
-                .iter()
-                .any(|x: &Assist| x.player_state_net_guid == player)
-        {
-            return Err(Error::Value);
-        }
-        let equippable = match fields {
-            Fields::Player => None,
-            Fields::Instance => {
-                let id = packed_field(&mut r, parent + 3)?;
-                if id & 1 != 0 {
-                    return Err(Error::Value);
-                }
-                Some(Equippable::Instance(id))
-            }
-            Fields::Class | Fields::Tagged => {
-                let id = packed_field(&mut r, parent + 3)?;
-                if id != 0 && id & 1 == 0 {
-                    return Err(Error::Value);
-                }
-                Some(Equippable::Class(id))
-            }
-        };
-        let tag_index = if matches!(fields, Fields::Tagged) {
-            let tag = packed_field(&mut r, parent + 4)?;
-            if !(1..=65535).contains(&tag) {
-                return Err(Error::Value);
-            }
-            Some(tag as u16)
-        } else {
-            None
-        };
-        expect(&mut r, 0)?;
-        result.push(Assist {
-            assist_type: code,
-            player_state_net_guid: player,
-            equippable,
-            tag_index,
-        });
+        let assist = read_assist(&mut r, parent, fields, &result)?;
+        result.push(assist);
     }
     expect(&mut r, 0)?;
     if !r.at_end() {

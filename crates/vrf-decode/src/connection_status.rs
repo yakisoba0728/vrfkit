@@ -217,49 +217,7 @@ fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta
         }
         previous_index = Some(index);
 
-        let mut subject = None;
-        let mut afk = None;
-        let mut status = None;
-        let mut mask = 0u8;
-        let mut previous_handle = None;
-        loop {
-            let encoded_handle = packed(&mut r)?;
-            if encoded_handle == 0 {
-                break;
-            }
-            let handle = encoded_handle - 1;
-            if previous_handle.is_some_and(|prev| handle <= prev) {
-                return Err(Error::Layout);
-            }
-            previous_handle = Some(handle);
-            let offset = handle.checked_sub(parent).ok_or(Error::Layout)?;
-            let width = packed(&mut r)?;
-            match (offset, width) {
-                (1, SUBJECT_BITS) => subject = Some(read_subject(&mut r)?),
-                (2, AFK_BITS) => afk = Some(r.read_bit()?),
-                (3, STATUS_BITS) => {
-                    let code = r.read_bits(STATUS_BITS)? as u8;
-                    if !(1..=4).contains(&code) {
-                        return Err(Error::Value);
-                    }
-                    status = Some(code);
-                }
-                _ => return Err(Error::Layout),
-            }
-            mask |= 1u8 << (offset - 1);
-        }
-        let route = matches!(mask, 0b111 | 0b010 | 0b100 | 0b110)
-            || (base && matches!(mask, 0b001 | 0b101))
-            || (parent == 29 && mask == 0b011);
-        if !route {
-            return Err(Error::Layout);
-        }
-        changes.push(Change {
-            index: index as u8,
-            subject,
-            afk,
-            status,
-        });
+        changes.push(read_change(&mut r, parent, base, index as u8)?);
     }
     if changes.is_empty() {
         return Err(Error::Layout);
@@ -271,4 +229,55 @@ fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta
         capacity: capacity as u8,
         changes,
     })
+}
+
+/// Whether this set of present members was measured for `parent`. `mask` bit 0
+/// is the subject, bit 1 AFK, bit 2 the status.
+fn route_is_measured(parent: u32, base: bool, mask: u8) -> bool {
+    matches!(mask, 0b111 | 0b010 | 0b100 | 0b110)
+        || (base && matches!(mask, 0b001 | 0b101))
+        || (parent == 29 && mask == 0b011)
+}
+
+/// One changed slot: fields under strictly increasing handles up to the element
+/// terminator, after which the set of members present is checked.
+fn read_change(r: &mut BitReader<'_>, parent: u32, base: bool, index: u8) -> Result<Change, Error> {
+    let mut change = Change {
+        index,
+        subject: None,
+        afk: None,
+        status: None,
+    };
+    let mut mask = 0u8;
+    let mut previous_handle = None;
+    loop {
+        let encoded_handle = packed(r)?;
+        if encoded_handle == 0 {
+            break;
+        }
+        let handle = encoded_handle - 1;
+        if previous_handle.is_some_and(|prev| handle <= prev) {
+            return Err(Error::Layout);
+        }
+        previous_handle = Some(handle);
+        let offset = handle.checked_sub(parent).ok_or(Error::Layout)?;
+        let width = packed(r)?;
+        match (offset, width) {
+            (1, SUBJECT_BITS) => change.subject = Some(read_subject(r)?),
+            (2, AFK_BITS) => change.afk = Some(r.read_bit()?),
+            (3, STATUS_BITS) => {
+                let code = r.read_bits(STATUS_BITS)? as u8;
+                if !(1..=4).contains(&code) {
+                    return Err(Error::Value);
+                }
+                change.status = Some(code);
+            }
+            _ => return Err(Error::Layout),
+        }
+        mask |= 1u8 << (offset - 1);
+    }
+    if !route_is_measured(parent, base, mask) {
+        return Err(Error::Layout);
+    }
+    Ok(change)
 }
