@@ -68,7 +68,6 @@ def decode(raw: bytes, bit_count: int, build: str) -> dict:
         raise WireError("input_padding")
     if raw[-1] and (tag != 4 or raw[-1] != 1):
         raise WireError("input_trailer")
-    event = {"tag": tag, "bit_length": n}
     if tag == 0 and n == 41:
         code = (payload >> 1) & 15
         seconds, = struct.unpack("<f", (payload >> 5).to_bytes(4, "little"))
@@ -76,22 +75,23 @@ def decode(raw: bytes, bit_count: int, build: str) -> dict:
             raise WireError("button_code")
         if not math.isfinite(seconds) or (seconds < 0 and seconds != -1):
             raise WireError("movement_time")
-        event.update(kind="timed_button", pressed=bool(payload & 1), code=code,
-                     button_hint=BUTTON_HINTS.get(code), movement_time_seconds=seconds)
-    elif tag == 1 and n == 15:
+        return {"tag": tag, "bit_length": n, "kind": "timed_button", "pressed": bool(payload & 1),
+                "code": code, "button_hint": BUTTON_HINTS.get(code), "movement_time_seconds": seconds}
+    if tag == 1 and n == 15:
         slot, item_index = _selection(payload >> 1, build)
-        event.update(kind="slot_button", pressed=bool(payload & 1), slot=slot, item_index=item_index)
-    elif tag == 3 and n == 6 and payload in (0, 1):
-        event.update(kind="jump", pressed=bool(payload))
-    elif tag in (4, 8) and (n in (20, 28) or (tag == 4 and n == 12)):
+        return {"tag": tag, "bit_length": n, "kind": "slot_button", "pressed": bool(payload & 1),
+                "slot": slot, "item_index": item_index}
+    if tag == 3 and n == 6 and payload in (0, 1):
+        return {"tag": tag, "bit_length": n, "kind": "jump", "pressed": bool(payload)}
+    if tag in (4, 8) and (n in (20, 28) or (tag == 4 and n == 12)):
         if tag == 8 and build in NO_RELINQUISH:
             raise WireError("unvalidated_variant")
-        event.update(kind="equip" if tag == 4 else "relinquish",
-                     item_net_guid=_item(payload, (n - 4) // 8))
+        event = {"tag": tag, "bit_length": n, "kind": "equip" if tag == 4 else "relinquish",
+                 "item_net_guid": _item(payload, (n - 4) // 8)}
         if tag == 4:
             event["trailer"] = bool(raw[-1])
-    elif tag == 10 and n == 13 and payload in (1, 254, 255, 257, 510):
-        event.update(kind="interaction", code=payload & 255, pressed=bool(payload >> 8))
-    else:
-        raise WireError("unsupported_variant")
-    return event
+        return event
+    if tag == 10 and n == 13 and payload in (1, 254, 255, 257, 510):
+        return {"tag": tag, "bit_length": n, "kind": "interaction",
+                "code": payload & 255, "pressed": bool(payload >> 8)}
+    raise WireError("unsupported_variant")

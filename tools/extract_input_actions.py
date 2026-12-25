@@ -20,7 +20,8 @@ from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import Bits, PendingTuples, WireError, iter_selected, raw_hex, read_parquet, text_mask
+from wire_bits import (PendingTuples, WireError, iter_selected, raw_hex, read_parquet, text_mask,
+                       valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -76,10 +77,11 @@ def _classes(export):
 
 
 def _id(row):
-    bits = Bits(row.raw_bits, row.bit_count)
-    if bits.remaining() != 32 or row.compatible_checksum != ID_CHECKSUM:
+    if not valid_window(row.raw_bits, row.bit_count):
+        raise WireError("invalid_window")
+    if row.bit_count != 32 or row.compatible_checksum != ID_CHECKSUM:
         raise WireError("player_id_identity")
-    value = bits.i32()
+    value = int.from_bytes(row.raw_bits, "little", signed=True)
     typed = row.value_i64
     if row.other_typed or (typed is not None and (type(typed) is not int or value != typed)):
         raise WireError("player_id_disagreement")
@@ -120,14 +122,15 @@ class Characters:
             return {"status": "unknown_player_id"}
         if len(states) != 1:
             return {"status": "ambiguous_player_id"}
-        (actor, ordinal), = states.items()
-        entry = {"state_net_guid": actor, "state_id_row_ordinal": ordinal}
+        (actor, state_ordinal), = states.items()
         spawn = self.characters.get(actor)
         if spawn is None:
-            return {**entry, "status": "no_character_observed"}
+            return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
+                    "status": "no_character_observed"}
         ordinal, pawn = spawn
-        return {**entry, "status": "mapped" if pawn else "cleared", "character_net_guid": pawn,
-                "spawn_row_ordinal": ordinal}
+        return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
+                "status": "mapped" if pawn else "cleared",
+                "character_net_guid": pawn, "spawn_row_ordinal": ordinal}
 
 
 def _window(pair):
@@ -141,7 +144,7 @@ def _window(pair):
 
 def _record(player, data, build, declared, characters, inventory, classes):
     first = (player or data)[1]
-    event = {"identity": dict(zip(COORDINATES, first[:COORDINATE_COUNT])),
+    event = {"identity": dict(zip(COORDINATES, first)),
              "player_parameter": _window(player), "data_parameter": _window(data),
              "player_id": None, "association": None, "input": None, "slot_observation": None}
     try:

@@ -39,11 +39,15 @@ def _follows(pending, symbol, record):
     if symbol[0] == 3 and previous not in ((1, 15), (1, 0)):
         return False
     a, b = before["identity"], record["identity"]
-    if (any(a[k] is None for k in ("time_ms", "packet_id", "actor_net_guid", "channel_index"))
+    if (a["time_ms"] is None or a["packet_id"] is None or a["actor_net_guid"] is None
+            or a["channel_index"] is None
             or a["packet_id"] + 1 != b["packet_id"] or before["player_id"] != record["player_id"]
             or before["data_parameter"]["physical_row_ordinal"] + 1
-            != record["player_parameter"]["physical_row_ordinal"] or any(a[k] != b[k] for k in KEYS)):
+            != record["player_parameter"]["physical_row_ordinal"]):
         return False
+    for key in KEYS:
+        if a[key] != b[key]:
+            return False
     if symbol[0] == 0:
         return (struct.pack("<f", before["input"]["movement_time_seconds"])
                 == struct.pack("<f", record["input"]["movement_time_seconds"]))
@@ -51,6 +55,9 @@ def _follows(pending, symbol, record):
 
 
 def _summary(pending, build, index, start):
+    # A batch needs every core button and at least one slot.
+    if len(pending) <= len(CORE):
+        return None
     first, last = pending[0][1], pending[-1][1]
     timed = [code for (tag, code), _ in pending if tag == 0]
     slots = [slot for (tag, slot), _ in pending if tag == 1]

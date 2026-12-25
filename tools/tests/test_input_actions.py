@@ -371,6 +371,17 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(record["input"])
             self.assertEqual(bytes.fromhex(record["data_parameter"]["raw_bits_hex"]), raw)
 
+    def test_signed_player_ids_and_window_error_order(self):
+        p, d = call(select(0), pid=-(1 << 31))
+        bad = dict(p, compatible_checksum=0)
+        root = self.tmp()
+        rows = [p, d, bad, d, dict(bad, raw_bits=b""), d, dict(p, bit_count=31), d]
+        tool.extract(generate(root, rows), root / "result")
+        records = list(actions(root / "result"))
+        self.assertEqual(records[0]["player_id"], -(1 << 31))
+        self.assertEqual([r["status"] for r in records], [
+            "decoded", "player_id_identity", "invalid_window", "player_id_identity"])
+
     def test_field_mask_handles_nulls_unknowns_and_dictionary_slices(self):
         known = [tool.PLAYER_ID, tool.EVENT_DATA, "PlayerId", "SpawnedCharacter",
                  "ItemSlots", "Contents", "MultiContents"]
