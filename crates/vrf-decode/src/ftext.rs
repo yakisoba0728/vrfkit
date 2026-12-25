@@ -10,6 +10,7 @@ use vrf_bitio::{BitError, BitReader};
 
 pub(crate) const STRING_TABLE_HISTORY: u8 = 11;
 const FORMAT_HISTORY: u8 = 3;
+const AS_NUMBER_HISTORY: u8 = 4;
 const MAX_STRING_BYTES: u64 = 64 * 1024;
 const MAX_DEPTH: u16 = 16;
 const MAX_NODES: u16 = 256;
@@ -312,88 +313,9 @@ fn decode_tree<T: TextOutput>(
     let flags = r.read_u32()?;
     let history = r.read_u8()?;
     match history {
-        STRING_TABLE_HISTORY => {
-            if r.read_bit()? {
-                return Err(FTextTreeError::UnsupportedNameForm);
-            };
-            let name = read_string(r, T::RETAIN)?;
-            let number = r.read_i32()?;
-            if number < 0 {
-                return Err(FTextTreeError::NegativeNameSuffix { number });
-            };
-            let key = if let Some(dst) = out_key {
-                *dst = read_string(r, true)?;
-                String::new()
-            } else {
-                read_string(r, T::RETAIN)?
-            };
-            Ok(T::node(history, || FTextTree::StringTable {
-                flags,
-                table: FTextName { name, number },
-                key,
-            }))
-        }
-        FORMAT_HISTORY => {
-            let source = decode_tree::<T>(r, depth + 1, nodes, None)?;
-            let actual = r.read_i32()?;
-            if !(0..=MAX_FORMAT_ARGUMENTS).contains(&actual) {
-                return Err(FTextTreeError::InvalidArgumentCount {
-                    max: MAX_FORMAT_ARGUMENTS,
-                    actual,
-                });
-            };
-            let mut arguments = Vec::with_capacity(if T::RETAIN { actual as usize } else { 0 });
-            for _ in 0..actual {
-                charge_node_budget(nodes)?;
-                let name = read_string(r, T::RETAIN)?;
-                let tag = r.read_u8()?;
-                let value = match tag {
-                    0 => {
-                        let raw = r.read_u64()?;
-                        T::RETAIN.then_some(FTextArgumentValue::U64Bits(raw))
-                    }
-                    4 => decode_tree::<T>(r, depth + 1, nodes, None)?.into_argument(),
-                    _ => return Err(FTextTreeError::UnsupportedArgumentTag { tag }),
-                };
-                if let Some(value) = value {
-                    arguments.push(FTextArgument { name, tag, value });
-                }
-            }
-            Ok(source.format(flags, arguments))
-        }
-        4 => {
-            // `FFormatArgumentValue`: a type byte, then the value. Only a
-            // double (3) has been observed; any other type is refused rather
-            // than read with a guessed width.
-            let tag = r.read_u8()?;
-            if tag != 3 {
-                return Err(FTextTreeError::UnsupportedArgumentTag { tag });
-            }
-            let source = r.read_f64()?;
-            if !source.is_finite() {
-                return Err(FTextTreeError::NonFiniteNumber);
-            }
-            let format = if read_archive_bool(r)? {
-                Some(FTextNumberFormat {
-                    always_sign: read_archive_bool(r)?,
-                    use_grouping: read_archive_bool(r)?,
-                    rounding_mode: r.read_u8()? as i8,
-                    minimum_integral_digits: r.read_i32()?,
-                    maximum_integral_digits: r.read_i32()?,
-                    minimum_fractional_digits: r.read_i32()?,
-                    maximum_fractional_digits: r.read_i32()?,
-                })
-            } else {
-                None
-            };
-            let culture = read_string(r, T::RETAIN)?;
-            Ok(T::node(history, || FTextTree::AsNumber {
-                flags,
-                source_bits: source.to_bits(),
-                format,
-                culture,
-            }))
-        }
+        STRING_TABLE_HISTORY => string_table(r, flags, out_key),
+        FORMAT_HISTORY => format_history(r, flags, depth, nodes),
+        AS_NUMBER_HISTORY => as_number(r, flags),
         255 => {
             if flags != 0 || r.read_i32()? != 0 {
                 Err(FTextTreeError::InvalidEmptyForm)
@@ -405,6 +327,108 @@ fn decode_tree<T: TextOutput>(
             discriminator: history,
         }),
     }
+}
+
+/// History 11. A requested key goes to `out_key` instead of the node.
+#[inline]
+fn string_table<T: TextOutput>(
+    r: &mut BitReader<'_>,
+    flags: u32,
+    out_key: Option<&mut String>,
+) -> Result<T, FTextTreeError> {
+    if r.read_bit()? {
+        return Err(FTextTreeError::UnsupportedNameForm);
+    }
+    let name = read_string(r, T::RETAIN)?;
+    let number = r.read_i32()?;
+    if number < 0 {
+        return Err(FTextTreeError::NegativeNameSuffix { number });
+    }
+    let key = if let Some(dst) = out_key {
+        *dst = read_string(r, true)?;
+        String::new()
+    } else {
+        read_string(r, T::RETAIN)?
+    };
+    Ok(T::node(STRING_TABLE_HISTORY, || FTextTree::StringTable {
+        flags,
+        table: FTextName { name, number },
+        key,
+    }))
+}
+
+/// History 3: a source text, then the counted arguments. Each argument is
+/// charged to the node budget before its name is read, and nested texts are
+/// one level deeper and never fill a caller's key.
+#[inline]
+fn format_history<T: TextOutput>(
+    r: &mut BitReader<'_>,
+    flags: u32,
+    depth: u16,
+    nodes: &mut u16,
+) -> Result<T, FTextTreeError> {
+    let source = decode_tree::<T>(r, depth + 1, nodes, None)?;
+    let actual = r.read_i32()?;
+    if !(0..=MAX_FORMAT_ARGUMENTS).contains(&actual) {
+        return Err(FTextTreeError::InvalidArgumentCount {
+            max: MAX_FORMAT_ARGUMENTS,
+            actual,
+        });
+    }
+    let mut arguments = Vec::with_capacity(if T::RETAIN { actual as usize } else { 0 });
+    for _ in 0..actual {
+        charge_node_budget(nodes)?;
+        let name = read_string(r, T::RETAIN)?;
+        let tag = r.read_u8()?;
+        let value = match tag {
+            0 => {
+                let raw = r.read_u64()?;
+                T::RETAIN.then_some(FTextArgumentValue::U64Bits(raw))
+            }
+            4 => decode_tree::<T>(r, depth + 1, nodes, None)?.into_argument(),
+            _ => return Err(FTextTreeError::UnsupportedArgumentTag { tag }),
+        };
+        if let Some(value) = value {
+            arguments.push(FTextArgument { name, tag, value });
+        }
+    }
+    Ok(source.format(flags, arguments))
+}
+
+/// History 4: an `FFormatArgumentValue` (a type byte, then the value),
+/// optional formatting options and the target culture.
+#[inline]
+fn as_number<T: TextOutput>(r: &mut BitReader<'_>, flags: u32) -> Result<T, FTextTreeError> {
+    // Only a double (3) has been observed; any other type is refused rather
+    // than read with a guessed width.
+    let tag = r.read_u8()?;
+    if tag != 3 {
+        return Err(FTextTreeError::UnsupportedArgumentTag { tag });
+    }
+    let source = r.read_f64()?;
+    if !source.is_finite() {
+        return Err(FTextTreeError::NonFiniteNumber);
+    }
+    let format = if read_archive_bool(r)? {
+        Some(FTextNumberFormat {
+            always_sign: read_archive_bool(r)?,
+            use_grouping: read_archive_bool(r)?,
+            rounding_mode: r.read_u8()? as i8,
+            minimum_integral_digits: r.read_i32()?,
+            maximum_integral_digits: r.read_i32()?,
+            minimum_fractional_digits: r.read_i32()?,
+            maximum_fractional_digits: r.read_i32()?,
+        })
+    } else {
+        None
+    };
+    let culture = read_string(r, T::RETAIN)?;
+    Ok(T::node(AS_NUMBER_HISTORY, || FTextTree::AsNumber {
+        flags,
+        source_bits: source.to_bits(),
+        format,
+        culture,
+    }))
 }
 
 /// An archive `bool`: Unreal serializes it as a whole u32.
