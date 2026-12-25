@@ -455,6 +455,45 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(pending), [(3, ("c", 3)), (4, (None, 4)), (6, ("e", 6))])
         self.assertEqual(list(pending), [])
 
+    def test_presence_keeps_false_zero_and_empty_strings_across_pending_and_fallback(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [True, False, True, True, True],
+                                 "n": [None, None, 0., None, None],
+                                 "b": [False, True, None, None, None],
+                                 "s": pa.array([None, None, None, "", None]).dictionary_encode()}),
+                       path, row_group_size=3)
+        mask = lambda batch: batch["keep"]
+        check = ("extra", ("missing", "s", "n", "b"))
+        expected = [(0, True), (2, True), (3, True), (4, False)]
+        rows = wire.iter_selected(path, ["keep"], mask, presence=check, as_tuple=True)
+        self.assertEqual(list(rows), [(i, (True, flag)) for i, flag in expected])
+        for budget in (512, 0):
+            with self.subTest(budget=budget):
+                pending = wire.PendingTuples(mask, ["keep"], limit_bytes=budget, presence=check)
+                rows = wire.iter_selected(path, ["keep"], mask, collect=[pending], batch_size=2)
+                self.assertEqual(list(rows), [(i, {"keep": True}) for i, _ in expected])
+                self.assertEqual(pending.overflow, budget == 0)
+                self.assertEqual(list(pending.dict_rows(path)),
+                                 [(i, {"keep": True, "extra": flag}) for i, flag in expected])
+
+    def test_presence_omits_missing_dict_keys_and_needs_no_schema_prescan(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [True]}), path)
+        mask = lambda batch: batch["keep"]
+        check = ("extra", ("absent",))
+        columns = ["keep", "legacy"]
+        pending = wire.PendingTuples(mask, columns, limit_bytes=512, presence=check)
+        expected = [(0, {"keep": True, "extra": False})]
+        with retained_parquet_readers() as readers:
+            primary = wire.iter_selected(path, ["keep"], mask, collect=[pending])
+            self.assertEqual(list(primary), [(0, {"keep": True})])
+            self.assertEqual(len(readers), 1)
+            self.assertEqual(list(pending.dict_rows(path)), expected)
+            self.assertEqual(len(readers), 2)
+            self.assertTrue(all(reader.closed for reader in readers))
+        with self.assertRaises(KeyError):
+            list(wire.iter_selected(path, columns, mask, as_tuple=True, presence=check))
+
     def test_pending_dicts_replay_only_incomplete_selections(self):
         path = self.tmp() / "rows.parquet"
         pq.write_table(pa.table({"keep": [False, True], "value": ["x", "y"]}), path)

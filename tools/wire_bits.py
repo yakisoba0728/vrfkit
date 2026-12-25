@@ -812,15 +812,34 @@ def _compact_batch(batch):
     return pa.RecordBatch.from_arrays(columns, names=batch.schema.names) if changed else batch
 
 
+def _with_presence(batch, columns, presence, *, allow_missing=False):
+    """Project selected columns plus a bit for any populated optional input."""
+    label, optional = presence
+    flags = None
+    names = batch.schema.names
+    for name in optional:
+        if name in names:
+            valid = present(batch.column(name))
+            flags = valid if flags is None else pc.or_(flags, valid)
+    if flags is None:
+        flags = pa.repeat(False, batch.num_rows)
+    if allow_missing:
+        columns = [name for name in columns if name in names]
+    return pa.RecordBatch.from_arrays(
+        [*batch.select(columns).columns, flags], names=[*columns, label])
+
+
 class PendingTuples(_PendingSelection):
     """Retain a dense secondary selection in Arrow until the primary scan ends.
 
     The reader adds these columns to its projection. If the projected buffers
     exceed the budget, discard them and let the caller repeat the scan.
     """
-    def __init__(self, mask, columns, *, limit_bytes):
+    def __init__(self, mask, columns, *, limit_bytes, presence=None):
         super().__init__(mask)
         self.columns = tuple(columns)
+        self.presence = presence
+        self.read_columns = self.columns if presence is None else (*self.columns, *presence[1])
         if not self.columns:
             raise ValueError("columns required")
         self._remaining = limit_bytes
@@ -833,7 +852,9 @@ class PendingTuples(_PendingSelection):
         try:
             # Select before take so unrelated values never enter the buffer.
             positions = pc.cast(positions, pa.uint32())
-            hits = _compact_batch(batch.select(self.columns).take(positions))
+            selected = (batch.select(self.columns) if self.presence is None else
+                        _with_presence(batch, self.columns, self.presence))
+            hits = _compact_batch(selected.take(positions))
         except (KeyError, pa.ArrowException) as exc:
             self._error = exc.with_traceback(None)
             return
@@ -852,10 +873,11 @@ class PendingTuples(_PendingSelection):
         """
         if self.overflow or self._error is not None:
             self._rows.clear()
-            yield from iter_selected(path, list(self.columns), self._mask)
+            yield from iter_selected(path, list(self.columns), self._mask, presence=self.presence)
         else:
+            names = self.columns if self.presence is None else (*self.columns, self.presence[0])
             for ordinal, values in self:
-                yield ordinal, dict(zip(self.columns, values, strict=True))
+                yield ordinal, dict(zip(names, values, strict=True))
 
     def __iter__(self):
         if self.overflow:
@@ -940,7 +962,7 @@ def require_projection(source, columns):
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False, require_columns=False, collect=()):
+                  as_tuple=False, require_columns=False, collect=(), presence=None):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -959,12 +981,17 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     Set `require_columns` to check the projection even for an empty result.
     Other readers may deliberately request optional fields for old exports.
 
+    For presence=(label, names), append one Boolean indicating whether any
+    of those optional columns has a non-null value. The mask sees the input
+    columns and the result retains only this flag alongside the projection.
     For a full scan, pass PendingRows or PendingTuples filters in collect.
     PendingTuples columns widen the scan without adding keys to primary
     row dicts. Drain the pending selections after consuming this iterator.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
+    if presence is not None and (columns is None or collect):
+        raise ValueError("presence requires explicit columns and no primary collection")
     if collect and (window is not None or probe_columns is not None or as_tuple):
         raise ValueError("collect requires a full scan yielding dicts")
     with pq.ParquetFile(path, pre_buffer=False) as source:
@@ -973,20 +1000,27 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
         primary_columns = None
         if collect and columns is not None:
             extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
-                                  for name in pending.columns if name not in columns)
+                                  for name in pending.read_columns if name not in columns)
             if extra:
                 primary_columns = set(columns)
                 columns = [*columns, *extra]
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
+        read_columns = columns
+        if presence is not None:
+            read_columns = [*columns, *presence[1]]
+            if as_tuple:
+                order.append(presence[0])
         for ordinal, batch, selected in selected_batches(
-                source, columns, mask, window, probe_columns, batch_size=batch_size):
+                source, read_columns, mask, window, probe_columns, batch_size=batch_size):
             if collect:
                 yield from _collect_rows(batch, ordinal, selected, collect, primary_columns)
             else:
                 # indices_nonzero ignores nulls, like filter's default drop.
                 positions = pc.indices_nonzero(selected)
+                if presence is not None and len(positions):
+                    batch = _with_presence(batch, columns, presence, allow_missing=not as_tuple)
                 yield from rows_at(batch, positions, ordinal, tuple_columns=order)
 
 
