@@ -579,7 +579,8 @@ pub(crate) mod tests {
         // When parsing the nonempty table that consumes no input.
         let result = parse_toc(&bytes);
         // Then a bounded input cannot manufacture 4096 empty method names.
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("method name width"), "{error}");
     }
 
     #[test]
@@ -595,7 +596,8 @@ pub(crate) mod tests {
         // When parsing this unsupported layout.
         let result = parse_toc(&bytes);
         // Then it is rejected rather than inferred from the available bytes.
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("method name width"), "{error}");
     }
 
     #[test]
