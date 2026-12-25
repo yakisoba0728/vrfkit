@@ -82,9 +82,10 @@ class MeasurementTests(TempDirTestCase):
         self.assertIsNone(bench.resource_metrics(usage, 4.0, "Windows")["peak_rss_bytes"])
 
     def test_worker_measures_positive_cpu_and_peak_rss(self):
+        # Count time on CPU even when other test workers preempt this child.
         code = ("x=bytearray(b'x')*(48*1024*1024)\n"
-                "import time\nend=time.perf_counter()+0.3\n"
-                "while time.perf_counter()<end: sum(range(1000))\n")
+                "import time\nend=time.process_time()+0.2\n"
+                "while time.process_time()<end: sum(range(1000))\n")
         result = bench.run_worker([MEASURED_PYTHON, "-c", code], self.tmp(), 30)
         values = result["measurements"]
         self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
