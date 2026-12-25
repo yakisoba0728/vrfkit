@@ -288,7 +288,8 @@ class ExportTestCase(TempDirTestCase):
                 index = rows.column_names.index(name)
                 pq.write_table(rows.set_column(index, name, rows[name].cast(pa.float64())), path)
                 try:
-                    self.assert_export_refused(module.main, self.export, self.root / "out", prior=b"saved")
+                    error = self.assert_export_refused(module.main, self.export, self.root / "out", prior=b"saved")
+                    self.assertIn(name, error)
                 finally:
                     pq.write_table(rows, path)
 
