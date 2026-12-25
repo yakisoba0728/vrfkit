@@ -242,8 +242,9 @@ Inspect the separate evidence:
   A failed or unfinished partial open retires only the actor that was live
   when its initial fragment arrived. If that actor is still live, the reader
   increments `failed_reopens_while_open` without emitting a synthetic close.
-  A newer actor on the channel survives even if the older open reassembles
-  and then fails to decode. Rejected fragments retain their raw payloads.
+  A failure decoding the assembled open cannot retire a newer actor on the
+  channel. An explicit close on the final fragment still closes the channel.
+  Rejected fragments retain their raw payloads.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up

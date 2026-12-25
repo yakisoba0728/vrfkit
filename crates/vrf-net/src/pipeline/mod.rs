@@ -1633,7 +1633,7 @@ mod tests {
     fn a_failed_assembled_open_only_retires_the_actor_live_at_its_start() {
         // Unreliable fragments in one packet can complete across a reliable
         // open. Actor 4's dynamic open has a GUID but no spawn data.
-        for replace in [false, true] {
+        for (replace, b_close) in [(false, false), (true, false), (true, true)] {
             let mut bits = Vec::new();
             let initial = BunchSpec {
                 ch_index: 2,
@@ -1654,6 +1654,7 @@ mod tests {
             }
             let last = BunchSpec {
                 b_open: false,
+                b_close,
                 b_partial_initial: false,
                 b_partial_final: true,
                 ..initial
@@ -1669,10 +1670,16 @@ mod tests {
             if replace {
                 assert_eq!(stats.failed_reopens_while_open, 0);
                 assert_eq!(stats.channel_reopens_while_open, 1);
-                assert_eq!(stats.bunches_on_unopened_channel, 0);
-                assert_eq!(stats.unopened_channel_bits, 0);
-                assert_eq!(sink.content_blocks.len(), 3);
-                assert_eq!(sink.content_blocks[2].outer_net_guid, NetworkGuid(7));
+                // An explicit channel close on the final fragment still
+                // applies, independently of the failed actor open.
+                assert_eq!(stats.actor_closes, u64::from(b_close));
+                assert_eq!(stats.bunches_on_unopened_channel, u64::from(b_close));
+                assert_eq!(stats.unopened_channel_bits, if b_close { 10 } else { 0 });
+                assert_eq!(sink.content_blocks.len(), if b_close { 2 } else { 3 });
+                assert_eq!(
+                    sink.content_blocks.last().unwrap().outer_net_guid,
+                    NetworkGuid(7)
+                );
             } else {
                 assert_actor_three_retired(&reader, &sink);
             }
