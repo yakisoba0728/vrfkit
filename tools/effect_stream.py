@@ -31,6 +31,7 @@ HISTORY = ("Owner", "Instigator", EQUIP, *BODY, *teams.BASE_NAMES, *teams.GAME_N
            "AssignedTeamState", "TeamState")
 CALL_NAMES = (*voice.ROUTES, *spike.ARGS, spike.STOP)
 CALL_PATTERN = "^(" + "|".join(CALL_NAMES) + r")(\.|$)"
+_COMMANDS = frozenset(src.FUNCTIONS)
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_net_guids.parquet", "checkpoint_actors.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 
@@ -85,7 +86,7 @@ def _route(row, routes, reader):
     group, h = row["group_path"], row["handle"]
     if src.is_snapshot(row):
         return "snapshots"
-    if fn in src.FUNCTIONS or h in src.COMMAND_SLOTS.get(group, ()):
+    if fn in _COMMANDS or h in src.COMMAND_SLOTS.get(group, ()):
         return "commands"
     if fn in voice.ROUTES:
         return "communications"
@@ -109,7 +110,10 @@ def _route(row, routes, reader):
 def main(export, reader):
     routes = _declared(reader.declared)
     mask = _mask(routes, reader.items, reader.characters)
-    split = {"commands": partial(src.groups, build=reader.build), "snapshots": partial(src.groups, build=reader.build),
+    # Main-stream commands have no checkpoint scope. _route has already
+    # separated all snapshot rows, including malformed children.
+    split = {"commands": partial(effects.split_calls, heads=src.command_heads(reader.build)),
+             "snapshots": partial(src.groups, build=reader.build),
              "communications": voice.grouped, "spike": spike.grouped}
     stream = iter_selected(export / "fields.parquet", src.COLUMNS, mask)
     for kind, block in groupby(stream, key=lambda pair: _route(pair[1], routes, reader)):

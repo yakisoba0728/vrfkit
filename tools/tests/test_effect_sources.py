@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pyarrow as pa
 
@@ -23,12 +26,15 @@ def batches(chunks, build=fx.BUILD):
 class SourceTests(unittest.TestCase):
     def test_every_leading_slot_separates_same_packet_duplicates(self):
         for build in (fx.BUILD, fx.FIRST, fx.MIDDLE):
+            reader = SimpleNamespace(build=build, declared={}, items=(), characters=())
             table = [fx.rows(n, build) for n in (fx.PLAY, fx.CLIENT, fx.STOP)]
             table.extend([updates.rows("empty", build), updates.rows("location", build), updates.rows("defuse", build)])
             for chunk in table:
                 with self.subTest(build=build, head=chunk[0]["field_name"]):
                     found = batches([chunk, chunk], build)
                     self.assertEqual([len(c) for c in found], [len(chunk), len(chunk)])
+                    with mock.patch.object(stream, "iter_selected", return_value=enumerate(chunk + chunk)):
+                        self.assertEqual(list(stream.main(Path(), reader)), [("commands", c) for c in found])
             self.assertEqual([len(c) for c in batches(table, build)], list(map(len, table)))
 
     def test_parent_ends_snapshot_and_gaps_keep_broken_child_windows_visible(self):

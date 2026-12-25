@@ -37,22 +37,28 @@ def is_snapshot(row):
     return row["group_path"] == effects.BASE or (row["field_name"] or "").startswith(ROOT)
 
 
-def groups(source, build):
-    """A parent follows its children. A repeated first argument starts a call."""
+def command_heads(build):
+    """A repeated first argument starts a new command in the same packet."""
     first_id = ".SourceID" if build in effects.SOURCE_FIRST else ".EffectID"
     heads = {fn + ".EffectContainer" for fn in (effects.PLAY, location.PLAY, RECORD)}
     heads.update(fn + first_id for fn in (effects.STOP, location.STOP, UPDATE))
     heads.add(effects.CLIENT + ".EffectManagerComponent")
-    previous, rows = None, []
+    return heads
+
+
+def groups(source, build):
+    """Keep checkpoint scopes separate and end a snapshot at its parent."""
+    heads = command_heads(build)
+    previous, rows, last = None, [], None
     for i, row in source:
         name = row["field_name"] or ""
         typ = ROOT if is_snapshot(row) else name.partition(".")[0]
         key = row.get("checkpoint_index"), typ
-        if rows and (i != rows[-1][0] + 1 or key != previous or name in heads):
+        if rows and (i != last + 1 or key != previous or name in heads):
             yield rows
             rows = []
         rows.append((i, row))
-        previous = key
+        previous, last = key, i
         if name == ROOT:
             yield rows
             rows = []
