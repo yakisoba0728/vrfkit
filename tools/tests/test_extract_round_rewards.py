@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
+from wire_fixtures import BitWriter, pack_bits
 import extract_round_rewards as rr
 
 OEPI, MONEY, STATE = rr.OEPI, rr.MONEY_GROUP, rr.PLAYER_STATE_GROUPS[0]
@@ -19,57 +20,31 @@ REWARDS = list(range(19, 28))
 INFO, STATE_GUID, CONTROLLER, SUBJECT = 900, 500, 206, "s" * 36
 
 
-class Writer:
-    """LSB-first bit writer."""
-
-    def __init__(self):
-        self.value, self.width = 0, 0
-
-    def put(self, value, width):
-        self.value |= (value & ((1 << width) - 1)) << self.width
-        self.width += width
-        return self
-
-    def packed(self, value):
-        while True:
-            more = value >> 7
-            self.put((value & 0x7F) << 1 | bool(more), 8)
-            if not more:
-                return self
-            value = more
-
-    def fstring(self, text):
-        data = text.encode() + b"\0"
-        self.put(len(data), 32)
-        for byte in data:
-            self.put(byte, 8)
-        return self
-
-    def window(self):
-        return self.value.to_bytes((self.width + 7) // 8, "little"), self.width
+def fstring(text):
+    data = text.encode() + b"\0"
+    return BitWriter().write(len(data), 32).raw(data, 8 * len(data))
 
 
 def leaf(width, value):
-    return Writer().put(value, width).window()
+    return pack_bits((value, width))
 
 
 def fname_leaf(name):
-    return Writer().put(0, 1).fstring(name).put(0, 32).window()
+    return BitWriter().write(0, 1).extend(fstring(name)).write(0, 32).to_bytes()
 
 
 def array(length, elements, *, trailer=False):
     """An array window: length, then (index + 1, (handle + 1, width, payload)..., 0)..., 0."""
-    w = Writer().packed(length)
+    w = BitWriter().packed(length)
     for index, leaves in elements:
         w.packed(index + 1)
         for handle, (payload, width) in leaves:
-            w.packed(handle + 1).packed(width)
-            w.put(int.from_bytes(payload, "little"), width)
+            w.packed(handle + 1).packed(width).raw(payload, width)
         w.packed(0)
     w.packed(0)
     if trailer:
         w.packed(0)
-    return w.window()
+    return w.to_bytes()
 
 
 def element(name, strategy, credits, *, values=None, instances=1, source=0):
@@ -104,7 +79,7 @@ def end_of_round(t, value):
 
 
 def players_window(t, status, afk):
-    subject = Writer().put(0xF8, 8).fstring("Riot").fstring(SUBJECT).window()
+    subject = BitWriter().write(0xF8, 8).extend(fstring("Riot")).extend(fstring(SUBJECT)).to_bytes()
     leaves = [(H["SubjectUniqueId"], subject), (H["bIsAfk"], leaf(1, afk)), (H["ConnectionStatus"], leaf(3, status))]
     return row(t, OEPI, rr.PLAYERS, handle=H[rr.PLAYERS], window=array(1, [(0, leaves)]))
 
@@ -318,7 +293,7 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def test_a_trailer_that_is_not_zero_is_refused(self):
         raw, bits = array(0, [])
         self.assertEqual(rr.array_window(raw, bits), ((0, 0, []), False))
-        bad = Writer().packed(0).packed(0).packed(1).window()
+        bad = BitWriter().packed(0).packed(0).packed(1).to_bytes()
         with self.assertRaises(rr.InputError):
             rr.array_window(*bad)
 
