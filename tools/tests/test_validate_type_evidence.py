@@ -335,6 +335,12 @@ class ExportDiscoveryTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "typo"):
             validate(root, self.SPEC, export_ids=["done", "typo"])
 
+    def test_a_repeated_export_id_is_read_once(self):
+        root = self.tmp()
+        write_int_export(root / "done")
+        report = validate(root, self.SPEC, export_ids=["done", "done"])
+        self.assertEqual((report["fields"]["g::f"]["rows"], report["parquet_files"]), (1, 1))
+
     def test_only_leftovers_below_the_root_is_an_error_that_counts_them(self):
         root = self.tmp()
         write_int_export(root / ".a.vrfkit-previous-4242-7")

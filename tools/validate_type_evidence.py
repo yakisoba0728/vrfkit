@@ -214,9 +214,11 @@ def _packed_vector(reader: Bits) -> dict:
     """
     header = reader.serialized_int(1 << 7)
     width, scaled = header & 63, bool(header >> 6)
-    if width:
-        return {"packed": tuple(_signed(reader.bits(width), width) for _ in range(3)),
-                "scaled": scaled}
+    if width:  # one read for all three components: they are the hot path
+        word = reader.bits(3 * width)
+        mask = (1 << width) - 1
+        return {"packed": (_signed(word & mask, width), _signed(word >> width & mask, width),
+                           _signed(word >> 2 * width, width)), "scaled": scaled}
     parts = tuple(reader.ieee(64 if scaled else 32) for _ in range(3))
     if not all(math.isfinite(p) for p in parts):
         raise ValueError("non-finite packed vector component")
@@ -490,7 +492,7 @@ def parquet_files(root: Path, export_ids=None, skipped=None):
         return
     names = ("fields.parquet", "checkpoint_fields.parquet")
     if export_ids:
-        for export_id in export_ids:
+        for export_id in dict.fromkeys(export_ids):
             tables = [root / export_id / name for name in names
                       if path_exists(root / export_id / name)]
             if not tables:
@@ -530,8 +532,8 @@ def spec_rows(table: pa.Table, groups: pa.Array, fields: pa.Array) -> pa.Table:
     order: a superset of the specified pairs, which `validate` then resolves
     exactly, that keeps a specified group's other fields out of Python."""
     return table.filter(pc.and_(
-        pc.is_in(pc.cast(table["group_path"], pa.string()), value_set=groups),
-        pc.is_in(pc.cast(table["field_name"], pa.string()), value_set=fields),
+        wire_bits.text_mask(table, "group_path", pc.is_in, groups),
+        wire_bits.text_mask(table, "field_name", pc.is_in, fields),
     ))
 
 
@@ -575,25 +577,101 @@ def _field_table(path, columns):
         raise InputError(f"cannot read field table {path}: {exc}") from exc
 
 
+def _label(key: tuple) -> str:
+    group, field, checksum = key
+    suffix = f"::checksum={checksum}" if checksum is not None else ""
+    return f"{group}::{field}{suffix}"
+
+
+class _Evidence:
+    """What the matched rows accumulate: counts, widths, ranges and failures."""
+
+    def __init__(self, expected: dict, compare_typed: bool):
+        self.expected = expected
+        self.compare_typed = compare_typed
+        self.counts = Counter()
+        self.widths = defaultdict(Counter)
+        self.wire_keys = defaultdict(Counter)
+        self.minima, self.maxima = {}, {}
+        self.failures = []
+        self.failure_count = 0
+        self.failure_counts = Counter()
+        self.mismatch_count = 0
+        self.mismatch_examples = []
+        self.location_scales = defaultdict(Counter)
+
+    def add(self, path: Path, row: dict) -> None:
+        """One row, ignored unless a specification names it."""
+        key = (row["group_path"], row["field_name"], row["compatible_checksum"])
+        if key not in self.expected:
+            key = (row["group_path"], row["field_name"], None)
+        type_name = self.expected.get(key)
+        if type_name is None:
+            return
+        bit_count = row["bit_count"]
+        if type(bit_count) is not int or bit_count < 0:
+            raise InputError(f"{path}: expected a non-negative integer bit_count")
+        if row["raw_bits"] is not None and not isinstance(row["raw_bits"], bytes):
+            raise InputError(f"{path}: expected binary raw_bits")
+        label = _label(key)
+        self.counts[label] += 1
+        self.widths[label][bit_count] += 1
+        self.wire_keys[label][
+            f"handle={row['handle']},checksum={row['compatible_checksum']},bits={bit_count}"] += 1
+        try:
+            value = decode_exact(row["raw_bits"], bit_count, type_name)
+            if self.compare_typed:
+                self._compare(path, label, type_name, value, row)
+            self._range(label, _summary(type_name, value))
+        except ValueError as exc:
+            self.failure_count += 1
+            self.failure_counts[label] += 1
+            if len(self.failures) < 32:
+                self.failures.append({"file": str(path), "field": label, "error": str(exc)})
+
+    def _compare(self, path: Path, label: str, type_name: str, value, row: dict) -> None:
+        matched, detail = values_match(type_name, value, exported_value(row, type_name))
+        extra = [key for key in ("value_i64", "value_f64", "value_bool", "value_str")
+                 if row[key] is not None and key != TYPED_COLUMNS[type_name]]
+        if extra:
+            matched, detail = False, None
+        if detail is not None:
+            self.location_scales[label][detail] += 1
+        if not matched:
+            self.mismatch_count += 1
+            if len(self.mismatch_examples) < 32:
+                self.mismatch_examples.append({
+                    "file": str(path), "field": label, "decoded": value,
+                    "exported": _example_value(row[TYPED_COLUMNS[type_name]]),
+                    "unexpected_columns": extra,
+                })
+
+    def _range(self, label: str, summary) -> None:
+        if isinstance(summary, tuple):
+            self.minima[label] = tuple(map(min, self.minima.get(label, summary), summary))
+            self.maxima[label] = tuple(map(max, self.maxima.get(label, summary), summary))
+        elif summary is not None:
+            self.minima[label] = min(self.minima.get(label, summary), summary)
+            self.maxima[label] = max(self.maxima.get(label, summary), summary)
+
+    def fields(self) -> dict:
+        return {
+            label: {
+                "rows": count,
+                "widths": dict(sorted(self.widths[label].items())),
+                "wire_keys": dict(sorted(self.wire_keys[label].items())),
+                **({"min": self.minima[label], "max": self.maxima[label]} if label in self.minima else {}),
+                **({"location_scales": dict(sorted(self.location_scales[label].items()))}
+                   if label in self.location_scales else {}),
+            }
+            for label, count in sorted(self.counts.items())
+        }
+
+
 def validate(export_root: Path, specifications: list[dict], export_ids=None, compare_typed=False) -> dict:
     if not path_exists(export_root):
         raise InputError(f"export root does not exist: {export_root}")
     expected = check_specifications(specifications)
-
-    def label_for(key):
-        group, field, checksum = key
-        suffix = f"::checksum={checksum}" if checksum is not None else ""
-        return f"{group}::{field}{suffix}"
-    counts = Counter()
-    widths = defaultdict(Counter)
-    wire_keys = defaultdict(Counter)
-    minima, maxima = {}, {}
-    failures = []
-    failure_count = 0
-    failure_counts = Counter()
-    typed_mismatch_count = 0
-    typed_mismatch_examples = []
-    location_scales = defaultdict(Counter)
     skipped = set()
     paths = list(parquet_files(export_root, export_ids, skipped))
     if not paths:
@@ -603,80 +681,20 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
     columns = ["group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
     if compare_typed:
         columns += ["value_str", "value_i64", "value_f64", "value_bool"]
+    evidence = _Evidence(expected, compare_typed)
     for path in paths:
         with _field_table(path, columns) as source:
             for batch in source.iter_batches(batch_size=131072, columns=columns, use_threads=False):
-                table = spec_rows(pa.Table.from_batches([batch]), wanted_groups, wanted_fields)
-                for row in table.to_pylist():
-                    key = (row["group_path"], row["field_name"], row["compatible_checksum"])
-                    if key not in expected:
-                        key = (row["group_path"], row["field_name"], None)
-                    type_name = expected.get(key)
-                    if type_name is None:
-                        continue
-                    if type(row["bit_count"]) is not int or row["bit_count"] < 0:
-                        raise InputError(f"{path}: expected a non-negative integer bit_count")
-                    if row["raw_bits"] is not None and not isinstance(row["raw_bits"], bytes):
-                        raise InputError(f"{path}: expected binary raw_bits")
-                    label = label_for(key)
-                    counts[label] += 1
-                    widths[label][row["bit_count"]] += 1
-                    wire_keys[label][
-                        f"handle={row['handle']},checksum={row['compatible_checksum']},bits={row['bit_count']}"
-                    ] += 1
-                    try:
-                        value = decode_exact(row["raw_bits"], row["bit_count"], type_name)
-                        if compare_typed:
-                            exported = exported_value(row, type_name)
-                            matched, detail = values_match(type_name, value, exported)
-                            extra = [key for key in ("value_i64", "value_f64", "value_bool", "value_str")
-                                     if row[key] is not None and key != TYPED_COLUMNS[type_name]]
-                            if extra:
-                                matched, detail = False, None
-                            if detail is not None:
-                                location_scales[label][detail] += 1
-                            if not matched:
-                                typed_mismatch_count += 1
-                                if len(typed_mismatch_examples) < 32:
-                                    typed_mismatch_examples.append({
-                                        "file": str(path), "field": label,
-                                        "decoded": value,
-                                        "exported": _example_value(row[TYPED_COLUMNS[type_name]]),
-                                        "unexpected_columns": extra,
-                                    })
-                        summary = _summary(type_name, value)
-                        if isinstance(summary, tuple):
-                            low = minima.get(label, summary)
-                            high = maxima.get(label, summary)
-                            minima[label] = tuple(map(min, low, summary))
-                            maxima[label] = tuple(map(max, high, summary))
-                        elif summary is not None:
-                            minima[label] = min(minima.get(label, summary), summary)
-                            maxima[label] = max(maxima.get(label, summary), summary)
-                    except ValueError as exc:
-                        failure_count += 1
-                        failure_counts[label] += 1
-                        if len(failures) < 32:
-                            failures.append({"file": str(path), "field": label, "error": str(exc)})
-    missing = [label_for(key) for key in expected if not counts[label_for(key)]]
+                for row in spec_rows(pa.Table.from_batches([batch]), wanted_groups, wanted_fields).to_pylist():
+                    evidence.add(path, row)
     return {
-        "fields": {
-            label: {
-                "rows": count,
-                "widths": dict(sorted(widths[label].items())),
-                "wire_keys": dict(sorted(wire_keys[label].items())),
-                **({"min": minima[label], "max": maxima[label]} if label in minima else {}),
-                **({"location_scales": dict(sorted(location_scales[label].items()))}
-                   if label in location_scales else {}),
-            }
-            for label, count in sorted(counts.items())
-        },
-        "missing": missing,
-        "failure_count": failure_count,
-        "failure_counts": dict(sorted(failure_counts.items())),
-        "failure_examples": failures,
-        "typed_mismatch_count": typed_mismatch_count,
-        "typed_mismatch_examples": typed_mismatch_examples,
+        "fields": evidence.fields(),
+        "missing": [_label(key) for key in expected if not evidence.counts[_label(key)]],
+        "failure_count": evidence.failure_count,
+        "failure_counts": dict(sorted(evidence.failure_counts.items())),
+        "failure_examples": evidence.failures,
+        "typed_mismatch_count": evidence.mismatch_count,
+        "typed_mismatch_examples": evidence.mismatch_examples,
         "skipped_generated_dirs": skipped_report(skipped),
         "parquet_files": len(paths),
     }
@@ -798,7 +816,7 @@ def _run(args, parser):
     report["provenance"] = {
         "export_root": str(args.export_root.resolve()),
         "parquet_files": report.pop("parquet_files"),
-        "export_ids": sorted(args.export_ids) if args.export_ids else None,
+        "export_ids": sorted(set(args.export_ids)) if args.export_ids else None,
         "specification": str(args.evidence.resolve()),
         "specification_sha256": digest,
     }
