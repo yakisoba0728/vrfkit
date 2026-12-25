@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
+from movement_evidence import sorted_index
 from wire_bits import WireError, check_typed_column, read_parquet, uint32_column, valid_window
 
 MODE = "ReplicatedMovementMode"
@@ -124,9 +125,7 @@ class Timeline:
 
     def __init__(self, columns):
         self.data = columns
-        actor = columns["character_net_guid"]
-        self.order = np.argsort(actor, kind="stable")
-        ids = actor[self.order]
+        self.order, ids = sorted_index(columns["character_net_guid"])
         self.times = columns["time_ms"][self.order]
         self.packets = columns["packet_id"][self.order]
         # Native integer buffers expose Python ints without NumPy scalar

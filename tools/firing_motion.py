@@ -9,7 +9,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import math
 
-from movement_evidence import Movement
+from movement_evidence import Movement, sorted_index
 
 
 def _forward(pitch, yaw):
@@ -44,7 +44,7 @@ class Motion(Movement):
     def __init__(self, table):
         super().__init__(table)
         # Use the inherited sample accessor, whose input is in packet order.
-        self.to_packet, self.dates = self._sorted_index(self._actor_keys("time_ms")[self.order])
+        self.to_packet, self.dates = sorted_index(self._actor_keys("time_ms")[self.order])
 
     def control(self, actor, time):
         """Last single sample within the preceding 25 ms of a shifted time."""

@@ -194,6 +194,8 @@ class MovementTimelineTests(unittest.TestCase):
             small = mt.Timeline.read(path / "extra", path)
             with mock.patch.object(mt, "_BATCH_ROWS", 2):
                 track = mt.Timeline.read(path / "extra", path)
+            self.assertEqual(track.order.dtype, np.int32)
+            self.assertEqual(track.order.tolist(), [1, 2, 4, 0, 3])
             for key, values in small.data.items():
                 self.assertEqual(track.data[key].flags.writeable, values.flags.writeable, key)
             for key in mt.TRACK[:6]:
