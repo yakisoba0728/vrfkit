@@ -222,6 +222,42 @@ class AtomicOutputTests(TempDirTestCase):
             self.assertEqual(kept.read_bytes(), b"keep")
             self.assertTrue(victim.is_dir())
 
+    def test_denied_ancestor_does_not_look_like_a_missing_output(self):
+        root = self.tmp()
+        locked = root / "locked"
+        locked.mkdir()
+        if os.name == "nt":
+            # Windows resolves a whole path, POSIX one component at a time.
+            lookup = os.path._getfinalpathname
+
+            def checked(path):
+                if Path(path).is_relative_to(locked):
+                    raise PermissionError(13, "Permission denied", path, 5)
+                return lookup(path)
+            denial = mock.patch.object(os.path, "_getfinalpathname", checked)
+        else:
+            denial = denied_lstat(locked)
+        with denial:
+            for path in (locked / "out", root / "missing" / ".." / "locked" / "out"):
+                for call, args in ((atomic_io.output_entry, (path,)),
+                                   (atomic_io.refuse_input_path, (path, [])),
+                                   (atomic_io.refuse_input_path, (root / "other", [path])),
+                                   (atomic_io.require_descendant, (path, root))):
+                    with self.subTest(path=path, call=call.__name__), self.assertRaises(PermissionError):
+                        call(*args)
+
+    def test_alias_check_refuses_a_link_cycle(self):
+        link = self.tmp() / "cycle"
+        try:
+            link.symlink_to(link)
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+            # Older pathlib raises RuntimeError for a link cycle.
+            self.enterContext(mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")))
+        with self.assertRaises((ValueError, OSError)):
+            atomic_io.refuse_input_path(link, ())
+
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         for error in (FileExistsError, PermissionError):
             with self.subTest(error=error.__name__):

@@ -360,11 +360,15 @@ def benchmark(argv=None) -> int:
              "file_helpers": Path(__file__).resolve().with_name("atomic_io.py")}
     if any(not path.is_file() for path in paths.values()):
         parser.error("input and both executables must be existing files")
-    args.work_dir = output_entry(args.work_dir)
-    args.output = output_entry(args.output)
+    parent_error = "work directory and report parents must be directories"
+    try:
+        args.work_dir = output_entry(args.work_dir)
+        args.output = output_entry(args.output)
+    except NotADirectoryError:
+        parser.error(parent_error)
     for path in (args.work_dir, args.output):
         if any(path_exists(parent) and not is_dir(parent) for parent in path.parents):
-            parser.error("work directory and report parents must be directories")
+            parser.error(parent_error)
     if (path_lexists(args.work_dir) or path_lexists(args.output) or args.output in paths.values()
             or args.output.is_relative_to(args.work_dir)
             or args.work_dir.is_relative_to(args.output)):

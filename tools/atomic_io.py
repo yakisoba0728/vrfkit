@@ -126,21 +126,38 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _resolve(path: Path) -> Path:
+    """Allow a missing target without losing errors from existing ancestors."""
+    try:
+        if hasattr(os.path, "ALLOW_MISSING"):
+            return path.resolve(strict=os.path.ALLOW_MISSING)
+        # Older maintenance releases stop at the first missing component.
+        # Check the normalized path too in case a later '..' leaves it.
+        with suppress(FileNotFoundError):
+            return path.resolve(strict=True)
+        resolved = path.resolve()
+        with suppress(FileNotFoundError):
+            return resolved.resolve(strict=True)
+        return resolved
+    except RuntimeError as exc:  # pathlib before Python 3.13 reports link cycles this way
+        raise ValueError(f"cannot resolve {path}: {exc}") from exc
+
+
 def output_entry(path: Path) -> Path:
     """Resolve the parent before any existence check, keeping a leaf symlink visible.
 
     Creating a missing directory in 'missing/../report' can otherwise turn a
     seemingly new output into an existing file.
     """
-    return path.parent.resolve() / path.name if path.name != ".." else path.resolve()
+    return _resolve(path.parent) / path.name if path.name != ".." else _resolve(path)
 
 
 def refuse_input_path(out: Path, protected) -> None:
     """Refuse an output that resolves to a protected path. A hard link to an
     input needs no check: the atomic writers replace the name, not the file."""
-    target = out.resolve()
-    if ((target.suffix.lower() == ".py" and target.parent == Path(__file__).resolve().parent
-         and is_file(target)) or any(target == path.resolve() for path in protected)):
+    target = _resolve(out)
+    if ((target.suffix.lower() == ".py" and target.parent == _resolve(Path(__file__)).parent
+         and is_file(target)) or any(target == _resolve(path) for path in protected)):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -243,8 +260,8 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
 
 def require_descendant(path: Path, root: Path, *, allow_root: bool = False) -> Path:
     """Resolve *path* and require it to stay below the resolved *root*."""
-    resolved_root = root.resolve()
-    resolved_path = path.resolve()
+    resolved_root = _resolve(root)
+    resolved_path = _resolve(path)
     if resolved_path == resolved_root:
         if allow_root:
             return resolved_path
@@ -562,7 +579,7 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
     `write(stage)` fills and whose receipt it returns. The receipt gains the
     export `inputs`' hashes before and after; the stage is renamed into place
     only if they are equal, and removed otherwise."""
-    export_dir, out_dir = export_dir.resolve(), output_entry(out_dir)
+    export_dir, out_dir = _resolve(export_dir), output_entry(out_dir)
     if out_dir == export_dir or out_dir.is_relative_to(export_dir):
         raise ValueError("output must be outside the source export")
     if path_lexists(out_dir):
@@ -593,7 +610,7 @@ def atomic_write_file(path: Path, write) -> None:
         if path_lexists(entry):
             raise FileExistsError(f"creating the parent would expose an existing output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    parent = path.parent.resolve()
+    parent = _resolve(path.parent)
     target = require_descendant(path, parent)
     # The destination may already occupy a full filename component.
     fd, temporary_name = tempfile.mkstemp(prefix=".vrfkit-", suffix=".tmp", dir=parent)
