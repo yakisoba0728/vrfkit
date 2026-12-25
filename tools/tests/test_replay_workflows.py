@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_lstat, run_cli
 from atomic_io import export_inputs, sha256_file
 import export_replays as batch
 import replay_timeline as timeline
@@ -337,6 +337,29 @@ class ExportOneTests(TempDirTestCase):
                 self.assertIn(leftover.name, errors.getvalue())
                 self.assertNotIn(str(self.root), errors.getvalue())
                 self.assertEqual(len(list(self.out.glob("*/receipt.json"))), int(not failed))
+
+    def test_denied_lstat_never_publishes_and_fails_cleanly(self):
+        corpus = self.root / "corpus"
+        corpus.mkdir()
+        self.source = self.source.rename(corpus / self.source.name)
+        target = self.out / f"{sha256_file(self.source)}-{self.binary[:16]}-main"
+
+        def child(command, cancel):
+            result = self.child(command, cancel)
+            denial.enter_context(denied_lstat(target))
+            return result
+
+        with (contextlib.ExitStack() as denial,
+              mock.patch.object(batch, "run_child", side_effect=child) as run):
+            code, out, err = run_cli(batch.main, "--corpus", corpus,
+                                     "--exe", self.exe, "--out", self.out)
+        run.assert_called_once()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("FAILED match.vrf:", err)
+        self.assertIn("Permission denied", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_an_existing_directory_without_a_receipt_or_a_symlink_is_not_trusted(self):
         digest = sha256_file(self.source)

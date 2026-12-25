@@ -25,7 +25,6 @@ import json
 import math
 import os
 import re
-import stat
 import struct as _struct
 import sys
 import tempfile
@@ -46,8 +45,8 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
-from atomic_io import (best_effort_stderr, console, display_text, load_manifest,  # noqa: E402
-                       remove_tree, require_descendant)
+from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_file, is_link,  # noqa: E402
+                       load_manifest, path_exists, path_lexists, remove_tree, require_descendant)
 from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection, valid_window)
@@ -2569,14 +2568,7 @@ def _default_output(export_dir: Path, manifest: dict) -> Path:
 
 
 def _reject_link(output_dir: Path) -> None:
-    try:
-        info = output_dir.lstat()
-    except FileNotFoundError:
-        return
-    # Path.is_junction is unavailable before Python 3.12.
-    if stat.S_ISLNK(info.st_mode) or (
-        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-    ):
+    if is_link(output_dir):
         raise ValueError(f"refusing linked bundle directory: {output_dir}")
 
 
@@ -2596,14 +2588,14 @@ def _validate_separate_trees(export_dir: Path, output_dir: Path) -> tuple[Path, 
 def _check_destination(output_dir: Path, source_key: str) -> None:
     """Allow an empty directory or exactly this adapter's same-source files."""
     _reject_link(output_dir)
-    if not output_dir.exists():
+    if not path_exists(output_dir):
         return
     error = f"refusing to replace unrelated or modified bundle: {output_dir}. Choose a new -o path"
-    if not output_dir.is_dir():
+    if not is_dir(output_dir):
         raise ValueError(error)
     names = set()
     for item in output_dir.iterdir():
-        if item.name not in BUNDLE_FILES or item.is_symlink() or not item.is_file():
+        if item.name not in BUNDLE_FILES or is_link(item) or not is_file(item):
             raise ValueError(error)
         names.add(item.name)
     if not names:
@@ -2639,9 +2631,9 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
     _reject_link(output_dir)
     require_descendant(transaction, parent)
     require_descendant(output_dir, parent)
-    if os.path.lexists(backup):
+    if path_lexists(backup):
         raise ValueError(f"backup already exists: {backup}")
-    replacing = output_dir.exists()
+    replacing = path_exists(output_dir)
     try:
         if replacing:
             os.replace(output_dir, backup)
@@ -2652,14 +2644,15 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
     except BaseException:
         # An interrupt can arrive as soon as either rename completes.
         # The two paths reveal which move took effect.
-        if replacing and os.path.lexists(backup):
-            if os.path.lexists(output_dir):
-                best_effort_stderr(f"warning: previous bundle remains at {backup}")
-            else:
-                try:
-                    os.replace(backup, output_dir)
-                except OSError as exc:
-                    raise OSError(f"could not restore previous bundle from {backup}: {exc}") from exc
+        if replacing:
+            try:
+                if path_lexists(backup):
+                    if path_lexists(output_dir):
+                        best_effort_stderr(f"warning: previous bundle remains at {backup}")
+                    else:
+                        os.replace(backup, output_dir)
+            except OSError as exc:
+                raise OSError(f"could not restore previous bundle from {backup}: {exc}") from exc
         raise
     if replacing:
         try:
@@ -2703,9 +2696,9 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
         try:
             _reject_link(transaction)
             _reject_link(staging)
-            if staging.exists():
+            if path_exists(staging):
                 remove_tree(staging, transaction)
-            if not os.path.lexists(transaction / "old"):
+            if not path_lexists(transaction / "old"):
                 transaction.rmdir()
         except (OSError, ValueError) as exc:
             best_effort_stderr(f"warning: could not clean up {transaction}: {exc}")

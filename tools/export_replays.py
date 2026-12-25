@@ -10,8 +10,8 @@ import subprocess
 import sys
 import time
 
-from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs,
-                       sha256_file, staging_directory)
+from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, is_file,
+                       is_link, path_lexists, sha256_file, staging_directory)
 from corpus_scan import find_replays
 
 
@@ -46,9 +46,9 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
     receipt = dict(replay=digest, executable=binary_hash, checkpoints=checkpoints)
     key = f"{digest}-{binary_hash[:16]}-{'full' if checkpoints else 'main'}"
     target = root / key
-    if target.exists() or target.is_symlink():
+    if path_lexists(target):
         saved = target / "receipt.json"
-        if target.is_symlink() or not saved.is_file():
+        if is_link(target) or not is_file(saved):
             raise ValueError(f"unrecognized output: {target}")
         record = json.loads(saved.read_text(encoding="utf-8"))
         if (not isinstance(record, dict) or record.get("inputs") != receipt
@@ -72,7 +72,7 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
             raise ValueError("replay or executable changed during export")
         data = dict(inputs=receipt, tables=table_hashes(directory, checkpoints))
         atomic_write_json(stage / "receipt.json", data, indent=2, ensure_ascii=True)
-        if os.path.lexists(target):
+        if path_lexists(target):
             raise ValueError("output appeared during export")
         stage.rename(target)
     return "exported"

@@ -19,7 +19,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, refused_symlink, run_cli
+from support import (TempDirTestCase, denied_lstat, dictionary_columns, read_parquet,
+                     refused_symlink, run_cli)
 import to_valplay_bundle as bundle
 
 
@@ -724,18 +725,17 @@ class TransactionalConversionTests(TempDirTestCase):
             bundle.convert(root / "export", root / "bundle")
         self.assertNotIn("Conversion ", printed.getvalue())
 
-    def test_backup_cleanup_failure_does_not_turn_a_committed_publish_into_failure(self):
-        root = self.tmp()
+    def publish_fixture(self):
+        root, _, output, before = self.existing_bundle()
+        key = json.loads(before["manifest.json"])["adapter"]["source_key"]
         transaction = root / ".bundle.staging"
         staging = transaction / "new"
-        output = root / "bundle"
-        export = write_export(root / "export")
-        bundle.convert(export, output)
-        before = self.snapshot(output)
-        key = json.loads(before["manifest.json"])["adapter"]["source_key"]
         staging.mkdir(parents=True)
         (staging / "manifest.json").write_text("new", encoding="utf-8")
+        return transaction, output, key, before
 
+    def test_backup_cleanup_failure_does_not_turn_a_committed_publish_into_failure(self):
+        transaction, output, key, before = self.publish_fixture()
         stderr = io.StringIO()
         with (mock.patch.object(bundle, "_remove_old_bundle", side_effect=OSError("busy")),
               contextlib.redirect_stderr(stderr)):
@@ -799,6 +799,41 @@ class TransactionalConversionTests(TempDirTestCase):
         (export / "manifest.json").write_text(json.dumps({**MANIFEST, "replay_version": "changed"}),
                                               encoding="utf-8")
         return root, export, output, before
+
+    def test_denied_lstat_on_existing_or_absent_backup_refuses_publish(self):
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                transaction, output, key, before = self.publish_fixture()
+                backup = transaction / "old"
+                if exists:
+                    backup.mkdir()
+                    (backup / "marker").write_bytes(b"keep")
+                with denied_lstat(backup), self.assertRaises(PermissionError):
+                    bundle._publish_bundle(transaction, output, key)
+                self.assertEqual(self.snapshot(output), before)
+                if exists:
+                    self.assertEqual(self.snapshot(backup), {"marker": b"keep"})
+                else:
+                    self.assertFalse(backup.exists())
+
+    def test_rollback_with_denied_lstat_keeps_and_names_previous_bundle(self):
+        transaction, output, key, before = self.publish_fixture()
+        backup = transaction / "old"
+        real_replace = os.replace
+        stderr = io.StringIO()
+        with contextlib.ExitStack() as denied:
+            def fail_publish(src, dst):
+                if Path(dst).resolve() == output:
+                    denied.enter_context(denied_lstat(backup))
+                    raise OSError("rename failed")
+                return real_replace(src, dst)
+            with (mock.patch.object(bundle.os, "replace", side_effect=fail_publish),
+                  contextlib.redirect_stderr(stderr),
+                  self.assertRaises(OSError) as raised):
+                bundle._publish_bundle(transaction, output, key)
+        self.assertEqual(self.snapshot(backup), before)
+        self.assertFalse(output.exists())
+        self.assertIn(str(backup), f"{raised.exception}\n{stderr.getvalue()}")
 
     def test_interrupt_after_moving_old_bundle_restores_it(self):
         root, export, output, before = self.existing_bundle()
