@@ -607,8 +607,7 @@ impl ExportSink<'_> {
                 prefix,
                 call.handle,
                 (raw, bit_count),
-                &[None, Some("WorldLocation")],
-                &[(1, &[192], ".WorldLocation", FieldType::VectorDouble)],
+                MAP_CLICK_MEMBERS,
             );
         }
 
@@ -619,57 +618,28 @@ impl ExportSink<'_> {
             && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
             && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
         if projectile_path_array {
-            if super::blobs::strict_nested_array_preflight(raw, bit_count, &[1, 2, 3]) {
-                self.stats.route_children_projectile_path += self.emit_exact_array_leaves(
-                    prefix,
-                    call.handle,
-                    (raw, bit_count),
-                    &[
-                        None,
-                        Some("ElapsedSeconds"),
-                        Some("Location"),
-                        Some("Velocity"),
-                    ],
-                    &[
-                        (1, &[32], ".ElapsedSeconds", FieldType::Float),
-                        (2, &[192], ".Location", FieldType::VectorDouble),
-                        (3, &[192], ".Velocity", FieldType::VectorDouble),
-                    ],
-                );
-            } else {
-                self.stats.array.errors += 1;
-            }
+            self.stats.route_children_projectile_path += self.emit_strict_array_leaves(
+                prefix,
+                call.handle,
+                (raw, bit_count),
+                PROJECTILE_PATH_MEMBERS,
+            );
         }
 
-        // One struct per spotted character: an object reference (8, 16 or
-        // 24 bits as IntPacked) and its position (3 x f64), all or nothing like
-        // the projectile path. The function is declared on BombGameState and
-        // inherited by Swiftplay's game state under the same parameter group.
+        // The function is declared on BombGameState and inherited by
+        // Swiftplay's game state under the same parameter group.
         let spotted_characters_array = route.spotted_characters
             && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
             && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
                 || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
             && self.declares_spotted_members(call);
         if spotted_characters_array {
-            if super::blobs::strict_nested_array_preflight(raw, bit_count, &[1, 2]) {
-                self.stats.route_children_spotted_characters += self.emit_exact_array_leaves(
-                    prefix,
-                    call.handle,
-                    (raw, bit_count),
-                    &[None, Some("SpottedCharacter"), Some("CharacterPosition")],
-                    &[
-                        (
-                            1,
-                            &[8, 16, 24],
-                            ".SpottedCharacter",
-                            FieldType::ObjectNetGuid,
-                        ),
-                        (2, &[192], ".CharacterPosition", FieldType::VectorDouble),
-                    ],
-                );
-            } else {
-                self.stats.array.errors += 1;
-            }
+            self.stats.route_children_spotted_characters += self.emit_strict_array_leaves(
+                prefix,
+                call.handle,
+                (raw, bit_count),
+                SPOTTED_CHARACTER_MEMBERS,
+            );
         }
     }
 
@@ -740,6 +710,24 @@ impl ExportSink<'_> {
         })
     }
 
+    /// [`Self::emit_exact_array_leaves`] behind a strict preflight on the
+    /// members' handles: a refused window counts one `array.errors` and pushes
+    /// nothing.
+    fn emit_strict_array_leaves(
+        &mut self,
+        prefix: &str,
+        rpc_handle: u32,
+        (raw, bit_count): (&[u8], u32),
+        members: &[ExactMember<'_>],
+    ) -> u64 {
+        let handles: SmallVec<[u32; 4]> = members.iter().map(|member| member.0).collect();
+        if !super::blobs::strict_nested_array_preflight(raw, bit_count, &handles) {
+            self.stats.array.errors += 1;
+            return 0;
+        }
+        self.emit_exact_array_leaves(prefix, rpc_handle, (raw, bit_count), members)
+    }
+
     /// Emit an RPC struct array's leaves when every element holds exactly
     /// `members` (handle, widths, path suffix, type), else none: a walker
     /// diagnostic, a short element (the walker calls a missing member clean), an
@@ -751,15 +739,21 @@ impl ExportSink<'_> {
         prefix: &str,
         rpc_handle: u32,
         (raw, bit_count): (&[u8], u32),
-        declared: &[Option<&str>],
         members: &[ExactMember<'_>],
     ) -> u64 {
+        // The walker's labels, indexed by handle.
+        let mut declared: SmallVec<[Option<&str>; 4]> = SmallVec::new();
+        for &(handle, _, suffix, _) in members {
+            let index = handle as usize;
+            declared.resize(declared.len().max(index + 1), None);
+            declared[index] = suffix.strip_prefix('.');
+        }
         self.with_array_decoders(|sink, arrays| {
             let mut isolated = ArrayDecodeStats::default();
             let flattened =
                 arrays
                     .outer
-                    .decode_unique(raw, bit_count, None, declared, &mut isolated);
+                    .decode_unique(raw, bit_count, None, &declared, &mut isolated);
             let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
                 return 0;
             };
@@ -844,7 +838,29 @@ impl ExportSink<'_> {
 }
 
 /// Handle, admitted bit widths, path suffix and type for one RPC array member.
+/// The suffix is `.` plus the name the walker labels the handle with.
 type ExactMember<'a> = (u32, &'a [u32], &'a str, FieldType);
+
+/// The multi-click RPC's one member: a 192-bit world location.
+const MAP_CLICK_MEMBERS: &[ExactMember<'static>] =
+    &[(1, &[192], ".WorldLocation", FieldType::VectorDouble)];
+/// One projectile path point.
+const PROJECTILE_PATH_MEMBERS: &[ExactMember<'static>] = &[
+    (1, &[32], ".ElapsedSeconds", FieldType::Float),
+    (2, &[192], ".Location", FieldType::VectorDouble),
+    (3, &[192], ".Velocity", FieldType::VectorDouble),
+];
+/// One spotted character: an object reference (8, 16 or 24 bits as IntPacked)
+/// and its position (3 x f64).
+const SPOTTED_CHARACTER_MEMBERS: &[ExactMember<'static>] = &[
+    (
+        1,
+        &[8, 16, 24],
+        ".SpottedCharacter",
+        FieldType::ObjectNetGuid,
+    ),
+    (2, &[192], ".CharacterPosition", FieldType::VectorDouble),
+];
 
 /// Validate the entire array before emitting any children. A stats-only
 /// walk needs the same decisions but can discard all values as it goes.
