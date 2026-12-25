@@ -7,7 +7,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, ExportTestCase, read_parquet, run_cli
+from support import DEEP_JSON, ExportTestCase, denied_stat, read_parquet, run_cli
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_unique_ids as unique_ids
 
@@ -322,6 +322,14 @@ class CliTests(UniqueIdFixture):
             "  prefixes: {'248': 1}",
             "  types: {'Riot': 1}",
             "1 row(s): 1 decoded, 1 main, 0 checkpoint")
+
+    def test_denied_checkpoint_table_fails_instead_of_publishing_main_only(self):
+        raw, count = unique_window()
+        export = self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())],
+                            checkpoint_rows=[checkpoint_row(100, 1, 20, SUBJECT_FIELD, raw, count)])
+        out = self.root / "unique_ids.json"
+        with denied_stat(export / "checkpoint_fields.parquet"):
+            self.assert_export_refused(unique_ids.main, export, out)
 
     def test_unusable_input_exits_one_and_writes_nothing(self):
         out = self.root / "unique_ids.json"

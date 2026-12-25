@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli, strict_json_loads
+from atomic_io import is_file, path_exists, run_json_cli, strict_json_loads
 from wire_bits import InputError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
@@ -326,8 +326,8 @@ def build(export: Path) -> dict:
 
     process_table(export / "fields.parquet", "main")
     checkpoint_path = export / "checkpoint_fields.parquet"
-    if checkpoint_path.exists():
-        if not checkpoint_path.is_file():
+    if path_exists(checkpoint_path):
+        if not is_file(checkpoint_path):
             raise InputError(f"checkpoint_fields.parquet is not a file: {export}")
         process_table(checkpoint_path, "checkpoint")
 

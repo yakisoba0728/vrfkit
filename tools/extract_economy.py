@@ -47,7 +47,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import load_manifest, path_exists, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
@@ -127,11 +127,12 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
                     add(field.get("handle"), field.get("name"))
     groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
                                 export / "checkpoint_export_fields.parquet")
-    if groups_path.exists() != fields_path.exists():
+    has_groups = path_exists(groups_path)
+    if has_groups != path_exists(fields_path):
         raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
                          "checkpoint_export_groups.parquet and "
                          "checkpoint_export_fields.parquet must exist together")
-    if groups_path.exists():
+    if has_groups:
         groups, conflicts = checkpoint_groups(export, lambda path: path.endswith(group_suffix),
                                                checksum=False, optional_key="path_name_index")
         if conflicts:

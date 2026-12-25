@@ -8,7 +8,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, run_cli
+from support import ExportTestCase, denied_stat, run_cli
 from wire_fixtures import FIELD_SCHEMA, array, field_row, write_checkpoint_declarations
 import extract_economy as economy
 
@@ -315,6 +315,14 @@ class RoundSnapshotTests(EconomyFixture):
                        export / "checkpoint_export_groups.parquet")
         with self.assertRaisesRegex(ValueError, "must exist together"):
             economy.build(export)
+
+    def test_denied_checkpoint_declaration_tables_fail_instead_of_publishing(self):
+        export = self.write(self.rows())
+        write_checkpoint_declarations(export, [self.GROUP], [self.FIELD])
+        out = self.root / "economy.json"
+        with denied_stat(export / "checkpoint_export_groups.parquet"), denied_stat(
+                export / "checkpoint_export_fields.parquet"):
+            self.assert_export_refused(economy.main, export, out)
 
     GROUP = {"checkpoint_index": 0, "ordinal": 4, "path_name_index": 5,
              "group_path": economy.OEPI_GROUP}
