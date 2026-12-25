@@ -16,7 +16,7 @@ import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as sha
 from export_scan import declaration_members, grouped_declarations
 from wire_bits import (InputError, exact_ref, iter_selected, load_net_guids, parse_array,
                        raw_hex, text_mask, valid_window)
@@ -143,7 +143,7 @@ def checkpoint_rows(export, manifest, select, *args):
     """Default Rust exports explicitly disable checkpoint tables."""
     path = export / "checkpoint_fields.parquet"
     quality = manifest.get("quality")
-    if isinstance(quality, dict) and quality.get("checkpoints_enabled") is False and not path.exists():
+    if isinstance(quality, dict) and quality.get("checkpoints_enabled") is False and not path_exists(path):
         return nullcontext(())
     return closing(select(path, *args))
 

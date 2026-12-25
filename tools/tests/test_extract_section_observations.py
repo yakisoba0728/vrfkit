@@ -143,6 +143,8 @@ class SectionObservationTests(support.TempDirTestCase):
         export = self.export(rows, manifest)
         write_actors(export)
         expected = {module: module.extract(export) for module in (tool, section_timeline)}
+        with support.denied_stat(export / "checkpoint_fields.parquet"), self.assertRaises(PermissionError):
+            tool.extract(export, hash_inputs=False)
         (export / "checkpoint_fields.parquet").unlink()
         for module, baseline in expected.items():
             with self.subTest(module=module.__name__):
