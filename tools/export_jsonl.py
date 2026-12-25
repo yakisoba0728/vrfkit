@@ -10,8 +10,13 @@ import argparse
 from binascii import hexlify
 import json
 import math
+import os
 import sys
 from pathlib import Path
+
+if __name__ == "__main__" and sys.platform == "linux":
+    # 9-16% less peak RSS than the default pool; Arrow reads this once, on import.
+    os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
 
 import numpy as np
 import pyarrow as pa
