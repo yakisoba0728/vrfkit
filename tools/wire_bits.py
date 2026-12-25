@@ -471,6 +471,8 @@ def read_net_guids(export, *columns):
         column = table.column(name)
         if name == "outer_net_guid":
             column = uint32_column(column, name, "net_guids")
+        elif name == "path":
+            require_text_columns(table.schema, name)
         values.append(column_values(column))
     return column_values(keys), values
 
@@ -526,6 +528,16 @@ def value_masks(batch, *, with_overlap=False):
             overlap = both if overlap is None else pc.or_(overlap, both)
         populated = pc.or_(populated, valid)
     return populated, overlap
+
+
+def require_text_columns(schema, *names):
+    """Reject non-text labels before casting them to strings for a mask or join."""
+    for name in names:
+        kind = schema.field(name).type
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
+            raise InputError(f"expected a string column for {name}")
 
 
 def text(batch, name):
@@ -776,15 +788,17 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     return selected.values(), conflicts
 
 
-def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=()):
+def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
-    selected rows are ever Python objects. Validate named integer keys on
-    those rows before conversion. Only nullable_u32 allows a missing value."""
+    selected rows are ever Python objects. Check label types before filtering
+    and integer keys on selected rows. Only nullable_u32 allows a missing key."""
     out = {name: [] for name in columns}
     columns = list(out)  # A repeated projection still has one list per name.
     with pq.ParquetFile(path, pre_buffer=False) as source:
         require_projection(source, columns)
+        if text_columns:
+            require_text_columns(source.schema_arrow, *text_columns)
         for _, batch, selected in selected_batches(source, columns, mask):
             hits = batch.filter(selected)
             if not hits.num_rows:

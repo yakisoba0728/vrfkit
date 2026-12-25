@@ -24,9 +24,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from export_scan import is_u32
+from export_scan import is_i64, is_u32
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import InputError, column_rows, load_net_guids, read_parquet, read_selected, text_mask
+from wire_bits import (InputError, column_rows, load_net_guids, read_parquet, read_selected,
+                       require_text_columns, text_mask)
 
 
 MAGAZINE_PATH = "MagazineAmmo"
@@ -136,6 +137,7 @@ def _event_times(path):
     times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
     columns = ["group", "time1"]
     events = read_parquet(path, columns=columns)
+    require_text_columns(events.schema, "group")
     for ordinal, (group, time) in enumerate(column_rows(events.select(columns))):
         if group in times:
             if not is_u32(time):
@@ -162,7 +164,23 @@ def _observation_fields(path):
     keys = ("time_ms", "packet_id", "actor_net_guid")
     columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
     return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed),
-                         u32_keys=keys, nullable_u32=("object_net_guid",))
+                         u32_keys=keys, nullable_u32=("object_net_guid",),
+                         text_columns=("group_path", "field_name"))
+
+
+def _reference(name, value):
+    if value is not None and not is_u32(value):
+        raise InputError(f"invalid value_i64 NetGUID for {name}")
+    return value
+
+
+def _slot(text):
+    # The writer formats an unsigned index in decimal without leading zeros.
+    if len(text) <= 10:
+        index = int(text)
+        if is_u32(index) and str(index) == text:
+            return index
+    raise InputError("invalid slot in field_name")
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -244,35 +262,42 @@ def build(export_dir: Path) -> dict:
         fields["value_i64"], fields["value_f64"], strict=True,
     )):
         group = group or ""
+        if integer is not None and not is_i64(integer):
+            raise InputError(f"invalid value_i64 for {name}")
+        if floating is not None and type(floating) is not float:
+            raise InputError(f"invalid value_f64 for {name}")
+        if integer is not None and floating is not None:
+            raise InputError(f"both value_i64 and value_f64 populated for {name}")
 
         if name == "CurrentState":
             if group.endswith("EquippableStateMachineComponent") and integer is not None:
                 # By component: an equippable actor can own several.
-                state_machine[obj].append((time_ms, packet_id, row, integer))
+                state_machine[obj].append((time_ms, packet_id, row, _reference(name, integer)))
         elif name in ("CurrentEquippable", "NewCurrentEquippable"):
             if group.endswith("AresInventory") and integer is not None:
                 # Current and New have no documented order inside a packet.
                 # Keyed by component AND actor: the actor alone joins wrong.
-                inventory[(obj, actor, name)].append((time_ms, packet_id, row, integer))
+                inventory[(obj, actor, name)].append((time_ms, packet_id, row, _reference(name, integer)))
         elif name == "AuthResourceAmount":
             if group.endswith("AmmoComponent") and integer is not None and path_of.get(obj) == MAGAZINE_PATH:
                 magazine[obj].append((time_ms, packet_id, row, integer))
         elif name == "Money" and group.endswith("MoneyManagementComponent") and integer is not None:
             money[obj].append((time_ms, packet_id, row, integer))
         elif name == "DefuseProgress" and group.endswith("TimedBomb_C"):
-            value = floating if floating is not None else integer
-            if value is not None:
-                if isinstance(value, float) and not math.isfinite(value):
+            if integer is not None:
+                raise InputError("DefuseProgress requires value_f64")
+            if floating is not None:
+                if not math.isfinite(floating):
                     nonfinite_defuse += 1
-                    value = None
-                defuse_progress[actor].append((time_ms, packet_id, row, value))
+                    floating = None
+                defuse_progress[actor].append((time_ms, packet_id, row, floating))
         elif name == "Owner" and integer is not None:
             if group.endswith("OwnerExclusivePlayerInfo"):
                 # A cleared controller (zero) ends the join.
-                owner_info_controllers[actor].append((time_ms, packet_id, row, integer))
+                owner_info_controllers[actor].append((time_ms, packet_id, row, _reference(name, integer)))
             elif group in PLAYER_STATE_GROUPS:
                 # The inverse controller -> player state link.
-                player_controllers[actor].append((time_ms, packet_id, row, integer))
+                player_controllers[actor].append((time_ms, packet_id, row, _reference(name, integer)))
                 state_groups[actor] = group
         elif name in ("LoadoutValue", "AverageLoadoutValue"):
             if group.endswith("BaseTeamState") and integer is not None:
@@ -280,6 +305,8 @@ def build(export_dir: Path) -> dict:
                     actor, "BaseTeamState", None, time_ms, packet_id, name
                 )].append(integer)
         elif name in PURCHASE_FIELDS and group.endswith("PurchasedItemComponent"):
+            if name != "PurchasableTransactionSource":
+                _reference(name, integer)
             purchase_updates[(actor, obj)].append((time_ms, packet_id, row, name, integer))
         elif name == SHOT_EFFECT_ID and group.endswith("ReplayEffectComponent_ClassNetCache"):
             shot_times.append(time_ms)
@@ -288,11 +315,11 @@ def build(export_dir: Path) -> dict:
             weapon_rpc_times[actor].append(time_ms)
         elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
             slot, value_kind = match.groups()
-            balances[(actor, int(slot), value_kind)].append((time_ms, packet_id, row, integer))
+            balances[(actor, _slot(slot), value_kind)].append((time_ms, packet_id, row, integer))
         elif integer is not None and (match := TEAM_ECONOMY_RE.fullmatch(name or "")):
             slot, value_kind = match.groups()
             team_samples[(
-                actor, "BombGameState.TeamEconomy", int(slot), time_ms, packet_id, value_kind
+                actor, "BombGameState.TeamEconomy", _slot(slot), time_ms, packet_id, value_kind
             )].append(integer)
     del fields
 

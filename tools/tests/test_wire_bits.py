@@ -660,6 +660,19 @@ class ParquetHelperTests(TempDirTestCase):
                 self.assertEqual(wire.read_net_guids(root, "outer_net_guid"),
                                  ([1, 2**32 - 1][:size], [[None, 0][:size]]))
 
+    def test_registry_paths_must_be_text_only_when_requested(self):
+        root = self.tmp()
+        for paths in (pa.nulls(2), pa.array(["/a", None], pa.large_string()).dictionary_encode(),
+                      pa.array([1, None]), pa.array([None, None], pa.int32())):
+            with self.subTest(kind=paths.type):
+                pq.write_table(pa.table({"net_guid": [1, 2], "path": paths}), root / "net_guids.parquet")
+                self.assertEqual(wire.read_net_guids(root), ([1, 2], []))
+                if pa.types.is_integer(paths.type):
+                    with self.assertRaisesRegex(ValueError, "path"):
+                        wire.read_net_guids(root, "path")
+                else:
+                    self.assertEqual(wire.read_net_guids(root, "path"), ([1, 2], [paths.to_pylist()]))
+
     def test_read_parquet_closes_its_input_before_returning(self):
         root = self.export()
         with retained_parquet_readers() as readers:

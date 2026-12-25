@@ -183,7 +183,7 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
-    from wire_bits import require_projection, text_mask
+    from wire_bits import require_projection, require_text_columns, text_mask
 
     def is_cnc(field_names):
         mask = pc.match_substring(field_names, CNC_MARKERS[0])
@@ -195,12 +195,7 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
         columns = ["group_path", "field_name"]
         require_projection(source, columns)
-        for name in columns:
-            kind = source.schema_arrow.field(name).type
-            if pa.types.is_dictionary(kind):
-                kind = kind.value_type
-            if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
-                raise ValueError(f"expected a string column for {name}")
+        require_text_columns(source.schema_arrow, *columns)
         for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
             grouped = pa.table({
                 "group": batch.column("group_path"),

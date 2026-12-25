@@ -36,7 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
-from export_scan import is_u32
+from export_scan import is_i64, is_u32
 from wire_bits import (InputError, column_rows, finite_vector_text, iter_selected,
                        read_selected, require_u32_keys, text, text_mask)
 
@@ -188,7 +188,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             if row.get(key) is not None:
                 require_u32_keys(ordinal, row, "fields", key)
         name, t, value = row["field_name"], row["time_ms"], row["value_i64"]
-        if value is not None and (type(value) is not int or not -(1 << 63) <= value < 1 << 63):
+        if value is not None and not is_i64(value):
             raise InputError(f"fields row {ordinal} has invalid value_i64")
         if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
             raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")

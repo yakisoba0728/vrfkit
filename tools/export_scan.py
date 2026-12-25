@@ -210,6 +210,11 @@ def is_u32(value) -> bool:
     return type(value) is int and 0 <= value < 1 << 32
 
 
+def is_i64(value) -> bool:
+    """A signed 64-bit field value, with no numeric coercion."""
+    return type(value) is int and -(1 << 63) <= value < 1 << 63
+
+
 def read_round_starts(export: Path):
     """Return parallel start times and round numbers for time-based joins.
 

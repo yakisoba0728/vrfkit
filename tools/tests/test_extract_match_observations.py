@@ -324,6 +324,62 @@ class MatchObservationTests(TempDirTestCase):
         replace_column_value(root / "net_guids.parquet", "outer_net_guid", None)
         observations.build(root)
 
+    def test_nontext_labels_and_wrong_numeric_types_never_publish(self):
+        root = self.tmp()
+        for table, name, values in (
+            ("fields", "field_name", (1, b"Money")),
+            ("fields", "group_path", (1,)),
+            ("net_guids", "path", (1,)),
+            ("events", "group", (1,)),
+            ("fields", "value_i64", (1.5, 1.0, "1", True)),
+            ("fields", "value_f64", (1, True)),
+        ):
+            write_export(root)
+            path = root / f"{table}.parquet"
+            if name.startswith("value_"):
+                fields = read_parquet(path)
+                keep = [v is not None for v in fields[name].to_pylist()]
+                pq.write_table(fields.filter(pa.array(keep)), path)
+            for value in values:
+                with self.subTest(table=table, name=name, value=value):
+                    replace_column_value(path, name, value)
+                    error = self.assert_export_refused(
+                        observations.main, root, root / "report.json", prior=b"saved")
+                    self.assertIn(name, error)
+
+    def test_invalid_reference_values_and_misplaced_defuse_progress_are_refused(self):
+        root = self.tmp()
+        for group, name, value in (
+            ("AresInventory", "CurrentEquippable", -1),
+            ("AresInventory", "NewCurrentEquippable", 2**32),
+            ("EquippableStateMachineComponent", "CurrentState", -1),
+            ("OwnerExclusivePlayerInfo", "Owner", 2**32),
+            ("PurchasedItemComponent", "Purchaseable", -1),
+            ("PurchasedItemComponent", "PurchasingPlayerState", 2**32),
+            ("TimedBomb_C", "DefuseProgress", 1),
+        ):
+            with self.subTest(name=name):
+                write_export(root)
+                append_field_rows(root, [(100, 7, 600, 300, group, name, value, None)])
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
+    def test_overlapping_numeric_projections_cannot_choose_a_value(self):
+        root = self.tmp()
+        for group, name in (("TimedBomb_C", "DefuseProgress"), ("MoneyManagementComponent", "Money")):
+            with self.subTest(name=name):
+                write_export(root)
+                append_field_rows(root, [(100, 7, 600, 300, group, name, 1, 1.0)])
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
+    def test_noncanonical_slots_cannot_alias_an_observed_slot(self):
+        root = self.tmp()
+        for template in ("RoundInfos[{}].StartOfRoundMoney", "TeamEconomy[{}].LoadoutValue"):
+            for slot in ("03", "4294967296"):
+                with self.subTest(template=template, slot=slot):
+                    write_export(root)
+                    append_field_rows(root, [(70, 1, 601, 0, "group", template.format(slot), 20, None)])
+                    self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
     def test_a_repeated_net_guid_fails_loudly(self):
         root = self.tmp(); write_export(root)
         net = read_parquet(root / "net_guids.parquet")
