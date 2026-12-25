@@ -1,5 +1,7 @@
 //! Argument parsing -- hand-rolled, no external dependencies.
 
+use std::io::{self, Write};
+
 use crate::error::CliError;
 use crate::inspect;
 use crate::oracle;
@@ -50,6 +52,30 @@ SUBCOMMANDS:
                              partials.
 ";
 
+/// Stdout for the help, version and inspect text. A full or failing stdout is
+/// returned as an `io::Error` where `println!` would panic; a closed pipe
+/// still panics, as `println!` does.
+pub(crate) struct StdoutReport;
+
+impl Write for StdoutReport {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        unless_closed_pipe(io::stdout().write(text))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        unless_closed_pipe(io::stdout().flush())
+    }
+}
+
+fn unless_closed_pipe<T>(written: io::Result<T>) -> io::Result<T> {
+    match written {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            panic!("failed printing to stdout: {error}")
+        }
+        other => other,
+    }
+}
+
 /// Dispatch one command line and return its exit code: 0, except that
 /// `validate` is an oracle and returns its own, so `Ok` does not mean "clean".
 /// See [`oracle::Verdict`].
@@ -62,11 +88,11 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
     if SUBCOMMANDS.contains(&subcommand) {
         match info_request(subcommand, &args[2..]) {
             Some(InfoRequest::Help) => {
-                println!("{USAGE}");
+                writeln!(StdoutReport, "{USAGE}")?;
                 return Ok(0);
             }
             Some(InfoRequest::Version) => {
-                print_version();
+                print_version()?;
                 return Ok(0);
             }
             None => {}
@@ -93,11 +119,11 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         }
         "export" => export(args).map(|()| 0),
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            writeln!(StdoutReport, "{USAGE}")?;
             Ok(0)
         }
         "--version" | "-V" => {
-            print_version();
+            print_version()?;
             Ok(0)
         }
         other => Err(CliError::Usage(format!(
@@ -118,8 +144,8 @@ fn valued_options(subcommand: &str) -> &'static [&'static str] {
     }
 }
 
-fn print_version() {
-    println!("vrfkit {}", env!("CARGO_PKG_VERSION"));
+fn print_version() -> io::Result<()> {
+    writeln!(StdoutReport, "vrfkit {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// What a help or version flag after a subcommand asks for.
