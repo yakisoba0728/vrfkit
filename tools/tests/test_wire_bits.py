@@ -635,6 +635,31 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(wire.InputError, "repeats a NetGUID"):
             wire.load_net_guids(root, "path")
 
+    def test_registry_keys_cannot_be_coerced_to_integers(self):
+        root = self.tmp()
+        path = root / "net_guids.parquet"
+        for name in ("net_guid", "outer_net_guid"):
+            for value in (True, "1", 1.0, -1, 2**32, None):
+                with self.subTest(name=name, value=value):
+                    data = {"net_guid": [1], "outer_net_guid": [None]}
+                    data[name] = [value]
+                    pq.write_table(pa.table(data), path)
+                    if name == "outer_net_guid" and value is None:
+                        self.assertEqual(wire.load_net_guids(root, name), {1: None})
+                    else:
+                        with self.assertRaisesRegex(ValueError, name):
+                            wire.read_net_guids(root, "outer_net_guid")
+
+    def test_registry_accepts_alternate_integer_widths_without_losing_nulls(self):
+        root = self.tmp()
+        table = pa.table({"net_guid": pa.array([1, 2**32 - 1], pa.uint64()),
+                          "outer_net_guid": pa.array([None, 0], pa.int16())})
+        for size in (0, 2):
+            with self.subTest(size=size):
+                pq.write_table(table.slice(0, size), root / "net_guids.parquet")
+                self.assertEqual(wire.read_net_guids(root, "outer_net_guid"),
+                                 ([1, 2**32 - 1][:size], [[None, 0][:size]]))
+
     def test_read_parquet_closes_its_input_before_returning(self):
         root = self.export()
         with retained_parquet_readers() as readers:

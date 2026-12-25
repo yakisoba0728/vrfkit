@@ -463,7 +463,16 @@ def read_net_guids(export, *columns):
     physical row and nothing deduplicated: the callers differ on what a repeated
     GUID means."""
     table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
-    return column_values(table.column("net_guid")), [column_values(table.column(c)) for c in columns]
+    keys = uint32_column(table.column("net_guid"), "net_guid", "net_guids")
+    if keys.null_count:
+        raise InputError("net_guids.parquet has a null net_guid")
+    values = []
+    for name in columns:
+        column = table.column(name)
+        if name == "outer_net_guid":
+            column = uint32_column(column, name, "net_guids")
+        values.append(column_values(column))
+    return column_values(keys), values
 
 
 def load_net_guids(export, *columns):

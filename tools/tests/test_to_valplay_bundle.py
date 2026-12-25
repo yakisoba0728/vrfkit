@@ -944,6 +944,20 @@ class TransactionalConversionTests(TempDirTestCase):
                     bundle.convert(export, output)
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
 
+    def test_malformed_registry_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        for guid, outer in ((1.0, 2), (1, -1)):
+            with self.subTest(guid=guid, outer=outer):
+                pq.write_table(pa.table({"net_guid": [guid], "outer_net_guid": [outer], "path": ["A"]}),
+                               export / "net_guids.parquet")
+                with self.assertRaisesRegex(ValueError, "net_guid"):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertFalse(list(root.glob(".bundle.*")))
+
     def test_invalid_replicated_movement_does_not_replace_existing_bundle(self):
         root = self.tmp()
         export, output = write_export(root / "export"), root / "bundle"
