@@ -2,6 +2,7 @@
 import io
 import json
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -10,6 +11,13 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, denied_stat, run_cli
 import summarize_value_coverage as coverage
+
+
+class FullDiskStdout(io.StringIO):
+    """A stream that cannot be written to."""
+
+    def write(self, text):
+        raise OSError("disk full")
 
 
 class PhysicalCoverageTests(TempDirTestCase):
@@ -179,11 +187,26 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual((code, output), (2, ""))
         self.assertIn("FAILED: denied", error)
 
+    def test_an_unexpected_failure_cancels_the_queued_scans(self):
+        calls = []
+
+        def scan(directory, *args):
+            calls.append(directory)
+            if len(calls) == 1:
+                raise RuntimeError("scanner broke")
+            time.sleep(0.2)
+            raise RuntimeError("scanner broke")
+
+        exports = [self.tmp() for _ in range(6)]
+        with mock.patch.object(coverage, "count_export", scan), self.assertRaisesRegex(RuntimeError, "scanner broke"):
+            coverage.summarize(exports, 1)
+        # The one running when the failure surfaced may finish; the rest never start.
+        self.assertLessEqual(len(calls), 2)
+
     def test_output_write_error_is_a_controlled_failure(self):
         self.write(self.root / "pub")
         stderr = io.StringIO()
-        stdout = mock.Mock(write=mock.Mock(side_effect=OSError("disk full")))
-        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+        with mock.patch.object(sys, "stdout", FullDiskStdout()), mock.patch.object(sys, "stderr", stderr):
             code = coverage.main([str(self.root)])
         self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
 
