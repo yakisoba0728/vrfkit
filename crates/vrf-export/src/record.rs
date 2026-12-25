@@ -109,10 +109,10 @@ impl FieldValue {
     }
 }
 
-/// A single fields-table record ready for export: one decoded field, or the
-/// reserved whole-block record of an unresolved ClassNetCache payload, which
-/// carries no typed value. The address fields are never optional; the value
-/// overlay is, because a field of unknown type carries only raw bits.
+/// One fields-table row, including the block context and any typed value.
+/// A row can describe a field, an RPC, a parameter or a derived child.
+/// An unresolved ClassNetCache block also produces a row for its entire
+/// payload, even when the reader can recover individual RPCs within it.
 #[derive(Debug, Clone)]
 pub struct FieldRecord {
     /// Replay time in milliseconds when the packet was read.
@@ -143,13 +143,13 @@ pub struct FieldRecord {
     pub compatible_checksum: Option<u32>,
     /// Width of the payload in bits.
     pub bit_count: u32,
-    /// Raw bit payload; `None` for zero-bit fields. Inline up to 16 bytes, not
-    /// interned or arena-held:
-    /// docs/PERFORMANCE_NOTES.md#raw_bits-smallvec-and-the-rejected-arena.
+    /// Raw payload, inline up to 16 bytes. Zero-bit rows can carry `None` or
+    /// an empty buffer. A clean movement RPC keeps its bit count and omits
+    /// the raw payload. A failed or partial movement decode keeps it in full.
     pub raw_bits: Option<SmallVec<[u8; 16]>>,
-    /// The typed value, at most one of the four `value_*` columns; `None` when
-    /// the field has no overlay type or it failed to decode (the raw bits
-    /// remain). Read it through [`FieldRecord::value_i64`] and its siblings.
+    /// At most one of the four `value_*` columns is populated. A getter
+    /// returns `None` for any other type, including an untyped field.
+    /// See [`FieldRecord::value_i64`] and its siblings.
     pub value: FieldValue,
 }
 

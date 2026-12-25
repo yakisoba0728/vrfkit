@@ -207,6 +207,20 @@ fn field_null_preservation() {
                 value: FieldValue::Str("hello".into()),
                 ..make_field_record(1)
             },
+            // A zero-bit recovered RPC can have an empty body, while a
+            // zero-bit marker can omit the payload entirely.
+            FieldRecord {
+                bit_count: 0,
+                raw_bits: Some(Default::default()),
+                value: FieldValue::None,
+                ..make_field_record(2)
+            },
+            FieldRecord {
+                bit_count: 0,
+                raw_bits: None,
+                value: FieldValue::None,
+                ..make_field_record(3)
+            },
         ],
     );
 
@@ -222,6 +236,9 @@ fn field_null_preservation() {
     let raw_bits = col(&batch, "raw_bits").as_binary::<i32>();
     assert!(raw_bits.is_null(0));
     assert_eq!(raw_bits.value(1), &[0xAB]);
+    assert!(!raw_bits.is_null(2));
+    assert!(raw_bits.value(2).is_empty());
+    assert!(raw_bits.is_null(3));
 
     let value_i64 = col(&batch, "value_i64").as_primitive::<Int64Type>();
     assert!(!value_i64.is_null(0));

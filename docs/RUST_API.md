@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for field in batch.fields {
                 if matches!(field.value, FieldValue::None) {
                     unknown += 1;
-                    // field.raw_bits and field.bit_count still describe the
-                    // preserved window. Clone a row only if you need to keep it.
+                    // Inspect field.raw_bits for a retained payload.
+                    // Clone a row only if you need to keep it.
                 }
                 // field.value_i64() / value_f64() / value_bool() / value_str()
                 // read the typed slot as Option<_> (see "Typed values").
@@ -57,8 +57,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `vrfkit`): `None | I64(i64) | F64(f64) | Bool(bool) | Str(String)`. At most one
 `value_*` column is filled per row, so one tagged slot replaces four
 `Option`s and keeps the record at 128 bytes or less. `value_i64()`,
-`value_f64()`, `value_bool()` and `value_str()` return `Option<_>`; `None` means
-the field has no overlay type or its decode failed and `raw_bits` stands alone.
+`value_f64()`, `value_bool()` and `value_str()` each return `Some` only for the
+matching type. All four return `None` for `FieldValue::None`.
+
+Check `bit_count` for the width of the field. A zero-bit marker usually has
+`raw_bits: None`, while an empty array leaf or a zero-bit RPC from a
+brute-force ClassNetCache walk can carry an empty buffer. A successfully
+decoded movement RPC retains its bit count and omits the raw payload.
+A failed or partial movement decode preserves the full payload alongside
+any moves already emitted. An overlay failure preserves the field's raw bits.
+See [raw payload storage](PERFORMANCE_NOTES.md#raw_bits-smallvec-and-the-rejected-arena)
+for the inline buffer and its allocation trade-offs.
 
 The complete runnable example prints aggregate counts without printing
 player identifiers or payload contents:
