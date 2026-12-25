@@ -52,7 +52,12 @@ healing credit. Checkpoint rows stay separate state evidence, never appended
 to main observations or counted as actions.
 
 Every tool hashes its input tables before and after reading and fails if one
-changed; `provenance.implementation_sha256` records its own sources once.
+changed. `provenance.implementation_sha256` hashes each file in the tool's
+fixed source list once. All three lists include the command itself,
+`wire_bits.py` and `atomic_io.py`. Healing and timeline also include
+`extract_section_observations.py`, and healing includes `player_identity.py`.
+The shared declaration reader in `export_scan.py` falls outside these lists.
+Keep the repository revision with the report to identify that dependency.
 The section reader stops before publication if an f32 or packed reference
 disagrees with its typed value, an array parent has a typed value, or a raw
 window to be preserved contains non-binary data. A boolean mismatch makes

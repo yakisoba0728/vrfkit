@@ -1108,8 +1108,10 @@ actor identities, related commands and panel state.
 #### What the bundle manifest carries
 
 The bundle forwards the export's `quality` object and
-`net_field_export_groups` list as JSON values. An absent list or unavailable
-quality is `null`. A `ReplicatedMovement` string must decode to a JSON
+`net_field_export_groups` list as JSON values. A missing
+`net_field_export_groups` key or unavailable quality becomes `null` in the
+bundle. When the key is present, its value must be a list, so an explicit
+`null` fails validation. A `ReplicatedMovement` string must decode to a JSON
 object. Malformed declaration groups, invalid JSON, duplicate keys and
 non-finite JSON numbers stop conversion before publication.
 The `adapter` object records
@@ -1251,11 +1253,10 @@ bit reader, replicated-array and FastArray-header parsers and the
 Arrow-filtered Parquet row reader (row-group pruning, column projection,
 `read_selected`, `read_net_guids`) shared by the section, healing, kill,
 ground-volume and FastArray extractors; `validate_type_evidence.py` and
-`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` serves
-`extract_player_effects.py`, `extract_spike_carrier.py`,
-`extract_ability_lifecycle.py`, `extract_healing_observations.py` and
-`extract_damage_events.py`. It combines final manifest pawns with nonzero
-typed `SpawnedCharacter` writes on Bomb or Swiftplay PlayerStates in main
+`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` supplies
+roster and pawn lookups to multiple extractors. It combines final manifest
+pawns with nonzero typed `SpawnedCharacter` writes on Bomb or Swiftplay
+PlayerStates in main
 `fields.parquet`. This retains earlier pawns after a reconnect. Nested,
 untyped and other-group writes are counted separately. Only pawns with
 a known manifest subject and no competing PlayerState or subject are
@@ -1264,7 +1265,9 @@ entries in `character_net_guids` and accepted write clocks must be unsigned
 32-bit integers when present. A subject must be a string or null. Direct
 PlayerState lookups through `manifest_subjects` skip missing, null and zero
 actor GUIDs and reject conflicting subjects for the same nonzero GUID.
-Callers report identity counts including zeros.
+`extract_player_effects.py`, `extract_spike_carrier.py`,
+`extract_ability_lifecycle.py`, `extract_healing_observations.py` and
+`extract_damage_events.py` report identity counts including zeros.
 
 **Reload observations** recognize `ReloadState` and `ReloadStateEmpty` with
 packet endpoints, boundary labels and censor flags; `duration_ms` is null when
