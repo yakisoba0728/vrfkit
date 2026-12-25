@@ -7,9 +7,11 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli, write_rows
+from wire_fixtures import field_row
 import extract_damage_events as damage
 
+CLASS_NET_CACHE = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
 POINT = "MulticastNotifyDamage_Point"
 STATE_GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 VANDAL = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C"
@@ -28,7 +30,7 @@ def invocation(t, actor, *, killed=False, sentinel=False, character=None):
         ("RespawnNumber", -1 if sentinel else 0, None, None, None))]
 
 
-class ExtractDamageEventsTests(TempDirTestCase):
+class DamageFixture(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
         self.export = self.root / "export"
@@ -38,7 +40,7 @@ class ExtractDamageEventsTests(TempDirTestCase):
         """`shared_pawn`: a second PlayerState names the same pawn, a conflict."""
         states = [STATE, STATE + 1] if shared_pawn else [STATE]
         rows = [(0, 1, state, "SpawnedCharacter", PAWN, None, None, None, STATE_GROUP) for state in states] + [
-            (t, 9, actor, name, i, f, b, s, "/Script/ShooterGame.DamageableComponent_ClassNetCache")
+            (t, 9, actor, name, i, f, b, s, CLASS_NET_CACHE)
             for t, actor, name, i, f, b, s in rows]
         names = ("time_ms", "packet_id", "actor_net_guid", "field_name", "value_i64", "value_f64",
                  "value_bool", "value_str", "group_path")
@@ -63,6 +65,8 @@ class ExtractDamageEventsTests(TempDirTestCase):
         out = self.root / "damage.parquet"
         return *run_cli(damage.main, "--export", self.export, "--out", out)[:2], out
 
+
+class ExtractDamageEventsTests(DamageFixture):
     def test_ambiguous_manifest_is_refused_before_publishing(self):
         path = self.write(invocation(100, WALL), []) / "manifest.json"
         path.write_text('{"players": [], "players": []}', encoding="utf-8")
@@ -189,11 +193,7 @@ def extras(t, actor, **values):
     return invocation(t, actor) + rows
 
 
-class AppendedColumnsTests(TempDirTestCase):
-    setUp = ExtractDamageEventsTests.setUp
-    write = ExtractDamageEventsTests.write
-    run_main = ExtractDamageEventsTests.run_main
-
+class AppendedColumnsTests(DamageFixture):
     def write_tables(self, rows, *, actors=None, net_guids=None):
         self.write(rows, [])
         classes = {PAWN: "/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C", WALL: "/Game/X/Wall.Wall_C",
@@ -316,3 +316,113 @@ class AppendedColumnsTests(TempDirTestCase):
         self.assertEqual(read_parquet(out).schema, damage.SCHEMA)
         self.assertIn("kill_credit_player_state 1", stdout)
         self.assertIn("  weapon classes from DamageCauser: 0", stdout)
+
+
+def damage_param(name="DamageDealt", **values):
+    return field_row(dict(time_ms=100, packet_id=9, channel_index=3, actor_net_guid=WALL,
+                          field_name=f"{POINT}.{name}", group_path=CLASS_NET_CACHE), **values)
+
+
+class MalformedDamageParameterTests(DamageFixture):
+    def setUp(self):
+        super().setUp()
+        self.write([], [])
+        self.fields = self.export / "fields.parquet"
+
+    def assert_refused(self, row, *, dictionary=()):
+        write_rows(self.fields, [row], dictionary=dictionary)
+        with retained_parquet_readers() as readers:
+            self.assert_export_refused(damage.main, self.export, self.root / "damage.parquet")
+            self.assertTrue(readers)
+            self.assertTrue(all(reader.closed for reader in readers))
+
+    def test_wrong_typed_value_columns_are_refused(self):
+        for name, values in (
+            ("KillCreditPlayerState", dict(value_i64=63.5)),
+            ("DamageType", dict(value_i64=64.5)),
+            ("KillCreditPlayerState", dict(value_i64=True)),
+            ("DamageDealt", dict(value_f64=True)),
+            ("DamageDealt", dict(value_f64=30)),
+            ("bDamageKilledTarget", dict(value_bool=1)),
+            ("DamagedBone", dict(value_str=5)),
+        ):
+            with self.subTest(name=name, values=values):
+                self.assert_refused(damage_param(name, **values))
+
+    def test_wrong_or_overlapping_typed_values_are_refused(self):
+        for name, values in (
+            ("DamageDealt", dict(value_i64=30)),
+            ("DamageDealt", dict(value_i64=30, value_f64=30.0)),
+            ("DamageOrigin", dict(value_i64=5)),
+            ("DamageOrigin", dict(value_str=5)),
+            ("DamageOrigin", dict(value_f64=1.0, value_str="(1,2,3)")),
+            ("DamageCauser", dict(value_f64=1.0)),
+            ("DamageCauser", dict(value_i64=61.5)),
+            ("DamageCauser", dict(value_i64=CAUSER, value_str="(1,2,3)")),
+            ("KillCreditPlayerState", dict(value_bool=True)),
+            ("KillCreditPlayerState", dict(value_i64=STATE + 5, value_f64=1.0)),
+        ):
+            with self.subTest(name=name, values=values):
+                self.assert_refused(damage_param(name, **values))
+
+    def test_invalid_clocks_and_ids_on_a_selected_damage_row_are_refused(self):
+        for column in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index"):
+            for value in (100.5, -1, 2**32, float("inf")):
+                with self.subTest(column=column, value=value):
+                    self.assert_refused(damage_param(value_f64=30.0, **{column: value}))
+
+    def test_non_string_field_name_is_refused_cleanly(self):
+        for dictionary in ((), ("field_name",)):
+            with self.subTest(dictionary=dictionary):
+                self.assert_refused(damage_param(field_name=5, value_f64=30.0), dictionary=dictionary)
+
+    def test_only_consumed_columns_are_required_in_old_exports(self):
+        row = damage_param(value_f64=30.0)
+        del row["value_bool"], row["value_str"]
+        write_rows(self.fields, [row])
+        self.assertEqual(damage.build(self.export)[0][0]["damage_dealt"], 30.0)
+        del row["value_f64"]
+        write_rows(self.fields, [row])
+        with self.assert_parquet_error(KeyError, "value_f64"):
+            damage.build(self.export)
+
+    def test_late_invalid_parameter_closes_the_fields_reader(self):
+        write_rows(self.fields, [damage_param(value_f64=30.0), damage_param("DamageOrigin", value_i64=3)])
+        with self.assert_parquet_error(ValueError, "DamageOrigin"):
+            damage.build(self.export)
+
+    def test_duplicate_net_guids_are_refused(self):
+        write_rows(self.export / "net_guids.parquet", [
+            dict(net_guid=DMG_TYPE, path="DmgType_First_C"),
+            dict(net_guid=DMG_TYPE, path="DmgType_Second_C")])
+        self.assert_refused(damage_param("DamageType", value_i64=DMG_TYPE))
+
+    def test_missing_optional_net_guids_is_preserved(self):
+        write_rows(self.fields, [damage_param(value_f64=30.0),
+                                 damage_param("DamageType", value_i64=DMG_TYPE)])
+        built, counts, problems = damage.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual((built[0]["damage_type"], built[0]["damage_type_name"],
+                          counts["damage types without a name"]), (DMG_TYPE, None, 1))
+        code, _, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertTrue(out.exists())
+
+    def test_ignored_foreign_rows_stay_ignored(self):
+        foreign = damage_param(field_name="Other.Function", time_ms=-1, packet_id=-1, actor_net_guid=-1,
+                               value_i64=5, value_f64=1.0, value_bool=True, value_str="x")
+        write_rows(self.fields, [foreign, damage_param(value_f64=30.0)])
+        built, _, problems = damage.build(self.export)
+        self.assertEqual((len(built), built[0]["damage_dealt"], problems), (1, 30.0, []))
+        code, _, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertTrue(out.exists())
+
+    def test_all_null_untyped_parameters_are_preserved(self):
+        write_rows(self.fields, [damage_param(name) for name in
+                                 ("DamageDealt", "DamageOrigin", "DamageCauser", "KillCreditPlayerState")])
+        built, counts, problems = damage.build(self.export)
+        self.assertEqual((counts["untyped parameter rows"], counts["unparsed vectors"], problems),
+                         (3, 1, []))
+        self.assertEqual((built[0]["damage_dealt"], built[0]["origin_x"],
+                          built[0]["kill_credit_player_state"]), (None, None, None))

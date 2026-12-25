@@ -29,15 +29,17 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
+from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_players
-from wire_bits import dictionary_column_to_pylist, iter_selected, read_parquet, string_flags
+from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, dictionary_column_to_pylist,
+                       iter_selected, load_net_guids, read_parquet, require_field_clock, string_flags)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -63,6 +65,11 @@ EXTRA_SCALARS = {
 }
 NORMAL = ("DamageImpactNormal", "impact_normal")
 _VECTOR_PREFIXES = {**VECTORS, NORMAL[0]: NORMAL[1]}
+_PARAMETER_COLUMNS = {
+    **{name: source for name, (_, source) in (SCALARS | EXTRA_SCALARS).items()},
+    **dict.fromkeys(_VECTOR_PREFIXES, "value_str"),
+    "DamageCauser": "value_i64",
+}
 #: A GUID of 0 is the null reference in these columns.
 GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_state", "damage_type")
 #: Agent ability class -> display name, for the weapons equippable_table.py does
@@ -141,12 +148,10 @@ def actor_classes(export: Path, counts: Counter) -> dict:
 
 def net_guid_paths(export: Path) -> dict:
     """NetGUID -> path from net_guids.parquet, or {} when the export has none."""
-    path = export / "net_guids.parquet"
-    if not path.exists():
+    try:
+        return load_net_guids(export, "path")
+    except FileNotFoundError:
         return {}
-    table = read_parquet(path, columns=["net_guid", "path"])
-    return dict(zip(dictionary_column_to_pylist(table.column("net_guid")),
-                    dictionary_column_to_pylist(table.column("path"))))
 
 
 def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter):
@@ -169,18 +174,39 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
     return None, None
 
 
+_DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+                   "field_name", *VALUE_COLUMNS]
+
+
+def _damage_field(name):
+    if name is None:
+        return False
+    if not isinstance(name, str):
+        raise InputError("fields.parquet has a non-string field_name")
+    return name.startswith("MulticastNotifyDamage_")
+
+
 def invocations(export: Path, counts: Counter):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
-    columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-               "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
-    mask = lambda batch: string_flags(  # noqa: E731
-        batch.column("field_name"),
-        lambda name: name is not None and name.startswith("MulticastNotifyDamage_"))
+    def mask(batch):
+        return string_flags(batch.column("field_name"), _damage_field)
+
+    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask)) as rows:
+        yield from _group_damage(rows, counts)
+
+
+def _group_damage(rows, counts):
     key, current, first = None, None, None
-    for _, row in iter_selected(export / "fields.parquet", columns, mask):
+    for ordinal, row in rows:
         function, _, parameter = row["field_name"].partition(".")
         if function not in FUNCTIONS:
             continue
+        require_field_clock(ordinal, row)
+        for name in ("actor_net_guid", "channel_index", "object_net_guid"):
+            if name == "object_net_guid" and row[name] is None:
+                continue
+            if not is_u32(row[name]):
+                raise InputError(f"fields row {ordinal} has invalid {name}")
         row_key = (row["packet_id"], row["channel_index"], row["actor_net_guid"],
                    row["object_net_guid"], function)
         if row_key != key or parameter in current:
@@ -189,6 +215,12 @@ def invocations(export: Path, counts: Counter):
             if current is not None:
                 yield first, current
             key, current, first = row_key, {}, row
+        source = _PARAMETER_COLUMNS.get(parameter)
+        if source is not None:
+            # A legacy export may omit unused projections. Reading a required
+            # value in build still raises if its column is absent.
+            typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
+            check_typed_column(typed, source, f"fields row {ordinal} has invalid {parameter}")
         current[parameter] = row
     if current is not None:
         yield first, current
