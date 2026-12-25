@@ -51,9 +51,6 @@ pub fn spawned_character_observation(
         .value_i64()
         .and_then(|value| u32::try_from(value).ok())
         .ok_or(IdentityError::FieldValue)?;
-    if field.value_f64().is_some() || field.value_bool().is_some() || field.value_str().is_some() {
-        return Err(IdentityError::FieldValue);
-    }
     let raw = field
         .raw_bits
         .as_deref()

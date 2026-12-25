@@ -383,28 +383,22 @@ fn damage_event(frame: &Frame<'_>, kind: DamageKind) -> Result<DamageEvent, ()> 
                 let Some((index, member)) = split_index(rest) else {
                     continue;
                 };
-                let make = || LifeChange {
-                    index,
-                    changed_component: None,
-                    life_result: None,
-                    delta_life: None,
-                    alive_after_change: None,
+                // Created only by a known member: an unknown one makes no element.
+                let entry = changes.entry(index);
+                let change = move || {
+                    entry.or_insert_with(|| LifeChange {
+                        index,
+                        changed_component: None,
+                        life_result: None,
+                        delta_life: None,
+                        alive_after_change: None,
+                    })
                 };
                 match member {
-                    "ChangedComponent" => {
-                        changes.entry(index).or_insert_with(make).changed_component =
-                            Some(reference(field)?);
-                    }
-                    "LifeResult" => {
-                        changes.entry(index).or_insert_with(make).life_result = Some(float(field)?);
-                    }
-                    "DeltaLife" => {
-                        changes.entry(index).or_insert_with(make).delta_life = Some(float(field)?);
-                    }
-                    "bAliveAfterChange" => {
-                        changes.entry(index).or_insert_with(make).alive_after_change =
-                            Some(boolean(field)?);
-                    }
+                    "ChangedComponent" => change().changed_component = Some(reference(field)?),
+                    "LifeResult" => change().life_result = Some(float(field)?),
+                    "DeltaLife" => change().delta_life = Some(float(field)?),
+                    "bAliveAfterChange" => change().alive_after_change = Some(boolean(field)?),
                     _ => {}
                 }
             }
@@ -484,27 +478,21 @@ fn round_result(
                 let Some((team_index, member)) = split_index(rest) else {
                     continue;
                 };
-                let make = || TeamResult {
-                    index: team_index,
-                    team_name: None,
-                    team_number: None,
-                    team_role: None,
-                    team_outcome: None,
+                let entry = teams.entry(team_index);
+                let team = move || {
+                    entry.or_insert_with(|| TeamResult {
+                        index: team_index,
+                        team_name: None,
+                        team_number: None,
+                        team_role: None,
+                        team_outcome: None,
+                    })
                 };
                 match member {
-                    "TeamName" => {
-                        teams.entry(team_index).or_insert_with(make).team_name = Some(text(field)?)
-                    }
-                    "TeamNumber" => {
-                        teams.entry(team_index).or_insert_with(make).team_number = Some(int(field)?)
-                    }
-                    "TeamRole" => {
-                        teams.entry(team_index).or_insert_with(make).team_role = Some(text(field)?)
-                    }
-                    "TeamOutcome" => {
-                        teams.entry(team_index).or_insert_with(make).team_outcome =
-                            Some(int(field)?)
-                    }
+                    "TeamName" => team().team_name = Some(text(field)?),
+                    "TeamNumber" => team().team_number = Some(int(field)?),
+                    "TeamRole" => team().team_role = Some(text(field)?),
+                    "TeamOutcome" => team().team_outcome = Some(int(field)?),
                     _ => {}
                 }
             }
