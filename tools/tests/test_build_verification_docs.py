@@ -38,6 +38,8 @@ class BuildVerificationDocsTests(unittest.TestCase):
     def test_verification_methods_cannot_diverge(self):
         self.assertTrue(self.check(readme=self.README.replace(guard.BUILD_METHOD, "golden vectors")))
         self.assertTrue(self.check(usage=self.USAGE.replace("(1 builds)", "(8 builds)")))
+        self.assertIn("no `Payload transform (N builds)` count",
+                      " ".join(self.check(usage=self.USAGE.replace("(1 builds)", "(1 build)"))))
 
     def test_missing_or_duplicate_build_is_detected(self):
         self.assertTrue(self.check(readme=""))

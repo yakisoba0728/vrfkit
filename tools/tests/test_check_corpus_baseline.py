@@ -188,9 +188,9 @@ class UpdateCorpusNameTests(TempDirTestCase):
     put one machine's directory into a committed file. check_export_baseline.py
     refuses the same for --replay."""
 
-    def run_update(self, root: Path, corpus: str, corpus_dir: str | None):
+    def run_update(self, root: Path, corpus: str, corpus_dir: str | None, entries=None):
         with mock.patch.dict(os.environ), mock.patch.object(
-                guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
+                guard, "measure", return_value=measurement(entries or {"a.vrf": CLEAN_ENTRY})) as measured:
             os.environ.pop("VRFKIT_CORPUS_DIR", None)
             os.environ.pop("VRFKIT_REQUIRE_CORPUS", None)
             if corpus_dir is not None:
@@ -207,6 +207,16 @@ class UpdateCorpusNameTests(TempDirTestCase):
         self.assertIn("VRFKIT_CORPUS_DIR", output)
         self.assertIn("--corpus build_9999", output)
         measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
+
+    def test_a_figure_never_measured_is_not_pinned(self):
+        root = self.tmp()
+        (root / "build_9999").mkdir()
+        entries = {"a.vrf": dict(CLEAN_ENTRY, malformed=None)}
+        code, output, measured = self.run_update(root, "build_9999", str(root), entries)
+        measured.assert_called_once()
+        self.assertEqual(code, 1, output)
+        self.assertIn("malformed", output)
         self.assertFalse((root / "baseline.json").exists())
 
     def test_a_relative_corpus_is_pinned_as_given_not_as_resolved(self):

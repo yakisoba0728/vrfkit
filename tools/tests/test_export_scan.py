@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from support import REPO, TempDirTestCase, denied_stat, run_cli
+import atomic_io
 import check_checksum_types as cct
 import check_entry_survival as guard
 import export_scan
@@ -102,6 +103,19 @@ class GeneratedSiblingTests(TempDirTestCase):
         nested = root / "build" / ".y.vrfkit-staging-2-3" / "fields.parquet"
         self.assertEqual(export_scan.generated_ancestor(nested, root),
                          root / "build" / ".y.vrfkit-staging-2-3")
+
+    def test_a_killed_batchs_working_directory_is_a_leftover(self):
+        root = Path("exports")
+        for name, leftover in ((".working-ab_3xyz9", True), (".working-notes", False),
+                               (".working-ab_3xyz99", False)):
+            with self.subTest(name=name):
+                found = export_scan.generated_ancestor(
+                    root / name / "result" / "export" / "fields.parquet", root)
+                self.assertEqual(found, root / name if leftover else None)
+
+    def test_the_working_name_is_the_one_the_batch_creates(self):
+        with atomic_io.staging_directory(self.tmp(), prefix=export_scan.WORKING_PREFIX) as stage:
+            self.assertEqual(export_scan.generated_ancestor(stage / "x", stage.parent), stage)
 
     def test_the_note_counts_and_names_what_was_skipped(self):
         self.assertEqual(export_scan.leftover_note([]), "")

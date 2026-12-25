@@ -38,6 +38,7 @@ import pyarrow.parquet as pq
 
 import corpus_scan
 from atomic_io import load_manifest
+from check_component_remaps import is_cnc_row
 from wire_bits import VALUE_COLUMNS, column_rows, present, text_mask, value_masks
 
 
@@ -326,6 +327,8 @@ def analyze_export(
             )
             if prop.null_count:
                 raise ValueError("fields.parquet: null group_path")
+            # An unresolved ClassNetCache block keeps its leaf's bare group name.
+            prop = pc.and_(prop, pc.invert(text_mask(batch, "field_name", is_cnc_row)))
             inventory.field_rows[build] += batch.num_rows
             typed, _ = value_masks(batch)
             named = present(batch.column("field_name"))

@@ -693,7 +693,8 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
         "failure_count": evidence.failure_count,
         "failure_counts": dict(sorted(evidence.failure_counts.items())),
         "failure_examples": evidence.failures,
-        "typed_mismatch_count": evidence.mismatch_count,
+        # null: not compared, which 0 would hide.
+        "typed_mismatch_count": evidence.mismatch_count if compare_typed else None,
         "typed_mismatch_examples": evidence.mismatch_examples,
         "skipped_generated_dirs": skipped_report(skipped),
         "parquet_files": len(paths),
@@ -817,6 +818,8 @@ def _run(args, parser):
         "export_root": str(args.export_root.resolve()),
         "parquet_files": report.pop("parquet_files"),
         "export_ids": sorted(set(args.export_ids)) if args.export_ids else None,
+        "compare_typed": args.compare_typed,
+        "allow_missing": args.allow_missing,
         "specification": str(args.evidence.resolve()),
         "specification_sha256": digest,
     }

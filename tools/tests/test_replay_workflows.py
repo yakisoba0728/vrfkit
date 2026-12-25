@@ -39,9 +39,12 @@ class TimelineTests(TempDirTestCase):
     def test_rejects_source_overwrite(self):
         root = self.tmp()
         source = root / "events.parquet"
-        source.write_bytes(b"unchanged")
-        self.assertEqual(run_cli(timeline.main, "--export", root, "--out", source)[0], 1)
-        self.assertEqual(source.read_bytes(), b"unchanged")
+        pq.write_table(pa.table({"time1": [0], "word0": [1], "word1": [0], "group": ["roundStarted"]}), source)
+        before = source.read_bytes()
+        code, _, err = run_cli(timeline.main, "--export", root, "--out", source)
+        self.assertEqual(code, 1)
+        self.assertIn("output aliases an input", err)
+        self.assertEqual(source.read_bytes(), before)
 
     def test_bad_movement_keeps_the_previous_report(self):
         root = self.tmp()

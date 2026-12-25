@@ -68,7 +68,7 @@ CHECKPOINT_NET_FAILURES = tuple("cp_" + key for key in NET_FAILURES)
 #: parameter walks, so a one-replay corpus passes. A corpus total cannot catch
 #: a walker stopped on one build. The
 #: per-route child counts print but gate nothing: routes are admitted per build
-#: (four on the 12.10-13.00 fixtures, three on 11.06), so a one-build corpus
+#: (six on the 12.10-13.00 fixtures, 13 on 11.06), so a one-build corpus
 #: can total 0 on a route; check_export_baseline.py pins each on the reference
 #: replay.
 MUST_MOVE = (

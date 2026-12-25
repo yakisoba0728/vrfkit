@@ -39,6 +39,11 @@ GENERATED_SIBLING = re.compile(
 )
 
 
+#: export_replays.py stages each export in `.working-` plus eight mkstemp characters.
+WORKING_PREFIX = ".working-"
+_WORKING = re.compile(r"\A" + re.escape(WORKING_PREFIX) + r"[a-z0-9_]{8}\Z")
+
+
 def is_generated_sibling(name: str) -> bool:
     """Whether a directory named `name` is `vrfkit export` staging or backup."""
     return GENERATED_SIBLING.match(name) is not None
@@ -95,12 +100,13 @@ def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, 
 
 
 def generated_ancestor(path: Path, root: Path) -> Path | None:
-    """The generated sibling directory `path` lies in below `root`, if any,
-    for a recursive search: only the directories between the two count."""
+    """The generated sibling or batch working directory `path` lies in below
+    `root`, if any, for a recursive search: only the directories between the
+    two count. A batch that was killed leaves a complete export there."""
     current = root
     for part in path.relative_to(root).parts[:-1]:
         current = current / part
-        if is_generated_sibling(part):
+        if is_generated_sibling(part) or _WORKING.match(part):
             return current
     return None
 

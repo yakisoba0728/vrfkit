@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -124,6 +125,23 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
             emitted.append(child)
         evidence.compare_children(row, expected, emitted)
         evidence.compare_children(dict(row, handle=8), expected, [dict(c, handle=8) for c in emitted])
+        first, vector = emitted[0], next(c for c in emitted if c["value_str"] is not None)
+        others = [("time_ms", 9), ("packet_id", 9), ("channel_index", 9), ("actor_net_guid", 9),
+                  ("object_net_guid", 9), ("group_path", "/Other")]
+        cases = [(first, "field_name", "Other", "child path"),
+                 *((first, column, value, "context differs") for column, value in others),
+                 (first, "handle", 3, "wrong exported handle"),
+                 (first, "compatible_checksum", 1, "top-level checksum"),
+                 (first, "bit_count", 1, "raw window"), (first, "raw_bits", b"?", "raw window"),
+                 (first, "value_f64", -1.0, "value -1.0 !="),
+                 (vector, "value_str", "1,2,3", "malformed vector"),
+                 (vector, "value_str", "(9,9,9)", "vector .* !="),
+                 (first, "value_i64", 1, "multiple typed columns")]
+        for child, column, value, message in cases:
+            with (self.subTest(column=column, value=value), mock.patch.dict(child, {column: value}),
+                  self.assertRaisesRegex(ValueError, message)):
+                evidence.compare_children(row, expected, emitted)
+        evidence.compare_children(row, expected, emitted)
         emitted[0]["value_f64"] = None
         with self.assertRaisesRegex(ValueError, "null typed value"):
             evidence.compare_children(row, expected, emitted)

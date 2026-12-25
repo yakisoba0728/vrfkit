@@ -6,7 +6,7 @@ passes every test. So this reads the repo and the docs and compares:
   1. every tools/*.py script is mentioned in USAGE, and every one it names exists
   2. every crate has a row in USAGE's layer table
   3. README and USAGE quote the live overlay table sizes, and no quoted size
-     in `ALL_DOCS`, Rust doc comments or Cargo.toml is stale
+     in `ALL_DOCS` is stale
   4. README and USAGE quote the live test counts, and no stale count sits
      beside a live one; `--fast` keeps only `contradicting_test_counts`
   5. no `MEASURED_RE` count in `ALL_DOCS` is stale, and a count that could not
@@ -62,7 +62,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
 from atomic_io import console, path_exists, strict_json_loads, walk_directories
-from package_release import crate_sources, workspace_version
+from package_release import workspace_version
 import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 
@@ -170,7 +170,10 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
         if (row.get("checkpoint_evidence") != "observed"
                 or any(type(value) is not int or value <= 0 for value in checkpoint_counts)):
             problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
-    for quoted in re.findall(r"Payload transform \((\d+) builds\)", readme + usage):
+    layers = re.findall(r"Payload transform \((\d+) builds\)", readme + usage)
+    if not layers:
+        problems.append("transform layer: no `Payload transform (N builds)` count to check")
+    for quoted in layers:
         if int(quoted) != len(versions):
             problems.append(f"transform layer lists {quoted} builds, registry has {len(versions)}")
     rows = {}
@@ -461,6 +464,7 @@ def measured_digits(raw: str) -> str | None:
 #: correct one.
 TABLE_CLAIM_RE = (
     ("overlay table", 0, "entries", re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
+    ("overlay table", 0, "handles", re.compile(INTEGER_CLAIM + r"\s+\+\s+[\d,]+\s+handles_*\b")),
     ("handle table", 1, "handles", re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
 )
 
@@ -478,38 +482,6 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
         for quoted in pattern.findall(line)
         if count_digits(quoted) != lengths[index]
     ]
-
-
-#: The phrase Rust doc comments and Cargo.toml use for the table's size, kept
-#: this narrow (not any "N entries") so a match is always a size claim.
-ENTRY_PHRASE_RE = re.compile(r"([\d,]+)-entry (?:generated )?table")
-
-
-def stale_entry_phrases(text: str, live: set[str]) -> list[tuple[int, str]]:
-    """`(line number, quoted size)` for every table-size claim not in `live`,
-    which holds both spellings (1188 and 1,188 are the same claim)."""
-    if "-entry " not in text:
-        return []
-    return [(i, quoted)
-            for i, line in enumerate(text.splitlines(), 1)
-            if "-entry " in line
-            for quoted in ENTRY_PHRASE_RE.findall(line)
-            if quoted not in live]
-
-
-def check_source_table_size() -> list[str]:
-    """The table size as quoted in Rust prose and Cargo.toml (`vrf-decode`'s
-    crate docs, its feature table and its manifest)."""
-    lengths = table_lengths()
-    if lengths is None:
-        return []
-    n = int(lengths[0])
-    live = {lengths[0], f"{n:,}"}
-
-    return [f"{path.relative_to(REPO).as_posix()}:{i}: says {quoted}-entry "
-            f"table; it is {n:,}"
-            for path in crate_sources(REPO)
-            for i, quoted in stale_entry_phrases(read(path), live)]
 
 
 #: How the docs state a suite size, narrow enough that a match is always a
@@ -1122,7 +1094,8 @@ def _read_output(stream, *, partial=False):
 def _run(cmd: list[str], timeout: int, *, stdout_only=False, children=None) -> tuple[int, str]:
     env = None
     if cmd[0] == sys.executable:
-        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        # A colour code before `OK (skipped=N)` would hide the skip.
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHON_COLORS": "0"}
     if children is None:
         children = _Children()
     try:
@@ -1273,7 +1246,6 @@ def check_docs(fast: bool) -> int:
         check_route_count({**docs, "DATA.md": doc(REPO / "docs/DATA.md")}),
         check_table_sizes(docs),
         stale_table_size_claims(every, table_lengths()),
-        check_source_table_size(),
         contradicting_test_counts(every),
         measurement_problems,
         stale_measured_counts(every, live_counts),

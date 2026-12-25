@@ -166,7 +166,7 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #:
 #: DELIBERATELY NOT ADDED -- each failed the bar and keeps its raw bits:
 #: * BaseTeamState Wins, Points, InitialRole, TeamRole, TeamPlayerStates,
-#:   TeamComponent, TeamExclusiveTeamInfo: no source for a type.
+#:   TeamComponent: no source for a type.
 #: * AbilityCastsThisRound as a scalar: 16 to 6712 bits, a struct array (its
 #:   members are typed below).
 #: * Comp_AbilityFuelSystem FuelFull/FuelEmpty: 0-bit payloads.
@@ -174,8 +174,7 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #:   and FiniteSpeedMovementComponent.RequestedIgnoreActors: variable-width arrays.
 #: * ZoomMultiplierComponent CooldownOption/TransitionState: 2 bits, where
 #:   width cannot tell an enum from a SerializedInt.
-#: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01; NumCollisions:
-#:   i32 values only 0/1, indistinguishable from a widened Bool.
+#: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01.
 ADDITIONS = pins([
     # Both declared CombatReport handles: all 84,867 payloads consume exactly
     # as packed NetGUIDs and resolve to icon paths; no other group is admitted.
@@ -675,13 +674,16 @@ def targets(entries: dict, group: str, field: str) -> list[tuple[str, str]]:
 
 
 def apply(entries: dict) -> tuple[dict, list[str]]:
-    """`(entries with every pin set, problems)`: a glob that matches nothing,
-    or one entry pinned two ways."""
+    """`(entries with every pin set, problems)`: a glob that matches nothing
+    but exact pins' keys, or one entry pinned two ways."""
     fixed, pinned, problems = dict(entries), {}, []
-    for group, field, ftype in EXPECTED + WEAPON_PINS:
+    pins = EXPECTED + WEAPON_PINS
+    exact = {(group, field) for group, field, _ in pins if "*" not in group}
+    # Exact pins first: a glob must also be checked against the keys they add.
+    for group, field, ftype in sorted(pins, key=lambda pin: "*" in pin[0]):
         keys = targets(fixed, group, field)
-        if not keys:
-            problems.append(f"{field} in {group}: the pin matches no entry")
+        if "*" in group and exact.issuperset(keys):
+            problems.append(f"{field} in {group}: the pin matches no entry of its own")
         for key in keys:
             if pinned.setdefault(key, ftype) != ftype:
                 problems.append(f"{key}: pinned as {pinned[key]} and as {ftype}")

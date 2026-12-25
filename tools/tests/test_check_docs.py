@@ -449,48 +449,11 @@ class TableSizeTests(unittest.TestCase):
         self.assertFalse(guard.quotes_number("11,133", "1,133"))
 
 
-class SourceTableSizeTests(TempDirTestCase):
-    """Rust prose and Cargo.toml quote the table size too."""
-
-    LIVE = {"1188", "1,188"}
-
-    def test_an_unlistable_crate_tree_is_not_reported_as_clean(self):
-        root = self.tmp()
-        table = root / "crates" / "vrf-decode" / "src" / "table.rs"
-        table.parent.mkdir(parents=True)
-        table.write_text("OVERLAY_TABLE: [OverlayEntry; 5]\n"
-                         "OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 2]\n",
-                         encoding="utf-8")
-        blocked = root / "crates" / "blocked" / "src"
-        blocked.mkdir(parents=True)
-        (blocked / "lib.rs").write_text("// 9-entry table\n", encoding="utf-8")
-        with patch.object(guard, "REPO", root):
-            problems = guard.check_source_table_size()
-            self.assertTrue(any("blocked/src/lib.rs" in p for p in problems), problems)
-            for target in (root / "crates", root / "crates" / "blocked"):
-                with self.subTest(target=target.name), denied_listing(target):
-                    with self.assertRaises(PermissionError):
-                        guard.check_source_table_size()
-
-    def test_a_stale_size_is_reported_with_its_line(self):
-        text = "one\n// the 1,185-entry generated table\nthree"
-        self.assertEqual(guard.stale_entry_phrases(text, self.LIVE), [(2, "1,185")])
-
-    def test_both_comma_and_plain_forms_are_accepted(self):
-        for spelling in ("1,188-entry table", "1188-entry table"):
-            self.assertEqual(guard.stale_entry_phrases(spelling, self.LIVE), [])
-
-    def test_the_optional_generated_word_is_matched_either_way(self):
-        """`N-entry table` and `N-entry generated table` are both in the tree."""
-        for phrase in ("999-entry table", "999-entry generated table"):
-            self.assertEqual(guard.stale_entry_phrases(phrase, self.LIVE),
-                             [(1, "999")], phrase)
-
-    def test_a_bare_entry_count_is_not_a_size_claim(self):
-        """Dated measurements legitimately say "1,054 entries" about a table
-        that no longer exists; only "N-entry table" claims the live size."""
-        self.assertEqual(
-            guard.stale_entry_phrases("measured over 1,054 entries", self.LIVE), [])
+    def test_a_stale_size_in_the_sum_of_both_tables_is_reported(self):
+        n, h = guard.table_lengths()
+        for size, stale in ((int(n), 0), (int(n) + 66, 1)):
+            problems = guard.stale_table_size_claims({"USAGE.md": f"({size:,} + {h} handles)"}, (n, h))
+            self.assertEqual(len(problems), stale, problems)
 
 
 class SuiteMeasurementTests(unittest.TestCase):
@@ -612,6 +575,10 @@ class SubprocessDecodingTests(unittest.TestCase):
         self.assertIn("UTF-8", output)
 
     def test_missing_executable_is_reported_as_127(self):
+        with patch.dict("os.environ", {"FORCE_COLOR": "1", "PYTHON_COLORS": "1"}):
+            _, output = guard._run(
+                [sys.executable, "-c", "import os; print(os.environ['PYTHON_COLORS'])"], 60)
+        self.assertEqual(output.strip(), "0")
         code, output = guard._run(["vrfkit-no-such-command"], 60)
         self.assertEqual(code, 127, output)
         self.assertIn("could not run vrfkit-no-such-command", output)

@@ -671,7 +671,11 @@ class MainTests(TempDirTestCase):
         self.assertIn("      2  match", out)
         self.assertIn("      0  untestable", out)
         self.assertIn("      0  static-array element (index > 0)", out)
-        self.assertIn(f"      0  {cct.ENUM_CAPABLE}", out)
+        for reason in {spec.unreproduced for spec in cct.CPP_TYPES.values()}:
+            self.assertIn(f"      0  {reason}", out)
+        for step in ("name", "b-prefix", "handle", "alias name", "alias b-prefix", "alias handle",
+                     "scoped", "engine reference", "checksum table"):
+            self.assertRegex(out, rf"(?m)^ +\d+ / 0 / 0  {step}$")
         # the identity partition and the checksum_table.rs partition both
         # print their zero mismatch line
         self.assertEqual(out.count("      0  mismatch"), 2, out)
@@ -1112,6 +1116,12 @@ class ExpectedListLoadTests(TempDirTestCase):
     def test_an_item_loads_with_its_type_canonical(self):
         (item,) = self.load([listed(vrfkit_type="FieldType::VectorDouble")])
         self.assertEqual(item.shape, (ROTATION, "249", "Transform:FTransform", "VectorDouble", "FQuat"))
+
+    def test_a_repeated_key_refuses_the_whole_list(self):
+        path = self.tmp() / "expected.json"
+        path.write_text('{"expected": [{}], "expected": []}', encoding="utf-8")
+        with self.assertRaisesRegex(cct.ExpectedListError, "duplicate"):
+            cct.load_expected(path, self.PARENTS)
 
     def test_a_malformed_item_refuses_the_whole_list(self):
         no_reason = listed()

@@ -1,10 +1,9 @@
-"""Shared `.vrf` discovery for validate_corpus.py and
-check_decode_errors_corpus.py, so the two cannot scan different sets as "the
-corpus" without saying so.
+"""Shared `.vrf` discovery for the corpus tools, so no two can scan different
+sets as "the corpus" without saying so.
 
 Non-recursive by default: a subdirectory need not hold more of the same
 corpus (the live client's `Demos/old` holds replays it is about to rotate out,
-possibly across a build boundary). `--recursive` opts in on both tools.
+possibly across a build boundary); `--recursive` opts in where a tool has it.
 `discover()` always counts the `.vrf` files a non-recursive scan leaves out,
 and the directory links no scan follows; callers print both counts
 unconditionally, zero included. A caller's

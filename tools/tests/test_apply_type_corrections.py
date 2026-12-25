@@ -166,6 +166,27 @@ class MainTests(TempDirTestCase):
                     self.assert_unchanged(source)
                 self.assertIn(needle, self.run_main(source, "--check")[2])
 
+    def test_a_glob_that_reaches_only_exact_pins_keys_fails_both_modes(self):
+        """The exact BasePistol pin adds a key its glob matches, which must not
+        stand in for the entries the glob was written for."""
+        for field in ("AttachComponent", "CosmeticRandomSeed"):
+            source = whole_table(drop=[("/Game/Equippables/X", field)])
+            for args in (("--check",), ()):
+                with self.subTest(field=field, args=args):
+                    code, _out, err = self.run_main(source, *args)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"{field} in /Game/Equippables/*: the pin matches no entry", err)
+                    self.assert_unchanged(source)
+
+    def test_a_glob_conflicts_with_a_key_only_an_exact_pin_adds(self):
+        key = ("/Game/Equippables/New.New_C", "AttachComponent")
+        with mock.patch.object(atc, "EXPECTED", [*atc.EXPECTED, (*key, "FieldType::Int32")]):
+            source = whole_table(drop=[key])
+            code, _out, err = self.run_main(source)
+        self.assertEqual(code, 1)
+        self.assertIn("pinned as FieldType::Int32 and as FieldType::ObjectNetGuid", err)
+        self.assert_unchanged(source)
+
     def test_one_entry_pinned_two_ways_fails_both_modes(self):
         """The pawn ADDITIONS also sit under the `/Game/Characters/*` Float
         glob: one retyped to Double must fail, not let the last pin win,
@@ -180,7 +201,7 @@ class MainTests(TempDirTestCase):
                     with self.subTest(ftype=ftype, args=args):
                         code, _out, err = self.run_main(source, *args)
                         self.assertEqual(code, 1)
-                        self.assertIn("pinned as FieldType::Float and as FieldType::Double", err)
+                        self.assertIn("pinned as FieldType::Double and as FieldType::Float", err)
                         self.assert_unchanged(source)
 
     def test_the_layout_is_enforced(self):

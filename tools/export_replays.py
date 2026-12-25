@@ -12,6 +12,7 @@ import time
 from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, is_file,
                        is_link, path_lexists, sha256_file, staging_directory)
 from corpus_scan import CorpusScan, discover, find_replays, scope_line
+from export_scan import WORKING_PREFIX
 from summary_counters import (kill_tree, managed_process, rearmed_signals, spawn_options,
                               termination_signals)
 
@@ -73,7 +74,7 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
                 or record.get("tables") != table_hashes(target / "export", checkpoints)):
             raise ValueError(f"output changed, use a fresh directory: {target}")
         return "unchanged"
-    with staging_directory(root, prefix=".working-") as tmp:
+    with staging_directory(root, prefix=WORKING_PREFIX) as tmp:
         stage = tmp / "result"
         stage.mkdir()
         cancel = tmp / "cancel"

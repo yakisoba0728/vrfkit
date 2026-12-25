@@ -1052,7 +1052,7 @@ def load_expected(path: Path, parents) -> list:
     mismatch with no word why, and a mistyped one would read STALE forever.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ExpectedListError(f"{path}: {exc}") from exc
     raw_items = data.get("expected") if isinstance(data, dict) else None
@@ -1207,12 +1207,12 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
                  "static-array element (index > 0)"):
         p(f"  {report.match_rules[rule]:>7}  {rule}")
     p("untestable, by reason:")
-    reasons = sorted(set(report.by_reason) | {NOT_REPRODUCED, ENUM_CAPABLE, OBJECT_UNREPRODUCED},
+    reasons = sorted(set(report.by_reason) | {spec.unreproduced for spec in CPP_TYPES.values()},
                      key=lambda r: (-report.by_reason[r], r))
     for reason in reasons:
         p(f"  {report.by_reason[reason]:>7}  {reason}")
     p("by resolution source (match / mismatch / untestable):")
-    for source in sorted({s for s, _ in report.by_source}):
+    for source in sorted({s for s, _ in report.by_source} | set(overlay_mirror.RESOLUTION_STEPS)):
         cells = " / ".join(str(report.by_source[(source, v)]) for v in VERDICTS)
         p(f"  {cells:>17}  {source}")
     p("by build (identities declared in that build; match / mismatch / untestable):")

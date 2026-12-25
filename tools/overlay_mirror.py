@@ -166,6 +166,12 @@ def is_fname_index(name: str | None) -> bool:
     return bool(name) and name.isascii() and name.isdigit()
 
 
+#: Every step `Resolver.resolve` can name.
+RESOLUTION_STEPS = tuple(prefix + step for prefix in ("", "alias ")
+                         for step in ("name", "b-prefix", "handle")) + (
+    "scoped", "engine reference", "checksum table")
+
+
 class Resolver:
     """`overlay::resolve_entry` over parsed tables, whatever each key maps to.
 

@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 from support import (DEEP_JSON, TempDirTestCase, denied_lstat, dictionary_columns, read_parquet,
                      refused_symlink, run_cli)
 import to_valplay_bundle as bundle
+from wire_fixtures import packed
 
 
 OLD_GUARDIAN = "/Game/Equippables/Guns/SniperRifles/Dmr/DMR.DMR_C"
@@ -1133,6 +1134,62 @@ class ShotEventTests(unittest.TestCase):
                                               "category": "rifle", "class_path": OLD_GUARDIAN})
         self.assertEqual((shot["fire_mode"], shot["fire_mode_evidence"]),
                          ("alternate", "firing-state:ZoomedFiringState"))
+
+    def test_a_shot_is_published_whole_from_its_exported_rows(self):
+        """Every member from the three wire arrays and the GUID tables, by value."""
+        def array(spec, pairs, encode):
+            out = packed(len(pairs))
+            for i, (tag, value) in enumerate(pairs, 1):
+                data = encode(value)
+                out += packed(i, spec.tag_handle + 1, 8 * len(packed(tag))) + packed(tag)
+                out += packed(spec.value_handle + 1, 8 * len(data)) + data + packed(0)
+            return out + packed(0, 0)
+
+        tags = ["AmmoRemaining", "NumProjectiles", "RandomSeed", "TracerOption", "BurstShotNumber",
+                "YawSwitch", "FiringPlayerState", "FiringState",
+                *(f"AttackVector.{i}" for i in range(1, 16))]
+        numbers = {name: 200 + i for i, name in enumerate(tags)}
+        floats = [(numbers[name], value) for name, value in zip(tags, (24.0, 1.0, 7.5, 3.0, 2.0, -1.0))]
+        objects = [(numbers["FiringPlayerState"], 77), (numbers["FiringState"], 41)]
+        vectors = [(numbers[f"AttackVector.{i}"], (float(i), 0.5, -float(i))) for i in range(1, 16)]
+        blobs = {
+            "FloatValues": array(bundle._EFFECT_FLOATS, floats, lambda v: struct.pack("<f", v)),
+            "ObjectValues": array(bundle._EFFECT_OBJECTS, objects, packed),
+            "VectorValues": array(bundle._EFFECT_VECTORS, vectors, lambda v: struct.pack("<3d", *v))}
+        common = {"time_ms": 9, "packet_id": 3, "actor": 22, "object": 5, "group_path": SHOT_RPC}
+        prefix = "ReplayPlayContinuousEffectAtLocation."
+        rows = [{**common, "field_name": prefix + name, "bit_count": 8 * len(data), "raw_bits": data}
+                for name, data in blobs.items()]
+        rows += [{**common, "field_name": prefix + name, "bit_count": 1, **value} for name, value in (
+            ("EffectID", {"value_i64": 9}), ("SourceID", {"value_str": "Source"}),
+            ("AllianceFilter", {"value_i64": 3}), ("StartMovementTime", {"value_f64": 12.5}),
+            ("bLocalEffect", {"value_bool": True}), ("bTransient", {"value_bool": False}),
+            ("WaitOnReplicationActor", {"value_i64": 6}),
+            ("248", {"value_str": "(1,2,3)"}), ("249", {"value_str": "rot(4,5,6)"}))]
+        result = run(
+            rows, actors=[{"actor": 42, "event": "open", "class_path": NEW_GUARDIAN}],
+            net_guids=[{"net_guid": 41, "outer": 42, "path": "ZoomedFiringState"}],
+            manifest=dict(MANIFEST, net_field_export_groups=[{
+                "path": bundle.TAG_GROUP, "fields": [
+                    {"handle": number, "name": f"FiringState.{name}"} for name, number in numbers.items()]}]))
+        event, = result.events("valorant_shot_received")
+        self.assertEqual(event, {
+            "type": "valorant_shot_received", "time_ms": 9, "packet_id": 3, "actor_net_guid": 22,
+            "object_net_guid": 5, "channel": 7, "shot": {
+                "effect_id": 9, "start_movement_time": 12.5, "source_id": "Source",
+                "is_local_effect": True, "is_transient": False, "wait_on_replication_actor": 6,
+                "alliance_filter": "alliance_any", "location": {"x": 1.0, "y": 2.0, "z": 3.0},
+                "rotation": {"pitch": 4.0, "yaw": 5.0, "roll": 6.0},
+                "ammo_remaining": 24, "num_projectiles": 1, "random_seed": 7.5, "tracer_option": 3,
+                "burst_shot_number": 2.0, "yaw_switch": -1.0, "firing_player_state": 77,
+                "firing_state": 41,
+                "attack_vectors": [{"x": float(i), "y": 0.5, "z": -float(i)} for i in range(1, 16)],
+                "effect_equippable": None,
+                "equippable": {"net_guid": 42, "name": "Guardian", "category": "rifle",
+                               "class_path": OLD_GUARDIAN},
+                "fire_mode": "alternate", "fire_mode_evidence": "firing-state:ZoomedFiringState"}})
+        self.assertEqual(sum(result.tally[key] for key in (
+            "effect_half_read_pairs", "effect_array_residual_bits", "effect_duplicate_tags")), 0)
 
     def test_wire_booleans_are_published_as_sent(self):
         shot = self.build_shot({"bTransient": False, "bLocalEffect": True})

@@ -377,6 +377,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("field(s) (0 without a name or checksum)", out)
         self.assertIn("OK:", out)
 
+    def test_a_wildcard_route_whose_checksum_changed_is_missing_not_vanished(self):
+        """Its context is the groups that carried the pair, not the pair itself,
+        or losing the declaration would also lose the evidence."""
+        route = guard.Entry("route", "*", "FocusProjectiles", 11)
+        reps = (many("13.01", 20, {STATE: [("FocusProjectiles", 11, 3)]})
+                + many("13.02", 20, {STATE: [("FocusProjectiles", 12, 3)]}))
+        _, judgement = judge(reps, catalog(route))
+        self.assertEqual(categories(judgement), [("13.02", route.key, "field-missing", True)])
+        self.assertEqual(run(reps, catalog(route))[0], 1)
+
     def test_checksum_and_group_only_contexts_count_every_replay(self):
         """Checksum contexts come from groups carried anywhere in the input,
         while remap and alias contexts are per replay."""

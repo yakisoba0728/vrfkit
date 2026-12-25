@@ -903,6 +903,32 @@ class MainTests(TempDirTestCase):
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["replay"], "match.vrf")
 
+    def test_a_figure_never_measured_is_not_pinned(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        with patch.object(guard, "unpinnable", return_value=["counter x: not printed"]):
+            code, output, measured = self.run_main(root, "--replay", "match.vrf", "--update",
+                                                   corpus_dir=str(root))
+        measured.assert_called_once()
+        self.assertEqual(code, 1, output)
+        self.assertIn("counter x: not printed", output)
+        self.assertFalse((root / "baseline.json").exists())
+
+    def test_another_replay_is_not_pinned_under_the_stored_name(self):
+        root = self.tmp()
+        for name in ("match.vrf", "other.vrf"):
+            (root / name).write_bytes(b"replay")
+        stored = json.dumps(dict(measurement(actor_closes=0), replay="match.vrf"))
+        for name, expected in (("other.vrf", 2), ("match.vrf", 0)):
+            (root / "baseline.json").write_text(stored, encoding="utf-8")
+            with self.subTest(name=name):
+                code, output, measured = self.run_main(root, "--replay", name, "--update",
+                                                       corpus_dir=str(root))
+                self.assertEqual((code, measured.called), (expected, not expected), output)
+                if expected:
+                    self.assertIn("pins match.vrf", output)
+                    self.assertEqual((root / "baseline.json").read_text(encoding="utf-8"), stored)
+
     def test_replay_name_survives_pinning_and_comparison_on_a_restricted_console(self):
         root = self.tmp()
         replay = root / "결과.vrf"

@@ -91,7 +91,7 @@ from pathlib import Path
 
 import overlay_mirror as mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, load_manifest,
-                       refuse_input_path)
+                       refuse_input_path, strict_json_loads)
 from check_component_remaps import remap_entries, table_source, unparsed_entries
 from export_scan import (child_exports, declaration_groups, is_generated_sibling,
                          join_checkpoint_declarations, read_checkpoint_declarations)
@@ -651,24 +651,24 @@ def _group_contexts(r: Replay, overlay: Overlay, group_keyed: list, literal_keye
     effective = set(r.groups)
     effective.update(overlay.aliases[g] for g in r.groups if g in overlay.aliases)
     yield from (entry for entry in group_keyed if entry.group in effective)
-    for entry in literal_keyed:
-        if entry.group == "*":
-            if any(n == entry.name and c == entry.checksum for _, n, c, _ in r.fields):
-                yield entry
-        elif entry.group in r.groups:
-            yield entry
+    yield from (entry for entry in literal_keyed if entry.group in r.groups)
 
 
-def _checksum_contexts(overlay: Overlay, entries: list, declarations: dict, groups_by_build: dict,
-                       builds: list, contexts: dict) -> None:
-    """A checksum's context: replays declaring any group that ever carried it."""
-    carriers = collections.defaultdict(set)
+def _carrier_contexts(entries: list, declarations: dict, groups_by_build: dict, builds: list,
+                      contexts: dict) -> None:
+    """The context of an entry that names no group (a checksum, or a `*` route's
+    name and checksum): replays declaring any group that ever carried it."""
+    def key(entry):
+        return entry.checksum if entry.kind == "checksum" else (entry.name, entry.checksum)
+
+    carriers = {key(entry): set() for entry in entries}
     for fields in declarations.values():
-        for group, _, checksum, _ in fields:
-            if checksum in overlay.checksums:
-                carriers[checksum].add(group)
+        for group, name, checksum, _ in fields:
+            for carried in (checksum, (name, checksum)):
+                if carried in carriers:
+                    carriers[carried].add(group)
     for entry in entries:
-        paths = carriers.get(entry.checksum)
+        paths = carriers[key(entry)]
         if paths:
             for build in builds:
                 count = sum(not paths.isdisjoint(groups) for groups in groups_by_build[build])
@@ -688,7 +688,8 @@ def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tall
     group_replays = collections.defaultdict(collections.Counter)
     declarations = collections.defaultdict(collections.Counter)
     group_keyed = kinds["table"] + kinds["handle"]
-    literal_keyed = kinds["scoped"] + kinds["route"]
+    literal_keyed = kinds["scoped"] + [e for e in kinds["route"] if e.group != "*"]
+    carried = kinds["checksum"] + [e for e in kinds["route"] if e.group == "*"]
 
     for r in replays:
         build = r.build
@@ -711,7 +712,7 @@ def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tall
     replay_count = {b: len(groups_by_build[b]) for b in builds}
     for entry in kinds["remap"] + kinds["alias"]:
         contexts[entry].update(replay_count)
-    _checksum_contexts(overlay, kinds["checksum"], declarations, groups_by_build, builds, contexts)
+    _carrier_contexts(carried, declarations, groups_by_build, builds, contexts)
     return Tally(builds, replay_count, hits, contexts, identities, conflicts,
                  {b: group_replays[b] for b in builds}, {b: declarations[b] for b in builds})
 
@@ -1027,7 +1028,7 @@ EXPECTED_KEYS = {"entry", "build", "finding", "reason", "evidence"}
 
 def load_expected(path: Path) -> list[dict]:
     """The reasoned exceptions. Malformed items are a failure, not a skip."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = strict_json_loads(path.read_text(encoding="utf-8"))
     items = data.get("expected") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"{path}: no `expected` list")
