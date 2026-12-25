@@ -298,11 +298,20 @@ class AppendedColumnsTests(DamageFixture):
         self.assertIsNone(row["damage_dealt"])
         self.assertEqual(counts["non-finite scalar values"], 1)
 
-    def test_a_non_finite_vector_is_unparsed_and_left_null(self):
-        rows = replace_params(extras(100, WALL), DamageOrigin=(None, None, None, "(nan,1,2)"))
+    def test_vectors_require_one_pair_of_parentheses_and_three_finite_coordinates(self):
+        for text, xyz in (("(nan,1,2)", None), ("1,2,3", None), ("(1,2,3))", None),
+                          ("((1,2,3))", None), ("(1,2,3", None),
+                          ("(1,2,3)", (1., 2., 3.)), ("(1.5, 2, 3)", (1.5, 2., 3.))):
+            with self.subTest(text=text):
+                rows = replace_params(extras(100, WALL), DamageOrigin=(None, None, None, text))
+                row, counts = self.only(rows)
+                self.assertEqual((row["origin_x"], row["origin_y"], row["origin_z"]), xyz or (None,) * 3)
+                self.assertEqual(counts["unparsed vectors"], int(xyz is None))
+        rows = replace_params(extras(100, WALL), DamageOrigin=(None, None, None, "((1,2,3))"),
+                              DamageImpactNormal=(None, None, None, "(1,2,3"))
         row, counts = self.only(rows)
-        self.assertEqual((row["origin_x"], row["origin_y"], row["origin_z"]), (None, None, None))
-        self.assertEqual(counts["unparsed vectors"], 1)
+        self.assertEqual((row["origin_x"], row["impact_normal_x"]), (None, None))
+        self.assertEqual(counts["unparsed vectors"], 2)
 
     def test_the_cli_schema_round_trips_the_new_columns(self):
         self.write_tables(extras(100, WALL))

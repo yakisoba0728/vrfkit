@@ -39,7 +39,8 @@ from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_players
 from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, dictionary_column_to_pylist,
-                       iter_selected, load_net_guids, read_parquet, require_field_clock, string_flags)
+                       iter_selected, load_net_guids, read_parquet, require_field_clock, string_flags,
+                       vector_text)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -268,18 +269,13 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["untyped parameter rows"] += 1
             out[column] = row[value_column]
         for parameter, prefix in _VECTOR_PREFIXES.items():
-            if parameter in parameters:
-                try:
-                    vector = tuple(map(
-                        float, parameters[parameter]["value_str"].strip("()").split(",")))
-                    if len(vector) != 3:
-                        raise ValueError
-                    if not all(math.isfinite(v) for v in vector):
-                        counts["unparsed vectors"] += 1
-                        continue
-                    out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector
-                except (AttributeError, ValueError):
-                    counts["unparsed vectors"] += 1
+            if parameter not in parameters:
+                continue
+            vector = vector_text(parameters[parameter]["value_str"])
+            if vector is None or not all(map(math.isfinite, vector)):
+                counts["unparsed vectors"] += 1
+                continue
+            out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector
         for column in GUID_COLUMNS:
             out[column] = out[column] or None  # GUID 0 is the null reference
         out["damager_subject"] = subject_of_state.get(out["damager_player_state"])
