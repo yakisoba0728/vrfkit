@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
 from collections import Counter, defaultdict
@@ -46,8 +47,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import (atomic_write_text, console, display_text, output_entry,
-                       refuse_input_path, strict_json_loads)
+from atomic_io import (atomic_write_text, console, display_text, is_file, output_entry, path_exists,
+                       refuse_input_path, strict_json_loads, walk_directories)
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -484,25 +485,37 @@ def parquet_files(root: Path, export_ids=None, skipped=None):
     """Yield the field tables to read below `root`, filtering only a recursive
     search (see the module docstring); skipped directories go into `skipped`
     when one is given."""
-    if root.is_file():
+    if is_file(root):
         yield root
         return
+    names = ("fields.parquet", "checkpoint_fields.parquet")
     if export_ids:
         for export_id in export_ids:
-            tables = [root / export_id / name for name in ("fields.parquet", "checkpoint_fields.parquet")
-                      if (root / export_id / name).exists()]
+            tables = [root / export_id / name for name in names
+                      if path_exists(root / export_id / name)]
             if not tables:
                 raise InputError(f"--export-id {export_id}: no field table in {root / export_id}")
             yield from tables
         return
-    for name in ("fields.parquet", "checkpoint_fields.parquet"):
-        for path in root.rglob(name):
+    # Preserve the order of the two rglobs, including their failure examples.
+    # From Python 3.12, rglob matches every direct child before descending.
+    discovered = {}
+    for directory, entries, children in walk_directories(root):
+        discovered[directory] = {name: path for path in entries
+                                 if (name := os.path.normcase(path.name)) in names}
+        if sys.version_info >= (3, 12):
+            discovered.update(dict.fromkeys(children))
+    for name in names:
+        for files in discovered.values():
+            if name not in files:
+                continue
+            path = files[name]
             leftover = generated_ancestor(path, root)
             if leftover is not None:
                 if skipped is not None:
                     skipped.add(leftover)
                 continue
-            if not (path.parent / "manifest.json").is_file():
+            if not is_file(path.parent / "manifest.json"):
                 raise InputError(
                     f"{path} has no manifest.json beside it; vrfkit writes the manifest last, "
                     "so this is not a finished export (an interrupted export or a partial copy)")
@@ -560,7 +573,7 @@ def _field_table(path, columns):
 
 
 def validate(export_root: Path, specifications: list[dict], export_ids=None, compare_typed=False) -> dict:
-    if not export_root.exists():
+    if not path_exists(export_root):
         raise InputError(f"export root does not exist: {export_root}")
     expected = check_specifications(specifications)
 
@@ -746,7 +759,7 @@ def main(argv=None):
     try:
         specifications = load_specifications(args.evidence)
         report = validate(args.export_root, specifications, args.export_ids, args.compare_typed)
-    except InputError as exc:
+    except (InputError, OSError) as exc:
         if args.output:
             atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
         console(f"error: {exc}", file=sys.stderr)

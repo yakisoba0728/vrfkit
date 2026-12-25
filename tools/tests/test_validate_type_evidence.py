@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TOOLS, TempDirTestCase, run_cli
+from support import TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied, run_cli
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
@@ -351,6 +351,53 @@ class ExportDiscoveryTests(TempDirTestCase):
         ):
             self.assertEqual(report["fields"]["g::f"]["rows"], 1)
             self.assertEqual(report["skipped_generated_dirs"], [])
+
+    def test_discovery_errors_leave_an_error_report_even_with_a_good_peer(self):
+        root = self.tmp()
+        write_int_export(root / "good")
+        export = root / "blocked"
+        write_int_export(export)
+        main_table, checkpoint = export / "fields.parquet", export / "checkpoint_fields.parquet"
+        checkpoint.write_bytes(main_table.read_bytes())
+        spec, report = root / "spec.json", root / "report.json"
+        spec.write_text(json.dumps(self.SPEC), encoding="utf-8")
+        for path in (main_table, checkpoint, export / "manifest.json", export):
+            args = ["--export-id", "blocked"] if path.suffix == ".parquet" else []
+            deny = denied_listing if path == export else denied_stat
+            with self.subTest(path=path.name), deny(path):
+                report.write_text(json.dumps({"report": "validate_type_evidence", "status": "pass"}),
+                                  encoding="utf-8")
+                code, stdout, stderr = run_cli(main, root, spec, *args, "--output", report)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("Permission denied", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "error")
+
+    def test_nested_table_order_matches_fields_then_checkpoint_globs(self):
+        root = self.tmp()
+        for label in ("b", "first/child", "first", "a", "a/child"):
+            export = root / label
+            export.mkdir(parents=True, exist_ok=True)
+            for name in ("fields.parquet", "checkpoint_fields.parquet", "manifest.json"):
+                (export / name).touch()
+        expected = [*root.rglob("fields.parquet"), *root.rglob("checkpoint_fields.parquet")]
+        self.assertEqual(list(validate_type_evidence.parquet_files(root)), expected)
+
+    def test_a_dangling_checkpoint_table_is_still_optional(self):
+        root = self.tmp()
+        export = root / "id"
+        write_int_export(export)
+        try:
+            (export / "checkpoint_fields.parquet").symlink_to(root / "absent")
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        spec = root / "spec.json"
+        spec.write_text(json.dumps(self.SPEC), encoding="utf-8")
+        code, stdout, stderr = run_cli(main, str(root), str(spec), "--export-id", "id")
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertEqual((report["status"], report["provenance"]["parquet_files"]), ("pass", 1))
 
 
 class FieldTableInputTests(TempDirTestCase):
