@@ -62,6 +62,9 @@ class DamageFixture(ExportTestCase):
 
 
 class ExtractDamageEventsTests(DamageFixture):
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(damage.main, self.write(invocation(100, WALL), []))
+
     def test_ambiguous_manifest_is_refused_before_publishing(self):
         path = self.write(invocation(100, WALL), []) / "manifest.json"
         path.write_text('{"players": [], "players": []}', encoding="utf-8")

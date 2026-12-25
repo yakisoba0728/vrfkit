@@ -37,7 +37,7 @@ import pyarrow as pa
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
-from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_players
+from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
 from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, dictionary_column_to_pylist,
                        iter_selected, load_net_guids, read_parquet, require_field_clock, string_flags,
                        vector_text)
@@ -233,8 +233,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     identity = load_player_bodies(export, manifest)
     counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
     bodies = identity.subjects
-    subject_of_state = {p.get("actor_net_guid"): p.get("subject")
-                        for p in manifest_players(manifest) if p.get("actor_net_guid") is not None}
+    subject_of_state = manifest_subjects(manifest)
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)

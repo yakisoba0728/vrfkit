@@ -178,6 +178,13 @@ class PlayerBodiesTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "subject"):
                 identity.player_bodies({"players": [player]}, [spawned(256, 1510, 66)])
 
+    def test_subject_index_keeps_legacy_subjects_and_idempotent_player_states(self):
+        players = [{"actor_net_guid": 1, "subject": ""}, {"actor_net_guid": 2},
+                   {"actor_net_guid": 3, "subject": "s"}, {"actor_net_guid": 4, "subject": "s"}]
+        self.assertEqual(identity.manifest_subjects({"players": players + players}),
+                         {1: "", 2: None, 3: "s", 4: "s"})
+        self.assertEqual(identity.manifest_subjects({}), {})
+
     def test_legacy_zero_character_and_empty_subject_stay_accepted(self):
         manifest = {"players": [
             {"actor_net_guid": 256, "subject": "s", "character_net_guid": 0},

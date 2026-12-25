@@ -173,6 +173,24 @@ class TempDirTestCase(unittest.TestCase):
         self.assertEqual(out.read_bytes() if out.exists() else None, prior)
         self.assertFalse(list(out.parent.glob(".vrfkit-*")))
 
+    def assert_rejects_bad_roster(self, main, export):
+        """A player-state join needs one unambiguous subject per actor."""
+        path = export / "manifest.json"
+        original = path.read_bytes()
+        valid = json.loads(original)
+        out = self.tmp() / "report"
+        try:
+            for players in (None, {"x": 1}, "x", [1], [None],
+                            [{"actor_net_guid": 10, "subject": 5}],
+                            [{"actor_net_guid": -1, "subject": "s"}],
+                            [{"actor_net_guid": "10", "subject": "s"}],
+                            [{"actor_net_guid": 10, "subject": s} for s in ("a", "b")]):
+                with self.subTest(players=players):
+                    path.write_text(json.dumps({**valid, "players": players}), encoding="utf-8")
+                    self.assert_export_refused(main, export, out, prior=b"previous")
+        finally:
+            path.write_bytes(original)
+
     def assert_rejects_nonbinary_window(self, extract, export):
         """A selected text value cannot supply the bytes of a window."""
         out = self.tmp() / "report"

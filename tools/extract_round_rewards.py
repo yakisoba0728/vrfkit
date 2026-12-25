@@ -34,7 +34,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, parquet_cli
 from export_scan import declaration_groups
-from player_identity import PLAYER_STATE_GROUPS, manifest_players
+from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import InputError, iter_selected, parse_array, text
 
@@ -175,7 +175,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         problems.insert(0, f"Rewards is declared at handles {rewards}, not {REWARDS_LEN} consecutive ones")
     if problems:
         return [], counts, problems
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest_players(manifest)}
+    subjects = manifest_subjects(manifest)
 
     windows, children = defaultdict(list), {}
     eorb, owners, state_owners, money = defaultdict(list), defaultdict(set), defaultdict(set), defaultdict(list)

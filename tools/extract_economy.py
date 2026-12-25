@@ -50,7 +50,7 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, path_exists, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
 from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_parquet,
                        read_selected, text)
 
@@ -210,8 +210,7 @@ def build(export: Path) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
                                names=set(ROUND_INFO_MEMBERS))
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-                if p.get("actor_net_guid") is not None}
+    subjects = manifest_subjects(manifest)
     starts, round_numbers = _rounds(export, counts)
 
     owner, windows = {}, defaultdict(lambda: {"child": {}, "raw": []})

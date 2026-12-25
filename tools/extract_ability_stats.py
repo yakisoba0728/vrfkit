@@ -44,6 +44,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from extract_economy import declared_members
+from player_identity import manifest_subjects
 from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask, vector_double
 
 SCHEMA_VERSION = 1
@@ -328,9 +329,8 @@ def build(export: Path) -> dict:
 def _build(export: Path, *, collect=()) -> dict:
     manifest = load_manifest(export)
     handles = _handles(export, manifest)  # None when the build has no component
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-                if p.get("actor_net_guid") is not None}
-    manifest_subjects = set(subjects.values())
+    subjects = manifest_subjects(manifest)
+    known_subjects = set(subjects.values())
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     counts["exports whose build declares no ability statistics component"] = int(handles is None)
 
@@ -405,7 +405,7 @@ def _build(export: Path, *, collect=()) -> dict:
     for key in sorted(seen, key=lambda k: (str(k[1]), k[2], k[4], k[3], k[0], k[6])):
         entry = seen[key]
         cast = entry["cast"]
-        if cast["player"] not in manifest_subjects:
+        if cast["player"] not in known_subjects:
             counts["player ids not in the manifest"] += 1
         effects = []
         for effect in cast["effects"]:

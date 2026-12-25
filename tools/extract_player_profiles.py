@@ -32,7 +32,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
 from wire_bits import (VALUE_COLUMNS, InputError, WireError, check_typed_column, exact_ref, iter_selected,
                        load_net_guids, read_parquet, same_number, text_mask, valid_window, vector_double)
 
@@ -268,8 +268,7 @@ def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     loadouts = read_loadouts(manifest, counts)
-    players = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-               if p.get("actor_net_guid") is not None and p.get("subject")}
+    players = {state: subject for state, subject in manifest_subjects(manifest).items() if subject}
     bodies = load_player_bodies(export, manifest).subjects
     name_of = _resolver(export)
 
@@ -368,7 +367,7 @@ def build(export: Path) -> dict:
                                 "visits": dict(sorted(Counter(visits).items()))},
         })
         counts["manifest players without a loadout"] += loadout is None
-    counts["loadouts of players not in the manifest"] = sum(s not in set(players.values()) for s in loadouts)
+    counts["loadouts of players not in the manifest"] = len(loadouts.keys() - players.values())
 
     modules = Counter(f["module"] for f in force_modules)
     summary = {

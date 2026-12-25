@@ -150,6 +150,31 @@ class CastTests(AbilityFixture):
         self.assertEqual(document["counts"]["affected players without a subject"], 1)
         self.assertEqual(document["counts"]["player ids not in the manifest"], 1)
 
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(ability.main, self.write(self.full_cast()))
+
+    def test_missing_subjects_and_null_player_references_stay_unassigned(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0), *effect_rows(100, 1, COMP_1, 0),
+                *target_rows(100, 1, COMP_1, 0, 0, 0, 10, 1.0),
+                *target_rows(100, 1, COMP_1, 0, 0, 1, 20, 1.0),
+                *target_rows(100, 1, COMP_1, 0, 0, 2, None, 1.0),
+                *target_rows(100, 1, COMP_1, 0, 0, 3, 0, 1.0),
+                window(100, 1, COMP_1, [(0, [effects_leaf((0, 4))])])]
+        document = self.build(rows, players={0: "ghost", 10: "real"})
+        targets = document["casts"][0]["effects"][0]["affected_targets"]
+        self.assertEqual([t["subject"] for t in targets], ["real", None, None, None])
+
+        path = self.write(rows) / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["players"] = [{"actor_net_guid": 10}, {"actor_net_guid": 20, "subject": None},
+                               {"actor_net_guid": None, "subject": "ghost"},
+                               {"actor_net_guid": 0, "subject": "ghost"}]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        document = ability.build(self.export)
+        targets = document["casts"][0]["effects"][0]["affected_targets"]
+        self.assertEqual([t["subject"] for t in targets], [None] * 4)
+        self.assertEqual(document["counts"]["affected players without a subject"], 4)
+
     def test_a_later_state_of_the_same_cast_keeps_the_effects_added_after_it(self):
         rows = [*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])]),
                 *effect_rows(900, 2, COMP_1, 0, value=4.0),

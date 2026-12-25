@@ -537,6 +537,9 @@ class CliTests(ProfileFixture):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(profiles, "fields.parquet", "manifest.json")
 
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(profiles.main, self.write(self.base_rows()))
+
     def test_duplicate_player_keys_in_manifest_are_rejected(self):
         self.write(self.base_rows())
         out = self.root / "player_profiles.json"

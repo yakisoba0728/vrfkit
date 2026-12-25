@@ -501,6 +501,9 @@ class CliTests(EconomyFixture):
             economy, out,
             "1 round snapshot(s) for 1 player(s), 0 purchase(s)")
 
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(economy.main, self.write(self.base_rows()))
+
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(economy, "fields.parquet", "manifest.json")

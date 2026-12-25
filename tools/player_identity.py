@@ -100,18 +100,39 @@ def manifest_players(manifest: dict) -> list[dict]:
     return players
 
 
-def _player_identity(player):
-    """Allow absent legacy identifiers, but never coerce them into another player's keys."""
-    for key in ("actor_net_guid", "character_net_guid"):
-        if player.get(key) is not None and not is_u32(player[key]):
-            raise ValueError(f"manifest player {key} must be a u32")
+def _state_subject(player):
+    state = player.get("actor_net_guid")
+    if state is not None and not is_u32(state):
+        raise ValueError("manifest player actor_net_guid must be a u32")
     subject = player.get("subject")
     if subject is not None and not isinstance(subject, str):
         raise ValueError("manifest player subject must be a string or null")
+    return state, subject
+
+
+def manifest_subjects(manifest: dict) -> dict[int, str | None]:
+    """Index direct PlayerState joins. A null NetGUID cannot identify a player."""
+    subjects = {}
+    for player in manifest_players(manifest):
+        state, subject = _state_subject(player)
+        if not state:
+            continue
+        if state in subjects and subjects[state] != subject:
+            raise ValueError("conflicting manifest subjects for one PlayerState")
+        subjects[state] = subject
+    return subjects
+
+
+def _player_identity(player):
+    """Allow absent legacy identifiers, but never coerce them into another player's keys."""
+    state, subject = _state_subject(player)
+    character = player.get("character_net_guid")
+    if character is not None and not is_u32(character):
+        raise ValueError("manifest player character_net_guid must be a u32")
     bodies = player.get("character_net_guids")
     if "character_net_guids" in player and (not isinstance(bodies, list) or not all(map(is_u32, bodies))):
         raise ValueError("manifest player character_net_guids must be a list of u32 values")
-    return player.get("actor_net_guid"), player.get("character_net_guid") or None, subject, bodies
+    return state, character or None, subject, bodies
 
 
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:

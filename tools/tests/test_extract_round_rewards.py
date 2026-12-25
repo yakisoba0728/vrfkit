@@ -120,18 +120,19 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def setUp(self):
         self.export = self.tmp()
 
-    def write(self, rows, *, rewards=REWARDS, suffix=""):
+    def write(self, rows, *, rewards=REWARDS, suffix="", players=None, joined=True):
         fields = [{"handle": h, "name": n + suffix, "compatible_checksum": 0} for n, h in H.items()]
         fields += [{"handle": h, "name": "Rewards" + suffix, "compatible_checksum": 0}
                    for h in rewards]
         (self.export / "manifest.json").write_text(json.dumps({
-            "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}],
+            "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}] if players is None else players,
             "net_field_export_groups": [{"path": OEPI, "fields": fields}]}), encoding="utf-8")
         schema = pa.schema([("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("actor_net_guid", pa.uint32()),
                             ("group_path", pa.string()), ("field_name", pa.string()), ("handle", pa.uint32()),
                             ("bit_count", pa.uint32()), ("raw_bits", pa.binary()), ("value_i64", pa.int64()),
                             ("value_bool", pa.bool_())])
-        pq.write_table(pa.Table.from_pylist([*owners(), *rows], schema=schema), self.export / "fields.parquet")
+        base = owners() if joined else owners()[:1]
+        pq.write_table(pa.Table.from_pylist([*base, *rows], schema=schema), self.export / "fields.parquet")
         return self.export
 
     def build(self, rows, **kw):
@@ -356,6 +357,17 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         rows, _, problems = self.build(won_round(), rewards=[*REWARDS, REWARDS[0]])
         self.assertEqual(rows, [])
         self.assertEqual(problems, [f"repeated OwnerExclusivePlayerInfo handle {REWARDS[0]}"])
+
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(rr.main, self.write(won_round()))
+
+    def test_missing_or_null_actor_is_unjoined_not_attributed(self):
+        for player in ({"subject": "ghost"}, {"actor_net_guid": None, "subject": "ghost"}):
+            with self.subTest(player=player):
+                rows, counts, problems = rr.build(
+                    self.write(won_round(), players=[player], joined=False))
+                self.assertEqual(([r["subject"] for r in rows], counts["info actors joined to a PlayerState"],
+                                  problems), ([None], 0, []))
 
     def test_malformed_manifests_are_refused_without_touching_the_output(self):
         self.write(won_round())
