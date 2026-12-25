@@ -139,7 +139,11 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         }
         let schema = T::schema();
         let props = Self::writer_properties(row_group_size);
-        let writer = open_writer(sink, schema, props)?;
+        let writer = if align_of::<i64>() < 8 {
+            open_writer_with_aligned_ids(sink, schema, props)
+        } else {
+            ArrowWriter::try_new(sink, schema, Some(props))
+        }?;
         let batch_rows = row_group_size.min(MAX_BUFFERED_ROWS);
         Ok(Self {
             writer,
@@ -307,10 +311,6 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 fn portable_ipc(schema: &Schema) -> Option<&'static str> {
     use crate::schema::*;
 
-    if align_of::<i64>() >= 8 {
-        return None;
-    }
-
     let messages = [
         (actors_schema_ref(), include_str!("ipc/actors.b64")),
         (fields_schema_ref(), include_str!("ipc/fields.b64")),
@@ -330,7 +330,7 @@ fn portable_ipc(schema: &Schema) -> Option<&'static str> {
     })
 }
 
-fn open_writer<W: Write + Send>(
+fn open_writer_with_aligned_ids<W: Write + Send>(
     sink: W,
     schema: Arc<Schema>,
     props: WriterProperties,
@@ -356,6 +356,51 @@ mod tests {
     use arrow_array::BinaryArray;
     use arrow_schema::{DataType, Field};
     use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    #[test]
+    fn aligned_footers_only_substitute_exact_builtin_schemas() {
+        use crate::schema::*;
+        use parquet::arrow::{ARROW_SCHEMA_META_KEY, encode_arrow_schema};
+
+        // Exercise the i686 path on every host, including x86_64 CI.
+        fn check(schema: Schema, builtin: bool) {
+            let ipc = portable_ipc(&schema);
+            assert_eq!(ipc.is_some(), builtin);
+            let expected = if builtin && align_of::<i64>() < 8 {
+                ipc.unwrap().to_owned()
+            } else {
+                encode_arrow_schema(&schema)
+            };
+            let props = WriterProperties::builder().build();
+            let writer =
+                open_writer_with_aligned_ids(std::io::sink(), schema.into(), props).unwrap();
+            let footer = writer.close().unwrap();
+            let metadata = footer.file_metadata().key_value_metadata().unwrap();
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(metadata[0].key, ARROW_SCHEMA_META_KEY);
+            assert_eq!(metadata[0].value.as_deref(), Some(expected.as_str()));
+        }
+
+        for schema in [
+            actors_schema(),
+            fields_schema(),
+            checkpoint_actors_schema(),
+            checkpoint_fields_schema(),
+        ] {
+            check(schema.clone(), true);
+            let mut ordered = schema.fields.to_vec();
+            let field = ordered
+                .iter_mut()
+                .find(|f| f.dict_is_ordered().is_some())
+                .unwrap();
+            *field = Arc::new(field.as_ref().clone().with_dict_is_ordered(true));
+            check(Schema::new(ordered), false);
+            check(
+                schema.with_metadata([("custom".into(), "value".into())].into()),
+                false,
+            );
+        }
+    }
 
     /// The byte budget for partials and checkpoint declarations.
     const BUDGET: usize = 8 * 1024 * 1024;
