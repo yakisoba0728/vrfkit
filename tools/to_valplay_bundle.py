@@ -291,6 +291,22 @@ def _f32_shortest(value):
 
 #: One reused encoder: `json.dumps` with kwargs builds one per call (1.8 s).
 _JSON = json.JSONEncoder(separators=(',', ':'), ensure_ascii=True)
+#: `_JSON` that raises ValueError on NaN and Infinity: detecting them costs nothing.
+_FINITE_JSON = json.JSONEncoder(separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+
+
+def _event_json(value, tally: "_Tally") -> str:
+    """`_JSON.encode(value)` for events.ndjson, counting its non-finite numbers
+    one by one; the same letters inside a string do not count."""
+    try:
+        return _FINITE_JSON.encode(value)
+    except ValueError:
+        text = _JSON.encode(value)
+        found = []
+        json.loads(text, parse_constant=found.append)
+        tally.bump("non_finite_event_values", len(found))
+        return text
+
 
 #: The movement record as `_JSON.encode` wrote its dict, one `%s` per slot:
 #: time_ms, character_net_guid, then `_MOVEMENT_COLUMNS[3:]` in order.
@@ -1876,7 +1892,7 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
             event["archetype_path"] = archetype
             event["location"] = _spawn_axes((x, y, z), ("x", "y", "z"))
             event["rotation"] = _spawn_axes((pitch, yaw, roll), ("pitch", "yaw", "roll"))
-        entries.append((packet, time_ms, _JSON.encode(event)))
+        entries.append((packet, time_ms, _event_json(event, tally)))
     if verbose:
         print(f"  {len(entries):,} actor lifecycle events from actors.parquet")
         for name, count in sorted(counts.items()):
@@ -1885,11 +1901,11 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     return guid_class, deque(entries)
 
 
-def _number_text(value):
+def _number_text(value, tally):
     # JSON uses repr for finite floats and has distinct non-finite tokens.
     if type(value) is int or type(value) is float and math.isfinite(value):
         return repr(value)
-    return _JSON.encode(value)
+    return _event_json(value, tally)
 
 
 def _flat_payload_text(cols, row_indices, tally, quote):
@@ -1897,15 +1913,15 @@ def _flat_payload_text(cols, row_indices, tally, quote):
     names, values = cols.field_name, cols.typed
     if len(row_indices) == 1:
         i = row_indices[0]
-        return '{' + quote(names[i]) + ':' + _number_text(values[i]) + '}'
+        return '{' + quote(names[i]) + ':' + _number_text(values[i], tally) + '}'
     # A repeated key keeps its first position and its last value.
     payload = {names[i]: values[i] for i in row_indices}
     if len(payload) != len(row_indices):
         tally.bump("property_key_collisions", len(row_indices) - len(payload))
     # The C encoder is faster for larger objects.
     if len(payload) > 6:
-        return _JSON.encode(payload)
-    return '{' + ','.join([quote(k) + ':' + _number_text(v) for k, v in payload.items()]) + '}'
+        return _event_json(payload, tally)
+    return '{' + ','.join([quote(k) + ':' + _number_text(v, tally) for k, v in payload.items()]) + '}'
 
 
 def _indexed_containers(names, row_indices) -> set | None:
@@ -2025,7 +2041,7 @@ def _property_event(cols, row_indices, tally, quote, flat_number, combat_report_
     if flat_number and COMBAT_REPORT_GROUP not in gp:
         payload_text = _flat_payload_text(cols, row_indices, tally, quote)
     else:
-        payload_text = _JSON.encode(_property_payload(cols, row_indices, tally, gp, combat_report_names))
+        payload_text = _event_json(_property_payload(cols, row_indices, tally, gp, combat_report_names), tally)
     return ('{"type":"export_group_received","time_ms":%d,"export_group_path":%s,'
             '"actor_net_guid":%d,"object_net_guid":%d,"payload":%s}'
             % (ms, quote(gp), actor, obj if obj >= 0 else actor, payload_text))
@@ -2119,7 +2135,10 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
             blob_state[param] = True
         if value is None and not is_raw:
             continue
-        param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+        if rpc_name in DAMAGE_RPC_NAMES:
+            param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+        else:
+            param_out = None if "[" in param else (param, value)
         if param_out is not None:
             k, v = param_out
             if k in payload:
@@ -2153,7 +2172,7 @@ class _EventCounts:
     """What writing events.ndjson measured, for the manifest and the summary."""
 
     __slots__ = ("field_rows", "unresolved_cnc_rows", "net_guid_rows_read",
-                 "events_written", "time_ms_regressions", "non_finite_values",
+                 "events_written", "time_ms_regressions",
                  "timeline_rows_read", "timeline_written", "shots", "resolved_weapons")
 
     def __init__(self):
@@ -2194,9 +2213,8 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     tally.bump("unnamed_rpc_rows", int(sizes[dropped].sum()))
     tally.bump("unnamed_rpc_invocations", int(dropped.sum()))
     keep = numpy.flatnonzero(group_named)
-    encode = _JSON.encode
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
-    quote = lru_cache(maxsize=4096)(encode)
+    quote = lru_cache(maxsize=4096)(_JSON.encode)
 
     keys, names, typed, multiple = cols.rpc_keys, cols.field_name, cols.typed, cols.multiple
     raw, widths = cols.raw_bits, cols.bit_count
@@ -2243,13 +2261,13 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
                '"actor_net_guid":%d,"object_net_guid":%s,"payload":%s}'
                % (cols.time_ms[row], quote(name), cols.actor[row],
                   "null" if obj < 0 else obj,
-                  "null" if payload is None else encode(payload)))
+                  "null" if payload is None else _event_json(payload, tally)))
         if shot is None:
             return [rpc]
         counts.shots += 1
         if shot["shot"]["equippable"] is not None:
             counts.resolved_weapons += 1
-        return [encode(shot), rpc]
+        return [_event_json(shot, tally), rpc]
 
     plan.add_source(
         build,
@@ -2261,17 +2279,8 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
 _EVENT_WRITE_BLOCK = 4096
 
 
-def _non_finite_numbers(line: str) -> int:
-    """NaN/Infinity numbers in one JSON line; the same letters in a string do
-    not count."""
-    found = []
-    json.loads(line, parse_constant=found.append)
-    return len(found)
-
-
 def _write_events(plan: _EventPlan, handle, previous_time):
-    """Write one packet window with stable ties and count time regressions and
-    non-finite numbers.
+    """Write one packet window with stable ties and count time regressions.
 
     packet_id is the wire's only total order. Ties keep phase order. A bad
     frame can give time 0 even at a window boundary, so carry the previous
@@ -2290,7 +2299,7 @@ def _write_events(plan: _EventPlan, handle, previous_time):
     if len(ordered_times):
         regressions += int(previous_time is not None and ordered_times[0] < previous_time)
         previous_time = ordered_times[-1]
-    events_written = non_finite = 0
+    events_written = 0
     sources = plan.sources
     for start in range(0, len(order), _EVENT_WRITE_BLOCK):
         chosen = order[start:start + _EVENT_WRITE_BLOCK]
@@ -2298,16 +2307,10 @@ def _write_events(plan: _EventPlan, handle, previous_time):
         for kind, slot in zip(kinds[chosen].tolist(), slots[chosen].tolist()):
             lines += sources[kind](slot)
         if lines:
-            block = "\n".join(lines)
-            # Real exports hold none: two substring scans per block, then parse
-            # only lines that spell one.
-            if "NaN" in block or "Infinity" in block:
-                non_finite += sum(_non_finite_numbers(line) for line in lines
-                                  if "NaN" in line or "Infinity" in line)
-            handle.write(block)
+            handle.write("\n".join(lines))
             handle.write("\n")
         events_written += len(lines)
-    return events_written, regressions, previous_time, non_finite
+    return events_written, regressions, previous_time
 
 
 #: Every movement.parquet column `_write_movement` reads. The export declares
@@ -2443,10 +2446,9 @@ def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
             _plan_property_events(cols, prop_groups, tally, plan, combat_report_names)
             _plan_rpc_events(cols, rpc_groups, shot_ctx, tally, plan, counts)
             plan.add_encoded(timeline, through, counts)
-            written, regressions, previous_time, non_finite = _write_events(plan, handle, previous_time)
+            written, regressions, previous_time = _write_events(plan, handle, previous_time)
             counts.events_written += written
             counts.time_ms_regressions += regressions
-            counts.non_finite_values += non_finite
             del plan, cols, prop_groups, rpc_groups, batches
     if verbose:
         print(f"  {counts.field_rows:,} field rows, {counts.events_written:,} events written in "
@@ -2457,10 +2459,9 @@ def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
         print(f"  {counts.shots:,} valorant_shot_received events")
         pct = 100 * counts.resolved_weapons / counts.shots if counts.shots else 0
         print(f"  {counts.resolved_weapons:,} with a resolved weapon ({pct:.2f}%)")
-    # Neither is a loss (every event is written): a time regression breaks the
-    # consumer's (time_ms, line index) tie-break, a non-finite number its parser.
+    # Not a loss (every event is written), but a time regression breaks the
+    # consumer's (time_ms, line index) tie-break.
     tally.bump("events_time_ms_regressions", counts.time_ms_regressions)
-    tally.bump("non_finite_event_values", counts.non_finite_values)
     return counts
 
 
