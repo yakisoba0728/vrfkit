@@ -663,20 +663,39 @@ fn a_repeated_member_or_a_changed_key_starts_a_new_damage_event() {
     let mut rows = damage_point(DAMAGE_AT);
     rows.extend(damage_point(DAMAGE_AT));
     assert_eq!(damage_events(&rows).items.len(), 2);
-    // The same members on another channel are another event even without a
+    // The other members under one changed key are another event even without a
     // repeat.
-    let other_channel = Where {
-        channel: 100,
-        ..DAMAGE_AT
-    };
-    let rows: Vec<_> = damage_point(DAMAGE_AT)
-        .into_iter()
-        .take(3)
-        .chain(damage_point(other_channel).into_iter().skip(3).take(3))
-        .collect();
-    let found = damage_events(&rows);
-    assert_eq!(found.items.len(), 2);
-    assert_eq!(found.items[1].source.channel_index, 100);
+    let (mut packet, mut channel, mut actor, mut object) =
+        (DAMAGE_AT, DAMAGE_AT, DAMAGE_AT, DAMAGE_AT);
+    packet.packet += 1;
+    channel.channel += 1;
+    actor.actor += 2;
+    object.object = None;
+    for (key, other) in [
+        ("packet", packet),
+        ("channel", channel),
+        ("actor", actor),
+        ("object", object),
+    ] {
+        let rows: Vec<_> = damage_point(DAMAGE_AT)
+            .into_iter()
+            .take(3)
+            .chain(damage_point(other).into_iter().skip(3).take(3))
+            .collect();
+        let found = damage_events(&rows);
+        assert_eq!(found.items.len(), 2, "{key}");
+        let source = found.items[1].source;
+        assert_eq!(
+            (
+                source.packet_id,
+                source.channel_index,
+                source.actor_net_guid,
+                source.object_net_guid
+            ),
+            (other.packet, other.channel, other.actor, other.object),
+            "{key}"
+        );
+    }
     assert_eq!(damage_events(&[]).items.len(), 0);
 }
 

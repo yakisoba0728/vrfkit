@@ -600,6 +600,21 @@ match error {
 rotation axes and zero velocity; anything else is rejected with
 `UnsupportedStationaryMovement`.
 
+`structs::StructBlobError` gains `DuplicateIndex { index, context }` and
+`DuplicateMember { name, handle, context }`: a struct blob that repeats an
+element or a member is now an error where the later value used to win. Its
+`UnsupportedHandle` variant is gone with the decoder that produced it.
+
+These `vrf_decode` items had no caller in the workspace and were removed:
+
+| Removed | Use instead |
+|---|---|
+| `apply_overlay`, `apply_overlay_with_handle`, `apply_overlay_with_checksum` | `resolve_overlay`, then `apply_overlay_resolved` |
+| `resolve_field_type` | `resolve_field_type_with_checksum` with `None` as the checksum |
+| `structs::decode_team_economy` | `structs::decode_team_economy_declared` with the group's declared names |
+| `cnc::AbilitiesActivation`, `cnc::decode_abilities_and_buffs_inner` | `fastarray` or `gameplay_effects::decode` |
+| `cnc::brute_force_function_count`, `cnc::BruteForceResult`, `cnc::MAX_BRUTE_FORCE_BITS` | nothing; with a known count, `cnc::decode_cnc_payload` or `cnc::decode_cnc_reader` |
+
 When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
 existing buckets. If the 4,096-bucket cap leaves room for only some new
 buckets, it admits them in the incoming report's `top_n` order. Other

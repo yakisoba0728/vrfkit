@@ -204,7 +204,8 @@ fragment packet and no relevant reference write or lifetime change through
 the completion packet, inclusive. A change in that interval stays
 `Unresolved(ConcurrentChange)`, including an otherwise valid same-packet
 write. The Reader's separate row vectors cannot establish its order with the
-movement RPC. This deliberate loss of coverage prevents a plausible but
+movement RPC. An identity that was already unresolved before the interval keeps
+its own reason, such as `NoReference`. This deliberate loss of coverage prevents a plausible but
 unproven association. Native death chunks have no main packet identity;
 this layer provides no timestamp-based death/player join.
 
@@ -261,6 +262,16 @@ Some values need care:
 - `RoundResultEvent.round_number` and `TeamEconomyEvent.index` are not wire
   values. The reader derives those rows from the element index, so they equal
   `index` and `element`.
+- A `KillEvent` is one update of a `KillData[]` element, not one kill: a later
+  packet can resend an element with only the finisher flag. Count the items that
+  carry a `victim`, or key them by `(source.object_net_guid, index)`.
+- `KillEvent.source.actor_net_guid` is the killer's PlayerState and `victim` the
+  victim's. `CharacterDeath` names pawns, so join the two through
+  `SpawnedCharacter`.
+- `RoundInfoEvent.start_of_round_money` and `start_of_round_loadout_value` are
+  filled on 11.06-12.03 only. From 12.04 to 13.11 the wire sends 0 on every row
+  (one replay per build: 1,915 of 2,050 money rows non-zero before, 0 of 2,716
+  after), so `Some(0)` there is not a balance.
 - `kill_events` is empty on 12.10, 12.11 and 13.00, with `refused` at zero: the
   reader has no `KillData` route on those builds and keeps the array raw.
 - An empty `DamageEvent.life_changes` or `KillEvent.assisting_players` can also
@@ -276,7 +287,8 @@ ReplayReader::new().read_path("match.vrf", |event| {
         let d = damage_events(batch.fields);
         let k = kill_events(batch.fields);
         damage += d.items.len() as u64;
-        kills += k.items.len() as u64;
+        // An element resent without its victim updates a kill already counted.
+        kills += k.items.iter().filter(|kill| kill.victim.is_some()).count() as u64;
         refused += d.refused + k.refused;
     }
     Ok::<(), std::convert::Infallible>(())

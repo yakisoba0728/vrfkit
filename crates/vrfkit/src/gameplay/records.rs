@@ -550,8 +550,13 @@ pub fn team_economy_events(fields: &[FieldRecord]) -> Projection<TeamEconomyEven
     )
 }
 
-/// One `PlayerMatchStatsComponent.KillData[i]` element: a kill as its victim's
-/// owner recorded it. References are wire values; `victim` is not a player.
+/// One update of a `PlayerMatchStatsComponent.KillData[i]` element. The
+/// component is the killer's: `source.actor_net_guid` is the killer's
+/// PlayerState and `victim` the victim's. (`CharacterDeath` names pawns.)
+///
+/// Updates are not kills: a later packet can resend an element with only
+/// `triggered_finisher`, so count those that carry a `victim`, or key them by
+/// `(source.object_net_guid, index)`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct KillEvent {
@@ -629,6 +634,8 @@ fn kill_event(
 
 /// One `OwnerExclusivePlayerInfo.RoundInfos[i]` element: a player's money and
 /// loadout value at the edges of a round, as the owner's own update sent them.
+/// The two start values are filled on 11.06-12.03 only: later builds send 0 on
+/// every row, which reads here as `Some(0)`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RoundInfoEvent {

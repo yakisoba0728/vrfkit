@@ -8,6 +8,16 @@
 //! [`publish`] stages and publishes the directory, and [`summary`] prints the
 //! stderr report whose labels the Python harnesses parse.
 
+/// Best effort, where std's panics: a closed or full stderr must not fail an
+/// export, least of all one already published. The name is kept because
+/// `tools/tests/test_summary_counters.py` reads the summary's literals from it.
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 pub(crate) mod checkpoints;
 mod publish;
 mod summary;
@@ -74,7 +84,7 @@ pub struct Options<'a> {
 impl Options<'_> {
     fn check(&self) -> Result<(), CliError> {
         if let Some(path) = self.cancel {
-            if path.try_exists()? {
+            if path.try_exists().map_err(|error| io_at(path, error))? {
                 return Err(CliError::Usage(
                     "export cancelled before publication".to_owned(),
                 ));

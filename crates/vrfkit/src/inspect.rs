@@ -3,12 +3,11 @@
 //! document carrying every header and info field the container parses.
 
 use std::fmt::Write;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use vrf_container::{ChunkType, Preamble};
 
-use crate::cli::StdoutReport;
 use crate::error::CliError;
 use crate::json::{Hex, Object, Optional, ascii};
 use crate::reader_input::FileInput;
@@ -58,7 +57,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     // The preamble and each chunk header are read from the file; no payload is.
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let file_size = input.len();
-    let mut out = StdoutReport;
+    let mut out = io::stdout();
     if json {
         let counts = count_chunks(input)?;
         let text = inspect_json(&preamble, file_size, &counts, redact_identifiers);

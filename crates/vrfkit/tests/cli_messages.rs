@@ -225,3 +225,26 @@ fn a_full_stdout_is_an_error_not_a_panic() {
         );
     }
 }
+
+/// The report is printed after the export is published, so a stderr that takes
+/// nothing must not turn the finished export into a failed one.
+#[cfg(all(target_os = "linux", feature = "export"))]
+#[test]
+fn a_full_stderr_does_not_fail_a_published_export() {
+    let dir = scratch("cli_messages", "full_stderr");
+    let replay = dir.join("match.vrf");
+    std::fs::write(&replay, replay_preamble()).unwrap();
+    let out = dir.join("out");
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .args(["export", path_arg(&replay), "--out", path_arg(&out)])
+        .args(["--checkpoints", "--progress"])
+        .stderr(full)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert!(out.join("manifest.json").is_file());
+}

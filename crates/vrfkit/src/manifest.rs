@@ -67,8 +67,7 @@ pub fn write_manifest(
         // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
         // 1601), raw: the wire records no timezone.
         .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy; the header's validated
-        // network_version (19) is not emitted.
+        // The info section's unvalidated copy.
         .add("info_network_version", info.network_version)
         // The header's own, validated copies (19 and 32): the unvalidated
         // `info_network_version` above is the one that differs between builds.
@@ -200,8 +199,9 @@ fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
 
 fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     let run = quality.run;
-    // First: the verdict on whether anything is missing from the tables, from
-    // the function `validate` prints. Everything after it is evidence.
+    // First: the verdict on whether anything is missing from the main pass's
+    // tables, from the function `validate` prints. The snapshot pass's own
+    // failures are only in `checkpoints.net`. Everything after it is evidence.
     out.add("content_blocks_lost", quality.net.lost_content_blocks())
         .add("chunks_processed", run.chunks_processed)
         .add("unknown_chunks", run.unknown_chunks)
