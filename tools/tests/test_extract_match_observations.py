@@ -182,6 +182,18 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(changes, [])
         self.assertEqual(ambiguous, 1)
 
+    def test_equal_samples_keep_the_first_physical_value(self):
+        nan = float("nan")
+        compact, conflicts = observations._collapse([
+            (1, 1, 2, 0.0), (1, 1, 1, -0.0),
+            (2, 2, 3, nan), (2, 2, 4, nan),
+            (3, 3, 5, nan), (3, 3, 6, float("nan")),
+        ])
+        self.assertEqual(conflicts, 1)
+        self.assertEqual(repr(compact[0][2]), "-0.0")
+        self.assertIs(compact[1][2], nan)
+        self.assertIsNone(compact[2][2])
+
     def test_reload_conflict_closes_at_an_unknown_boundary(self):
         root = self.tmp()
         write_export(root)

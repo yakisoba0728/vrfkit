@@ -58,15 +58,20 @@ def _collapse(samples):
     ambiguous = 0
     previous = object()
     ordered = sorted(samples, key=itemgetter(0, 1, 2))
+    size = len(ordered)
     index = 0
-    while index < len(ordered):
+    while index < size:
         time_ms, packet_id, _, value = ordered[index]
         end = index + 1
-        values = {value}
-        while end < len(ordered) and ordered[end][:2] == (time_ms, packet_id):
-            values.add(ordered[end][3])
+        conflict = False
+        while end < size:
+            other_time, other_packet, _, other = ordered[end]
+            if other_time != time_ms or other_packet != packet_id:
+                break
+            if other is not value and other != value:
+                conflict = True
             end += 1
-        if len(values) != 1:
+        if conflict:
             result.append((time_ms, packet_id, None))
             previous = object()
             ambiguous += 1
@@ -82,7 +87,7 @@ def _changes(samples):
     values, ambiguous = _collapse(samples)
     return [
         (time_ms, before, after, after - before)
-        for (_, _, before), (time_ms, _, after) in zip(values, values[1:])
+        for (_, _, before), (time_ms, _, after) in itertools.pairwise(values)
         if before is not None and after is not None
     ], ambiguous
 
@@ -353,7 +358,7 @@ def build(export_dir: Path) -> dict:
         weapon = outer_of.get(component)
         compact, ambiguous = _collapse(samples)
         ambiguous_ammo_packets += ambiguous
-        for (before_ms, before_packet, before), (time_ms, packet_id, after) in zip(compact, compact[1:]):
+        for (before_ms, before_packet, before), (time_ms, packet_id, after) in itertools.pairwise(compact):
             if before is None or after is None or before == after:
                 continue
             delta = after - before
