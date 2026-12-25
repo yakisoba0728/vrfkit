@@ -19,9 +19,11 @@ writes. The effects report uses the state seen so far.
 Both commands retain the [ground reader's](GROUND_VOLUMES.md) raw windows and
 receipts in `ground/`. The effects report also keeps the
 [gameplay effect reader's](GAS_AND_PATCHVOLUME_INVESTIGATION.md) results in
-`effects/`. A rejected source still has an audit record. Check the parent and
-nested receipts before using the results. Counts below cover 1,073 replays
-across 29 builds, including files with no patches.
+`effects/`. Rejected windows keep their audit records. If a retained
+`raw_bits` value is neither binary nor null, the reader cannot publish the
+report. Check the parent and nested receipts before using the results.
+Counts below cover 1,073 replays across 29 builds, including files with
+no patches.
 
 ## Which actors send cells
 

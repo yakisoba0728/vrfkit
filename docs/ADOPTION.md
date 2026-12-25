@@ -170,7 +170,7 @@ python docs/examples/summarize_fields.py match-export/checkpoint_fields.parquet 
 
 The example selects `bit_count`, `raw_bits` and the four `value_*` columns.
 It uses `ParquetFile.iter_batches` with read-ahead and threaded column reads
-disabled, then processes one row at a time. It prints only the row count,
+disabled, then applies Arrow operations to each batch. It prints only the row count,
 rows with an overlay, rows without an overlay, rows with a stored raw window
 and the number of stored raw bytes. It never prints identities or payloads.
 The count of stored bytes is not a byte-coverage ratio: parent and child

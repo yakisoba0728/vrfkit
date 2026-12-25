@@ -53,10 +53,14 @@ to main observations or counted as actions.
 
 Every tool hashes its input tables before and after reading and fails if one
 changed; `provenance.implementation_sha256` records its own sources once.
-Raw/typed integrity conflicts fail before any output; other malformed or
-unsupported observations stay labelled with their source rows. The JSON write
-is atomic, and `--out` is refused when it names an export table, the manifest
-or one of the tool's sources.
+The section reader stops before publication if an f32 or packed reference
+disagrees with its typed value, an array parent has a typed value, or a raw
+window to be preserved contains non-binary data. A boolean mismatch makes
+the section state invalid and keeps the source rows for inspection.
+
+Each JSON write is atomic. The tools refuse an `--out` path that resolves
+to the export's `manifest.json`, an existing case variant, any existing
+Parquet table in the export or any existing `.py` file directly in `tools/`.
 
 ## Sections
 
