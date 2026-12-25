@@ -5,7 +5,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, replace_column_value
+from support import TempDirTestCase, replace_column_value, rewrite_parquet
 import extract_ability_lifecycle as lifecycle
 
 
@@ -75,6 +75,30 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["player_identity"]["non_final_spawned_character_pawns"], 1)
         again, main, checkpoints = self.counted_field_scans(lifecycle.build, self.root)
         self.assertEqual((again, main, checkpoints), (doc, 1, 0))
+        rewrite_parquet(self.root / "fields.parquet", "field_name", row_group_size=2)
+        encoded, main, checkpoints = self.counted_field_scans(lifecycle.build, self.root)
+        self.assertEqual((encoded, main, checkpoints), (doc, 1, 0))
+
+    def test_spawned_character_row_on_candidate_channel_and_duplicate_owner(self):
+        state = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"),
+                          self.actor(30, 3, 7, 100, "close")],
+                         [self.field(15, 1, 7, 100, "SpawnedCharacter", 50, state),
+                          self.field(20, 2, 7, 100, "Owner", 50),
+                          self.field(20, 2, 7, 100, "Owner", 50)])
+        row = doc["records"][0]
+        self.assertEqual((row["replicated_owner"]["status"],
+                          len(row["replicated_owner"]["evidence"])), ("resolved", 2))
+        self.assertEqual((row["linked_player_net_guid"], row["unresolved_reasons"]), (50, ["instigator_missing"]))
+
+    def test_malformed_spawned_character_precedes_malformed_actor(self):
+        self.write([self.actor(10, 1, 7, 100, "open")],
+                   [self.field(5, 1, 5, 256, "SpawnedCharacter", 50,
+                              "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C")])
+        replace_column_value(self.root / "fields.parquet", "value_i64", -1)
+        replace_column_value(self.root / "actors.parquet", "time_ms", 10.5)
+        with self.assertRaisesRegex(ValueError, "SpawnedCharacter"):
+            lifecycle.build(self.root)
 
     def test_dormant_is_last_seen_evidence_and_not_close(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
