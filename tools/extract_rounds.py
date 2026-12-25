@@ -13,14 +13,16 @@ pads it with awarded rounds nobody played (12 on each public fixture).
 
 `plant_site` is the replicated site (A = 0, B = 1, C = 2):
 `TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` are the wire sources,
-and when neither sends a value the enum's omitted default is site A. A
-`BombDestination_<letter>` actor name is not a site source (Icebox's
+and when neither sends a value the enum's omitted default is site A. A plant
+call the exporter cut short (a bare `BombPlantedRPC` row) or a source without a
+readable value rules the default out. A `BombDestination_<letter>` actor name is not a site source (Icebox's
 `BombDestination_A_0` has `BombSite` B); a differing name is counted, never
 used to name the site or fail the run. Two replicated sources that name
 different sites fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
 `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps`) are
 filed into a round by time like the plant; a count is null, not 0, when the
-replay never replicates its field. `ceremony` is the class of the actor
+replay never replicates its field. `defuse_taps` counts every `BombDefuseState`
+= 1 write, the one that ends in a completed defuse included. `ceremony` is the class of the actor
 `BombGameState.ChosenCeremonyForRound` names, written after the round ends.
 """
 
@@ -30,6 +32,7 @@ import bisect
 import re
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -38,7 +41,7 @@ import pyarrow.parquet as pq
 from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
 from export_scan import is_i64, is_u32
 from wire_bits import (InputError, column_rows, finite_vector_text, iter_selected,
-                       read_selected, require_u32_keys, text, text_mask)
+                       read_selected, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -57,6 +60,7 @@ PLANTED_AT_SITE = "PlantedAtSite"
 SITE_EFFECTS = "MulticastActivateBombSiteEffects.BombLocation"
 PLANT_LOCATION = "BombPlantedRPC.PlantLocation"
 PLANTER = "BombPlantedRPC.BombPlanter"
+PLANTED_RPC = "BombPlantedRPC"  # bare: the exporter's fallback for a call it cut short
 RPC_PLANT_SITE = "BombPlantedRPC.PlantSite"
 PLANT_START = "BombPlantStartRPC"  # also its `.Planter` / `.PlantSite` parameter rows
 DEFUSE_STATE, DEFUSER, DEFUSE_SECTION = "BombDefuseState", "CurrentDefuser", "CurrentDefuseSection"
@@ -68,7 +72,7 @@ HALF_SECTION = 1
 #: The defuser is written when the defuse starts, 8 ms before the defuse event at the latest.
 DEFUSE_SLACK_MS = 100
 _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
-                   RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
+                   PLANTED_RPC, RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
                    *PHASE_RPCS.values()])
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "field_name", "value_i64", "value_str")
@@ -104,11 +108,13 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "plants without a plant_site", "plant site sources disagree",
               "BombDestination name disagrees with plant_site",
               "plant location sources disagree", "BombLocation rows on an unnamed actor",
-              "BombDestination GUIDs named two sites", "BombPlantStartRPC invocations",
+              "BombDestination GUIDs named two sites", "truncated BombPlantedRPC rows",
+              "BombPlantStartRPC invocations",
               "BombDefuseState defusing writes", "CurrentDefuseSection rows",
               "ceremony GUIDs without a class", "ceremony GUIDs named two classes",
               "characterUltimateUsed events", "switchTeams events",
-              "switchTeams events on a side-switch round", "TeamResults entries",
+              "switchTeams events on a side-switch round",
+              "switchTeams events after the last played round", "TeamResults entries",
               "TeamResults disagreeing with the winner")
 
 
@@ -169,80 +175,114 @@ def _ceremony_classes(export: Path, counts: Counter) -> dict:
     return {g: path.rsplit(".", 1)[-1] for g, path in paths.items() if path}
 
 
-def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
-    """`(rows, counts, problems)`; any problem means the rows are not trusted."""
-    counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
-    rounds, results = [], {}
-    #: (what, time, value) of every value filed into a round by time.
-    observed, attempts, taps, sections, defusers = [], set(), [], [], []
-    fields_seen = set()
-    rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
-    site_of = _site_actors(export, counts)
+class _Fields:
+    """What fields.parquet says: the rounds its phases open, and the values to file into them."""
+
+    def __init__(self):
+        self.rounds, self.results = [], {}
+        self.observed = []  # (what, time, value) of every value filed into a round by time
+        self.attempts, self.fields_seen = set(), set()
+        self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
+        self.rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
+
+
+def _checked(ordinal: int, row: dict) -> tuple:
+    """`(name, time_ms, value_i64)` of a selected row whose ids and value are in range."""
+    require_u32_keys(ordinal, row, "fields", "time_ms")
+    for key in ("packet_id", "actor_net_guid"):
+        if row.get(key) is not None:
+            require_u32_keys(ordinal, row, "fields", key)
+    name, value = row["field_name"], row["value_i64"]
+    if value is not None and not is_i64(value):
+        raise InputError(f"fields row {ordinal} has invalid value_i64")
+    if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
+        raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")
+    return name, row["time_ms"], value
+
+
+def _add_phase(rounds: list, t: int, value, counts: Counter) -> None:
+    column = PHASE_COLUMNS.get(value)
+    counts[f"phase {value}" if column else "phase other"] += 1
+    if column is None:
+        return
+    if value == 2 or not rounds:
+        rounds.append(dict.fromkeys(SCHEMA.names))
+    if rounds[-1][column] is None:
+        rounds[-1][column] = t
+    else:  # a second phase 3 inside one round on 11.08 and 12.03
+        counts["phase repeated in a round (first kept)"] += 1
+
+
+def _add_plant_source(seen: _Fields, row: dict, value, site_of: dict, counts: Counter) -> bool:
+    """File a plant or ceremony value by time; False when the row is neither."""
+    name, t = row["field_name"], row["time_ms"]
+    if name == PLANTED_AT_SITE:
+        seen.observed.append(("plant_site", t, value))
+    elif name == SITE_EFFECTS:
+        site = site_of.get(row.get("actor_net_guid"))
+        if site is None:
+            counts["BombLocation rows on an unnamed actor"] += 1
+        else:
+            seen.observed.append(("site_effects", t, site))
+        seen.observed.append(("effects_location", t, finite_vector_text(row["value_str"])))
+    elif name == RPC_PLANT_SITE:
+        seen.observed.append(("rpc_site", t, value))
+    elif name == PLANTED_RPC:
+        counts["truncated BombPlantedRPC rows"] += 1
+        seen.truncated.append(t)
+    elif name == PLANT_LOCATION:
+        seen.observed.append(("rpc_location", t, finite_vector_text(row["value_str"])))
+    elif name == PLANTER:
+        seen.observed.append(("planter", t, value))
+    elif name == CEREMONY:
+        if value:  # 0 clears it when the next round resets
+            seen.observed.append(("ceremony", t, value))
+    else:
+        return False
+    return True
+
+
+def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
+    """File a defuse, plant start, phase RPC or RoundResults row."""
+    name, t = row["field_name"], row["time_ms"]
+    if name == DEFUSE_STATE:
+        seen.fields_seen.add(DEFUSE_STATE)
+        if value == DEFUSING:
+            counts["BombDefuseState defusing writes"] += 1
+            seen.taps.append(t)
+    elif name == DEFUSER:
+        seen.defusers.append((t, value))
+    elif name == DEFUSE_SECTION:
+        seen.fields_seen.add(DEFUSE_SECTION)
+        counts["CurrentDefuseSection rows"] += 1
+        seen.sections.append((t, value))
+    elif name.startswith(PLANT_START):
+        seen.attempts.add((row.get("packet_id"), t))
+    elif name in seen.rpc_times:
+        seen.rpc_times[name].append(t)
+    else:
+        index, _, member = name[len("RoundResults["):].partition("].")
+        if member:  # the last write of each member wins
+            numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
+            seen.results.setdefault(int(index), {})[member] = value if numeric else row["value_str"]
+
+
+def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
     fields = export / "fields.parquet"
     with pq.ParquetFile(fields, pre_buffer=False) as source:
         have = set(source.schema_arrow.names)
-    columns = [c for c in _FIELD_COLUMNS if c in have]
-    for ordinal, row in iter_selected(fields, columns, _mask):
-        require_u32_keys(ordinal, row, "fields", "time_ms")
-        for key in ("packet_id", "actor_net_guid"):
-            if row.get(key) is not None:
-                require_u32_keys(ordinal, row, "fields", key)
-        name, t, value = row["field_name"], row["time_ms"], row["value_i64"]
-        if value is not None and not is_i64(value):
-            raise InputError(f"fields row {ordinal} has invalid value_i64")
-        if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
-            raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")
+    seen = _Fields()
+    for ordinal, row in iter_selected(fields, [c for c in _FIELD_COLUMNS if c in have], _mask):
+        name, t, value = _checked(ordinal, row)
         if name == SET_PHASE:
-            column = PHASE_COLUMNS.get(value)
-            counts[f"phase {value}" if column else "phase other"] += 1
-            if column is None:
-                continue
-            if value == 2 or not rounds:
-                rounds.append(dict.fromkeys(SCHEMA.names))
-            if rounds[-1][column] is None:
-                rounds[-1][column] = t
-            else:  # a second phase 3 inside one round on 11.08 and 12.03
-                counts["phase repeated in a round (first kept)"] += 1
-        elif name == PLANTED_AT_SITE:
-            observed.append(("plant_site", t, value))
-        elif name == SITE_EFFECTS:
-            site = site_of.get(row.get("actor_net_guid"))
-            if site is None:
-                counts["BombLocation rows on an unnamed actor"] += 1
-            else:
-                observed.append(("site_effects", t, site))
-            observed.append(("effects_location", t, finite_vector_text(row["value_str"])))
-        elif name == RPC_PLANT_SITE:
-            observed.append(("rpc_site", t, value))
-        elif name == PLANT_LOCATION:
-            observed.append(("rpc_location", t, finite_vector_text(row["value_str"])))
-        elif name == PLANTER:
-            observed.append(("planter", t, value))
-        elif name == CEREMONY:
-            if value:  # 0 clears it when the next round resets
-                observed.append(("ceremony", t, value))
-        elif name == DEFUSE_STATE:
-            fields_seen.add(DEFUSE_STATE)
-            if value == DEFUSING:
-                counts["BombDefuseState defusing writes"] += 1
-                taps.append(t)
-        elif name == DEFUSER:
-            defusers.append((t, value))
-        elif name == DEFUSE_SECTION:
-            fields_seen.add(DEFUSE_SECTION)
-            counts["CurrentDefuseSection rows"] += 1
-            sections.append((t, value))
-        elif name.startswith(PLANT_START):
-            attempts.add((row.get("packet_id"), t))
-        elif name in rpc_times:
-            rpc_times[name].append(t)
-        else:
-            index, _, member = name[len("RoundResults["):].partition("].")
-            if member:  # the last write of each member wins
-                numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
-                results.setdefault(int(index), {})[member] = value if numeric else row["value_str"]
-    counts["BombPlantStartRPC invocations"] = len(attempts)
+            _add_phase(seen.rounds, t, value, counts)
+        elif not _add_plant_source(seen, row, value, site_of, counts):
+            _add_activity(seen, row, value, counts)
+    counts["BombPlantStartRPC invocations"] = len(seen.attempts)
+    return seen
 
+
+def _check_phase_rpcs(rounds: list, rpc_times: dict, counts: Counter, problems: list) -> None:
     for phase, rpc in PHASE_RPCS.items():
         # An overtime side switch sends ClientResetRound twice in one frame.
         sent = [t for i, t in enumerate(rpc_times[rpc]) if i == 0 or rpc_times[rpc][i - 1] != t]
@@ -253,13 +293,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             problems.append(f"phase {phase} at {kept[:3]}... ({len(kept)}) disagrees with "
                             f"{rpc} at {sent[:3]}... ({len(sent)})")
 
-    opens = [r["reset_ms"] if r["reset_ms"] is not None
-             else min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None)
-             for r in rounds]
-    if any(later <= earlier for earlier, later in zip(opens, opens[1:])):
-        problems.append(f"round openings are not strictly increasing: {opens}")
-        return [], counts, problems  # bisect requires sorted opening times
-    placed: dict[tuple[int, str], list] = {}
+
+def _read_events(export: Path, counts: Counter) -> tuple:
+    """`(roundStarted items, spike items, ultimate times, side switch times)` of events.parquet."""
     columns = ["group", "time1", "word0"]
     with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
         events = source.read(columns=columns, use_threads=False)
@@ -280,18 +316,28 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if not is_u32(t):
             raise InputError(f"events row {ordinal} has invalid time1")
     counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switches)
-    for items in (round_started, spike_events, observed):
-        for what, t, value in items:
-            index = bisect.bisect_right(opens, t) - 1
-            # A recording can begin at phase 3 with no preceding reset.
-            # The corresponding event clock can precede the field by 1 ms.
-            if (index < 0 and what == "round_number" and rounds
-                    and rounds[0]["reset_ms"] is None and rounds[0]["start_ms"] == t + 1):
-                index = 0
-            if index < 0:
-                counts[f"{what} before the first round"] += 1
-            else:
-                placed.setdefault((index, what), []).append((t, value))
+    return round_started, spike_events, ultimates, switches
+
+
+def _place(rounds: list, opens: list, items: tuple, counts: Counter) -> dict:
+    """{(round index, what): [(time, value)]} of the items, by their times."""
+    placed: dict[tuple[int, str], list] = {}
+    for what, t, value in items:
+        index = bisect.bisect_right(opens, t) - 1
+        # A recording can begin at phase 3 with no preceding reset.
+        # The corresponding event clock can precede the field by 1 ms.
+        if (index < 0 and what == "round_number" and rounds
+                and rounds[0]["reset_ms"] is None and rounds[0]["start_ms"] == t + 1):
+            index = 0
+        if index < 0:
+            counts[f"{what} before the first round"] += 1
+        else:
+            placed.setdefault((index, what), []).append((t, value))
+    return placed
+
+
+def _settle(rounds: list, placed: dict, counts: Counter) -> None:
+    """Give each round its one value of each kind; several are left null."""
     for (index, what), values in placed.items():
         if what in ("plant_site", "rpc_site"):
             if any(value is None for _, value in values):
@@ -314,75 +360,134 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             key = "max |roundStarted - start_ms| ms"
             counts[key] = max(counts[key], abs(t - start))
 
-    def per_round(times):
-        found = [0] * len(rounds)
-        for t in times:
-            index = bisect.bisect_right(opens, t) - 1
-            if index >= 0:
-                found[index] += 1
-        return found
 
-    attempted = per_round(t for _, t in attempts)
-    tapped, ulted = per_round(taps), per_round(ultimates)
-    reached = [False] * len(rounds)
-    for t, section in sections:
+class _Activity(NamedTuple):
+    """Per-round lists; None when the replay never replicates the field."""
+
+    plant_attempts: list | None
+    defuse_taps: list | None
+    reached_half: list | None
+    ultimates: list | None
+    defusers: dict  # round index -> [(time, defuser)] in time order
+
+
+def _per_round(opens: list, times, size: int) -> list:
+    """How many of `times` fall in each of the first `size` rounds."""
+    found = [0] * size
+    for t in times:
         index = bisect.bisect_right(opens, t) - 1
-        if index >= 0 and section is not None and section >= HALF_SECTION:
-            reached[index] = True
-    last_defuser = {}
-    for t, who in sorted(defusers, key=lambda x: x[0]):
+        if 0 <= index < size:
+            found[index] += 1
+    return found
+
+
+def _activity(opens: list, seen: _Fields, ultimates: list) -> _Activity:
+    size = len(opens)
+    reached_at = (t for t, section in seen.sections if section is not None and section >= HALF_SECTION)
+    reached = [count > 0 for count in _per_round(opens, reached_at, size)]
+    defusers = {}
+    for t, who in sorted(seen.defusers, key=lambda x: x[0]):
         index = bisect.bisect_right(opens, t) - 1
         if index >= 0:
-            last_defuser.setdefault(index, []).append((t, who))
-    ceremonies = _ceremony_classes(export, counts)
+            defusers.setdefault(index, []).append((t, who))
+    return _Activity(
+        _per_round(opens, (t for _, t in seen.attempts), size) if seen.attempts else None,
+        _per_round(opens, seen.taps, size) if DEFUSE_STATE in seen.fields_seen else None,
+        reached if DEFUSE_SECTION in seen.fields_seen else None,
+        _per_round(opens, ultimates, size) if ultimates else None,
+        defusers)
 
+
+def _set_activity(r: dict, ordinal: int, activity: _Activity) -> None:
+    """The bomb and ultimate columns of one round, after its plant is resolved."""
+    planted = r["plant_ms"] is not None or r["plant_site"] is not None
+    if activity.plant_attempts is not None:
+        r["plant_attempts"] = activity.plant_attempts[ordinal]
+    if planted and activity.defuse_taps is not None:
+        r["defuse_taps"] = activity.defuse_taps[ordinal]
+    if planted and activity.reached_half is not None:
+        r["defuse_reached_half"] = activity.reached_half[ordinal]
+    if activity.ultimates is not None:
+        r["ultimates_used"] = activity.ultimates[ordinal]
+    if r["defuse_ms"] is not None:
+        named = [who for t, who in activity.defusers.get(ordinal, ())
+                 if who and t <= r["defuse_ms"] + DEFUSE_SLACK_MS]
+        r["defuser_guid"] = named[-1] if named else None
+
+
+def _join_result(r: dict, by_number: dict, counts: Counter, problems: list) -> None:
+    entry = by_number.pop(r["round_number"], None) if r["round_number"] is not None else None
+    if entry is None:
+        return
+    counts["RoundResults joined to a played round"] += 1
+    for member, column in RESULT_COLUMNS.items():
+        r[column] = entry.get(member)
+    team, role = entry.get("WinningTeam"), entry.get("WinningTeamRole")
+    r["attacker_team"] = {"attacker": team, "defender": OTHER_TEAM.get(team)}.get(role)
+    _check_team_results(entry, team, role, counts, problems)
+
+
+def _results_by_number(results: dict, counts: Counter, problems: list) -> dict:
     counts["RoundResults entries"] = len(results)
     by_number = {entry.get("RoundNumber", ("index", i)): entry for i, entry in results.items()}
     if len(by_number) != len(results):
         problems.append("RoundResults repeats a RoundNumber")
-    if rounds and rounds[-1]["start_ms"] is None:  # the last side switch resets into no round
-        rounds.pop()
-        counts["unstarted final round (dropped)"] += 1
-    # Only roundStarted declares a round number in word0. Place a switch
-    # by its event time, like the other round observations.
-    switch_rounds = per_round(switches)
+    return by_number
+
+
+def _finish_rounds(rounds: list, activity: _Activity, ceremonies: dict, results: dict,
+                   counts: Counter, problems: list) -> None:
+    by_number = _results_by_number(results, counts, problems)
     for ordinal, r in enumerate(rounds):
         r["round_ordinal"] = ordinal
         _finish_plant(r, counts, problems)
-        planted = r["plant_ms"] is not None or r["plant_site"] is not None
-        if attempts:  # a replay that never starts a plant has no field to count
-            r["plant_attempts"] = attempted[ordinal]
-        if planted and DEFUSE_STATE in fields_seen:
-            r["defuse_taps"] = tapped[ordinal]
-        if planted and DEFUSE_SECTION in fields_seen:
-            r["defuse_reached_half"] = reached[ordinal]
-        if ultimates:
-            r["ultimates_used"] = ulted[ordinal]
-        if r["defuse_ms"] is not None:
-            named = [who for t, who in last_defuser.get(ordinal, ())
-                     if who and t <= r["defuse_ms"] + DEFUSE_SLACK_MS]
-            r["defuser_guid"] = named[-1] if named else None
+        _set_activity(r, ordinal, activity)
         guid = r.pop("_ceremony", None)
         if guid is not None:
             r["ceremony"] = ceremonies.get(guid)
             counts["ceremony GUIDs without a class"] += r["ceremony"] is None
-        if r["side_switch_ms"] is not None and switch_rounds[ordinal]:
-            counts["switchTeams events on a side-switch round"] += 1
-        entry = by_number.pop(r["round_number"], None) if r["round_number"] is not None else None
-        if entry is None:
-            continue
-        counts["RoundResults joined to a played round"] += 1
-        for member, column in RESULT_COLUMNS.items():
-            r[column] = entry.get(member)
-        team, role = entry.get("WinningTeam"), entry.get("WinningTeamRole")
-        r["attacker_team"] = {"attacker": team, "defender": OTHER_TEAM.get(team)}.get(role)
-        _check_team_results(entry, team, role, counts, problems)
+        _join_result(r, by_number, counts, problems)
     for number, entry in by_number.items():
         if entry.get("RoundResult") == AWARDED:
             counts["RoundResults awarded, not played"] += 1
         else:
             problems.append(f"RoundResults round {number} ({entry.get('RoundResult')}) "
                             "has no played round")
+
+
+def _count_switches(rounds: list, opens: list, switches: list, counts: Counter) -> None:
+    """Only roundStarted declares a round number in word0, so a switch is placed by time."""
+    switch_rounds = _per_round(opens, switches, len(rounds))
+    counts["switchTeams events on a side-switch round"] = sum(
+        r["side_switch_ms"] is not None and bool(found) for r, found in zip(rounds, switch_rounds))
+    counts["switchTeams events after the last played round"] = sum(
+        bisect.bisect_right(opens, t) > len(rounds) for t in switches)
+
+
+def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
+    """`(rows, counts, problems)`; any problem means the rows are not trusted."""
+    counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
+    seen = _read_fields(export, _site_actors(export, counts), counts)
+    rounds = seen.rounds
+    _check_phase_rpcs(rounds, seen.rpc_times, counts, problems)
+    opens = [r["reset_ms"] if r["reset_ms"] is not None
+             else min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None)
+             for r in rounds]
+    if any(later <= earlier for earlier, later in zip(opens, opens[1:])):
+        problems.append(f"round openings are not strictly increasing: {opens}")
+        return [], counts, problems  # bisect requires sorted opening times
+    round_started, spike_events, ultimates, switches = _read_events(export, counts)
+    for items in (round_started, spike_events, seen.observed):
+        _settle(rounds, _place(rounds, opens, items, counts), counts)
+    for t in seen.truncated:
+        if (index := bisect.bisect_right(opens, t) - 1) >= 0:
+            rounds[index]["_site_unusable"] = True
+    activity = _activity(opens, seen, ultimates)
+    if rounds and rounds[-1]["start_ms"] is None:  # the last side switch resets into no round
+        rounds.pop()
+        counts["unstarted final round (dropped)"] += 1
+    _count_switches(rounds, opens, switches, counts)
+    _finish_rounds(rounds, activity, _ceremony_classes(export, counts), seen.results, counts, problems)
     return rounds, counts, problems
 
 

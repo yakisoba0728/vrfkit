@@ -325,6 +325,16 @@ class CliGuardTests(TempDirTestCase):
             "is comparing nothing")
 
 
+    def test_a_check_that_learned_nothing_fails(self):
+        export = self.tmp()
+        (export / "manifest.json").write_text('{"net_field_export_groups": []}', encoding="utf-8")
+        code, stdout, stderr = run_cli(gen.main, "--export", str(export), "--check",
+                                       prog="extract_checksum_types")
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("teach no checksum", stderr)
+        self.assertNotIn("OK:", stdout)
+
+
 class MalformedEvidenceTests(TempDirTestCase):
     def test_non_object_manifests_groups_and_fields_are_rejected(self):
         temp = self.tmp()

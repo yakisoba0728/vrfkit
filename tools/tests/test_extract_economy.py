@@ -60,12 +60,14 @@ class EconomyFixture(ExportTestCase):
                      row(8, 2, player["info"], economy.OEPI_GROUP, "Owner", value_i64=player["ctrl"])]
         return rows
 
-    def write(self, rows, *, declared=True, events=ROUNDS, actors=None, net_guids=None, extra_manifest=None):
+    def write(self, rows, *, declared=True, events=ROUNDS, switches=(), actors=None, net_guids=None,
+              extra_manifest=None):
         pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
                                             schema=FIELD_SCHEMA), self.export / "fields.parquet")
-        pq.write_table(pa.table({"group": ["roundStarted"] * len(events),
-                                 "time1": pa.array([t for t, _ in events], pa.uint32()),
-                                 "word0": pa.array([n for _, n in events], pa.uint32())}),
+        pq.write_table(pa.table({"group": ["roundStarted"] * len(events) + ["switchTeams"] * len(switches),
+                                 "time1": pa.array([t for t, _ in events] + list(switches), pa.uint32()),
+                                 "word0": pa.array([n for _, n in events] + [None] * len(switches),
+                                                   pa.uint32())}),
                        self.export / "events.parquet")
         actors = {500: VANDAL, 501: VANDAL, 502: VANDAL} if actors is None else actors
         pq.write_table(pa.table({"actor_net_guid": pa.array(list(actors), pa.uint32()),
@@ -141,6 +143,104 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual((a["round_infos_start_money"], a["round_infos_start_loadout_value"]), (800, 400))
         self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 2)
         self.assertTrue(document["summary"]["start_members_reported"])
+
+    def owner(self, t, player, controller, packet=90):
+        """The player's two actors change controller together."""
+        return [row(t, packet, player["ps"], PS_GROUP, "Owner", value_i64=controller),
+                row(t, packet, player["info"], economy.OEPI_GROUP, "Owner", value_i64=controller)]
+
+    def test_a_player_who_left_keeps_the_rounds_they_played(self):
+        rows = [*self.rows(), *self.owner(2500, A, 0)]
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(snaps["subject-a"]["player_state_net_guid"], 10)
+        self.assertEqual(snaps["subject-a"]["total_money_granted"], 3000)
+        self.assertEqual(document["counts"]["RoundInfos actors without a player"], 0)
+        self.assertEqual(document["counts"]["RoundInfos actors with more than one owner"], 0)
+
+    def test_a_reconnected_players_two_controllers_are_counted_and_resolve_to_one_player(self):
+        rows = [*self.rows(), *self.owner(2500, A, 0), *self.owner(2600, A, 955)]
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(snaps["subject-a"]["player_state_net_guid"], 10)
+        self.assertEqual(document["counts"]["RoundInfos actors with more than one owner"], 1)
+        self.assertEqual(document["counts"]["RoundInfos actors whose controller names two players"], 0)
+
+    def test_owners_that_name_two_players_leave_the_subject_null(self):
+        rows = [*self.rows(), row(2600, 91, A["info"], economy.OEPI_GROUP, "Owner", value_i64=B["ctrl"])]
+        document, snaps = self.snapshots(rows)
+        self.assertNotIn("subject-a", snaps)
+        counts = document["counts"]
+        self.assertEqual((counts["RoundInfos actors with more than one owner"],
+                          counts["RoundInfos actors whose controller names two players"]), (1, 1))
+
+    def test_an_owner_that_names_no_player_beside_one_that_does_keeps_the_match(self):
+        rows = [*self.rows(), row(2600, 91, A["info"], economy.OEPI_GROUP, "Owner", value_i64=955)]
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(snaps["subject-a"]["player_state_net_guid"], 10)
+        self.assertEqual(document["counts"]["RoundInfos actors with more than one owner"], 1)
+        self.assertEqual(document["counts"]["RoundInfos actors without a player"], 0)
+
+    def test_two_info_actors_that_name_one_player_are_both_left_null(self):
+        rows = [*self.rows(), row(2600, 91, B["info"], economy.OEPI_GROUP, "Owner", value_i64=A["ctrl"]),
+                row(2600, 92, B["ps"], PS_GROUP, "Owner", value_i64=0)]
+        rows = [r for r in rows if not (r["actor_net_guid"] == B["info"] and r["field_name"] == "Owner"
+                                        and r["value_i64"] == B["ctrl"])]
+        document, snaps = self.snapshots(rows)
+        self.assertNotIn("subject-a", snaps)
+        self.assertEqual(document["counts"]["RoundInfos actors sharing a player with another info actor"], 2)
+        self.assertEqual(document["counts"]["RoundInfos actors without a player"], 2)
+
+    def two_rounds(self, *money):
+        """A's two snapshots, and these component writes."""
+        rows = [*self.base_rows()]
+        for t, index, end in ((1900, 0, 100), (2900, 1, 200)):
+            rows += info_rows(A, t, 10 + index, index, RoundNumber=index, StartOfRoundMoney=0,
+                              StartOfRoundLoadoutValue=0, EndOfRoundMoney=end, EndOfRoundLoadoutValue=0)
+        return rows + [self.money(A, t, "Money", value) for t, value in money]
+
+    def lows(self, rows, **kw):
+        document = economy.build(self.write(rows, **kw))
+        lows = [r["money_low"] for r in sorted(document["round_snapshots"], key=lambda r: r["round_number"])]
+        return lows, document["counts"]["Money writes excluded from money_low as the side-switch credit reset"]
+
+    def test_money_low_counts_the_balance_carried_into_the_round(self):
+        """A save round: the only write is the end-of-round reward."""
+        self.assertEqual(self.lows(self.two_rounds((1500, 2250), (2900, 5250))), ([2250, 2250], 0))
+
+    def test_money_low_of_a_round_without_a_write_is_the_carried_balance(self):
+        self.assertEqual(self.lows(self.two_rounds((900, 800))), ([800, 800], 0))
+
+    def test_the_side_switch_reset_is_carried_into_the_next_round_only(self):
+        rows = self.two_rounds((1500, 2900), (1960, 800), (2500, 3000))
+        self.assertEqual(self.lows(rows, switches=[1950]), ([2900, 800], 1))
+        self.assertEqual(self.lows(rows), ([800, 800], 0))
+
+    def test_the_side_switch_does_not_rewrite_the_half_it_ends(self):
+        rows = [*self.two_rounds((1500, 2900), (1960, 800), (2500, 3000)),
+                self.money(A, 1010, "StartOfRoundMoney", 2900), self.money(A, 1020, "TotalMoneyGranted", 9000),
+                self.money(A, 1960, "StartOfRoundMoney", 0), self.money(A, 1960, "TotalMoneyGranted", 800),
+                self.money(A, 2010, "StartOfRoundMoney", 800)]
+        document = economy.build(self.write(rows, switches=[1950]))
+        found = [(r["start_money"], r["total_money_granted"]) for r in document["round_snapshots"]
+                 if r["subject"] == "subject-a"]
+        self.assertEqual(found, [(2900, 9000), (800, 800)])
+
+    def test_a_carried_balance_without_a_value_is_not_guessed(self):
+        rows = self.two_rounds((1500, 2900), (2500, 3000))
+        rows.append(row(1600, 60, A["ps"], economy.MONEY_GROUP, "Money", value_i64=None))
+        self.assertEqual(self.lows(rows), ([None, 3000], 0))
+
+    def test_an_explicit_zero_of_a_filled_start_member_is_published_as_zero(self):
+        rows = [r for r in self.rows() if "RoundInfos" not in (r["field_name"] or "")]
+        rows += info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=800,
+                          StartOfRoundLoadoutValue=0, EndOfRoundMoney=1, EndOfRoundLoadoutValue=2)
+        rows += info_rows(B, 1900, 11, 0, RoundNumber=0, StartOfRoundMoney=0,
+                          StartOfRoundLoadoutValue=0, EndOfRoundMoney=1, EndOfRoundLoadoutValue=2)
+        document, snaps = self.snapshots(rows)
+        self.assertEqual((snaps["subject-a"]["round_infos_start_money"],
+                          snaps["subject-b"]["round_infos_start_money"]), (800, 0))
+        # The loadout member is zero everywhere, so it is still never filled.
+        self.assertIsNone(snaps["subject-b"]["round_infos_start_loadout_value"])
+        self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 1)
 
     def test_windows_without_child_rows_are_decoded_from_their_bits(self):
         document, snaps = self.snapshots(self.rows(children=False))
@@ -259,7 +359,7 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(document["counts"]["roundStarted events without a round number"], 1)
         by_number = {r["round_number"]: r for r in document["round_snapshots"]}
         self.assertEqual((by_number[0]["money_low"], by_number[0]["round_number"]), (100, 0))
-        self.assertEqual(by_number[2]["money_low"], 50)
+        self.assertEqual(by_number[2]["money_low"], 5)  # the 5 written in the unnumbered round is carried in
 
     def test_round_start_requires_a_u32_time_and_an_optional_u32_number(self):
         self.write(self.rows())

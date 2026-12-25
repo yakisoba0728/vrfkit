@@ -7,12 +7,14 @@ appears with nulls): the cosmetic loadout from the manifest's
 and from BombPlayerState the competitive tier, the crosshair profile (last
 replicated value per member), ultimate points and activations, ping and the
 players they spectated. Also: callout regions visited (CalloutRegionTrackingComponent
-`CurrentRegion` ids), every ForceModuleManagerComponent apply/remove RPC with
-its module and source resolved through net_guids, and the server frame-time
+`CurrentRegion` references; the null one is no region, counted and not a visit), every
+ForceModuleManagerComponent apply/remove RPC with its module and source resolved
+through net_guids (the end-of-life cleanup lists are only counted), and the server frame-time
 distribution from BombGameState (and Swiftplay's game state)
 `MulticastUpdateServerPerformanceInfo`.
 
-Missing values are null. A typed value must occupy its expected column alone
+Missing values are null. An ultimate activation is a True that follows a False,
+ignoring writes that could not be read. A typed value must occupy its expected column alone
 and agree with any independently decodable raw window. Missing or malformed
 raw evidence leaves a valid typed value usable. Untyped frame times use a
 32-bit little-endian float and untyped flags such as `bUseCustomColor` use a
@@ -47,6 +49,7 @@ GAME_STATE_SUFFIXES = (
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
+CLEANUP = "NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer"
 CROSSHAIR_FLOATS = (
     "CenterDotOpacity", "CenterDotSize", "FiringErrorScale", "LineLength", "LineLengthVertical",
     "LineOffset", "LineThickness", "MovementErrorScale", "Opacity", "OutlineOpacity",
@@ -74,9 +77,11 @@ COUNT_KEYS = (
     "manifest players without a loadout",
     "player state rows", "player state rows of players not in the manifest",
     "untyped one-bit rows read from the bit", "rows with no usable value",
-    "callout rows", "callout rows of actors that are not a player body", "force module applies",
+    "callout rows", "callout rows of actors that are not a player body", "callout rows naming no region",
+    "force module applies",
     "force module applies sharing a packet", "force module applies with an unnamed module",
-    "force module applies with an unnamed source", "force module removes", "frame times typed", "frame times read from 32 raw bits",
+    "force module applies with an unnamed source", "force module removes",
+    "force module end-of-life cleanup rows", "frame times typed", "frame times read from 32 raw bits",
     "frame times unreadable", "frame times not finite",
 )
 
@@ -186,8 +191,8 @@ def _value(row, field, counts, *, optional=False):
     except WireError:
         value = None
     else:
-        if value is None and optional and field != "SourceLocation":
-            return None  # Unpopulated scalar members of a force apply are optional.
+        if value is None and optional and field != "SourceLocation" and not row.get("raw_bits"):
+            return None  # A scalar member of a force apply that was not sent is not a failed read.
     if field == FRAME_TIME:
         if value is None:
             counts["frame times unreadable"] += 1
@@ -252,6 +257,140 @@ def _mask(batch):
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
 
+class _Scan:
+    """What the selected fields.parquet rows say."""
+
+    def __init__(self):
+        self.state = defaultdict(lambda: defaultdict(list))  # player state -> field -> [value, ...]
+        self.regions = defaultdict(list)  # subject -> [region id, ...]
+        self.applies, self.removes, self.frames = defaultdict(list), Counter(), []
+
+
+def _add_force(scan: _Scan, row: dict, field: str, counts: Counter) -> None:
+    if field.startswith(APPLY):
+        member_name = field[len(APPLY):]
+        packet_applies = scan.applies[(row["actor_net_guid"], row["packet_id"], row["time_ms"])]
+        if not packet_applies or member_name in packet_applies[-1]:
+            if packet_applies:
+                counts["force module applies sharing a packet"] += 1
+            packet_applies.append({})
+        # Repetition of even an unused member starts a new invocation.
+        packet_applies[-1][member_name] = (_value(row, member_name, counts, optional=True)
+                                           if member_name in _FORCE_MEMBERS else None)
+    elif field == REMOVE + "ModuleType":
+        counts["force module removes"] += 1
+        if (kind := _value(row, "ModuleType", counts)) is not None:
+            scan.removes[kind] += 1
+    elif field == CLEANUP:
+        counts["force module end-of-life cleanup rows"] += 1
+
+
+def _add_callout(scan: _Scan, row: dict, field: str, bodies: dict, counts: Counter) -> None:
+    counts["callout rows"] += 1
+    subject = bodies.get(row["actor_net_guid"])
+    if subject is None:
+        counts["callout rows of actors that are not a player body"] += 1
+    elif (region := _value(row, field, counts)) is not None:
+        if region:
+            scan.regions[subject].append(region)
+        else:
+            counts["callout rows naming no region"] += 1
+
+
+def _scan(export: Path, players: dict, bodies: dict, counts: Counter) -> _Scan:
+    scan = _Scan()
+    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+        if len(row) < len(_COLUMNS):
+            row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
+        group, field = row["group_path"], PROPERTY_SUFFIX.sub("", row["field_name"])
+        if group in PLAYER_STATE_GROUPS:
+            counts["player state rows"] += 1
+            if row["actor_net_guid"] not in players:
+                counts["player state rows of players not in the manifest"] += 1
+                continue
+            scan.state[row["actor_net_guid"]][field].append(_value(row, field, counts))
+        elif group.endswith(CALLOUT_SUFFIX):
+            _add_callout(scan, row, field, bodies, counts)
+        elif group.endswith(FORCE_SUFFIX):
+            _add_force(scan, row, field, counts)
+        elif (value := _value(row, FRAME_TIME, counts)) is not None:
+            scan.frames.append(value)
+    return scan
+
+
+def _force_module(time_ms: int, members: dict, name_of, bodies: dict, counts: Counter) -> dict:
+    counts["force module applies"] += 1
+    character = members.get("Character")
+    module = name_of(members.get("Module"))
+    source_guid = members.get("Source")
+    source = name_of(source_guid)
+    counts["force module applies with an unnamed module"] += int(module is None)
+    counts["force module applies with an unnamed source"] += int(source_guid is not None and source is None)
+    x, y, z = members.get("SourceLocation") or (None,) * 3
+    return {"time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
+            "module": module, "module_type": members.get("ModuleType"), "source": source,
+            "source_net_guid": source_guid, "duration": members.get("Duration"),
+            "handle_number": members.get("HandleNumber"), "net_timestamp": members.get("NetTimestamp"),
+            "source_x": x, "source_y": y, "source_z": z}
+
+
+def _force_modules(applies: dict, name_of, bodies: dict, counts: Counter) -> list:
+    """One row per apply invocation, by time and packet."""
+    ordered = sorted(applies.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0]))
+    return [_force_module(time_ms, members, name_of, bodies, counts)
+            for (_, _, time_ms), packet_applies in ordered for members in packet_applies]
+
+
+def _sent(fields: dict, name: str) -> list:
+    """The readable values a player state member was written, in order."""
+    return [v for v in fields.get(name, ()) if v is not None]
+
+
+def _spectating(fields: dict, players: dict) -> dict:
+    targets = [t for t in _sent(fields, "SpectatedPlayer") if t]
+    return {"switches": sum(1 for a, b in zip([None, *targets], targets) if a != b),
+            "subjects": dict(sorted(Counter(players.get(t, "unknown") for t in targets).items()))}
+
+
+def _ultimate(fields: dict) -> dict:
+    points = _sent(fields, "NumUltimatePoints")
+    acquired = _sent(fields, "TotalAcquiredUltimatePoints")
+    active = _sent(fields, "bUltimateActive")
+    return {"points_peak": max(points, default=None), "points_last": points[-1] if points else None,
+            "total_acquired_last": acquired[-1] if acquired else None,
+            "activations": sum(1 for a, b in zip([False, *active], active) if b is True and a is not True)}
+
+
+def _profile(fields: dict, visits: list, players: dict) -> dict:
+    """The player-state, spectating and callout members of one profile."""
+    def last(name):
+        values = _sent(fields, name)
+        return values[-1] if values else None
+
+    return {"competitive_tier": last("CompetitiveTier"),
+            "competitive_tiers_seen": sorted(set(_sent(fields, "CompetitiveTier"))),
+            "crosshair": {name: last(name) for name in (*CROSSHAIR_FLOATS, *CROSSHAIR_FLAGS)},
+            "ultimate": _ultimate(fields),
+            "ping_ms": _distribution(_sent(fields, "Ping")),
+            "spectating": _spectating(fields, players),
+            "callout_regions": {"transitions": sum(1 for a, b in zip([None, *visits], visits) if a != b),
+                                "distinct": len(set(visits)),
+                                "visits": dict(sorted(Counter(visits).items()))}}
+
+
+def _summary(profiles: list, force_modules: list, scan: _Scan) -> dict:
+    modules = Counter(f["module"] for f in force_modules)
+    return {
+        "players": len(profiles), "loadouts_joined": sum(p["loadout"] is not None for p in profiles),
+        "competitive_tiers": dict(sorted(Counter(p["competitive_tier"] for p in profiles).items(),
+                                         key=lambda kv: (kv[0] is None, kv[0]))),
+        "crosshair_profiles": sum(any(v is not None for v in p["crosshair"].values()) for p in profiles),
+        "force_modules_by_module": dict(sorted(modules.items(), key=lambda kv: (-kv[1], str(kv[0])))),
+        "force_module_removes_by_type": dict(sorted(scan.removes.items(), key=lambda kv: str(kv[0]))),
+        "server_frame_time_ms": _distribution(scan.frames),
+    }
+
+
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
@@ -259,117 +398,18 @@ def build(export: Path) -> dict:
     players = {state: subject for state, subject in manifest_subjects(manifest).items() if subject}
     bodies = load_player_bodies(export, manifest).subjects
     name_of = _resolver(export)
-
-    state = defaultdict(lambda: defaultdict(list))  # player state -> field -> [value, ...]
-    regions = defaultdict(list)
-    applies, removes, frames = defaultdict(list), Counter(), []
-    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
-        if len(row) < len(_COLUMNS):
-            row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
-        group, field = row["group_path"], row["field_name"]
-        field = PROPERTY_SUFFIX.sub("", field)
-        if group in PLAYER_STATE_GROUPS:
-            counts["player state rows"] += 1
-            if row["actor_net_guid"] not in players:
-                counts["player state rows of players not in the manifest"] += 1
-                continue
-            state[row["actor_net_guid"]][field].append(_value(row, field, counts))
-        elif group.endswith(CALLOUT_SUFFIX):
-            counts["callout rows"] += 1
-            subject = bodies.get(row["actor_net_guid"])
-            if subject is None:
-                counts["callout rows of actors that are not a player body"] += 1
-            elif (region := _value(row, field, counts)) is not None:
-                regions[subject].append(region)
-        elif group.endswith(FORCE_SUFFIX):
-            key = (row["actor_net_guid"], row["packet_id"], row["time_ms"])
-            if field.startswith(APPLY):
-                member_name = field[len(APPLY):]
-                packet_applies = applies[key]
-                if not packet_applies or member_name in packet_applies[-1]:
-                    if packet_applies:
-                        counts["force module applies sharing a packet"] += 1
-                    packet_applies.append({})
-                # Repetition of even an unused member starts a new invocation.
-                packet_applies[-1][member_name] = (_value(row, member_name, counts, optional=True)
-                                                   if member_name in _FORCE_MEMBERS else None)
-            elif field == REMOVE + "ModuleType":
-                counts["force module removes"] += 1
-                if (kind := _value(row, "ModuleType", counts)) is not None:
-                    removes[kind] += 1
-        else:
-            value = _value(row, FRAME_TIME, counts)
-            if value is not None:
-                frames.append(value)
-
-    force_modules = []
-    for (_, _, time_ms), packet_applies in sorted(applies.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0])):
-        for members in packet_applies:
-            counts["force module applies"] += 1
-            character = members.get("Character")
-            module = name_of(members.get("Module"))
-            source_guid = members.get("Source")
-            source = name_of(source_guid)
-            counts["force module applies with an unnamed module"] += int(module is None)
-            counts["force module applies with an unnamed source"] += int(source_guid is not None and source is None)
-            x, y, z = members.get("SourceLocation") or (None,) * 3
-            force_modules.append({
-                "time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
-                "module": module, "module_type": members.get("ModuleType"), "source": source,
-                "source_net_guid": source_guid, "duration": members.get("Duration"),
-                "handle_number": members.get("HandleNumber"), "net_timestamp": members.get("NetTimestamp"),
-                "source_x": x, "source_y": y, "source_z": z})
-
+    scan = _scan(export, players, bodies, counts)
+    force_modules = _force_modules(scan.applies, name_of, bodies, counts)
     profiles = []
     for guid, subject in sorted(players.items(), key=lambda kv: kv[1]):
-        fields = state.get(guid, {})
-
-        def last(name):
-            values = [v for v in fields.get(name, ()) if v is not None]
-            return values[-1] if values else None
-
-        ping = [v for v in fields.get("Ping", ()) if v is not None]
-        spectated = [v for v in fields.get("SpectatedPlayer", ()) if v is not None]
-        targets = [t for t in spectated if t]
-        switches = sum(1 for a, b in zip([None, *targets], targets) if a != b)
-        active = fields.get("bUltimateActive", ())
-        visits = regions.get(subject, [])
         loadout = loadouts.get(subject)
-        profiles.append({
-            "subject": subject, "player_state_net_guid": guid,
-            "loadout": loadout,
-            "competitive_tier": last("CompetitiveTier"),
-            "competitive_tiers_seen": sorted({v for v in fields.get("CompetitiveTier", ()) if v is not None}),
-            "crosshair": {name: last(name) for name in (*CROSSHAIR_FLOATS, *CROSSHAIR_FLAGS)},
-            "ultimate": {"points_peak": max((v for v in fields.get("NumUltimatePoints", ()) if v is not None),
-                                            default=None),
-                         "points_last": last("NumUltimatePoints"),
-                         "total_acquired_last": last("TotalAcquiredUltimatePoints"),
-                         "activations": sum(1 for a, b in zip([False, *active], active)
-                                            if b is True and a is not True)},
-            "ping_ms": _distribution(ping),
-            "spectating": {"switches": switches,
-                           "subjects": dict(sorted(Counter(players.get(t, "unknown") for t in targets).items()))},
-            "callout_regions": {"transitions": sum(1 for a, b in zip([None, *visits], visits) if a != b),
-                                "distinct": len(set(visits)),
-                                "visits": dict(sorted(Counter(visits).items()))},
-        })
+        profiles.append({"subject": subject, "player_state_net_guid": guid, "loadout": loadout,
+                         **_profile(scan.state.get(guid, {}), scan.regions.get(subject, []), players)})
         counts["manifest players without a loadout"] += loadout is None
     counts["loadouts of players not in the manifest"] = len(loadouts.keys() - players.values())
-
-    modules = Counter(f["module"] for f in force_modules)
-    summary = {
-        "players": len(profiles), "loadouts_joined": sum(p["loadout"] is not None for p in profiles),
-        "competitive_tiers": dict(sorted(Counter(p["competitive_tier"] for p in profiles).items(),
-                                         key=lambda kv: (kv[0] is None, kv[0]))),
-        "crosshair_profiles": sum(any(v is not None for v in p["crosshair"].values()) for p in profiles),
-        "force_modules_by_module": dict(sorted(modules.items(), key=lambda kv: (-kv[1], str(kv[0])))),
-        "force_module_removes_by_type": dict(sorted(removes.items(), key=lambda kv: str(kv[0]))),
-        "server_frame_time_ms": _distribution(frames),
-    }
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
-            "players": profiles, "force_modules": force_modules, "summary": summary,
-            "counts": {k: counts[k] for k in COUNT_KEYS}}
+            "players": profiles, "force_modules": force_modules,
+            "summary": _summary(profiles, force_modules, scan), "counts": {k: counts[k] for k in COUNT_KEYS}}
 
 
 def summarize(document: dict, out: Path):

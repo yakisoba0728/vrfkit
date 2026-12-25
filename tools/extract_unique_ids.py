@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import is_file, path_exists, run_json_cli, strict_json_loads
+from atomic_io import is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
 from wire_bits import InputError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
@@ -189,30 +189,16 @@ def _mask(batch):
 def _load_manifest(export: Path) -> dict:
     if not export.is_dir():
         raise InputError(f"export directory not found: {export}")
-    manifest_path = export / "manifest.json"
-    fields_path = export / "fields.parquet"
-    if not manifest_path.is_file():
-        raise InputError(f"export has no manifest.json: {export}")
-    if not fields_path.is_file():
-        raise InputError(f"export has no fields.parquet: {export}")
+    for name in ("manifest.json", "fields.parquet"):
+        if not (export / name).is_file():
+            raise InputError(f"export has no {name}: {export}")
     try:
-        manifest = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+        return load_manifest(export)
     except (OSError, ValueError, RecursionError) as exc:
         raise InputError(f"cannot read manifest.json: {exc}") from exc
-    if not isinstance(manifest, dict):
-        raise InputError("manifest.json is not a JSON object")
-    return manifest
 
 
-def build(export: Path) -> dict:
-    manifest = _load_manifest(export)
-    build_name = manifest.get("replay_build")
-    if build_name is not None and not isinstance(build_name, str):
-        raise InputError("manifest replay_build is not a string")
-    players = manifest.get("players", [])
-    if not isinstance(players, list):
-        raise InputError("manifest players is not a list")
-    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
+def _manifest_subjects(players: list, counts: Counter) -> set:
     subjects = []
     for player in players:
         if not isinstance(player, dict):
@@ -226,142 +212,125 @@ def build(export: Path) -> dict:
             continue
         subjects.append(subject)
     subject_counts = Counter(subjects)
-    manifest_subjects = set(subjects)
-    counts["distinct manifest subjects"] = len(manifest_subjects)
+    counts["distinct manifest subjects"] = len(subject_counts)
     counts["manifest subjects shared by more than one player"] = sum(
         count > 1 for count in subject_counts.values())
+    return set(subject_counts)
 
-    prefixes, types, groups, field_names = Counter(), Counter(), Counter(), Counter()
-    decoded_ids, id_rows, unmatched_ids = set(), Counter(), set()
-    identities = {}
 
-    def identity(prefix, type_string, id_string):
-        key = (prefix, type_string, id_string)
-        entry = identities.get(key)
+def _typed_status(typed, decoded: tuple | None, counts: Counter) -> str:
+    """How the exporter's typed value compares with the decoded window."""
+    if typed is None:
+        counts["rows with no typed value_str"] += 1
+        return "untyped"
+    counts["rows with a typed value_str"] += 1
+    try:
+        parsed = strict_json_loads(typed)
+    except (TypeError, ValueError, RecursionError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        counts["rows with malformed typed JSON"] += 1
+        return "malformed"
+    if decoded is None:
+        counts["typed rows without a decoded value"] += 1
+        return "typed_without_decoded"
+    if _typed_matches(parsed, *decoded):
+        counts["typed values matching the decoded value"] += 1
+        return "match"
+    counts["typed values disagreeing with the decoded value"] += 1
+    return "mismatch"
+
+
+class _Tally:
+    """Counters and per-identity evidence over the selected rows of both tables."""
+
+    def __init__(self, counts: Counter, manifest_subjects: set, has_players: bool):
+        self.counts = counts
+        self.prefixes, self.types, self.groups, self.field_names = Counter(), Counter(), Counter(), Counter()
+        self.id_rows, self.unmatched_ids = Counter(), set()
+        self.identities = {}
+        self._subjects, self._has_players = manifest_subjects, has_players
+
+    def _identity(self, decoded: tuple) -> dict:
+        entry = self.identities.get(decoded)
         if entry is None:
-            entry = identities[key] = {
+            prefix, type_string, id_string = decoded
+            entry = self.identities[decoded] = {
                 "prefix": prefix, "type": type_string, "id": id_string,
                 "rows": 0, "main_rows": 0, "checkpoint_rows": 0,
-                "matched_manifest_subject": id_string in manifest_subjects,
+                "matched_manifest_subject": id_string in self._subjects,
                 "field_names": Counter(), "group_paths": Counter(),
                 "typed_matches": 0, "typed_mismatches": 0,
                 "typed_malformed": 0, "untyped": 0,
             }
         return entry
 
-    def process_table(path: Path, scope: str) -> None:
-        rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
+    def add(self, row: dict, scope: str) -> None:
+        counts = self.counts
+        counts["rows"] += 1
+        counts[f"{scope} rows"] += 1
+        counts["rows with no manifest players"] += not self._has_players
+        group = _label(row["group_path"])
+        name = _label(row["field_name"])
+        self.groups[group] += 1
+        self.field_names[name] += 1
+
+        decoded = None
         try:
-            for _, row in rows:
-                counts["rows"] += 1
-                counts[f"{scope} rows"] += 1
-                if not players:
-                    counts["rows with no manifest players"] += 1
-                group = _label(row["group_path"])
-                name = _label(row["field_name"])
-                groups[group] += 1
-                field_names[name] += 1
+            decoded = decode_unique_id(row["raw_bits"], row["bit_count"])
+        except _Malformed as exc:
+            counts["malformed rows"] += 1
+            counts[REASON_COUNTERS[exc.reason]] += 1
+        else:
+            self._add_decoded(decoded, scope, group, name)
+        status = _typed_status(row["value_str"], decoded, counts)
+        if decoded is not None:
+            column = {"match": "typed_matches", "mismatch": "typed_mismatches",
+                      "malformed": "typed_malformed"}.get(status, "untyped")
+            self._identity(decoded)[column] += 1
 
-                decoded = None
-                try:
-                    prefix, type_string, id_string = decode_unique_id(
-                        row["raw_bits"], row["bit_count"])
-                except _Malformed as exc:
-                    counts["malformed rows"] += 1
-                    counts[REASON_COUNTERS[exc.reason]] += 1
-                else:
-                    decoded = (prefix, type_string, id_string)
-                    counts["decoded rows"] += 1
-                    prefixes[prefix] += 1
-                    types[type_string] += 1
-                    decoded_ids.add(id_string)
-                    id_rows[id_string] += 1
-                    matched = id_string in manifest_subjects
-                    counts["rows matched to a manifest subject"] += matched
-                    counts["rows not matched to a manifest subject"] += not matched
-                    if not matched:
-                        unmatched_ids.add(id_string)
-                    entry = identity(prefix, type_string, id_string)
-                    entry["rows"] += 1
-                    entry[f"{scope}_rows"] += 1
-                    entry["field_names"][name] += 1
-                    entry["group_paths"][group] += 1
+    def _add_decoded(self, decoded: tuple, scope: str, group: str, name: str) -> None:
+        prefix, type_string, id_string = decoded
+        self.counts["decoded rows"] += 1
+        self.prefixes[prefix] += 1
+        self.types[type_string] += 1
+        self.id_rows[id_string] += 1
+        matched = id_string in self._subjects
+        self.counts["rows matched to a manifest subject"] += matched
+        self.counts["rows not matched to a manifest subject"] += not matched
+        if not matched:
+            self.unmatched_ids.add(id_string)
+        entry = self._identity(decoded)
+        entry["rows"] += 1
+        entry[f"{scope}_rows"] += 1
+        entry["field_names"][name] += 1
+        entry["group_paths"][group] += 1
 
-                typed = row["value_str"]
-                typed_status = "untyped"
-                if typed is None:
-                    counts["rows with no typed value_str"] += 1
-                else:
-                    counts["rows with a typed value_str"] += 1
-                    malformed = False
-                    parsed = None
-                    try:
-                        parsed = strict_json_loads(typed)
-                        malformed = not isinstance(parsed, dict)
-                    except (TypeError, ValueError, RecursionError):
-                        malformed = True
-                    if malformed:
-                        counts["rows with malformed typed JSON"] += 1
-                        typed_status = "malformed"
-                    elif decoded is None:
-                        counts["typed rows without a decoded value"] += 1
-                        typed_status = "typed_without_decoded"
-                    elif _typed_matches(parsed, *decoded):
-                        counts["typed values matching the decoded value"] += 1
-                        typed_status = "match"
-                    else:
-                        counts["typed values disagreeing with the decoded value"] += 1
-                        typed_status = "mismatch"
-                if decoded is not None:
-                    entry = identity(*decoded)
-                    if typed_status == "match":
-                        entry["typed_matches"] += 1
-                    elif typed_status == "mismatch":
-                        entry["typed_mismatches"] += 1
-                    elif typed_status == "malformed":
-                        entry["typed_malformed"] += 1
-                    else:
-                        entry["untyped"] += 1
-        except InputError:
-            raise
-        except (OSError, ValueError) as exc:
-            raise InputError(f"cannot read {path.name}: {exc}") from exc
-        finally:
-            rows.close()
 
-    process_table(export / "fields.parquet", "main")
-    checkpoint_path = export / "checkpoint_fields.parquet"
-    if path_exists(checkpoint_path):
-        if not is_file(checkpoint_path):
-            raise InputError(f"checkpoint_fields.parquet is not a file: {export}")
-        process_table(checkpoint_path, "checkpoint")
+def _process_table(path: Path, scope: str, tally: _Tally) -> None:
+    rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
+    try:
+        for _, row in rows:
+            tally.add(row, scope)
+    except InputError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise InputError(f"cannot read {path.name}: {exc}") from exc
+    finally:
+        rows.close()
 
-    counts["distinct decoded ids"] = len(decoded_ids)
-    counts["decoded ids seen on more than one row"] = sum(
-        count > 1 for count in id_rows.values())
-    counts["distinct decoded types"] = len(types)
-    counts["distinct unmatched ids"] = len(unmatched_ids)
 
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
+def _identity_rows(identities: dict) -> list:
+    rows = []
+    for _, entry in sorted(identities.items()):
+        rows.append({**entry, "field_names": _sorted_counts(entry["field_names"]),
+                     "group_paths": _sorted_counts(entry["group_paths"])})
+    return rows
 
-    identity_rows = []
-    for (prefix, type_string, id_string), entry in sorted(identities.items()):
-        identity_rows.append({
-            "prefix": prefix, "type": type_string, "id": id_string,
-            "rows": entry["rows"], "main_rows": entry["main_rows"],
-            "checkpoint_rows": entry["checkpoint_rows"],
-            "matched_manifest_subject": entry["matched_manifest_subject"],
-            "field_names": _sorted_counts(entry["field_names"]),
-            "group_paths": _sorted_counts(entry["group_paths"]),
-            "typed_matches": entry["typed_matches"],
-            "typed_mismatches": entry["typed_mismatches"],
-            "typed_malformed": entry["typed_malformed"],
-            "untyped": entry["untyped"],
-        })
 
-    summary = {
+def _summary(tally: _Tally) -> dict:
+    counts = tally.counts
+    return {
         "rows": counts["rows"],
         "main_rows": counts["main rows"],
         "checkpoint_rows": counts["checkpoint rows"],
@@ -382,16 +351,45 @@ def build(export: Path) -> dict:
         "typed_malformed": counts["rows with malformed typed JSON"],
         "untyped_rows": counts["rows with no typed value_str"],
         "typed_without_decoded": counts["typed rows without a decoded value"],
-        "prefixes": _sorted_counts(prefixes, int_key=True),
-        "types": _sorted_counts(types),
-        "group_paths": _sorted_counts(groups),
-        "field_names": _sorted_counts(field_names),
+        "prefixes": _sorted_counts(tally.prefixes, int_key=True),
+        "types": _sorted_counts(tally.types),
+        "group_paths": _sorted_counts(tally.groups),
+        "field_names": _sorted_counts(tally.field_names),
     }
+
+
+def build(export: Path) -> dict:
+    manifest = _load_manifest(export)
+    build_name = manifest.get("replay_build")
+    if build_name is not None and not isinstance(build_name, str):
+        raise InputError("manifest replay_build is not a string")
+    players = manifest.get("players", [])
+    if not isinstance(players, list):
+        raise InputError("manifest players is not a list")
+    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
+    tally = _Tally(counts, _manifest_subjects(players, counts), bool(players))
+
+    _process_table(export / "fields.parquet", "main", tally)
+    checkpoint_path = export / "checkpoint_fields.parquet"
+    if path_exists(checkpoint_path):
+        if not is_file(checkpoint_path):
+            raise InputError(f"checkpoint_fields.parquet is not a file: {export}")
+        _process_table(checkpoint_path, "checkpoint", tally)
+
+    counts["distinct decoded ids"] = len(tally.id_rows)
+    counts["decoded ids seen on more than one row"] = sum(
+        count > 1 for count in tally.id_rows.values())
+    counts["distinct decoded types"] = len(tally.types)
+    counts["distinct unmatched ids"] = len(tally.unmatched_ids)
+
+    stray = sorted(set(counts) - set(COUNT_KEYS))
+    if stray:
+        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     return {
         "schema_version": SCHEMA_VERSION,
         "build": build_name,
-        "identities": identity_rows,
-        "summary": summary,
+        "identities": _identity_rows(tally.identities),
+        "summary": _summary(tally),
         "counts": {key: counts[key] for key in COUNT_KEYS},
     }
 

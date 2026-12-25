@@ -691,6 +691,70 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIn("  ambiguous same-packet owner_info: 0", stdout)
         self.assertIn("  ambiguous same-packet purchased_item: 0", stdout)
         self.assertIn("  non-finite defuse_progress: 0", stdout)
+        self.assertIn('"actors_unavailable": 2', stdout)
+
+
+class EquipIntervalEndTests(TempDirTestCase):
+    """The fixture's inventory actor 701 writes at (5, 1) and (30, 1)."""
+
+    def intervals(self, *closes) -> dict:
+        root = self.tmp()
+        write_export(root)
+        if closes:
+            pq.write_table(pa.Table.from_pylist(
+                [{"time_ms": time, "packet_id": packet, "actor_net_guid": actor, "event": event}
+                 for time, packet, actor, event in closes]), root / "actors.parquet")
+        result = observations.build(root)
+        self.counts = result.get("equip_end_boundary_counts")
+        return {row["source_field"]: (row["to_ms"], row["duration_ms"], row.get("end_boundary"))
+                for row in result["equip_intervals"]}
+
+    def test_an_interval_without_a_later_write_ends_at_the_actors_close(self):
+        rows = self.intervals((45, 9, 701, "close"), (46, 9, 700, "close"))
+        self.assertEqual(rows["CurrentEquippable"], (45, 40, "actor_close"))
+        self.assertEqual(rows["NewCurrentEquippable"], (45, 15, "actor_close"))
+        self.assertEqual(self.counts["actor_close"], 2)
+        self.assertEqual(self.counts["end_of_stream"], 0)
+
+    def test_a_reopened_actor_uses_the_close_that_follows_the_start(self):
+        rows = self.intervals((4, 1, 701, "close"), (60, 1, 701, "close"), (8, 1, 701, "open"))
+        self.assertEqual(rows["CurrentEquippable"], (60, 55, "actor_close"))
+
+    def test_the_next_write_ends_an_interval_before_a_later_close(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [(35, 1, 701, 700, "/Script/ShooterGame.AresInventory",
+                                  "CurrentEquippable", 0, None)])
+        pq.write_table(pa.table({"time_ms": [45], "packet_id": [1], "actor_net_guid": [701],
+                                 "event": ["close"]}), root / "actors.parquet")
+        rows = [(row["from_ms"], row["to_ms"], row.get("end_boundary"))
+                for row in observations.build(root)["equip_intervals"]
+                if row["source_field"] == "CurrentEquippable"]
+        self.assertEqual(rows, [(5, 35, "inventory_change"), (35, 45, "actor_close")])
+
+    def test_without_a_close_the_end_stays_open_and_says_why(self):
+        rows = self.intervals((45, 9, 999, "close"))
+        self.assertEqual(rows["CurrentEquippable"], (None, None, "end_of_stream"))
+        rows = self.intervals()
+        self.assertEqual(rows["CurrentEquippable"], (None, None, "actors_unavailable"))
+        self.assertEqual(self.counts["actors_unavailable"], 2)
+
+
+class CoverageSourceTests(TempDirTestCase):
+    def test_the_round_balance_source_names_the_player_state_that_joined(self):
+        root = self.tmp()
+        write_export(root)
+        table = read_parquet(root / "fields.parquet")
+        swiftplay = observations.PLAYER_STATE_GROUPS[1]
+        groups = [swiftplay if "BombPlayerState" in group else group
+                  for group in table["group_path"].to_pylist()]
+        table = table.set_column(table.schema.get_field_index("group_path"), "group_path",
+                                 pa.array(groups).dictionary_encode())
+        pq.write_table(table, root / "fields.parquet")
+        coverage = observations.build(root)["attribution_coverage"]["round_balance_player"]
+        self.assertEqual(coverage["joined"], 3)
+        self.assertEqual(coverage["source"], "OwnerExclusivePlayerInfo.Owner@time -> "
+                                             "Swiftplay_EoRCredits_PlayerState.Owner@time")
 
 
 class StableRowsTests(unittest.TestCase):

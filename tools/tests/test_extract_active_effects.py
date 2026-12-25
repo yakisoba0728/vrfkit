@@ -139,6 +139,55 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(effects.classify(ULT_ORB), "orb")
 
 
+def _character(ability: str, name: str) -> str:
+    agent = name.split("_")[1]
+    return f"/Game/Characters/{agent}/S0/{ability}/{name}.{name}_C"
+
+
+class MissedClassTests(unittest.TestCase):
+    """Effect classes whose names carry none of the generic keywords."""
+
+    def test_trapwires_bolts_and_patches_are_effects_of_their_family(self):
+        for path, kind in (
+                (_character("Ability_4", "GameObject_Gumshoe_4_TripWire"), "trap"),
+                (_character("Ability_Q", "GameObject_Hunter_Q_SonarBolt"), "recon"),
+                (_character("Ability_Q", "Projectile_Hunter_Q_RevealBolt"), "recon"),
+                (_character("Ability_C", "Patch_Aggrobot_C_ExplodeyPatch"), "damage_zone"),
+                (_character("Ability_X", "Patch_Pandemic_X_Circular"), "smoke")):
+            with self.subTest(path=path):
+                self.assertTrue(effects.is_effect_class(path))
+                self.assertEqual(effects.classify(path), kind)
+
+    def test_a_trapwires_second_end_and_its_controller_are_not_second_instances(self):
+        self.assertFalse(effects.is_effect_class(
+            _character("Ability_E", "GameObject_Gumshoe_E_TripWire_SecondWire")))
+        self.assertFalse(effects.is_effect_class(
+            _character("Ability_4", "Ability_Gumshoe_4_TripWire")))
+
+    def test_an_orb_that_leaves_a_patch_is_still_an_orb(self):
+        orb = _character("Ability_X", "GameObject_Aggrobot_Reclaim_Orb_ExplodeyPatch")
+        self.assertEqual(effects.classify(orb), "orb")
+
+
+class TallyTests(TempDirTestCase):
+    def test_left_out_game_objects_and_orphan_closes_are_counted_and_printed(self):
+        export = _export(self.tmp(), [(7, "close", 100), (8, "open", 200), (8, "close", 300), (9, "open", 400)])
+        table = read_parquet(export / "actors.parquet")
+        ping = _character("Ability_Q", "GameObject_Hunter_Q_SonarPing")
+        classes = pa.array([CLASS, ping, ping, ping])
+        pq.write_table(table.set_column(table.schema.get_field_index("class_path"), "class_path", classes),
+                       export / "actors.parquet")
+        rows, tally = effects.build_with_tally(export)
+        self.assertEqual((rows, tally["closes_without_open"]), ([], 1))
+        self.assertEqual(tally["skipped"], {"GameObject_Hunter_Q_SonarPing_C": 2})
+        out = export.parent / "effects.parquet"
+        code, stdout, _ = run_cli(effects.main, "--export", export, "--out", out)
+        self.assertEqual(code, 0)
+        for line in ("closes without an open, dropped: 1", "GameObject_ actors left out: 2",
+                     "Patch_ actors left out: 0", "GameObject_Hunter_Q_SonarPing_C: 2"):
+            self.assertIn(line, stdout)
+
+
 class ActorKindTests(TempDirTestCase):
     """The table keeps a projectile and the zone it places as two rows, by
     design; `actor_kind` lets a consumer count one of them."""

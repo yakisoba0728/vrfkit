@@ -40,6 +40,13 @@ CONTEXT = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
            "object_net_guid", "group_path"]
 COLUMNS = [*CONTEXT, "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
 EVIDENCE_COLUMNS = ["handle", "compatible_checksum", "bit_count", "raw_bits"]
+#: Totals printed with their zeros, in published order.
+COUNTERS = ("blind_update", "continuous_start", "continuous_stop",
+            "player_blind_update", "player_continuous_start", "player_continuous_stop",
+            "player_body_via_non_final_spawned_character",
+            "unconfirmed_target_observations", "blind_parent_rows", "other_effect_rows",
+            "same_packet_parameter_restarts", "untyped_members", "blind_orphan_child_rows")
+_CONTEXT_OF = itemgetter(*CONTEXT)
 
 
 def blind_coverage(parent: dict, children: list[dict]) -> str:
@@ -66,11 +73,114 @@ def blind_coverage(parent: dict, children: list[dict]) -> str:
     return "verified"
 
 
+@lru_cache(maxsize=256)
+def _effect_name(name: str) -> tuple:
+    """(kind or None, invocation, member) of an effect RPC field name."""
+    source, separator, member = name.partition(".")
+    return RPC_KINDS.get(source) if separator else None, source, member
+
+
+class _Observations:
+    """Assemble invocation records from rows in wire order, judging each
+    ActiveBlinds parent against the children that preceded it."""
+
+    def __init__(self, records, columns: list, bodies, paths: dict):
+        self.records = records
+        self.tally = Counter()
+        self.coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
+        self._columns, self._bodies, self._paths = columns, bodies, paths
+        self._pending = self._pending_key = None
+        self._children = []
+
+    def add(self, values: tuple) -> None:
+        # Repeated parameter names delimit consecutive invocations in one
+        # packet; a parent ActiveBlinds row ends its already-emitted leaves.
+        context = values[:len(CONTEXT)]
+        group, name = context[-1], values[len(CONTEXT)] or ""
+        blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
+        # Orphan rows remain observations for their original target. Never
+        # borrow them to satisfy a parent in another packet or on another actor.
+        if self._children and (_CONTEXT_OF(self._children[0]) != context
+                               or (name != BLIND_PARENT and not blind_child)):
+            self.tally["blind_orphan_child_rows"] += len(self._children)
+            self._children.clear()
+        if group == BLIND_GROUP:
+            row = dict(zip(self._columns, values, strict=True))
+            if not blind_child:
+                self._finish()
+                if name == BLIND_PARENT:
+                    self.tally["blind_parent_rows"] += 1
+                    self.coverage[blind_coverage(row, self._children)] += 1
+                    self._children.clear()
+                return
+            self._children.append(row)
+            prefix, member = name.split("].", 1)
+            kind, source = "blind_update", prefix + "]"
+        else:
+            kind, source, member = _effect_name(name)
+            if kind is None:
+                self._finish()
+                self.tally["other_effect_rows"] += 1
+                return
+        key = (context, kind, source)
+        if self._pending is not None and (self._pending_key != key or member in self._pending["values"]):
+            if self._pending_key == key:
+                self.tally["same_packet_parameter_restarts"] += 1
+            self._finish()
+        if self._pending is None:
+            self._pending_key = key
+            self._pending = dict(zip(CONTEXT, context, strict=True))
+            self._pending.update(kind=kind, source=source, values={}, untyped_members=[])
+        typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
+        if len(typed) > 1:
+            raise ValueError(f"multiple typed values for {values[len(CONTEXT)]}")
+        self._pending["values"][member] = typed[0] if typed else None
+        if not typed:
+            self._pending["untyped_members"].append(member)
+            self.tally["untyped_members"] += 1
+
+    def _finish(self) -> None:
+        record, self._pending = self._pending, None
+        if record is None:
+            return
+        players, provenance = self._bodies.subjects, self._bodies.provenance
+        actor = record["actor_net_guid"]
+        record["target_identity"] = ("player_body" if actor in players else
+                                     "conflicting_manifest_identity" if actor in self._bodies.conflicts
+                                     else "unconfirmed_actor")
+        record["target_subject"] = players.get(actor)
+        record["identity_provenance"] = provenance.get(actor)
+        record["effect_container_path"] = self._paths.get(record["values"].get("EffectContainer"))
+        record["observation_index"] = len(self.records)
+        self.records.append(record)
+        self.tally[record["kind"]] += 1
+        if actor in players:
+            self.tally["player_" + record["kind"]] += 1
+            if provenance[actor] != FINAL_PROVENANCE:
+                self.tally["player_body_via_non_final_spawned_character"] += 1
+        else:
+            self.tally["unconfirmed_target_observations"] += 1
+
+    def close(self) -> None:
+        """Publish the pending invocation and count the children left over."""
+        self._finish()
+        self.tally["blind_orphan_child_rows"] += len(self._children)
+
+
+def _totals(found: _Observations, bodies) -> dict:
+    tally = found.tally
+    return {**{key: tally[key] for key in COUNTERS},
+            "blind_coverage": ("children_observed" if tally["blind_update"] else
+                               "parents_without_children" if tally["blind_parent_rows"] else
+                               "no_rows"),
+            "blind_coverage_counts": found.coverage,
+            "conflicting_manifest_character_guids": len(bodies.conflicts),
+            "player_identity": bodies.counts}
+
+
 def build(export_dir: Path, *, array=list) -> dict:
     manifest = load_manifest(export_dir)
     bodies = load_player_bodies(export_dir, manifest)
-    players = bodies.subjects
-    conflicts = bodies.conflicts
     paths = load_net_guids(export_dir, "path")
     path = export_dir / "fields.parquet"
     # Older exports may have only the typed columns.
@@ -84,110 +194,17 @@ def build(export_dir: Path, *, array=list) -> dict:
     def selected(batch):
         return text_mask(batch, "group_path", pc.is_in, groups)
 
-    fields = iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)
-    context_of = itemgetter(*CONTEXT)
-
-    @lru_cache(maxsize=256)
-    def effect(name):
-        source, separator, member = name.partition(".")
-        return RPC_KINDS.get(source) if separator else None, source, member
-
-    records = array()
-    pending = pending_key = None
-    tally = Counter()
-    coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
-    children = []
-
-    def finish() -> None:
-        nonlocal pending, pending_key
-        if pending is None:
-            return
-        record = pending
-        pending = pending_key = None
-        actor = record["actor_net_guid"]
-        record["target_identity"] = ("player_body" if actor in players else
-                                     "conflicting_manifest_identity" if actor in conflicts
-                                     else "unconfirmed_actor")
-        record["target_subject"] = players.get(actor)
-        record["identity_provenance"] = bodies.provenance.get(actor)
-        container = record["values"].get("EffectContainer")
-        record["effect_container_path"] = paths.get(container)
-        record["observation_index"] = len(records)
-        records.append(record)
-        tally[record["kind"]] += 1
-        if actor in players:
-            tally["player_" + record["kind"]] += 1
-            if bodies.provenance[actor] != FINAL_PROVENANCE:
-                tally["player_body_via_non_final_spawned_character"] += 1
-        else:
-            tally["unconfirmed_target_observations"] += 1
-
-    # Keep wire order. Repeated parameter names delimit consecutive invocations
-    # in one packet; a parent ActiveBlinds row ends its already-emitted leaves.
-    with closing(fields):
+    found = _Observations(array(), columns, bodies, paths)
+    with closing(iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)) as fields:
         for _, values in fields:
-            context = values[:len(CONTEXT)]
-            group, name = context[-1], values[len(CONTEXT)] or ""
-            blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
-            # Orphan rows remain observations for their original target. Never
-            # borrow them to satisfy a parent in another packet or on another actor.
-            if children and (context_of(children[0]) != context
-                             or (name != BLIND_PARENT and not blind_child)):
-                tally["blind_orphan_child_rows"] += len(children)
-                children.clear()
-            if group == BLIND_GROUP:
-                row = dict(zip(columns, values, strict=True))
-                if not blind_child:
-                    finish()
-                    if name == BLIND_PARENT:
-                        tally["blind_parent_rows"] += 1
-                        coverage[blind_coverage(row, children)] += 1
-                        children.clear()
-                    continue
-                children.append(row)
-                prefix, member = name.split("].", 1)
-                kind, source = "blind_update", prefix + "]"
-            else:
-                kind, source, member = effect(name)
-                if kind is None:
-                    finish()
-                    tally["other_effect_rows"] += 1
-                    continue
-            key = (context, kind, source)
-            if pending is not None and (pending_key != key or member in pending["values"]):
-                if pending_key == key:
-                    tally["same_packet_parameter_restarts"] += 1
-                finish()
-            if pending is None:
-                pending_key = key
-                pending = dict(zip(CONTEXT, context, strict=True))
-                pending.update(kind=kind, source=source, values={}, untyped_members=[])
-            typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
-            if len(typed) > 1:
-                raise ValueError(f"multiple typed values for {name}")
-            pending["values"][member] = typed[0] if typed else None
-            if not typed:
-                pending["untyped_members"].append(member)
-                tally["untyped_members"] += 1
-    finish()
-    tally["blind_orphan_child_rows"] += len(children)
-    counters = ["blind_update", "continuous_start", "continuous_stop",
-                "player_blind_update", "player_continuous_start", "player_continuous_stop",
-                "player_body_via_non_final_spawned_character",
-                "unconfirmed_target_observations", "blind_parent_rows", "other_effect_rows",
-                "same_packet_parameter_restarts", "untyped_members", "blind_orphan_child_rows"]
+            found.add(values)
+    found.close()
     return {
         "schema_version": 1,
         "source": str(export_dir.resolve()),
         "semantics": "main-stream observations, not unique hits or inferred intervals",
-        "records": records,
-        "totals": {**{key: tally[key] for key in counters},
-                   "blind_coverage": ("children_observed" if tally["blind_update"] else
-                                      "parents_without_children" if tally["blind_parent_rows"] else
-                                      "no_rows"),
-                   "blind_coverage_counts": coverage,
-                   "conflicting_manifest_character_guids": len(conflicts),
-                   "player_identity": bodies.counts},
+        "records": found.records,
+        "totals": _totals(found, bodies),
     }
 
 

@@ -215,6 +215,34 @@ class PlayerStateTests(ProfileFixture):
                                          "activations": 2})
         self.assertEqual(a["ping_ms"], {"count": 3, "min": 30, "median": 40, "p99": 50, "max": 50})
 
+    def test_an_unreadable_ultimate_write_does_not_make_a_second_activation(self):
+        rows = [row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
+                row(31, 6, A["ps"], PS, "bUltimateActive", bit_count=8, raw_bits=b"\1"),
+                row(32, 7, A["ps"], PS, "bUltimateActive", value_bool=True)]
+        document = self.build(rows)
+        self.assertEqual(self.player(document, "subject-a")["ultimate"]["activations"], 1)
+        self.assertEqual(document["counts"]["rows with no usable value"], 1)
+
+    def test_region_zero_is_no_region_counted_and_not_a_visit(self):
+        rows = [row(10 + i, 2 + i, A["pawn"], CALLOUT, "CurrentRegion", value_i64=v)
+                for i, v in enumerate((5, 0, 5))]
+        document = self.build(rows)
+        self.assertEqual(self.player(document, "subject-a")["callout_regions"],
+                         {"transitions": 1, "distinct": 1, "visits": {5: 2}})
+        self.assertEqual(document["counts"]["callout rows naming no region"], 1)
+
+    def test_end_of_life_cleanup_lists_are_counted(self):
+        document = self.build([row(10, 2, 6, FORCE, profiles.CLEANUP, bit_count=16, raw_bits=b"\0\0")])
+        self.assertEqual(document["counts"]["force module end-of-life cleanup rows"], 1)
+        self.assertEqual(document["force_modules"], [])
+
+    def test_a_force_member_sent_as_bits_nobody_read_is_counted_not_taken_as_unsent(self):
+        document = self.build([row(10, 2, 6, FORCE, profiles.APPLY + "ModuleType", bit_count=3,
+                                   raw_bits=b"\1"),
+                               row(10, 2, 6, FORCE, profiles.APPLY + "Duration", bit_count=0)])
+        self.assertIsNone(document["force_modules"][0]["module_type"])
+        self.assertEqual(document["counts"]["rows with no usable value"], 1)
+
     def test_a_member_never_replicated_is_null_not_zero(self):
         b = self.player(self.build([]), "subject-b")
         self.assertIsNone(b["competitive_tier"])
