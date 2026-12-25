@@ -105,7 +105,8 @@ net_stats! {
     partial_missing_initial_bits,
     /// Initial fragments that replaced an incomplete assembly on the channel.
     partial_overlapping_initial,
-    /// Continuations whose reliability or sequence did not match the assembly.
+    /// Continuations whose reliability or sequence did not match the assembly,
+    /// or whose assembly was pending across a malformed packet.
     partial_mismatched_continuation,
     /// Non-final fragments rejected because their payload was not byte-aligned.
     partial_non_byte_aligned,

@@ -40,8 +40,8 @@ pub struct PacketReadResult {
 /// reaches the pipeline's reassembly accumulator as `ch_sequence`.
 ///
 /// The sequence is counted locally, so a reliable fragment lost in a malformed
-/// packet's tail leaves no gap and its assembly is stitched over it; only
-/// `malformed_packets` shows it.
+/// packet's tail leaves no gap. Both reassembly trackers therefore refuse to
+/// continue an assembly that was pending across a malformed packet.
 ///
 /// The partial tracker is advisory: the pipeline reads with
 /// `read_packet_untracked`, which never runs it, and its accumulator is the one
@@ -79,7 +79,13 @@ impl RawPacketReader {
     where
         F: FnMut(&mut RawBunchHeader, BitReader<'_>),
     {
-        self.read_packet_impl::<true, F>(packet_data, packet_id, callback)
+        let result = self.read_packet_impl::<true, F>(packet_data, packet_id, callback);
+        if result.is_malformed {
+            for sequence in self.partial_bunches.values_mut() {
+                sequence.interrupt();
+            }
+        }
+        result
     }
 
     /// [`Self::read_packet`] without the advisory partial tracker, so
@@ -718,6 +724,22 @@ mod tests {
             assert!(!headers[1].is_partial_completed, "last: {last}");
             assert_eq!(reader.partial_bunches.len(), usize::from(!last));
         }
+    }
+
+    #[test]
+    fn a_continuation_across_a_malformed_packet_is_mismatched() {
+        let mut reader = RawPacketReader::new();
+        let opening = build_bunch_packet(&fragment(2, true, false), &[false; 8]);
+        let last = build_bunch_packet(&fragment(2, false, true), &[false; 8]);
+        read_headers(&mut reader, &opening, 0);
+        assert!(reader.read_packet(&[0], 1, |_, _| {}).is_malformed);
+
+        let (result, headers) = read_headers(&mut reader, &last, 2);
+        assert_eq!(result.partial_error_count, 1);
+        assert_eq!(
+            headers[0].partial_error_kind,
+            Some(PartialSequenceKind::MismatchedContinuation)
+        );
     }
 
     #[test]

@@ -385,6 +385,15 @@ impl PartialBunchAccumulator {
         unfinished.into_iter().map(|(_, partial)| partial).collect()
     }
 
+    /// Let no pending assembly continue past a malformed packet. Each stays
+    /// buffered until its next fragment, a close or the end of the stream
+    /// reports it with the ordinary cause.
+    pub(crate) fn interrupt_pending(&mut self) {
+        for state in self.fragments.values_mut() {
+            state.sequence.interrupt();
+        }
+    }
+
     /// Remove the channel's assembly, finished or not, and return it; its bits
     /// leave the buffered total. The pipeline calls this when a close destroys
     /// the channel.
@@ -469,16 +478,24 @@ impl Default for PartialBunchAccumulator {
 /// The packet tracker's advisory sequence and the accumulator's authoritative
 /// sequence have independent lifetimes but the same continuation rules.
 pub(crate) struct PartialSequence {
-    number: i32,
+    /// `None` once fragments may have been lost unseen; nothing follows it.
+    number: Option<i32>,
     reliable: bool,
 }
 
 impl PartialSequence {
     pub(crate) fn initial(header: &RawBunchHeader) -> Self {
         Self {
-            number: header.ch_sequence,
+            number: Some(header.ch_sequence),
             reliable: header.b_reliable,
         }
+    }
+
+    /// Refuse every later continuation: a malformed packet hides how many
+    /// bunches it carried, and a sequence that counts only the ones read shows
+    /// no gap.
+    pub(crate) fn interrupt(&mut self) {
+        self.number = None;
     }
 
     /// Only unreliable fragments may repeat the current sequence number.
@@ -488,12 +505,13 @@ impl PartialSequence {
     ) -> Result<(), PartialSequenceKind> {
         let state = previous.ok_or(PartialSequenceKind::MissingInitial)?;
         let next = header.ch_sequence;
-        let follows =
-            state.number.checked_add(1) == Some(next) || (!state.reliable && next == state.number);
+        let follows = state.number.is_some_and(|number| {
+            number.checked_add(1) == Some(next) || (!state.reliable && next == number)
+        });
         if state.reliable != header.b_reliable || !follows {
             return Err(PartialSequenceKind::MismatchedContinuation);
         }
-        state.number = next;
+        state.number = Some(next);
         Ok(())
     }
 }

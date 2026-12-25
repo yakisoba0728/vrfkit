@@ -552,6 +552,7 @@ impl ReplicationReader {
 
         if result.is_malformed {
             stage.stats.malformed_packets += 1;
+            accumulator.interrupt_pending();
         }
         // `result.partial_error_count` is advisory; see `RawPacketReader`.
     }
@@ -2121,6 +2122,50 @@ mod tests {
     fn malformed_packet_counted() {
         let (reader, _) = run_packets(&[vec![0x00, 0x00]]);
         assert_eq!(reader.stats().malformed_packets, 1);
+    }
+
+    /// A malformed packet hides how many fragments it carried, and neither a
+    /// locally counted reliable sequence nor a packet id shows the gap: an
+    /// assembly pending across one must be refused, not stitched together.
+    #[test]
+    fn an_assembly_is_not_stitched_across_a_malformed_packet() {
+        let fragment = |reliable: bool, initial: bool| BunchSpec {
+            ch_index: 2,
+            b_open: initial,
+            unreliable: !reliable,
+            b_partial: true,
+            b_partial_initial: initial,
+            b_partial_final: !initial,
+            ..Default::default()
+        };
+        let opening = build_bunch_packet(&fragment(true, true), &guid(3));
+        // The initial's own packet breaks off after it: 40 set bits are no
+        // readable bunch header.
+        let mut cut = Vec::new();
+        write_bunch(&mut cut, &fragment(false, true), &guid(3));
+        cut.extend([true; 40]);
+
+        for (reliable, mut packets) in [
+            (true, vec![opening, vec![0x00]]),
+            (false, vec![build_packet(&cut)]),
+        ] {
+            let last = fragment(reliable, false);
+            packets.push(build_bunch_packet(&last, &empty_actor_block()));
+            let (reader, sink) = run_packets(&packets);
+
+            let stats = reader.stats();
+            assert_eq!(stats.malformed_packets, 1, "reliable: {reliable}");
+            assert_eq!(stats.partial_completed, 0, "reliable: {reliable}");
+            assert_eq!(stats.content_blocks, 0);
+            assert_eq!(
+                (stats.partial_errors, stats.partial_mismatched_continuation),
+                (1, 1)
+            );
+            assert_eq!(stats.partial_unclassified_errors(), 0);
+            assert_eq!(stats.skipped_bits, 8 + 10, "both fragments' payloads");
+            let rows: Vec<_> = sink.rejected_partials.iter().map(|r| r.kind).collect();
+            assert_eq!(rows, ["accumulated_payload", "current_fragment"]);
+        }
     }
 
     /// One block handed straight to `decode_and_walk`, bypassing framing.
