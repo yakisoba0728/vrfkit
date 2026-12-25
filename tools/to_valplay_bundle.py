@@ -2205,7 +2205,6 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     keep = numpy.flatnonzero(group_named)
     encode = _JSON.encode
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
-    groups = keep.tolist()
     quote = lru_cache(maxsize=4096)(encode)
 
     keys, names, typed, multiple = cols.rpc_keys, cols.field_name, cols.typed, cols.multiple
@@ -2233,18 +2232,17 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
 
     def build(slot):
         # The common movement marker is just a named call with no parameters.
-        # A bare function can also carry an unbound payload, or be a shot even
-        # without parameters. Both require the full builder and its counters.
+        # Calls with data share the ordinary parameter path and its fallback.
         row = single[slot]
         if row >= 0:
-            name = cols.field_name[row]
+            name = names[row]
             if ("." not in name and name != "ReplayPlayContinuousEffectAtLocation"
-                    and cols.raw_bits[row] is None and cols.typed[row] is None):
+                    and raw[row] is None and typed[row] is None):
                 shot, payload = None, None
             else:
-                shot, name, payload = _rpc_events(cols, [row], shot_ctx, tally)
+                shot, name, payload = invocation([row])
         else:
-            rows = rpc_groups.rows_of(groups[slot])
+            rows = rpc_groups.rows_of(keep[slot])
             row = rows[0]
             shot, name, payload = invocation(rows)
         if name is None:
