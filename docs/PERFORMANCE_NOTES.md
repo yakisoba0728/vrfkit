@@ -216,6 +216,11 @@ share recent names. When that set fills, the pool clears it. Existing rows
 keep their complete strings. The byte limits exclude declared names, paths,
 scratch capacity and text still held by rows after eviction.
 
+When misses for declared names and paths exceed 4 MiB, the pool scans its
+primary set, releases strings it alone owns and resets the interval. Rows,
+memos and cloned pools keep their strings shared. Live names can exceed
+4 MiB.
+
 ### Group-path resolution memo
 
 Code: the memo in `crates/vrfkit/src/sink/paths.rs`.

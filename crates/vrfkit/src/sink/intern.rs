@@ -9,6 +9,10 @@ use vrf_schema::FxHashSet;
 /// The two sets share this limit. It affects sharing only, never the spelling.
 const MAX_POOLED_NAMES: usize = 65_536;
 
+/// Reclaim unused strings after this much new declaration or path text.
+/// Live rows and memo entries can share more than this.
+const PRUNE_INTERVAL_BYTES: usize = 4 * 1024 * 1024;
+
 /// One long function prefix can be repeated for thousands of wire handles.
 /// Allow 4 MiB of new display text for the lifetime of the pool, and another
 /// 4 MiB for recent names that rows can share even after that first limit.
@@ -32,7 +36,7 @@ impl NameInterner {
     }
 
     /// Also report whether a parameter plan may keep a copy of the handle.
-    /// Only the permanent set can lend names to a long-lived cache.
+    /// Only the primary set can lend names to a long-lived cache.
     pub fn intern_fmt_with_status(&mut self, f: impl FnOnce(&mut String)) -> (Arc<str>, bool) {
         self.scratch.clear();
         f(&mut self.scratch);
@@ -47,7 +51,9 @@ impl NameInterner {
 
 #[derive(Debug, Clone, Default)]
 struct NamePool {
-    permanent: FxHashSet<Arc<str>>,
+    primary: FxHashSet<Arc<str>>,
+    plain_bytes_since_prune: usize,
+    /// Lifetime allowance used by generated names. Pruning does not refund it.
     formatted_bytes: usize,
     recent: FxHashSet<Arc<str>>,
     recent_bytes: usize,
@@ -55,12 +61,22 @@ struct NamePool {
 
 impl NamePool {
     fn len(&self) -> usize {
-        self.permanent.len() + self.recent.len()
+        self.primary.len() + self.recent.len()
     }
 
     fn intern(&mut self, s: &str, formatted: bool) -> (Arc<str>, bool) {
-        if let Some(existing) = self.permanent.get(s) {
+        if let Some(existing) = self.primary.get(s) {
             return (Arc::clone(existing), true);
+        }
+        if !formatted {
+            // Count misses even at capacity so obsolete names can make way
+            // for new ones. Removing a live name here could force each row
+            // to allocate its own copy on the next lookup.
+            self.plain_bytes_since_prune = self.plain_bytes_since_prune.saturating_add(s.len());
+            if self.plain_bytes_since_prune > PRUNE_INTERVAL_BYTES {
+                self.primary.retain(|name| Arc::strong_count(name) > 1);
+                self.plain_bytes_since_prune = 0;
+            }
         }
         let charge = if formatted { s.len() } else { 0 };
         let recent = charge > FORMATTED_BYTES_PER_SET - self.formatted_bytes;
@@ -71,7 +87,7 @@ impl NamePool {
         }
 
         let name: Arc<str> = Arc::from(s);
-        if self.permanent.len() == MAX_POOLED_NAMES || charge > FORMATTED_BYTES_PER_SET {
+        if self.primary.len() == MAX_POOLED_NAMES || charge > FORMATTED_BYTES_PER_SET {
             return (name, false);
         }
         // Only rows and the recent set share these names. Clearing this set
@@ -86,7 +102,7 @@ impl NamePool {
             self.recent.insert(Arc::clone(&name));
             self.recent_bytes += charge;
         } else {
-            self.permanent.insert(Arc::clone(&name));
+            self.primary.insert(Arc::clone(&name));
             self.formatted_bytes += charge;
         }
         (name, !recent)
@@ -156,6 +172,21 @@ mod tests {
         let over = interner.intern("a name the pool never saw");
         assert_eq!(&*over, "a name the pool never saw");
         assert!(!Arc::ptr_eq(&over, &interner.intern(&over)));
+    }
+
+    #[test]
+    fn new_declarations_release_unused_text_but_keep_live_paths_shared() {
+        let mut names = NameInterner::default();
+        let path = names.intern("/Script/Game.Live");
+        let obsolete = Arc::downgrade(&names.intern("/Script/Game.Old"));
+        let prefix = "x".repeat(128 * 1024);
+        for handle in 0..80 {
+            let text = format!("{prefix}{handle}");
+            assert_eq!(&*names.intern(&text), text);
+        }
+        assert!(obsolete.upgrade().is_none());
+        assert!(Arc::ptr_eq(&path, &names.intern(&path)));
+        assert!(names.len() <= 1 + PRUNE_INTERVAL_BYTES / prefix.len());
     }
 
     #[test]
