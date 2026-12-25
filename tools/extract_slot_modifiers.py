@@ -8,6 +8,7 @@ and snapshot. Missing compatibility stays null. See docs/INPUT_EVENTS.md.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
@@ -140,9 +141,9 @@ def observations(export, stream, build, declarations):
         return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    rows = iter_selected(export / f"{stream}.parquet", columns, mask)
-    for _, entries in groupby(rows, packet):
-        yield from _packet(entries, stream, build, declarations)
+    with closing(iter_selected(export / f"{stream}.parquet", columns, mask)) as rows:
+        for _, entries in groupby(rows, packet):
+            yield from _packet(entries, stream, build, declarations)
 
 
 def write(export, stage):

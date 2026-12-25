@@ -99,7 +99,9 @@ def result(directory):
 
 class SlotTests(TempDirTestCase):
     def test_selected_window_requires_binary_data(self):
-        self.assert_rejects_nonbinary_window(tool.extract, source(self.tmp(), NEW))
+        rows = fixture(NEW)
+        rows.append(dict(rows[-1], packet_id=6))
+        self.assert_rejects_nonbinary_window(tool.extract, source(self.tmp(), NEW, rows))
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, source(self.tmp(), NEW))
