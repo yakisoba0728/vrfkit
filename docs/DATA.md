@@ -205,7 +205,9 @@ Use `tools/check_spawn_rotations.py <export-root> --compare-typed`.
 
 **Paprika.** The projectiles begin attached. A force proxy can open at
 the origin. `tools/check_paprika_movement.py <export-root> --checkpoints --compare-typed`
-checks other actors' coordinates and reports missing evidence separately.
+checks other actors' coordinates and reports missing evidence separately. It
+fails on an anchor that no whole-unit fit explains; 5 of 314 anchors in 83
+replays matched none, and all 5 lie between the last two moving samples.
 With a root covering all three classes, add `--require-all`.
 
 * On 88 Pull and 153 Flash launches the first motion, clear attachment
@@ -371,7 +373,8 @@ this form only. Do not publish the returned string.
 Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
 a counts-only comparison. Check the separate 328-bit `Subject` on the
 same actor and class within the same stream and checkpoint index, then
-check the manifest's player entry. All 10,673 main and 199,834 checkpoint
+check the manifest's player entry. A listed player without a verified main
+ID fails the check. All 10,673 main and 199,834 checkpoint
 IDs matched the separate Rust and Python readings and passed their
 identity checks. This includes two main and 32 snapshot observations
 of `BaseObserverPlayerState` on 13.04. The checker also compares the
