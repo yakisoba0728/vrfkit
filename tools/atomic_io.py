@@ -131,6 +131,9 @@ def _resolve(path: Path, *, links=()) -> Path:
     try:
         if hasattr(os.path, "ALLOW_MISSING"):
             return path.resolve(strict=os.path.ALLOW_MISSING)
+        if os.name == "nt":
+            # ntpath.realpath collapses '..' before following a directory link.
+            path = Path(os.path.normpath(path))
         if ".." not in path.parts:
             with suppress(FileNotFoundError):
                 return path.resolve(strict=True)

@@ -250,6 +250,7 @@ class AtomicOutputTests(TempDirTestCase):
             # A later '..' can also hide the denied lookup from a second pass.
             with mock.patch.object(atomic_io, "os", wraps=os) as legacy:
                 del legacy.path.ALLOW_MISSING
+                legacy.name = "posix"
                 base = root / "missing" / ".."
                 self.assertEqual(atomic_io.output_entry(base / "out"), root.resolve() / "out")
                 with self.assertRaises(PermissionError):
@@ -287,6 +288,7 @@ class AtomicOutputTests(TempDirTestCase):
               mock.patch.object(atomic_io, "is_link", lambda path: path == link),
               mock.patch.object(Path, "readlink") as readlink):
             del legacy.path.ALLOW_MISSING
+            legacy.name = "posix"
             base = Path("missing") / ".."
             for target, error in ((base / "locked" / "..", PermissionError), (base / "link", ValueError)):
                 readlink.return_value = target
@@ -294,6 +296,16 @@ class AtomicOutputTests(TempDirTestCase):
                     atomic_io.output_entry(link / "out")
             readlink.return_value = Path("missing")
             self.assertEqual(atomic_io.output_entry(link / "out"), root / "missing" / "out")
+
+    def test_legacy_windows_resolves_dotdot_before_following_links(self):
+        root = self.tmp().resolve()
+        target, link = root / "sub" / "real", root / "link"
+        target.mkdir(parents=True)
+        with (refused_symlink(link, target, "resolve", directory=True),
+              mock.patch.object(atomic_io, "os", wraps=os) as legacy):
+            del legacy.path.ALLOW_MISSING
+            legacy.name = "nt"
+            self.assertEqual(atomic_io.output_entry(link / ".." / "out"), root / "out")
 
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         for error in (FileExistsError, PermissionError):
