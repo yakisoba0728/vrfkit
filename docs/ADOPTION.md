@@ -27,7 +27,9 @@ instructions for pinning.
 
 ## Select and record the source
 
-Select the `v0.9.0` tag when cloning to match the API and examples in this guide.
+This guide describes the source tree it ships in. Select the `v0.9.0` tag for the
+last release and then read that tag's own copy of the docs: anything under
+[Unreleased](../CHANGELOG.md#unreleased) is only on `main`.
 
 ```bash
 git clone --branch v0.9.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
@@ -213,7 +215,7 @@ native Event count or JSONL row count does not establish match completeness.
 ## Support and preservation limits
 
 The [supported-build table](../README.md#supported-valorant-builds) describes
-exact registered global branch strings and links revision-specific audits.
+exact registered branch strings (global, and China for 13.11) and links revision-specific audits.
 It is not a promise that an arbitrary later build, other region or game mode
 has the same layout. Historical private-corpus results remain historical;
 consult the dated implementation report for the exact source and replay set

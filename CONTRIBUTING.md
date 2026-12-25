@@ -170,7 +170,8 @@ refuses a mismatch when creating and verifying the package, and
 `python tools/package_release.py version` prints the version to tag. Untagged CI
 runs package as `v<version>+ci.<commit-sha>`, so the check runs on every PR. The
 release job runs only after all checks succeed for that exact tagged commit, and
-only it receives `contents: write`.
+only it receives `contents: write`. It refuses a commit that is not an ancestor
+of `origin/main`, so after a squash merge tag the merged commit, not the branch's.
 
 Version numbers follow the CLI, which is what a release ships. A release bumps
 the patch version unless it breaks how `vrfkit` is invoked or what it writes;
@@ -255,8 +256,9 @@ These corrupt downstream consumers silently — no test fails when they break.
 - **No skip path.** Every walkable field emits `raw_bits` even when its type is
   unknown or decoding fails. Typed `value_*` columns are an *additive* overlay;
   a decode failure leaves them null with the raw bits intact.
-- **No silent success.** A block whose group cannot be resolved fails loudly
-  (counted in `validate`'s `RPC payload lost` line), never guessed.
+- **No silent success.** A block whose group cannot be resolved is never guessed:
+  it is kept whole as one raw row and counted in `validate`'s
+  `RPC unresolved/raw` line. `RPC payload lost` counts what was not kept.
 - **Byte-identical output.** Exported Parquet is reproducible run to run. If you
   change row buffering, batch sizes, or iteration order, verify the output is
   byte-identical (the baselines pin this).

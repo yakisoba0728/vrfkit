@@ -831,9 +831,7 @@ A debuff shows up as a continuous effect played **on the affected player's own
 actor**, not on the caster's. `EffectManagerComponent`'s
 `MulticastPlayContinuousEffect` carries an `EffectContainer` NetGUID that
 resolves through `net_guids.parquet` to a named effect, and
-`MulticastStopContinuousEffect` closes it by `EffectID`. On the reference replay
-every one of the 55 nearsight applications has a matching stop, so start, end
-and victim are all recovered.
+`MulticastStopContinuousEffect` closes it by `EffectID`.
 
 On the reference replay every one of the 55 nearsight applications has a
 matching stop, so start, end and victim are all recovered, and an AoE applies
@@ -1254,7 +1252,7 @@ an interval owned through an earlier pawn.
 
 A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
-runs only on the builds `MeasuredArrayRoutes::for_branch`
+runs only on the builds `ArrayRoutePlan::for_branch`
 (`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are 18 measured routes.
 All 18 run on 13.01--13.06, 13.09--13.11 and china-13.11, 17 on 13.08 (no
 projectile path) and a subset on 11.06--13.00. The three property arrays of
@@ -1569,8 +1567,8 @@ identity in both field tables, only the remapped groups' rows change (all
 named), every other file is byte-identical, and `check_component_remaps.py`
 reads the new pairs `ok` or `absent` where it read the parent's exports
 `broken`. The newly named rows without an overlay type (`CursorWorldLocation`,
-`RelativeLocation`, `TargetID`, the stealth flags, a section's `Life`) stay
-untyped until they are seen to decode.
+`RelativeLocation`, `TargetID`) stay untyped until they are seen to decode;
+`bStealthIsActive` and a section's `Life` have been typed since.
 
 Not added, and why:
 
@@ -1619,7 +1617,7 @@ handle. `bAlive` is 1 bit on every row and is typed `Bool` through the checksum
 table (every damage-section class declares that checksum).
 `LastKnownDamageOwner` is a packed NetGUID that consumes its window exactly --
 0, or the `DamageHandlerComponent` whose outer is the armour item's
-`Instigator` -- and stays named but untyped. `Life` is now typed `Float`
+`Instigator` -- and is typed `ObjectNetGuid`. `Life` is now typed `Float`
 through its checksum 962760191 (224,044 rows on five groups and 26 builds,
 finite 0.0..99999.0). The leaf's ClassNetCache rows stay bare by design.
 

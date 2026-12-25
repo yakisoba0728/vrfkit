@@ -404,7 +404,8 @@ and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
 - **Bit reader and packet/movement hot paths** (`crates/vrf-bitio/src/lib.rs`,
   `crates/vrf-net/src/packet.rs`, `crates/vrf-movement/src/moves.rs`): 64-bit
   register fast path for `read_int_packed` when >=40 bits remain (keeping the
-  byte loop near EOF for exact `Eof { requested: 8 }` semantics), shifted
+  byte loop near EOF for exact `Eof { requested: 8 }` semantics; #108 replaced
+  both with one masked word read), shifted
   last-word load in `load_u64_padded`, `#[inline]` on `copy_bits_to`,
   `#[inline(always)]` on `parse_single_move` and `read_quantized_vector`, and
   in-place `parse_bunch_header` fill into the caller's header.

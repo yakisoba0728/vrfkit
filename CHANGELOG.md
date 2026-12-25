@@ -166,6 +166,15 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 - Published files and report directories get ordinary (umask) permissions, not
   0600 and 0700, and a rewrite keeps the target's mode. An output that names an
   input in another letter case is refused.
+- `check_entry_survival.py` finds a `*` route whose field changed checksum,
+  `check_checksum_types.py` prints every resolution step and untestable reason at
+  zero, and `apply_type_corrections.py` refuses a glob that reaches only entries an
+  exact correction already pins.
+- `check_export_baseline.py --update` refuses to pin another replay under the
+  stored name. `validate_type_evidence.py` reports a null `typed_mismatch_count`
+  when it compared no typed values.
+- The export discovery skips the `.working-*` directories of a killed
+  `export_replays.py`, so a complete export inside one is not counted twice.
 - A roster that gives one PlayerState two subjects is rejected.
   `verify_build_corpus.py` survives a failed progress write, and an interrupt
   cancels queued replays in the corpus audits and summaries.
