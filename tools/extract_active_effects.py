@@ -29,7 +29,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, console, export_inputs, refuse_input_path, staged_pair
+from atomic_io import (atomic_write_file, console, export_inputs, output_entry, refuse_input_path,
+                       require_regular_output, staged_pair)
 from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -330,9 +331,8 @@ def main(argv=None) -> int:
     try:
         for i, out in enumerate(outputs):
             refuse_input_path(out, inputs + outputs[:i])
-            if out.is_symlink() or (out.exists() and not out.is_file()):
-                raise ValueError(f"output must be a regular file: {out}")
-            target = out.resolve()
+            target = output_entry(out)
+            require_regular_output(target)
             if any(path.resolve() in target.parents for path in inputs + outputs[:i]):
                 raise ValueError(f"output lies under a reserved file: {out}")
             if any(target in path.resolve().parents for path in outputs[:i]):
@@ -343,6 +343,9 @@ def main(argv=None) -> int:
         if args.tracks:
             track_rows, untyped = tracks(args.export)
             track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
+        else:
+            # Match staged_pair's final check after a potentially long scan.
+            require_regular_output(output_entry(args.out))
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1

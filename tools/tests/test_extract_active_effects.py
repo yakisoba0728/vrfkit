@@ -13,7 +13,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
+from support import (TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
+                     retained_parquet_readers, run_cli)
 import extract_active_effects as effects
 
 
@@ -321,6 +322,31 @@ class TracksTests(TempDirTestCase):
         self.assertEqual(schema_of(tracks), effects.TRACK_SCHEMA)
         self.assertEqual(set(self.export.iterdir()), {out, tracks, self.export / "fields.parquet",
                                                       self.export / "actors.parquet"})
+
+    def test_denied_output_check_keeps_the_existing_table(self):
+        out = self.root / "effects.parquet"
+        out.write_bytes(b"previous")
+        with denied_stat(out):
+            code, stdout, err = run_cli(effects.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED:", err)
+        self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_refuses_a_link_created_during_extraction(self):
+        out, saved = self.root / "effects.parquet", self.root / "saved"
+        saved.write_bytes(b"previous")
+        build = effects.build_with_tally
+
+        def read(export):
+            result = build(export)
+            self.enterContext(refused_symlink(out, saved, "lstat"))
+            return result
+
+        with mock.patch.object(effects, "build_with_tally", read):
+            code, stdout, err = run_cli(effects.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("regular file", err)
+        self.assertEqual(saved.read_bytes(), b"previous")
 
     def test_track_encoding_failure_preserves_both_previous_outputs(self):
         out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"

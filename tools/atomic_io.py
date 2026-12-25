@@ -152,6 +152,12 @@ def output_entry(path: Path) -> Path:
     return _resolve(path.parent) / path.name if path.name != ".." else _resolve(path)
 
 
+def require_regular_output(path: Path) -> None:
+    """Allow an absent file or a regular file, without following a final link."""
+    if is_link(path) or (path_exists(path) and not is_file(path)):
+        raise ValueError(f"output must be a regular file: {path}")
+
+
 def refuse_input_path(out: Path, protected) -> None:
     """Refuse an output that resolves to a protected path. A hard link to an
     input needs no check: the atomic writers replace the name, not the file."""
@@ -655,8 +661,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
     if out.is_relative_to(other) or other.is_relative_to(out):
         raise ValueError("paired outputs must be separate files")
     for path in (out, other):
-        if is_link(path) or (path_exists(path) and not is_file(path)):
-            raise ValueError(f"output must be a regular file: {path}")
+        require_regular_output(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     other.parent.mkdir(parents=True, exist_ok=True)
     with staging_directory(out.parent) as first, staging_directory(other.parent) as second:
