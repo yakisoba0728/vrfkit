@@ -114,6 +114,12 @@ def vector_text(text):
     return x, y, z
 
 
+def finite_vector_text(text):
+    """Return an exported vector only if all three coordinates are finite."""
+    point = vector_text(text)
+    return point if point is not None and all(map(math.isfinite, point)) else None
+
+
 def same_number(left, right):
     """Compare decoded numbers exactly, including the sign of zero."""
     return left == right and (left != 0 or math.copysign(1., left) == math.copysign(1., right))

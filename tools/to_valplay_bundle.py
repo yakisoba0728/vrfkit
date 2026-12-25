@@ -49,8 +49,8 @@ from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_fil
                        load_manifest, path_exists, path_lexists, remove_tree, require_descendant,
                        strict_json_loads)
 from export_scan import declaration_groups  # noqa: E402
-from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
-                       read_parquet, require_projection, uint32_column, valid_window)
+from wire_bits import (Bits, WireError, column_rows, column_values, finite_vector_text,  # noqa: E402
+                       read_net_guids, read_parquet, require_projection, uint32_column, valid_window)
 
 
 # ---------------------------------------------------------------------------
@@ -355,16 +355,8 @@ def _parse_vector_or_none(val):
     vector, if unparseable. A finite dict passes through."""
     if isinstance(val, dict):
         return val if _finite_coordinates(val) else None
-    if not isinstance(val, str):
-        return None
-    parts = val.strip("()").split(",")
-    if len(parts) != 3:
-        return None
-    try:
-        nums = [float(p) for p in parts]
-    except ValueError:
-        return None
-    return _vec3(*nums) if all(map(math.isfinite, nums)) else None
+    point = finite_vector_text(val)
+    return _vec3(*point) if point is not None else None
 
 
 def _parse_vector_or_zero(val, tally=None) -> dict:
@@ -385,24 +377,16 @@ def _parse_rotation(val, tally=None) -> dict:
     if isinstance(val, dict) and _finite_coordinates(val):
         return val
     if isinstance(val, str):
-        # Compact rotator format: "rot(pitch,yaw,roll)"
-        s = val
-        if s.startswith("rot(") and s.endswith(")"):
-            s = s[4:-1]
-        else:
-            s = s.strip("()")
-        parts = s.split(",")
-        if len(parts) == 3:
+        # Both rot(pitch,yaw,roll) and a parenthesized triple are supported.
+        angles = finite_vector_text(val.removeprefix("rot"))
+        if angles is not None:
             try:
                 # Rust writes shortest f32 decimals; widening each through f32
                 # matches the raw-wire decoder and the reference exactly.
-                components = [
-                    _struct.unpack("<f", _struct.pack("<f", float(part)))[0]
-                    for part in parts
-                ]
+                components = _struct.unpack("<3f", _struct.pack("<3f", *angles))
                 if all(map(math.isfinite, components)):
                     return dict(zip(("pitch", "yaw", "roll"), components))
-            except (ValueError, OverflowError):
+            except OverflowError:
                 pass
     _bump(tally, "fabricated_shot_rotations")
     return {"pitch": 0, "yaw": 0, "roll": 0}

@@ -39,8 +39,8 @@ from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
 from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
-                       dictionary_column_to_pylist, iter_selected, load_net_guids, read_parquet,
-                       require_field_clock, string_flags, vector_text)
+                       dictionary_column_to_pylist, finite_vector_text, iter_selected, load_net_guids,
+                       read_parquet, require_field_clock, string_flags)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -270,8 +270,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         for parameter, prefix in _VECTOR_PREFIXES.items():
             if parameter not in parameters:
                 continue
-            vector = vector_text(parameters[parameter]["value_str"])
-            if vector is None or not all(map(math.isfinite, vector)):
+            vector = finite_vector_text(parameters[parameter]["value_str"])
+            if vector is None:
                 counts["unparsed vectors"] += 1
                 continue
             out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector

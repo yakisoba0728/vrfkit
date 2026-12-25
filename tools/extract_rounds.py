@@ -27,7 +27,6 @@ replay never replicates its field. `ceremony` is the class of the actor
 from __future__ import annotations
 
 import bisect
-import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -37,7 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
-from wire_bits import iter_selected, read_selected, text, text_mask
+from wire_bits import finite_vector_text, iter_selected, read_selected, text, text_mask
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -117,17 +116,6 @@ def _mask(batch):
                       pc.starts_with(names, "RoundResults["))
 
     return text_mask(batch, "field_name", selected)
-
-
-def _vector(value):
-    """`(x,y,z)` as finite floats, or None for anything else."""
-    try:
-        x, y, z = map(float, value.strip("()").split(","))
-    except (AttributeError, ValueError):
-        return None
-    if not all(map(math.isfinite, (x, y, z))):
-        return None
-    return (x, y, z)
 
 
 def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str):
@@ -213,11 +201,11 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["BombLocation rows on an unnamed actor"] += 1
             else:
                 observed.append(("site_effects", t, site))
-            observed.append(("effects_location", t, _vector(row["value_str"])))
+            observed.append(("effects_location", t, finite_vector_text(row["value_str"])))
         elif name == RPC_PLANT_SITE:
             observed.append(("rpc_site", t, row["value_i64"]))
         elif name == PLANT_LOCATION:
-            observed.append(("rpc_location", t, _vector(row["value_str"])))
+            observed.append(("rpc_location", t, finite_vector_text(row["value_str"])))
         elif name == PLANTER:
             observed.append(("planter", t, row["value_i64"]))
         elif name == CEREMONY:

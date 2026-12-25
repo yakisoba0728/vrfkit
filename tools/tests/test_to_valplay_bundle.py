@@ -2298,6 +2298,10 @@ class FabricatedShotGeometryTests(unittest.TestCase):
         for key, value, published, fabricated in (
             ("248", None, origin, 1),
             ("248", "(1,2)", origin, 1),
+            ("248", "(1,2,3", origin, 1),
+            ("248", "1,2,3)", origin, 1),
+            ("248", "1,2,3", origin, 1),
+            ("248", "((1,2,3))", origin, 1),
             ("248", "(1,NaN,3)", origin, 1),
             ("248", "(1,2,1e400)", origin, 1),
             ("248", {"BitCount": 192}, origin, 1),
@@ -2313,6 +2317,12 @@ class FabricatedShotGeometryTests(unittest.TestCase):
             ("249", {"Data": self.ROTATION}, zero, 1),
             ("249", {"BitCount": 35, "Data": self.ROTATION + "!"}, zero, 1),
             ("249", "rot(1,2,-Infinity)", zero, 1),
+            ("249", "rot(1,2,3)", {"pitch": 1., "yaw": 2., "roll": 3.}, 0),
+            ("249", "(1,2,3)", {"pitch": 1., "yaw": 2., "roll": 3.}, 0),
+            ("249", "((1,2,3))", zero, 1),
+            ("249", "1,2,3", zero, 1),
+            ("249", "(1,2,3", zero, 1),
+            ("249", "1,2,3)", zero, 1),
             ("249", "rot(1e300,2,3)", zero, 1),
             ("249", {"pitch": 0.0, "yaw": math.nan, "roll": 0.0}, zero, 1),
         ):

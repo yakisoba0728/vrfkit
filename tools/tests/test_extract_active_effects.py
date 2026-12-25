@@ -245,6 +245,7 @@ class TracksTests(TempDirTestCase):
             bad.extend(MOVEMENT.replace(number, token) for number in ("-339", "954", "515", "643", "-766",
                                                                        "-29", "310.78125"))
         wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", "", "(nan,2,3)", "(1,inf,3)",
+                    "1,2,3", "(1,2,3", "1,2,3)", "((1,2,3))",
                     "(1,2,-inf)", "(1e400,2,3)", "(1,2,1e400)"]
         rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
             (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]

@@ -434,8 +434,9 @@ class BombColumnsTests(TempDirTestCase):
         self.assertEqual((code, stderr), (0, ""))
         self.assertEqual([row["plant_x"] for row in read_parquet(out).to_pylist()], [None, None])
 
-    def test_a_nonfinite_location_does_not_hide_or_override_a_valid_one(self):
-        for index, bad in ((0, "(nan,0,0)"), (1, "(inf,0,0)")):
+    def test_a_malformed_location_does_not_hide_or_override_a_valid_one(self):
+        for index, bad in ((0, "(nan,0,0)"), (1, "(inf,0,0)"), (0, "(4,5,6"), (1, "4,5,6)"),
+                           (0, "((4,5,6))"), (1, "4,5,6")):
             with self.subTest(bad_source=index):
                 rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
                 rows[index] = (*rows[index][:5], bad)

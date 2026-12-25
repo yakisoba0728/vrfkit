@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair, strict_json_loads)
-from wire_bits import iter_selected, text_mask
+from wire_bits import finite_vector_text, iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
 # are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
@@ -278,8 +278,10 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                                vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
                                yaw=_number(rotation.get("yaw")))
                 else:
-                    x, y, z = (_number(float(part)) for part in value.strip("()").split(","))
-                    out.update(x=x, y=y, z=z)
+                    point = finite_vector_text(value)
+                    if point is None:
+                        raise ValueError("invalid track position")
+                    out["x"], out["y"], out["z"] = point
             except (ValueError, AttributeError, OverflowError):
                 # No value, or text that is not the vector it should be: a row
                 # with null coordinates and a count, never a plausible position.
