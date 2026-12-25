@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 import pyarrow as pa
 
@@ -52,6 +53,19 @@ class MovementPipeTests(unittest.TestCase):
         f.table(self.root, [f.MOVE] * n)
         total, batches = self.consume(f.HEADER + f.row() * n + f.footer(n), n)
         self.assertEqual((total, [(i, len(rows)) for i, rows in batches]), (n, [(0, 65_536), (65_536, 1)]))
+
+    def test_releases_unretained_rows_before_next_read(self):
+        seen = []
+
+        class Stream(io.BytesIO):
+            def read(stream, size):
+                if seen:
+                    self.assertIsNone(seen[-1]())
+                return super().read(size)
+
+        with Stream(f.HEADER + f.row() + f.footer()) as stream:
+            mw.consume(stream, self.root, f.manifest(), lambda i, rows: seen.append(weakref.ref(rows)))
+        self.assertEqual(len(seen), 1)
 
     def test_only_an_exact_successful_read_is_publishable(self):
         data = f.HEADER + f.row() + f.footer()

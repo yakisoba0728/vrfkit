@@ -80,6 +80,7 @@ def consume(stream, export, manifest, visit):
             rows = np.frombuffer(_take(stream, len(batch) * ROW.itemsize), ROW)
             _compare(batch, rows)
             visit(count, rows)
+            del rows  # Release up to 7.25 MiB of pipe data before the next read.
             count += len(batch)
     if _take(stream, 8) != b"VRFEND01":
         raise WireError("movement_pipe_footer")
