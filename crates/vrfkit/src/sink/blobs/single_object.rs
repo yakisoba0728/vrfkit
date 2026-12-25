@@ -1,13 +1,14 @@
 //! Arrays whose elements hold one object reference.
 
 use smallvec::SmallVec;
-use vrf_decode::{ArrayDecodeStats, FieldType, StructArrayDecoder};
+use vrf_decode::{ArrayDecodeStats, FieldType, FlattenedField, StructArrayDecoder};
 use vrf_export::FieldValue;
+use vrf_schema::NetFieldExportGroup;
 
 use super::declared_names;
 use super::framing::single_object_array_bits;
 use super::leaves::decode_leaf_with_stats;
-use crate::sink::{ExportSink, MeasuredArrayRoute};
+use crate::sink::{ExportSink, ExportStats, MeasuredArrayRoute};
 
 /// One measured single-object-member array route: the parent property and its
 /// element member share `name`, with the measured parent/member checksums and
@@ -81,27 +82,12 @@ impl ExportSink<'_> {
         bit_count: u32,
         spec: SingleObjectArraySpec,
     ) {
-        let Some((parent, member)) = spec
-            .layouts
-            .iter()
-            .copied()
-            .find(|&(parent, _)| parent == parent_handle)
-        else {
-            self.note_single_object_array_refusal(spec.route);
-            return;
-        };
         let group = self.cache.get_group_by_path(&self.current_group_path);
-        let matches = |handle: u32, checksum: u32| {
-            group
-                .and_then(|group| group.get_field(handle))
-                .is_some_and(|field| {
-                    field.name.as_str() == spec.name && field.compatible_checksum == checksum
-                })
-        };
-        if !matches(parent, spec.parent_checksum) || !matches(member, spec.member_checksum) {
-            self.note_single_object_array_refusal(spec.route);
+        let Some(member) = declared_member(spec, parent_handle, group) else {
+            let (_, declaration_refusals) = empty_trailers_and_refusals(self.stats, spec.route);
+            *declaration_refusals += 1;
             return;
-        }
+        };
         let Some(array_bits) = single_object_array_bits(raw, bit_count, member + 1) else {
             self.stats.array.errors += 1;
             return;
@@ -112,67 +98,92 @@ impl ExportSink<'_> {
         if !walk.is_clean() {
             return;
         }
-        let mut decoded: SmallVec<[i64; 16]> = SmallVec::with_capacity(flattened.len());
-        for field in flattened {
-            let FieldValue::I64(value) = decode_leaf_with_stats(
-                FieldType::ObjectNetGuid,
-                field,
-                &mut self.stats.array_leaf_decode_errors,
-                true,
-            ) else {
-                return;
-            };
-            decoded.push(value);
-        }
-        match spec.route {
-            MeasuredArrayRoute::FocusProjectiles => {
-                self.stats.focus_projectiles_empty_trailers += u64::from(array_bits != bit_count);
-            }
-            MeasuredArrayRoute::ActorListActors => {
-                self.stats.actor_list_actors_empty_trailers += u64::from(array_bits != bit_count);
-            }
-            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
-                self.stats.playspace_auth_playspaces_empty_trailers +=
-                    u64::from(array_bits != bit_count);
-            }
-            MeasuredArrayRoute::AttachChildren => {
-                self.stats.attach_children_empty_trailers += u64::from(array_bits != bit_count);
-            }
-            MeasuredArrayRoute::AttachmentDataAssets => {
-                self.stats.attachment_data_assets_empty_trailers +=
-                    u64::from(array_bits != bit_count);
-            }
-            _ => unreachable!("not a single-object array route"),
-        }
+        let failures = &mut self.stats.array_leaf_decode_errors;
+        let Some(guids) = decode_object_guids(flattened, failures) else {
+            return;
+        };
+        // A spared trailer counts only for a clean walk of decoded references.
+        let (empty_trailers, _) = empty_trailers_and_refusals(self.stats, spec.route);
+        *empty_trailers += u64::from(array_bits != bit_count);
         *self.stats.route_children(spec.route) += flattened.len() as u64;
-        for (field, value) in flattened.iter().zip(decoded) {
+        for (field, guid) in flattened.iter().zip(guids) {
             self.push_child(
                 field.handle,
                 &[spec.name, &field.path],
                 field,
-                FieldValue::I64(value),
+                FieldValue::I64(guid),
             );
         }
     }
+}
 
-    fn note_single_object_array_refusal(&mut self, route: MeasuredArrayRoute) {
-        match route {
-            MeasuredArrayRoute::FocusProjectiles => {
-                self.stats.focus_projectiles_declaration_refusals += 1;
-            }
-            MeasuredArrayRoute::ActorListActors => {
-                self.stats.actor_list_actors_declaration_refusals += 1;
-            }
-            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
-                self.stats.playspace_auth_playspaces_declaration_refusals += 1;
-            }
-            MeasuredArrayRoute::AttachChildren => {
-                self.stats.attach_children_declaration_refusals += 1;
-            }
-            MeasuredArrayRoute::AttachmentDataAssets => {
-                self.stats.attachment_data_assets_declaration_refusals += 1;
-            }
-            _ => unreachable!("not a single-object array route"),
-        }
+/// The two counters only the single-object routes have.
+fn empty_trailers_and_refusals(
+    stats: &mut ExportStats,
+    route: MeasuredArrayRoute,
+) -> (&mut u64, &mut u64) {
+    match route {
+        MeasuredArrayRoute::FocusProjectiles => (
+            &mut stats.focus_projectiles_empty_trailers,
+            &mut stats.focus_projectiles_declaration_refusals,
+        ),
+        MeasuredArrayRoute::ActorListActors => (
+            &mut stats.actor_list_actors_empty_trailers,
+            &mut stats.actor_list_actors_declaration_refusals,
+        ),
+        MeasuredArrayRoute::PlayspaceAuthPlayspaces => (
+            &mut stats.playspace_auth_playspaces_empty_trailers,
+            &mut stats.playspace_auth_playspaces_declaration_refusals,
+        ),
+        MeasuredArrayRoute::AttachChildren => (
+            &mut stats.attach_children_empty_trailers,
+            &mut stats.attach_children_declaration_refusals,
+        ),
+        MeasuredArrayRoute::AttachmentDataAssets => (
+            &mut stats.attachment_data_assets_empty_trailers,
+            &mut stats.attachment_data_assets_declaration_refusals,
+        ),
+        _ => unreachable!("not a single-object array route"),
     }
+}
+
+/// The member handle of `spec`'s array when `parent_handle` is one of its
+/// measured layouts and both live declarations in `group` still carry the
+/// measured name and checksum.
+fn declared_member(
+    spec: SingleObjectArraySpec,
+    parent_handle: u32,
+    group: Option<&NetFieldExportGroup>,
+) -> Option<u32> {
+    let &(parent, member) = spec.layouts.iter().find(|(p, _)| *p == parent_handle)?;
+    [
+        (parent, spec.parent_checksum),
+        (member, spec.member_checksum),
+    ]
+    .into_iter()
+    .all(|(handle, checksum)| {
+        group
+            .and_then(|group| group.get_field(handle))
+            .is_some_and(|field| {
+                field.name.as_str() == spec.name && field.compatible_checksum == checksum
+            })
+    })
+    .then_some(member)
+}
+
+/// Every element's NetGUID, or none: the first member that does not decode is
+/// counted and refuses the whole array.
+fn decode_object_guids(
+    members: &[FlattenedField],
+    failures: &mut u64,
+) -> Option<SmallVec<[i64; 16]>> {
+    members
+        .iter()
+        .map(|field| {
+            match decode_leaf_with_stats(FieldType::ObjectNetGuid, field, failures, true) {
+                FieldValue::I64(guid) => Some(guid),
+                _ => None,
+            }
+        })
+        .collect()
 }
