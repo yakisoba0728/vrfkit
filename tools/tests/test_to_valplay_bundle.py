@@ -3354,3 +3354,64 @@ class EventOrderingContractTests(unittest.TestCase):
             [e["time_ms"] for e in result.events("export_group_received")],
             [10, 0],
         )
+
+
+class WireInputContractTests(unittest.TestCase):
+    """Malformed public-wire inputs fail by column name where consumed."""
+
+    def timeline(self, rows, **overrides):
+        return run(timeline=make_table(rows, SPECS["events"], **overrides)).events(
+            "server_timeline_event")
+
+    def test_invalid_event_columns_and_used_words_are_named(self):
+        row = {"group": "roundStarted", "time1": 100, "time2": 100}
+        cases = [(row, column, bad) for column in ("time1", "time2")
+                 for bad in ("100", 100.5, True, -1, 2**32, None)]
+        cases += [(row, "group", bad) for bad in (999, None, b"x", ["x"])]
+        cases += [({"group": g, "time1": 100, "time2": 100}, column, bad)
+                  for g, column in (("roundStarted", "word0"), ("characterDeath", "word1"))
+                  for bad in ("4", 4.5, True, -1, 2**32)]
+        for row, column, bad in cases:
+            with self.subTest(column=column, bad=bad), \
+                    self.assertRaisesRegex(ValueError, column):
+                self.timeline([row], **{column: pa.array([bad])})
+
+    def test_invalid_optional_payload_values_drop_the_whole_tuple(self):
+        row = {"group": "roundStarted", "time1": 1000, "time2": 1000, "payload_tag": 2,
+               "payload_name": "EReplayEventGroup::RoundStart", "payload_seconds": 1.0}
+        for column, bad in (("payload_tag", 2.0), ("payload_seconds", True), ("payload_seconds", 1),
+                            ("payload_seconds", "1")):
+            with self.subTest(column=column, bad=bad):
+                event, = self.timeline([row], **{column: pa.array([bad])})
+                for key in ("payload_tag", "payload_name", "payload_seconds"):
+                    self.assertNotIn(key, event)
+
+    def test_extra_words_are_dropped_and_unknown_groups_still_cross(self):
+        event, = self.timeline([{"group": "roundStarted", "time1": 100, "time2": 100,
+                                 "word0": 4}], word1=pa.array(["bad"]))
+        self.assertEqual((event.get("word0"), "word1" in event), (4, False))
+        for group in ("spikePlanted", "futureUnknown"):
+            with self.subTest(group=group):
+                event, = self.timeline([{"group": group, "time1": 100, "time2": 100}],
+                                       word0=pa.array(["bad"]))
+                self.assertEqual((event["event_group"], "word0" in event), (group, False))
+
+    BASE = {**MINIMAL_FIELD_ROWS[0], "field_name": "Blob", "bit_count": 8,
+            "value_i64": None}
+    SHOT = {**BASE, "group_path": SHOT_RPC, "object": 22, "channel_index": 1,
+            "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues"}
+
+    def test_non_binary_raw_bits_is_named_when_a_blob_is_built(self):
+        cases = ([self.BASE], [{**self.BASE, "field_name": "RoundInfos", "value_str": "[]"}],
+                 [self.SHOT], [{**self.SHOT, "value_str": "[]"}])
+        for rows in cases:
+            for bad in ("bad", [1], 7, True, 1.5):
+                with self.subTest(rows=rows, bad=bad), \
+                        self.assertRaisesRegex(ValueError, "raw_bits"):
+                    run(make_table(rows, SPECS["fields"], raw_bits=pa.array([bad])))
+
+    def test_invalid_raw_bits_beside_ordinary_typed_value_is_ignored(self):
+        row = {**self.BASE, "field_name": "Health", "value_i64": 100}
+        fields = make_table([row], SPECS["fields"], raw_bits=pa.array(["bad"]))
+        event, = run(fields).events("export_group_received")
+        self.assertEqual(event["payload"], {"Health": 100})

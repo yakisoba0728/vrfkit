@@ -1107,6 +1107,8 @@ def _raw_blob(row_raw, row_bits) -> dict:
     """The {BitCount, Data} blob of one row's raw bits, as the reference format
     has it. The one builder, so the key order (part of the bytes) has one source;
     a caller that labels the blob adds `TypeName` after these two."""
+    if not isinstance(row_raw, (bytes, bytearray, memoryview)):
+        raise ValueError("fields.parquet column 'raw_bits' must contain binary values")
     if row_bits is None:
         raise ValueError("fields.parquet column 'bit_count' is null for a raw blob")
     return {"BitCount": row_bits,
@@ -1771,6 +1773,12 @@ def _packet_order(source, *, batch_size, times=None):
     return monotone, result.tolist()
 
 
+def _event_word(name, value):
+    if type(value) is not int or not 0 <= value < 1 << 32:
+        raise ValueError(f"events.parquet column {name!r} must contain uint32 values")
+    return value
+
+
 def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
     """Publish the Event-chunk timeline through a privacy-safe allowlist.
 
@@ -1786,6 +1794,9 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
     groups, time1, time2, word0, word1, payload_tag, payload_name, payload_seconds = (
         column_values(column) for column in table.columns)
     del table
+    # Validate the clock before NumPy can coerce it to an integer sort key.
+    for value in time1:
+        _event_word("time1", value)
     ordered, packet_keys = _packet_order(fields, batch_size=_FIELD_BATCH_ROWS, times=time1)
     entries = []
 
@@ -1794,27 +1805,30 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
         groups, time1, time2, word0, word1, payload_tag, payload_name,
         payload_seconds, packet_keys
     ):
+        if not isinstance(group, str):
+            raise ValueError("events.parquet column 'group' must contain strings")
         event = {
             "type": "server_timeline_event",
             "time_ms": first_time,
-            "time2_ms": second_time,
+            "time2_ms": _event_word("time2", second_time),
             "event_group": group,
         }
         word_count = _SERVER_TIMELINE_WORD_COUNTS.get(group, 0)
         if word_count >= 1 and first_word is not None:
-            event["word0"] = first_word
+            event["word0"] = _event_word("word0", first_word)
         if word_count >= 2 and second_word is not None:
-            event["word1"] = second_word
+            event["word1"] = _event_word("word1", second_word)
         expected_tag = _SERVER_TIMELINE_PAYLOAD_TAGS.get(group)
         expected_name = _SERVER_TIMELINE_PAYLOAD_NAMES.get(group)
         seconds_matches = (
-            seconds is not None
+            type(seconds) is float
             and math.isfinite(seconds)
             and abs(seconds * 1000.0 - first_time)
             <= EVENT_PAYLOAD_TIME_TOLERANCE_MS
         )
         if (
             expected_tag is not None
+            and type(tag) is int
             and tag == expected_tag
             and payload_enum_name == expected_name
             and seconds_matches
@@ -2071,12 +2085,12 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                 raw = col_raw[ri]
                 if raw is not None:
                     bits = col_bits[ri]
+                    if not is_raw:
+                        value = _raw_blob(raw, bits)
                     if name == "ReplayPlayContinuousEffectAtLocation":
                         if effect_blobs is None:
                             effect_blobs = {}
                         effect_blobs[param] = _EffectBlob(bytes(raw), bits)
-                    if not is_raw:
-                        value = _raw_blob(raw, bits)
                     is_raw = True
                     if blob_state is None:
                         blob_state = {}
