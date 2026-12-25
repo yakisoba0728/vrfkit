@@ -2441,8 +2441,15 @@ fn effect_locations_type_each_vector_only_on_admitting_branches() {
                     "{branch}"
                 );
                 assert_eq!(row.bit_count, 192, "{branch}");
-                assert_eq!(row.raw_bits.as_deref().map(<[u8]>::len), Some(24));
-                assert!(row.value_str().is_some(), "{branch}: typed VectorDouble");
+                let element = [[1.5_f64, -2.0, 3.25], [0.0, 0.5, 1.0]][index];
+                let bytes = element.map(f64::to_le_bytes).concat();
+                assert_eq!(row.raw_bits.as_deref(), Some(&bytes[..]), "{branch}");
+                let typed = vrf_decode::decode_field(FieldType::VectorDouble, &bytes, 192).unwrap();
+                assert_eq!(
+                    row.value_str(),
+                    typed.into_columns().3.as_deref(),
+                    "{branch}"
+                );
             }
         }
     }
