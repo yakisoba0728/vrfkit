@@ -9,9 +9,16 @@ from effect_links import witness
 from extract_kill_ledger import validate_event_payload
 from inventory_slots import INVENTORY, MULTI, InventoryState
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError
+from wire_bits import WireError, column_records, read_parquet
 
 ROUND_NAME = "EReplayEventGroup::RoundStart"
+EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+          "payload_seconds", "raw_payload"]
+
+
+def event_rows(export):
+    """Read the full event evidence in physical order for round and body joins."""
+    return column_records(read_parquet(export / "events.parquet", columns=EVENTS))
 
 
 class Rounds:

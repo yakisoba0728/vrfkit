@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from ability_bindings import Rounds
+from ability_bindings import Rounds, event_rows
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import Casts, first_heal
@@ -19,7 +19,7 @@ import combat_stream
 import extract_health as health
 import health_calls
 from phase_clocks import Timeline
-from wire_bits import WireError, read_parquet
+from wire_bits import WireError
 
 INPUTS = (*health.INPUTS, "events.parquet")
 SOURCES = (*health.SOURCES, "extract_ability_outcomes.py", "ability_bindings.py", "ability_healing.py",
@@ -31,8 +31,6 @@ OUTPUTS = ("rounds", "phases", "transitions", "repeats", "clocks", "references",
 COUNTS = (*OUTPUTS, "cast_rows", "verified_frames", "controlled_updates", "extra_zero_arrays", "rejected",
           "health_rejected", "bound_heals", "matched_heals", "unmatched_bound_heals", "healing_targets",
           "exact_prefixes", "first_heal_clocks", "sampled_effect_times", "equal_effect_times")
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 
 
 def _read_heals(root, reader):
@@ -107,7 +105,7 @@ class Outcomes:
         change["first_heal"] = onset
 
     def run(self, export, stage):
-        rounds = Rounds(read_parquet(export / "events.parquet", columns=EVENTS).to_pylist())
+        rounds = Rounds(event_rows(export))
         for event in rounds.starts:
             self.emit("rounds", event)
         for name, record in self.stream.records(export):

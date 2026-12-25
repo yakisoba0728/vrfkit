@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import sys
 
-from ability_bindings import Rounds
+from ability_bindings import Rounds, event_rows
 from ability_stream import Stream
 from ability_views import Casts
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
@@ -31,7 +31,7 @@ from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import PendingRows, WireError, read_parquet
+from wire_bits import PendingRows, WireError
 
 INPUTS = (*outcomes.INPUTS, "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -70,7 +70,7 @@ class Report:
         write_line(self.files[name], row)
 
     def _context(self, export, stream, *collect):
-        events = read_parquet(export / "events.parquet", columns=outcomes.EVENTS).to_pylist()
+        events = list(event_rows(export))
         starts = Rounds(events).starts
         for start in starts:
             self.emit("rounds", start)

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import sys
 
-from ability_bindings import Rounds
+from ability_bindings import Rounds, event_rows
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
@@ -29,7 +29,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import PendingRows, WireError, read_parquet
+from wire_bits import PendingRows, WireError
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -156,7 +156,7 @@ class Report:
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = read_parquet(export / "events.parquet", columns=outcomes.EVENTS).to_pylist()
+        events = list(event_rows(export))
         stream = Stream(roster)
         context = Context(stream, Rounds(events))
         for start in context.rounds.starts:

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import sys
 
+from ability_bindings import event_rows
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
 import combat_stream
@@ -24,7 +25,7 @@ import life_snapshots
 from life_stream import Stream
 from resource_respawns import BodySignals
 from temporary_deaths import OLD
-from wire_bits import PendingRows, read_parquet
+from wire_bits import PendingRows
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -35,8 +36,6 @@ SOURCES = (*combat_stream.SOURCES, "extract_lives.py", "life_calls.py", "life_hi
            "resource_history.py", "resource_respawns.py", "team_state.py", "armor_wire.py", "ability_bindings.py",
            "extract_kill_ledger.py", "kill_state.py", "recovered_rpcs.py", "reload_evidence.py",
            "rpc_signatures.py", "state_rpc_signatures.py")
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 OUTPUTS = ("events", "references", "inventory", "reports", "calls", "damage", "episodes", "snapshots")
 COUNTS = (*OUTPUTS, "rejected", "call_rows", "damage_rows", "resets", "reset_writes", "following_movement",
           "yaw_matches", "revivals", "self_revivals", "revival_reports", "revival_ultimates", "revival_kills",
@@ -115,7 +114,7 @@ class Report:
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = life_events.Events(read_parquet(export / "events.parquet", columns=EVENTS).to_pylist())
+        events = life_events.Events(event_rows(export))
         for row in events.records:
             self.emit("events", row)
         stream = Stream(roster)
