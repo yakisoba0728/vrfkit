@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import TOOLS, TempDirTestCase, run_cli
+from support import DEEP_JSON, TOOLS, TempDirTestCase, run_cli
 import extract_checksum_types as gen
 
 #: The one multi-field braced type, in the one-line spelling `render` writes.
@@ -355,7 +355,7 @@ class MalformedEvidenceTests(TempDirTestCase):
             ("duplicate", base + ', "extra": 1, "extra": 2}', "duplicate JSON key"),
             ("NaN", base + ', "extra": NaN}', "nonfinite JSON value"),
             ("overflow", base + ', "extra": 1e309}', "nonfinite JSON value"),
-            ("deep nesting", base + ', "extra": ' + "[" * 100_000 + "]" * 100_000 + "}",
+            ("deep nesting", base + ', "extra": ' + DEEP_JSON + "}",
              "JSON nesting is too deep"),
         )
         for name, text, message in cases:

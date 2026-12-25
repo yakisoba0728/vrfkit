@@ -8,7 +8,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
 import extract_round_rewards as rr
 
 OEPI, MONEY, STATE = rr.OEPI, rr.MONEY_GROUP, rr.PLAYER_STATE_GROUPS[0]
@@ -366,7 +366,7 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         repeated = json.dumps(dict(document, net_field_export_groups=[group, group]))
         group["fields"][0]["handle"] = True
         cases = (
-            ("deep", '{"x": ' + "[" * 2000 + "]" * 2000 + "}"),
+            ("deep", '{"x": ' + DEEP_JSON + "}"),
             ("non-object", "[]"),
             ("non-dict player", '{"players": [1]}'),
             ("non-dict group", '{"net_field_export_groups": [1]}'),

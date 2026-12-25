@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import DEEP_JSON, TempDirTestCase, run_cli
 import minimap
 
 MAP = "/Game/Maps/Test/Test"
@@ -94,7 +94,7 @@ class MinimapTests(TempDirTestCase):
 
     def test_malformed_maps_and_manifest_fail_cleanly(self):
         export, maps = self.write_export()
-        deep = "[" * 10000 + "]" * 10000
+        deep = DEEP_JSON
         for path, key, invalid in (
                 (export / "manifest.json", "level_names_and_times", (None, {}, [None], [MAP], [{"name": 5}])),
                 (maps, "data", (None, {}, [None], [1], [{"mapUrl": MAP}]))):

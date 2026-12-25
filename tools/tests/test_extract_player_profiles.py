@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, replace_column_value, run_cli
+from support import DEEP_JSON, TempDirTestCase, replace_column_value, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row
 import extract_player_profiles as profiles
 
@@ -166,7 +166,7 @@ class PlayerStateTests(ProfileFixture):
                         '"loadout": {"dynamicOptions": Infinity}}]}',
             "overflow": '{"playerLoadouts": [{"subject": "subject-a", '
                         '"loadout": {"dynamicOptions": 1e309}}]}',
-            "deep": "[" * 5000 + "]" * 5000,
+            "deep": DEEP_JSON,
         }
         for name, bad in bad_entries.items():
             with self.subTest(name):

@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, retained_parquet_readers, run_cli
 import compare_rpc_params as guard
 
 
@@ -219,7 +219,7 @@ class MalformedReferenceTests(FileTest):
     def test_unreadable_manifest_falls_back_to_unknown_replay(self):
         ref = write_reference(self.dir, COMMON)
         ours = write_ours(self.dir / "fields.parquet", COMMON)
-        for invalid in ("[" * 10000 + "]" * 10000,
+        for invalid in (DEEP_JSON,
                         '{"source_sha256":null,"source_sha256":"' + LISTED.replay_sha256 + '"}'):
             (self.dir / "manifest.json").write_text(invalid, encoding="utf-8")
             code, out = run(argv=["--reference", str(ref), "--ours", str(ours)])

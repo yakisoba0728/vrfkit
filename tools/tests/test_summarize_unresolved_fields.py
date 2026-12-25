@@ -14,7 +14,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, refused_symlink, run_cli
+from support import DEEP_JSON, TempDirTestCase, refused_symlink, run_cli
 import summarize_unresolved_fields as priority
 
 
@@ -55,7 +55,7 @@ class RawPriorityTests(TempDirTestCase):
             ('{"replay_build":"A","replay_build":"B"}', "duplicate JSON key"),
             ('{"replay_build":"A","bad":NaN}', "nonfinite JSON value"),
             ('{"replay_build":"A","bad":1e309}', "nonfinite JSON value"),
-            ("[" * 10000, "nesting is too deep"),
+            (DEEP_JSON, "nesting is too deep"),
         )
         for raw, reason in cases:
             with self.subTest(raw=raw[:40]):

@@ -182,7 +182,8 @@ class ReferenceInputTests(support.TempDirTestCase):
             ("duplicate key", valid.replace("35.0", '1,"DamageDealt":35.0'), 2),
             *((f"nonfinite {t}", valid.replace("35.0", t), 2)
               for t in ("NaN", "Infinity", "1e309")),
-            ("deep nesting", deep, 2),
+            ("deep nesting in flatten", deep, 2),
+            ("deep nesting in decoder", valid.replace("35.0", support.DEEP_JSON), 2),
             ("undecoded RPC", valid + '\n{"CombatReportComponent":1,"payload":null}', 0),
             ("invalid payload", valid + '\n{"CombatReportComponent":1,"payload":[]}', 2),
         ]

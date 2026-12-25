@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import DEEP_JSON, TempDirTestCase, run_cli
 import validate_metrics_corpus as guard
 
 OK = {"id": "a", "stage": "ok", "elapsed_s": 1.0, "sections": {"combat": "EXACT"}}
@@ -106,7 +106,7 @@ class ReferenceInputTests(TempDirTestCase):
         self.assertIn("invalid reference", result["error"])
 
     def test_deep_nesting_is_an_input_failure(self):
-        result = self._process_reference('{"x": ' + "[" * 100000 + "]" * 100000 + "}")
+        result = self._process_reference('{"x": ' + DEEP_JSON + "}")
         self.assertEqual(result["stage"], "input", result)
         self.assertIn("invalid reference", result["error"])
 

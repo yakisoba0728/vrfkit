@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_unique_ids as unique_ids
 
@@ -178,7 +178,7 @@ class DecodeTests(UniqueIdFixture):
 
     def test_deeply_nested_typed_json_is_malformed_not_fatal(self):
         raw, count = unique_window()
-        document = self.build([row(100, 1, 10, "UniqueId", raw, count, "[" * 2000 + "]" * 2000)])
+        document = self.build([row(100, 1, 10, "UniqueId", raw, count, DEEP_JSON)])
         counts = document["counts"]
         self.assertEqual(counts["typed values matching the decoded value"], 0)
         self.assertEqual(counts["rows with malformed typed JSON"], 1)

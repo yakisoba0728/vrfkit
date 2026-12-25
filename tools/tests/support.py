@@ -22,6 +22,10 @@ CONSOLE_CASES = (
     ("cp949", "café-결과", "caf\\xe9-결과"),
 )
 
+# CPython 3.14 can parse 10,000 levels on a typical stack. Exercise the
+# JSON decoder recursion error without changing the process recursion limit.
+DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
 
 def malformed_manifests(valid):
     """Invalid JSON documents with otherwise valid export metadata."""
@@ -29,7 +33,7 @@ def malformed_manifests(valid):
     yield "syntax", "{not json"
     suffix = json.dumps(valid)[1:]
     for key, value in (("duplicate", '1, "extra": 2'), ("NaN", "NaN"), ("infinite", "Infinity"),
-                       ("overflow", "1e309"), ("depth", "[" * 10000 + "]" * 10000)):
+                       ("overflow", "1e309"), ("depth", DEEP_JSON)):
         yield key, '{"extra": ' + value + (", " if valid else "") + suffix
 
 

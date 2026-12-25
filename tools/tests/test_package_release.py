@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from support import TempDirTestCase, run_cli
+from support import DEEP_JSON, TempDirTestCase, run_cli
 import package_release as release
 
 
@@ -269,7 +269,7 @@ class ReleasePackageTests(TempDirTestCase):
     def test_malformed_or_ambiguous_build_info_is_rejected(self):
         with zipfile.ZipFile(self.create()) as archive:
             original = archive.read("build-info.json")
-        for prefix in (b'{"tag": "wrong",', b'{"extra":' + b"[" * 10000 + b"]" * 10000 + b","):
+        for prefix in (b'{"tag": "wrong",', b'{"extra":' + DEEP_JSON.encode() + b","):
             with self.subTest(prefix=prefix[:12]):
                 self.rewrite(lambda entries: entries.update({"build-info.json": prefix + original[1:]}))
                 with self.assertRaises(ValueError):

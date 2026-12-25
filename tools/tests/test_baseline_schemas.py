@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 
-from support import TempDirTestCase
+from support import DEEP_JSON, TempDirTestCase
 import check_baseline_schemas as schemas
 
 
@@ -278,7 +278,7 @@ class BaselineSchemaTests(TempDirTestCase):
 
     def test_bad_json_is_reported_alongside_other_problems(self):
         root = self.tmp()
-        cases = {"nested": "[" * 10000 + "]" * 10000,
+        cases = {"nested": DEEP_JSON,
                  "duplicate": '{"export":1,"export":2}', "overflow": '{"export":1e999}'}
         limit = sys.get_int_max_str_digits()
         if 0 < limit <= 100000:

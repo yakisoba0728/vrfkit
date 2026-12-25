@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, retained_parquet_readers, run_cli
 import compare_with_csharp as guard
 
 
@@ -287,7 +287,7 @@ class CliTests(TempDirTestCase):
 
     def test_bad_manifest_fails_before_replacing_report(self):
         invalid = [None, b"\xff", b"{", b"\xef\xbb\xbf{}", b'{"a":1,"a":2}', b'{"x":NaN}',
-                   b'{"x":1e309}', b"[" * 10000 + b"]" * 10000, b"[]",
+                   b'{"x":1e309}', DEEP_JSON.encode(), b"[]",
                    b'{"stats":null}', b'{"counts":[]}', b'{"stats":{"packet_count":true}}',
                    b'{"stats":{"bunch_count":0.0}}', b'{"stats":{"packet_count":18446744073709551616}}']
         for groups in (None, {}, 0, [1], [{}], [{"path": None}], [{"path": 3}], [{"path": ""}]):
