@@ -25,8 +25,8 @@ use vrf_container::{
     validate_known_event,
 };
 use vrf_export::{
-    ActorWriter, EventRecord, EventWriter, FieldWriter, MovementWriter, NetGuidWriter,
-    PartialRecord, PartialWriter,
+    ActorsTable, EventRecord, EventsTable, FieldsTable, MovementTable, NetGuidsTable,
+    PartialRecord, PartialsTable,
 };
 
 use crate::error::{CliError, io_at};
@@ -166,11 +166,11 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         Ok(BufWriter::new(file))
     };
 
-    let mut actor_writer = ActorWriter::new(create("actors.parquet")?)?;
+    let mut actors = TableSink::<ActorsTable, _>::open(create, "actors", true)?;
     // A couple of hundred rows, so inline like `actors`: far below a thread's
     // worth of encoding.
-    let mut event_writer = EventWriter::new(create("events.parquet")?)?;
-    let mut partial_writer = PartialWriter::new(create("partials.parquet")?)?;
+    let mut events = TableSink::open(create, "events", true)?;
+    let mut partials = TableSink::open(create, "partials", true)?;
     // A serial run opens the snapshot tables only after the main pass is
     // done and released, so the two passes' encoders and decode state never
     // coexist; a concurrent one needs them up front.
@@ -178,16 +178,8 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         .then(|| checkpoints::CheckpointWriters::new(create, false))
         .transpose()?;
 
-    let mut fields = TableSink::new(
-        "fields",
-        FieldWriter::new(create("fields.parquet")?)?,
-        options.serial,
-    );
-    let mut movement = TableSink::new(
-        "movement",
-        MovementWriter::new(create("movement.parquet")?)?,
-        options.serial,
-    );
+    let mut fields = TableSink::<FieldsTable, _>::open(create, "fields", options.serial)?;
+    let mut movement = TableSink::<MovementTable, _>::open(create, "movement", options.serial)?;
 
     let mut pass = Pass::new(&replay)?;
     let mut totals = RunTotals::default();
@@ -217,18 +209,16 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             &mut progress,
             &mut |chunk| {
                 match chunk {
-                    Chunk::Event(payload) => write_event(payload, &mut event_writer, &mut totals)?,
+                    Chunk::Event(payload) => write_event(payload, &mut events, &mut totals)?,
                     Chunk::ReplayData(frames, unread) => {
                         pass.walk(frames, &mut totals.sink, |buffers| {
                             fields.append(&mut buffers.fields)?;
                             totals.movement_rows += buffers.movement.len() as u64;
                             movement.append(&mut buffers.movement)?;
-                            if !buffers.actors.is_empty() {
-                                actor_writer.push_batch(buffers.actors.drain(..))?;
-                            }
+                            actors.append(&mut buffers.actors)?;
                             if !buffers.partials.is_empty() {
                                 push_partials(
-                                    &mut partial_writer,
+                                    &mut partials,
                                     buffers.partials.drain(..),
                                     &mut totals.partial_rows,
                                     &mut totals.partial_bits,
@@ -279,7 +269,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     // reader, channel state and record buffers.
     pass.finish();
     push_partials(
-        &mut partial_writer,
+        &mut partials,
         pass.buffers.partials.drain(..),
         &mut totals.partial_rows,
         &mut totals.partial_bits,
@@ -291,17 +281,17 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     // so both files are complete and both results are checked.
     fields.finish()?;
     movement.finish()?;
-    actor_writer.finish()?;
-    event_writer.finish()?;
+    actors.finish()?;
+    events.finish()?;
 
     // After the pass: a GUID's outer may be declared in a later chunk
     // than the one that first referenced it.
     let net_guids = sorted_net_guid_entries(&summary.cache);
     totals.net_guid_rows = net_guids.len();
-    let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
-    net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
+    let mut net_guid_table = TableSink::<NetGuidsTable, _>::open(create, "net_guids", true)?;
+    net_guid_table.extend(net_guids.iter().map(net_guid_record))?;
     drop(net_guids);
-    net_guid_writer.finish()?;
+    net_guid_table.finish()?;
     summary.cache.release_guid_lookup_tables();
 
     if let Some(input) = serial_input {
@@ -318,13 +308,13 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     if let Some(cp) = checkpoints.as_mut() {
         error_report.merge_from(&cp.stats.sink.overlay.error_report);
         push_partials(
-            &mut partial_writer,
+            &mut partials,
             cp.partials.drain(..),
             &mut cp.stats.partial_rows,
             &mut cp.stats.partial_bits,
         )?;
     }
-    partial_writer.finish()?;
+    partials.finish()?;
 
     let net_stats = &summary.net;
     totals.export_groups = summary.cache.group_count();
@@ -386,7 +376,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
 /// byte.
 fn write_event<W: Write + Send>(
     payload: &[u8],
-    writer: &mut EventWriter<W>,
+    table: &mut TableSink<EventsTable, W>,
     totals: &mut RunTotals,
 ) -> Result<(), CliError> {
     let event = parse_event_chunk(payload)?;
@@ -425,7 +415,7 @@ fn write_event<W: Write + Send>(
         ),
         None => (None, None, None, None, None),
     };
-    writer.push(EventRecord {
+    table.push(EventRecord {
         id: event.id,
         group: event.group,
         metadata: event.metadata,
@@ -447,20 +437,19 @@ fn write_event<W: Write + Send>(
 /// writer. The checkpoint pass labels its own rows; the rest are the main
 /// pass's.
 fn push_partials<W: Write + Send>(
-    writer: &mut PartialWriter<W>,
+    table: &mut TableSink<PartialsTable, W>,
     records: impl IntoIterator<Item = PartialRecord>,
     rows: &mut u64,
     bits: &mut u64,
 ) -> Result<(), CliError> {
-    writer.push_batch(records.into_iter().map(|mut record| {
+    table.extend(records.into_iter().map(|mut record| {
         *rows += 1;
         *bits += record.bit_count;
         if record.checkpoint_id.is_none() {
             record.source = "main";
         }
         record
-    }))?;
-    Ok(())
+    }))
 }
 
 #[cfg(test)]

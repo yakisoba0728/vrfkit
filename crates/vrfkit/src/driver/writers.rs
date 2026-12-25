@@ -1,9 +1,10 @@
-//! Parquet writers running off the packet loop: inline, encoding `fields` and
-//! `movement` was 37% of an export. Each table is an independent file, so each
-//! runs on its own thread behind a bounded channel (backpressure); one
-//! consumer sees every record once, in stream order, and row groups close on
-//! the same counts, so the bytes are unchanged. `actors`, `net_guids` and
-//! `events` stay inline: under 1% of the write cost.
+//! The driver's table writers. Inline, encoding `fields` and `movement` was
+//! 37% of an export. Each table is an independent file, so those (and
+//! `checkpoint_fields`) run on their own threads behind bounded channels
+//! (backpressure); one consumer sees every record once, in stream order, and
+//! row groups close on the same counts, so the bytes are unchanged. The other
+//! tables are written inline; `actors`, `net_guids` and `events` are under 1%
+//! of the write cost.
 //!
 //! No error is dropped. A failed writer drops its receiver, so the next send
 //! fails and `ship` joins the thread and returns the writer's own error: the
@@ -11,13 +12,14 @@
 //! discards what it joins. A panic is an error, and a writer that failed never
 //! finishes `Ok`.
 
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 use vrf_export::{ExportError, Table, TableWriter};
 
-use crate::error::CliError;
+use crate::error::{CliError, io_at};
 
 /// One message per full Arrow batch. Even packets with many fields are split
 /// at that boundary, so the writer can use the received buffer in place.
@@ -27,10 +29,23 @@ const WRITER_BATCH_ROWS: usize = vrf_export::writer::MAX_BUFFERED_ROWS;
 /// queued batch absorbs brief stalls without piling up multi-MB messages.
 const WRITER_QUEUE_DEPTH: usize = 1;
 
+/// `error` from the writer of `table`, naming its file. It stays
+/// [`CliError::Export`], and an I/O failure keeps its kind.
+fn in_table(table: &str, error: ExportError) -> CliError {
+    let file = format!("{table}.parquet");
+    let file = Path::new(&file);
+    CliError::Export(match error {
+        ExportError::Usage(message) => ExportError::Usage(format!("{}: {message}", file.display())),
+        ExportError::Io(error) => ExportError::Io(io_at(file, error)),
+        other => ExportError::Io(io_at(file, io::Error::other(other))),
+    })
+}
+
 /// Use the same table encoder in both modes. Inline writing needs neither
-/// the worker nor a queue of pending record batches.
+/// the worker nor a queue of pending record batches. Each carries its table's
+/// name, the file name without `.parquet`.
 pub(super) enum TableSink<T: Table, W: Write + Send> {
-    Inline(Box<TableWriter<T, W>>),
+    Inline(&'static str, Box<TableWriter<T, W>>),
     Worker(WriterThread<T::Row>),
 }
 
@@ -42,10 +57,26 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
         W: 'static,
     {
         if serial {
-            Self::Inline(Box::new(writer))
+            Self::Inline(name, Box::new(writer))
         } else {
             Self::Worker(WriterThread::spawn_table(name, writer))
         }
+    }
+
+    /// The table `name` over the file `create` makes for `{name}.parquet`.
+    pub(super) fn open(
+        create: impl FnOnce(&str) -> Result<W, CliError>,
+        name: &'static str,
+        serial: bool,
+    ) -> Result<Self, CliError>
+    where
+        T: 'static,
+        T::Row: Send + 'static,
+        W: 'static,
+    {
+        let file = create(&format!("{name}.parquet"))?;
+        let writer = TableWriter::new(file).map_err(|error| in_table(name, error))?;
+        Ok(Self::new(name, writer, serial))
     }
 
     pub(super) fn append(&mut self, rows: &mut Vec<T::Row>) -> Result<(), CliError>
@@ -56,7 +87,9 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
             return Ok(());
         }
         match self {
-            Self::Inline(writer) => Ok(writer.push_batch(rows.drain(..))?),
+            Self::Inline(name, writer) => writer
+                .push_batch(rows.drain(..))
+                .map_err(|error| in_table(name, error)),
             Self::Worker(worker) => worker.append(rows),
         }
     }
@@ -67,9 +100,18 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
         T::Row: Send + 'static,
     {
         match self {
-            Self::Inline(writer) => Ok(writer.push_batch(rows)?),
+            Self::Inline(name, writer) => writer
+                .push_batch(rows)
+                .map_err(|error| in_table(name, error)),
             Self::Worker(worker) => worker.extend(rows),
         }
+    }
+
+    pub(super) fn push(&mut self, row: T::Row) -> Result<(), CliError>
+    where
+        T::Row: Send + 'static,
+    {
+        self.extend(std::iter::once(row))
     }
 
     pub(super) fn finish(self) -> Result<(), CliError>
@@ -77,7 +119,7 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
         T::Row: Send + 'static,
     {
         match self {
-            Self::Inline(writer) => Ok(writer.finish()?),
+            Self::Inline(name, writer) => writer.finish().map_err(|error| in_table(name, error)),
             Self::Worker(worker) => worker.finish(),
         }
     }
@@ -178,7 +220,7 @@ impl<T: Send + 'static> WriterThread<T> {
         // the module doc).
         self.tx = None;
         let error = match self.handle.take().map(thread::JoinHandle::join) {
-            Some(Ok(Err(e))) => CliError::Export(e),
+            Some(Ok(Err(e))) => in_table(self.table, e),
             Some(Err(_)) => CliError::Usage(format!("{} writer thread panicked", self.table)),
             // Returned `Ok` without draining its channel: nothing more
             // specific to say. (`None` cannot happen while `tx` was `Some`.)
@@ -212,7 +254,7 @@ impl<T: Send + 'static> WriterThread<T> {
         self.batch = Vec::new();
         self.recycled = None;
         match self.handle.take().map(thread::JoinHandle::join) {
-            Some(Ok(result)) => result.map_err(CliError::Export),
+            Some(Ok(result)) => result.map_err(|error| in_table(table, error)),
             Some(Err(_)) => Err(CliError::Usage(format!("{table} writer thread panicked"))),
             // Only a failed `ship` joins early, and that returned above.
             // Never `Ok` regardless: there is no file.
@@ -240,8 +282,10 @@ impl<T> Drop for WriterThread<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
+    use vrf_export::FieldWriter;
 
     #[test]
     fn large_packets_and_derived_rows_are_split_in_order_with_one_partial_tail() {
@@ -295,6 +339,56 @@ mod tests {
         gate.wait();
         dropped.recv_timeout(Duration::from_secs(1)).unwrap();
         dropper.join().unwrap();
+    }
+
+    /// Accepts nothing, like a disk that filled up.
+    struct FullDisk;
+
+    impl Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.write(&[]).map(drop)
+        }
+    }
+
+    /// Which of the fourteen tables failed is the first thing to know.
+    #[test]
+    fn a_writers_own_error_names_its_table() {
+        let failing = |rx: Receiver<Vec<u8>>, _| {
+            for _ in rx {}
+            Err(ExportError::Io(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "disk full",
+            )))
+        };
+        let finished = WriterThread::<u8>::spawn("movement", failing)
+            .finish()
+            .expect_err("the writer failed");
+        let mut writer = WriterThread::<u8>::spawn("fields", |rx, _| {
+            let _ = rx.recv();
+            Err(ExportError::Usage("writer failed".into()))
+        });
+        let appended = append_until_refused(&mut writer);
+        // Inline writing has no thread to name the table after.
+        let inline = |serial| {
+            FieldWriter::new(FullDisk)
+                .map_err(CliError::from)
+                .and_then(|writer| TableSink::new("actors", writer, serial).finish())
+                .expect_err("a full disk cannot finish a table")
+        };
+
+        for (error, table) in [
+            (finished, "movement.parquet"),
+            (appended, "fields.parquet"),
+            (inline(true), "actors.parquet"),
+            (inline(false), "actors.parquet"),
+        ] {
+            assert!(matches!(error, CliError::Export(_)), "{error:?}");
+            assert!(error.to_string().contains(table), "{table}: {error}");
+        }
     }
 
     /// The case only `finish` can catch: a writer that drained its channel and
