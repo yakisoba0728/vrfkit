@@ -811,6 +811,7 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
     assert_eq!(found.items[1].round_number, Some(1));
     assert_eq!(found.items[1].result.as_deref(), Some("defuse"));
     let economy: Vec<_> = [
+        ("TeamEconomy[0].Index", 0),
         ("TeamEconomy[0].LoadoutValue", 4_000),
         ("TeamEconomy[0].AverageLoadoutValue", 800),
     ]
@@ -936,6 +937,7 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
         ("TeamEconomy[0].Index", 0),
         ("TeamEconomy[0].LoadoutValue", 4_000),
         ("TeamEconomy[0].AverageLoadoutValue", 800),
+        ("TeamEconomy[1].Index", 1),
         ("TeamEconomy[1].ReplicationId", 7),
         ("TeamEconomy[1].LoadoutValue", 0),
     ]
@@ -949,7 +951,8 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     assert_eq!(found.items[0].replication_id, None);
     // Zero on the wire is a value; an unsent member is not.
     assert_eq!(found.items[1].loadout_value, Some(0));
-    assert_eq!(found.items[1].index, None);
+    assert_eq!(found.items[1].average_loadout_value, None);
+    assert_eq!(found.items[1].index, Some(1));
     assert_eq!(found.items[1].element, 1);
 
     let owner = Where {

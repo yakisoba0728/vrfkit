@@ -12,10 +12,14 @@
 //! subobject and arrive one after another (rows of other groups between them
 //! are skipped). A frame ends where any of those change, where the prefix
 //! changes, where an unrelated row of the same group appears, where a member
-//! repeats, or after a parent row that follows its child rows (the second
-//! invocation in one packet). Swiftplay's canonical bomb game state group is
-//! matched as `BombGameState`. Array projections cut each frame into its
-//! `Name[i]` elements; unknown nested members create no element.
+//! repeats, or after a parent row that follows its child rows. Swiftplay's
+//! canonical bomb game state group is matched as `BombGameState`. Array
+//! projections cut each frame into its `Name[i]` elements; unknown nested
+//! members create no element.
+//!
+//! A repeated member is the only sign of a second invocation in one packet:
+//! rows carry no invocation ordinal. So a member the first invocation omitted
+//! and the second sends before its first repeated one joins the first.
 //!
 //! # Refusals
 //!
@@ -41,16 +45,16 @@ const DAMAGE_GROUP: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCach
 const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
 
 /// What a projection found: the records read and the frames or elements it
-/// refused. `refused` is printed even when zero by every consumer in this
-/// repository, so a projection that stopped matching cannot pass for a quiet
-/// replay.
+/// refused. Both count only rows that matched: rows whose names or groups no
+/// longer match, or whose array the reader did not expand on this branch, give
+/// no items and no refusals.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Projection<T> {
     pub items: Vec<T>,
     /// Frames or elements that named a member this module reads with another
-    /// value type, repeated an array element, or belonged to an RPC invocation
-    /// the reader could not walk whole, and were dropped whole.
+    /// value type, or belonged to an RPC invocation the reader could not walk
+    /// whole, and were dropped whole.
     pub refused: u64,
 }
 
@@ -433,6 +437,9 @@ pub struct TeamResult {
 pub struct RoundResultEvent {
     pub source: RecordProvenance,
     pub index: usize,
+    /// Not a wire value: the reader derives the `RoundNumber` row from the
+    /// element index, so it equals [`Self::index`] on every element the reader
+    /// emits.
     pub round_number: Option<i64>,
     pub result: Option<String>,
     pub winning_team: Option<String>,
@@ -514,7 +521,10 @@ fn round_result(
 pub struct TeamEconomyEvent {
     pub source: RecordProvenance,
     pub element: usize,
-    /// Often absent from a delta: only the members that changed are sent.
+    /// Not a wire value: the reader derives the `Index` row from the element
+    /// index, so it equals [`Self::element`] on every element the reader emits.
+    /// The other members are often absent from a delta: only what changed is
+    /// sent.
     pub index: Option<i64>,
     pub replication_id: Option<i64>,
     pub loadout_value: Option<i64>,
@@ -569,10 +579,14 @@ pub struct KillEvent {
     pub round_timestamp: Option<f64>,
     pub weapon_theme: Option<String>,
     pub triggered_finisher: Option<bool>,
+    /// An empty list can also mean the reader kept only the raw parent of an
+    /// assist array it could not walk. Consult the array walk counters before
+    /// assuming completeness.
     pub assisting_players: Vec<ActorReference>,
 }
 
-/// The `KillData` elements in `fields`.
+/// The `KillData` elements in `fields`. Empty on 12.10, 12.11 and 13.00,
+/// where the reader has no `KillData` route and keeps the array raw.
 #[must_use]
 pub fn kill_events(fields: &[FieldRecord]) -> Projection<KillEvent> {
     array_events(fields, KILL_DATA_GROUP, "KillData", kill_event)

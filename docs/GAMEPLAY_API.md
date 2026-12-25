@@ -239,16 +239,32 @@ call them, and no row is changed.
 A frame is the run of rows of one canonical group and name prefix that share
 packet, channel, actor and subobject and arrive one after another; it ends
 where any of those changes, where an unrelated row of the same group appears,
-where a member repeats (the second invocation in a packet), or after a parent
-row that follows its child rows. Swiftplay's canonical bomb game state alias is
-read as `BombGameState`, and unknown nested members create no array element.
+where a member repeats, or after a parent row that follows its child rows. A
+repeated member is the only sign of a second invocation in one packet, because
+rows carry no invocation ordinal: a member the first invocation omitted and the
+second sends before its first repeated one joins the first. Swiftplay's
+canonical bomb game state alias is read as `BombGameState`, and unknown nested
+members create no array element.
+
 A member the wire did not send is `None`, never zero. A frame or element that
 carries a member this module reads with the wrong value type is refused whole
-and counted in `refused`: a partly read record would pass as a complete one. A
-reference stays a bare `ActorReference`; none is resolved to a player, no event
-is joined to another and no credit is assigned. `RecordProvenance` names the
-first row each record came from (`time_ms`, packet, channel, actor and the
-subobject GUID).
+and counted in `refused`: a partly read record would pass as a complete one. So
+is a damage call the reader could not walk whole, which it follows with a raw
+row named after the function alone (same packet, channel, actor, subobject and
+handle). `refused` counts only rows that matched. A reference stays a bare
+`ActorReference`; none is resolved to a player, no event is joined to another
+and no credit is assigned. `RecordProvenance` names the first row each record
+came from (`time_ms`, packet, channel, actor and the subobject GUID).
+
+Some values need care:
+
+- `RoundResultEvent.round_number` and `TeamEconomyEvent.index` are not wire
+  values. The reader derives those rows from the element index, so they equal
+  `index` and `element`.
+- `kill_events` is empty on 12.10, 12.11 and 13.00, with `refused` at zero: the
+  reader has no `KillData` route on those builds and keeps the array raw.
+- An empty `DamageEvent.life_changes` or `KillEvent.assisting_players` can also
+  mean the nested array did not decode. Check the array walk counters.
 
 ```rust
 use vrfkit::{ReplayEvent, ReplayReader};
