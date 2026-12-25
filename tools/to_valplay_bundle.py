@@ -2358,6 +2358,7 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
             if not batches:
                 continue
             written, non_finite = _write_movement_window(handle, pa.Table.from_batches(batches), template)
+            del batches
             movement_written += written
             non_finite_rows += non_finite
     movement_collapsed = n_mv - movement_written
