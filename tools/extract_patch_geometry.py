@@ -23,7 +23,7 @@ import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, iter_selected, read_parquet, text_mask
+from wire_bits import PendingTuples, WireError, column_records, iter_selected, read_parquet, text_mask
 
 INPUTS = ground.INPUTS
 PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
@@ -154,10 +154,11 @@ def write(export, stage):
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"
     declared = main_declarations(manifest).get(ground.CLASS_GROUP, {})
     guids = registries(export, False)[0][None]
-    events = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS).to_pylist()
+    events = list(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
     patches = actors(events)
     opened = {r["actor_net_guid"]: r for r in events
               if r["event"] == "open" and r["actor_net_guid"] in patches}
+    del events
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     reasons, bad = Counter(), set()
     with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink, \

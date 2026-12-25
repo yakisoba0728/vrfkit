@@ -23,7 +23,7 @@ import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, INVENTORY, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import PROPERTY_SUFFIX, WireError, iter_selected, read_parquet, text
+from wire_bits import PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -225,7 +225,7 @@ def write(export, stage):
     actors = read_parquet(export / "actors.parquet", columns=[
         "event", "actor_net_guid", "class_path", "time_ms", "packet_id", "spawn_x", "spawn_y", "spawn_z"])
     events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    timeline = Timeline(actors.to_pylist(), events.to_pylist())
+    timeline = Timeline(column_records(actors), column_records(events))
     rows = state_rows(export, groups, clicks["clicks"])
     with closing(rows), (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         evidence = Evidence(rows, declared, build, timeline, out)

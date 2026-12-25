@@ -27,7 +27,7 @@ import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import read_declarations
-from wire_bits import (WireError, iter_selected, load_net_guids, movement_key, read_parquet,
+from wire_bits import (WireError, column_records, iter_selected, load_net_guids, movement_key, read_parquet,
                        require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
@@ -49,7 +49,7 @@ def _events(export, checkpoint):
     source = read_parquet(export / (prefix + "actors.parquet"),
                           columns=[*columns, "actor_net_guid", "channel_index", "class_path", "event",
                                    "packet_id", "time_ms", "spawn_x", "spawn_y", "spawn_z"])
-    for ordinal, row in enumerate(source.to_pylist()):
+    for ordinal, row in enumerate(column_records(source)):
         if row["event"] in ("open", "close"):
             row["position"] = [row.pop("spawn_" + axis) for axis in "xyz"]
             row["actor_row_ordinal"] = ordinal

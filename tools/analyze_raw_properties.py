@@ -39,7 +39,7 @@ import pyarrow.parquet as pq
 
 import corpus_scan
 from atomic_io import load_manifest
-from wire_bits import VALUE_COLUMNS, column_values, present, text_mask, value_masks
+from wire_bits import VALUE_COLUMNS, column_rows, present, text_mask, value_masks
 
 
 CLASS_NET_CACHE_SUFFIX = "_ClassNetCache"
@@ -287,14 +287,13 @@ def analyze_export(
             selected = batch.select(UNNAMED_COLUMNS).filter(pc.and_(unnamed, has_raw))
             if not selected.num_rows:
                 continue
-            columns = [column_values(column) for column in selected.columns]
             widths = inventory.unnamed_widths[build]
             signatures = inventory.signatures
             wrong_length = aligned = zero = checksummed = sentinel = 0
             for (
                 packet_id, channel_index, actor_net_guid, object_net_guid,
                 group_path, handle, checksum, bit_count, raw,
-            ) in zip(*columns, strict=True):
+            ) in column_rows(selected):
                 bit_count = int(bit_count)
                 if len(raw) != (bit_count + 7) // 8:
                     wrong_length += 1
