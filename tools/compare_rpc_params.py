@@ -322,7 +322,9 @@ def compare(cs, rust, rpcs=None):
 def print_records(label, differing):
     total = sum(differing.values())
     print(f"{label}: {total}")
-    for (key, values), n in sorted(differing.items(), key=repr)[:SHOW_RECORDS]:
+    # A frozenset's own repr follows the hash seed.
+    shown = sorted(differing.items(), key=lambda item: (repr(item[0][0]), repr(sorted(item[0][1]))))
+    for (key, values), n in shown[:SHOW_RECORDS]:
         packet, actor, obj, channel, func = key
         print(f"  packet {packet} actor {actor} object {obj} channel {channel} "
               f"{func} {dict(sorted(values))}" + (f" x{n}" if n > 1 else ""))

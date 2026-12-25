@@ -8,6 +8,7 @@ values, another packet, another replay, no manifest) or outlive what it
 describes (STALE fails the run).
 """
 import collections
+import contextlib
 import io
 import json
 import unittest
@@ -361,3 +362,13 @@ class RecordTests(FileTest):
         pq.write_table(data, plain, row_group_size=1)
         self.assertEqual(guard.load_rust_records(plain), expected)
         self.assertEqual(len(expected), 4)
+
+    def test_differing_records_print_in_the_same_order_in_every_run(self):
+        """A frozenset's repr depends on the hash seed."""
+        key = (1, 2, 2, 3, "Func")
+        records = [(key, frozenset({"Alpha": n, "Beta": 9 - n, "Gamma": n}.items())) for n in range(10)]
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            guard.print_records("only", collections.Counter(reversed(records)))
+        self.assertEqual([int(line.split("'Alpha': ")[1][0]) for line in printed.getvalue().splitlines()
+                          if "Alpha" in line], list(range(guard.SHOW_RECORDS))[:10])
