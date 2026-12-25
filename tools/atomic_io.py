@@ -767,8 +767,11 @@ def staged_pair(out: Path, other: Path, *, label="output"):
         yield staged, other_stage
         # The stage names record whether each rename took effect, even if a
         # signal arrives between the system call and its return to Python.
-        staged.stat()
-        other_stage.stat()
+        for source, target in ((staged, out), (other_stage, other)):
+            source.stat()
+            if os.name == "posix":
+                with suppress(FileNotFoundError):  # A new file keeps the umask's mode.
+                    source.chmod(target.stat().st_mode & 0o777)
         backup = first.with_suffix(".previous")
         had_output = path_exists(out)
         discard = had_output

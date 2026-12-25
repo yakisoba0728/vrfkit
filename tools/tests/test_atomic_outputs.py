@@ -200,6 +200,47 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual((backup.read_bytes(), second.read_bytes()), (b"old", b"other"))
         self.assertIn(str(backup), errors.getvalue())
 
+    def test_pair_interrupted_while_rolling_back_keeps_the_backup(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if Path(dst) == second:
+                raise OSError("busy")
+            replace(src, dst)
+
+        with (mock.patch.object(os, "replace", side_effect=fail_second),
+              mock.patch.object(atomic_io, "_roll_back", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        backup, = root.glob("*.previous")
+        self.assertEqual((first.read_bytes(), backup.read_bytes()), (b"new", b"old"))
+
+    def test_a_pair_rewrite_keeps_each_targets_permissions(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        for modes in ((0o600, 0o600), (0o600, None), (0o664, 0o640)):
+            expected = []
+            for path, mode in zip((first, second), modes):
+                path.unlink(missing_ok=True)
+                path.write_bytes(b"old")
+                if mode is not None:
+                    path.chmod(mode)
+                expected.append(permissions(path))
+                if mode is None:
+                    path.unlink()  # A new file gets the umask's bits.
+            with self.subTest(modes=modes):
+                with atomic_io.staged_pair(first, second) as (left, right):
+                    left.write_bytes(b"new")
+                    atomic_io.atomic_write_text(right, "new")
+                self.assertEqual([permissions(first), permissions(second)], expected)
+
     def test_remove_tree_denied_stat_keeps_the_tree(self):
         root = self.tmp()
         victim = root / "victim"
