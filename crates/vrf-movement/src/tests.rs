@@ -1092,3 +1092,50 @@ fn only_a_complete_sentinel_releases_the_move_before_a_missing_terminator() {
         assert_eq!(result.total_moves, u32::from(length >= end));
     }
 }
+
+#[test]
+fn the_first_move_probe_commits_only_a_matching_header() {
+    use crate::MovementError::{Bit, InvalidMagic, MarkerMismatch};
+    use crate::moves::parse_movement_section;
+    use vrf_bitio::BitError;
+
+    let read = |magic, marker, length, position| {
+        let mut bits = BitWriter::new();
+        bits.u8(magic).bits(marker, 3).repeat(true, 25);
+        let bytes = pack(&bits);
+        let mut reader = BitReader::with_bit_len(&bytes, length).unwrap();
+        let mut result = RpcDecodeResult::default();
+        let status = parse_movement_section::<false>(&mut reader, 11, &mut result, &mut |_, _| {
+            panic!("an incomplete header cannot emit a move")
+        });
+        assert_eq!(reader.position(), position);
+        assert_eq!(result.total_moves, 0);
+        status
+    };
+    for length in [11, 36] {
+        assert!(matches!(read(0, 1, length, 8), Err(InvalidMagic(0))));
+        assert!(matches!(
+            read(MOVEMENT_MAGIC, 2, length, 11),
+            Err(MarkerMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        read(MOVEMENT_MAGIC, 0, length, 11).unwrap();
+    }
+    for (length, position, requested) in
+        [(0, 0, 8), (7, 0, 8), (10, 8, 3), (11, 11, 25), (35, 11, 25)]
+    {
+        let Err(Bit(e)) = read(MOVEMENT_MAGIC, 1, length, position) else {
+            panic!("expected EOF at {length} bits");
+        };
+        assert_eq!(
+            e,
+            BitError::Eof {
+                position,
+                length,
+                requested
+            }
+        );
+    }
+}
