@@ -7,7 +7,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, read_parquet, replace_column_value, run_cli
+from support import ExportTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
 from wire_fixtures import FIELD_SCHEMA, BitWriter, conflicting_integer_overlays, field_row
 import extract_input_events as events
 
@@ -211,6 +211,21 @@ class SequenceTests(EventsFixture):
 
 
 class PairingTests(EventsFixture):
+    def test_legacy_probe_reads_a_late_match_and_closes_both_readers(self):
+        pair = call(1000, 1, 256, seq_event(1))
+        unrelated = dict(pair[0], field_name="Other")
+        export = self.write([unrelated], build="++Ares-Core+release-11.06")
+        with retained_parquet_readers() as readers:
+            self.assertEqual(events.build(export)["summary"]["events"], 0)
+            self.assertEqual(len(readers), 1)
+            self.assertTrue(readers[0].closed)
+        table = pa.Table.from_pylist([unrelated, *pair], schema=FIELD_SCHEMA)
+        pq.write_table(table, export / "fields.parquet", row_group_size=1)
+        with retained_parquet_readers() as readers:
+            self.assertEqual(events.build(export)["summary"]["events"], 1)
+            self.assertEqual(len(readers), 2)
+            self.assertTrue(all(reader.closed for reader in readers))
+
     def test_a_player_id_and_its_data_pair_in_either_order(self):
         win = window(41, 1, 0, 3)
         data_first = [data_row(1000, 1, win), pid_row(1000, 1, 258)]
