@@ -22,7 +22,7 @@ use vrf_net::pipeline::{
 use vrf_net::types::{FVector, NetworkGuid};
 
 use super::blobs::{FieldRoute, PlayerField};
-use super::field_names::FieldInfo;
+use super::field_names::FieldPlan;
 use super::intern::push_u32;
 use super::paths::{channel_archetype, retire_channel_archetype, set_channel_archetype};
 use super::rpc::copy_raw_bits;
@@ -116,7 +116,7 @@ impl ExportSink<'_> {
     /// for `handle`, from one schema walk (the checksum feeds the overlay's
     /// last-resort lookup; asking separately would double the hottest loop's
     /// cost). The name is interned.
-    fn resolve_field_info(&mut self, handle: u32) -> FieldInfo {
+    fn resolve_field_info(&mut self, handle: u32) -> FieldPlan {
         let Self {
             cache,
             channel_state,
@@ -137,7 +137,7 @@ impl ExportSink<'_> {
 
 impl FieldSink for ExportSink<'_> {
     fn on_field(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
-        let FieldInfo {
+        let FieldPlan {
             name: field_name,
             checksum: field_checksum,
             route,

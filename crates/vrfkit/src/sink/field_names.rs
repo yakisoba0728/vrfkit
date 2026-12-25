@@ -78,20 +78,8 @@ pub(super) struct GroupNames {
 pub(super) struct FieldPlan {
     /// The pooled name: the declared one, or the overlay handle table's for a
     /// group declared without names.
-    name: Option<Arc<str>>,
-    /// Whether the cache declared the field (name and checksum below are then
-    /// its own).
-    declared: bool,
-    checksum: Option<u32>,
-    route: FieldRoute,
-    /// The overlay's resolution for exactly this name, checksum and handle.
-    overlay: OverlayResolution,
-}
-
-/// What a field row needs from its handle's [`FieldPlan`].
-#[derive(Debug, Clone)]
-pub(super) struct FieldInfo {
     pub(super) name: Option<Arc<str>>,
+    /// Only a declared field has a checksum, including a declared zero.
     pub(super) checksum: Option<u32>,
     pub(super) route: FieldRoute,
     pub(super) overlay: OverlayResolution,
@@ -209,7 +197,6 @@ impl FieldPlan {
         let overlay = resolve_overlay(&TABLE, path, hash, name.as_deref(), handle, checksum);
         Self {
             name,
-            declared: declared.is_some(),
             checksum,
             route,
             overlay,
@@ -221,20 +208,9 @@ impl FieldPlan {
     fn built_from(&self, declared: Option<(&str, u32)>) -> bool {
         match declared {
             Some((name, checksum)) => {
-                self.declared
-                    && self.checksum == Some(checksum)
-                    && self.name.as_deref() == Some(name)
+                self.checksum == Some(checksum) && self.name.as_deref() == Some(name)
             }
-            None => !self.declared,
-        }
-    }
-
-    fn info(&self) -> FieldInfo {
-        FieldInfo {
-            name: self.name.clone(),
-            checksum: self.checksum,
-            route: self.route,
-            overlay: self.overlay,
+            None => self.checksum.is_none(),
         }
     }
 }
@@ -260,17 +236,15 @@ impl GroupNames {
         names: &mut NameInterner,
         handle: u32,
         declared: Option<(&str, u32)>,
-    ) -> FieldInfo {
+    ) -> FieldPlan {
+        let mut build = || FieldPlan::build(&self.path, self.hash, names, handle, declared);
         let Some(slot) = slot(&mut self.plans, handle, self.lookup.slots) else {
-            return FieldPlan::build(&self.path, self.hash, names, handle, declared).info();
+            return build();
         };
-        if let Some(hit) = slot.as_ref().filter(|plan| plan.built_from(declared)) {
-            return hit.info();
-        }
-        let plan = FieldPlan::build(&self.path, self.hash, names, handle, declared);
-        let info = plan.info();
-        *slot = Some(Box::new(plan));
-        info
+        slot.take_if(|plan| !plan.built_from(declared));
+        slot.get_or_insert_with(|| Box::new(build()))
+            .as_ref()
+            .clone()
     }
 
     /// Return a pooled name and decode plan for one RPC parameter.
@@ -455,6 +429,10 @@ mod tests {
         let undeclared = entry.field(&mut interner, 3, None);
         assert_eq!((undeclared.name, undeclared.checksum), (None, None));
         assert_eq!(undeclared.route, FieldRoute::PLAIN);
+
+        let zero = entry.field(&mut interner, 3, Some(("TrackedRewards", 0)));
+        assert_eq!(zero.checksum, Some(0));
+        assert_eq!(entry.field(&mut interner, 3, None).name, None);
     }
 
     /// Every declaration the additive passes own, as (group, handle, name,
@@ -636,7 +614,7 @@ mod tests {
                 for (path, handle, ..) in declarations() {
                     let path = arc(path);
                     let (name, checksum) = live(cache, &path, handle);
-                    let fresh = FieldInfo {
+                    let fresh = FieldPlan {
                         name: Some(Arc::from(name.as_str())),
                         checksum: Some(checksum),
                         route: classify_field_route(&path, Some(&name), Some(checksum)),
