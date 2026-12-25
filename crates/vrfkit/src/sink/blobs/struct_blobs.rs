@@ -44,101 +44,94 @@ impl ExportSink<'_> {
         bit_count: u32,
     ) {
         match kind {
-            StructBlob::RoundResults => {
-                let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_results)
-                else {
-                    return;
-                };
-                self.count_decoded_blob(rows.len());
-                for rr in rows {
-                    let index = rr.round_number;
-                    let role = rr.winning_team_role.map(|r| r.as_str().to_owned());
-                    let outcome = rr.round_result.map(|o| o.as_str().to_owned());
-                    self.emit_blob_members(
-                        name,
-                        index,
-                        [
-                            ("RoundNumber", Some(i64::from(rr.round_number)), None),
-                            ("WinningTeam", None, rr.winning_team),
-                            ("WinningTeamRole", None, role),
-                            ("RoundResult", None, outcome),
-                            ("WinningTeamMode", rr.winning_team_mode.map(i64::from), None),
-                        ],
-                    );
-                    if let Some(teams) = rr.team_results {
-                        self.emit_team_results(name, index, teams);
-                    }
-                }
-            }
-            StructBlob::TeamEconomy => {
-                let Some(rows) =
-                    self.decode_blob(raw, bit_count, structs::decode_team_economy_declared)
-                else {
-                    return;
-                };
-                self.count_decoded_blob(rows.len());
-                for te in rows {
-                    self.emit_blob_members(
-                        name,
-                        te.index,
-                        [
-                            ("Index", Some(i64::from(te.index)), None),
-                            ("ReplicationId", te.replication_id.map(i64::from), None),
-                            ("LoadoutValue", te.loadout_value.map(i64::from), None),
-                            (
-                                "AverageLoadoutValue",
-                                te.average_loadout_value.map(i64::from),
-                                None,
-                            ),
-                        ],
-                    );
-                }
-            }
-            StructBlob::RoundInfos => {
-                let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_infos)
-                else {
-                    return;
-                };
-                self.count_decoded_blob(rows.len());
-                for ri in rows {
-                    self.emit_blob_members(
-                        name,
-                        ri.index,
-                        [
-                            ("RoundNumber", ri.round_number.map(i64::from), None),
-                            (
-                                "StartOfRoundMoney",
-                                ri.start_of_round_money.map(i64::from),
-                                None,
-                            ),
-                            (
-                                "StartOfRoundLoadoutValue",
-                                ri.start_of_round_loadout_value.map(i64::from),
-                                None,
-                            ),
-                            (
-                                "EndOfRoundMoney",
-                                ri.end_of_round_money.map(i64::from),
-                                None,
-                            ),
-                            (
-                                "EndOfRoundLoadoutValue",
-                                ri.end_of_round_loadout_value.map(i64::from),
-                                None,
-                            ),
-                        ],
-                    );
-                }
+            StructBlob::RoundResults => self.emit_round_results(name, raw, bit_count),
+            StructBlob::TeamEconomy => self.emit_team_economy(name, raw, bit_count),
+            StructBlob::RoundInfos => self.emit_round_infos(name, raw, bit_count),
+        }
+    }
+
+    /// Each element's own members, then its sparse `TeamResults`.
+    fn emit_round_results(&mut self, name: &str, raw: &[u8], bit_count: u32) {
+        let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_results) else {
+            return;
+        };
+        for rr in rows {
+            let index = rr.round_number;
+            let role = rr.winning_team_role.map(|r| r.as_str().to_owned());
+            let outcome = rr.round_result.map(|o| o.as_str().to_owned());
+            self.emit_blob_members(
+                name,
+                index,
+                [
+                    ("RoundNumber", Some(i64::from(rr.round_number)), None),
+                    ("WinningTeam", None, rr.winning_team),
+                    ("WinningTeamRole", None, role),
+                    ("RoundResult", None, outcome),
+                    ("WinningTeamMode", rr.winning_team_mode.map(i64::from), None),
+                ],
+            );
+            if let Some(teams) = rr.team_results {
+                self.emit_team_results(&format!("{name}[{index}].TeamResults"), teams);
             }
         }
     }
 
-    /// One decoded blob counts once, however many elements it held; an empty
-    /// one counts nothing.
-    fn count_decoded_blob(&mut self, elements: usize) {
-        if elements != 0 {
-            self.stats.struct_blobs_decoded += 1;
+    fn emit_team_economy(&mut self, name: &str, raw: &[u8], bit_count: u32) {
+        let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_team_economy_declared)
+        else {
+            return;
+        };
+        for te in rows {
+            self.emit_int_members(
+                name,
+                te.index,
+                [
+                    ("Index", Some(i64::from(te.index))),
+                    ("ReplicationId", te.replication_id.map(i64::from)),
+                    ("LoadoutValue", te.loadout_value.map(i64::from)),
+                    (
+                        "AverageLoadoutValue",
+                        te.average_loadout_value.map(i64::from),
+                    ),
+                ],
+            );
         }
+    }
+
+    fn emit_round_infos(&mut self, name: &str, raw: &[u8], bit_count: u32) {
+        let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_infos) else {
+            return;
+        };
+        for ri in rows {
+            self.emit_int_members(
+                name,
+                ri.index,
+                [
+                    ("RoundNumber", ri.round_number.map(i64::from)),
+                    ("StartOfRoundMoney", ri.start_of_round_money.map(i64::from)),
+                    (
+                        "StartOfRoundLoadoutValue",
+                        ri.start_of_round_loadout_value.map(i64::from),
+                    ),
+                    ("EndOfRoundMoney", ri.end_of_round_money.map(i64::from)),
+                    (
+                        "EndOfRoundLoadoutValue",
+                        ri.end_of_round_loadout_value.map(i64::from),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// [`Self::emit_blob_members`] for a struct whose members are all integers.
+    fn emit_int_members<const N: usize>(
+        &mut self,
+        name: &str,
+        index: u32,
+        members: [(&'static str, Option<i64>); N],
+    ) {
+        let members = members.map(|(member, value)| (member, value, None));
+        self.emit_blob_members(name, index, members);
     }
 
     /// One `{name}[{index}].{member}` row per member that carries a value.
@@ -165,35 +158,26 @@ impl ExportSink<'_> {
         }
     }
 
-    /// The nested `TeamResults` of one `RoundResults` element. Only observed
-    /// members are emitted: absent sparse entries have no synthetic zero, and
-    /// the parent's raw_bits stays intact.
-    fn emit_team_results(&mut self, name: &str, index: u32, teams: Vec<structs::TeamRoundResult>) {
+    /// The nested `TeamResults` of one `RoundResults` element, rows named
+    /// `{prefix}[{team index}].{member}`. Only observed members are emitted:
+    /// absent sparse entries have no synthetic zero, and the parent's raw_bits
+    /// stays intact.
+    fn emit_team_results(&mut self, prefix: &str, teams: Vec<structs::TeamRoundResult>) {
         for team in teams {
-            let ti = team.index;
-            let row = |member: &'static str| {
-                move |out: &mut String| {
-                    out.push_str(name);
-                    out.push('[');
-                    push_u32(out, index);
-                    out.push_str("].TeamResults[");
-                    push_u32(out, ti);
-                    out.push_str("].");
-                    out.push_str(member);
-                }
-            };
-            if let Some(value) = team.team_name {
-                self.emit_struct_sub_field(row("TeamName"), None, Some(value));
-            }
-            if let Some(value) = team.team_number {
-                self.emit_struct_sub_field(row("TeamNumber"), Some(i64::from(value)), None);
-            }
-            if let Some(value) = team.team_role {
-                self.emit_struct_sub_field(row("TeamRole"), None, Some(value.as_str().to_owned()));
-            }
-            if let Some(value) = team.team_outcome {
-                self.emit_struct_sub_field(row("TeamOutcome"), Some(i64::from(value)), None);
-            }
+            self.emit_blob_members(
+                prefix,
+                team.index,
+                [
+                    ("TeamName", None, team.team_name),
+                    ("TeamNumber", team.team_number.map(i64::from), None),
+                    (
+                        "TeamRole",
+                        None,
+                        team.team_role.map(|r| r.as_str().to_owned()),
+                    ),
+                    ("TeamOutcome", team.team_outcome.map(i64::from), None),
+                ],
+            );
         }
     }
 
@@ -207,8 +191,10 @@ impl ExportSink<'_> {
     }
 
     /// Run one struct-blob decoder over the blob's declared bit length and
-    /// the group's declared names. Every failure, the reader's included, is
-    /// recorded here, so the wording cannot drift between the decoders.
+    /// the group's declared names. A decoded blob counts once, however many
+    /// elements it held, and an empty one counts nothing. Every failure, the
+    /// reader's included, is recorded here, so the wording cannot drift
+    /// between the decoders.
     fn decode_blob<T>(
         &mut self,
         raw: &[u8],
@@ -224,7 +210,12 @@ impl ExportSink<'_> {
         let group = self.cache.get_group_by_path(&self.current_group_path);
         let result = decode(&mut reader, &declared_names(group));
         match result {
-            Ok(results) => Some(results),
+            Ok(results) => {
+                if !results.is_empty() {
+                    self.stats.struct_blobs_decoded += 1;
+                }
+                Some(results)
+            }
             Err(err) => {
                 self.record_blob_failure(&err);
                 None
