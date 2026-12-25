@@ -756,7 +756,7 @@ fn report(
             if !found.contains(name.as_str()) {
                 let _ = writeln!(
                     err,
-                    "  not found: {name} (no {} export has this instance name)",
+                    "  not found: {name} (no {} export that was read has this instance name)",
                     args.kind
                         .as_deref()
                         .unwrap_or("gen_variable or cdo_subobject")
