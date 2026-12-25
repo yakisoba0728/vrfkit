@@ -45,6 +45,7 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass, field
+from itertools import compress, repeat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -52,6 +53,7 @@ import overlay_mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
                        strict_json_loads)
 import export_scan
+from check_entry_survival import unfinished_exports
 
 REPO = Path(__file__).resolve().parents[1]
 DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
@@ -560,11 +562,13 @@ class Checker:
         tails = self._encoded.get(key)
         if tails is None:
             suffixes = [(i, struct.pack("<I", i)) for i in indices]
-            tails = []
+            found, encoded = [], []
             for spelling in spellings:
                 body = spelling.lower().encode("utf-32-le")
-                tails.extend((spelling, i, body + suffix) for i, suffix in suffixes)
-            self._encoded[key] = tails
+                for i, suffix in suffixes:
+                    found.append((spelling, i))
+                    encoded.append(body + suffix)
+            tails = self._encoded[key] = (found, encoded)
         return tails
 
     def _find(self, checksum, spellings, indices, states):
@@ -572,13 +576,13 @@ class Checker:
         state is the CRC after the name under one labelled seed."""
         if not states:
             return []
-        tails = self._tails(spellings, indices)
+        found, encoded = self._tails(spellings, indices)
         hits = []
-        for label, state in states:
-            for spelling, index, tail in tails:
-                self.trials += 1
-                if zlib.crc32(tail, state) == checksum:
-                    hits.append(Hit(spelling, label, index))
+        matches = checksum.__eq__
+        for label, state in states:  # C-level loop: millions of trials
+            self.trials += len(encoded)
+            hits.extend(Hit(spelling, label, index) for spelling, index in compress(
+                found, map(matches, map(zlib.crc32, encoded, repeat(state)))))
         return hits
 
     def classify(self, field_type: str, name: str, checksum: int) -> Verdict:
@@ -1386,6 +1390,10 @@ def main(argv=None) -> int:
                              declared_checksums(ids))
     print_report(report, table_counts, table_bad, checker, declared_counts, skipped, len(ids),
                  siblings, outcome, args.expected)
+    unfinished = unfinished_exports(args.corpus) if args.corpus is not None else []
+    print(f"unfinished (tables without manifest.json): {len(unfinished)}")
+    for directory in unfinished:
+        console(f"  {directory}")
 
     orphans = declared_counts["checkpoint declarations without a group"]
     tested = report.by_verdict["match"] + len(report.mismatches)

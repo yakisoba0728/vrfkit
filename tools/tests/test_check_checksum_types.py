@@ -974,6 +974,18 @@ class MainTests(TempDirTestCase):
         self.assertEqual((declared, orphans), (3, 2))
         self.assertEqual(unique, [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX)])
 
+    def test_unfinished_corpus_children_are_counted_and_listed(self):
+        write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+        code, out, err = run_main("--corpus", str(self.root))
+        self.assertIn("unfinished (tables without manifest.json): 0", out, err)
+        (self.root / "interrupted").mkdir()
+        (self.root / "interrupted" / "fields.parquet").write_bytes(b"")
+        (self.root / "empty").mkdir()
+        code, out, err = run_main("--corpus", str(self.root))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("unfinished (tables without manifest.json): 1", out)
+        self.assertIn("interrupted", out)
+
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         out_json = self.root / "report.json"
