@@ -166,12 +166,14 @@ class AtomicOutputTests(TempDirTestCase):
                 raise OSError("busy")
             replace(src, dst)
 
-        with (denied_stat(first),
-              mock.patch.object(os, "replace", side_effect=fail_second),
-              self.assertRaises(OSError)):
+        with (contextlib.ExitStack() as stack,
+              mock.patch.object(os, "replace", side_effect=fail_second) as rename,
+              self.assertRaises(PermissionError)):
             with atomic_io.staged_pair(first, second) as (left, right):
                 left.write_bytes(b"new")
                 right.write_bytes(b"changed")
+                stack.enter_context(denied_stat(first))
+        rename.assert_not_called()
         self.assertEqual((first.read_bytes(), second.read_bytes()), (b"old", b"other"))
 
     def test_pair_preserves_the_backup_when_the_second_rename_is_uncertain(self):
@@ -221,31 +223,25 @@ class AtomicOutputTests(TempDirTestCase):
             self.assertTrue(victim.is_dir())
 
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
-        root = self.tmp()
-        saved = root / "saved"
-        saved.write_bytes(b"previous")
-        alias = root / "missing" / ".." / saved.name
-        # Simulate the unresolved POSIX lookup even when Windows normalizes
-        # the path before the OS sees it.
-        exists = Path.exists
-        with mock.patch.object(Path, "exists", lambda p: p != alias and exists(p)), \
-                self.assertRaises(FileExistsError):
-            atomic_io.atomic_write_text(alias, "new")
-        self.assertEqual(saved.read_bytes(), b"previous")
-        self.assertFalse((root / "missing").exists())
-
-    def test_creating_a_missing_parent_cannot_replace_a_denied_stat_target(self):
-        root = self.tmp()
-        saved = root / "saved"
-        saved.write_bytes(b"previous")
-        alias = root / "missing" / ".." / saved.name
-        with denied_stat(saved):
-            exists = Path.exists
-            with mock.patch.object(Path, "exists", lambda p: p != alias and exists(p)), \
-                    self.assertRaises(OSError):
-                atomic_io.atomic_write_text(alias, "new")
-        self.assertEqual(saved.read_bytes(), b"previous")
-        self.assertFalse((root / "missing").exists())
+        for error in (FileExistsError, PermissionError):
+            with self.subTest(error=error.__name__):
+                root = self.tmp()
+                saved = root / "saved"
+                saved.write_bytes(b"previous")
+                alias = root / "missing" / ".." / saved.name
+                with contextlib.ExitStack() as stack:
+                    if error is PermissionError:
+                        stack.enter_context(denied_lstat(saved))
+                        stack.enter_context(denied_stat(saved))
+                    # Simulate the unresolved POSIX lookup even when Windows
+                    # normalizes the path before the OS sees it.
+                    exists = Path.exists
+                    stack.enter_context(mock.patch.object(
+                        Path, "exists", lambda p: p != alias and exists(p)))
+                    with self.assertRaises(error):
+                        atomic_io.atomic_write_text(alias, "new")
+                self.assertEqual(saved.read_bytes(), b"previous")
+                self.assertFalse((root / "missing").exists())
 
     def test_a_valid_long_filename_leaves_room_for_the_temporary_file(self):
         # 252 UTF-8 bytes, but only 84 characters on Windows.
