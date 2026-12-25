@@ -607,9 +607,11 @@ impl ReplicationReader {
                     .get_or_insert_default(ch_index)
                     .discard_partial(stage.stats);
             }
-            if header.b_partial_initial && header.b_open && !result.should_process {
+            if header.b_partial_initial && header.b_open {
                 let slot = stage.channels.get_or_insert_default(ch_index);
-                if !accumulator.is_pending(ch_index) {
+                // An initial can also be final. Even then the assembled
+                // payload can fail before it opens its actor.
+                if !result.should_process && !accumulator.is_pending(ch_index) {
                     slot.fail_reopen(stage.stats);
                 } else if let Some(actor) = &mut slot.actor {
                     actor.pending_reopen = true;
@@ -685,6 +687,7 @@ impl ReplicationReader {
                     let assembled = RawBunchHeader {
                         payload_bit_count: total_bits as i32,
                         b_partial_final: true,
+                        is_partial_completed: true,
                         b_close: header.b_close,
                         b_dormant: header.b_dormant,
                         close_reason: header.close_reason,
@@ -773,7 +776,13 @@ impl ReplicationReader {
             return;
         }
         if let Some(slot) = stage.channels.get_mut(header.ch_index) {
-            slot.fail_reopen(stage.stats);
+            if header.is_partial_completed {
+                // A complete open may have replaced the actor since the
+                // initial fragment. It no longer belongs to this failure.
+                slot.discard_partial(stage.stats);
+            } else {
+                slot.fail_reopen(stage.stats);
+            }
         }
     }
 
@@ -1621,6 +1630,56 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_assembled_open_only_retires_the_actor_live_at_its_start() {
+        // Unreliable fragments in one packet can complete across a reliable
+        // open. Actor 4's dynamic open has a GUID but no spawn data.
+        for replace in [false, true] {
+            let mut bits = Vec::new();
+            let initial = BunchSpec {
+                ch_index: 2,
+                unreliable: true,
+                b_open: true,
+                b_partial: true,
+                b_partial_initial: true,
+                ..Default::default()
+            };
+            write_bunch(&mut bits, &initial, &guid(4));
+            if replace {
+                let open = BunchSpec {
+                    ch_index: 2,
+                    b_open: true,
+                    ..Default::default()
+                };
+                write_bunch(&mut bits, &open, &static_actor(7));
+            }
+            let last = BunchSpec {
+                b_open: false,
+                b_partial_initial: false,
+                b_partial_final: true,
+                ..initial
+            };
+            write_bunch(&mut bits, &last, &[]);
+            let (reader, sink) =
+                run_packets(&[open_on_two(3), build_packet(&bits), later_block_on_two()]);
+            let stats = reader.stats();
+            assert_eq!(stats.partial_completed, 1);
+            assert_eq!(stats.partial_errors, 0);
+            assert_eq!(stats.bunch_header_failures, 1);
+            assert_eq!(stats.actor_opens_missing_spawn, 1);
+            if replace {
+                assert_eq!(stats.failed_reopens_while_open, 0);
+                assert_eq!(stats.channel_reopens_while_open, 1);
+                assert_eq!(stats.bunches_on_unopened_channel, 0);
+                assert_eq!(stats.unopened_channel_bits, 0);
+                assert_eq!(sink.content_blocks.len(), 3);
+                assert_eq!(sink.content_blocks[2].outer_net_guid, NetworkGuid(7));
+            } else {
+                assert_actor_three_retired(&reader, &sink);
+            }
+        }
+    }
+
+    #[test]
     fn an_unfinished_partial_reopen_retires_only_at_end_of_stream() {
         let (mut reader, mut sink) =
             run_packets(&[open_on_two(3), partial_packet(true, true, false, &guid(5))]);
@@ -1644,8 +1703,12 @@ mod tests {
     /// The open itself fails: dynamic actor 4 stops before its spawn block.
     #[test]
     fn a_failed_reopen_does_not_leave_the_previous_actor_live() {
-        let reader = probe(build_open_bunch_packet(2, &guid(4)));
-        assert_eq!(reader.stats().bunch_header_failures, 1);
+        for reopen in [
+            build_open_bunch_packet(2, &guid(4)),
+            partial_packet(true, true, true, &guid(4)),
+        ] {
+            assert_eq!(probe(reopen).stats().bunch_header_failures, 1);
+        }
     }
 
     #[test]
@@ -1763,17 +1826,19 @@ mod tests {
     /// header stages at all.
     #[test]
     fn an_open_refused_at_the_channel_limit_retires_the_live_actor() {
-        let (mut reader, mut sink) = run_packets(&[open_on_two(3)]);
-        // No room for reliable-sequence state refuses the reopen while the
-        // pipeline still holds actor 3; restored for the later bunch.
-        reader.packet_reader = RawPacketReader::with_max_channels(0);
-        reader.process_packet(&open_on_two(3), 1, &mut sink);
-        reader.packet_reader = RawPacketReader::new();
-        reader.process_packet(&later_block_on_two(), 2, &mut sink);
+        for reopen in [open_on_two(3), partial_packet(true, true, true, &guid(5))] {
+            let (mut reader, mut sink) = run_packets(&[open_on_two(3)]);
+            // No room for reliable-sequence state refuses the reopen while the
+            // pipeline still holds actor 3; restored for the later bunch.
+            reader.packet_reader = RawPacketReader::with_max_channels(0);
+            reader.process_packet(&reopen, 1, &mut sink);
+            reader.packet_reader = RawPacketReader::new();
+            reader.process_packet(&later_block_on_two(), 2, &mut sink);
 
-        assert_eq!(reader.stats().channel_state_limit_failures, 1);
-        assert_eq!(reader.stats().bunch_header_failures, 1, "abandoned");
-        assert_actor_three_retired(&reader, &sink);
+            assert_eq!(reader.stats().channel_state_limit_failures, 1);
+            assert_eq!(reader.stats().bunch_header_failures, 1, "abandoned");
+            assert_actor_three_retired(&reader, &sink);
+        }
     }
 
     /// The refusal arm retires before it closes: a refused open+close bunch

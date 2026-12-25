@@ -239,10 +239,11 @@ Inspect the separate evidence:
   `diagnostics_dropped` counts every omitted event. Packet and bunch
   indices remain local to each pass, so keep each checkpoint's summary
   for identity.
-  A rejected or unfinished partial open retires the actor it would have
-  displaced and increments `failed_reopens_while_open` if that actor is still
-  live. A later successful open on the same channel survives the discard.
-  The reader preserves the rejected payload and emits no synthetic close.
+  A failed or unfinished partial open retires only the actor that was live
+  when its initial fragment arrived. If that actor is still live, the reader
+  increments `failed_reopens_while_open` without emitting a synthetic close.
+  A newer actor on the channel survives even if the older open reassembles
+  and then fails to decode. Rejected fragments retain their raw payloads.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up
