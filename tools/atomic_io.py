@@ -50,6 +50,25 @@ def is_dir(path: Path) -> bool:
     return stat.S_ISDIR(_path_mode(path))
 
 
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def path_lexists(path: Path) -> bool:
+    """Count dangling links as existing entries and propagate lookup failures."""
+    return _lstat(path) is not None
+
+
+def is_link(path: Path) -> bool:
+    """Check the leaf without following a symlink or Windows junction."""
+    info = _lstat(path)
+    return info is not None and (stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT))
+
+
 def _junction(entry: os.DirEntry) -> bool:
     if os.name != "nt":
         return False
@@ -121,7 +140,7 @@ def refuse_input_path(out: Path, protected) -> None:
     input needs no check: the atomic writers replace the name, not the file."""
     target = out.resolve()
     if ((target.suffix.lower() == ".py" and target.parent == Path(__file__).resolve().parent
-         and target.is_file()) or any(target == path.resolve() for path in protected)):
+         and is_file(target)) or any(target == path.resolve() for path in protected)):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -239,8 +258,10 @@ def require_descendant(path: Path, root: Path, *, allow_root: bool = False) -> P
 
 def remove_tree(path: Path, root: Path) -> None:
     """Remove a directory only after resolving and checking containment."""
+    if is_link(path):
+        raise ValueError(f"refusing to remove a linked directory: {path}")
     resolved = require_descendant(path, root)
-    if resolved.exists():
+    if path_exists(resolved):
         shutil.rmtree(resolved)
 
 
@@ -485,7 +506,7 @@ def report_hashes(stage: Path, sources) -> dict:
     their caller.
     """
     return {
-        "output_sha256": {p.name: sha256_file(p) for p in stage.glob("*.ndjson")},
+        "output_sha256": {p.name: sha256_file(p) for p in stage.iterdir() if p.match("*.ndjson")},
         "source_sha256": {name: sha256_file(Path(__file__).with_name(name)) for name in sources},
     }
 
@@ -544,7 +565,7 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
     export_dir, out_dir = export_dir.resolve(), output_entry(out_dir)
     if out_dir == export_dir or out_dir.is_relative_to(export_dir):
         raise ValueError("output must be outside the source export")
-    if os.path.lexists(out_dir):
+    if path_lexists(out_dir):
         raise ValueError("output directory already exists")
     before = {name: sha256_file(export_dir / name) for name in inputs}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -558,7 +579,7 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
         (stage / "receipt.json").write_text(document + "\n", encoding="utf-8", newline="\n")
         # POSIX rename would silently replace an empty directory created
         # during the scan. Check again as close to publication as possible.
-        if os.path.lexists(out_dir):
+        if path_lexists(out_dir):
             raise ValueError("output directory already exists")
         os.rename(stage, out_dir)
         return receipt
@@ -569,7 +590,7 @@ def atomic_write_file(path: Path, write) -> None:
     handle -- `atomic_write_text` for writers such as pq.write_table."""
     if ".." in path.parts and not path.exists():
         entry = output_entry(path)
-        if entry.exists() or entry.is_symlink():
+        if path_lexists(entry):
             raise FileExistsError(f"creating the parent would expose an existing output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     parent = path.parent.resolve()
@@ -617,7 +638,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
     if out.is_relative_to(other) or other.is_relative_to(out):
         raise ValueError("paired outputs must be separate files")
     for path in (out, other):
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if is_link(path) or (path_exists(path) and not is_file(path)):
             raise ValueError(f"output must be a regular file: {path}")
     out.parent.mkdir(parents=True, exist_ok=True)
     other.parent.mkdir(parents=True, exist_ok=True)
@@ -629,7 +650,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
         staged.stat()
         other_stage.stat()
         backup = first.with_suffix(".previous")
-        had_output = out.exists()
+        had_output = path_exists(out)
         discard = had_output
         try:
             if had_output:
@@ -641,7 +662,14 @@ def staged_pair(out: Path, other: Path, *, label="output"):
             os.replace(staged, out)
             os.replace(other_stage, other)
         except BaseException:
-            if not staged.exists() and other_stage.exists():
+            try:
+                restore = not path_exists(staged) and path_exists(other_stage)
+            except OSError as exc:
+                # An uncertain rename outcome must not discard a recovery copy.
+                discard = restore = False
+                recovery = f" Check {backup} for the previous file." if had_output else ""
+                best_effort_stderr(f"FAILED: cannot verify {label} publication: {exc}.{recovery}")
+            if restore:
                 # Only the first rename completed. Keep its backup outside
                 # the staging directory if the restore also fails.
                 discard = False

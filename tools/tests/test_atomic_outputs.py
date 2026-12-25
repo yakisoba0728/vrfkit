@@ -16,8 +16,9 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import (CONSOLE_CASES, TOOLS, TempDirTestCase, link_denied, linked_output,
-                     read_parquet, refused_symlink, run_cli)
+from support import (CONSOLE_CASES, TOOLS, TempDirTestCase, denied_listing, denied_lstat,
+                     denied_stat, link_denied, linked_output, read_parquet, refused_symlink,
+                     run_cli)
 from test_check_export_baseline import AGREEING_COUNTERS, manifest_quality
 from test_check_metrics_baseline import RAW_METRICS
 import atomic_io
@@ -153,6 +154,72 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual({p: p.read_bytes() for p in root.iterdir()},
                          {first: b"old", second: b"other"})
 
+    def test_pair_keeps_previous_first_output_when_its_stat_is_denied(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if Path(dst) == second:
+                raise OSError("busy")
+            replace(src, dst)
+
+        with (denied_stat(first),
+              mock.patch.object(os, "replace", side_effect=fail_second),
+              self.assertRaises(OSError)):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"old", b"other"))
+
+    def test_pair_preserves_the_backup_when_the_second_rename_is_uncertain(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        replace = os.replace
+        errors = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            def fail_second(src, dst):
+                if Path(dst) == second:
+                    stack.enter_context(denied_stat(Path(src)))
+                    raise OSError("busy")
+                replace(src, dst)
+
+            with (mock.patch.object(os, "replace", side_effect=fail_second),
+                  contextlib.redirect_stderr(errors), self.assertRaisesRegex(OSError, "busy")):
+                with atomic_io.staged_pair(first, second) as (left, right):
+                    left.write_bytes(b"new")
+                    right.write_bytes(b"changed")
+        backup, = root.glob("*.previous")
+        self.assertEqual((backup.read_bytes(), second.read_bytes()), (b"old", b"other"))
+        self.assertIn(str(backup), errors.getvalue())
+
+    def test_remove_tree_denied_stat_keeps_the_tree(self):
+        root = self.tmp()
+        victim = root / "victim"
+        victim.mkdir()
+        kept = victim / "kept"
+        kept.write_bytes(b"keep")
+        with denied_stat(victim), self.assertRaises((ValueError, OSError)):
+            atomic_io.remove_tree(victim, root)
+        self.assertEqual(kept.read_bytes(), b"keep")
+
+    def test_remove_tree_refuses_symlink_and_keeps_the_target(self):
+        root = self.tmp()
+        victim = root / "victim"
+        victim.mkdir()
+        kept = victim / "kept"
+        kept.write_bytes(b"keep")
+        link = root / "link"
+        with refused_symlink(link, victim, "lstat", directory=True):
+            with self.assertRaises((ValueError, OSError)):
+                atomic_io.remove_tree(link, root)
+            self.assertEqual(kept.read_bytes(), b"keep")
+            self.assertTrue(victim.is_dir())
+
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         root = self.tmp()
         saved = root / "saved"
@@ -164,6 +231,19 @@ class AtomicOutputTests(TempDirTestCase):
         with mock.patch.object(Path, "exists", lambda p: p != alias and exists(p)), \
                 self.assertRaises(FileExistsError):
             atomic_io.atomic_write_text(alias, "new")
+        self.assertEqual(saved.read_bytes(), b"previous")
+        self.assertFalse((root / "missing").exists())
+
+    def test_creating_a_missing_parent_cannot_replace_a_denied_stat_target(self):
+        root = self.tmp()
+        saved = root / "saved"
+        saved.write_bytes(b"previous")
+        alias = root / "missing" / ".." / saved.name
+        with denied_stat(saved):
+            exists = Path.exists
+            with mock.patch.object(Path, "exists", lambda p: p != alias and exists(p)), \
+                    self.assertRaises(OSError):
+                atomic_io.atomic_write_text(alias, "new")
         self.assertEqual(saved.read_bytes(), b"previous")
         self.assertFalse((root / "missing").exists())
 
@@ -420,6 +500,11 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertIn("FAILED: output aliases an input or implementation file", err)
         self.assertEqual(written, [], "the document must not be written")
 
+    def test_refuse_input_path_guards_atomic_io_when_stat_is_denied(self):
+        source = Path(atomic_io.__file__).resolve()
+        with denied_stat(source), self.assertRaises((ValueError, OSError)):
+            atomic_io.refuse_input_path(source, ())
+
     def test_the_parquet_cli_will_not_overwrite_atomic_io_or_its_caller(self):
         export = self.tmp()
         built = []
@@ -532,10 +617,28 @@ class ReportTests(TempDirTestCase):
         source = root / "source"
         source.mkdir()
         out = root / "out"
-        with refused_symlink(out, root / "absent", "lexists", directory=True):
+        with refused_symlink(out, root / "absent", "lstat", directory=True):
             with self.assertRaisesRegex(ValueError, "already exists"):
                 atomic_io.staged_output(source, out, (), lambda _: {}, prefix=".test-")
             self.assertFalse((root / "absent").exists())
+
+    def test_denied_lstat_never_counts_as_absent_output(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                root = self.tmp()
+                source = root / "source"
+                source.mkdir()
+                out = root / "out"
+                if existing:
+                    out.mkdir()
+                write = mock.Mock(return_value={})
+                with denied_lstat(out), self.assertRaises(PermissionError):
+                    atomic_io.staged_output(source, out, (), write, prefix=".test-")
+                write.assert_not_called()
+                self.assertEqual(out.exists(), existing)
+                if existing:
+                    self.assertEqual(list(out.iterdir()), [])
+                self.assertFalse(list(root.glob(".test-*")))
 
     def test_stage_cleanup_failure_preserves_the_writer_error_and_hides_the_stage_path(self):
         root = self.tmp()
@@ -593,6 +696,12 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(hashes["source_sha256"], {
             "atomic_io.py": atomic_io.sha256_file(Path(atomic_io.__file__))
         })
+
+    def test_report_hashes_refuses_to_list_the_stage(self):
+        stage = self.tmp()
+        (stage / "main.ndjson").write_bytes(b"{}\n")
+        with denied_listing(stage), self.assertRaises(PermissionError):
+            atomic_io.report_hashes(stage, ["atomic_io.py"])
 
     def test_an_open_error_closes_every_earlier_stream(self):
         stage = self.tmp()

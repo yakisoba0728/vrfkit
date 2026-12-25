@@ -59,6 +59,21 @@ def denied_stat(target):
 
 
 @contextlib.contextmanager
+def denied_lstat(target):
+    """Refuse the entry check used by lexists, including a dangling link."""
+    def deny(lookup):
+        def check(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
+                raise PermissionError(errno.EACCES, "Permission denied", str(target))
+            return lookup(path, *args, **kwargs)
+        return check
+
+    with (mock.patch.object(os, "lstat", deny(os.lstat)),
+          mock.patch.object(Path, "lstat", deny(Path.lstat))):
+        yield
+
+
+@contextlib.contextmanager
 def denied_listing(target):
     """Allow direct access to known children but refuse to list this directory."""
     def deny(listing):
@@ -130,9 +145,6 @@ def refused_symlink(link, target, mode, *, directory=False):
         resolve = Path.resolve
         patch = mock.patch.object(Path, "resolve",
                                   lambda p, *a, **kw: resolve(target if p == link else p, *a, **kw))
-    elif mode == "lexists":
-        lexists = os.path.lexists
-        patch = mock.patch.object(os.path, "lexists", lambda p: Path(p) == link or lexists(p))
     elif mode == "lstat":
         lstat = Path.lstat
         info = mock.Mock(st_mode=stat.S_IFLNK | 0o777, st_reparse_tag=0)
