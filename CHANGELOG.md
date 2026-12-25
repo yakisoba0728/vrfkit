@@ -2,48 +2,159 @@
 
 ## [Unreleased]
 
-Additive typing, two array routes, one component remap, typed Rust projections,
-and four streaming Python extractors; no `vrfkit` CLI or Parquet column change.
-Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090).
+Everything merged after 0.9.0 (#101-#109): more typed fields and array routes,
+readers for the RPC windows an export preserves raw, a large set of Python
+evidence tools, and two whole-codebase correctness and performance passes.
+No Parquet column, `vrfkit` command or flag was added or removed. Re-export to
+pick up the new values: they add child rows and fill cells that were null.
+Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
+[PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#whole-codebase-passes-107-109).
+
+### Typed output
 
 - Type `PersonalizationComponent.SelectedV2[].{A,B,C,D}` (`Int32`),
   `Bomb_CombatReportComponent_C.HUDConfig` (`ObjectNetGuid`) and the Cypher cage
   projectiles' `ReplicatedMovement` (`Projectile_Gumshoe_4_CageTrap_C`,
-  `Projectile_Gumshoe_Q_CageTrap_C`).
-- Add the `SoundTheAlarm.SpottedCharactersOnDeath` and nested
-  `AbilityCastsThisRound[].EffectLocations` array routes (`spotted characters` and
-  `effect locations` in the `Route children:` line, `EffectLocations trailers:`
-  and the `ability_effect_locations_empty_trailers` manifest key), and admit
-  `Clay_PC_C.FocusProjectiles` on ten more builds (13 builds total).
-- Remap `FizzleTimerStateMachine` to `EquippableStateMachineComponent`.
-  `MapTargetingState` stays unmapped (the Blueprint and native classes share
-  its name).
-- `vrf_container::validate_known_event` is the one Event validator behind the
-  export writer (`Layout`) and `vrfkit::gameplay::native_event` (`Strict`).
-  `vrfkit::gameplay` gains `damage_events`, `round_result_events`,
-  `team_economy_events`, `kill_events` and `round_info_events`.
-- Add four streaming JSON extractors over `fields.parquet` (each printing every
-  counter including zeros): `extract_gunfight_state.py`,
-  `extract_spike_interactions.py`, `extract_map_targeting.py` and
-  `extract_input_events.py` (with `--include-events`).
-- `extract_ability_stats.py` reads the typed `EffectLocations` child rows.
-
-### Branch `feat/expand-parsed-data`
-
+  `Projectile_Gumshoe_Q_CageTrap_C`) (#102).
 - Type `bInPersistentData` (`Bool`, checksum 4104327948; 189 groups, 4,416,215
   rows), `bShouldBeAttached` (`Bool`, 338,266 rows), `SpeedAlongSpline`
   (`Float`, 267,110 rows), `Life` (`Float`, 224,044 rows),
   `CachedAttributeSet` (`ObjectNetGuid`, 455,121 rows) and the three
-  `BombPlayerState` component references (`ObjectNetGuid`, 210,473 rows each).
+  `BombPlayerState` component references (`ObjectNetGuid`, 210,473 rows each)
+  (#104).
+- Add the `UniqueNetIdRepl` type for `BombPlayerState.UniqueId` and
+  `AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`: compact JSON in
+  `value_str`. The id is an account UUID, not a display name; keep it private
+  (#105).
+- Type the seven remaining `ReplicatedMovement` classes. Three stationary actors
+  use a form that refuses any present rotation angle, because no replay shows its
+  width (#107).
+- Regenerate `checksum_table.rs` from all 1,073 manifests, excluding checksums
+  carried by scoped identities: 716 mappings, 154 of them from #104 and 96 from
+  #105. The scoped evidence file holds 258 identities.
+- Remap six component instances to their declaring class:
+  `FizzleTimerStateMachine` (#102), `DashStateMachine`, `SlowRoundStateMachine`,
+  `ReclaimStateMachine`, `EquippableStateMachine_FireLaser` and
+  `EquipmentChargeComp` (#105). `MapTargetingState` stays unmapped: the Blueprint
+  and native classes share its name.
+
+### Array routes
+
+- 18 measured routes, up from 12. New: `SoundTheAlarm.SpottedCharactersOnDeath`
+  and the nested `AbilityCastsThisRound[].EffectLocations` (#102),
+  `ActorListTransitionContext.Actors` (1,037,606 children) and
+  `PlayspaceComponent.AuthPlayspaces` (940,823 children) (#104), `AttachChildren`
+  (134,599 children) and `AttachmentDataAssets` (369,301 children) (#105).
 - Widen `FocusProjectiles` to every character PC group and both declaration
-  layouts (505,194 parents, 190,919 children, 2,365 trailers), admit Swiftplay's
-  `SoundTheAlarm` ClassNetCache group (2,664 parents, 6,100 children), and add
-  `ActorListTransitionContext.Actors` (1,023,889 parents, 1,037,606 children)
-  and `PlayspaceComponent.AuthPlayspaces` (940,823 parents and children)
-  single-object array routes with their own counters, trailers and refusals.
-- Regenerate `checksum_table.rs` from all 1,073 manifests while excluding
-  checksums carried by scoped identities (620 mappings; the eight scoped
-  `bInPersistentData` identities move to the global checksum mapping).
+  layouts on 26 builds (505,194 parents, 190,919 children, 2,365 trailers), and
+  admit Swiftplay's `SoundTheAlarm` group (2,664 parents, 6,100 children).
+- Each new route has its own `route_children_*` manifest key and entry in the
+  `Route children:` line; empty-delta trailers and, on the single-object routes,
+  declaration refusals are counted too. Every counter prints at zero.
+- Withhold the children of an array that is incomplete or ambiguous, and keep the
+  raw parent: combat-report and ability arrays that fail partway, partial
+  inventory and life-change arrays, and arrays that repeat a wire index or handle
+  (one `array_leaf_decode_errors` refusal in an otherwise clean walk) (#108).
+- Round, economy, effect-location and array-owner expansion requires the declaring
+  class. A look-alike name stays raw (#108).
+
+### Parser and CLI fixes (#108)
+
+- A packet with a truncated controller index no longer publishes an actor, and a
+  failed partial reopen retires only the actor it displaced.
+- Reassembled-bunch diagnostics name the completing fragment, and an unnamed
+  channel close reason keeps its raw number.
+- A checkpoint alias that would overwrite an earlier group's key is refused.
+- A missing or empty path is refused in both the `--name value` and `--name=value`
+  spellings, another option is never taken as a path, and `--help`/`--version` are
+  not read past `--`.
+- Bound diagnostic path text (8 MiB), struct-array path text (16 MiB per walk) and
+  formatted-name caches. An Arrow offset overflow is an error instead of a panic.
+- 32-bit x86 builds write dictionary footers that PyArrow can open.
+
+### Rust API
+
+Source-breaking for some callers; existing `ReplayReader` calls still compile. See
+[Additions after 0.9.0](docs/RUST_API.md#additions-after-090).
+
+- `vrf_decode::FieldType` gains `UniqueNetIdRepl` and
+  `StationaryRepMovement { location }`, and `DecodeError` gains
+  `UnsupportedStationaryMovement`: an exhaustive `match` needs new arms.
+- `vrf_export::NetGuidRecord.path` is `Arc<str>` (was `String`),
+  `vrf_schema::NetGuidEntry.path` is `&Arc<str>` (was `&str`), and
+  `vrf_decode::FlattenedField.raw_bits` is `SmallVec<[u8; 16]>` (was `Vec<u8>`).
+- `vrf_container::validate_known_event` is the one Event validator behind the
+  export writer (`Layout`) and `vrfkit::gameplay::native_event` (`Strict`).
+- `vrfkit::gameplay` gains `damage_events`, `round_result_events`,
+  `team_economy_events`, `kill_events` and `round_info_events`, and accepts the
+  Swiftplay round-phase group.
+- `ReadOptions::with_movement_wire` opts in to raw movement input records
+  (default off).
+- New `vrf-decode` readers: `gameplay_effects`, `cellular_patch`, `input_event`,
+  `unique_net_id`, `connection_status`, `damage_assists`, `reset_pose` and
+  `temporary_death`.
+- New lower-level entry points: `read_chunk_header`, `read_replay_data`,
+  `StructArrayDecoder`, `validate_field_reader`, `validate_effect_blob_reader`,
+  `TableWriter::push_buffer`, field declaration observers
+  (`walk_frames_with_exports`), and the `field_exports` and `movement_wire`
+  examples.
+
+### Python tools
+
+- 32 new extractors and 6 new checks; [USAGE.md](docs/USAGE.md#analysis-helpers)
+  lists what each writes.
+  - #101: `extract_gunfight_state.py`, `extract_spike_interactions.py`,
+    `extract_map_targeting.py`, `extract_input_events.py`.
+  - #105: `extract_unique_ids.py`.
+  - #107, combat and lives: `extract_combat.py`, `extract_firing.py`,
+    `extract_health.py`, `extract_armor.py`, `extract_lives.py`.
+  - #107, abilities and effects: `extract_ability_outcomes.py`,
+    `extract_ability_resources.py`, `extract_cast_effects.py`,
+    `extract_gameplay_effects.py`, `extract_effect_states.py`,
+    `extract_continuous_effects.py`, `extract_blinds.py`, `extract_smoke_aim.py`,
+    `extract_levitation.py`, `extract_cellular_patches.py`,
+    `extract_patch_effects.py`, `extract_patch_geometry.py`,
+    `extract_force_modules.py`.
+  - #107, input, movement and other streams: `extract_input_actions.py`,
+    `extract_item_sequences.py`, `extract_slot_modifiers.py`,
+    `extract_hold_interactions.py`, `extract_movement_inputs.py`,
+    `extract_movement_effects.py`, `extract_aim_targets.py`,
+    `extract_connection_changes.py`, `extract_recovered_rpcs.py`.
+  - #107 checks: `check_preserved_windows.py`, `check_rpc_frames.py`,
+    `check_unique_ids.py`, `check_connection_status.py`,
+    `check_paprika_movement.py`, `check_spawn_rotations.py`.
+- The readers account for all 5,872,420 main-stream windows that exports of the
+  1,073-replay corpus preserve raw ([inventory](docs/RECOVERED_RPCS.md)). The
+  export itself is unchanged: the raw rows and the `unresolved` counter remain.
+- `extract_ability_stats.py` reads the typed `EffectLocations` rows, and
+  `extract_map_targeting.py --recover-unresolved` adds declaration-checked calls.
+- Extractors keep an actor's lifetime across `dormant`, read the 11.06-12.00
+  health RPC handles, and take the plant site from the replicated value (#104,
+  #105).
+- `to_valplay_bundle.py` streams complete packets instead of loading
+  `fields.parquet`, and drops every decoded RPC array child because the parent
+  blob carries it. The bundle schema version is still 2 (#105, #106).
+- `export_jsonl.py` formats in Arrow buffers, and `benchmark_resources.py` gains
+  `--low-resource` (#106).
+- Tools refuse duplicate JSON keys, non-finite numbers, out-of-range clocks and
+  NetGUIDs, conflicting typed values and unreadable optional tables instead of
+  publishing partial output (#109).
+- Outputs are staged, rechecked and replaced atomically; paired outputs roll back
+  together. Text I/O is UTF-8 with LF, and diagnostics survive CP949 and CP1252
+  consoles (#109).
+
+### Performance
+
+Each figure compares one pull request with its own base on the 13.01 reference
+replay, so the rows do not add up ([method](docs/PERFORMANCE_NOTES.md)).
+
+| Change | Workload | CPU | Peak RSS |
+|---|---|---:|---:|
+| #106 | `export --checkpoints` | -3.9% | -5.5% |
+| #106 branch against #104 | export, bundle and two JSONL tables in sequence | -51.5% | -54.5% |
+| #108 | `validate` | -8.96% | -1.54% |
+| #108 | `export` | -5.40% | -0.75% |
+| #109 against #107 | 15 Python workflows | -20.4% | -25.6% |
 
 ## [0.9.0] - 2026-12-18
 
