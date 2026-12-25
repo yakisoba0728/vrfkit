@@ -357,8 +357,9 @@ impl NetGuidCache {
     }
 
     /// Register group `idx` in the lookups: every spelling of its path, its
-    /// `path_name_index`, and its leaf. A later registration wins a spelling or
-    /// an index; a second claimant turns a leaf ambiguous.
+    /// `path_name_index`, and its leaf. A group's own path always wins its key;
+    /// otherwise a later registration wins a spelling or an index. A second
+    /// claimant turns a leaf ambiguous.
     ///
     /// For a group just pushed this leaves what a full rebuild would, since the
     /// maps already equal a rebuild of the older groups; the cache tests hold
@@ -366,7 +367,14 @@ impl NetGuidCache {
     fn index_group(&mut self, idx: usize) {
         let group = &self.groups[idx];
         for_each_replay_path_key(&group.path, |key| {
-            self.by_path.insert(key.to_owned(), idx);
+            // No two groups share a path, so only an alias can meet this.
+            let owners_path = self
+                .by_path
+                .get(key)
+                .is_some_and(|&owner| self.groups[owner].path == key);
+            if !owners_path {
+                self.by_path.insert(key.to_owned(), idx);
+            }
         });
         self.by_index.insert(group.path_name_index, idx);
         register_leaf(&mut self.by_leaf, &group.path, idx);
@@ -697,6 +705,38 @@ mod tests {
         }
     }
 
+    /// `CORE`'s alias is `BASE`, not the reverse outside `/Game/Characters/`.
+    const BASE: &str = "/Game/X/A.A_C";
+    const CORE: &str = "/Game/X/_Core/A.A_C";
+
+    /// An alias must not displace a group from its own path, or a lookup gets
+    /// another class's handle capacity and names. The other order merges.
+    #[test]
+    fn an_alias_never_displaces_a_group_from_its_own_path() {
+        for [first, second] in [[BASE, CORE], [CORE, BASE]] {
+            let mut cache = NetGuidCache::new();
+            cache.declare_export_group(first.into(), 1, 2).unwrap();
+            cache.declare_export_group(second.into(), 2, 3).unwrap();
+            let base = cache.get_group_by_path(BASE).unwrap();
+            assert_eq!(base.path, BASE, "{first} then {second}");
+            let kept = if first == BASE { (2, 2) } else { (1, 3) };
+            assert_eq!(
+                (cache.group_count(), base.len()),
+                kept,
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// The path and its index still name one group after the `_Core` sibling.
+    #[test]
+    fn redeclaring_a_path_after_its_core_sibling_is_not_a_crossed_identity() {
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group(BASE.into(), 1, 2).unwrap();
+        cache.declare_export_group(CORE.into(), 2, 3).unwrap();
+        assert_eq!(cache.declare_export_group(BASE.into(), 1, 2), Ok(0));
+    }
+
     /// A `path_name_index` reused for another path must not hand the new class
     /// the old class's handle table.
     #[test]
@@ -970,8 +1010,9 @@ mod tests {
     }
 
     /// `add_export_group`'s contract without an index: each lookup is a scan
-    /// that answers from the definition. A spelling or an index belongs to the
-    /// last group that has it, a leaf to its group only when exactly one group
+    /// that answers from the definition. A spelling belongs to the group whose
+    /// path it is, else to the last group that has it, an index to the last
+    /// group that has it, a leaf to its group only when exactly one group
     /// ends in it (else `AMBIGUOUS_LEAF`). Nothing depends on the order the
     /// cache wrote its maps, so agreeing means they hold what a rebuild would.
     #[derive(Default)]
@@ -981,9 +1022,12 @@ mod tests {
 
     impl Model {
         fn owner_of_spelling(&self, key: &str) -> Option<usize> {
-            self.groups
-                .iter()
-                .rposition(|(path, _, _)| spellings(path).iter().any(|s| s == key))
+            let own = self.groups.iter().position(|(path, _, _)| path == key);
+            own.or_else(|| {
+                self.groups
+                    .iter()
+                    .rposition(|(path, _, _)| spellings(path).iter().any(|s| s == key))
+            })
         }
 
         fn owner_of_index(&self, index: u32) -> Option<usize> {
@@ -1038,9 +1082,11 @@ mod tests {
         arm: Arm,
         /// A new group that registers an alias spelling as well as its path.
         fresh_alias: bool,
-        /// A new group with a spelling an older group already had, so the
-        /// later-wins rule decided who keeps it.
-        took_older_spelling: bool,
+        /// A new group whose alias is an older group's path, which keeps it.
+        yielded_to_path: bool,
+        /// A new group whose alias was only an older group's alias, which it
+        /// takes.
+        took_older_alias: bool,
         leaves_turned_ambiguous: usize,
         leaves_disambiguated: usize,
     }
@@ -1123,6 +1169,13 @@ mod tests {
             );
         }
         assert_eq!(identities(cache), model.groups, "{what}: groups diverged");
+        let paths: std::collections::BTreeSet<&str> =
+            model.groups.iter().map(|group| group.0.as_str()).collect();
+        assert_eq!(
+            paths.len(),
+            model.groups.len(),
+            "{what}: two groups share a path"
+        );
         assert_eq!(
             cache.field_slot_count(),
             model.groups.iter().map(|group| group.2).sum::<usize>(),
@@ -1142,11 +1195,18 @@ mod tests {
         let ambiguous = |map: &BTreeMap<String, usize>, leaf: &String| {
             map.get(leaf) == Some(&NetGuidCache::AMBIGUOUS_LEAF)
         };
+        // Older groups' keys this new group's spellings also name.
+        let shared: Vec<(String, usize)> = spellings(path)
+            .into_iter()
+            .filter(|_| arm == Arm::Fresh)
+            .filter_map(|key| before.0.get(&key).map(|&owner| (key, owner)))
+            .collect();
+        let owners_path = |(key, owner): &(String, usize)| model.groups[*owner].0 == *key;
         Step {
             arm,
             fresh_alias: arm == Arm::Fresh && spellings(path).len() > 1,
-            took_older_spelling: arm == Arm::Fresh
-                && spellings(path).iter().any(|s| before.0.contains_key(s)),
+            yielded_to_path: shared.iter().any(owners_path),
+            took_older_alias: shared.iter().any(|hit| !owners_path(hit)),
             leaves_turned_ambiguous: after
                 .2
                 .keys()
@@ -1171,60 +1231,66 @@ mod tests {
         const JETT: &str = "/Game/Characters/Jett/Jett.Jett_C";
         const JETT_CORE: &str = "/Game/Characters/_Core/Jett/Jett.Jett_C";
         const JETT_ODD: &str = "/Game/_Core/Characters/Jett/Jett.Jett_C";
-        // (path, index, slots, arm, took an older spelling, leaves turned
-        // ambiguous, leaves disambiguated)
-        let script: &[(&str, u32, u32, Arm, bool, usize, usize)] = &[
+        // (path, index, slots, arm, yielded to a path, took an older alias,
+        // leaves turned ambiguous, leaves disambiguated)
+        type Call = (&'static str, u32, u32, Arm, bool, bool, usize, usize);
+        let script: &[Call] = &[
             // A new path.
-            ("/Script/A.Shared", 1, 1, Fresh, false, 0, 0),
+            ("/Script/A.Shared", 1, 1, Fresh, false, false, 0, 0),
             // A second claimant of the leaf `Shared`.
-            ("/Script/B.Shared", 2, 1, Fresh, false, 1, 0),
+            ("/Script/B.Shared", 2, 1, Fresh, false, false, 1, 0),
             // The same path again, with more slots.
-            ("/Script/A.Shared", 1, 3, Redeclared, false, 0, 0),
+            ("/Script/A.Shared", 1, 3, Redeclared, false, false, 0, 0),
             // The same path at a new index: index 1 must go.
-            ("/Script/A.Shared", 3, 3, NewIndex, false, 0, 0),
+            ("/Script/A.Shared", 3, 3, NewIndex, false, false, 0, 0),
             // Index 2 reused: `B.Shared` goes, and `Shared` is unique again.
-            ("/Script/C.Other", 2, 2, Replaced, false, 0, 1),
+            ("/Script/C.Other", 2, 2, Replaced, false, false, 0, 1),
             // A bare leaf: its `Default__` spelling is registered too.
-            ("Foo", 4, 1, Fresh, false, 0, 0),
+            ("Foo", 4, 1, Fresh, false, false, 0, 0),
             // Reached through that alias: the canonical path changes.
-            ("Default__Foo", 4, 1, NewSpelling, false, 0, 0),
-            // Its alias is the previous group's own path; the later one wins.
-            ("Default__Default__Foo", 5, 1, Fresh, true, 0, 0),
+            ("Default__Foo", 4, 1, NewSpelling, false, false, 0, 0),
+            // Its alias is the previous group's own path, which keeps it.
+            ("Default__Default__Foo", 5, 1, Fresh, true, false, 0, 0),
             // Its `/_Core/` spelling is registered too.
-            (JETT, 6, 1, Fresh, false, 0, 0),
+            (JETT, 6, 1, Fresh, false, false, 0, 0),
             // Its alias is the previous group's path, and it shares `Jett_C`.
-            (JETT_ODD, 7, 1, Fresh, true, 1, 0),
+            (JETT_ODD, 7, 1, Fresh, true, false, 1, 0),
             // Reached through the `/_Core/` alias, at a new index.
-            (JETT_CORE, 8, 2, NewSpelling, false, 0, 0),
+            (JETT_CORE, 8, 2, NewSpelling, false, false, 0, 0),
             // A third claimant of `Jett_C`.
-            ("/Script/B.Jett_C", 9, 1, Fresh, false, 0, 0),
+            ("/Script/B.Jett_C", 9, 1, Fresh, false, false, 0, 0),
             // One of three `Jett_C` claimants goes: still ambiguous. `Other`
             // gains its second claimant.
-            ("/Script/D.Other", 7, 1, Replaced, false, 1, 0),
+            ("/Script/D.Other", 7, 1, Replaced, false, false, 1, 0),
             // The path and the index name different groups: nothing changes.
-            ("/Script/A.Shared", 2, 1, Crossed, false, 0, 0),
+            ("/Script/A.Shared", 2, 1, Crossed, false, false, 0, 0),
             // One of two `Other` claimants goes: unique again.
-            ("/Script/E.Third", 7, 1, Replaced, false, 0, 1),
+            ("/Script/E.Third", 7, 1, Replaced, false, false, 0, 1),
             // An empty leaf is not filed at all.
-            ("/Game/Empty.", 10, 1, Fresh, false, 0, 0),
+            ("/Game/Empty.", 10, 1, Fresh, false, false, 0, 0),
+            // `/X/T` is only an alias of the first; the second takes it.
+            ("/X/_Core/T", 11, 1, Fresh, false, false, 0, 0),
+            ("Default__/X/T", 12, 1, Fresh, false, true, 0, 0),
         ];
 
         for declare in [false, true] {
             let mut cache = NetGuidCache::new();
             let mut model = Model::default();
-            for (n, &(path, index, slots, arm, older, turned, cleared)) in script.iter().enumerate()
+            for (n, &(path, index, slots, arm, yielded, took, turned, cleared)) in
+                script.iter().enumerate()
             {
                 let what = format!("declare={declare}, step {n}: {path:?} at index {index}");
                 let step = apply(&mut cache, &mut model, path, index, slots, &what, declare);
                 let effect = (
                     step.arm,
-                    step.took_older_spelling,
+                    step.yielded_to_path,
+                    step.took_older_alias,
                     step.leaves_turned_ambiguous,
                     step.leaves_disambiguated,
                 );
                 assert_eq!(
                     effect,
-                    (arm, older, turned, cleared),
+                    (arm, yielded, took, turned, cleared),
                     "{what}: the script no longer reaches its case"
                 );
             }
@@ -1282,8 +1348,8 @@ mod tests {
         for declare in [false, true] {
             let mut rng = SplitMix64(0x7672_666b_6974_0001);
             let mut arms: BTreeMap<Arm, usize> = BTreeMap::new();
-            let (mut fresh_alias, mut took_older, mut turned, mut cleared, mut clears) =
-                (0, 0, 0, 0, 0);
+            let (mut fresh_alias, mut yielded, mut took_older) = (0, 0, 0);
+            let (mut turned, mut cleared, mut clears) = (0, 0, 0);
             for sequence in 0..SEQUENCES {
                 let mut cache = NetGuidCache::new();
                 let mut model = Model::default();
@@ -1304,16 +1370,17 @@ mod tests {
                     let step = apply(&mut cache, &mut model, path, index, slots, &what, declare);
                     *arms.entry(step.arm).or_default() += 1;
                     fresh_alias += usize::from(step.fresh_alias);
-                    took_older += usize::from(step.took_older_spelling);
+                    yielded += usize::from(step.yielded_to_path);
+                    took_older += usize::from(step.took_older_alias);
                     turned += step.leaves_turned_ambiguous;
                     cleared += step.leaves_disambiguated;
                 }
             }
 
             let tallies = format!(
-                "arms {arms:?}, fresh with alias {fresh_alias}, took an older spelling \
-             {took_older}, leaves turned ambiguous {turned}, disambiguated {cleared}, \
-             clears {clears}"
+                "arms {arms:?}, fresh with alias {fresh_alias}, yielded to a path {yielded}, \
+             took an older alias {took_older}, leaves turned ambiguous {turned}, \
+             disambiguated {cleared}, clears {clears}"
             );
             for arm in [
                 Arm::Fresh,
@@ -1329,10 +1396,8 @@ mod tests {
                 );
             }
             assert!(fresh_alias > 0, "no new group had an alias: {tallies}");
-            assert!(
-                took_older > 0,
-                "no new group took an older spelling: {tallies}"
-            );
+            assert!(yielded > 0, "no alias met an older path: {tallies}");
+            assert!(took_older > 0, "no alias took an older alias: {tallies}");
             assert!(turned > 0, "no leaf turned ambiguous: {tallies}");
             assert!(cleared > 0, "no ambiguous leaf became unique: {tallies}");
             assert!(clears > 0, "clear was never exercised: {tallies}");

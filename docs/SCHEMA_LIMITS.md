@@ -32,8 +32,9 @@ group. Prefer the declaration API for untrusted declared counts.
 An exact re-declaration costs no additional retained slots. Growing a group
 charges only the growth; declaring fewer slots keeps the old slots. Replacing
 an index with a new group releases the old group's charge. Alias and index
-changes retain their existing merge behavior. `clear` resets usage and keeps
-the configured limits.
+changes retain their existing merge behavior. An alias never takes a key from
+the group whose own path it is. `clear` resets usage and keeps the configured
+limits.
 
 `release_group_lookup_tables` and `release_lookup_tables` retain the groups
 and their slot charges. Group lookups miss until the next successful
