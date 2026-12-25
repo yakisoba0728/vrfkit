@@ -17,7 +17,6 @@ with null coordinates, and is counted by class.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import re
 import sys
@@ -30,7 +29,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
-                       require_regular_output, run_file_cli, staged_pair)
+                       require_regular_output, run_file_cli, staged_pair, strict_json_loads)
 from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -270,7 +269,7 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                 if not isinstance(value, str):
                     raise ValueError("no text value")
                 if out["source"] == "ReplicatedMovement":
-                    movement = json.loads(value)
+                    movement = strict_json_loads(value)
                     location = _component(movement, "location")
                     velocity = _component(movement, "linear_velocity")
                     rotation = _component(movement, "rotation")

@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import (TempDirTestCase, denied_lstat, dictionary_columns, read_parquet,
+from support import (DEEP_JSON, TempDirTestCase, denied_lstat, dictionary_columns, read_parquet,
                      refused_symlink, run_cli)
 import to_valplay_bundle as bundle
 
@@ -943,6 +943,20 @@ class TransactionalConversionTests(TempDirTestCase):
                 with self.assertRaisesRegex(ValueError, "refusing to replace"):
                     bundle.convert(export, output)
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_invalid_replicated_movement_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        for text in ('{"location":{"x":0,"x":1}}', '[]', 'null', '{"location":{"x":1e309}}', DEEP_JSON):
+            with self.subTest(prefix=text[:32]):
+                row = dict(MINIMAL_FIELD_ROWS[0], field_name="ReplicatedMovement", value_i64=None, value_str=text)
+                write_table(export / "fields.parquet", [row], SPECS["fields"])
+                with self.assertRaises(ValueError):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertFalse(list(root.glob(".bundle.*")))
 
     def test_duplicate_key_manifest_does_not_replace_existing_bundle(self):
         root = self.tmp()

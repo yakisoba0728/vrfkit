@@ -46,7 +46,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_file, is_link,  # noqa: E402
-                       load_manifest, path_exists, path_lexists, remove_tree, require_descendant)
+                       load_manifest, path_exists, path_lexists, remove_tree, require_descendant,
+                       strict_json_loads)
 from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection, uint32_column, valid_window)
@@ -1972,7 +1973,9 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
                 value = parsed_vec
         elif fn in JSON_OBJECT_PROPERTIES and isinstance(value, str):
             # A value that will not parse is a parser bug: it stops the run.
-            value = json.loads(value)
+            value = strict_json_loads(value)
+            if not isinstance(value, dict):
+                raise ValueError(f"expected a JSON object for {fn}")
             needs_padding_check = True
 
         # Either bracket can signal an unread subscript, even on a literal key.

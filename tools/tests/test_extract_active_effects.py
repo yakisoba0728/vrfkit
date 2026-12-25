@@ -13,7 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import (TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
+from support import (DEEP_JSON, TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
                      retained_parquet_readers, run_cli)
 import extract_active_effects as effects
 
@@ -258,6 +258,14 @@ class TracksTests(TempDirTestCase):
         # "{}" is well formed JSON with no position: null, but not untyped.
         self.assertEqual(dict(untyped), {"Projectile_Wushu_4_Smoke_C": len(bad) - 1,
                                          "Wall_Manager_C": len(wall_bad)})
+
+    def test_invalid_movement_json_cannot_supply_a_plausible_track(self):
+        for text in ('{"location":{"x":0,"x":1}}', '{"location":{"x":1},"other":1e309}', DEEP_JSON):
+            with self.subTest(prefix=text[:32]):
+                self._write_tracks([(SMOKE, "ReplicatedMovement", text)])
+                rows, untyped = effects.tracks(self.export)
+                self.assertEqual([r["x"] for r in rows], [None])
+                self.assertEqual(sum(untyped.values()), 1)
 
     def test_non_text_tracks_are_kept_and_counted(self):
         self._write_tracks([(SMOKE, "ReplicatedMovement", None),
