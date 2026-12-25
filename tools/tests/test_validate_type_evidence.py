@@ -537,10 +537,14 @@ class SpecificationFileTests(TempDirTestCase):
     def test_output_never_replaces_a_file_that_is_not_its_own_report(self):
         root, spec = self.fixture()
         legacy = root / "legacy.json"
-        legacy.write_text(json.dumps({"fields": {}, "missing": [], "failure_count": 0,
-                                      "provenance": {}}), encoding="utf-8")
+        old = {"fields": {}, "missing": [], "failure_count": 0, "provenance": {}}
+        legacy.write_text(json.dumps(old), encoding="utf-8")
         unrelated = {root / "match.vrf": b"\xdd\xef\xf4\x43replay",
                      root / "notes.json": b'{"fields": {}}', root / "empty.json": b""}
+        for key, value in (("report", "other"), ("report", None), ("fields", []), ("missing", {}),
+                           ("failure_count", True), ("failure_count", -1), ("failure_count", 0.0),
+                           ("provenance", [])):
+            unrelated[root / f"{key}-{len(unrelated)}.json"] = json.dumps({**old, key: value}).encode()
         for path, data in unrelated.items():
             path.write_bytes(data)
         for path in (*unrelated, root / "missing" / ".." / "notes.json"):

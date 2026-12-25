@@ -719,8 +719,6 @@ def _load_with_digest(path: Path) -> tuple[list[dict], str]:
 
 
 REPORT_NAME = "validate_type_evidence"
-# Every report written before the ``report`` marker carried these keys.
-LEGACY_REPORT_KEYS = frozenset({"fields", "missing", "failure_count", "provenance"})
 
 
 def is_own_report(path: Path) -> bool:
@@ -730,8 +728,16 @@ def is_own_report(path: Path) -> bool:
         document = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(document, dict) and (document.get("report") == REPORT_NAME
-                                           or LEGACY_REPORT_KEYS <= document.keys())
+    if not isinstance(document, dict):
+        return False
+    if "report" in document:
+        return document["report"] == REPORT_NAME
+    # Reports written before the marker always had these four members.
+    failures = document.get("failure_count")
+    return (type(failures) is int and failures >= 0
+            and isinstance(document.get("fields"), dict)
+            and isinstance(document.get("missing"), list)
+            and isinstance(document.get("provenance"), dict))
 
 
 def unfinished_report(status: str, error: str) -> str:
