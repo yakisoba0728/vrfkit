@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from wire_bits import read_selected, text_mask
 
 END_OF_PACKET = float("inf")
+ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
 
 
 class Dormancy:
@@ -94,7 +95,7 @@ def actor_boundaries(path):
     """
     with pq.ParquetFile(path, pre_buffer=False) as source:
         packets = "packet_id" in source.schema_arrow.names
-    columns = ["actor_net_guid", "event", "time_ms", "class_path", *(["packet_id"] if packets else [])]
+    columns = [*ACTOR_COLUMNS, *(["packet_id"] if packets else [])]
     wanted = pa.array(["open", "dormant", "close"])
     table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
                           u32_keys=("actor_net_guid", "time_ms"), nullable_u32=("packet_id",),
