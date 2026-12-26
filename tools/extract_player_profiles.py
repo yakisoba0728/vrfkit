@@ -36,19 +36,20 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
+from domain_report import closed_counts
+from export_scan import is_u32
+from levitation_force import CNC as FORCE_GROUP
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
-from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, check_typed_column,
-                       column_rows, exact_ref, iter_selected, load_net_guids, property_names, read_parquet,
-                       same_number, text_mask, valid_window, vector_double)
+from team_state import GAME
+from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, actor_class_names,
+                       check_typed_column, exact_ref, iter_selected, load_net_guids, property_names,
+                       require_field_keys, require_text_columns, same_number, text_mask,
+                       valid_window, vector_double)
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
-CALLOUT_SUFFIX = "CalloutRegionTrackingComponent"
-FORCE_SUFFIX = "ForceModuleManagerComponent_ClassNetCache"
-GAME_STATE_SUFFIXES = (
-    "BombGameState.BombGameState_C_ClassNetCache",
-    "Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
-)
+CALLOUT_GROUP = "/Script/ShooterGame.CalloutRegionTrackingComponent"
+GAME_GROUPS = pa.array([path + "_ClassNetCache" for path in GAME])
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
@@ -72,8 +73,11 @@ _TYPED_COLUMNS = {
 }
 _FORCE_MEMBERS = {"Character", "Module", "ModuleType", "Source", "SourceLocation",
                   "Duration", "HandleNumber", "NetTimestamp"}
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "bit_count",
-            "raw_bits", *VALUE_COLUMNS]
+_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index",
+            "group_path", "field_name", "bit_count", "raw_bits", *VALUE_COLUMNS]
+_REFERENCE_FIELDS = {"Character", "Module", "Source", "SpectatedPlayer", "CurrentRegion"}
+_INTEGER_LIMITS = {"Ping": (0, 1 << 16), "ModuleType": (0, 1 << 8),
+                   **dict.fromkeys(_REFERENCE_FIELDS | {"HandleNumber"}, (0, 1 << 32))}
 COUNT_KEYS = (
     "game_specific_data entries", "game_specific_data entries that did not parse",
     "loadouts", "loadouts without a subject", "loadouts of players not in the manifest",
@@ -125,7 +129,7 @@ def _loadout(entry: dict) -> dict:
 def read_loadouts(manifest: dict, counts: Counter) -> dict:
     """Apply loadouts only after the entire game_specific_data entry has parsed."""
     loadouts = {}
-    for raw in manifest.get("game_specific_data") or ():
+    for raw in _section(manifest, "game_specific_data", list):
         counts["game_specific_data entries"] += 1
         try:
             entry = strict_json_loads(raw) if isinstance(raw, str) else raw
@@ -156,7 +160,7 @@ def _raw_value(field, column, raw, bits):
         return int.from_bytes(raw, "little") if bits == 16 else None
     if field == "ModuleType":
         return raw[0] & ((1 << bits) - 1) if 1 <= bits <= 8 else None
-    if field in ("Character", "Module", "Source", "SpectatedPlayer", "CurrentRegion"):
+    if field in _REFERENCE_FIELDS:
         try:
             return exact_ref(raw, bits)
         except InputError:
@@ -186,6 +190,11 @@ def _checked_value(row, field, column):
     return value
 
 
+def _in_range(field, value):
+    low, high = _INTEGER_LIMITS.get(field, (-(1 << 31), 1 << 31))
+    return low <= value < high
+
+
 def _value(row, field, counts, *, force_apply=False):
     column = _TYPED_COLUMNS.get(field, "value_i64")
     untyped = force_apply and all(row[key] is None for key in VALUE_COLUMNS)
@@ -205,7 +214,8 @@ def _value(row, field, counts, *, force_apply=False):
         if not math.isfinite(value):
             counts["frame times not finite"] += 1
             return None
-    elif value is None or (column == "value_f64" and not math.isfinite(value)):
+    elif (value is None or (column == "value_f64" and not math.isfinite(value))
+          or (column == "value_i64" and not _in_range(field, value))):
         counts["rows with no usable value"] += 1
         return None
     elif untyped:
@@ -229,16 +239,7 @@ def _resolver(export: Path):
     path = export / "net_guids.parquet"
     if path_exists(path):
         names = {guid: name for guid, name in load_net_guids(export, "path").items() if name}
-    classes = {}
-    path = export / "actors.parquet"
-    if path_exists(path):
-        columns = ["actor_net_guid", "class_path"]
-        table = read_parquet(path, columns=columns)
-        seen = defaultdict(set)
-        for guid, class_path in column_rows(table.select(columns)):
-            if class_path:
-                seen[guid].add(class_path)
-        classes = {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
+    classes = actor_class_names(export)[0] if path_exists(export / "actors.parquet") else {}
 
     def name(guid):
         if not guid:
@@ -250,15 +251,15 @@ def _resolver(export: Path):
 
 
 def _mask(batch):
+    require_text_columns(batch.schema, "group_path", "field_name")
     state_group = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
     field = property_names(batch.column("field_name"))
     state = pc.and_(state_group, pc.is_in(field, pa.array(STATE_FIELDS)))
-    callout = pc.and_(text_mask(batch, "group_path", pc.ends_with, CALLOUT_SUFFIX),
+    callout = pc.and_(text_mask(batch, "group_path", pc.equal, CALLOUT_GROUP),
                       pc.equal(field, "CurrentRegion"))
-    force = pc.and_(text_mask(batch, "group_path", pc.ends_with, FORCE_SUFFIX),
+    force = pc.and_(text_mask(batch, "group_path", pc.equal, FORCE_GROUP),
                     pc.starts_with(field, "NetMulticast"))
-    game_state = text_mask(batch, "group_path", lambda g: pc.or_(
-        *[pc.ends_with(g, suffix) for suffix in GAME_STATE_SUFFIXES]))
+    game_state = text_mask(batch, "group_path", pc.is_in, GAME_GROUPS)
     server = pc.and_(game_state, pc.equal(field, FRAME_TIME))
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
@@ -270,16 +271,20 @@ class _Scan:
         self.state = defaultdict(lambda: defaultdict(list))  # player state -> field -> [value, ...]
         self.regions = defaultdict(list)  # subject -> [region id, ...]
         self.applies, self.removes, self.frames = defaultdict(list), Counter(), []
+        self.next_member = None
 
 
-def _add_force(scan: _Scan, row: dict, field: str, counts: Counter) -> None:
+def _add_force(scan: _Scan, ordinal: int, row: dict, field: str, counts: Counter) -> None:
     if field.startswith(APPLY):
         member_name = field[len(APPLY):]
-        packet_applies = scan.applies[(row["actor_net_guid"], row["packet_id"], row["time_ms"])]
-        if not packet_applies or member_name in packet_applies[-1]:
+        key = row["actor_net_guid"], row["packet_id"], row["time_ms"]
+        component = key, row["object_net_guid"], row.get("channel_index")
+        packet_applies = scan.applies[key]
+        if scan.next_member != (ordinal, component) or member_name in packet_applies[-1]:
             if packet_applies:
                 counts["force module applies sharing a packet"] += 1
             packet_applies.append({})
+        scan.next_member = ordinal + 1, component
         # Repetition of even an unused member starts a new invocation.
         packet_applies[-1][member_name] = (_value(row, member_name, counts, force_apply=True)
                                            if member_name in _FORCE_MEMBERS else None)
@@ -305,7 +310,10 @@ def _add_callout(scan: _Scan, row: dict, field: str, bodies: dict, counts: Count
 
 def _scan(export: Path, players: dict, bodies: dict, counts: Counter) -> _Scan:
     scan = _Scan()
-    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+        require_field_keys(ordinal, row)
+        if row.get("channel_index") is not None and not is_u32(row["channel_index"]):
+            raise InputError(f"fields row {ordinal} has invalid channel_index")
         if len(row) < len(_COLUMNS):
             row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
         group, field = row["group_path"], PROPERTY_SUFFIX.sub("", row["field_name"])
@@ -315,10 +323,10 @@ def _scan(export: Path, players: dict, bodies: dict, counts: Counter) -> _Scan:
                 counts["player state rows of players not in the manifest"] += 1
                 continue
             scan.state[row["actor_net_guid"]][field].append(_value(row, field, counts))
-        elif group.endswith(CALLOUT_SUFFIX):
+        elif group == CALLOUT_GROUP:
             _add_callout(scan, row, field, bodies, counts)
-        elif group.endswith(FORCE_SUFFIX):
-            _add_force(scan, row, field, counts)
+        elif group == FORCE_GROUP:
+            _add_force(scan, ordinal, row, field, counts)
         elif (value := _value(row, FRAME_TIME, counts)) is not None:
             scan.frames.append(value)
     return scan
@@ -415,7 +423,7 @@ def build(export: Path) -> dict:
     counts["loadouts of players not in the manifest"] = len(loadouts.keys() - players.values())
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "players": profiles, "force_modules": force_modules,
-            "summary": _summary(profiles, force_modules, scan), "counts": {k: counts[k] for k in COUNT_KEYS}}
+            "summary": _summary(profiles, force_modules, scan), "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def summarize(document: dict, out: Path):

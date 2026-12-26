@@ -492,8 +492,8 @@ def _array_window(raw, bit_count, allowed, canonical, allow_trailer):
 
 
 def exact_ref(raw, width):
-    """A packed ObjectNetGuid that fills its whole leaf."""
-    bits = ArrayBits(raw, width)
+    """A minimally packed ObjectNetGuid that fills its whole leaf."""
+    bits = ExactBits(raw, width)
     value = bits.packed()
     if bits.remaining():
         raise InputError("ObjectNetGuid did not consume its leaf")
@@ -983,6 +983,15 @@ def unique_names(pairs):
             else:
                 names[guid] = name
     return names, conflicts
+
+
+def actor_class_names(export):
+    """Per-GUID actor classes and conflicts, ignoring null closing paths."""
+    table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
+    guids = uint32_column(table["actor_net_guid"], "actor_net_guid", "actors")
+    if guids.null_count:
+        raise InputError("actors.parquet has a null actor_net_guid")
+    return unique_names(zip(column_values(guids), column_values(table["class_path"]), strict=True))
 
 
 def selected_guid_names(export, guids, *, actors=False):

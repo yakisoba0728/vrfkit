@@ -426,6 +426,11 @@ class LeafDecoderTests(unittest.TestCase):
             with self.assertRaisesRegex(wire.WireError, "^value$"):
                 wire.require_vector_double(data, 192, "width", "value")
 
+    def test_exact_ref_does_not_accept_a_nonminimal_guid(self):
+        for raw in (b"\x01\x00", b"\x03\x01\x00"):
+            with self.subTest(raw=raw), self.assertRaises(wire.InputError):
+                wire.exact_ref(raw, len(raw) * 8)
+
     def test_exact_ref_must_fill_its_leaf(self):
         raw = packed(300)
         self.assertEqual(wire.exact_ref(raw, len(raw) * 8), 300)

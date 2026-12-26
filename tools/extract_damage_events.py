@@ -40,9 +40,9 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
-from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
-                       column_values, finite_vector_text, iter_selected, load_net_guids, read_parquet,
-                       require_field_keys, require_u32_keys, string_flags, uint32_column, unique_names)
+from wire_bits import (VALUE_COLUMNS, InputError, actor_class_names, character_deaths, check_typed_column,
+                       finite_vector_text, iter_selected, load_net_guids, require_field_keys,
+                       require_u32_keys, string_flags)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -139,17 +139,6 @@ COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
               "damage types without a name", "killing blows on a player body",
               "characterDeath events", "kill feed pairs", "killing blows without a death",
               "deaths without a killing blow", *(f"player_identity {k}" for k in IDENTITY_KEYS))
-
-
-def actor_classes(export: Path, counts: Counter) -> dict:
-    """actor GUID -> class path from actors.parquet; a GUID opened as two classes maps to None."""
-    table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
-    guids = uint32_column(table["actor_net_guid"], "actor_net_guid", "actors")
-    if guids.null_count:
-        raise InputError("actors.parquet has a null actor_net_guid")
-    classes, conflicts = unique_names(zip(column_values(guids), column_values(table["class_path"]), strict=True))
-    counts["actor GUIDs with two classes"] += len(conflicts)
-    return classes
 
 
 def net_guid_paths(export: Path) -> dict:
@@ -257,7 +246,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     body_guids = set(bodies) | identity.conflicts
     body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
     subject_of_state = manifest_subjects(manifest)
-    classes = actor_classes(export, counts)
+    classes, conflicts = actor_class_names(export)
+    counts["actor GUIDs with two classes"] += len(conflicts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)
     empty_event = dict.fromkeys(SCHEMA.names)
