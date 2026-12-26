@@ -657,6 +657,15 @@ class MainWiringTests(TempDirTestCase):
         code, output = self.run_main("a.vrf", "noarray.vrf")
         self.assertEqual(code, 0, output)
 
+    def test_two_opposite_overlay_errors_cannot_cancel_out_in_the_corpus_totals(self):
+        outputs = [(0, LIVE_EXPORT.replace("988983", n)) for n in ("988982", "988984")]
+        with mock.patch.object(guard.sc, "vrfkit", side_effect=outputs):
+            code, output = self.run_main("a.vrf", "b.vrf")
+        self.assertEqual(code, 1, output)
+        self.assertIn("a.vrf: the overlay categories do not reconcile", output)
+        self.assertIn("b.vrf: the overlay categories do not reconcile", output)
+        self.assertNotRegex(output, "(?m)^OK:")
+
     def test_an_unreadable_or_unreconciled_replay_fails_the_run(self):
         for name, expected in (("missingcounter.vrf", "did not report the counter"),
                                ("badexit.vrf", "did not report the counter"),

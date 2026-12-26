@@ -155,6 +155,12 @@ class SpecTests(unittest.TestCase):
                 self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
         self.assertEqual(sc.read(f"\tChunks:\t{2**64-1}\r\n", ["chunks"]), {"chunks": 2**64-1})
 
+    def test_an_exact_label_with_a_malformed_duplicate_is_ambiguous_in_either_order(self):
+        for broken in ("Chunks: -1", "Chunks: 1.5", "Chunks: unknown", "Chunks: " + "9" * 30):
+            for text in ("Chunks: 2\n" + broken, broken + "\nChunks: 2"):
+                with self.subTest(text=text):
+                    self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
+
     def test_diagnostic_tail_counts_only_nonblank_lines(self):
         self.assertEqual(sc.tail("one\n\t\ntwo\r\nthree\n\n \n", 2), "two | three")
 

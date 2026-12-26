@@ -258,8 +258,9 @@ deduplicates by SHA-256, and applies the following checks to every unique file:
    block count, and an exact passed/scored match. The rounded percentage alone
    is insufficient.
 2. `vrfkit export --checkpoints`: a successful exit and all thirteen Parquet
-   tables. Required CLI counters must be present, overlay categories must
-   reconcile, and exported row counts and checkpoint GUID-path counts must
+   tables. Required CLI counter lines must occur exactly once. Printed parser
+   and sink counts must agree, loss counters must be zero, overlay categories
+   must reconcile, and exported row counts and checkpoint GUID-path counts must
    agree with their independent table/manifest measurements.
 3. Main and checkpoint quality: no malformed packets, rejected partials,
    unfinished partials, framing/transform/field-stream loss, lost RPCs,

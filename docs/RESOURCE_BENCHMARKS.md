@@ -137,11 +137,16 @@ Before accepting a sample, the harness requires all of the following:
    decoder/preservation gates, matching parser/sink event tallies, no unmatched
    RPC-loss count, and positive main decoding work. Requested checkpoints must
    have observed checkpoint chunks and decoded content.
-5. Every required CLI summary counter, zero error counters, and reconciled
-   overlay bucket totals.
+5. Exactly one complete line for each required CLI summary counter. The printed
+   parser and sink counts must agree, movement counts must reconcile and the
+   five overlay buckets must add up. Checkpoint trailing bytes and discarded
+   checkpoint RPC suffix bits must both be zero.
 6. Identical Parquet SHA-256 hashes, identical summary counters, and identical
    normalized manifests across **every warmup and measured run**.
 7. Unchanged input, executable and harness hashes after the complete run.
+8. Known worker status, a numeric process result and only the expected measurement
+   keys. CPU times, total and utilization must agree when available. Byte and
+   block counts must be nonnegative integers when measured.
 
 Only `source_file` and `elapsed_ms` are excluded from manifest equality. Other
 metadata, including player identities, still participates through a canonical

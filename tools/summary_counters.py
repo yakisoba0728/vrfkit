@@ -106,8 +106,8 @@ NET_ZERO = (
 )
 SINK_ZERO = (
     "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
-    "array_truncations", "array_errors", "array_unconsumed_nested_bits",
-    "array_unconsumed_root_bits", "array_implicit_terminations",
+    "array_errors", "array_truncations", "array_unconsumed_root_bits",
+    "array_unconsumed_nested_bits", "array_implicit_terminations",
     "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
     # The brute force rests on one empirical constant (fc=34). Native
     # component errors include malformed envelopes and unrepresented bodies.
@@ -432,12 +432,11 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
 def read(text: str, wanted) -> dict[str, int | None]:
     """`{key: int}` for each of `wanted`, None for missing or ambiguous counts."""
     found: dict[Line, re.Match[str] | None] = {}
-    # Dispatch by the literal label. Only the full anchored pattern can
-    # accept a count, and two valid lines make even identical counts ambiguous.
+    # A repeated label is ambiguous even if only one occurrence parses.
     for head in re.finditer(r"(?m)^([^:\n]+):", text):
         line = _BY_LABEL.get(" ".join(head[1].split()))
-        if line is not None and (match := line.pattern.match(text, head.start())):
-            found[line] = None if line in found else match
+        if line is not None:
+            found[line] = None if line in found else line.pattern.match(text, head.start())
     out = {}
     for key in wanted:
         line, index = WHERE[key]
@@ -445,6 +444,48 @@ def read(text: str, wanted) -> dict[str, int | None]:
         value = int(match.group(index + 1)) if match else None
         out[key] = value if value is not None and value <= U64_MAX else None
     return out
+
+
+OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
+                     "overlay_not_in_table", "overlay_no_field_name")
+SUMMARY_SINK_ZERO = tuple("overlay_decode_errors" if k == "overlay_decoded_err" else k for k in SINK_ZERO)
+SUMMARY_NET_ZERO = (*NET_ZERO, "rpc_payloads_lost")
+
+
+def reconcile_overlay(counters: dict) -> str | None:
+    """The five printed buckets must partition one export, then the whole corpus."""
+    total = sum(counters[k] for k in OVERLAY_PARTITION)
+    offered = counters["overlay_rows_offered"]
+    if total != offered:
+        return (f"decoded OK + decode errors + raw/skip + not in table + no "
+                f"field name = {total:,}, but rows offered = {offered:,} "
+                f"({total - offered:+,}) -- summary.rs's five categories no "
+                f"longer sum to its own total")
+    return None
+
+
+def checked_summary(text: str, checkpoints: bool, *,
+                    missing="summary counter is missing, duplicated or out of range") -> dict[str, int]:
+    """Read the complete export log and enforce both passes' printed loss and tally contracts."""
+    counters = read(text, (k for k in WHERE if checkpoints or not k.startswith("cp_")))
+    for name, value in counters.items():
+        if value is None:
+            raise ValueError(missing.format(name))
+    if mismatch := reconcile_overlay(counters):
+        raise ValueError(f"summary overlay counters do not reconcile: {mismatch}")
+    for prefix in (("", "cp_") if checkpoints else ("",)):
+        additional = (("trailing_bytes", *CHECKPOINT_SINK_ZERO) if prefix else
+                      ("unknown_chunks", "event_layout_mismatches"))
+        for key in (*SUMMARY_NET_ZERO, *SUMMARY_SINK_ZERO, "frame_non_finite_times", *additional):
+            if counters[prefix + key]:
+                raise ValueError(f"summary error counter {prefix}{key} is nonzero")
+        if problems := movement_contract_errors(counters, prefix):
+            raise ValueError("; ".join(problems))
+        for sink, net in SINK_NET_EQUAL:
+            printed = "rpcs_emitted" if sink == "sink_rpcs_emitted" else sink
+            if counters[prefix + printed] != counters[prefix + net]:
+                raise ValueError(f"summary {prefix}{printed} differs from {prefix}{net}")
+    return counters
 
 
 def label(key: str) -> str:

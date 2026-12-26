@@ -13,7 +13,6 @@ from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import platform
@@ -105,19 +104,7 @@ def fingerprint(directory: Path, log: Path, checkpoints: bool, input_size: int) 
     if count(manifest, "source_size_bytes") != input_size:
         raise ValueError("manifest input size differs")
     quality_check(manifest, checkpoints)
-    wanted = [key for key in sc.WHERE if checkpoints or not key.startswith("cp_")]
-    text = log.read_text(encoding="utf-8", errors="replace")
-    counters = sc.read(text, wanted)
-    if any(value is None for value in counters.values()):
-        raise ValueError("summary counter is missing, duplicated or out of range")
-    if counters["overlay_rows_offered"] != sum(counters[key] for key in (
-            "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
-            "overlay_not_in_table", "overlay_no_field_name")):
-        raise ValueError("summary overlay counters do not reconcile")
-    zero_summary = (*QUALITY_ZERO, *NET_ZERO, *SINK_ZERO, "overlay_decode_errors", "rpc_payloads_lost")
-    if any(counters[key] for prefix in ("", "cp_") for name in zero_summary
-           if (key := prefix + name) in counters):
-        raise ValueError("summary error counter is nonzero")
+    counters = sc.checked_summary(log.read_text(encoding="utf-8", errors="replace"), checkpoints)
     # Source path is private, elapsed time is inherently different. Everything
     # else, including players and raw header metadata, participates in equality
     # without its values being copied into the shareable report.
@@ -271,17 +258,23 @@ def run_worker(command: list[str], directory: Path, timeout: float) -> dict:
 
 def validate_measurements(values: dict) -> None:
     required = METRICS[:6] + ("io_input_blocks", "io_output_blocks")
+    if not isinstance(values, dict) or values.keys() != set(required):
+        raise ValueError("unexpected resource measurement keys")
     for name in required:
         value = values[name]
         if value is None and name != "wall_seconds":
             continue
         if (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
-                or (name in ("wall_seconds", "peak_rss_bytes") and value == 0)):
+                or (name in ("wall_seconds", "peak_rss_bytes") and value == 0)
+                or (name.endswith(("_bytes", "_blocks")) and not sc.is_u64_count(value))):
             raise ValueError("invalid resource measurement")
     cpu = [values[key] for key in ("cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
                                    "cpu_utilization_percent")]
     if any(value is None for value in cpu) and not all(value is None for value in cpu):
         raise ValueError("partial CPU measurement")
+    user, system, total, utilization = cpu
+    if total is not None and (user + system != total or 100.0 * total / values["wall_seconds"] != utilization):
+        raise ValueError("inconsistent CPU measurement")
 
 
 def plan(warmups: int, repeats: int):
@@ -353,8 +346,8 @@ def _parse_arguments(argv) -> tuple:
                         help="run both exporters in serial mode, with or without checkpoints")
     parser.add_argument("--keep-exports", action="store_true", help="retain private Parquet and manifests for independent checks")
     args = parser.parse_args(argv)
-    if args.warmups < 0 or args.repeats < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
-        parser.error("nonnegative warmups, positive repeats and a positive finite timeout are required")
+    if args.warmups < 0 or args.repeats < 1 or not 0 < args.timeout <= threading.TIMEOUT_MAX:
+        parser.error(f"require nonnegative warmups, positive repeats and timeout in (0, {threading.TIMEOUT_MAX}]")
     paths = {"baseline": args.baseline_exe.resolve(), "candidate": args.candidate_exe.resolve(),
              "input": args.replay.resolve(), "harness": Path(__file__).resolve(),
              "summary_schema": Path(sc.__file__).resolve(),
@@ -416,12 +409,16 @@ def _run_sample(args, paths: dict, input_bytes: int, step: tuple, expected) -> t
     failure = None
     try:
         measurement = run_worker(command, directory, args.timeout)
-        sample.update(status=measurement["status"], exit_code=measurement["exit_code"])
+        status, code = measurement["status"], measurement["exit_code"]
+        if (status not in ("completed", "launch_error", "timeout", "worker_error")
+                or code is not None and type(code) is not int):
+            raise ValueError("invalid worker status or exit code")
+        sample.update(status=status, exit_code=code)
         values = measurement["measurements"]
         if values:
             validate_measurements(values)
             sample["measurements"] = values
-        if measurement["status"] != "completed" or measurement["exit_code"] != 0:
+        if status != "completed" or code != 0:
             raise ValueError("export process failed")
         if not values:
             raise ValueError("worker returned no measurements")

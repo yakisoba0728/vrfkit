@@ -25,7 +25,6 @@ import time
 
 from atomic_io import (InvalidOutputError, atomic_write_text, file_stamp, is_dir, is_link,
                        load_manifest, path_exists, sha256_file, strict_json_loads)
-import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
 from package_release import crate_sources
@@ -141,12 +140,7 @@ class ExportMismatch(ValueError):
 
 
 def check_export(text, directory, *, manifest=None):
-    printed = summary_counters.read(text, summary_counters.WHERE)
-    missing = [key for key, value in printed.items() if value is None]
-    if missing:
-        raise ValueError(f"export omits counter {missing[0]}")
-    if mismatch := overlay.reconcile(printed):
-        raise ValueError(mismatch)
+    printed = summary_counters.checked_summary(text, True, missing="export omits counter {}")
     tables = baseline.parquet_shape(
         directory, baseline.PARQUET_FILES + baseline.CHECKPOINT_PARQUET_FILES)
     errors, guid_counts = baseline.export_errors(directory, printed, True, manifest=manifest)

@@ -607,9 +607,7 @@ OVERLAY_COUNTER_KEYS = {
 #: `overlay_decode_errors` belongs here although `OVERLAY_COUNTER_KEYS` excludes
 #: it: that exclusion is about doc prose, not arithmetic, and without it the
 #: check would pass only while the pinned decode-error count is 0.
-OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors",
-                     "overlay_raw_skip", "overlay_not_in_table",
-                     "overlay_no_field_name")
+OVERLAY_PARTITION = summary_counters.OVERLAY_PARTITION
 
 #: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
 #: derived rather than pinned so it cannot drift from the two counters.

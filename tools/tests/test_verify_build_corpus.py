@@ -592,6 +592,21 @@ class CheckExportTests(unittest.TestCase):
     """`check_export` runs every export check with checkpoints on and surfaces
     the GUID cross-check's counts; the checks are the baseline guard's."""
 
+    def test_a_clean_manifest_cannot_excuse_printed_parser_loss(self):
+        sc = audit.summary_counters
+        for key in ("unknown_chunks", "event_layout_mismatches", "frame_non_finite_times",
+                    "rpc_payloads_lost", "array_leaf_refusals", "cp_partial_errors",
+                    "cp_trailing_bytes", "cp_rpc_suffix_bits_dropped", "cp_movement_component_streams",
+                    "cp_sink_actor_opens", "rpcs_emitted"):
+            printed = dict.fromkeys(sc.WHERE, 0) | {key: 1}
+            text = "\n".join(sc.render(line, printed) for line in sc.SPEC)
+            with (self.subTest(key=key), patch.object(audit.baseline, "parquet_shape") as shape,
+                  patch.object(audit.baseline, "cross_checks", return_value=[]),
+                  patch.object(audit.baseline, "export_errors", return_value=([], {}))):
+                with self.assertRaises(ValueError):
+                    audit.check_export(text, Path("."), manifest=manifest())
+                shape.assert_not_called()
+
     def test_missing_summary_and_inconsistent_overlay_fail_before_parquet(self):
         sc = audit.summary_counters
         counters = dict.fromkeys(sc.WHERE, 0)
@@ -606,12 +621,9 @@ class CheckExportTests(unittest.TestCase):
     def run_check_export(self, counts, errors=(), lies=()):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             directory = Path(temp)
-            printed = {key: i % 100 for i, key in enumerate(audit.summary_counters.WHERE, 1)}
-            # render() uses thousands separators that the CLI never emits.
-            printed["overlay_decoded_ok"] = 1
-            printed["overlay_rows_offered"] = sum(printed[k] for k in (
-                "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
-                "overlay_not_in_table", "overlay_no_field_name"))
+            printed = dict.fromkeys(audit.summary_counters.WHERE, 0)
+            printed["overlay_decoded_ok"] = printed["overlay_rows_offered"] = 1
+            printed["cp_content_blocks"] = printed["cp_sink_content_blocks"] = 7
             text = "\n".join(audit.summary_counters.render(line, printed)
                              for line in audit.summary_counters.SPEC)
             for name in audit.baseline.PARQUET_FILES + audit.baseline.CHECKPOINT_PARQUET_FILES:
