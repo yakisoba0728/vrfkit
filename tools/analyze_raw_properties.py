@@ -67,42 +67,33 @@ BlockShape = tuple[str, tuple[tuple[int, int | None, int], ...]]
 
 
 @dataclass
-class Recurrence:
-    """Occurrence and payload-variation evidence for one structural shape."""
+class Occurrences:
+    """One row per field write in signatures, one per update in block shapes."""
 
     rows: int = 0
     replay_ordinals: set[int] = field(default_factory=set)
-    builds: set[str] = field(default_factory=set)
     rows_by_build: Counter[str] = field(default_factory=Counter)
+
+    def record(self, replay_ordinal: int, build: str) -> None:
+        self.rows += 1
+        self.replay_ordinals.add(replay_ordinal)
+        self.rows_by_build[build] += 1
+
+
+@dataclass
+class Recurrence(Occurrences):
+    """Only field signatures also compare their meaningful payload bits."""
+
     first_payload_digest: bytes | None = None
     payload_varied: bool = False
 
-    def observe(
-        self, payload: bytes, replay_ordinal: int, build: str,
-    ) -> None:
+    def observe(self, payload: bytes, replay_ordinal: int, build: str) -> None:
         digest = hashlib.blake2b(payload, digest_size=16).digest()
         if self.first_payload_digest is None:
             self.first_payload_digest = digest
         elif digest != self.first_payload_digest:
             self.payload_varied = True
-        self.rows += 1
-        self.replay_ordinals.add(replay_ordinal)
-        self.builds.add(build)
-        self.rows_by_build[build] += 1
-
-
-@dataclass
-class BlockRecurrence:
-    blocks: int = 0
-    replay_ordinals: set[int] = field(default_factory=set)
-    builds: set[str] = field(default_factory=set)
-    blocks_by_build: Counter[str] = field(default_factory=Counter)
-
-    def observe(self, replay_ordinal: int, build: str) -> None:
-        self.blocks += 1
-        self.replay_ordinals.add(replay_ordinal)
-        self.builds.add(build)
-        self.blocks_by_build[build] += 1
+        self.record(replay_ordinal, build)
 
 
 @dataclass
@@ -124,18 +115,13 @@ class Inventory:
     unnamed_sentinel_handle_rows: Counter[str] = field(default_factory=Counter)
     unnamed_zero_rows: Counter[str] = field(default_factory=Counter)
     unnamed_byte_aligned_rows: Counter[str] = field(default_factory=Counter)
-    unnamed_widths: dict[str, Counter[int]] = field(
-        default_factory=lambda: defaultdict(Counter)
-    )
+    unnamed_widths: dict[str, Counter[int]] = field(default_factory=lambda: defaultdict(Counter))
     signatures: dict[FieldShape, Recurrence] = field(default_factory=dict)
-    block_shapes: dict[BlockShape, BlockRecurrence] = field(default_factory=dict)
+    block_shapes: dict[BlockShape, Occurrences] = field(default_factory=dict)
 
     @property
     def integrity_failures(self) -> int:
-        return (
-            sum(self.unnamed_without_raw_rows.values())
-            + sum(self.unnamed_wrong_length_rows.values())
-        )
+        return self.unnamed_without_raw_rows.total() + self.unnamed_wrong_length_rows.total()
 
 
 @dataclass(frozen=True)
@@ -327,8 +313,8 @@ def analyze_export(
 
         for block_key, fields in unnamed_blocks.items():
             shape = (block_key[-1], tuple(fields))
-            recurrence = inventory.block_shapes.setdefault(shape, BlockRecurrence())
-            recurrence.observe(replay_ordinal, build)
+            recurrence = inventory.block_shapes.setdefault(shape, Occurrences())
+            recurrence.record(replay_ordinal, build)
 
         inventory.replay_count += 1
         inventory.build_replays[build] += 1
@@ -384,69 +370,53 @@ def _build_document(inventory: Inventory, build: str, eligible: int, analyzed: i
         "unnamed_nonzero_payload_rows": preserved - zero,
         "unnamed_byte_aligned_rows": aligned,
         "unnamed_non_byte_aligned_rows": preserved - aligned,
-        "unnamed_widths_bits": {
-            str(bits): count
-            for bits, count in sorted(inventory.unnamed_widths[build].items())
-        },
+        "unnamed_widths_bits": {str(bits): n for bits, n in sorted(inventory.unnamed_widths[build].items())},
     }
 
 
 def _build_reuse(signatures: list, shapes: list, build: str) -> dict:
     """How much of one build's signatures and layouts other builds also use."""
+    def counts(items):
+        return (sum(item.rows_by_build[build] > 0 for item in items),
+                sum(item.rows_by_build[build] for item in items),
+                sum(item.rows_by_build[build] for item in items if len(item.rows_by_build) > 1))
+
+    fields, rows, shared_rows = counts(signatures)
+    layouts, updates, shared_updates = counts(shapes)
     return {
-        "field_signatures": sum(item.rows_by_build[build] > 0 for item in signatures),
-        "signature_rows": sum(item.rows_by_build[build] for item in signatures),
-        "rows_using_cross_build_signature": sum(
-            item.rows_by_build[build] for item in signatures if len(item.builds) > 1),
-        "layouts": sum(item.blocks_by_build[build] > 0 for item in shapes),
-        "layout_updates": sum(item.blocks_by_build[build] for item in shapes),
-        "updates_using_cross_build_layout": sum(
-            item.blocks_by_build[build] for item in shapes if len(item.builds) > 1),
+        "field_signatures": fields, "signature_rows": rows, "rows_using_cross_build_signature": shared_rows,
+        "layouts": layouts, "layout_updates": updates, "updates_using_cross_build_layout": shared_updates,
     }
 
 
 def _recurrence_document(inventory: Inventory, builds: list) -> dict:
     signatures = list(inventory.signatures.values())
     shapes = list(inventory.block_shapes.values())
-    ranked_shapes = sorted(
-        inventory.block_shapes.items(), key=lambda item: item[1].blocks, reverse=True
-    )[:12]
+    ranked = sorted(inventory.block_shapes.items(), key=lambda item: item[1].rows, reverse=True)[:12]
+
+    def repeated(items):
+        return (sum(item.rows for item in items if item.rows > 1),
+                sum(len(item.replay_ordinals) > 1 for item in items),
+                sum(len(item.rows_by_build) > 1 for item in items))
+
+    rows, multi_replay, multi_build = repeated(signatures)
+    updates, reused_layouts, shared_layouts = repeated(shapes)
     return {
-        "field_signatures": len(signatures),
-        "rows_in_repeated_signatures": sum(
-            item.rows for item in signatures if item.rows > 1
-        ),
-        "signatures_seen_in_multiple_replays": sum(
-            len(item.replay_ordinals) > 1 for item in signatures
-        ),
-        "signatures_seen_in_multiple_builds": sum(
-            len(item.builds) > 1 for item in signatures
-        ),
+        "field_signatures": len(signatures), "rows_in_repeated_signatures": rows,
+        "signatures_seen_in_multiple_replays": multi_replay,
+        "signatures_seen_in_multiple_builds": multi_build,
         "repeated_constant_payload_signatures": sum(
-            item.rows > 1 and not item.payload_varied for item in signatures
-        ),
+            item.rows > 1 and not item.payload_varied for item in signatures),
         "varying_payload_signatures": sum(item.payload_varied for item in signatures),
-        "property_updates_with_unnamed_rows": sum(item.blocks for item in shapes),
-        "distinct_unnamed_layouts": len(shapes),
-        "updates_in_repeated_layouts": sum(
-            item.blocks for item in shapes if item.blocks > 1
-        ),
-        "layouts_seen_in_multiple_replays": sum(
-            len(item.replay_ordinals) > 1 for item in shapes
-        ),
-        "layouts_seen_in_multiple_builds": sum(
-            len(item.builds) > 1 for item in shapes
-        ),
+        "property_updates_with_unnamed_rows": sum(item.rows for item in shapes),
+        "distinct_unnamed_layouts": len(shapes), "updates_in_repeated_layouts": updates,
+        "layouts_seen_in_multiple_replays": reused_layouts,
+        "layouts_seen_in_multiple_builds": shared_layouts,
         "per_build": {build: _build_reuse(signatures, shapes, build) for build in builds},
         "top_anonymous_layouts": [
-            {
-                "rank": rank,
-                "updates": recurrence.blocks,
-                "fields_per_update": len(shape[1]),
-                "replays": len(recurrence.replay_ordinals),
-                "builds": len(recurrence.builds),
-            }
-            for rank, (shape, recurrence) in enumerate(ranked_shapes, 1)
+            {"rank": rank, "updates": item.rows, "fields_per_update": len(shape[1]),
+             "replays": len(item.replay_ordinals), "builds": len(item.rows_by_build)}
+            for rank, (shape, item) in enumerate(ranked, 1)
         ],
     }
 
