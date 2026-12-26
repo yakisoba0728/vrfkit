@@ -65,8 +65,7 @@ def _read(row, handle, declarations, actors):
     declared = declarations.get(scope)
     if (not declared or group not in DIRECT or row["handle"] != handle
             or (row["field_name"], row["compatible_checksum"]) != MEMBER
-            or declared.members.get(group, {}).get(handle) != MEMBER
-            or declared.slots[group] <= handle):
+            or declared.members.get(group, {}).get(handle) != MEMBER):
         raise WireError("respawn_declaration")
     opened = actors[scope].at(actor, row)
     if (not actor or actor & 1 or not opened or opened["class_path"] != group

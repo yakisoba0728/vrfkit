@@ -65,6 +65,8 @@ def read_declarations(export, manifest, paths):
                 add(None, path, handle, name, checksum)
 
     for entry in checkpoints:
+        if entry.slots is None:
+            conflicts.add(entry.scope)
         group(entry.scope, entry.path, entry.slots)
         for handle, name, checksum in entry.fields:
             add(entry.scope, entry.path, handle, name, checksum)

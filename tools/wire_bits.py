@@ -738,6 +738,9 @@ def _checkpoint_join_keys(table, keys):
 
 def _selected_checkpoint_groups(groups, keys, select, slots):
     require_checkpoint_keys(groups, *keys, "group_path")
+    require_text_columns(groups.schema, "group_path")
+    if slots:
+        _checkpoint_coordinate(groups, "declared_slots")
     packed = _checkpoint_join_keys(groups, keys)
     # A duplicate in another path can still invalidate a selected group.
     counts = pc.value_counts(packed)
@@ -772,11 +775,16 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         field_columns = [*field_keys, "handle", "rendered_name"]
         if checksum:
             field_columns.append("compatible_checksum")
+        slots = slots or "declared_slots" in g.schema_arrow.names
         if slots:
             group_columns.append("declared_slots")
+        check_slot = "slot" in f.schema_arrow.names
+        if check_slot:
+            field_columns.append("slot")
         for source, names in ((g, group_columns), (f, field_columns)):
             if missing := set(names).difference(source.schema_arrow.names):
                 raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
+        require_text_columns(f.schema_arrow, "rendered_name")
         selected, conflicts = _selected_checkpoint_groups(
             g.read(columns=group_columns, use_threads=False), group_keys, select, slots
         )
@@ -784,6 +792,9 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         by_index = list(selected.values())
         for batch in f.iter_batches(columns=field_columns, use_threads=False):
             require_checkpoint_keys(batch, *field_columns)
+            for name in ("handle", "compatible_checksum", "slot"):
+                if name in field_columns:
+                    _checkpoint_coordinate(batch, name)
             keys = _checkpoint_join_keys(batch, field_keys)
             if not selected:
                 continue
@@ -799,7 +810,13 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
                         conflicts.add(group.scope)
                         continue
                     row = row[1:]
-                group.fields.append(row)
+                # Full checkpoint declarations carry both a slot and its
+                # handle. Even a familiar name on a different slot is invalid.
+                if ((check_slot and row[-1] != row[0])
+                        or group.slots is not None and row[0] >= group.slots):
+                    conflicts.add(group.scope)
+                    continue
+                group.fields.append(row[:-1] if check_slot else row)
     return selected.values(), conflicts
 
 

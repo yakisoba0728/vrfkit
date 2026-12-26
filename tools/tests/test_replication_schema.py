@@ -42,6 +42,28 @@ class CheckpointKeys(TempDirTestCase):
             with self.subTest(api="read", key=key, value=value), self.assertRaises(ValueError):
                 self.declarations(main_fields=fields)
 
+    def test_snapshot_declarations_require_actual_u32_members_and_text(self):
+        for table, key, values in (("fields", "handle", [False, False]),
+                                   ("fields", "handle", [0., 0.]),
+                                   ("fields", "handle", [0, -1]),
+                                   ("fields", "handle", [2**32, 0]),
+                                   ("fields", "slot", [0., 0.]),
+                                   ("fields", "compatible_checksum", [4., 5.]),
+                                   ("fields", "compatible_checksum", [4, 2**32]),
+                                   ("fields", "rendered_name", [1, 2]),
+                                   ("groups", "group_path", [b"A", b"A", b"B"]),
+                                   ("groups", "declared_slots", [1., 1., 1.])):
+            with self.subTest(table=table, key=key, values=values), self.assertRaisesRegex(ValueError, key):
+                self.declarations(overrides=[(table, key, values)])
+
+    def test_a_bad_slot_invalidates_only_the_associated_snapshot(self):
+        normal = self.declarations()
+        self.assertEqual(self.declarations(overrides=[("fields", "slot", [0, 0])]), normal)
+        for edit in (("fields", "slot", [0, 1]), ("fields", "handle", [0, 1]),
+                     ("groups", "declared_slots", [1, 0, 1]), ("groups", "declared_slots", [1, None, 1])):
+            with self.subTest(edit=edit):
+                self.assertEqual(self.declarations(overrides=[edit]), {i: normal[i] for i in (None, 0)})
+
     def test_declarations_require_non_null_identities(self):
         for table, key in (("groups", "group_path"), ("fields", "rendered_name"),
                            ("fields", "handle"), ("fields", "compatible_checksum")):

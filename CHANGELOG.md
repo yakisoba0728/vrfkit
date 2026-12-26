@@ -134,6 +134,10 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
+- Reject invalid checkpoint declaration keys and non-text names in the
+  shared readers. A member with an out-of-range handle or a different
+  exported slot invalidates its own checkpoint scope.
+
 - Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
   `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
   for opening contacts, trades and last-player windows. `match_report.py`
