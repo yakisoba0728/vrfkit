@@ -21,6 +21,7 @@
 //! ```
 
 mod casts;
+pub mod contexts;
 mod healing;
 mod loadout;
 mod snapshot;
@@ -492,7 +493,15 @@ impl Builder {
     /// # Errors
     ///
     /// Refuses missing or inconsistent callbacks, evidence and order.
-    pub fn finish(mut self, replay: &ReplaySummary) -> Result<History> {
+    pub fn finish(self, replay: &ReplaySummary) -> Result<History> {
+        self.finish_with_evidence(replay)
+            .map(|(history, ..)| history)
+    }
+
+    fn finish_with_evidence(
+        mut self,
+        replay: &ReplaySummary,
+    ) -> Result<(History, super::actors::Actors, loadout::Loadout)> {
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -516,7 +525,7 @@ impl Builder {
         self.history.coverage.inventory_rows = self.loadout.rows();
         self.history.resolve(&actors, &self.extra)?;
         self.history.compare(&self.loadout)?;
-        Ok(self.history)
+        Ok((self.history, actors, self.loadout))
     }
 }
 

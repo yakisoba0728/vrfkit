@@ -239,10 +239,15 @@ impl History {
                 continue;
             };
             let round = round_at(&self.rounds, call.source.time_ms);
-            let inventory = link
-                .origin
-                .as_ref()
-                .and_then(|o| loadout.find(o.character_net_guid, o.ability_net_guid, call));
+            let inventory = link.origin.as_ref().and_then(|o| {
+                loadout.find(
+                    o.character_net_guid,
+                    o.ability_net_guid,
+                    None,
+                    call.fields.start,
+                    call.source,
+                )
+            });
             let binding = match (
                 &link.origin,
                 link.sender,

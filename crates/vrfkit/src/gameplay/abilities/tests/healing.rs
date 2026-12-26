@@ -1,9 +1,9 @@
 use super::*;
 
-const ITEM: u32 = 200;
+pub(super) const ITEM: u32 = 200;
 
 impl Fixture {
-    fn bound() -> Self {
+    pub(super) fn bound() -> Self {
         let mut f = Self::new();
         f.actors[2] = actor(ITEM, ABILITY);
         f.fields.extend([
@@ -22,7 +22,7 @@ impl Fixture {
         f
     }
 
-    fn single(&mut self, item: u32) {
+    pub(super) fn single(&mut self, item: u32) {
         self.fields.push(FieldRecord {
             object_net_guid: Some(18),
             time_ms: 420,
@@ -30,7 +30,7 @@ impl Fixture {
         });
     }
 
-    fn observation(&mut self, route: Route, row: FieldRecord, value: Value) -> u64 {
+    pub(super) fn observation(&mut self, route: Route, row: FieldRecord, value: Value) -> u64 {
         let start = self.fields.len();
         self.fields.push(row);
         self.calls.push(Observation {

@@ -1,7 +1,7 @@
 //! A slot can be rebound and a multi-item change can leave an index
 //! untouched. Keep the three distinct ordinals used to identify an item.
 
-use super::{Error, ModifierLayout, Result, health};
+use super::{Error, ModifierLayout, RecordProvenance, Result};
 use crate::gameplay::{
     InputSummary, SlotSelection,
     actors::Actors,
@@ -45,13 +45,12 @@ impl<T> Timed<T> {
         }
     }
 
-    fn latest<'a>(writes: &'a [Self], call: &health::Call) -> Option<&'a Self> {
-        let n = writes.partition_point(|w| w.ordinal < call.fields.start);
+    fn latest(writes: &[Self], ordinal: u64, at: RecordProvenance) -> Option<&Self> {
+        let n = writes.partition_point(|w| w.ordinal < ordinal);
         // If the last write has a later clock, do not fall back to an
         // earlier value that it may have overwritten.
         let prior = writes[..n].last()?;
-        (prior.time <= call.source.time_ms && prior.packet <= call.source.packet_id)
-            .then_some(prior)
+        (prior.time <= at.time_ms && prior.packet <= at.packet_id).then_some(prior)
     }
 }
 
@@ -134,26 +133,7 @@ impl Loadout {
                 .or_default()
                 .push(Timed::new(row, ordinal, binding));
         } else {
-            if group == MULTI {
-                let Some(Ok(Value::MultiContents(update))) = multi.map(|obs| &obs.value) else {
-                    return Err(Error::Inventory);
-                };
-                if schema.field(group, 2) != Some(("MultiContents", 31807053)) {
-                    return Err(Error::Declaration);
-                }
-                let raw = row.raw_bits.as_deref().ok_or(Error::Inventory)?;
-                if vrf_decode::replicated::multi_contents(raw, row.bit_count).as_ref() != Ok(update)
-                {
-                    return Err(Error::Inventory);
-                }
-                self.state
-                    .multi(row, ordinal, update)
-                    .map_err(|_| Error::Inventory)?;
-            } else {
-                self.state
-                    .single(row, ordinal)
-                    .map_err(|_| Error::Inventory)?;
-            }
+            self.contents(row, ordinal, schema, multi)?;
             let (_, writes) = self
                 .state
                 .inventory
@@ -168,24 +148,62 @@ impl Loadout {
         Ok(())
     }
 
+    fn contents(
+        &mut self,
+        row: &FieldRecord,
+        ordinal: u64,
+        schema: PacketSchema<'_>,
+        multi: Option<&Observation>,
+    ) -> Result<()> {
+        if row.group_path.as_ref() == SINGLE {
+            return self
+                .state
+                .single(row, ordinal)
+                .map_err(|_| Error::Inventory);
+        }
+        let Some(Ok(Value::MultiContents(update))) = multi.map(|obs| &obs.value) else {
+            return Err(Error::Inventory);
+        };
+        if schema.field(MULTI, 2) != Some(("MultiContents", 31807053)) {
+            return Err(Error::Declaration);
+        }
+        let raw = row.raw_bits.as_deref().ok_or(Error::Inventory)?;
+        if vrf_decode::replicated::multi_contents(raw, row.bit_count).as_ref() != Ok(update) {
+            return Err(Error::Inventory);
+        }
+        self.state
+            .multi(row, ordinal, update)
+            .map_err(|_| Error::Inventory)
+    }
+
     pub fn rows(&self) -> u64 {
         self.state.slot_writes + self.state.single_writes + self.state.multi_writes
     }
 
-    pub fn find(&self, actor: u32, item: u32, call: &health::Call) -> Option<Slot> {
+    /// If a cast independently names the slot, require a unique occurrence
+    /// there. For a heal the item must be unique across the entire inventory.
+    pub fn find(
+        &self,
+        actor: u32,
+        item: u32,
+        selected: Option<u8>,
+        ordinal: u64,
+        at: RecordProvenance,
+    ) -> Option<Slot> {
         if item == 0 || item & 1 != 0 {
             return None;
         }
         let mut result = None;
-        for (&(_, slot), history) in self.slots.range((actor, 0)..=(actor, u8::MAX)) {
-            let Some(link) = Timed::latest(history, call) else {
+        let slots = (actor, selected.unwrap_or(0))..=(actor, selected.unwrap_or(u8::MAX));
+        for (&(_, slot), history) in self.slots.range(slots) {
+            let Some(link) = Timed::latest(history, ordinal, at) else {
                 continue;
             };
             let binding = link.value;
             let Some(entries) = self
                 .items
                 .get(&(actor, binding.slot_net_guid))
-                .and_then(|items| Timed::latest(items, call))
+                .and_then(|items| Timed::latest(items, ordinal, at))
             else {
                 continue;
             };

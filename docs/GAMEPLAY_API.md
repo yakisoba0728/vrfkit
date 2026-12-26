@@ -9,6 +9,7 @@ Parquet. The low-level [Event helpers](#contract),
 [gameplay effect histories](#gameplay-effect-histories),
 [damage and health histories](#damage-and-health-histories),
 [cast statistics and healing](#cast-statistics-and-healing),
+[cast locations and effect contexts](#cast-locations-and-effect-contexts),
 [target registrations](#target-registrations),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
@@ -616,6 +617,58 @@ component arrays, repeated writes to the same supporting property, mixed
 times and sparse initial positions are errors. A snapshot supplies no
 main-stream cast ID, inferred call sequence or cross-snapshot identity.
 
+### Cast locations and effect contexts
+
+Use `gameplay::abilities::contexts` to test whether an effect causer
+opened at an observed effect location. A single pass keeps both complete
+histories in `abilities()` and `effects()`. For a shared read select
+`contexts::Builder::WIRE_ROUTES` and pass every event to the builder.
+
+```rust
+use vrfkit::gameplay::abilities::contexts::{self, Reason, View};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (h, _) = contexts::read_path("match.vrf")?;
+    for g in h.groups() {
+        if let Ok(link) = g.result(View::All) {
+            let cast = &h.abilities().casts()[link.cast];
+            println!("{} changes, first frame {}, observed earlier {}",
+                     g.changes.len(), cast.first, link.observed_before());
+        }
+    }
+    println!("{} conflicting groups",
+             h.unresolved(View::All, Reason::MultipleCasts));
+    Ok(())
+}
+```
+
+Group the changes by three distinct nonzero dynamic references and the
+optional context word. Absence and a written zero stay separate. The
+word never selects a cast. The causer's first opening must include a
+complete, finite spawn point with at least one nonzero coordinate. Each
+location axis rounds to tenths, half away from zero, before conversion to
+the actor's `f32` format. All three coordinates must agree exactly. The
+first cast observation can precede or follow the opening by up to 20 seconds.
+
+| View | Positions compared |
+|---|---|
+| `View::Final` | Last frame of each cast. A single matching position supplies the location check used by `extract_cast_effects.py`. |
+| `View::All` | Every frame. An overwritten position can explain a previously unmatched opening or supply a competing cast. |
+
+Inspect `g.candidates(view)` even when a comparison fails. Every position
+keeps the frame and field ordinal of each matching write, including
+explicit rewrites. Several matching positions can agree on a single cast.
+The reader checks them all and leaves the position ambiguous. The coverage
+counters separate these groups from single-position matches.
+
+The actor interval must cover every change by time. The opening, cast and
+changes must agree on the round. The last preceding item owner must be the
+source. The named slot must contain the item exactly once at the first
+change. `Link::observed_before` additionally checks the causer's packet
+interval and whether the cast and a matching location in this view had
+already been observed. A carried row can predate its first appearance on
+the cast. Both views are retrospective comparisons. They establish
+neither the cause of the effect nor player credit.
 
 ## Target registrations
 

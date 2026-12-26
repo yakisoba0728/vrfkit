@@ -1,6 +1,7 @@
 //! Start with artificial array bits, let the ordinary sink project the
 //! children and then give the same callbacks to the ability reader.
 
+mod effects;
 mod healing;
 mod snapshots;
 mod windows;
@@ -182,7 +183,7 @@ impl Fixture {
         let mut summary = ReplayReader
             .read_with_options(
                 &replay_preamble(),
-                ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
+                ReadOptions::default().with_wire_routes(contexts::Builder::WIRE_ROUTES),
                 |_| Ok::<_, ()>(()),
             )
             .unwrap();
@@ -263,26 +264,36 @@ impl Fixture {
         self.fields.len() as u64 - 1
     }
 
-    fn collect(mut self) -> Result<History> {
-        let mut builder = Builder::default();
-        builder.observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
+    fn feed<E: Copy + PartialEq + std::fmt::Debug>(
+        &mut self,
+        mut observe: impl FnMut(&ReplayEvent<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
+        let first = self.actors.partition_point(|a| a.packet_id == 0);
         let records = ReplayRecords {
             schema: PacketSchema(&self.cache),
-            actors: &self.actors,
+            actors: &self.actors[..first],
             fields: &self.fields,
-            wire_routes: Routes::only(Builder::WIRE_ROUTES),
+            wire_routes: Routes::only(contexts::Builder::WIRE_ROUTES),
             wire_values: Some(&self.calls),
             ..batch(&[], &[])
         };
         let event = ReplayEvent::Records(records);
-        if let Err(e) = builder.observe(&event) {
-            assert_eq!(builder.observe(&event), Err(e));
-            assert_eq!(builder.finish(&self.summary), Err(e));
+        if let Err(e) = observe(&event) {
+            assert_eq!(observe(&event), Err(e));
             return Err(e);
+        }
+        if first < self.actors.len() {
+            observe(&ReplayEvent::Records(ReplayRecords {
+                actors: &self.actors[first..],
+                fields: &[],
+                wire_values: Some(&[]),
+                ..records
+            }))?;
         }
         // Round declarations may follow the affected field callbacks.
         for body in &self.events {
-            builder.observe(&ReplayEvent::ContainerEvent(
+            observe(&ReplayEvent::ContainerEvent(
                 parse_event_chunk(body).unwrap(),
             ))?;
         }
@@ -297,7 +308,16 @@ impl Fixture {
         self.summary.field_rows = self.fields.len() as u64;
         self.summary.actor_rows = self.actors.len() as u64;
         self.summary.event_chunks = self.events.len() as u64;
-        self.summary.packets = 1;
+        self.summary.packets = 1 + u32::from(first < self.actors.len());
+        Ok(())
+    }
+
+    fn collect(mut self) -> Result<History> {
+        let mut builder = Builder::default();
+        if let Err(e) = self.feed(|event| builder.observe(event)) {
+            assert_eq!(builder.finish(&self.summary), Err(e));
+            return Err(e);
+        }
         builder.finish(&self.summary)
     }
 }
