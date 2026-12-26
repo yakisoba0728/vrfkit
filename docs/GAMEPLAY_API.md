@@ -6,6 +6,7 @@ the replay directly. Neither requires an export directory, Python, Arrow or
 Parquet. The low-level [Event helpers](#contract),
 [input and inventory tracker](#controller-inputs-and-inventory),
 [connection history](#connection-history),
+[gameplay effect histories](#gameplay-effect-histories),
 [target registrations](#target-registrations),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
@@ -379,6 +380,58 @@ The measured status range is 1 through 4. These numbers carry no asserted
 engine labels. A clear of a controller reference does not establish why it
 cleared. The result excludes account strings. Treat local actor histories
 and AFK observations as sensitive.
+
+## Gameplay effect histories
+
+`gameplay::effects::read_path` follows `ActiveGameplayEffects` updates on
+each component. The same item can arrive through several physical
+[wire sources](RUST_API.md#declaration-checked-wire-values). The history
+preserves the source of each first and last change and explicit deletion.
+
+```rust
+use vrfkit::gameplay::effects::{self, End};
+
+fn deleted(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = effects::read_path(path)?;
+    println!("{} refused windows, blocks {:?}", history.refusals().len(),
+             replay.block_verdict());
+    for item in history.lifetimes() {
+        if let End::Deleted(at) = item.end {
+            println!("{} updates, last at row {}, deleted at row {}",
+                     item.observations, item.last.row_ordinal, at.row_ordinal);
+        }
+    }
+    Ok(())
+}
+```
+
+* `lifetimes()` follows the first physical write to each item, with ties
+  in wire order. The key includes actor, component and signed replication
+  ID. A repeated ID on another component has an independent history.
+* A changed start clock increments `start_time_changes`. The last server
+  world time is distinct from the replay millisecond. Keep the transmitted
+  duration and stack count even on a repeated update. No duration or gap
+  supplies a deletion clock.
+* Each component starts at base key zero. An unexpected base interrupts
+  that component before any deletes or changes in the new window.
+  A different definition for the same active ID interrupts just that ID.
+  An orphan deletion is counted. A later change can reuse a deleted ID.
+* `End::RejectedWindow(index)` points into `refusals()`. A refused window
+  invalidates open items on its own component and clears that key. A
+  history still open at the end retains `End::StreamEnd`. Interruption and
+  end of stream make no claim about removal.
+* `coverage` includes main route counters and the separate changes,
+  deletions, interruptions and repeated updates. Check the accompanying
+  replay summary for transport losses. Definition paths must agree with
+  the final main registry. The history is local to one replay.
+
+For a combined read, include `effects::Builder::WIRE_ROUTES` in the
+selected routes. Pass every reader event to `observe(&event)` and call
+`finish(&summary)` after the read succeeds. This builder ignores checkpoint
+snapshots. To inspect the original changed items, context or either nested
+array, read `wire::Value::GameplayEffects` in the same callback. Snapshot
+observations use their own registry. These updates do not establish an
+ability cast or identify a player to credit.
 
 ## Target registrations
 

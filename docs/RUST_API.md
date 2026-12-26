@@ -538,7 +538,9 @@ attributes and evaluated magnitudes are independent lists. Keep source,
 causer and associated NetGUIDs local to the same stream. A reference
 alone does not establish player credit. The original stand-alone decoder
 also accepts unaligned windows via `gameplay_effects::decode_reader`.
-Use `class_net_cache_body` to check and strip one exact envelope.
+Use `class_net_cache_body` to check and strip one exact envelope. The
+[gameplay effect history](GAMEPLAY_API.md#gameplay-effect-histories)
+joins main-stream observations by actor, component and replication ID.
 
 For `AbilityTunings`, each `AbilityTuning` has a `tag_name` resolved in the
 current pass, the six original `values` and the outer `class_package` of

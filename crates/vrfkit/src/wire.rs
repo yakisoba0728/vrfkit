@@ -326,6 +326,36 @@ pub struct RouteCounts {
     pub leaves: u64,
 }
 
+impl RouteCounts {
+    pub(crate) fn observe(&mut self, source: &[FieldRecord], value: &Result<Value, Error>) {
+        self.observed += 1;
+        match value {
+            Ok(v) => {
+                self.decoded += 1;
+                self.consumed_bits += source
+                    .iter()
+                    .map(|row| u64::from(row.bit_count))
+                    .sum::<u64>();
+                let (elements, leaves) = v.dimensions();
+                self.elements += elements;
+                self.leaves += leaves;
+            }
+            Err(Error::Unmeasured) => self.unmeasured += 1,
+            Err(Error::Declaration) => self.declaration_refusals += 1,
+            Err(
+                Error::Array(_)
+                | Error::Input(_)
+                | Error::ContinuousEffect(_)
+                | Error::GameplayEffect(_)
+                | Error::Melee(_)
+                | Error::Notification(_)
+                | Error::Code
+                | Error::Asset,
+            ) => self.wire_errors += 1,
+        }
+    }
+}
+
 /// All route counters in one stream or checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -338,6 +368,10 @@ impl Counts {
     #[must_use]
     pub fn get(&self, route: Route) -> &RouteCounts {
         &self.totals[route as usize]
+    }
+
+    pub(crate) fn get_mut(&mut self, route: Route) -> &mut RouteCounts {
+        &mut self.totals[route as usize]
     }
 
     /// Fixed order, including zeroes for every unselected route.
@@ -413,32 +447,7 @@ impl Capture {
 
     fn record(&mut self, source: &[FieldRecord], route: Route, value: Result<Value, Error>) {
         debug_assert!(self.counts.routes.contains(route));
-        let totals = &mut self.counts.totals[route as usize];
-        totals.observed += 1;
-        match &value {
-            Ok(v) => {
-                totals.decoded += 1;
-                totals.consumed_bits += source
-                    .iter()
-                    .map(|row| u64::from(row.bit_count))
-                    .sum::<u64>();
-                let (elements, leaves) = v.dimensions();
-                totals.elements += elements;
-                totals.leaves += leaves;
-            }
-            Err(Error::Unmeasured) => totals.unmeasured += 1,
-            Err(Error::Declaration) => totals.declaration_refusals += 1,
-            Err(
-                Error::Array(_)
-                | Error::Input(_)
-                | Error::ContinuousEffect(_)
-                | Error::GameplayEffect(_)
-                | Error::Melee(_)
-                | Error::Notification(_)
-                | Error::Code
-                | Error::Asset,
-            ) => totals.wire_errors += 1,
-        }
+        self.counts.get_mut(route).observe(source, &value);
         let fields = self.start..self.start + source.len();
         self.start = fields.end;
         self.rows.push(Observation {

@@ -10,12 +10,14 @@
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
 //! preceding field writes. [`connections`] tracks independently owned AFK and
-//! status votes. [`targets`] links reusable target IDs to actor lifetimes
-//! and checkpoints. All observations remain provisional until the read
+//! status votes. [`effects`] follows explicit gameplay-effect updates and
+//! deletions. [`targets`] links reusable target IDs to actor lifetimes and
+//! checkpoints. All observations remain provisional until the read
 //! ends successfully. File order need not be timestamp order.
 
 mod actors;
 pub mod connections;
+pub mod effects;
 mod identity;
 mod inputs;
 mod records;
