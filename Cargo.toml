@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/oozextract"]
 members = ["crates/*", "dev/vrf-testkit", "tools/extract_component_classes"]
 
 [workspace.package]
@@ -23,7 +24,7 @@ vrf-movement = { path = "crates/vrf-movement" }
 vrf-decode = { path = "crates/vrf-decode" }
 vrf-testkit = { path = "dev/vrf-testkit" }
 thiserror = "2"
-oozextract = "0.5.4"
+oozextract = { path = "vendor/oozextract", version = "=0.5.4" }
 # Payloads <=16 bytes stay inline; `union`'s unsafe is smallvec's, not ours.
 smallvec = { version = "1", features = ["union"] }
 

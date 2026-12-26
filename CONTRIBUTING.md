@@ -45,6 +45,7 @@ cargo +1.86.0 fmt --check
 cargo +1.86.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +1.86.0 test -p vrfkit --no-default-features --locked
 cargo +1.86.0 test -p vrfkit --examples --locked
+cargo +1.86.0 test -p oozextract --lib --locked
 cargo +1.86.0 test -p vrf-container --no-default-features --locked
 RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --all-features --no-deps --locked
 VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrf-export --test roundtrip write_interop_files --locked -- --exact

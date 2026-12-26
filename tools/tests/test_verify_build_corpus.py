@@ -689,6 +689,12 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["provenance"]["evidence_sha256"], hashlib.sha256(raw).hexdigest())
 
+    def test_provenance_includes_the_vendored_decoder(self):
+        sources = audit.crate_sources(audit.REPO)
+        decoder = audit.REPO / "vendor" / "oozextract"
+        self.assertIn(decoder / "Cargo.toml", sources)
+        self.assertIn(decoder / "src" / "decoder" / "mod.rs", sources)
+
     def test_denied_crate_subfolder_cannot_omit_the_source_digest(self):
         repo = self.tmp()
         (repo / "Cargo.toml").write_bytes(b"[workspace]\n")

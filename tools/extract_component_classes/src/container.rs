@@ -190,9 +190,8 @@ fn check_prefix(size: u64) -> Result<()> {
 /// indexing), and a panic here would abort the scan's whole worker scope, so
 /// the call is a `catch_unwind` boundary: the output buffer and extractor
 /// live inside it, a panic becomes an error naming it, and no half-written
-/// buffer escapes. A stack overflow in the codec's unbounded recursion is no
-/// panic: it still aborts the process. The reservation is fallible for the same reason the rest of
-/// this file's are: `size` is the TOC's claim.
+/// buffer escapes. The vendored decoder bounds compressed entropy nesting
+/// before descent. The reservation is fallible because the TOC supplies `size`.
 fn inflate_oodle(raw: &[u8], size: usize) -> std::result::Result<(Vec<u8>, usize), String> {
     guard_codec(|| {
         let mut decoded = Vec::new();

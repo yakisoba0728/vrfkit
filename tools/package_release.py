@@ -45,12 +45,14 @@ def validate_identity(tag: str, commit: str) -> bool:
 def crate_sources(repository: Path) -> list[Path]:
     """Rust sources followed by crate manifests, in the order hashed by the build audit."""
     sources, manifests = [], []
-    for _, paths, _ in walk_directories(repository / "crates"):
-        for path in paths:
-            if path.match("*.rs"):
-                sources.append(path)
-            elif path.match("Cargo.toml"):
-                manifests.append(path)
+    # A path dependency has no registry checksum in Cargo.lock.
+    for directory in ("crates", "vendor/oozextract"):
+        for _, paths, _ in walk_directories(repository / directory):
+            for path in paths:
+                if path.match("*.rs"):
+                    sources.append(path)
+                elif path.match("Cargo.toml"):
+                    manifests.append(path)
     return sorted(sources) + sorted(manifests)
 
 

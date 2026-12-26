@@ -299,10 +299,9 @@ fn archive_sizes(
 /// prints the codec's panic message to stderr before the error is returned.
 /// Under `panic = "abort"` there is nothing to catch and the process exits.
 ///
-/// A stack overflow is no panic, and `oozextract` 0.5.4 nests entropy arrays
-/// without a depth limit: a crafted 10 KB archive (1,700 levels) overflows a
-/// 2 MiB thread stack and aborts the process past this boundary. Only the codec
-/// can refuse the depth.
+/// The vendored decoder separately limits nested compressed entropy blocks to
+/// eight per call path. It returns an ordinary decompression error before
+/// entering another block. Stack exhaustion cannot be caught by unwinding.
 ///
 /// We assert unwind safety for the codec's borrow of `out` because the public
 /// readers clear it on every error, including a caught panic or framing error.

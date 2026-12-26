@@ -1,0 +1,23 @@
+# oozextract for vrfkit
+
+This is the synchronous portable library from [oozextract
+0.5.4](https://github.com/lvlvllvlvllvlvl/oozextract/tree/320dc3aeb7214c114b5475ae02d89dc2f5738df6).
+The crates.io archive SHA-256 is
+`0e0296c8b223f00ed2bc0556de95d20a20a536fd5b79a1b0b59ff579972a5577`.
+Its Cargo manifest declares MIT. The archive contains no separate license
+file or copyright line. The MIT terms accompany this copy in [LICENSE](LICENSE)
+and the packaged CLI in [NOTICE.md](../../NOTICE.md).
+
+## Local changes
+
+- `Core::with_entropy_level` limits compressed entropy dispatch to eight
+  levels per path, including nested arrays and RLE. Refusal uses the
+  decoder's ordinary error result. Successful siblings reuse the budget.
+- This private library uses Rust 2024 and forbids unsafe code. The optional
+  x86 intrinsics, async adapters, wasm bindings, command, benchmarks,
+  upstream fixture tests and unused dependencies are omitted. The portable
+  implementation and synchronous read interface are retained.
+- When updating, review every path back into entropy decoding, rerun
+  `cargo +1.86.0 test -p oozextract --lib --locked` and compare the
+  workspace's replay exports. Keep the path dependency until an upstream
+  release enforces the same bound.
