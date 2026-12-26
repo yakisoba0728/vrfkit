@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from domain_lifetimes import Dormancy
+from domain_lifetimes import Dormancy, channel_opening
 from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
@@ -33,6 +33,7 @@ class Actors:
         self._optional_channel = optional_channel
         self._dormancy = Dormancy()
         self.wake_ordinals = set()
+        self._channel_events = {}  # Only actors that release a channel without closing.
         self._woken = {}  # actor -> [(packet_id, time_ms, open record on the new channel)]
         for i, row in enumerate(rows):
             self.add(i, row)
@@ -50,6 +51,11 @@ class Actors:
         if not actor or (actor & 1 and not self._include_static):
             return
         woke = self._dormancy.continues(actor, event)
+        if event == "dormant" and actor in self.opens and actor not in self._channel_events:
+            opened = self.opens[actor]
+            self._channel_events[actor] = [(opened["physical_row_ordinal"], opened)]
+        if actor in self._channel_events:
+            self._channel_events[actor].append((ordinal, row))
         if event == "dormant":
             return
         if woke and row["class_path"] == self.opens[actor]["class_path"]:
@@ -67,6 +73,11 @@ class Actors:
         columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
         table = read_parquet(export / "actors.parquet", columns=columns)
         return cls(column_records(table, columns), include_static=include_static)
+
+    @property
+    def dormant_guids(self):
+        """Actors with at least one channel release, including those never woken."""
+        return self._channel_events.keys()
 
     @property
     def wakes(self):
@@ -88,6 +99,10 @@ class Actors:
         if not opened or not is_u32(channel):
             return None
         current = opened.get("channel_index")
+        events = self._channel_events.get(row["actor_net_guid"])
+        if events and not channel_opening(events, row, allow_close=True, allow_open_packet=True,
+                                          require_channel=current is not None):
+            return None
         return opened if channel == current or (self._optional_channel and current is None) else None
 
     def at(self, actor, row):

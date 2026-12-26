@@ -162,6 +162,26 @@ class DormantActors(unittest.TestCase):
         self.assertIsNone(actors.at(8, moment(9)))
         self.assertEqual((actors.conflicts, actors.wakes), (set(), 1))
 
+    def test_live_dormant_actors_cannot_write_until_they_wake(self):
+        lifecycle_rows = [*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("dormant", 9, 7),
+                          lifecycle("open", 4, 10), lifecycle("close", 4, 11)]
+        for optional in (False, True):
+            rows = [dict(row) for row in lifecycle_rows]
+            if optional:
+                for row in rows:
+                    del row["channel_index"]
+            actors = Actors(rows, optional_channel=optional)
+            for packet, channel, allowed in ((1, 4, True), (2, 4, True), (3, 4, False), (5, 9, True),
+                                             (7, 9, True), (8, 9, False), (10, 4, True), (11, 4, True)):
+                with self.subTest(packet=packet, optional=optional):
+                    write = dict(moment(packet), channel_index=channel, actor_net_guid=8)
+                    self.assertIsNotNone(actors.at(8, write))
+                    self.assertEqual(actors.on_channel(write) is not None, allowed)
+            for packet, time in ((2, 3), (3, 2), (4, 5), (5, 4)):
+                with self.subTest(packet=packet, time=time, optional=optional):
+                    write = dict(actor_net_guid=8, channel_index=4, time_ms=time, packet_id=packet)
+                    self.assertIsNone(actors.on_channel(write))
+
     def test_a_close_must_use_the_last_channel(self):
         actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 4, 8)])
         self.assertIsNone(actors.at(8, moment(6)))

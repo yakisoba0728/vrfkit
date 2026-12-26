@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
-from domain_lifetimes import Dormancy
+from domain_lifetimes import Dormancy, channel_opening
 from export_scan import is_u32
 from player_identity import FINAL_PROVENANCE, player_bodies
 from wire_bits import (InputError, column_records, iter_selected, read_parquet,
@@ -52,7 +52,7 @@ def classify_candidate(class_path: str | None) -> dict | None:
     if len(parts) < 5 or parts[:3] != ["", "Game", "Characters"]:
         return None
     character = parts[3]
-    if character.startswith("_"):
+    if character.startswith("_") or not all(parts[3:]):
         return None
     evidence = next((part for part in parts[4:-1]
                      if part.casefold() == "abilities"
@@ -114,20 +114,13 @@ def _sources(export_dir):
     return bodies, actors, fields_by_actor
 
 
-def _channel_at(channels: list, position: tuple[int, int]) -> int:
-    """The channel the lifetime was on; `channels` holds (from position, channel)."""
-    return next(channel for start, channel in reversed(channels) if start <= position)
-
-
-def _bounded(rows: list[dict], instance: dict, end: tuple[int, int] | None,
-             before: tuple[int, int] | None) -> list[dict]:
-    """The actor's field rows on its channel, from this lifetime's open to its end."""
-    start = _position(instance)
+def _bounded(rows, instance, before):
+    """The actor must still hold the channel on both clocks when it writes."""
+    events = tuple(enumerate((instance, *instance["following_events"])))
     return [row for row in rows
-            if _position(row) >= start
-            and row["channel_index"] == _channel_at(instance["channels"], _position(row))
-            and (end is None or _position(row) <= end)
-            and (before is None or _position(row) < before)]
+            if (before is None or (row["time_ms"] <= before[0] and row["packet_id"] <= before[1]
+                                   and _position(row) != before))
+            and channel_opening(events, row, allow_close=True, allow_open_packet=True)]
 
 
 def _player_link(references: tuple, players: dict, ambiguous: bool) -> tuple[int | None, bool]:
@@ -146,8 +139,8 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
                and row.get("group_path") == instance["class_path"]]
     owner = _reference(related, "Owner")
     instigator = _reference(related, "Instigator")
-    link, two_players = _player_link((owner, instigator), bodies.subjects,
-                                     instance["same_packet_reopen"])
+    ambiguous = instance["same_packet_reopen"] or instance["wake_class_conflict"] or ended_by == "wake_class_conflict"
+    link, two_players = _player_link((owner, instigator), bodies.subjects, ambiguous)
     reasons = {
         ended_by,
         "wake_class_conflict" if instance["wake_class_conflict"] else None,
@@ -215,13 +208,12 @@ class _Lifetimes:
 
     def _finish(self, instance: dict, close_row: dict | None, ended_by: str | None,
                 before: tuple[int, int] | None) -> None:
-        end = _position(close_row) if close_row else None
-        bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, end, before)
+        bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, before)
         self.records.append(_record(instance, close_row, ended_by, bounded, self._bodies))
 
     def _release(self, actor: int) -> dict:
         instance = self._open.pop(actor)
-        channel = instance["channels"][-1][1]
+        channel = instance["current_channel"]
         if self._awake_on.get(channel) == actor:
             del self._awake_on[channel]
         return instance
@@ -253,16 +245,15 @@ class _Lifetimes:
             self._finish(previous, None, ended_by, position)
         if woken is not None:
             self.wakes += 1
-            if woken["channels"][-1][1] != channel:
-                woken["channels"].append((position, channel))
             woken["following_events"].append(row)
         else:
             classification = classify_candidate(class_path)
             if not classification:
                 return
             woken = {**row, "classification": classification, "following_events": [],
-                     "channels": [(position, channel)], "same_packet_reopen": same_packet,
+                     "same_packet_reopen": same_packet,
                      "wake_class_conflict": conflict}
+        woken["current_channel"] = channel
         self._open[guid] = woken
         self._awake_on[channel] = guid
 

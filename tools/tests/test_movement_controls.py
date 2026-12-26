@@ -69,7 +69,8 @@ class ControlTests(unittest.TestCase):
 
     def test_partial_packet_cannot_start_on_an_earlier_controller_channel(self):
         first = f.actor(34, f.OWNER, 21)
-        wakes = [dict(first, event="dormant", packet_id=6), dict(first, channel_index=22, packet_id=7)]
+        wakes = [dict(first, event="dormant", time_ms=80, packet_id=6),
+                 dict(first, channel_index=22, time_ms=80, packet_id=7)]
         roster = f.roster(*wakes, controller=first)
         for start, end in ((5, 8), (6, 7)):
             with self.subTest(start=start, end=end), self.assertRaisesRegex(WireError, "movement_controller"):
@@ -77,6 +78,17 @@ class ControlTests(unittest.TestCase):
         for start, end, channel in ((4, 5, 21), (7, 8, 22), (7, 7, 22)):
             with self.subTest(start=start, end=end):
                 self.project(f.rows(initial_packet_id=start, packet_id=end, channel_index=channel), roster)
+
+    def test_controller_cannot_write_while_its_channel_is_released(self):
+        first = f.actor(34, f.OWNER, 22)
+        dormant = dict(first, event="dormant", time_ms=80, packet_id=6)
+        wake = dict(first, time_ms=80, packet_id=9)
+        for events, start, end in (((dormant,), 7, 8), ((dormant, wake), 7, 8), ((dormant, wake), 8, 9)):
+            roster = f.roster(*events, controller=first)
+            with self.subTest(start=start, end=end, wake=len(events)), self.assertRaisesRegex(
+                    WireError, "movement_controller"):
+                self.project(f.rows(initial_packet_id=start, packet_id=end), roster)
+        self.project(f.rows(initial_packet_id=9, packet_id=10), f.roster(dormant, wake, controller=first))
 
     def test_coordinates_nulls_signed_words_and_fields(self):
         rows = f.rows(4, flags=[7, 0, 4, 1], optional_byte=[7, 0, 0, 0], unused_byte=[1, 3, 0, 5],

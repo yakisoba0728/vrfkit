@@ -153,7 +153,7 @@ class AbilityLifecycleTests(TempDirTestCase):
                           self.actor(20, 2, 7, 100, "dormant"),
                           self.actor(25, 3, 7, 200, "open", path),
                           self.actor(30, 4, 8, 100, "open", path),
-                          self.actor(40, 5, 8, 100, "close")],
+                          self.actor(40, 8, 8, 100, "close")],
                          [self.field(31, 6, 7, 100, "Owner", 60),
                           self.field(35, 7, 8, 100, "Owner", 50)])
         self.assertEqual([row["actor_net_guid"] for row in doc["records"]], [100, 200])
@@ -164,6 +164,34 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertEqual(first["replicated_owner"]["net_guid"], 50)
         self.assertEqual(first["linked_player_subject"], "player-50")
         self.assertEqual(doc["totals"]["woke_from_dormancy"], 1)
+
+    def test_owner_writes_need_both_clocks_and_an_active_channel(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        actors = [self.actor(10, 10, 7, 100, "open", path), self.actor(20, 20, 7, 100, "dormant"),
+                  self.actor(30, 30, 8, 100, "open", path), self.actor(40, 40, 8, 100, "close")]
+        for ms, packet, channel, valid in ((11, 9, 7, False), (10, 10, 7, True), (20, 20, 7, True),
+                                            (25, 25, 7, False), (31, 29, 8, False), (30, 30, 8, True),
+                                            (39, 41, 8, False), (40, 40, 8, True)):
+            with self.subTest(ms=ms, packet=packet, channel=channel):
+                row, = self.write(actors, [self.field(ms, packet, channel, 100, "Owner", 50)])["records"]
+                self.assertEqual(row["linked_player_net_guid"], 50 if valid else None)
+
+    def test_wake_class_conflict_keeps_references_without_a_player_link(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        other = "/Game/Characters/Sarge/S0/Ability_E/Wall.Wall_C"
+        actors = [self.actor(10, 10, 7, 100, "open", path), self.actor(20, 20, 7, 100, "dormant"),
+                  self.actor(30, 30, 8, 100, "open", other)]
+        fields = [self.field(15, 15, 7, 100, "Owner", 50), self.field(35, 35, 8, 100, "Owner", 50, other)]
+        for row in self.write(actors, fields)["records"]:
+            with self.subTest(path=row["class_path"]):
+                self.assertEqual(row["replicated_owner"]["net_guid"], 50)
+                self.assertIn("wake_class_conflict", row["unresolved_reasons"])
+                self.assertIsNone(row["linked_player_subject"])
+
+    def test_missing_character_or_asset_segment_is_not_an_ability_class(self):
+        for path in ("/Game/Characters//S0/Ability_E/A.A_C", "/Game/Characters/Sarge/S0/Ability_E/"):
+            with self.subTest(path=path):
+                self.assertIsNone(lifecycle.classify_candidate(path))
 
     def test_a_wake_under_another_class_is_a_conflict_not_a_continuation(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"

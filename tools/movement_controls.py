@@ -84,23 +84,20 @@ def _bounds(actors, actor, owner):
             end["time_ms"] if end else 0xFFFFFFFF, path == owner, body(path))
 
 
-def _woken_channels(rows, actors, key, channel):
-    """The channel column, with a woken actor's rows moved to the channel in force at each row."""
-    values = np.asarray(rows[key])
-    for actor in np.unique(values).tolist():
-        if not actors.woken(actor):
-            continue
-        for i in np.flatnonzero(values == actor).tolist():
-            packet, time = int(rows["packet_id"][i]), int(rows["time_ms"][i])
-            found = actors.at(actor, {"packet_id": packet, "time_ms": time})
-            # A fragmented RPC must have started on the same channel as it
-            # finished. The character sample itself is scoped to completion.
-            if found and key == "actor_net_guid" and rows["initial_packet_id"][i] != packet:
-                start = actors.at(actor, {"packet_id": int(rows["initial_packet_id"][i]), "time_ms": time})
-                if not start or start["channel_index"] != found["channel_index"]:
-                    found = None
+def _dormant_channels(rows, actors, key, channel):
+    """A character reference survives sleep. The RPC's controller must hold its channel."""
+    for actor in actors.dormant_guids:
+        for i in np.flatnonzero(rows[key] == actor).tolist():
+            row = {"time_ms": int(rows["time_ms"][i]), "packet_id": int(rows["packet_id"][i])}
+            if key == "actor_net_guid":
+                row.update(actor_net_guid=actor, channel_index=int(rows["channel_index"][i]))
+                found = actors.on_channel(row)
+                if found and rows["initial_packet_id"][i] != row["packet_id"]:
+                    row["packet_id"] = int(rows["initial_packet_id"][i])
+                    found = actors.on_channel(row)
+            else:
+                found = actors.at(actor, row)
             channel[i] = found["channel_index"] if found else -1
-    return channel
 
 
 def _openings(rows, actors, key, owner=None):
@@ -114,8 +111,7 @@ def _openings(rows, actors, key, owner=None):
                  & (rows["time_ms"] >= np.int64(t0)) & (rows["time_ms"] <= np.int64(t1)))
         n = len(values)
         channels = np.full(n, channel, dtype=np.int64)
-        if actors.wakes:
-            _woken_channels(rows, actors, key, channels)
+        _dormant_channels(rows, actors, key, channels)
         flags = np.full(n, same, dtype=bool), np.full(n, primary, dtype=bool)
         return (valid, np.full(n, ix, dtype=np.int64), channels, *flags)
     ids, which = np.unique(values, return_inverse=True)
@@ -126,8 +122,7 @@ def _openings(rows, actors, key, owner=None):
     valid = ((packets >= p0[which]) & (rows["packet_id"] <= p1[which])
              & (rows["time_ms"] >= t0[which]) & (rows["time_ms"] <= t1[which]))
     channels = channel[which]
-    if actors.wakes:
-        _woken_channels(rows, actors, key, channels)
+    _dormant_channels(rows, actors, key, channels)
     return valid, ix[which], channels, same[which], primary[which]
 
 
