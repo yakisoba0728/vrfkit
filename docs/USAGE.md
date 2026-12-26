@@ -938,7 +938,10 @@ python tools/check_docs.py --fast    # skip the count comparison
 class of every component template in an installed game's IoStore containers,
 which is where `KNOWN_SUBOBJECT_CLASS_PATHS` in
 `crates/vrfkit/src/sink/paths.rs` comes from. It opens the files read-only,
-shares them with every other handle, and writes nothing except `--out`.
+shares them with every other handle, and writes only the requested listing.
+Use a regular file outside the input Paks tree for `--out`. The extractor
+resolves the parent, rejects links at the file name, and publishes by
+renaming a completed temporary file in that directory.
 
 ```bash
 cargo +1.86.0 build --release -p extract-component-classes --locked

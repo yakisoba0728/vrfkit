@@ -211,6 +211,7 @@ version = "0.0.0"
 dependencies = [
  "cityhasher",
  "oozextract",
+ "vrf-testkit",
 ]
 
 [[package]]

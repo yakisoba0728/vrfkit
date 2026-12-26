@@ -9,3 +9,6 @@ publish = false
 oozextract = { workspace = true }
 # The default `disable-bounds-checking` feature is unsafe code.
 cityhasher = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

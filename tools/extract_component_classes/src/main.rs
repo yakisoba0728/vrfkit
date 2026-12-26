@@ -15,6 +15,7 @@ mod cityhash;
 mod container;
 mod dirindex;
 mod names;
+mod output;
 mod reader;
 mod scan;
 mod script;
@@ -35,7 +36,8 @@ use script::{ScriptObjects, parse_script_objects};
 use toc::{CHUNK_EXPORT_BUNDLE_DATA, CHUNK_SCRIPT_OBJECTS};
 
 const USAGE: &str = "usage: extract-component-classes <PAKS_DIR> [--format tsv|json] \
-[--kind all|gen_variable|cdo_subobject] [--name NAME]... [--jobs N] [--out FILE]";
+[--kind all|gen_variable|cdo_subobject] [--name NAME]... [--jobs N] [--out FILE]\n\
+--out must be outside PAKS_DIR";
 
 #[derive(Debug, Clone, Copy)]
 enum Format {
@@ -213,6 +215,11 @@ fn main() {
 }
 
 fn run(args: &Args) -> Result<i32, String> {
+    let out = args
+        .out
+        .as_deref()
+        .map(|path| output::destination(&args.paks, path))
+        .transpose()?;
     let mut counts = Counts::default();
     let (utocs, legacy) = discover(&args.paks)?;
     counts.legacy_paks_not_read = legacy.len();
@@ -250,7 +257,13 @@ fn run(args: &Args) -> Result<i32, String> {
         Format::Tsv => render_tsv(&rows),
         Format::Json => render_json(&rows, &counts, &provenance, &args.paks),
     };
-    write_output(args.out.as_deref(), &text)?;
+    // A scan can take minutes. Resolve the parent again before creating
+    // anything, in case a directory was replaced by a link in the meantime.
+    let checked = out
+        .as_deref()
+        .map(|path| output::destination(&args.paks, path))
+        .transpose()?;
+    write_output(checked.as_deref(), &text)?;
 
     failure_lines.extend(failures.iter().map(|(job, e)| {
         format!(
@@ -429,7 +442,8 @@ fn build_rows(
 /// To `--out`, or to stdout.
 fn write_output(out: Option<&Path>, text: &str) -> Result<(), String> {
     match out {
-        Some(path) => std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display())),
+        Some(path) => output::replace(path, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| format!("--out {}: {e}", path.display())),
         None => {
             let mut lock = std::io::stdout().lock();
             lock.write_all(text.as_bytes())
@@ -795,16 +809,16 @@ mod tests {
         script: &[u8],
         files: &[(&str, Vec<u8>)],
     ) -> (Result<i32, String>, Option<String>) {
-        let dir = std::env::temp_dir().join(format!("ecc-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let root = vrf_testkit::TestDir::under(&std::env::temp_dir(), &format!("ecc-{test}"));
+        let dir = root.join("Paks");
+        std::fs::create_dir(&dir).unwrap();
         let global = stored_toc(script.len(), CHUNK_SCRIPT_OBJECTS, Vec::new());
         std::fs::write(dir.join("global.utoc"), global).unwrap();
         std::fs::write(dir.join("global.ucas"), script).unwrap();
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        let out = dir.join("out.json");
+        let out = root.join("out.json");
         let args = Args {
             paks: dir.clone(),
             format: Format::Json,
@@ -815,7 +829,6 @@ mod tests {
         };
         let code = run(&args);
         let json = std::fs::read_to_string(&out).ok();
-        std::fs::remove_dir_all(&dir).unwrap();
         (code, json)
     }
 
@@ -869,6 +882,56 @@ mod tests {
         spec.directory_index = directory_index;
         spec.chunks[0].0.id = crate::cityhash::hash_package_name("/Game/P");
         [(utoc, build_toc(&spec)), (ucas, pkg)]
+    }
+
+    #[test]
+    fn input_tree_outputs_are_refused_before_scanning_or_writing() {
+        let root = vrf_testkit::TestDir::temp();
+        let paks = root.join("Paks");
+        let sub = paks.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let global = paks.join("global.utoc");
+        std::fs::write(&global, b"unchanged").unwrap();
+        let mut outputs = vec![global.clone(), sub.join("report"), sub.join("../report")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
+            outputs.push(root.join("alias/report"));
+            std::os::unix::fs::symlink(&global, root.join("file")).unwrap();
+            outputs.push(root.join("file"));
+        }
+        #[cfg(windows)]
+        outputs.push(root.join("PAKS/new.json"));
+        for out in outputs {
+            let args = Args {
+                paks: paks.clone(),
+                format: Format::Json,
+                kind: None,
+                names: BTreeSet::new(),
+                jobs: 1,
+                out: Some(out),
+            };
+            let error = run(&args).unwrap_err();
+            assert!(error.contains("--out"), "{error}");
+            assert_eq!(std::fs::read(&global).unwrap(), b"unchanged");
+            assert_eq!(std::fs::read_dir(&paks).unwrap().count(), 2);
+            assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn an_external_hard_link_is_replaced_without_truncating_the_source() {
+        let root = vrf_testkit::TestDir::temp();
+        let paks = root.join("Paks");
+        std::fs::create_dir(&paks).unwrap();
+        let input = paks.join("global.utoc");
+        let out = root.join("classes.tsv");
+        std::fs::write(&input, b"original").unwrap();
+        std::fs::hard_link(&input, &out).unwrap();
+        write_output(Some(&out), "report").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"report");
+        assert_eq!(std::fs::read(&input).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]
