@@ -11,6 +11,7 @@ from contextlib import closing
 
 import pyarrow.compute as pc
 
+from ability_bindings import event_rows
 from atomic_io import report_hashes, run_report_cli, staged_output, strict_json_loads, write_line
 from domain_report import source_files
 import extract_input_actions as actions
@@ -19,11 +20,9 @@ from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet
+from wire_bits import WireError, iter_selected, load_net_guids
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 SOURCES = source_files(__file__)
 
 
@@ -67,9 +66,7 @@ def write(export, stage):
     pending = actions.pending_rows()
     with closing(_writes(export, build, collect=(pending,))) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
-    events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = Evidence(gear, list(column_records(events)))
-    del events
+    evidence = Evidence(gear, event_rows(export))
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"

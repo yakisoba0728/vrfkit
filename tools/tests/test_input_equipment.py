@@ -215,6 +215,11 @@ class EquipmentTests(unittest.TestCase):
             with self.subTest(registry=label), self.assertRaises(WireError):
                 make_equipment([(1, make_row())], reg=reg)
 
+    def test_component_must_be_a_separate_dynamic_guid_even_with_a_matching_outer(self):
+        for obj in (ACTOR, 1 << 32):
+            with self.subTest(obj=obj), self.assertRaisesRegex(WireError, "input_equipment_component"):
+                make_equipment([(1, make_row(obj=obj))], reg=registry(obj=obj))
+
     def test_malformed_packed_data(self):
         cases = (
             ("nonminimal_zero", {"item": 0, "raw": b"\x01\x00", "width": 16}),

@@ -100,6 +100,14 @@ class Evidence:
         counts["same_time_next_nonitem"] += event["tag"] != 4
         counts["same_time_next_adjacent"] += _ordinal(record) == _ordinal(first) + 2
 
+    def _bracket(self, body, record):
+        prior, after = self.gear.bracket(body, _ordinal(record))
+        time, packet = _time(record), record["identity"]["packet_id"]
+        if ((prior and (prior["time_ms"] > time or prior["packet_id"] > packet))
+                or (after and (after["time_ms"] < time or after["packet_id"] < packet))):
+            raise WireError("item_inventory_order")
+        return prior, after
+
     def _observe(self, record):
         self.counts["calls"] += 1
         body = record["association"]["character_net_guid"]
@@ -114,11 +122,8 @@ class Evidence:
         counts = self.calls[key]
         counts["calls"] += 1
         self._previous[body] = record, counts
-        prior, after = self.gear.bracket(body, _ordinal(record))
-        time, packet = _time(record), record["identity"]["packet_id"]
-        if ((prior and (prior["time_ms"] > time or prior["packet_id"] > packet))
-                or (after and (after["time_ms"] < time or after["packet_id"] < packet))):
-            raise WireError("item_inventory_order")
+        prior, after = self._bracket(body, record)
+        time = _time(record)
         counts["prior_missing"] += prior is None
         counts["prior_equal"] += _equals(prior, item)
         counts["next_equal_100"] += _next_matches(after, record)
@@ -134,7 +139,7 @@ class Evidence:
         counts["ended"] += 1
         event = following["input"]
         gap = _time(following) - _time(last)
-        before, after = self.gear.bracket(body, _ordinal(following))
+        before, after = self._bracket(body, following)
         if _item0(event):
             target = event["item_net_guid"]
             same = item == target

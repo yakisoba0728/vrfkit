@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 
+from export_scan import is_u32
 from inventory_slots import BUILDS, INVENTORY, SHIFTED, reference
 from wire_bits import WireError
 
@@ -67,19 +68,18 @@ class Equipment:
                 raise WireError(IDENTITY)
 
             actor = row.get("actor_net_guid")
-            if type(actor) is not int or actor <= 0 or actor & 1:
+            if not is_u32(actor) or not actor or actor & 1:
                 raise WireError(ACTOR)
             time_ms, packet_id = row.get("time_ms"), row.get("packet_id")
             channel = row.get("channel_index")
-            if (type(time_ms) is not int or type(packet_id) is not int
-                    or type(channel) is not int or time_ms < 0 or packet_id < 0 or channel < 0):
+            if not is_u32(time_ms) or not is_u32(packet_id) or not is_u32(channel):
                 raise WireError(ROW)
             opened = actors.at(actor, row)
             if not opened or opened.get("channel_index") != channel:
                 raise WireError(ACTOR)
 
             obj = row.get("object_net_guid")
-            if type(obj) is not int or obj <= 0 or obj & 1:
+            if not is_u32(obj) or not obj or obj & 1 or obj == actor:
                 raise WireError(COMPONENT_ID)
             try:
                 registration = registry.get(obj)
@@ -95,10 +95,7 @@ class Equipment:
                 item_guid = reference(raw, width, value)
             except (WireError, TypeError, ValueError):
                 raise WireError(REFERENCE) from None
-            if item_guid == 0:
-                if width != 8:
-                    raise WireError(REFERENCE)
-            elif item_guid & 1 or width not in (16, 24):
+            if item_guid & 1 or width not in ((16, 24) if item_guid else (8,)):
                 raise WireError(REFERENCE)
 
             prior = last.get(actor)
@@ -119,8 +116,7 @@ class Equipment:
                 "bit_count": width,
             })
             total += 1
-            if item_guid == 0:
-                clears += 1
+            clears += item_guid == 0
 
         self.count = total
         self.clears = clears

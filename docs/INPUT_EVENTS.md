@@ -202,7 +202,9 @@ flush unfinished runs at the end in first-ordinal order.
 * `prior` and `next` bracket the **first** call by strict physical row
   order on the character's `AresInventory.NewCurrentEquippable`.
   `next_after_last` starts at the last call. `following` has its own
-  brackets. Each witness includes the write ordinal and original bits.
+  brackets even on a non-item input. Every bracket must agree with
+  packet and time order. Each witness includes the write ordinal and
+  original bits.
   A missing write differs from a write of zero. The inventory route uses
   checksum 3387035138 at handle 21, shifting to 22 on the four measured
   13.09 and later builds. Verify the actor's open channel and the
