@@ -284,6 +284,8 @@ class ClickTests(TargetingFixture):
         self.assertEqual((c["multi click calls"], c["multi click calls with child rows and a window (agreeing)"],
                           c["multi click child rows"], c["multi click windows"]), (1, 1, 2, 1))
         self.assertEqual(self.player(document, "subject-a")["multi_click_locations"], 2)
+        # The published vectors are the typed child rows: none came from raw bits.
+        self.assertEqual(c["vector rows read from raw bits"], 0)
 
     def test_a_multi_click_with_only_a_window_is_decoded_from_its_bits(self):
         document = self.build(multi(2000, 5, [P1, P2], children=False))
@@ -291,6 +293,7 @@ class ClickTests(TargetingFixture):
         self.assertEqual((click["locations"], click["locations_source"]),
                          ([xyz(P1), xyz(P2)], "window only"))
         self.assertEqual(document["counts"]["multi click calls read from the window only"], 1)
+        self.assertEqual(document["counts"]["vector rows read from raw bits"], 2)
 
     def test_a_multi_click_with_only_child_rows_is_read_from_them(self):
         document = self.build(multi(2000, 5, [P1], window=False))

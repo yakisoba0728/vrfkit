@@ -126,6 +126,17 @@ class AmmoTests(GunfightFixture):
         self.assertEqual(document["ammo"], [])
         self.assertEqual(document["counts"]["ammo rows without a usable value"], 1)
 
+    def test_a_write_after_an_unreadable_one_has_no_previous_amount(self):
+        bad = row(1200, 8, GUN, gunfight.AMMO_GROUP, gunfight.AMMO_FIELD, object_net_guid=MAG,
+                  bit_count=16, raw_bits=b"\x01\x00")
+        document = self.build([ammo(1100, 5, MAG, 25), bad, ammo(1300, 9, MAG, 23),
+                               ammo(1400, 12, MAG, 22)])
+        self.assertEqual([(r["previous_amount"], r["delta"]) for r in document["ammo"]],
+                         [(None, None), (None, None), (23, -1)])
+        counts = document["counts"]
+        self.assertEqual((counts["ammo first writes"], counts["ammo writes after an unreadable one"]),
+                         (1, 1))
+
     def test_an_untyped_32_bit_amount_is_read_from_its_bits_and_counted(self):
         untyped = row(1100, 5, GUN, gunfight.AMMO_GROUP, gunfight.AMMO_FIELD, object_net_guid=MAG,
                       bit_count=32, raw_bits=struct.pack("<i", -3))
@@ -185,6 +196,8 @@ class HolderTests(GunfightFixture):
     def test_an_actor_with_two_class_paths_and_an_actor_without_one_are_counted(self):
         document = self.build([ammo(1100, 5, MAG, 25)], actors={GUN: [VANDAL, VANDAL + "2"]})
         self.assertEqual(document["counts"]["equippable actors with more than one class path"], 1)
+        self.assertEqual((document["ammo"][0]["equippable_class_path"],
+                          document["ammo"][0]["equippable_name"]), (None, None))
         document = self.build([ammo(1100, 5, MAG, 25)], actors={999: [VANDAL]})
         self.assertEqual(document["counts"]["equippable actors without an actors row"], 1)
         self.assertIsNone(document["ammo"][0]["equippable_class_path"])

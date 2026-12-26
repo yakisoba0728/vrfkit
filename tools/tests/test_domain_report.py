@@ -1,0 +1,82 @@
+import ast
+import io
+import json
+import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+import domain_report
+from domain_report import Report, closed_counts, source_files
+
+TOOLS = Path(domain_report.__file__).parent
+
+
+class SourceFileTests(unittest.TestCase):
+    def closure(self, files):
+        with TemporaryDirectory() as folder, mock.patch.object(domain_report, "TOOLS", Path(folder)):
+            for name, text in files.items():
+                (Path(folder) / name).write_text(text, encoding="utf-8")
+            self.addCleanup(source_files.cache_clear)
+            source_files.cache_clear()
+            return source_files(Path("elsewhere") / "main.py")
+
+    def test_transitive_aliased_and_nested_imports_are_found_once(self):
+        self.assertEqual(self.closure({
+            "main.py": "import json, b as alias\nfrom a import x\n",
+            "a.py": "def f():\n    from c import (\n        y)\n    import b\n",
+            "b.py": "import main\n", "c.py": "", "unused.py": "",
+        }), ("a.py", "b.py", "c.py", "main.py"))
+
+    def test_the_pattern_finds_what_the_syntax_tree_imports(self):
+        checked = 0
+        for path in TOOLS.glob("*.py"):
+            tree = ast.walk(ast.parse(path.read_bytes()))
+            names = {name for node in tree for name in (
+                [alias.name for alias in node.names] if isinstance(node, ast.Import)
+                else [node.module] if isinstance(node, ast.ImportFrom) else [])}
+            expected = {f"{name}.py" for name in names if (TOOLS / f"{name}.py").is_file()}
+            self.assertEqual(set(domain_report._imports(path.name)), expected, path.name)
+            checked += bool(expected)
+        self.assertGreater(checked, 150)
+
+    def test_a_script_that_loads_lists_every_module_it_loaded(self):
+        import extract_smoke_aim
+        listed = source_files(extract_smoke_aim.__file__)
+        loaded, pending = set(), ["extract_smoke_aim"]
+        while pending:
+            name = pending.pop()
+            if name in loaded:
+                continue
+            loaded.add(name)
+            pending += [value.__name__ for value in vars(sys.modules[name]).values()
+                        if type(value) is type(sys) and Path(getattr(value, "__file__", None) or "/").parent == TOOLS]
+        self.assertGreater(len(loaded), 10)
+        self.assertLessEqual({f"{name}.py" for name in loaded}, set(listed))
+        self.assertEqual(listed, tuple(sorted(set(listed))))
+
+
+class ReportTests(unittest.TestCase):
+    def test_a_counter_no_summary_would_print_is_an_error(self):
+        self.assertEqual(list(closed_counts(Counter(b=2, a=1), ("a", "b", "idle")).items()),
+                         [("a", 1), ("b", 2), ("idle", 0)])
+        with self.assertRaisesRegex(ValueError, "stray"):
+            closed_counts(Counter(a=1, stray=0), ("a",))
+
+    def test_a_rejected_row_is_counted_twice_and_still_written(self):
+        out = io.StringIO()
+        report = Report({"rows": out}, ("rows", "rejected", "idle"))
+        report.emit("rows", {"status": "decoded"})
+        report.emit("rows", {"value": 1})
+        report.emit("rows", {"status": "bad"})
+        report.reject("nested", 3)
+        self.assertEqual(report.counts, {"rows": 3, "rejected": 4, "idle": 0})
+        self.assertEqual(report.reasons, {"bad": 1, "nested": 3})
+        self.assertEqual([json.loads(line) for line in out.getvalue().splitlines()],
+                         [{"status": "decoded"}, {"value": 1}, {"status": "bad"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

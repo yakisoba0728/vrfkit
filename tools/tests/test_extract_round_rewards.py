@@ -269,6 +269,24 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(counts["round ends: balance already the expected value, no Money row"], 0)
         self.assertEqual(counts["round ends: unexplained"], 1)
 
+    def test_a_round_end_or_money_without_a_value_is_its_own_category(self):
+        window = rewards_window(1000, 1, [(0, element("WinRound", 1, 3000))])
+        for label, rows, key in (
+                ("E", [window, end_of_round(8000, None), money(8000, 3800)], "E without a value"),
+                ("Money", [window, end_of_round(8000, 800), money(8000, None), money(8100, 3800)],
+                 "next Money without a value")):
+            with self.subTest(label=label):
+                _, counts, _ = self.build(rows)
+                self.assertEqual({k: counts[k] for k in rr.ROUND_KEYS if counts[k]},
+                                 {"round ends": 1, f"round ends: {key}": 1})
+                self.assertEqual(counts["Money rows without a value"], label == "Money")
+
+    def test_a_run_whose_round_ends_join_no_player_and_check_nothing_fails(self):
+        _, counts, problems = self.build(won_round(), joined=False)
+        self.assertEqual(counts["round ends: info not joined to a PlayerState"], 1)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("none of 1 round ends could be checked", problems[0])
+
     def test_a_child_row_must_carry_its_parent_leaf(self):
         rounds = won_round()
         for value, problem in ((3000, False), (2999, True)):
@@ -354,7 +372,8 @@ class ExtractRoundRewardsTests(TempDirTestCase):
                 rows, counts, problems = rr.build(
                     self.write(won_round(), players=[player], joined=False))
                 self.assertEqual(([r["subject"] for r in rows], counts["info actors joined to a PlayerState"],
-                                  problems), ([None], 0, []))
+                                  problems),
+                                 ([None], 0, ["none of 1 round ends could be checked: 1 join no PlayerState"]))
 
     def test_malformed_manifests_are_refused_without_touching_the_output(self):
         self.write(won_round())

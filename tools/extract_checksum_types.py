@@ -11,7 +11,8 @@ A checksum whose donors disagree is dropped (on the 1,018-replay corpus only
 `ReplicatedMovement`, Byte vs Short rotators); a committed entry they now make
 unsafe fails `--check` and is omitted on write. A committed type changes only
 through `--retype CHECKSUM`, refused unless the committed and learned types
-disagree, and in `--check`.
+disagree, and in `--check`. `--check` also fails when the manifests teach no
+checksum at all, since nothing was then compared.
 
 Usage:
     python tools/extract_checksum_types.py --export out/probe [--export out/other]
@@ -297,6 +298,13 @@ def _generate(args) -> int:
             return 1
         committed = {c: t for c, t in committed.items() if c not in scoped_checksums}
     verdict = reconcile(committed, resolved, conflicts)
+    _print_verdict(verdict)
+    if args.check:
+        return _check(verdict, len(resolved))
+    return _write(committed, resolved, conflicts, verdict, args.retype)
+
+
+def _print_verdict(verdict: Verdict) -> None:
     print(f"vs committed: {len(verdict.disagreed)} disagree, {len(verdict.new)} "
           f"new here, {len(verdict.unseen)} not taught by these manifests, "
           f"{len(verdict.contradicted)} ruled out, {len(verdict.ambiguous)} now "
@@ -307,23 +315,30 @@ def _generate(args) -> int:
         console(f"  AMBIGUOUS {checksum} ({names}): committed {was}, donors now "
                 f"disagree over {types} -- no candidate is safe")
 
-    if args.check:
-        if not verdict.ok:
-            for checksum, (was, types, names) in sorted(
-                    verdict.contradicted.items())[:10]:
-                console(f"  RULED OUT {checksum} ({names}): committed {was}, "
-                        f"donors declare {types}", file=sys.stderr)
-            print(f"FAILED: {len(verdict.disagreed)} checksum(s) map two ways, "
-                  f"{len(verdict.contradicted)} committed checksum(s) are ruled "
-                  f"out, and {len(verdict.ambiguous)} are ambiguous under these "
-                  f"manifests", file=sys.stderr)
-            return 1
-        print(f"\nOK: {OUT_RS.name} agrees with these manifests wherever they "
-              f"overlap")
-        return 0
 
+def _check(verdict: Verdict, taught: int) -> int:
+    """`--check`'s exit code; `taught` is how many checksums the manifests taught."""
+    if not verdict.ok:
+        for checksum, (was, types, names) in sorted(verdict.contradicted.items())[:10]:
+            console(f"  RULED OUT {checksum} ({names}): committed {was}, "
+                    f"donors declare {types}", file=sys.stderr)
+        print(f"FAILED: {len(verdict.disagreed)} checksum(s) map two ways, "
+              f"{len(verdict.contradicted)} committed checksum(s) are ruled "
+              f"out, and {len(verdict.ambiguous)} are ambiguous under these "
+              f"manifests", file=sys.stderr)
+        return 1
+    if not taught:
+        print("FAILED: these manifests teach no checksum, so nothing was checked",
+              file=sys.stderr)
+        return 1
+    print(f"\nOK: {OUT_RS.name} agrees with these manifests wherever they overlap")
+    return 0
+
+
+def _write(committed: dict, resolved: dict, conflicts: dict, verdict: Verdict,
+           retype: list) -> int:
     # Merge, never render fresh: that would drop what this basis did not see.
-    problems = retype_problems(verdict, set(args.retype))
+    problems = retype_problems(verdict, set(retype))
     if problems:
         for line in problems:
             console(f"  REFUSED --retype {line}", file=sys.stderr)
@@ -331,15 +346,15 @@ def _generate(args) -> int:
               file=sys.stderr)
         return 1
     try:
-        widened = merge(committed, resolved, conflicts, retype=args.retype)
+        widened = merge(committed, resolved, conflicts, retype=retype)
     except ValueError as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    for checksum in sorted(set(args.retype)):
+    for checksum in sorted(set(retype)):
         print(f"  RETYPED {checksum}: {committed[checksum]} -> {widened[checksum]}")
     atomic_write_text(OUT_RS, render(widened))
     console(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
-            f"{len(set(args.retype))} retyped)")
+            f"{len(set(retype))} retyped)")
     return 0
 
 

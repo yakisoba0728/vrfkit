@@ -146,6 +146,40 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["went_dormant"], 0)
         self.assertEqual((second["opened_time_ms"], second["channel_index"]), (30, 7))
 
+    def test_a_wake_on_another_channel_continues_the_instance(self):
+        """The sleeping actor holds no channel: another actor may take it."""
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 7, 100, "dormant"),
+                          self.actor(25, 3, 7, 200, "open", path),
+                          self.actor(30, 4, 8, 100, "open", path),
+                          self.actor(40, 5, 8, 100, "close")],
+                         [self.field(31, 6, 7, 100, "Owner", 60),
+                          self.field(35, 7, 8, 100, "Owner", 50)])
+        self.assertEqual([row["actor_net_guid"] for row in doc["records"]], [100, 200])
+        first = doc["records"][0]
+        self.assertEqual((first["opened_time_ms"], first["channel_index"], first["closed_time_ms"]),
+                         (10, 7, 40))
+        self.assertNotIn("channel_reused_without_close", first["unresolved_reasons"])
+        self.assertEqual(first["replicated_owner"]["net_guid"], 50)
+        self.assertEqual(first["linked_player_subject"], "player-50")
+        self.assertEqual(doc["totals"]["woke_from_dormancy"], 1)
+
+    def test_a_wake_under_another_class_is_a_conflict_not_a_continuation(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        other = "/Game/Characters/Sarge/S0/Ability_E/Wall.Wall_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 7, 100, "dormant"),
+                          self.actor(30, 3, 7, 100, "open", other),
+                          self.actor(40, 4, 7, 100, "close")], [])
+        first, second = doc["records"]
+        self.assertEqual((first["class_path"], first["closed_time_ms"]), (path, None))
+        self.assertEqual((second["class_path"], second["closed_time_ms"]), (other, 40))
+        for row in (first, second):
+            self.assertIn("wake_class_conflict", row["unresolved_reasons"])
+            self.assertNotIn("channel_reused_without_close", row["unresolved_reasons"])
+        self.assertEqual(doc["totals"]["woke_from_dormancy"], 0)
+
     def test_summary_prints_every_reason_and_counter_including_zeros(self):
         self.write([self.actor(10, 1, 7, 100, "open", "/Game/Props/X.X_C"),
                     self.actor(20, 2, 7, 100, "close")], [])
@@ -158,6 +192,7 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertIn('"channel_reused_without_close": 0', text)
         self.assertIn('"dormant": 0', text)
         self.assertIn("went dormant: 0", text)
+        self.assertIn("lifetimes continued by a wake: 0", text)
 
     def test_channel_reuse_cannot_attach_old_actors_owner(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"

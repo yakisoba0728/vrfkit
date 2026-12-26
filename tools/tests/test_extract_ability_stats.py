@@ -274,6 +274,15 @@ class CastTests(AbilityFixture):
         document = self.build(rows)
         self.assertEqual(document["counts"]["array windows that did not parse"], 1)
 
+    def test_a_window_that_does_not_parse_drops_the_array_it_could_not_update(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0),
+                row(200, 2, COMP_1, ability.ARRAY, handle=2, bit_count=3, raw_bits=b"\x07"),
+                row(300, 3, COMP_1, child(0, "DestroyedCount"), value_i64=5)]
+        document = self.build(rows)
+        cast, = document["casts"]
+        self.assertEqual((cast["destroyed_count"], cast["last_seen_ms"]), (0, 100))
+        self.assertEqual(document["counts"]["elements without an identity"], 1)
+
     def test_an_effect_location_that_is_not_a_vector_is_counted_not_decoded(self):
         rows = [*cast_rows(100, 1, COMP_1, 0),
                 *locations_rows(100, 1, COMP_1, 0, (1.0, 2.0, 3.0), width=64),
