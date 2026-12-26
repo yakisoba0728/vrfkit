@@ -769,7 +769,7 @@ def _no_baseline(path: Path) -> None:
 
 def missing_sections(path: Path, stored: dict, sections) -> bool:
     """Report an incomplete comparison baseline after checking input availability."""
-    if not stored and not path.is_file():
+    if not stored and not is_file(path):
         _no_baseline(path)
         return True
     missing = [key for key in sections if key not in stored]
@@ -854,12 +854,13 @@ def checked_input(args, label, sections, records) -> tuple[dict, Path] | int:
         if args.update and (reason := machine_path(given, named, label, args.baseline)):
             console(reason, file=sys.stderr)
             return 2
-        if label == "replay" and args.update and given and named and named != given.name:
-            raise ValueError(f"{args.baseline.name} pins {named}; --update would store "
-                             f"{given.name}'s figures under that name. Use a new --baseline.")
-        if label == "replay" and args.update and (named or given) and not replay_name(named or str(given)):
-            raise ValueError("replay must name a .vrf file")
         source = baseline_input(given, named)
+        if label == "replay" and args.update:
+            if given and named and named != given.name and source != baseline_input(None, named):
+                raise ValueError(f"{args.baseline.name} pins {named}; --update would store "
+                                 f"{given.name}'s figures under that name. Use a new --baseline.")
+            if (named or given) and not replay_name(named or str(given)):
+                raise ValueError("replay must name a .vrf file")
         if source is None or not path_exists(source):
             message = (f"no {label} named (pass --{label} or store one in the baseline)"
                        if source is None else f"{label} not present ({source})")

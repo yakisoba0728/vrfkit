@@ -3,6 +3,7 @@ manifest agreement checks, the checkpoint GUID cross-check, and the refusal to
 pin an unmeasured counter or a machine path. The summary patterns are
 test_summary_counters.py's."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1038,6 +1039,34 @@ class MainTests(TempDirTestCase):
         self.assertIn("CROSS-CHECK FAILED: 1", output)
         self.assertIn("Movement rows: summary says 2, Parquet holds 1", output)
         self.assertEqual(baseline.read_bytes(), original)
+
+    def test_a_resolution_loop_is_a_failure_even_when_missing_files_would_skip(self):
+        root = self.tmp()
+        replay = root / "loop.vrf"
+        windows = OSError(errno.EINVAL, "Cannot resolve the filename")
+        windows.winerror = 1921
+        for error in (OSError(errno.ELOOP, "Link cycle"), windows):
+            with self.subTest(error=error), denied_stat(replay, error=error):
+                code, output, measured = self.run_main(root, "--replay", replay)
+                self.assertEqual((code, measured.called), (2, False), output)
+                self.assertIn("FAILED", output)
+                self.assertNotIn("SKIP", output)
+
+    def test_nested_replay_label_round_trips_without_allowing_a_different_parent(self):
+        root = self.tmp()
+        for parent in ("stored", "other"):
+            (root / parent).mkdir()
+            (root / parent / "match.vrf").touch()
+        baseline = root / "baseline.json"
+        for label in ("stored/match.vrf", r"stored\match.vrf"):
+            baseline.write_bytes(json.dumps({"replay": label}).encode())
+            for parent, expected in (("stored", 0), ("other", 2)):
+                path = Path(parent, "match.vrf")
+                with self.subTest(label=label, path=path):
+                    code, output, measured = self.run_main(root, "--replay", path, "--update",
+                                                           corpus_dir=str(root))
+                    self.assertEqual((code, measured.called), (expected, not expected), output)
+                    self.assertEqual(json.loads(baseline.read_bytes())["replay"], label)
 
     def test_another_replay_is_not_pinned_under_the_stored_name(self):
         root = self.tmp()

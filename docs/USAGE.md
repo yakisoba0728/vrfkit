@@ -1640,7 +1640,9 @@ These read `VRFKIT_CORPUS_DIR` and `VRFKIT_VALPLAY_DIR` (see
 [Environment](../CONTRIBUTING.md#environment)). **With the variable unset,
 input-dependent checks can print `SKIP` and exit 0**, so read the output rather
 than the exit code; `check_export_baseline.py` with an obsolete movement-counter
-baseline is the exception and fails before looking for the replay. The committed
+baseline fails before looking for the replay. A link cycle or access error also fails
+even for optional inputs. An export baseline can retain a relative subdirectory
+when an explicit replay override resolves to that same path. The committed
 export/checkpoint baselines pin the [native component contract](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)'s
 counters, measured with the 0.6.0 decoder.
 

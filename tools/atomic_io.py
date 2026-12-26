@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import hashlib
 import json
 import math
@@ -35,11 +34,12 @@ def _path_mode(path: Path) -> int:
     """
     try:
         return path.stat().st_mode
-    except OSError as exc:
-        if (exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
-                or getattr(exc, "winerror", None) == 1921):
-            return 0
-        raise
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # A resolution cycle (including Windows ERROR_CANT_RESOLVE_FILENAME)
+        # does not establish absence. Never let a partial corpus pass.
+        if getattr(exc, "winerror", None) == 1921:
+            raise
+        return 0
 
 
 def path_exists(path: Path) -> bool:

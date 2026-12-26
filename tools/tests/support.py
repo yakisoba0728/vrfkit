@@ -62,7 +62,7 @@ def malformed_manifests(valid):
 
 
 @contextlib.contextmanager
-def denied_stat(target):
+def denied_stat(target, *, error=None):
     """Simulate Python 3.14 Path predicates on an inaccessible file or directory."""
     def denied(method):
         original = getattr(Path, method)
@@ -71,7 +71,7 @@ def denied_stat(target):
             if path != target:
                 return original(path, *args, **kwargs)
             if method == "stat":
-                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                raise error or PermissionError(errno.EACCES, "Permission denied", str(path))
             return False
 
         return check
