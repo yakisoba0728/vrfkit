@@ -10,6 +10,11 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 
 ## Local changes
 
+- Mermaid reads near and far offsets with checked iterators, shares one
+  length decoder across the three long commands, and checks the declared
+  literal and output bounds. Short runs use fixed-size slice copies when
+  disjoint. Overlapping matches keep the original eight-byte history
+  semantics. Out-of-range copy requests return errors.
 - Small-block whole-match distances use checked arithmetic. Missing digits
   and out-of-range distances return a decode error on both 32- and 64-bit
   targets.

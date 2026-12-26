@@ -2,7 +2,6 @@ use crate::algorithm::Algorithm;
 use crate::decoder::pointer::{Pointer, PointerDest};
 use crate::decoder::{Core, pointer};
 use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
-use std::collections::VecDeque;
 
 #[derive(Debug)]
 pub struct Mermaid;
@@ -64,13 +63,11 @@ struct MermaidLzTable {
     //    L += 29
     //    Copy L bytes from match pointed by next offset from |off32_stream|,
     //    relative to start of block.
-    //    Then prefetch |off32_stream[3]|
     //
     //  If flagbyte > 2:
     //    L = flagbyte + 5
     //    Copy L bytes from match pointed by next offset from |off32_stream|,
     //    relative to start of block.
-    //    Then prefetch |off32_stream[3]|
     cmd_stream: Pointer<{ PointerDest::TEMP }>,
     cmd_stream_end: Pointer<{ PointerDest::TEMP }>,
 
@@ -82,7 +79,7 @@ struct MermaidLzTable {
     lit_stream_end: Pointer<{ PointerDest::TEMP }>,
 
     /// Near offsets
-    off16_stream: VecDeque<u16>,
+    off16_stream: std::vec::IntoIter<u16>,
 
     /// Stream selector for current chunk
     off32_stream: Chunk,
@@ -150,13 +147,6 @@ impl MermaidLzTable {
         Ok(())
     }
 
-    fn off32(&self) -> &Vec<u32> {
-        match self.off32_stream {
-            Chunk::Stream1 => &self.off32_stream_1,
-            Chunk::Stream2 => &self.off32_stream_2,
-        }
-    }
-
     fn process<const ADD_MODE: bool>(
         &mut self,
         core: &mut Core,
@@ -172,11 +162,11 @@ impl MermaidLzTable {
         let mut length_stream = self.length_stream;
         let mut lit_stream = self.lit_stream;
         let lit_stream_end = self.lit_stream_end;
-        let mut off32_stream = 0;
-        let off32_stream_end = self.off32().len();
+        let mut far_offsets = match self.off32_stream {
+            Chunk::Stream1 => self.off32_stream_1.iter(),
+            Chunk::Stream2 => self.off32_stream_2.iter(),
+        };
         let mut recent_offs = *saved_dist;
-        let mut offs_ptr;
-        let mut length;
         let dst_begin = dst;
 
         dst += startoff;
@@ -186,99 +176,69 @@ impl MermaidLzTable {
             cmd_stream += 1;
             if cmd >= 24 {
                 let litlen = cmd & 7;
-                if ADD_MODE {
-                    core.copy_64_add(dst, lit_stream, dst + recent_offs, litlen)
-                        .at(self)?;
-                } else {
-                    core.repeat_copy_64(dst, lit_stream, litlen).at(self)?;
+                if litlen != 0 {
+                    if ADD_MODE {
+                        core.copy_64_add(dst, lit_stream, dst + recent_offs, litlen)
+                            .at(self)?;
+                    } else {
+                        core.repeat_copy_64(dst, lit_stream, litlen).at(self)?;
+                    }
+                    dst += litlen;
+                    lit_stream += litlen;
                 }
-                dst += litlen;
-                lit_stream += litlen;
                 if (cmd >> 7) == 0 {
-                    recent_offs = -(self.off16_stream.pop_front().unwrap() as i32);
+                    recent_offs =
+                        -(self.off16_stream.next().msg_of(&"offset_stream_empty")? as i32);
                 }
-                offs_ptr = dst + recent_offs;
+                let offs_ptr = dst + recent_offs;
                 core.repeat_copy_64(dst, offs_ptr, (cmd >> 3) & 0xF)
                     .at(self)?;
                 dst += (cmd >> 3) & 0xF;
-            } else if cmd > 2 {
-                length = cmd + 5;
+                continue;
+            }
 
-                assert_ne!(off32_stream, off32_stream_end);
-                offs_ptr = dst_begin - self.off32()[off32_stream];
-                off32_stream += 1;
-                recent_offs = offs_ptr.index as i32 - dst.index as i32;
-
-                assert!((dst_end - dst) >= length);
-                core.repeat_copy_64(dst, offs_ptr, length).at(self)?;
-                dst += length;
-                if let Some(&offset) = self.off32().get(off32_stream + 3) {
-                    core.prefetch(dst_begin - offset);
-                }
-            } else if cmd == 0 {
+            // Commands 0..=2 share one length stream and extension rule.
+            let length = if cmd > 2 {
+                cmd + 5
+            } else {
                 self.assert_lt(length_stream, src_end)?;
-                length = core.get_byte(length_stream).at(self)? as usize;
-                if length > 251 {
-                    assert!((src_end - length_stream) >= 3);
-                    length += core.get_le_bytes(length_stream + 1, 2).at(core)? * 4;
+                let mut size = core.get_byte(length_stream).at(self)? as usize;
+                length_stream += 1;
+                if size > 251 {
+                    self.assert_le(length_stream + 2, src_end)?;
+                    size += core.get_le_bytes(length_stream, 2).at(core)? * 4;
                     length_stream += 2;
                 }
-                length_stream += 1;
-
-                length += 64;
-                assert!((dst_end - dst) >= length);
-                assert!((lit_stream_end - lit_stream) >= length);
+                size + [64, 91, 29][cmd]
+            };
+            self.assert_le(dst + length, dst_end)?;
+            if cmd == 0 {
+                self.assert_le(lit_stream + length, lit_stream_end)?;
                 if ADD_MODE {
                     core.copy_64_add(dst, lit_stream, dst + recent_offs, length)
                         .at(self)?;
                 } else {
                     core.repeat_copy_64(dst, lit_stream, length).at(self)?;
                 }
-                dst += length;
                 lit_stream += length;
-            } else if cmd == 1 {
-                self.assert_lt(length_stream, src_end)?;
-                length = core.get_byte(length_stream).at(self)? as usize;
-                if length > 251 {
-                    assert!((src_end - length_stream) >= 3);
-                    length += core.get_le_bytes(length_stream + 1, 2).at(core)? * 4;
-                    length_stream += 2;
-                }
-                length_stream += 1;
-                length += 91;
-
-                offs_ptr = dst
-                    - self
-                        .off16_stream
-                        .pop_front()
-                        .msg_of(&"offset_stream_empty")? as usize;
-                recent_offs = offs_ptr.index as i32 - dst.index as i32;
-                core.repeat_copy_64(dst, offs_ptr, length).at(self)?;
-                dst += length;
             } else {
-                /* flag == 2 */
-                self.assert_lt(length_stream, src_end)?;
-                length = core.get_byte(length_stream).at(self)? as usize;
-                if length > 251 {
-                    assert!((src_end - length_stream) >= 3);
-                    length += core.get_le_bytes(length_stream + 1, 2).at(core)? * 4;
-                    length_stream += 2;
-                }
-                length_stream += 1;
-                length += 29;
-                assert_ne!(off32_stream, off32_stream_end);
-                offs_ptr = dst_begin - self.off32()[off32_stream];
-                off32_stream += 1;
-                recent_offs = offs_ptr.index as i32 - dst.index as i32;
-                core.repeat_copy_64(dst, offs_ptr, length).at(self)?;
-                dst += length;
-                if let Some(&offset) = self.off32().get(off32_stream + 3) {
-                    core.prefetch(dst_begin - offset);
-                }
+                let source = if cmd == 1 {
+                    dst - self.off16_stream.next().msg_of(&"offset_stream_empty")? as usize
+                } else {
+                    dst_begin - *far_offsets.next().msg_of(&"far offset stream empty")?
+                };
+                recent_offs = source.index as i32 - dst.index as i32;
+                core.repeat_copy_64(dst, source, length).at(self)?;
             }
+            dst += length;
         }
 
-        length = dst_end - dst;
+        // Short commands borrow the same backing buffers as other streams.
+        // Neither the destination nor its literal source can extend past
+        // the declared window, including the last implicit run.
+        self.assert_le(dst, dst_end)?;
+        let length = dst_end - dst;
+        self.assert_le(lit_stream + length, lit_stream_end)?;
         if ADD_MODE {
             core.copy_64_add(dst, lit_stream, dst + recent_offs, length)
                 .at(self)?;
@@ -403,19 +363,21 @@ impl MermaidLzTable {
             scratch += off16_lo_count;
 
             self.assert_eq(off16_lo_count, off16_hi_count)?;
-            self.off16_stream.reserve(off16_lo_count);
+            let mut offsets = Vec::with_capacity(off16_lo_count);
             for i in 0..off16_lo_count {
                 let off16 = core.get_byte(off16_lo + i).at(self)? as u16
                     + core.get_byte(off16_hi + i).at(self)? as u16 * 256;
-                self.off16_stream.push_back(off16)
+                offsets.push(off16);
             }
+            self.off16_stream = offsets.into_iter();
         } else {
             self.off16_stream = core
                 .get_slice(src, off16_count * 2)
                 .at(self)?
                 .chunks(2)
                 .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+                .collect::<Vec<_>>()
+                .into_iter();
             src += off16_count * 2;
         }
 
@@ -496,6 +458,88 @@ impl MermaidLzTable {
                 }
             }
             Ok(src_cur - src)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn short_run(cmd: u8, size: usize) -> Res<()> {
+        let mut table = MermaidLzTable {
+            cmd_stream: pointer::tmp(0),
+            cmd_stream_end: pointer::tmp(1),
+            length_stream: pointer::input(0),
+            lit_stream: pointer::tmp(0),
+            lit_stream_end: pointer::tmp(0),
+            ..Default::default()
+        };
+        let mut out = [0; 16];
+        let mut commands = [cmd];
+        let mut core = Core::new(&[], &mut out, &mut [], &mut commands, 8, size);
+        table.process::<false>(
+            &mut core,
+            pointer::output(8),
+            size,
+            pointer::input(0),
+            &mut -8,
+            0,
+        )
+    }
+
+    #[test]
+    fn a_short_match_requires_a_near_offset() {
+        assert!(short_run(24, 3).is_err());
+        assert!(short_run(0x80 | 24, 3).is_ok());
+    }
+
+    #[test]
+    fn literals_cannot_consume_command_bytes() {
+        // Literal stream ends just before the command, even though both
+        // streams share a larger temporary buffer.
+        assert!(short_run(0x80 | 25, 4).is_err(), "one leading literal");
+        assert!(short_run(0x80 | 24, 4).is_err(), "one final literal");
+    }
+
+    #[test]
+    fn commands_share_the_length_stream_and_respect_its_end() {
+        for (cmd, base) in [(0, 64), (1, 91), (2, 29)] {
+            for (len, extra) in [(251, 251), (252, 252 + 4 * 257)] {
+                let size = base + extra;
+                let input = [len, 1, 1];
+                let used = if len == 251 { 1 } else { 3 };
+                let mut temp = vec![7; size];
+                temp.push(cmd);
+                let mut out = vec![3; size + 8];
+                out[8..].fill(0);
+                let mut table = MermaidLzTable {
+                    cmd_stream: pointer::tmp(size),
+                    cmd_stream_end: pointer::tmp(size + 1),
+                    length_stream: pointer::input(0),
+                    lit_stream: pointer::tmp(0),
+                    lit_stream_end: pointer::tmp(if cmd == 0 { size } else { 0 }),
+                    off16_stream: vec![8].into_iter(),
+                    off32_stream_1: vec![8],
+                    ..Default::default()
+                };
+                let mut core = Core::new(&input, &mut out, &mut [], &mut temp, 8, size);
+                let mut process = |end| {
+                    table.process::<false>(
+                        &mut core,
+                        pointer::output(8),
+                        size,
+                        pointer::input(end),
+                        &mut -8,
+                        0,
+                    )
+                };
+                assert!(process(used - 1).is_err());
+                process(used).unwrap();
+                assert_eq!(table.length_stream, pointer::input(used));
+                let expected = if cmd == 0 { 7 } else { 3 };
+                assert!(out[8..].iter().all(|&b| b == expected));
+            }
         }
     }
 }

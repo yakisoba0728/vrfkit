@@ -185,6 +185,31 @@ impl<const DEST: u8> std::ops::Sub<i32> for Pointer<DEST> {
     }
 }
 
+// Literal runs carry three length bits and common matches carry four.
+// Use fixed-width head/tail stores for disjoint slices, writing exactly
+// their length. Overlap between the two stores writes the same bytes.
+#[inline]
+fn copy_run(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len();
+    match n {
+        0 => {}
+        1 => dst[0] = src[0],
+        2..=3 => {
+            dst[..2].copy_from_slice(&src[..2]);
+            dst[n - 2..].copy_from_slice(&src[n - 2..]);
+        }
+        4..=7 => {
+            dst[..4].copy_from_slice(&src[..4]);
+            dst[n - 4..].copy_from_slice(&src[n - 4..]);
+        }
+        8..=15 => {
+            dst[..8].copy_from_slice(&src[..8]);
+            dst[n - 8..].copy_from_slice(&src[n - 8..]);
+        }
+        _ => dst.copy_from_slice(src),
+    }
+}
+
 impl Core<'_> {
     pub fn get_byte<const DEST: u8>(&self, p: Pointer<DEST>) -> Res<u8> {
         Ok(match p.dest() {
@@ -284,41 +309,42 @@ impl Core<'_> {
         Ok(())
     }
 
-    // Prefetching is disabled on the portable path.
-    pub fn prefetch<const SRC: u8>(&mut self, _p: Pointer<SRC>) {}
-
     /// copies 8 bytes at a time from src into dest, including previously copied bytes if ranges overlap
+    #[inline(always)]
     pub fn repeat_copy_64<const DEST: u8, const SRC: u8>(
         &mut self,
         dest: Pointer<DEST>,
         src: Pointer<SRC>,
         bytes: usize,
     ) -> Res<()> {
-        if dest.dest() != src.dest() || bytes < src.index.abs_diff(dest.index) {
-            self.copy_bytes(dest, src, bytes)
+        if dest.dest() != src.dest() {
+            return self.copy_bytes(dest, src, bytes);
+        }
+
+        dest.debug(bytes);
+        let buf: &mut [u8] = match dest.dest() {
+            PointerDest::Null | PointerDest::Input => self.raise(format!("{}", dest))?,
+            PointerDest::Output => self.output,
+            PointerDest::Scratch => self.scratch,
+            PointerDest::Temp => self.tmp,
+        };
+        let (src, dst) = (src.index, dest.index);
+        let end = src.max(dst).checked_add(bytes).msg_of(&"copy length")?;
+        let buf = buf.get_mut(..end).msg_of(&(src, dst, bytes))?;
+        if src + bytes <= dst {
+            let (history, tail) = buf.split_at_mut(dst);
+            copy_run(tail, &history[src..src + bytes]);
+        } else if src >= dst || bytes <= 8 {
+            buf.copy_within(src..src + bytes, dst);
         } else {
-            dest.debug(bytes);
-            let buf: &mut [u8] = match dest.dest() {
-                PointerDest::Null => self.raise(format!("{}", dest))?,
-                PointerDest::Input => self.raise(format!("{}", dest))?,
-                PointerDest::Output => self.output,
-                PointerDest::Scratch => self.scratch,
-                PointerDest::Temp => self.tmp,
-            };
-            if src.index.max(dest.index) + bytes > buf.len() {
-                Err(ErrorBuilder {
-                    #[cfg(feature = "verbose_errors")]
-                    message: Some(format!("{}, {}, {}, {}", bytes, src, dest, buf.len())),
-                    ..Default::default()
-                })?
-            }
+            // This match grows its own history, eight bytes at a time.
             let mut n = 0;
             while n < bytes {
-                buf.copy_within(src.index + n..src.index + bytes.min(n + 8), dest.index + n);
+                buf.copy_within(src + n..src + bytes.min(n + 8), dst + n);
                 n += 8;
             }
-            Ok(())
         }
+        Ok(())
     }
 
     pub fn copy_64_add<const DEST: u8, const LHS: u8>(
@@ -351,6 +377,7 @@ impl Core<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn copy_bytes<const DEST: u8, const SRC: u8>(
         &mut self,
         dest: Pointer<DEST>,
@@ -358,63 +385,38 @@ impl Core<'_> {
         n: usize,
     ) -> Res<()> {
         dest.debug(n);
-        let req_len = src.index.max(dest.index) + n;
-        if dest.dest() == src.dest() {
-            if dest.index != src.index {
-                match dest.dest() {
-                    PointerDest::Null => Err(ErrorBuilder::default())?,
-                    PointerDest::Input => Err(ErrorBuilder::default())?,
-                    PointerDest::Output => {
-                        self.assert_le(req_len, self.output.len())?;
-                        self.output
-                            .copy_within(src.index..src.index + n, dest.index)
-                    }
-                    PointerDest::Scratch => self
-                        .scratch
-                        .copy_within(src.index..src.index + n, dest.index),
-                    PointerDest::Temp => self.tmp.copy_within(src.index..src.index + n, dest.index),
+        use PointerDest::{Input, Output, Scratch, Temp};
+
+        let (src, dst) = (src.index, dest.index);
+        let end = src.max(dst).checked_add(n).msg_of(&"copy length")?;
+        let (out, data): (&mut [u8], &[u8]) =
+            match (PointerDest::from(DEST), PointerDest::from(SRC)) {
+                (Output, Input) => (self.output, self.input),
+                (Output, Scratch) => (self.output, self.scratch),
+                (Output, Temp) => (self.output, self.tmp),
+                (Scratch, Input) => (self.scratch, self.input),
+                (Scratch, Output) => (self.scratch, self.output),
+                (Scratch, Temp) => (self.scratch, self.tmp),
+                (Temp, Input) => (self.tmp, self.input),
+                (Temp, Output) => (self.tmp, self.output),
+                (Temp, Scratch) => (self.tmp, self.scratch),
+                (dest, source) if dest == source => {
+                    let buf: &mut [u8] = match dest {
+                        Output => self.output,
+                        Scratch => self.scratch,
+                        Temp => self.tmp,
+                        _ => return Err(ErrorBuilder::default().into()),
+                    };
+                    buf.get_mut(..end)
+                        .msg_of(&(src, dst, n))?
+                        .copy_within(src..src + n, dst);
+                    return Ok(());
                 }
-            }
-        } else {
-            match dest.dest() {
-                PointerDest::Null => Err(ErrorBuilder::default())?,
-                PointerDest::Input => Err(ErrorBuilder::default())?,
-                PointerDest::Output => self
-                    .output
-                    .get_mut(dest.index..dest.index + n)
-                    .msg_of(&(dest, n))?
-                    .copy_from_slice(
-                        match src.dest() {
-                            PointerDest::Null => None,
-                            PointerDest::Input => self.input.get(src.index..src.index + n),
-                            PointerDest::Output => None,
-                            PointerDest::Scratch => self.scratch.get(src.index..src.index + n),
-                            PointerDest::Temp => self.tmp.get(src.index..src.index + n),
-                        }
-                        .msg_of(&(src, n))?,
-                    ),
-                PointerDest::Scratch => self.scratch[dest.index..dest.index + n].copy_from_slice(
-                    match src.dest() {
-                        PointerDest::Null => None,
-                        PointerDest::Input => self.input.get(src.index..src.index + n),
-                        PointerDest::Output => self.output.get(src.index..src.index + n),
-                        PointerDest::Scratch => None,
-                        PointerDest::Temp => self.tmp.get(src.index..src.index + n),
-                    }
-                    .msg_of(&(src, n))?,
-                ),
-                PointerDest::Temp => self.tmp[dest.index..dest.index + n].copy_from_slice(
-                    match src.dest() {
-                        PointerDest::Null => None,
-                        PointerDest::Input => self.input.get(src.index..src.index + n),
-                        PointerDest::Output => self.output.get(src.index..src.index + n),
-                        PointerDest::Scratch => self.scratch.get(src.index..src.index + n),
-                        PointerDest::Temp => None,
-                    }
-                    .msg_of(&(src, n))?,
-                ),
-            }
-        }
+                _ => return Err(ErrorBuilder::default().into()),
+            };
+        let out = out.get_mut(dst..dst + n).msg_of(&(dst, n))?;
+        let data = data.get(src..src + n).msg_of(&(src, n))?;
+        copy_run(out, data);
         Ok(())
     }
 
@@ -429,5 +431,60 @@ impl Core<'_> {
         }
         .fill(v);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_run_in_a_small_buffer_matches_eight_byte_copy_semantics() {
+        const N: usize = 48;
+        let initial: [u8; N] = std::array::from_fn(|i| i as u8);
+        for len in 0..=N {
+            for dst in 0..=N - len {
+                for src in 0..=N - len {
+                    let mut expected = initial;
+                    for offset in (0..len).step_by(8) {
+                        let end = (offset + 8).min(len);
+                        expected.copy_within(src + offset..src + end, dst + offset);
+                    }
+                    let mut actual = initial;
+                    Core::new(&[], &mut actual, &mut [], &mut [], 0, N)
+                        .repeat_copy_64(output(dst), output(src), len)
+                        .expect("bounded match");
+                    assert_eq!(actual, expected, "match {src} -> {dst} length {len}");
+
+                    let mut actual = [255; N];
+                    let mut expected = actual;
+                    expected[dst..dst + len].copy_from_slice(&initial[src..src + len]);
+                    Core::new(&initial, &mut actual, &mut [], &mut [], 0, N)
+                        .repeat_copy_64(output(dst), input(src), len)
+                        .expect("bounded literals");
+                    assert_eq!(actual, expected, "literal {src} -> {dst} length {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_copies_reject_wrapped_ranges() {
+        let mut buf = [1, 2, 3, 4];
+        let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
+        assert!(core.copy_bytes(output(0), output(usize::MAX), 1).is_err());
+        assert!(core.copy_bytes(output(usize::MAX), input(0), 1).is_err());
+        assert!(core.copy_bytes(scratch(0), tmp(0), 1).is_err());
+        assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn out_of_bounds_matches_fail_before_writing() {
+        let mut buf = [1, 2, 3, 4];
+        let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
+        for (src, dst, len) in [(0, 2, 3), (2, 0, 3), (usize::MAX, 2, 1), (0, 1, usize::MAX)] {
+            assert!(core.repeat_copy_64(output(dst), output(src), len).is_err());
+        }
+        assert_eq!(buf, [1, 2, 3, 4]);
     }
 }
