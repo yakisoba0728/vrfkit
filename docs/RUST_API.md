@@ -623,6 +623,11 @@ match arms. Register declarations through `NetGuidCache` so its limits and
 lookup tables stay in sync. `NetGuidCache::get_group_by_index_mut` and
 `NetFieldExportGroup::merge_from` are gone. `SchemaLimits::with_max_lookup_rebuilds`
 sets the per-cache rebuild budget, which defaults to 256.
+`with_max_guids` and `with_max_retained_string_bytes` limit live GUID entries
+and text in each cache. `NetGuidCache::set_net_guid_path` now returns
+`Result<(), SchemaError>` and `set_field_on_group` returns `Result<bool, SchemaError>`.
+Propagate resource refusals with `?`. `Ok(false)` means a missing group or
+slot. `retained_string_bytes()` exposes the logical text charge.
 
 When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
 existing buckets. If the 4,096-bucket cap leaves room for only some new

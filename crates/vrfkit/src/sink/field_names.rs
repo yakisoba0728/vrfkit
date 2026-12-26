@@ -576,14 +576,18 @@ mod tests {
                     index
                 }
             };
-            assert!(cache.set_field_on_group(
-                group,
-                NetFieldExport {
-                    handle,
-                    compatible_checksum: checksum,
-                    name: name.to_owned()
-                },
-            ));
+            assert!(
+                cache
+                    .set_field_on_group(
+                        group,
+                        NetFieldExport {
+                            handle,
+                            compatible_checksum: checksum,
+                            name: name.to_owned()
+                        },
+                    )
+                    .unwrap()
+            );
         }
         // One `Arc` per path for the whole test: the memo keys on its address,
         // so only a held handle is ever served from an earlier pass.
@@ -648,14 +652,18 @@ mod tests {
 
         // A live rename moves no stamp; the plan follows the declaration.
         let player_group = paths[0].1;
-        assert!(cache.set_field_on_group(
-            player_group,
-            NetFieldExport {
-                handle: 6,
-                compatible_checksum: 13,
-                name: "Subject".to_owned()
-            },
-        ));
+        assert!(
+            cache
+                .set_field_on_group(
+                    player_group,
+                    NetFieldExport {
+                        handle: 6,
+                        compatible_checksum: 13,
+                        name: "Subject".to_owned()
+                    },
+                )
+                .unwrap()
+        );
         check(&mut memo, &mut interner, &cache);
         let path = arc(paths[0].0);
         let renamed = memo
@@ -669,14 +677,18 @@ mod tests {
             .find(|(path, _)| path.ends_with("OwnerExclusivePlayerInfo"))
             .unwrap()
             .1;
-        assert!(cache.set_field_on_group(
-            owner,
-            NetFieldExport {
-                handle: 10,
-                compatible_checksum: 5,
-                name: "TrackedRewards".to_owned()
-            },
-        ));
+        assert!(
+            cache
+                .set_field_on_group(
+                    owner,
+                    NetFieldExport {
+                        handle: 10,
+                        compatible_checksum: 5,
+                        name: "TrackedRewards".to_owned()
+                    },
+                )
+                .unwrap()
+        );
         check(&mut memo, &mut interner, &cache);
         let path = arc("/Script/ShooterGame.OwnerExclusivePlayerInfo");
         let moved = memo

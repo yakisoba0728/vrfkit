@@ -35,6 +35,11 @@ pub struct SchemaLimits {
     /// a group's path, or an index reused for a new path. A few wire bytes buy
     /// milliseconds of work over a full table, and no measured replay does it.
     pub max_lookup_rebuilds: usize,
+    /// Maximum live NetGUID mappings, including empty paths.
+    pub max_guids: usize,
+    /// Maximum UTF-8 bytes charged for group paths, aliases, leaves, field
+    /// names and NetGUID paths, including repeated strings.
+    pub max_retained_string_bytes: usize,
 }
 
 impl Default for SchemaLimits {
@@ -43,11 +48,27 @@ impl Default for SchemaLimits {
             max_groups: 4_096,
             max_field_slots: 1_048_576,
             max_lookup_rebuilds: 256,
+            max_guids: 1_000_000,
+            max_retained_string_bytes: 128 * 1024 * 1024,
         }
     }
 }
 
 impl SchemaLimits {
+    /// Limit simultaneous GUID entries even when every path is empty.
+    #[must_use]
+    pub const fn with_max_guids(mut self, max_guids: usize) -> Self {
+        self.max_guids = max_guids;
+        self
+    }
+
+    /// Bound the logical text retained by this cache.
+    #[must_use]
+    pub const fn with_max_retained_string_bytes(mut self, bytes: usize) -> Self {
+        self.max_retained_string_bytes = bytes;
+        self
+    }
+
     /// These limits with at most `max_groups` registered export groups.
     #[must_use]
     pub const fn with_max_groups(mut self, max_groups: usize) -> Self {
@@ -78,7 +99,28 @@ struct GuidEntry {
     outer: Option<NetworkGuid>,
 }
 
+// Include the group's own path and every key it could own. Charging a
+// shared key to each claimant keeps the budget valid across index rebuilds.
+fn group_path_bytes(path: &str) -> usize {
+    let leaf = path.rsplit_once('.').map_or(0, |(_, leaf)| leaf.len());
+    let mut bytes = path.len().saturating_add(leaf);
+    for_each_replay_path_key(path, |key| bytes = bytes.saturating_add(key.len()));
+    bytes
+}
+
+fn check_string_bytes(group: usize, guid: usize, limit: usize) -> Result<()> {
+    if group.checked_add(guid).is_some_and(|total| total <= limit) {
+        return Ok(());
+    }
+    Err(SchemaError::ResourceLimit {
+        resource: "retained schema string bytes",
+        requested: group.saturating_add(guid),
+        limit,
+    })
+}
+
 struct GroupAdmission {
+    group_bytes: usize,
     existing_by_path: Option<usize>,
     existing_by_index: Option<usize>,
     field_slots: usize,
@@ -109,6 +151,8 @@ pub struct NetGuidCache {
     /// NetGUID value -> object path and outer NetGUID (containment hierarchy),
     /// in one table so a GUID costs one slot and one hash.
     guids: FxHashMap<u32, GuidEntry>,
+    group_bytes: usize,
+    guid_bytes: usize,
     /// Bumped whenever the set of group paths may change. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
@@ -129,7 +173,7 @@ pub struct NetGuidCache {
 impl NetGuidCache {
     #[cfg(feature = "checkpoint")]
     pub(crate) fn reserve_checkpoint_guids(&mut self, capacity: usize) {
-        self.guids.reserve(capacity);
+        self.guids.reserve(capacity.min(self.limits.max_guids));
     }
 
     #[cfg(feature = "checkpoint")]
@@ -178,6 +222,13 @@ impl NetGuidCache {
         self.limits
     }
 
+    /// Logical byte charge including aliases and GUID paths. Releasing the
+    /// group indexes keeps their charge reserved so they can be rebuilt.
+    #[must_use]
+    pub fn retained_string_bytes(&self) -> usize {
+        self.group_bytes + self.guid_bytes
+    }
+
     /// Declared slots across all registered groups, including unpopulated ones.
     #[must_use]
     pub fn field_slot_count(&self) -> usize {
@@ -221,7 +272,12 @@ impl NetGuidCache {
                 return Ok(idx);
             }
         }
-        let admission = self.admit_group(&group.path, group.path_name_index, group.fields.len())?;
+        let admission = self.admit_group(
+            &group.path,
+            group.path_name_index,
+            group.fields.len(),
+            &group.fields,
+        )?;
         Ok(self.register_group(group, admission))
     }
 
@@ -237,7 +293,7 @@ impl NetGuidCache {
         if let Some(idx) = self.unchanged_group(&path, path_name_index, declared_slots as usize) {
             return Ok(idx);
         }
-        let admission = self.admit_group(&path, path_name_index, declared_slots as usize)?;
+        let admission = self.admit_group(&path, path_name_index, declared_slots as usize, &[])?;
         if let Some(idx) = admission.existing_by_path {
             if !admission.rebuilds {
                 // A declaration contains no populated fields to merge. Keep
@@ -269,6 +325,7 @@ impl NetGuidCache {
         path: &str,
         path_name_index: u32,
         slots: usize,
+        fields: &[Option<NetFieldExport>],
     ) -> Result<GroupAdmission> {
         // Every registered group contributes an index. Only an explicit
         // release can leave groups behind with no index at all.
@@ -276,7 +333,7 @@ impl NetGuidCache {
         if released {
             self.rebuild_group_indexes();
         }
-        let admission = self.check_admission(path, path_name_index, slots);
+        let admission = self.check_admission(path, path_name_index, slots, fields);
         if released && admission.is_err() {
             // A refusal must leave lookup results and the generation intact.
             self.drop_group_indexes();
@@ -289,6 +346,7 @@ impl NetGuidCache {
         path: &str,
         path_name_index: u32,
         slots: usize,
+        fields: &[Option<NetFieldExport>],
     ) -> Result<GroupAdmission> {
         let existing_by_path = self.by_path.get(path).copied();
         let existing_by_index = self.by_index.get(&path_name_index).copied();
@@ -347,7 +405,37 @@ impl NetGuidCache {
                 limit: self.limits.max_lookup_rebuilds,
             });
         }
+        // Account for exactly the slots that survive the merge. A fresh
+        // declaration has no incoming fields and never scans retained slots.
+        let mut group_bytes = self.group_bytes;
+        if let Some(idx) = existing {
+            let old = &self.groups[idx];
+            group_bytes -= group_path_bytes(&old.path);
+            if existing_by_path.is_none() {
+                for f in old.populated_fields() {
+                    group_bytes -= f.name.len();
+                }
+            }
+        }
+        group_bytes = group_bytes.saturating_add(group_path_bytes(path));
+        for (slot, f) in fields.iter().enumerate() {
+            if let Some(f) = f {
+                if let Some(old) = existing_by_path
+                    .and_then(|i| self.groups[i].fields.get(slot))
+                    .and_then(Option::as_ref)
+                {
+                    group_bytes -= old.name.len();
+                }
+                group_bytes = group_bytes.saturating_add(f.name.len());
+            }
+        }
+        check_string_bytes(
+            group_bytes,
+            self.guid_bytes,
+            self.limits.max_retained_string_bytes,
+        )?;
         Ok(GroupAdmission {
+            group_bytes,
             existing_by_path,
             existing_by_index,
             field_slots,
@@ -357,6 +445,7 @@ impl NetGuidCache {
 
     fn register_group(&mut self, group: NetFieldExportGroup, admission: GroupAdmission) -> usize {
         let GroupAdmission {
+            group_bytes,
             existing_by_path,
             existing_by_index,
             field_slots,
@@ -390,6 +479,7 @@ impl NetGuidCache {
             self.rebuild_group_indexes();
         }
 
+        self.group_bytes = group_bytes;
         self.field_slots = field_slots;
         self.schema_generation = self.schema_generation.wrapping_add(1);
         idx
@@ -513,8 +603,8 @@ impl NetGuidCache {
         net_guid: u32,
         path: impl AsRef<str>,
         outer: Option<NetworkGuid>,
-    ) {
-        self.register_guid(net_guid, path.as_ref(), outer);
+    ) -> Result<()> {
+        self.register_guid(net_guid, path.as_ref(), outer)
     }
 
     // Compare before converting. Unchanged borrowed paths need no allocation,
@@ -524,19 +614,35 @@ impl NetGuidCache {
         net_guid: u32,
         path: impl AsRef<str> + Into<Arc<str>>,
         outer: Option<NetworkGuid>,
-    ) {
+    ) -> Result<()> {
         let outer = outer.filter(|g| g.is_valid());
+        let count = self.guids.len();
+        let limit = self.limits.max_retained_string_bytes;
         match self.guids.entry(net_guid) {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
                 if existing.path.as_ref() == path.as_ref() && existing.outer == outer {
-                    return;
+                    return Ok(());
                 }
+                let bytes =
+                    (self.guid_bytes - existing.path.len()).saturating_add(path.as_ref().len());
+                check_string_bytes(self.group_bytes, bytes, limit)?;
+                self.guid_bytes = bytes;
                 existing.path = path.into();
                 existing.outer = outer;
                 self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
             }
             Entry::Vacant(entry) => {
+                if count >= self.limits.max_guids {
+                    return Err(SchemaError::ResourceLimit {
+                        resource: "NetGUID entries",
+                        requested: count.saturating_add(1),
+                        limit: self.limits.max_guids,
+                    });
+                }
+                let bytes = self.guid_bytes.saturating_add(path.as_ref().len());
+                check_string_bytes(self.group_bytes, bytes, limit)?;
+                self.guid_bytes = bytes;
                 entry.insert(GuidEntry {
                     path: path.into(),
                     outer,
@@ -544,6 +650,7 @@ impl NetGuidCache {
                 self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
             }
         }
+        Ok(())
     }
 
     /// Resolve a NetGUID to its object path.
@@ -603,9 +710,13 @@ impl NetGuidCache {
         group.get_field(tag_index).map(|f| f.name.as_str())
     }
 
-    /// Set a field on the group at `path_name_index`. `false`, counted in
+    /// Set a field on the group at `path_name_index`. `Ok(false)`, counted in
     /// [`Self::dropped_field_exports`], when the group or the handle is absent.
-    pub fn set_field_on_group(&mut self, path_name_index: u32, field: NetFieldExport) -> bool {
+    pub fn set_field_on_group(
+        &mut self,
+        path_name_index: u32,
+        field: NetFieldExport,
+    ) -> Result<bool> {
         let group = self.group_position_by_index(path_name_index);
         self.set_field_on_group_at(group, field)
     }
@@ -618,13 +729,24 @@ impl NetGuidCache {
         &mut self,
         group: Option<usize>,
         field: NetFieldExport,
-    ) -> bool {
-        let group = group.map(|i| &mut self.groups[i]);
-        let old = group.as_ref().and_then(|g| g.get_field(field.handle));
+    ) -> Result<bool> {
+        let Some(slot) = group.and_then(|i| self.groups[i].fields.get_mut(field.handle as usize))
+        else {
+            self.dropped_field_exports += 1;
+            return Ok(false);
+        };
+        let old = slot.as_ref();
+        let bytes =
+            (self.group_bytes - old.map_or(0, |f| f.name.len())).saturating_add(field.name.len());
+        check_string_bytes(
+            bytes,
+            self.guid_bytes,
+            self.limits.max_retained_string_bytes,
+        )?;
+        self.group_bytes = bytes;
         self.renamed_field_exports += u64::from(old.is_some_and(|old| old.name != field.name));
-        let placed = group.is_some_and(|g| g.set_field(field));
-        self.dropped_field_exports += u64::from(!placed);
-        placed
+        *slot = Some(field);
+        Ok(true)
     }
 
     /// Net-field exports [`Self::set_field_on_group`] could not place (an
@@ -662,6 +784,7 @@ impl NetGuidCache {
     /// [`Self::guid_mutate_generation`], since every GUID lookup now misses.
     pub fn release_guid_lookup_tables(&mut self) {
         self.guids = FxHashMap::default();
+        self.guid_bytes = 0;
         self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
     }
 
@@ -694,6 +817,8 @@ impl NetGuidCache {
         self.field_slots = 0;
         self.lookup_rebuilds = 0;
         self.guids.clear();
+        self.guid_bytes = 0;
+        self.group_bytes = 0;
     }
 
     /// Number of registered groups.
@@ -812,7 +937,9 @@ mod tests {
         cache
             .add_export_group(NetFieldExportGroup::new("/Script/G.Old".into(), 7, 2))
             .unwrap();
-        cache.set_field_on_group(7, field(0, "OldFieldZero"));
+        cache
+            .set_field_on_group(7, field(0, "OldFieldZero"))
+            .unwrap();
 
         // A re-declaration of the same path merges: not a replacement.
         cache
@@ -842,7 +969,7 @@ mod tests {
             .add_export_group(NetFieldExportGroup::new("/Script/G.A".into(), 7, 2))
             .unwrap();
         for (handle, name, renamed) in [(0, "A", 0), (0, "A", 0), (1, "B", 0), (0, "C", 1)] {
-            assert!(cache.set_field_on_group(7, field(handle, name)));
+            assert!(cache.set_field_on_group(7, field(handle, name)).unwrap());
             assert_eq!(cache.renamed_field_exports(), renamed, "{handle} {name}");
         }
         let group = cache.get_group_by_index(7).unwrap();
@@ -860,7 +987,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.dropped_field_exports(), 0);
 
-        let placed = cache.set_field_on_group(8, field(0, "Orphan"));
+        let placed = cache.set_field_on_group(8, field(0, "Orphan")).unwrap();
 
         assert!(!placed);
         assert_eq!(cache.dropped_field_exports(), 1);
@@ -875,13 +1002,19 @@ mod tests {
     #[test]
     fn a_redundant_set_net_guid_path_call_does_not_bump_guid_generation() {
         let mut cache = NetGuidCache::new();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         let after_first = cache.guid_generation();
 
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         assert_eq!(cache.guid_generation(), after_first, "no change, no bump");
 
-        cache.set_net_guid_path(17, "/Game/Test.Other_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Other_C", None)
+            .unwrap();
         assert_ne!(
             cache.guid_generation(),
             after_first,
@@ -897,21 +1030,29 @@ mod tests {
         let mut cache = NetGuidCache::new();
         let start = gens(&cache);
 
-        cache.set_net_guid_path(5, "/Game/A", None);
-        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        cache.set_net_guid_path(5, "/Game/A", None).unwrap();
+        cache
+            .set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)))
+            .unwrap();
         assert_eq!(gens(&cache), (start.0 + 2, start.1), "two inserts");
         assert_eq!(cache.guid_generation(), start.0 + start.1 + 2);
 
-        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        cache
+            .set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)))
+            .unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 2, start.1),
             "unchanged is no write"
         );
 
-        cache.set_net_guid_path(6, "/Game/B2", Some(NetworkGuid(5)));
-        cache.set_net_guid_path(6, "/Game/B2", None);
-        cache.set_net_guid_path(5, "/Game/A", Some(NetworkGuid(6)));
+        cache
+            .set_net_guid_path(6, "/Game/B2", Some(NetworkGuid(5)))
+            .unwrap();
+        cache.set_net_guid_path(6, "/Game/B2", None).unwrap();
+        cache
+            .set_net_guid_path(5, "/Game/A", Some(NetworkGuid(6)))
+            .unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 2, start.1 + 3),
@@ -921,7 +1062,7 @@ mod tests {
 
         cache.clear();
         assert_eq!(gens(&cache), (start.0 + 2, start.1 + 4), "clear mutates");
-        cache.set_net_guid_path(5, "/Game/A", None);
+        cache.set_net_guid_path(5, "/Game/A", None).unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 3, start.1 + 4),
@@ -936,21 +1077,27 @@ mod tests {
         let mut cache = NetGuidCache::new();
         let start = gens(&cache);
         let shared: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.register_guid(17, Arc::clone(&shared), None);
+        cache.register_guid(17, Arc::clone(&shared), None).unwrap();
         assert_eq!(gens(&cache), (start.0 + 1, start.1));
-        cache.register_guid(17, Arc::clone(&shared), None);
+        cache.register_guid(17, Arc::clone(&shared), None).unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 1, start.1),
             "unchanged is no write"
         );
         let independent: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.register_guid(17, independent, Some(NetworkGuid(0)));
+        cache
+            .register_guid(17, independent, Some(NetworkGuid(0)))
+            .unwrap();
         assert_eq!(cache.get_outer_guid(17), None);
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
-        cache.register_guid(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
+        cache
+            .register_guid(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)))
+            .unwrap();
         assert_eq!(gens(&cache), (start.0 + 1, start.1 + 1));
         assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Other_C"));
         assert_eq!(cache.get_outer_guid(17), Some(NetworkGuid(1)));
@@ -960,8 +1107,12 @@ mod tests {
     fn cache_outer_guid_chain() {
         let mut cache = NetGuidCache::new();
         let outer = NetworkGuid(11);
-        cache.set_net_guid_path(17, "Default__Test_C", Some(outer));
-        cache.set_net_guid_path(11, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "Default__Test_C", Some(outer))
+            .unwrap();
+        cache
+            .set_net_guid_path(11, "/Game/Test.Test_C", None)
+            .unwrap();
 
         assert_eq!(cache.get_outer_guid(17).unwrap(), outer);
         assert_eq!(cache.get_outer_path(17).unwrap(), "/Game/Test.Test_C");
@@ -970,8 +1121,12 @@ mod tests {
     #[test]
     fn cache_net_guid_entries_yields_guid_path_and_outer() {
         let mut cache = NetGuidCache::new();
-        cache.set_net_guid_path(11, "/Game/Test.Test_C", None);
-        cache.set_net_guid_path(17, "FiringState", Some(NetworkGuid(11)));
+        cache
+            .set_net_guid_path(11, "/Game/Test.Test_C", None)
+            .unwrap();
+        cache
+            .set_net_guid_path(17, "FiringState", Some(NetworkGuid(11)))
+            .unwrap();
 
         let mut entries = cache.net_guid_entries();
         entries.sort_by_key(|e| e.net_guid);
@@ -991,7 +1146,9 @@ mod tests {
         cache
             .declare_export_group("/Game/Test.Test_C".into(), 1, 4)
             .unwrap();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         let schema = cache.schema_generation();
         let mutate = cache.guid_mutate_generation();
 
@@ -1013,7 +1170,9 @@ mod tests {
         cache
             .add_export_group(NetFieldExportGroup::new("/Game/Test.Test_C".into(), 7, 2))
             .unwrap();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
 
         cache.clear();
 

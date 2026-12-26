@@ -240,6 +240,10 @@ impl<'a> Pass<'a> {
             packet.time_ms = pkt.time_ms;
             packet.packet_id = *packets;
             reader.process_packet(pkt.data, packet_id, &mut packet);
+            if let Some(error) = packet.schema_error {
+                failed = Some(FrameError::Schema(error).into());
+                return;
+            }
             *packets += 1;
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;

@@ -648,7 +648,7 @@ mod stats_tests {
             compatible_checksum: 0,
             name: "RoundResults".into(),
         };
-        assert!(rig.cache.set_field_on_group(7, field));
+        assert!(rig.cache.set_field_on_group(7, field).unwrap());
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(group));
         for bits in [3u32, 40] {
@@ -700,6 +700,9 @@ pub struct RecordBuffers {
 /// that declare GUID -> path mappings inline.
 pub struct ExportSink<'a> {
     pub cache: &'a mut NetGuidCache,
+    /// A refusal from the infallible inline path callback. The pass returns
+    /// it before exposing a packet built with an incomplete schema.
+    pub(crate) schema_error: Option<vrf_schema::SchemaError>,
     channel_state: &'a mut ChannelState,
     pub time_ms: u32,
     pub packet_id: u32,
@@ -762,6 +765,7 @@ impl<'a> ExportSink<'a> {
             records,
             stats,
             retain_rows: true,
+            schema_error: None,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -898,7 +902,12 @@ fn empty_group() -> (Arc<str>, GroupHashState) {
 impl GuidPathSink for ExportSink<'_> {
     /// Record a GUID -> path mapping the wire declared inline.
     fn register_path(&mut self, guid: u32, path: &str, outer_guid: NetworkGuid) {
-        self.cache.set_net_guid_path(guid, path, Some(outer_guid));
+        if self.schema_error.is_none() {
+            self.schema_error = self
+                .cache
+                .set_net_guid_path(guid, path, Some(outer_guid))
+                .err();
+        }
     }
 
     fn path_for_guid(&self, guid: u32) -> Option<&str> {
@@ -968,14 +977,18 @@ mod test_fixtures {
                 ))
                 .unwrap();
             for (handle, name, compatible_checksum) in fields {
-                assert!(self.cache.set_field_on_group(
-                    index,
-                    vrf_schema::NetFieldExport {
-                        handle,
-                        name: name.into(),
-                        compatible_checksum
-                    },
-                ));
+                assert!(
+                    self.cache
+                        .set_field_on_group(
+                            index,
+                            vrf_schema::NetFieldExport {
+                                handle,
+                                name: name.into(),
+                                compatible_checksum
+                            },
+                        )
+                        .unwrap()
+                );
             }
         }
 
@@ -987,6 +1000,31 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    #[test]
+    fn inline_guid_registration_retains_the_first_refusal() {
+        use vrf_net::net_guid::GuidPathSink;
+        use vrf_schema::{SchemaError, SchemaLimits};
+
+        let mut rig = Rig {
+            cache: NetGuidCache::with_limits(SchemaLimits::default().with_max_guids(1)),
+            ..Rig::default()
+        };
+        let mut sink = rig.sink();
+        sink.register_path(2, "A", NetworkGuid(0));
+        sink.register_path(4, "B", NetworkGuid(0));
+        sink.register_path(2, "Changed", NetworkGuid(0));
+        assert_eq!(sink.path_for_guid(2), Some("A"));
+        assert_eq!(sink.path_for_guid(4), None);
+        assert_eq!(
+            sink.schema_error,
+            Some(SchemaError::ResourceLimit {
+                resource: "NetGUID entries",
+                requested: 2,
+                limit: 1,
+            })
+        );
     }
 
     /// One RPC parameter with the checksum flag clear and a zero handle terminator.

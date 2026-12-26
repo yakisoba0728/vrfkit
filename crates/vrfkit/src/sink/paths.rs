@@ -702,7 +702,7 @@ mod tests {
                     4,
                 ));
         }
-        rig.cache.set_net_guid_path(guid, guid_path, None);
+        rig.cache.set_net_guid_path(guid, guid_path, None).unwrap();
         let mut sink = rig.sink();
 
         // No archetype is registered, so only the actor-GUID path is left.
@@ -827,16 +827,19 @@ mod tests {
                 4,
             ));
         rig.cache
-            .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)));
-        rig.cache.set_net_guid_path(9, "/Game/Effects/Smoke", None);
+            .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)))
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(9, "/Game/Effects/Smoke", None)
+            .unwrap();
         rig
     }
 
     #[test]
     fn a_block_miss_borrows_the_path_until_it_is_interned() {
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(10, "Smoke_C", None);
-        rig.cache.set_net_guid_path(11, "Unmapped", None);
+        rig.cache.set_net_guid_path(10, "Smoke_C", None).unwrap();
+        rig.cache.set_net_guid_path(11, "Unmapped", None).unwrap();
         let lookup = BlockLookup {
             cache: &rig.cache,
             kind: GroupKind::RepLayout,
@@ -874,7 +877,9 @@ mod tests {
         let mut rig = smoke_rig();
         // GUID 77 is a static actor that opens later on the same channel and
         // brings no archetype with it.
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
 
         let mut sink = rig.sink();
         let header = actor_block(true);
@@ -902,7 +907,9 @@ mod tests {
     #[test]
     fn a_different_actor_after_a_dormant_close_does_not_inherit_the_archetype() {
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
 
         let mut sink = rig.sink();
         let header = actor_block(true);
@@ -964,7 +971,9 @@ mod tests {
             if through_sink {
                 sink.register_path(42, "AresWorldSettings", NetworkGuid(0));
             } else {
-                rig.cache.set_net_guid_path(42, "AresWorldSettings", None);
+                rig.cache
+                    .set_net_guid_path(42, "AresWorldSettings", None)
+                    .unwrap();
             }
             let mut sink = rig.sink();
             sink.on_content_block(3, NetworkGuid(42), &header);
@@ -1090,9 +1099,12 @@ mod tests {
         use vrf_net::net_guid::GuidPathSink;
 
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
         rig.cache
-            .set_net_guid_path(200, "/Game/Effects/Smoke.Smoke_C", None);
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(200, "/Game/Effects/Smoke.Smoke_C", None)
+            .unwrap();
         let probes = probes();
         let all = |rig: &mut Rig, step: &str| -> Vec<bool> {
             probes
@@ -1114,8 +1126,11 @@ mod tests {
         rig.sink().on_actor_open(&channel_open(9, 90, 55));
         // A known archetype whose outer GUID has no path yet.
         rig.cache
-            .set_net_guid_path(60, "Default__Smoke_C", Some(NetworkGuid(61)));
-        rig.cache.set_net_guid_path(110, "SomeOtherProp", None);
+            .set_net_guid_path(60, "Default__Smoke_C", Some(NetworkGuid(61)))
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(110, "SomeOtherProp", None)
+            .unwrap();
         rig.sink().on_actor_open(&channel_open(11, 110, 60));
         assert_eq!(all(&mut rig, "cold"), [false; 6], "nothing is memoised yet");
         assert_eq!(all(&mut rig, "warm"), [true; 6], "every repeat is a hit");
@@ -1177,7 +1192,9 @@ mod tests {
                 4,
             ));
         assert_eq!(all(&mut rig, "schema update"), [false; 6]);
-        rig.cache.set_net_guid_path(90, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(90, "SomeStaticProp", None)
+            .unwrap();
         all(&mut rig, "actor guid path inserted");
     }
 
@@ -1198,8 +1215,9 @@ mod tests {
                     .unwrap();
             }
             rig.cache
-                .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)));
-            rig.cache.set_net_guid_path(9, &package, None);
+                .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)))
+                .unwrap();
+            rig.cache.set_net_guid_path(9, &package, None).unwrap();
             let mut sink = rig.sink();
             sink.on_actor_open(&channel_open(5, 42, 8));
             assert_eq!(sink.records.actors[0].class_path.as_ref(), Some(&combined));

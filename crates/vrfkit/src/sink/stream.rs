@@ -944,7 +944,8 @@ mod tests {
     /// actor 89, channel 3).
     fn abilities_block(rig: &mut Rig, has_rep_layout: bool) -> ExportSink<'_> {
         rig.cache
-            .set_net_guid_path(144, ABILITIES_AND_BUFFS_COMPONENT, None);
+            .set_net_guid_path(144, ABILITIES_AND_BUFFS_COMPONENT, None)
+            .unwrap();
         let mut sink = rig.sink();
         sink.on_content_block(3, NetworkGuid(89), &subobject_block(144, has_rep_layout));
         sink
@@ -1056,7 +1057,8 @@ mod tests {
         let tail_bytes = pack(&tail);
         let mut rig = Rig::default();
         rig.cache
-            .set_net_guid_path(145, ABILITIES_AND_BUFFS_COMPONENT, None);
+            .set_net_guid_path(145, ABILITIES_AND_BUFFS_COMPONENT, None)
+            .unwrap();
         let mut sink = rig.sink();
         let reader = BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap();
         let actor = NetworkGuid(89);
@@ -2499,7 +2501,9 @@ mod tests {
         let mut rig = Rig::default();
         // The actor's own GUID path -- an instance name, e.g. what a level
         // placement looks like on the wire -- must not read back as a class.
-        rig.cache.set_net_guid_path(42, "WindowShieldA1", None);
+        rig.cache
+            .set_net_guid_path(42, "WindowShieldA1", None)
+            .unwrap();
         let mut sink = rig.sink();
 
         // No archetype: `NetworkGuid(0)` is invalid, so `on_actor_open` never
@@ -2742,7 +2746,7 @@ mod tests {
     fn checkpoint_block_spans_include_every_emitted_child_and_empty_block() {
         let mut rig = Rig::default();
         rig.declare_group(1, "ActorGroup", 4, []);
-        rig.cache.set_net_guid_path(9, "ActorGroup", None);
+        rig.cache.set_net_guid_path(9, "ActorGroup", None).unwrap();
         let mut sink = rig.sink();
         sink.enable_checkpoint_block_context(
             vrf_export::CheckpointIdentity::new(2, "duplicate-id"),

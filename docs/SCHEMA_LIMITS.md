@@ -15,12 +15,19 @@ exports and checkpoint schema tables:
 | Registered groups per cache | 4,096 |
 | Declared field slots across those groups, including holes | 1,048,576 |
 | Declarations that rebuild every group lookup | 256 |
+| Simultaneous NetGUID mappings, including empty paths | 1,000,000 |
+| UTF-8 group paths, lookup keys, leaves, field names and GUID paths | 128 MiB |
 
-These are configurable resource policies, not assertions about the game's wire
-format. The existing per-group wire checks remain separate. One million slots
+These limits are configurable resource policies. Each group pays for its own
+path, all aliases and its leaf even when another group shares a key. Replacing
+a mapping refunds the prior string length. Releasing group lookup tables
+keeps the charge reserved for rebuilding them. Releasing the GUID table
+refunds its path bytes. The separate per-checkpoint expansion budget still
+applies to cumulative path input. The existing per-group wire checks remain separate. One million slots
 represent 32 MiB of logical field-slot storage on the measured x86_64 target;
-this is **not a total memory limit**. Strings, hash maps, temporary incoming
-groups, allocator overhead and spare vector capacity need additional memory.
+the string budget measures logical UTF-8 lengths. Hash maps, temporary
+incoming groups, allocator overhead and spare vector capacity need additional
+memory. Neither budget limits total resident memory.
 GUID mappings and other parser components have their own resource behavior.
 
 ## Admission and error behavior

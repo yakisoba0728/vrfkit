@@ -179,7 +179,7 @@ pub fn read_net_field_exports_with(
         });
         if let Some(field) = field {
             // An out-of-range handle is dropped and counted (`dropped_field_exports`).
-            cache.set_field_on_group_at(Some(group), field);
+            cache.set_field_on_group_at(Some(group), field)?;
         }
     }
 
@@ -191,9 +191,6 @@ pub fn read_net_field_exports_with(
 #[must_use = "the GUID payload count is a tally; bind it or discard it explicitly"]
 pub fn read_export_guids(reader: &mut BitReader<'_>, cache: &mut NetGuidCache) -> Result<u32> {
     let num_guids = reader.read_int_packed()?;
-    let mut register = |guid, path, outer: NetworkGuid| {
-        cache.set_net_guid_path(guid, path, outer.is_valid().then_some(outer));
-    };
 
     for _ in 0..num_guids {
         let size = reader.read_i32()?;
@@ -201,13 +198,19 @@ pub fn read_export_guids(reader: &mut BitReader<'_>, cache: &mut NetGuidCache) -
             return Err(SchemaError::NegativePayloadSize { size });
         }
         let mut payload = reader.sub_reader(size as u64 * 8)?;
+        let mut registration = Ok(());
         load_object(
             &mut payload,
             true,
             MAX_ARCHIVE_FSTRING_BYTES,
             0,
-            &mut register,
+            &mut |guid, path, outer| {
+                if registration.is_ok() {
+                    registration = cache.set_net_guid_path(guid, path, Some(outer));
+                }
+            },
         )?;
+        registration?;
 
         if payload.bits_remaining() >= 8 {
             return Err(SchemaError::TrailingPayloadData {
@@ -541,6 +544,38 @@ mod tests {
         assert_eq!(group.get_field(0).unwrap().name, "Value");
         assert_eq!(group.get_field(1).unwrap().name, "Value_0");
         assert_eq!(group.get_field(2).unwrap().name, "Value_1");
+    }
+
+    #[test]
+    fn live_sections_propagate_the_shared_string_limit() {
+        let mut w = BitWriter::new();
+        guid_payload(w.int_packed(1), 17, "abc", &[]);
+        let mut cache = NetGuidCache::with_limits(
+            crate::SchemaLimits::default().with_max_retained_string_bytes(2),
+        );
+        assert!(matches!(
+            read_export_guids(&mut BitReader::new(&pack(&w)), &mut cache),
+            Err(SchemaError::ResourceLimit {
+                requested: 3,
+                limit: 2,
+                ..
+            })
+        ));
+        assert!(cache.get_path_by_guid(17).is_none());
+
+        let mut cache = NetGuidCache::with_limits(
+            crate::SchemaLimits::default().with_max_retained_string_bytes(14),
+        );
+        let mut w = BitWriter::new();
+        new_group(w.int_packed(1), 1, "G", 1, Some((0, "TooLong")));
+        assert!(matches!(
+            read_net_field_exports(&mut BitReader::new(&pack(&w)), &mut cache),
+            Err(SchemaError::ResourceLimit {
+                resource: "retained schema string bytes",
+                ..
+            })
+        ));
+        assert!(cache.get_group_by_index(1).unwrap().get_field(0).is_none());
     }
 
     #[test]

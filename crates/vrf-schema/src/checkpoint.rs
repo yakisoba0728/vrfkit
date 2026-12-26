@@ -418,7 +418,7 @@ fn read_guid_section<S: CheckpointTableSink>(
         )
         .map_err(CheckpointReadError::Sink)?;
 
-        cache.register_guid(net_guid, path, Some(NetworkGuid(outer_guid)));
+        cache.register_guid(net_guid, path, Some(NetworkGuid(outer_guid)))?;
     }
     Ok(indexed_paths)
 }
@@ -499,7 +499,7 @@ fn read_export_group<S: CheckpointTableSink>(
                 compatible_checksum,
                 name: name.rendered,
             },
-        );
+        )?;
         exported_fields += 1;
     }
     Ok(exported_fields)
