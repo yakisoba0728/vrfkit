@@ -63,7 +63,7 @@ FACTS = [
     (3454621121, [("PairedWire", "AGameObject_Gumshoe_4_TripWire_C*")],
      ["AGameObject_Gumshoe_E_TripWire_C*"], None,
      "GameObject_Gumshoe_4_TripWire_C:SetEnemyInTrap.PairedWire (13.01-13.06)"),
-    (2035145197, [("CreatedByCharacter", "AShooterCharacter*")], ["UShooterCharacter*"], None,
+    (2035145197, [("CreatedByCharacter", "AShooterCharacter*")], ["UShooterCharacter*"], "FieldType::ObjectNetGuid",
      "Ability_Gumshoe_{E_TripWire,4_TripWire,4_CageTrap,Q_CageTrap}_C.CreatedByCharacter"),
     # An FTransform reaches the wire as three members. `249` (the hardcoded
     # FName index of `Rotation`) is its FQuat, sent as X/Y/Z -- not a rotator.
