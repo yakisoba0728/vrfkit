@@ -381,6 +381,17 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(WireError):
             decode(source)
 
+    def test_effect_manager_cannot_alias_target_or_client_actor(self):
+        for fn in (PLAY, STOP, CLIENT):
+            for guid in ((20, 60) if fn == CLIENT else (20,)):
+                source = rows(fn)
+                if fn == CLIENT:
+                    item(source, "EffectManagerComponent")["raw_bits"] = packed(guid)
+                else:
+                    source = [row | {"object_net_guid": guid} for row in source]
+                with self.subTest(fn=fn, guid=guid), self.assertRaises(WireError):
+                    decode(source, registry=REG | {guid: ("EffectManager", 20)})
+
     def test_actor_manager_and_asset_identity(self):
         for guid, replace in ((22, ("EffectManager", 24)), (22, ("Other", 20)),
                               (41, ("FXC_Unknown_C", 43)), (43, (REG[43][0], 24))):

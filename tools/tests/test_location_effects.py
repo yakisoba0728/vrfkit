@@ -135,6 +135,12 @@ def decode(source=None, build=LAST, *, registry=REGISTRY, events=None, decl=None
 
 
 class LocationTests(unittest.TestCase):
+    def test_controller_cannot_double_as_its_component(self):
+        for stop in (False, True):
+            source = [row | {"object_net_guid": 10} for row in rows(stop=stop)]
+            with self.subTest(stop=stop), self.assertRaises(WireError):
+                decode(source, registry=REGISTRY | {10: ("ReplayEffect", 10)})
+
     def test_a_cached_value_must_still_have_a_valid_window(self):
         reader = loc.Decoder(LAST, declared(), REGISTRY, Actors(actors()))
         reader.decode(list(enumerate(rows())))

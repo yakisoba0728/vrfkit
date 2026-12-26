@@ -84,14 +84,16 @@ class Decoder:
                       and slots == (15 if self.scope is not None else None))
 
     def _component(self, row, handle):
+        a, obj = row["actor_net_guid"], row["object_net_guid"]
+        if obj and obj == a:
+            raise WireError("blind_component")
         if (not self.valid or not field_scope(row, self.scope) or not same_coordinates(row, row)
                 or row["group_path"] != GROUP or row["handle"] != handle
                 or self.fields[handle] != (row["field_name"], row["compatible_checksum"])):
             raise WireError("blind_declaration")
-        a, obj = row["actor_net_guid"], row["object_net_guid"]
         opening = self.actors.at(a, row)
         if (not opening or a & 1 or opening["channel_index"] != row["channel_index"]
-                or not obj or obj == a or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
+                or not obj or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
             raise WireError("blind_component")
 
     def duration(self, row):

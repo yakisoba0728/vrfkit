@@ -7,7 +7,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, replace_column_value
+from support import ExportTestCase, read_parquet, replace_column_value
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_interactions as spike
 
@@ -121,7 +121,7 @@ class PlantTests(SpikeFixture):
         for key in ("group_path", "field_name"):
             for rows in ([], [start(2000, 10, A["pawn"])]):
                 path = self.write(rows) / "fields.parquet"
-                fields = pq.read_table(path)
+                fields = read_parquet(path)
                 labels = fields[key].cast(pa.binary())
                 pq.write_table(fields.set_column(fields.schema.get_field_index(key), key, labels), path)
                 with self.subTest(key=key, size=len(rows)), self.assertRaisesRegex(spike.InputError, key):

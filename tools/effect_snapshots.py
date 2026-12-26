@@ -145,6 +145,8 @@ class Decoder:
         if not rows or self.build not in BUILDS:
             raise WireError("effect_state_build_or_rows")
         last, parent = rows[-1]
+        if parent["object_net_guid"] and parent["object_net_guid"] == parent["actor_net_guid"]:
+            raise WireError("effect_state_manager")
         if (not field_scope(parent, self.scope) or not same_coordinates(parent, parent)
                 or (self.scope is not None and self.size != 37)
                 or parent["group_path"] != effects.BASE or parent["handle"] != 2 or self.members.get(2) != PARENT

@@ -277,7 +277,7 @@ def damage_causer(row, declared, guids):
 
 def prefix_component(row, guids):
     actor, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
-    if (not same_coordinates(row, row) or not actor or not obj or obj & 1 or obj == actor
+    if (not same_coordinates(row, row) or not actor or not obj or obj & 1
             or group not in ("PatchVolume", VOLUME)
             or guids.get(obj) != ("PatchVolume" if group == "PatchVolume" else "GroundVolume", actor)):
         raise WireError("patch_prefix_identity")

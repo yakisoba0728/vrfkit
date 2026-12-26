@@ -77,6 +77,8 @@ class Decoder:
     def _value(self, row, actor, component):
         group, h = row["group_path"], row["handle"]
         a, obj = row["actor_net_guid"], row["object_net_guid"]
+        if obj and obj == a:
+            raise WireError("resource_component")
         if (self.build not in BUILDS or group not in COMPONENTS or not field_scope(row, self.scope)
                 or not same_coordinates(row, row)
                 or group == COOL and h == 7 and self.build not in EARLY
@@ -88,7 +90,7 @@ class Decoder:
                 or not path.startswith("/Game/Characters/") or not path.rsplit(".", 1)[-1].startswith("Ability_")
                 or group == AIM and path not in (WRAITH, MAGE) or group == BARE and path != WALL):
             raise WireError("resource_actor")
-        if not obj or obj & 1 or obj == a or component[0] not in COMPONENTS[group] or component[1] != a:
+        if not obj or obj & 1 or component[0] not in COMPONENTS[group] or component[1] != a:
             raise WireError("resource_component")
         pair = row["field_name"], row["compatible_checksum"]
         remapped = group == CHARGE and component[0] == BARE

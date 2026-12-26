@@ -174,8 +174,8 @@ class Decoder:
                 raise WireError("effect_gun")
             obj = _ref(members["EffectManagerComponent"])
         label, target = self.registry.get(obj, (None, None))
-        if (not obj or not target or label != "EffectManager" or obj % 2 != target % 2
-                or (not client and target != actor)):
+        if (not obj or not target or obj in (actor, target) or label != "EffectManager"
+                or obj % 2 != target % 2 or (not client and target != actor)):
             raise WireError("effect_manager")
         owner = self.actors.at(target, first)
         if not owner or (client and (target & 1 or actor == target)):

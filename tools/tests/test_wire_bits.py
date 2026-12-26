@@ -435,6 +435,19 @@ class LeafDecoderTests(unittest.TestCase):
                             wire.InputError, f"fields row 11 has invalid {key}"):
                         wire.require_field_keys(11, dict(valid, **{key: value}))
 
+    def test_the_actor_guid_cannot_identify_its_own_subobject(self):
+        for guid in (1, 20, 0xffffffff):
+            row = dict(time_ms=1, packet_id=0, channel_index=3, group_path="/G",
+                       actor_net_guid=guid, object_net_guid=guid, handle=1, compatible_checksum=None)
+            with self.subTest(guid=guid):
+                self.assertFalse(wire.same_coordinates(row, row))
+            with self.subTest(guid=guid, keys=True), self.assertRaisesRegex(wire.InputError, "object_net_guid"):
+                wire.require_field_keys(2, row)
+            for other in (None, 0, guid - 1):
+                valid = dict(row, object_net_guid=other)
+                wire.require_field_keys(2, valid)
+                self.assertTrue(wire.same_coordinates(valid, valid))
+
     def test_required_and_optional_vectors_preserve_zero_sign_and_failure_reasons(self):
         raw = struct.pack("<3d", -0., 2., 3.)
         point = wire.require_vector_double(raw, 192, "width", "value")

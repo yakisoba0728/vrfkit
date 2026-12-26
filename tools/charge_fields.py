@@ -11,7 +11,7 @@ import continuous_values as payload
 from effect_links import actor_ref
 from inventory_slots import BUILDS
 from reload_evidence import MACHINE, STATE_MACHINE
-from wire_bits import WireError, check_typed_column, same_coordinates
+from wire_bits import WireError, check_typed_column, empty_payload, same_coordinates
 
 CHARACTER = "/Game/Characters/Breach/Breach_PC.Breach_PC_C"
 ROOT = "/Game/Characters/Breach/S0/Ability_E/"
@@ -76,7 +76,7 @@ class Decoder:
         if row["compatible_checksum"] is not None or name != target[1]:
             raise WireError("charge_marker")
         if name == DETONATE:
-            if type(row["bit_count"]) is not int or row["bit_count"] != 0 or row["raw_bits"] is not None:
+            if not empty_payload(row):
                 raise WireError("charge_empty")
         elif payload.small(row, 9, "value_i64"):
             raise WireError("charge_omission")
@@ -103,7 +103,7 @@ class Decoder:
                 or active["channel_index"] != row["channel_index"]):
             raise WireError("charge_actor")
         if group in COMPONENT:
-            if not obj or obj == actor or obj & 1 or self.registry.get(obj) != (COMPONENT[group], actor):
+            if not obj or obj & 1 or self.registry.get(obj) != (COMPONENT[group], actor):
                 raise WireError("charge_component")
         elif obj is not None:
             raise WireError("charge_object")

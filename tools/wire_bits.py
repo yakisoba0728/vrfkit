@@ -72,6 +72,25 @@ def require_u32_keys(ordinal, row, source, *keys):
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
+_FIELD_KEYS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid")
+_CHANNEL_KEYS = (*_FIELD_KEYS, "channel_index")
+
+
+def _invalid_field_key(row, first, keys):
+    for key in keys:
+        value = row[key]
+        if value != first[key]:
+            return key
+        if value is None and key == "object_net_guid":
+            continue
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            return key
+    # Actor writes have no subobject. GUID zero records an unresolved reference.
+    if row["object_net_guid"] and row["object_net_guid"] == row["actor_net_guid"]:
+        return "object_net_guid"
+    return None
+
+
 def same_coordinates(row, first, *, same_handle=True):
     """Check each RPC or array member, including its head, before joining.
 
@@ -80,14 +99,8 @@ def same_coordinates(row, first, *, same_handle=True):
     Checksums belong to individual parameters. They may be absent, but
     Python's equality between bool, float and int is never wire evidence.
     """
-    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index"):
-        value = row[key]
-        if value != first[key]:
-            return False
-        if value is None and key == "object_net_guid":
-            continue
-        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
-            return False
+    if _invalid_field_key(row, first, _CHANNEL_KEYS):
+        return False
     handle, checksum = row["handle"], row["compatible_checksum"]
     return (type(handle) is int and 0 <= handle <= 0xFFFFFFFF and (not same_handle or handle == first["handle"])
             and isinstance(row["group_path"], str) and row["group_path"] == first["group_path"]
@@ -133,12 +146,8 @@ def require_field_clock(ordinal, row):
 
 def require_field_keys(ordinal, row):
     """Check coordinates used to group property writes and RPC parameters."""
-    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid"):
-        value = row[key]
-        if value is None and key == "object_net_guid":
-            continue
-        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
-            raise InputError(f"fields row {ordinal} has invalid {key}")
+    if key := _invalid_field_key(row, row, _FIELD_KEYS):
+        raise InputError(f"fields row {ordinal} has invalid {key}")
 
 
 def packed_guid(value: int) -> bytes:
@@ -161,6 +170,11 @@ def raw_hex(raw):
         # Floats also have a hex() method, but it describes a numeric value.
         raise InputError("expected a binary payload")
     return raw.hex()
+
+
+def empty_payload(row):
+    """An empty command carries a zero bit count and no raw buffer."""
+    return type(row["bit_count"]) is int and row["bit_count"] == 0 and row["raw_bits"] is None
 
 
 def valid_window(raw, bit_count, width=None):

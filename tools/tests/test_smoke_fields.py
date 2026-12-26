@@ -142,6 +142,17 @@ class SmokeFields(unittest.TestCase):
         self.bad(field(80, 1, g=WORLD + CNC), roster(VERSION + "13.10"))
         self.assertEqual(view(field(80, 0, g=WORLD + CNC), roster(VERSION + "13.10"))["status"], "decoded")
 
+    def test_smoke_markers_require_an_integer_width_and_distinct_component_keys(self):
+        for example in (field(80, 0, g=WORLD + CNC), ref(20, 2, 26, g=MACHINE, obj=22), motion()):
+            for key in ("handle", "channel_index", "compatible_checksum", "object_net_guid"):
+                if example[key] is not None:
+                    with self.subTest(key=key, name=example["field_name"]):
+                        self.bad(example | {key: float(example[key])})
+        for width in (False, 0.0):
+            with self.subTest(width=width):
+                self.bad(field(80, 0, g=WORLD + CNC) | {"bit_count": width})
+        self.bad(ref(20, 2, 26, g=MACHINE, obj=20), roster(reg=REG | {20: REG[22]}))
+
     def test_machine_and_toggle_are_distinct(self):
         for actor, component, target, name in ((20, 22, 26, "UnequipDelayState"),
                                                 (20, 24, 28, "TargetingToggle_WaitForUnequip"),

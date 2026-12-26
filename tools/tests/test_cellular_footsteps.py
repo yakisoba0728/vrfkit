@@ -89,6 +89,11 @@ class PulseTests(unittest.TestCase):
 
 
 class FootstepTests(unittest.TestCase):
+    def test_footstep_manager_cannot_be_the_pawn(self):
+        source = [(i, row | {"object_net_guid": 100}) for i, row in footstep()]
+        with self.assertRaises(WireError):
+            read(source, registry=REG | {100: ("EffectManager", 100)})
+
     def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
         for key, changed in rpc_key_aliases([r for _, r in footstep()]):
             with self.subTest(key=key), self.assertRaises(WireError):

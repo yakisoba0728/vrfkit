@@ -124,7 +124,7 @@ class Decoder:
         a, manager = row["actor_net_guid"], row["object_net_guid"]
         owner = self.actors.at(a, row)
         if (not owner or a & 1 or owner["channel_index"] != row["channel_index"] or not manager
-                or manager == a or manager & 1 or self.registry.get(manager) != ("EffectManager", a)):
+                or manager & 1 or self.registry.get(manager) != ("EffectManager", a)):
             raise WireError("movement_cue_manager")
         if rule.function == SHOT:
             clock = self._shot(rows)

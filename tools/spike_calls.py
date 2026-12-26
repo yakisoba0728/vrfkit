@@ -11,7 +11,7 @@ from effect_updates import BOMB
 from hold_interactions import USER
 from inventory_slots import BUILDS, reference
 from team_state import GAME
-from wire_bits import WireError, check_typed_column, same_coordinates
+from wire_bits import WireError, check_typed_column, empty_payload, same_coordinates
 
 EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
 CACHE = EVENTS + "_ClassNetCache"
@@ -85,13 +85,13 @@ class Decoder:
         h, obj = first["handle"], first["object_net_guid"]
         route = ROUTES.get(h)
         if (not route or self.declared.get(CACHE, {}).get(h) != route
-                or active["class_path"] not in GAME or not obj or obj == first["actor_net_guid"] or obj & 1
+                or active["class_path"] not in GAME or not obj or obj & 1
                 or self.registry.get(obj) != ("Comp_BombEvents", first["actor_net_guid"])):
             raise WireError("spike_event")
         fn = route[0]
         if fn == STOP:
             if (len(rows) != 1 or first["field_name"] != STOP or first["compatible_checksum"] is not None
-                    or type(first["bit_count"]) is not int or first["bit_count"] != 0 or first["raw_bits"] is not None):
+                    or not empty_payload(first)):
                 raise WireError("spike_stop")
             check_typed_column(first, None, "spike_stop")
             return {"function": STOP}
@@ -155,7 +155,7 @@ class Decoder:
                 or self.declared.get(group, {}).get(h) != pair):
             raise WireError("spike_field")
         if group == USER:
-            if not obj or obj == actor or obj & 1 or self.registry.get(obj) != ("InteractableUser", actor):
+            if not obj or obj & 1 or self.registry.get(obj) != ("InteractableUser", actor):
                 raise WireError("spike_component")
         elif obj is not None or opened["class_path"] != BOMB:
             raise WireError("spike_bomb")
