@@ -11,18 +11,12 @@ The source retains all raw windows. Keep the export and all decoded IDs private.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
-from pathlib import Path
 import re
 import struct
-import sys
 
-import pyarrow as pa
-
-from atomic_io import load_manifest
+from atomic_io import load_manifest, run_export_check
 from export_scan import is_u32
 from inventory_slots import BUILDS
 from player_identity import PLAYER_STATE_GROUPS
@@ -185,20 +179,15 @@ def check(export):
     return report
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        report = check(args.export_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException):
-        # Parse errors may quote the invalid bytes or a private filename.
-        print("Could not read the export or its PlayerState declarations.", file=sys.stderr)
-        return 1
-    print(json.dumps(report, sort_keys=True))
+def _status(report):
     streams = (report["fields"], report["checkpoint_fields"])
     return int(any(stream["reasons"] for stream in streams) or not report["fields"]["checked"]
                or bool(report["unverified_players"]))
+
+
+def main(argv=None):
+    return run_export_check(__doc__, check, argv, status=_status,
+                            error=lambda _: "Could not read the export or its PlayerState declarations.")
 
 
 if __name__ == "__main__":

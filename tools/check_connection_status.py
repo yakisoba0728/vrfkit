@@ -7,19 +7,15 @@ A missing witness or malformed source aborts the report.
 """
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 from contextlib import closing
 from itertools import groupby
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import load_manifest
+from atomic_io import load_manifest, run_export_check
 import connection_events
 from connection_history import History, counters
 from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
@@ -144,17 +140,8 @@ def check(export):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        report = check(args.export_dir)
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException):
-        # Paths, values and exception messages may all contain private data.
-        print("Could not verify the connection arrays or their independent evidence.", file=sys.stderr)
-        return 1
-    print(json.dumps(report, sort_keys=True))
-    return 0
+    return run_export_check(__doc__, check, argv, error=lambda _:
+                            "Could not verify the connection arrays or their independent evidence.")
 
 
 if __name__ == "__main__":

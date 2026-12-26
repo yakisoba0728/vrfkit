@@ -9,18 +9,12 @@ Exit 1 on any failure, 2 when the export holds no recovered call to check.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
-import json
-from pathlib import Path
-import sys
-
-import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
-from atomic_io import console, load_manifest
+from atomic_io import load_manifest, run_export_check
 from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
@@ -202,18 +196,9 @@ def check(export, path):
             "fields": len(trace.fields), **counts}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--trace", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        report = check(args.export_dir, args.trace)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        console(f"check-rpc-frames: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(report, sort_keys=True))
-    return 0 if report["calls"] else 2
+def main(argv=None):
+    return run_export_check(__doc__, check, argv, trace=True, status=lambda report: 0 if report["calls"] else 2,
+                            error=lambda exc: f"check-rpc-frames: {exc}")
 
 
 if __name__ == "__main__":

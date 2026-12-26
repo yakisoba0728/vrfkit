@@ -279,6 +279,24 @@ def run_file_cli(main, *, error_code=1) -> int:
         return error_code
 
 
+def run_export_check(description, check, argv, *, error, status=None, trace=False) -> int:
+    """Check one export. Each caller chooses which diagnostics are safe to disclose."""
+    import pyarrow as pa
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--export-dir", type=Path, required=True)
+    if trace:
+        parser.add_argument("--trace", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        report = check(args.export_dir, args.trace) if trace else check(args.export_dir)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
+        console(error(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    return status(report) if status else 0
+
+
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
                  spool_arrays=False, switches=None, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`

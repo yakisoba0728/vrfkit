@@ -35,6 +35,20 @@ import summary_counters as sc
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
 
+    def test_export_check_errors_do_not_echo_private_values(self):
+        import check_connection_status
+        import check_preserved_windows
+        import check_unique_ids
+
+        for module in (check_connection_status, check_unique_ids, check_preserved_windows):
+            for kind in (OverflowError, TypeError, pa.ArrowInvalid):
+                with self.subTest(module=module.__name__, kind=kind), \
+                        mock.patch.object(module, "check", side_effect=kind("private-value")):
+                    code, out, err = run_cli(module.main, "--export-dir", "private-export")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertTrue(err)
+                    self.assertNotIn("private", err)
+
     def test_report_manifests_are_utf8_even_when_json_autodetects_another_encoding(self):
         import extract_connection_changes as changes
         import test_check_connection_status as connections

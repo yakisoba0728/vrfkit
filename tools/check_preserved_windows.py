@@ -7,19 +7,14 @@ audit emits only counts, reason codes and the first failing row per reason.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
-from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 import extract_recovered_rpcs as rpc
-from atomic_io import load_manifest
+from atomic_io import load_manifest, run_export_check
 from export_scan import is_u32
 from replication_schema import registries
 from wire_bits import ExactBits, WireError, iter_selected, remember_checkpoint, text_mask
@@ -221,16 +216,8 @@ def check(export, *, records=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        result = check(args.export_dir)
-    except (KeyError, OSError, ValueError, TypeError, pa.ArrowException) as error:
-        print(f"preserved-windows: invalid export ({type(error).__name__})", file=sys.stderr)
-        return 1
-    print(json.dumps(result, sort_keys=True))
-    return int(not result["ok"])
+    return run_export_check(__doc__, check, argv, status=lambda report: int(not report["ok"]),
+                            error=lambda exc: f"preserved-windows: invalid export ({type(exc).__name__})")
 
 
 if __name__ == "__main__":
