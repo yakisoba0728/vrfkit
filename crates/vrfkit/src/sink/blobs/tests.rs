@@ -3429,3 +3429,49 @@ fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
     assert_eq!(stats.array.implicit_terminations, 1);
     assert_eq!(records.fields.len(), 1);
 }
+
+#[test]
+fn combat_participants_require_their_live_declaration_and_interaction_depth() {
+    let group = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
+    let mut subject = Vec::new();
+    subject.fstring("synthetic");
+    let mut team = Vec::new();
+    team.bit(false).fstring("Red").i32(0);
+    let participants = one_element(&[(11, subject), (12, team)]);
+    let proper = one_leaf(4, &one_leaf(10, &participants));
+    for mutation in 0..5 {
+        let mut members = [
+            (4, "Reports", 385_022_507),
+            (10, "Interactions", 1_722_537_436),
+            (11, "ParticipantSubject", 1_665_285_997),
+            (12, "ParticipantTeamName", 857_091_899),
+        ];
+        let mut bits = &proper;
+        match mutation {
+            0 => {}
+            1 => members[2].2 ^= 1,
+            2 => members[3].2 ^= 1,
+            3 => members[3].1 = "Other",
+            _ => bits = &participants,
+        }
+        let (records, stats) = export_array_at(
+            2,
+            (group, "Rounds", 3_363_157_907),
+            &members,
+            bits,
+            Some(MEASURED_BUILD),
+        );
+        let parent = records.fields.last().unwrap();
+        assert_eq!(parent.raw_bits.as_deref(), Some(pack(bits).as_slice()));
+        if mutation == 0 {
+            assert_eq!(records.fields.len(), 3);
+            assert_eq!(records.fields[0].value_str(), Some("synthetic"));
+            assert_eq!(records.fields[1].value_str(), Some("Red"));
+            assert_eq!(stats.array_leaf_refusals, 0);
+        } else {
+            assert_eq!(records.fields.len(), 1, "mutation {mutation}");
+            assert_eq!(stats.array_leaf_refusals, 1 + u64::from(mutation == 4));
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+        }
+    }
+}

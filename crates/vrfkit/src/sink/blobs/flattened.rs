@@ -16,6 +16,7 @@ use super::nested::{
 use super::rules::{LEAF_RULES, Leaf, combat_report_fallback, leaf_rule, rule_handles};
 use super::single_object::single_object_array_spec;
 use super::{ArrayKind, declared_at, declared_names};
+use crate::groups::BOMB_COMBAT_REPORT;
 use crate::sink::{ArrayDecoders, ExportSink, ExportStats, MeasuredArrayRoute, TABLE};
 
 /// One entry per leaf of a walk, in walk order. `None` leaves it untyped.
@@ -29,6 +30,24 @@ fn declared_member(
     kind: ArrayKind,
     member: ArrayMember,
 ) -> bool {
+    // Combat-report children lose their declaration checksums in the
+    // exported rows. Verify each identity at its original observation.
+    if kind == ArrayKind::Rounds && matches!(member.handle, 11 | 12) {
+        if let Some(group) = group.filter(|g| g.path == BOMB_COMBAT_REPORT) {
+            return member.depth == 2
+                && group.get_field(member.handle).is_some_and(|field| {
+                    matches!(
+                        (
+                            member.handle,
+                            field.name.as_str(),
+                            field.compatible_checksum
+                        ),
+                        (11, "ParticipantSubject", 1_665_285_997)
+                            | (12, "ParticipantTeamName", 857_091_899)
+                    )
+                });
+        }
+    }
     let Some(label) = member.schema_name else {
         return !member.is_array;
     };
