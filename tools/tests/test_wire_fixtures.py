@@ -1,13 +1,40 @@
 """An invalid synthetic row must fail before a Parquet writer can discard it."""
 from __future__ import annotations
 
+import re
 import unittest
 from unittest import mock
 
+import pyarrow as pa
+
+from support import REPO
 import wire_fixtures as fixtures
 
 
 class FixtureTests(unittest.TestCase):
+    def test_fields_match_the_exporter_in_logical_type_and_order(self):
+        # Test writers allow nulls everywhere and exercise dictionary encoding separately.
+        path = REPO / "crates" / "vrf-export" / "src" / "schema.rs"
+        source = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+        types = {"u32": pa.uint32(), "i64": pa.int64(), "f64": pa.float64(), "bool": pa.bool_(),
+                 "bytes": pa.binary(), "str": pa.string(), "dict": pa.string(), "dict_interned": pa.string()}
+
+        def fields(record):
+            block, = re.findall(r"\b" + record + r"\s*\{([^{}]*)\}", source)
+            schema = []
+            for line in block.splitlines():
+                if line.strip():
+                    match = re.fullmatch(r"\s*(\w+)\??:\s*(\w+)(?:\([^)]*\))?(?:\s*=>[^,]+)?,\s*", line)
+                    self.assertIsNotNone(match, line)
+                    name, kind = match.groups()
+                    schema.append((name, types[kind]))
+            return schema
+
+        main = fields("FieldRecord")
+        self.assertEqual(fixtures.FIELD_SCHEMA, pa.schema(main))
+        self.assertRegex(source, r"fn checkpoint_fields_schema\(\) -> Schema\s*\{\s*checkpoint_schema\(fields_schema\(\)\)")
+        self.assertEqual(fixtures.CHECKPOINT_FIELD_SCHEMA, pa.schema([*fields("CheckpointIdentity"), *main]))
+
     def test_packed_is_bounded_even_for_a_negative_value(self):
         class Limited(bytearray):
             def append(self, value):

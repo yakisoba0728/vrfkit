@@ -15,7 +15,7 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 
 - The workspace selects 1332 Rust tests (Linux), 1321 Rust tests (Windows)
   and 1330 Rust tests (other Unix). CI runs the five Rust example tests
-  separately. The tools suite has 5167 Python tests.
+  separately. The tools suite has 5168 Python tests.
 - `verify_build_corpus.py --executor process` can run the per-replay checks
   in parallel interpreters. The verifier checks oracle rates against the
   printed block counts and uses one manifest snapshot for all checks.

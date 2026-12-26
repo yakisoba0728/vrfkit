@@ -187,11 +187,19 @@ class SpecTests(unittest.TestCase):
                                      rust_name(arg), f"{key} reads {arg}")
 
     def test_diagnostics_outside_the_counter_table_still_appear_in_rust(self):
-        labels = {fmt.partition(":")[0] for fmt, _, _ in printed_lines()}
-        self.assertLessEqual({"Diagnostics", "ReplayData unread", "MultiContents items",
-                              "Handle conflicts", "Event unread", "Checkpoint diag",
-                              "Checkpoint MultiContents", "Checkpoint raw", "Partial causes",
-                              "Checkpoint causes", "Dropped", "DROPPED TABLE"}, labels)
+        # Cover the reverse direction too. Named auxiliary lines can carry loss
+        # diagnostics even when the machine-readable guard uses the manifest.
+        # Count only the simple placeholders that printed_lines expands.
+        extras = {"Elapsed": 0, "ReplayData frames": 1, "Partial causes": 9, "Diagnostics": 2,
+                  "ReplayData unread": 1, "Event unread": 1, "Struct blob err": 1, "Movement err": 1,
+                  "Event layout msg": 1, "MultiContents items": 1, "Checkpoint causes": 9,
+                  "Checkpoint raw": 1, "Checkpoint diag": 2, "Dropped": 2, "Checkpoint blob error": 1,
+                  "Checkpoint movement": 1, "Checkpoint movement error": 1, "Checkpoint MultiContents": 1,
+                  "manifest.json": 1, "DROPPED TABLE": 1, "Typed": 1, "Handle conflicts": 1}
+        known = {line.fmt for line in sc.SPEC}
+        actual = [(fmt.partition(":")[0], len(args)) for fmt, args, _ in printed_lines()
+                  if fmt not in known and re.match(r"[A-Za-z][^:]+: ", fmt)]
+        self.assertCountEqual(actual, extras.items())
 
     def test_each_pattern_matches_exactly_one_printed_line(self):
         """A pattern matching two lines reads whichever comes first."""

@@ -50,6 +50,7 @@ class FakeUc:
 
     def __init__(self, *_):
         self.mem, self.regs, self.maps, self.starts = {}, {}, [], []
+        self.inputs = []
         type(self).instances.append(self)
 
     def mem_map(self, base, size):
@@ -70,6 +71,7 @@ class FakeUc:
     def emu_start(self, begin, stop, timeout=0, count=0):
         self.starts.append((begin, stop, timeout, count))
         reader, dest, bits = self.regs["rcx"], self.regs["rdx"], self.regs["r8"]
+        self.inputs.append((self.mem.get(reader + 0xA8), self.mem.get(reader + 0xB8)))
         source = struct.unpack("<Q", self.mem[reader + 0x98])[0]
         self.mem[dest] = self.mem[source][: (bits + 7) // 8]
         self.mem[reader + 0xB0] = struct.pack("<Q", bits + type(self).position_delta)
@@ -148,6 +150,8 @@ class CaptureTests(TempDirTestCase):
             self.assertEqual((bits, seed, payload), (want_bits, want_seed, raw.hex().upper()))
             self.assertEqual(result, raw[: (bits + 7) // 8].hex().upper())
         [vm] = FakeUc.instances
+        self.assertEqual(vm.inputs, [(struct.pack("<Q", len(raw) * 8), struct.pack("<I", seed))
+                                     for raw, _, seed in cases])
         base = 0x140000000
         self.assertTrue(all(begin == base + 0x1000 for begin, *_ in vm.starts))
         self.assertTrue(all(count == 1_000_000 for *_, count in vm.starts))
