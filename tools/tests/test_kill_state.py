@@ -243,6 +243,19 @@ class KillStateTests(unittest.TestCase):
         with self.assertRaisesRegex(kill_state.KillStateError, "checkpoint"):
             kill_state.project_kill_state(document(a, b))
 
+    def test_a_physical_checkpoint_row_cannot_belong_to_multiple_snapshots(self):
+        first = observation(ordinal=8, table="checkpoint_fields", checkpoint_index=0)
+        for index in (0, 1):
+            other = dict(first, checkpoint_index=1, element_index=index)
+            with self.subTest(index=index), self.assertRaisesRegex(kill_state.KillStateError, "parent"):
+                kill_state.project_kill_state(document(first, other))
+
+    def test_component_cannot_be_its_own_owner(self):
+        for table in ("fields", "checkpoint_fields"):
+            item = observation(ordinal=8, actor=7, obj=7, table=table, checkpoint_index=0)
+            with self.subTest(table=table), self.assertRaisesRegex(kill_state.KillStateError, "object_net_guid"):
+                kill_state.project_kill_state(document(item))
+
     def test_actor_owner_conflict_is_rejected(self):
         with self.assertRaisesRegex(kill_state.KillStateError, "actor ownership conflicts"):
             kill_state.project_kill_state(document(

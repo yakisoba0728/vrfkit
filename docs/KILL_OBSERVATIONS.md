@@ -56,6 +56,9 @@ ownership, duplicate coordinates or an unmeasured partial shape. Checkpoint
 observations are snapshots compared against the base and every revision.
 The signature uses validated member handles, widths and bytes. Elements of
 one parent must agree on the parent digest, actor, component and clocks.
+Physical ordinals span the whole source table. A checkpoint row cannot
+belong to multiple checkpoint indices, even for different elements.
+A nonzero component reference must be distinct from its owning actor.
 Absent raw members cannot contribute a value to a revision. Actor and
 NetGUID resolution labels depend on the snapshot's tables. Matches keep
 `resolution_difference_revision_indices` to identify those differences.

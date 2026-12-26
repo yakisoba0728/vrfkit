@@ -165,6 +165,9 @@ def _validate_observation(observation: Any, index: int) -> dict[str, Any]:
         if name in ("actor_net_guid", "object_net_guid") or observation.get(name) is not None:
             _require_int(observation.get(name), f"{path}.{name}")
 
+    _require(not observation["object_net_guid"] or observation["object_net_guid"] != observation["actor_net_guid"],
+             f"{path}.object_net_guid must be distinct from its actor")
+
     if source_table == "fields":
         _require(observation.get("checkpoint_index") is None, f"{path}.checkpoint_index must be null for fields")
         _require(observation.get("checkpoint_id") is None, f"{path}.checkpoint_id must be null for fields")
@@ -190,21 +193,41 @@ def _validate_observation(observation: Any, index: int) -> dict[str, Any]:
     return observation
 
 
-def _source_receipt(observation: dict[str, Any], source_index: int) -> dict[str, Any]:
-    return {
-        "source_index": source_index,
-        "source_table": observation["source_table"],
-        "checkpoint_index": observation.get("checkpoint_index"),
-        "checkpoint_id": observation.get("checkpoint_id"),
-        "physical_parent_row_ordinal": observation["physical_parent_row_ordinal"],
-        "element_index": observation["element_index"],
-        "time_ms": observation.get("time_ms"),
-        "packet_id": observation.get("packet_id"),
-        "channel_index": observation.get("channel_index"),
-        "actor_net_guid": observation["actor_net_guid"],
-        "object_net_guid": observation["object_net_guid"],
-        "parent_raw_sha256": observation["parent_raw_sha256"],
-    }
+_PARENT_KEYS = ("checkpoint_index", "checkpoint_id", "time_ms", "packet_id", "channel_index",
+                "actor_net_guid", "object_net_guid", "parent_raw_sha256")
+_SOURCE_KEYS = ("source_table", *_PARENT_KEYS[:2], "physical_parent_row_ordinal", "element_index", *_PARENT_KEYS[2:])
+
+
+def _ordered(observations, export_id):
+    """Supply checked observations in main revision order, then in checkpoint order."""
+    indexed = [(_validate_observation(item, i), i) for i, item in enumerate(observations)]
+
+    def position(pair):
+        item, _ = pair
+        cp = item.get("checkpoint_index")
+        return (-1 if cp is None else cp, item["physical_parent_row_ordinal"], item["element_index"])
+
+    labels, parents, owners, seen = {}, {}, {}, set()
+    for item, index in sorted(indexed, key=position):
+        checkpoint = item["source_table"] == "checkpoint_fields"
+        path = f"observations[{index}]"
+        if checkpoint:
+            _require(remember_checkpoint(labels, item), f"{path} has a conflicting checkpoint ID")
+        # Ordinals are table-wide. A row cannot belong to two checkpoint indices.
+        parent = item["source_table"], item["physical_parent_row_ordinal"]
+        coordinate = item.get("checkpoint_index"), parent[1], item["element_index"]
+        if coordinate in seen:
+            population = "checkpoint" if checkpoint else "main"
+            raise KillStateError(f"{path} repeats {population} physical parent/element coordinate {coordinate!r}")
+        seen.add(coordinate)
+        evidence = tuple(item.get(k) for k in _PARENT_KEYS)
+        if parents.setdefault(parent, evidence) != evidence:
+            raise KillStateError(f"{path} disagrees with its physical parent")
+        obj, actor = item["object_net_guid"], item["actor_net_guid"]
+        if owners.setdefault(obj, actor) != actor:
+            raise KillStateError(f"{path} actor ownership conflicts for object_net_guid {obj}")
+        source = {"source_index": index, **{name: item.get(name) for name in _SOURCE_KEYS}}
+        yield item, source, (export_id, obj, item["element_index"])
 
 
 _ATOMS = frozenset((int, float, str, bool, bytes, type(None)))
@@ -244,6 +267,63 @@ def _resolutions(state):
             tuple(item["actor_resolution"] for item in members["assisting_players"] or ()))
 
 
+def _key(key):
+    return {"export_id": key[0], "object_net_guid": key[1], "element_index": key[2]}
+
+
+def _apply_main(entities, counts, item, source, key):
+    index = source["source_index"]
+    raw_members = item["members"]["raw_members"]
+    if item["members_complete"]:
+        if key in entities:
+            raise KillStateError(f"observations[{index}] duplicates complete state key {key!r}")
+        base = _state(item["members"], source)
+        entities[key] = {
+            "key": _key(key),
+            "actor_net_guid": item["actor_net_guid"],
+            "base": base,
+            "latest": _clone(base),
+            "revisions": [],
+        }
+        counts["main_complete"] += 1
+        return
+
+    counts["main_partial"] += 1
+    if key not in entities:
+        raise KillStateError(f"observations[{index}] partial update has no prior exact-key base")
+    entity = entities[key]
+    # Only a one-bit finisher is a measured partial update. Both the
+    # boolean and its padded raw byte have already been verified.
+    name = _RAW_TO_MEMBER["bDidKillTriggerFinisher"]
+    next_state = _clone(entity["latest"])
+    next_state["source"] = source
+    value = item["members"][name]
+    changed = next_state["members"][name] != value
+    next_state["members"][name] = value
+    next_state["raw_members"].update(_clone(raw_members))
+    revision = _clone(next_state)
+    revision.update(revision_index=len(entity["revisions"]) + 1, changed=changed,
+                    changed_fields=[name] if changed else [], present_raw_members=list(raw_members))
+    entity["revisions"].append(revision)
+    entity["latest"] = next_state
+    counts["main_revisions"] += 1
+    counts["main_revisions_changed" if changed else "main_revisions_unchanged"] += 1
+
+
+def _match_versions(entity, snapshot, tokens):
+    token, labels = _state_token(snapshot), _resolutions(snapshot)
+    matched, changed = [], []
+    for i, state in enumerate((entity["base"], *entity["revisions"])):
+        key = id(state)
+        if key not in tokens:
+            tokens[key] = _state_token(state)
+        if tokens[key] == token:
+            matched.append(i)
+            if _resolutions(state) != labels:
+                changed.append(i)
+    return matched, changed
+
+
 def project_kill_state(document: Any) -> dict[str, Any]:
     """Validate and project one schema-1 kill-observation export; raises
     :class:`KillStateError` when identity or update order is ambiguous.
@@ -258,121 +338,25 @@ def project_kill_state(document: Any) -> dict[str, Any]:
     observations = document.get("observations")
     _require(type(observations) is list, "observations must be an array")
 
-    indexed = [(_validate_observation(item, index), index) for index, item in enumerate(observations)]
-    main = [(item, index) for item, index in indexed if item["source_table"] == "fields"]
-    checkpoints = [(item, index) for item, index in indexed if item["source_table"] == "checkpoint_fields"]
-    main.sort(key=lambda pair: (pair[0]["physical_parent_row_ordinal"], pair[0]["element_index"], pair[1]))
-    checkpoints.sort(key=lambda pair: (pair[0]["checkpoint_index"], pair[0]["physical_parent_row_ordinal"], pair[0]["element_index"], pair[1]))
-
-    entities: dict[tuple[str, int, int], dict[str, Any]] = {}
-    owners: dict[tuple[str, int], int] = {}
-    parents = {}
-    main_coordinates: set[tuple[int, int]] = set()
-    counts = Counter({key: 0 for key in _COUNT_KEYS})
-    counts["input_observations"] = len(indexed)
-    state_tokens: dict[int, Any] = {}
-
-    def token_of(state: dict[str, Any]) -> Any:
-        key = id(state)
-        token = state_tokens.get(key)
-        if token is None:
-            token = _state_token(state)
-            state_tokens[key] = token
-        return token
-
-    def check_owner(item: dict[str, Any], index: int) -> None:
-        parent = item.get("checkpoint_index"), item["physical_parent_row_ordinal"]
-        evidence = tuple(item.get(k) for k in ("actor_net_guid", "object_net_guid", "time_ms", "packet_id",
-                                               "channel_index", "checkpoint_id", "parent_raw_sha256"))
-        if parents.setdefault(parent, evidence) != evidence:
-            raise KillStateError(f"observations[{index}] disagrees with its physical parent")
-        component = (export_id, item["object_net_guid"])
-        actor = item["actor_net_guid"]
-        if component in owners and owners[component] != actor:
-            raise KillStateError(
-                f"observations[{index}] actor ownership conflicts for object_net_guid {component[1]}"
-            )
-        owners[component] = actor
-
-    for item, index in main:
-        coordinate = (item["physical_parent_row_ordinal"], item["element_index"])
-        if coordinate in main_coordinates:
-            raise KillStateError(f"observations[{index}] repeats main physical parent/element coordinate {coordinate!r}")
-        main_coordinates.add(coordinate)
-        check_owner(item, index)
-        key = (export_id, item["object_net_guid"], item["element_index"])
-        source = _source_receipt(item, index)
-        raw_members = item["members"]["raw_members"]
-        if item["members_complete"]:
-            if key in entities:
-                raise KillStateError(f"observations[{index}] duplicates complete state key {key!r}")
-            base = _state(item["members"], source)
-            entities[key] = {
-                "key": {"export_id": export_id, "object_net_guid": key[1], "element_index": key[2]},
-                "actor_net_guid": item["actor_net_guid"],
-                "base": base,
-                "latest": _clone(base),
-                "revisions": [],
-            }
-            counts["main_complete"] += 1
+    entities, state_tokens = {}, {}
+    counts = Counter(dict.fromkeys(_COUNT_KEYS, 0))
+    counts["input_observations"] = len(observations)
+    snapshot_matches, snapshot_unresolved = [], []
+    unresolved_reasons = Counter(dict.fromkeys(_UNRESOLVED_REASONS, 0))
+    for item, source, key in _ordered(observations, export_id):
+        if item["source_table"] == "fields":
+            _apply_main(entities, counts, item, source, key)
             continue
-
-        counts["main_partial"] += 1
-        if key not in entities:
-            raise KillStateError(f"observations[{index}] partial update has no prior exact-key base")
-        entity = entities[key]
-        # Only a one-bit finisher is a measured partial update. Both the
-        # boolean and its padded raw byte have already been verified.
-        name = _RAW_TO_MEMBER["bDidKillTriggerFinisher"]
-        next_state = _clone(entity["latest"])
-        next_state["source"] = source
-        value = item["members"][name]
-        changed = next_state["members"][name] != value
-        next_state["members"][name] = value
-        next_state["raw_members"].update(_clone(raw_members))
-        revision = _clone(next_state)
-        revision.update(revision_index=len(entity["revisions"]) + 1, changed=changed,
-                        changed_fields=[name] if changed else [], present_raw_members=list(raw_members))
-        entity["revisions"].append(revision)
-        entity["latest"] = next_state
-        counts["main_revisions"] += 1
-        counts["main_revisions_changed" if changed else "main_revisions_unchanged"] += 1
-
-    snapshot_matches: list[dict[str, Any]] = []
-    snapshot_unresolved: list[dict[str, Any]] = []
-    unresolved_reasons = Counter({reason: 0 for reason in _UNRESOLVED_REASONS})
-    checkpoint_coordinates: set[tuple[int, int, int]] = set()
-    checkpoint_ids = {}
-    for item, index in checkpoints:
-        _require(remember_checkpoint(checkpoint_ids, item), f"observations[{index}] has a conflicting checkpoint ID")
-        coordinate = (item["checkpoint_index"], item["physical_parent_row_ordinal"], item["element_index"])
-        if coordinate in checkpoint_coordinates:
-            raise KillStateError(f"observations[{index}] repeats checkpoint physical parent/element coordinate {coordinate!r}")
-        checkpoint_coordinates.add(coordinate)
-        check_owner(item, index)
         counts["checkpoint_observations"] += 1
-        key = (export_id, item["object_net_guid"], item["element_index"])
-        source = _source_receipt(item, index)
         snapshot = _state(item["members"], source)
-        common = {
-            "key": {"export_id": export_id, "object_net_guid": key[1], "element_index": key[2]},
-            "snapshot": snapshot,
-        }
-        reason: str | None = None
+        common = {"key": _key(key), "snapshot": snapshot}
         if not item["members_complete"]:
             reason = "incomplete_checkpoint"
         elif key not in entities:
             reason = "no_main_entity"
         else:
-            entity = entities[key]
-            versions = [(0, entity["base"])] + [
-                (revision["revision_index"], revision) for revision in entity["revisions"]
-            ]
-            token = _state_token(snapshot)
-            matched = [revision_index for revision_index, state in versions if token_of(state) == token]
+            matched, changed = _match_versions(entities[key], snapshot, state_tokens)
             if matched:
-                labels = _resolutions(snapshot)
-                changed = [i for i, state in versions if token_of(state) == token and _resolutions(state) != labels]
                 snapshot_matches.append({**common, "matched_revision_indices": matched,
                                          "resolution_difference_revision_indices": changed})
                 counts["checkpoint_matches"] += 1

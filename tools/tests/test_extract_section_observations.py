@@ -324,6 +324,16 @@ class SectionObservationTests(support.TempDirTestCase):
             with self.subTest(malformed=malformed):
                 self.assertEqual(parse_fixture(data)["section_state"]["status"], "invalid")
 
+    def test_shared_actor_and_component_guid_is_invalid_for_state(self):
+        route, rows, manifest = fixture()
+        for _, row in rows:
+            row["object_net_guid"] = row["actor_net_guid"]
+        for records in (rows, as_tuples(rows)):
+            with self.subTest(type=type(records[0][1])):
+                result = parse_fixture((route, records, manifest))
+                self.assertTrue(result["schema_errors"])
+                self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
     def test_coordinate_aliases_and_missing_clocks_cannot_authorize_state(self):
         for name in (*tool.COORDINATE_COLUMNS[:5], "handle", "compatible_checksum"):
             for value in (None, -1, 2**32, float(fixture()[1][0][1][name])):

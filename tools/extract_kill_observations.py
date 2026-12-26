@@ -228,6 +228,7 @@ def _coordinates(row, table):
     scope = row.get("checkpoint_index")
     if ((scope is None) != (table == "fields") or not field_scope(row, scope) or row["group_path"] != GROUP
             or not is_u32(row["handle"]) or not is_u32(row["actor_net_guid"]) or not is_u32(row["object_net_guid"])
+            or (row["object_net_guid"] and row["object_net_guid"] == row["actor_net_guid"])
             or any(row[k] is not None and not is_u32(row[k]) for k in ("time_ms", "packet_id", "channel_index"))):
         raise InputError(f"{table}: invalid KillData scope/coordinates")
     return tuple(row.get(k) for k in _COORDS)
@@ -283,7 +284,11 @@ def extract_rows(rows, table, declared, refs):
     observations, pending, labels = [], [], {}
     counts = dict.fromkeys(("parent_rows", "element_updates", "partial_updates", "assistant_refs",
                             "unresolved_actor_refs", "unresolved_guid_refs"), 0)
+    previous = -1
     for ordinal, row in rows:
+        if type(ordinal) is not int or not previous < ordinal < 1 << 64:
+            raise InputError(f"{table}: invalid physical row ordinal")
+        previous = ordinal
         if row["field_name"] != "KillData":
             pending.append((ordinal, row))
             continue

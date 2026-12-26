@@ -351,6 +351,18 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(tool.scoped_refs(root, "checkpoint_fields"),
                          {1: ({50}, {0}), 2: ({70}, {50}), 3: (set(), {90})})
 
+    def test_rows_cannot_repeat_or_alias_physical_ordinals(self):
+        for keys in ((False, 1), (0, True), (1.0, 2), (0, 1.0), (-1, 0),
+                     ((1 << 64) - 1, 1 << 64), (0, 1, 0, 1), (2, 3, 1, 2)):
+            rows = zip(keys, fixture(len(keys) == 4), strict=True)
+            with self.subTest(keys=keys), self.assertRaisesRegex(tool.InputError, "ordinal"):
+                tool.extract_rows(rows, "fields", DECL, {None: ({4}, set())})
+
+    def test_component_and_owner_are_distinct_for_all_children(self):
+        rows = [dict(r, object_net_guid=4) for r in fixture()]
+        with self.assertRaisesRegex(tool.InputError, "coordinates"):
+            self.run_rows(rows)
+
     def test_partial_stays_null_and_repeated_parents_keep_ordinals(self):
         got, counts = self.run_rows(fixture(True))
         self.assertEqual([x["physical_parent_row_ordinal"] for x in got], [1, 3])

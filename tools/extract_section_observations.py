@@ -225,7 +225,7 @@ def section_child(name, parent):
 def valid_coordinates(key, checksum):
     time, packet, channel, actor, obj, _, handle = key
     return (is_u32(time) and is_u32(packet) and is_u32(channel) and is_u32(actor)
-            and (obj is None or is_u32(obj)) and is_u32(handle)
+            and (obj is None or is_u32(obj) and (obj == 0 or obj != actor)) and is_u32(handle)
             and (checksum is None or is_u32(checksum)))
 
 
