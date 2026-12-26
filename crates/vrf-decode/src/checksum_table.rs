@@ -2,6 +2,7 @@
 //! `compatible_checksum` -> [`FieldType`], learned from the fields the overlay table types;
 //! checksums whose donors disagree on the type are omitted.
 
+// Ambiguous checksums: [2749104612]
 use crate::decode::FieldType;
 
 /// Sorted by checksum; binary-searched by `lookup_checksum`.

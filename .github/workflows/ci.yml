@@ -132,6 +132,14 @@ jobs:
           # The local audit's strict main/checkpoint gate: export success cannot hide array/leaf errors.
           python -W error tools/verify_build_corpus.py --exe $exe --corpus (Join-Path $env:RUNNER_TEMP 'baseline-corpora') --work-dir (Join-Path $env:RUNNER_TEMP 'public-fixture-audit') --output (Join-Path $env:RUNNER_TEMP 'public-fixture-report.json') --jobs 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exports = @(Get-ChildItem -Directory (Join-Path $env:RUNNER_TEMP 'public-fixture-audit') |
+            ForEach-Object { Join-Path $_.FullName 'export' })
+          if ($exports.Count -ne 3) { throw 'Expected three public exports' }
+          $basis = @($exports | ForEach-Object { '--export'; $_ })
+          python -W error tools/extract_checksum_types.py --check --min-overlap 373 @basis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -W error tools/check_checksum_types.py @basis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # An independent decoder: every fixture identity observed, every value equal.
           python -W error tools/validate_type_evidence.py (Join-Path $env:RUNNER_TEMP 'public-fixture-audit') tools/fixtures/public_fixture_type_evidence.json --compare-typed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -227,6 +235,16 @@ jobs:
             --exe "$PWD/target/debug/vrfkit" --corpus "$RUNNER_TEMP/baseline-corpora" \
             --work-dir "$RUNNER_TEMP/public-fixture-audit" \
             --output "$RUNNER_TEMP/public-fixture-report.json" --jobs 2
+      - name: compare checksum donors and C++ types across the three public exports
+        shell: bash
+        run: |
+          basis=()
+          for export_dir in "$RUNNER_TEMP"/public-fixture-audit/*/export; do
+            basis+=(--export "$export_dir")
+          done
+          [[ ${#basis[@]} == 6 ]]
+          python -W error tools/extract_checksum_types.py --check --min-overlap 373 "${basis[@]}"
+          python -W error tools/check_checksum_types.py "${basis[@]}"
       - name: independently compare every specified typed and raw identity
         shell: bash
         run: |
@@ -298,7 +316,7 @@ jobs:
         run: python -W error tools/check_ascii.py --check
       - name: overlay corrections
         run: python -W error tools/apply_type_corrections.py --check
-      - name: generated checksum guard
+      - name: offline checksum generator smoke test
         run: python -W error tools/extract_checksum_types.py --export tools/fixtures/checksum_export --check
       - name: generated scoped type guard
         run: python -W error tools/generate_scoped_types.py --check

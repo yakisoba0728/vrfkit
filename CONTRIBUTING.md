@@ -292,7 +292,11 @@ into `tools/apply_type_corrections.py` with its evidence; run it
 (`python tools/apply_type_corrections.py`), rebuild, re-export, and only then
 run `extract_checksum_types.py` against that **fresh** export: it learns from
 what the table declares, so an earlier run leaves the new entries' siblings
-raw. `generate_scoped_types.py` also owns
+raw. Each write remembers disputed checksums in the table header. Keep those
+exclusions when narrowing the input set. The CI jobs on the three public
+fixtures require `--check --min-overlap 373` and also run
+`tools/check_checksum_types.py` against those same exports.
+`generate_scoped_types.py` also owns
 `tools/fixtures/scoped_type_evidence.json`'s layout: write mode rewrites the
 fixture into it, and `--check` fails on any other layout.
 

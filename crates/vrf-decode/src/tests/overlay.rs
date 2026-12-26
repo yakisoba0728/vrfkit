@@ -1453,6 +1453,20 @@ fn stationary_rep_movement_accepts_only_absent_rotation_on_the_three_scoped_grou
     }
 }
 
+/// This pickup reference has no typed donor in the three public exports.
+/// Pin the fallback independently of the generator's overlap check.
+#[test]
+fn pickup_equippable_reference_resolves_only_by_checksum() {
+    let group =
+        "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C";
+    let field = "MyEquippable_0";
+    assert_eq!(resolve(group, field, None), None);
+    assert_eq!(
+        resolve(group, field, Some(3_821_026_743)),
+        Some(FieldType::ObjectNetGuid)
+    );
+}
+
 /// The map is only useful if it holds something; a silently empty generated
 /// table would make every test above pass for the wrong reason.
 #[test]

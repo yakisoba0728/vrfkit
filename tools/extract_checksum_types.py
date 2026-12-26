@@ -11,8 +11,9 @@ A checksum whose donors disagree is dropped (on the 1,018-replay corpus only
 `ReplicatedMovement`, Byte vs Short rotators); a committed entry they now make
 unsafe fails `--check` and is omitted on write. A committed type changes only
 through `--retype CHECKSUM`, refused unless the committed and learned types
-disagree, and in `--check`. `--check` also fails when the manifests teach no
-checksum at all, since nothing was then compared.
+disagree, and in `--check`. A write records ambiguous checksums alongside
+the generated table so a narrower basis cannot reintroduce them. `--check`
+requires at least one shared checksum, or the requested `--min-overlap`.
 
 Usage:
     python tools/extract_checksum_types.py --export out/probe [--export out/other]
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import json
 import re
 import sys
 from pathlib import Path
@@ -46,6 +48,7 @@ HEADER = """\
 //! `compatible_checksum` -> [`FieldType`], learned from the fields the overlay table types;
 //! checksums whose donors disagree on the type are omitted.
 
+// Ambiguous checksums: {ambiguous}
 {imports}
 /// Sorted by checksum; binary-searched by `lookup_checksum`.
 pub static CHECKSUM_TYPES: [(u32, FieldType); {count}] = [
@@ -86,7 +89,7 @@ def load_scoped_checksums() -> set[int]:
 
 
 def learn(manifests: list[Path], table: dict[tuple[str, str], str],
-          excluded: set[int] | frozenset[int] = frozenset()):
+          excluded: set[int] | frozenset[int] = frozenset(), *, excluded_names=None):
     """`(map, conflicts)` -- checksum to type, and the ones that disagreed.
     `excluded` checksums (scoped identities) are ignored as donors."""
     seen: dict[int, set[str]] = collections.defaultdict(set)
@@ -125,10 +128,14 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
                     raise ValueError(f"{path}: compatible_checksum must be a u32")
                 if name is not None and not isinstance(name, str):
                     raise ValueError(f"{path}: field name must be a string")
-                if checksum is None or not name or checksum in excluded:
+                if checksum is None or not name:
+                    continue
+                declared = table.get((group_path, name))
+                if checksum in excluded:
+                    if excluded_names is not None and declared and declared not in UNTYPED:
+                        excluded_names.setdefault(checksum, set()).add(name)
                     continue
                 names[checksum].add(name)
-                declared = table.get((group_path, name))
                 if declared and declared not in UNTYPED:
                     seen[checksum].add(declared)
     resolved = {c: next(iter(t)) for c, t in seen.items() if len(t) == 1}
@@ -136,11 +143,29 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     return resolved, conflicts
 
 
+def _table_state(source: str) -> tuple[dict[int, str], set[int]]:
+    """Read types and exclusions from the same atomically published file."""
+    entries = {c: normalize_type(t) for c, t in overlay_mirror.checksum_entries(source)}
+    rows = re.findall(r"^// Ambiguous checksums: (.*)$", source, re.MULTILINE)
+    if len(rows) != 1:
+        raise ValueError("expected one ambiguous checksum list")
+    dropped = strict_json_loads(rows[0])
+    if (not isinstance(dropped, list)
+            or any(type(c) is not int or not 0 <= c <= 0xFFFFFFFF for c in dropped)
+            or dropped != sorted(set(dropped))):
+        raise ValueError("ambiguous checksums must be sorted, distinct u32 values")
+    return entries, set(dropped)
+
+
+def load_state(*, required=False) -> tuple[dict[int, str], set[int]]:
+    if not required and not path_lexists(OUT_RS):
+        return {}, set()
+    return parse(OUT_RS, _table_state)
+
+
 def load_committed(*, required=False) -> dict[int, str]:
     """The committed checksum -> type map, `{}` before the first write."""
-    if not required and not path_lexists(OUT_RS):
-        return {}
-    return {c: normalize_type(t) for c, t in parse(OUT_RS, overlay_mirror.checksum_entries)}
+    return load_state(required=required)[0]
 
 
 @dataclasses.dataclass
@@ -235,7 +260,9 @@ def merge(committed: dict[int, str], learned: dict[int, str],
     return {**safe_committed, **learned}
 
 
-def render(resolved: dict[int, str]) -> str:
+def render(resolved: dict[int, str], ambiguous=()) -> str:
+    if set(resolved).intersection(ambiguous):
+        raise ValueError("ambiguous checksums cannot be published as global types")
     body = "".join(
         f"    ({checksum}, {resolved[checksum]}),\n" for checksum in sorted(resolved)
     )
@@ -246,7 +273,7 @@ def render(resolved: dict[int, str]) -> str:
         names = used[0] if len(used) == 1 else "{" + ", ".join(used) + "}"
         imports += f"use crate::types::{names};\n"
     header = HEADER.replace("{imports}", imports).replace("{count}", str(len(resolved)))
-    return header + body + "];\n"
+    return header.replace("{ambiguous}", json.dumps(sorted(ambiguous))) + body + "];\n"
 
 
 def main() -> int:
@@ -255,12 +282,17 @@ def main() -> int:
                     help="directory written by `vrfkit export` (repeatable)")
     ap.add_argument("--check", action="store_true",
                     help="verify the committed file matches; write nothing")
+    ap.add_argument("--min-overlap", type=int, metavar="N",
+                    help="require at least N checksums shared with the committed table (--check only, default 1)")
     ap.add_argument("--retype", type=int, action="append", default=[],
                     metavar="CHECKSUM",
                     help="write mode: let the learned type replace the committed "
                          "one for this checksum (repeatable); refused unless the "
                          "two disagree")
     args = ap.parse_args()
+    if args.min_overlap is not None and (not args.check or args.min_overlap < 1):
+        print("FAILED: --min-overlap requires --check and a positive count", file=sys.stderr)
+        return 2
     if args.retype and args.check:
         print("FAILED: --retype rewrites the table and has no meaning with --check",
               file=sys.stderr)
@@ -280,28 +312,35 @@ def _generate(args) -> int:
             raise ValueError(f"no manifest at {path}")
     table = load_overlay_table()
     scoped_checksums = load_scoped_checksums()
-    resolved, conflicts = learn(manifests, table, scoped_checksums)
-    committed = load_committed(required=args.check)
-
+    committed, dropped = load_state(required=args.check)
+    excluded_names = {}
+    resolved, conflicts = learn(manifests, table, scoped_checksums | dropped,
+                                excluded_names=excluded_names)
+    for checksum, donors in sorted(excluded_names.items()):
+        kind = "ambiguous" if checksum in dropped else "scoped"
+        console(f"  excluded {kind} {checksum}: {sorted(donors)!a}")
     for checksum, (types, names) in sorted(conflicts.items()):
         console(f"  dropped {checksum}: {names} declared as {types}")
     print(f"{len(table)} table entries, {len(manifests)} manifest(s) -> "
           f"{len(resolved)} checksums, {len(conflicts)} dropped, "
           f"{len(scoped_checksums)} scoped checksums excluded")
 
-    stale_scoped = sorted(set(committed) & scoped_checksums)
-    if stale_scoped:
-        message = (f"committed checksums are scoped identities and must not be "
-                   f"in {OUT_RS.name}: {stale_scoped[:10]}")
+    excluded = scoped_checksums | dropped
+    stale = sorted(set(committed) & excluded)
+    if stale:
+        message = (f"committed checksums are scoped or ambiguous and must not be "
+                   f"in {OUT_RS.name}: {stale[:10]}")
         if args.check:
             print(f"FAILED: {message}", file=sys.stderr)
             return 1
-        committed = {c: t for c, t in committed.items() if c not in scoped_checksums}
+        committed = {c: t for c, t in committed.items() if c not in excluded}
+    overlap = len(committed.keys() & resolved.keys())
+    print(f"overlap: {overlap} of {len(committed)} committed checksums")
     verdict = reconcile(committed, resolved, conflicts)
     _print_verdict(verdict)
     if args.check:
-        return _check(verdict, len(resolved))
-    return _write(committed, resolved, conflicts, verdict, args.retype)
+        return _check(verdict, len(resolved), overlap, args.min_overlap or 1)
+    return _write(committed, resolved, conflicts, verdict, args.retype, dropped)
 
 
 def _print_verdict(verdict: Verdict) -> None:
@@ -316,7 +355,7 @@ def _print_verdict(verdict: Verdict) -> None:
                 f"disagree over {types} -- no candidate is safe")
 
 
-def _check(verdict: Verdict, taught: int) -> int:
+def _check(verdict: Verdict, taught: int, overlap: int, minimum: int) -> int:
     """`--check`'s exit code; `taught` is how many checksums the manifests taught."""
     if not verdict.ok:
         for checksum, (was, types, names) in sorted(verdict.contradicted.items())[:10]:
@@ -331,12 +370,15 @@ def _check(verdict: Verdict, taught: int) -> int:
         print("FAILED: these manifests teach no checksum, so nothing was checked",
               file=sys.stderr)
         return 1
+    if overlap < minimum:
+        print(f"FAILED: overlap {overlap} is below the required minimum {minimum}", file=sys.stderr)
+        return 1
     print(f"\nOK: {OUT_RS.name} agrees with these manifests wherever they overlap")
     return 0
 
 
 def _write(committed: dict, resolved: dict, conflicts: dict, verdict: Verdict,
-           retype: list) -> int:
+           retype: list, dropped: set[int]) -> int:
     # Merge, never render fresh: that would drop what this basis did not see.
     problems = retype_problems(verdict, set(retype))
     if problems:
@@ -352,7 +394,7 @@ def _write(committed: dict, resolved: dict, conflicts: dict, verdict: Verdict,
         return 1
     for checksum in sorted(set(retype)):
         print(f"  RETYPED {checksum}: {committed[checksum]} -> {widened[checksum]}")
-    atomic_write_text(OUT_RS, render(widened))
+    atomic_write_text(OUT_RS, render(widened, dropped | set(conflicts)))
     console(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
             f"{len(set(retype))} retyped)")
     return 0
