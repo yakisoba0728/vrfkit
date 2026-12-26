@@ -82,16 +82,29 @@ pub(in crate::sink) fn decode_leaf_with_stats(
     failures: &mut u64,
     retain: bool,
 ) -> FieldValue {
-    let value = if retain {
+    // Re-encoding a measured reference must reproduce every byte. In
+    // particular, a redundant zero group must not turn into a null actor.
+    let value = if field_type == FieldType::ObjectNetGuid {
+        vrf_decode::replicated::net_guid(&field.raw_bits, field.bit_count)
+            .ok()
+            .map(|guid| {
+                if retain {
+                    FieldValue::I64(i64::from(guid))
+                } else {
+                    FieldValue::None
+                }
+            })
+    } else if retain {
         vrf_decode::decode_field(field_type, &field.raw_bits, field.bit_count)
+            .ok()
             .map(|value| FieldValue::from_columns(value.into_columns()))
     } else {
         BitReader::with_bit_len(&field.raw_bits, u64::from(field.bit_count))
-            .map_err(vrf_decode::DecodeError::from)
-            .and_then(|reader| vrf_decode::validate_field_reader(field_type, reader))
+            .ok()
+            .and_then(|reader| vrf_decode::validate_field_reader(field_type, reader).ok())
             .map(|()| FieldValue::None)
     };
-    value.unwrap_or_else(|_| {
+    value.unwrap_or_else(|| {
         *failures = failures.saturating_add(1);
         FieldValue::None
     })

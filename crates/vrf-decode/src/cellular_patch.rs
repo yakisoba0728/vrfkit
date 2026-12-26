@@ -8,7 +8,7 @@
 use crate::{
     FVector,
     decode::read_fixed_vector_normal,
-    wire::{field_width, is_zero_padded, read_minimal_packed},
+    wire::{field_width, is_zero_padded},
 };
 use vrf_bitio::{BitError, BitReader};
 
@@ -123,7 +123,7 @@ fn version(branch: &str, route: Route) -> Result<&str, Error> {
 // At most 169 nodes measured. Even the largest count and one-based index
 // require just two groups. Reject overlong representations of small values.
 fn expect(r: &mut BitReader<'_>, wanted: u32) -> Result<(), Error> {
-    (read_minimal_packed(r)? == Some(wanted))
+    (r.read_minimal_int_packed()? == Some(wanted))
         .then_some(())
         .ok_or(Error::Array)
 }

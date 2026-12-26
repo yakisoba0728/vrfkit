@@ -2,86 +2,72 @@
 
 use vrf_bitio::BitReader;
 
+fn packed(reader: &mut BitReader<'_>) -> Option<u32> {
+    reader.read_minimal_int_packed().ok().flatten()
+}
+
 pub(in crate::sink) fn strict_nested_array_preflight(
     raw: &[u8],
     bit_count: u32,
     allowed: &[u32],
 ) -> bool {
-    // These routes require explicit terminators, known handles and nonempty
-    // windows. Reject framing errors before the walker counts any leaves.
-    if bit_count == 0 {
-        return false;
-    }
+    // Check framing before the walker counts any leaves. It separately
+    // checks for repeated handles and indices within the admitted window.
     let Ok(mut reader) = BitReader::with_bit_len(raw, u64::from(bit_count)) else {
         return false;
     };
-    let Ok(capacity) = reader.read_int_packed() else {
+    let Some(capacity) = packed(&mut reader).filter(|&n| n <= vrf_decode::MAX_ELEMENTS) else {
         return false;
     };
-    if capacity > vrf_decode::MAX_ELEMENTS {
-        return false;
-    }
     let mut elements = 0;
     loop {
-        if reader.at_end() {
-            return false;
-        }
-        let Ok(encoded_index) = reader.read_int_packed() else {
+        let Some(index) = packed(&mut reader) else {
             return false;
         };
-        if encoded_index == 0 {
+        if index == 0 {
             return reader.at_end();
         }
-        if encoded_index > capacity || elements == vrf_decode::MAX_ELEMENTS {
+        if index > capacity || elements == vrf_decode::MAX_ELEMENTS {
             return false;
         }
         elements += 1;
         let mut fields = 0;
         loop {
-            if reader.at_end() {
-                return false;
-            }
-            let Ok(encoded_handle) = reader.read_int_packed() else {
+            let Some(handle) = packed(&mut reader) else {
                 return false;
             };
-            if encoded_handle == 0 {
+            if handle == 0 {
                 break;
             }
-            if fields == vrf_decode::MAX_FIELDS_PER_ELEMENT {
+            if fields == vrf_decode::MAX_FIELDS_PER_ELEMENT || !allowed.contains(&(handle - 1)) {
                 return false;
             }
             fields += 1;
-            let handle = encoded_handle - 1;
-            if !allowed.contains(&handle) {
-                return false;
-            }
-            let Ok(payload_bits) = reader.read_int_packed() else {
+            let Some(bits) = packed(&mut reader) else {
                 return false;
             };
-            if payload_bits == 0 || reader.skip_bits(u64::from(payload_bits)).is_err() {
+            if bits == 0 || reader.skip_bits(u64::from(bits)).is_err() {
                 return false;
             }
         }
     }
 }
 
-/// The array bits minus the one extra zero IntPacked an empty ActiveBlinds delta
-/// may carry after its index terminator (observed in the main pass only). The
-/// parent keeps its bits and each spared byte is counted (`ExportStats::active_blinds_empty_trailers`); every other shape
-/// keeps the exact-window checks.
-pub(super) fn active_blind_array_bits(raw: &[u8], bit_count: u32) -> u32 {
-    let without_empty_trailer = (|| {
-        let mut reader = BitReader::with_bit_len(raw, u64::from(bit_count)).ok()?;
-        let capacity = reader.read_int_packed().ok()?;
-        if capacity > vrf_decode::MAX_ELEMENTS || reader.read_int_packed().ok()? != 0 {
-            return None;
-        }
-        if reader.bits_remaining() != 8 || reader.read_int_packed().ok()? != 0 {
-            return None;
-        }
-        Some(bit_count - 8)
-    })();
-    without_empty_trailer.unwrap_or(bit_count)
+/// Strip a single zero trailer only on an empty delta. Both its index
+/// terminator and the trailer must be exactly one byte each. The caller
+/// counts this exception per route and keeps the original parent bytes.
+pub(super) fn strip_empty_trailer(raw: &[u8], bit_count: u32) -> u32 {
+    let Ok(mut reader) = BitReader::with_bit_len(raw, u64::from(bit_count)) else {
+        return bit_count;
+    };
+    if packed(&mut reader).is_some_and(|n| n <= vrf_decode::MAX_ELEMENTS)
+        && reader.bits_remaining() == 16
+        && reader.read_u16() == Ok(0)
+    {
+        bit_count - 8
+    } else {
+        bit_count
+    }
 }
 
 /// The exact single-object-member array grammar: one packed NetGUID member per
@@ -97,7 +83,7 @@ pub(super) fn single_object_array_bits(
         return None;
     }
     let mut reader = BitReader::with_bit_len(raw, u64::from(bit_count)).ok()?;
-    let capacity = reader.read_int_packed().ok()?;
+    let capacity = packed(&mut reader)?;
     if capacity > vrf_decode::MAX_ELEMENTS {
         return None;
     }
@@ -106,10 +92,10 @@ pub(super) fn single_object_array_bits(
     let mut seen = [0u64; (vrf_decode::MAX_ELEMENTS as usize).div_ceil(64)];
     let mut elements = 0u32;
     loop {
-        let encoded_index = reader.read_int_packed().ok()?;
+        let encoded_index = packed(&mut reader)?;
         if encoded_index == 0 {
             if elements == 0 && reader.bits_remaining() == 8 {
-                return (reader.read_int_packed().ok()? == 0).then_some(bit_count - 8);
+                return (reader.read_u8().ok()? == 0).then_some(bit_count - 8);
             }
             return reader.at_end().then_some(bit_count);
         }
@@ -124,16 +110,13 @@ pub(super) fn single_object_array_bits(
         }
         *word |= mask;
         elements += 1;
-        if reader.read_int_packed().ok()? != member_encoded {
+        if packed(&mut reader)? != member_encoded {
             return None;
         }
-        let width = reader.read_int_packed().ok()?;
-        if ![8, 16, 24, 32, 40].contains(&width) {
-            return None;
-        }
+        let width = packed(&mut reader)?;
         let mut member = reader.sub_reader(u64::from(width)).ok()?;
-        member.read_int_packed().ok()?;
-        if !member.at_end() || reader.read_int_packed().ok()? != 0 {
+        packed(&mut member)?;
+        if !member.at_end() || reader.read_u8().ok()? != 0 {
             return None;
         }
     }

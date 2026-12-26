@@ -458,6 +458,75 @@ fn focus_projectiles_requires_both_exact_declarations_and_the_observed_build() {
     }
 }
 
+/// Append a redundant high group to each packed item in turn. The GUID
+/// is itself a field window, so that case also needs a longer width.
+fn overlong_array(index: usize, handle: u8) -> Vec<u8> {
+    let mut raw = vec![2, 2, (handle + 1) << 1, 16, 4, 0, 0];
+    if index == 4 {
+        raw[3] = 32;
+    }
+    raw[index] |= 1;
+    raw.insert(index + 1, 0);
+    raw
+}
+
+#[test]
+fn single_reference_arrays_reject_overlong_controls_and_values() {
+    for i in 0..7 {
+        let raw = overlong_array(i, 46);
+        let (records, stats) = export_array(
+            FOCUS_PARENT,
+            &[FOCUS_MEMBER],
+            &unpack(&raw),
+            Some(FOCUS_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1, "column {i}");
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(stats.route_children_focus_projectiles, 0);
+        assert_eq!(stats.focus_projectiles_empty_trailers, 0);
+    }
+}
+
+#[test]
+fn exact_member_arrays_reject_overlong_controls_before_the_walk() {
+    for i in [0, 1, 2, 3, 5, 6] {
+        let raw = overlong_array(i, 11);
+        let (records, stats) =
+            export_array(BLINDS, &BLIND_MEMBERS, &unpack(&raw), Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 1, "column {i}");
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(stats.array.fields_emitted, 0);
+        assert_eq!(stats.route_children_active_blinds, 0);
+    }
+}
+
+#[test]
+fn empty_delta_exceptions_never_count_overlong_controls_as_trailers() {
+    for raw in [[3, 0, 0, 0], [2, 1, 0, 0], [2, 0, 1, 0]] {
+        let (records, stats) = export_array(BLINDS, &[], &unpack(&raw), Some(MEASURED_BUILD));
+        assert_eq!(stats.active_blinds_empty_trailers, 0, "{raw:?}");
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+    }
+}
+
+#[test]
+fn overlong_array_reference_leaves_keep_only_the_raw_child() {
+    for encoded in [1, 5] {
+        let bits = one_leaf(11, &unpack(&[encoded, 0]));
+        let (records, stats) = export_array(BLINDS, &BLIND_MEMBERS, &bits, Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 2);
+        let child = &records.fields[0];
+        assert_eq!(child.value_i64(), None);
+        assert_eq!(child.raw_bits.as_deref(), Some([encoded, 0].as_slice()));
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+        assert!(stats.array.is_clean());
+    }
+}
+
 #[test]
 fn focus_projectiles_malformed_windows_never_emit_partial_children() {
     let good = [2, 2, 94, 16, 14, 0, 0];
@@ -1952,6 +2021,23 @@ fn empty_tracked_rewards_preserves_the_array_decoder_scratch() {
 /// A different trailing byte, a nonempty extension, or no zero index
 /// terminator: none becomes an accepted optional trailer, and each keeps
 /// the exact decoder's diagnostic.
+#[test]
+fn flat_rewards_reject_overlong_terminators_after_valid_leaves() {
+    let mut raw = pack(&one_leaf(19, &[false; 32]));
+    raw.pop();
+    raw.extend([1, 0]);
+    let (records, stats) = export_array(
+        (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+        &[(19, "Rewards", 0)],
+        &unpack(&raw),
+        Some(MEASURED_BUILD),
+    );
+    assert_eq!(records.fields.len(), 1);
+    assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+    assert_eq!(stats.array.errors, 1);
+    assert_eq!(stats.array.fields_emitted, 1);
+}
+
 #[test]
 fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
     for bits in [

@@ -13,10 +13,7 @@ use std::fmt;
 
 use vrf_bitio::{BitError, BitReader};
 
-use crate::{
-    unique_net_id,
-    wire::{read_minimal_packed, window},
-};
+use crate::{unique_net_id, wire::window};
 
 #[cfg(test)]
 mod tests;
@@ -102,7 +99,7 @@ fn layout(parent: u32) -> Result<(u8, bool), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    read_minimal_packed(r)?.ok_or(Error::Layout)
+    r.read_minimal_int_packed()?.ok_or(Error::Layout)
 }
 
 fn read_subject(r: &mut BitReader<'_>) -> Result<Subject, Error> {

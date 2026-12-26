@@ -1501,6 +1501,17 @@ mod tests {
 
     /// The last element repeats index zero without changing the member count.
     #[test]
+    fn targeting_array_rejects_overlong_packed_controls() {
+        let mut raw = pack(&one_world_location([1.0, -2.0, 0.0]));
+        raw.splice(0..1, [3, 0]);
+        let (records, stats) = valid_targeting(&unpack(&raw));
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.targeting_world_locations_decoded, 0);
+        assert_eq!(stats.array.errors, 1);
+    }
+
+    #[test]
     fn targeting_array_duplicate_index_keeps_only_raw_parent() {
         const PARENT: &str = "MulticastRespondToValidMapClick.WorldLocation";
         for count in [8usize, 9] {
@@ -2385,6 +2396,20 @@ mod tests {
         "SpottedCharacter_9_0123456789ABCDEF0123456789ABCDEF",
         "CharacterPosition_8_0123456789ABCDEF0123456789ABCDEF",
     ];
+
+    #[test]
+    fn spotted_characters_reject_overlong_object_references() {
+        let branch = "++Ares-Core+release-13.05";
+        let mut raw = pack(&alarm_array(&[(0, [1.0, 2.0, 3.0])], false));
+        assert_eq!(&raw[3..5], &[16, 0]);
+        raw.splice(3..5, [32, 1, 0]);
+        let (records, stats) = alarm_rpc(&unpack(&raw), branch, ALARM_CNC, ALARM_MEMBERS);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.route_children_spotted_characters, 0);
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+        assert!(stats.array.is_clean());
+    }
 
     #[test]
     fn spotted_characters_rpc_expands_only_on_admitting_branches() {

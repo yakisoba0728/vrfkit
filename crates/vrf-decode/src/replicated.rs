@@ -40,7 +40,7 @@ fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32> {
-    wire::read_minimal_packed(r)?.ok_or(Error::Window)
+    r.read_minimal_int_packed()?.ok_or(Error::Window)
 }
 
 /// A complete ordered update. Counts, indices, handles and terminators

@@ -6,7 +6,7 @@
 //! ownership change can have two identical records. Keep the original row.
 //! `PlayerID` is a separate parameter, never an actor NetGUID.
 
-use crate::wire::{is_zero_padded, read_minimal_packed, short_field_width};
+use crate::wire::{is_zero_padded, short_field_width};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -119,7 +119,7 @@ fn timed_button(body: &mut BitReader<'_>) -> Result<InputEvent, Error> {
 /// An equippable NetGUID that ends the `n`-bit body exactly.
 fn item_reference(body: &mut BitReader<'_>, n: u32) -> Result<u32, Error> {
     // The very next bit is the IntPacked continuation bit.
-    let item_net_guid = read_minimal_packed(body)?.ok_or(Error::Reference)?;
+    let item_net_guid = body.read_minimal_int_packed()?.ok_or(Error::Reference)?;
     if !body.at_end() || item_net_guid & 1 != 0 || (n == 12 && item_net_guid != 0) {
         return Err(Error::Reference);
     }

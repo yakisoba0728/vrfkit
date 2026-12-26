@@ -728,14 +728,18 @@ impl ExportSink<'_> {
     ) {
         self.with_array_decoders(|sink, arrays| {
             let mut walk = ArrayDecodeStats::default();
-            let flattened =
-                arrays
-                    .outer
-                    .decode_checked(raw, bit_count, schema, &[], &mut walk, |member| {
-                        let known = member.schema_name.is_some();
-                        sink.stats.array_leaf_refusals += u64::from(!known);
-                        known
-                    });
+            let flattened = arrays.outer.decode_checked(
+                raw,
+                bit_count,
+                Some(schema),
+                &[],
+                &mut walk,
+                |member| {
+                    let known = member.schema_name.is_some();
+                    sink.stats.array_leaf_refusals += u64::from(!known);
+                    known
+                },
+            );
             let Some(flattened) = sink.stats.accept_array(&walk, flattened) else {
                 return;
             };
@@ -797,7 +801,7 @@ impl ExportSink<'_> {
             let flattened =
                 arrays
                     .outer
-                    .decode_unique(raw, bit_count, None, &declared, &mut isolated);
+                    .decode_checked(raw, bit_count, None, &declared, &mut isolated, |_| true);
             let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
                 return 0;
             };
@@ -933,15 +937,20 @@ fn exact_array_values(
                 && widths.contains(&field.bit_count)
                 && field.path.ends_with(suffix)
         })?;
-        let value = if kind == FieldType::VectorDouble {
-            super::blobs::finite_vector(field, retain)?
-        } else {
-            let decoded = vrf_decode::decode_field(kind, &field.raw_bits, field.bit_count).ok()?;
-            match (kind, decoded) {
-                (FieldType::Float, DecodedValue::F64(v)) if v.is_finite() => FieldValue::F64(v),
-                (FieldType::ObjectNetGuid, DecodedValue::I64(v)) => FieldValue::I64(v),
-                _ => return None,
+        let value = match kind {
+            FieldType::VectorDouble => super::blobs::finite_vector(field, retain)?,
+            FieldType::ObjectNetGuid => {
+                let guid =
+                    vrf_decode::replicated::net_guid(&field.raw_bits, field.bit_count).ok()?;
+                FieldValue::I64(i64::from(guid))
             }
+            FieldType::Float => {
+                match vrf_decode::decode_field(kind, &field.raw_bits, field.bit_count).ok()? {
+                    DecodedValue::F64(v) if v.is_finite() => FieldValue::F64(v),
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         if retain {
             values.push(value);

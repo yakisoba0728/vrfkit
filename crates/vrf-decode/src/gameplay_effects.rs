@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
-use crate::wire::{field_width, read_minimal_packed};
+use crate::wire::field_width;
 
 #[cfg(test)]
 mod tests;
@@ -182,7 +182,7 @@ fn end(r: &BitReader<'_>) -> Result<(), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    read_minimal_packed(r)?.ok_or(Error::Packed)
+    r.read_minimal_int_packed()?.ok_or(Error::Packed)
 }
 
 fn expect(r: &mut BitReader<'_>, expected: u32) -> Result<(), Error> {

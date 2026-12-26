@@ -164,7 +164,7 @@ fn hit_result(mut r: BitReader<'_>) -> Result<HitResult, Error> {
     {
         return Err(Error::Value);
     }
-    let guid = |r: &mut BitReader<'_>| wire::read_minimal_packed(r)?.ok_or(Error::Framing);
+    let guid = |r: &mut BitReader<'_>| r.read_minimal_int_packed()?.ok_or(Error::Framing);
     let physical_material_net_guid = guid(&mut r)?;
     let actor_net_guid = guid(&mut r)?;
     // Only the zero / -1 suffix of this actor handle was observed.

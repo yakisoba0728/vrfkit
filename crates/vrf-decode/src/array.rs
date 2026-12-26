@@ -260,15 +260,18 @@ impl StructArrayDecoder {
     ///
     /// Unlike the salvage walkers, this also requires exact zero-padded
     /// storage, nonempty root and nested windows, minimal IntPacked
-    /// headers and explicit terminators. Only an unchanged nonempty array can have an extra zero
-    /// byte after the index terminator. `None` covers a declaration refusal,
+    /// headers and explicit terminators. With a schema only an unchanged
+    /// nonempty array can have an extra zero byte after its index terminator.
+    /// Without one the walk is flat and accepts no trailing bits.
+    ///
+    /// A return value of `None` covers a declaration refusal,
     /// a repeated key or a framing error. The first two can have clean framing.
     /// Counters accumulate as on [`Self::decode_unique`].
     pub fn decode_checked(
         &mut self,
         data: &[u8],
         bit_count: u32,
-        schema: &ArrayFieldSchema,
+        schema: Option<&ArrayFieldSchema>,
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
         mut accept: impl FnMut(ArrayMember) -> bool,
@@ -285,7 +288,7 @@ impl StructArrayDecoder {
         let (fields, refused) = self.walk::<true>(
             data,
             bit_count,
-            Some(schema),
+            schema,
             declared,
             &mut walk,
             Policy::Checked(&mut accept),
@@ -434,10 +437,7 @@ fn walk_root(data: &[u8], bit_count: u32, sink: &mut impl Sink, stats: &mut Arra
 // either terminator at the per-level limit. Salvage keeps its old grammar.
 fn key(reader: &mut BitReader<'_>, canonical: bool) -> Result<u32, ()> {
     if canonical {
-        crate::wire::read_minimal_packed(reader)
-            .ok()
-            .flatten()
-            .ok_or(())
+        reader.read_minimal_int_packed().ok().flatten().ok_or(())
     } else {
         reader.read_int_packed().map_err(|_| ())
     }
@@ -673,7 +673,7 @@ impl<const UNIQUE: bool> Sink for StructSink<'_, '_, '_, UNIQUE> {
         match self.policy {
             Policy::Exact => false,
             Policy::Standard => true,
-            Policy::Checked(_) => count != 0 && elements == 0,
+            Policy::Checked(_) => self.schema.is_some() && count != 0 && elements == 0,
         }
     }
 
@@ -877,16 +877,17 @@ mod tests {
         let mut stats = ArrayDecodeStats::default();
         for refusal in [None, Some(4), Some(8), None] {
             let mut visited = Vec::new();
-            let rows = decoder.decode_checked(&data, bits, &OUTER, &[], &mut stats, |member| {
-                visited.push((
-                    member.depth,
-                    member.handle,
-                    member.schema_name,
-                    member.is_array,
-                    member.bit_count,
-                ));
-                Some(member.handle) != refusal
-            });
+            let rows =
+                decoder.decode_checked(&data, bits, Some(&OUTER), &[], &mut stats, |member| {
+                    visited.push((
+                        member.depth,
+                        member.handle,
+                        member.schema_name,
+                        member.is_array,
+                        member.bit_count,
+                    ));
+                    Some(member.handle) != refusal
+                });
             assert_eq!(visited[0], (0, 4, Some("Reports"), true, inner.bit_len()));
             if refusal == Some(4) {
                 assert_eq!(visited.len(), 1);
@@ -910,7 +911,7 @@ mod tests {
         let mut stats = ArrayDecodeStats::default();
         let mut check = |data: &[u8], n| {
             decoder
-                .decode_checked(data, n, &OUTER, &[], &mut stats, |_| true)
+                .decode_checked(data, n, Some(&OUTER), &[], &mut stats, |_| true)
                 .is_some()
         };
         assert!(!check(&[], 0));
@@ -935,12 +936,62 @@ mod tests {
     }
 
     #[test]
+    fn flat_checked_walk_requires_exact_controls_without_changing_salvage() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let overlong = [2, 2, 2, 16, 0x3a, 0, 1, 0];
+        let names = [Some("Count")];
+        assert!(
+            decoder
+                .decode_checked(&overlong, 64, None, &names, &mut stats, |_| true)
+                .is_none()
+        );
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.fields_emitted, 1);
+        let mut clean = ArrayDecodeStats::default();
+        let rows = decoder
+            .decode_unique(&overlong, 64, None, &names, &mut clean)
+            .unwrap();
+        assert_eq!(rows[0].path, "[0].Count");
+        assert!(clean.is_clean());
+        assert!(
+            decoder
+                .decode_checked(&[2, 0, 0], 24, None, &[], &mut stats, |_| true)
+                .is_none()
+        );
+        assert_eq!(stats.unconsumed_root_bits, 8);
+
+        let raw = [2, 2, 2, 16, 0x3a, 0, 0];
+        for accept in [false, true] {
+            let rows = decoder.decode_checked(&raw, 56, None, &names, &mut clean, |m| {
+                assert_eq!((m.depth, m.handle, m.bit_count), (0, 0, 8));
+                assert!(!m.is_array);
+                assert_eq!(m.schema_name, None);
+                accept
+            });
+            assert_eq!(rows.is_some(), accept);
+            if let Some(rows) = rows {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].path, "[0].Count");
+            }
+        }
+        assert!(clean.is_clean());
+    }
+
+    #[test]
     fn checked_walk_rejects_nonminimal_headers_and_duplicate_keys() {
         let mut decoder = StructArrayDecoder::default();
         let mut stats = ArrayDecodeStats::default();
         let mut refuses = |raw: &[u8]| {
             decoder
-                .decode_checked(raw, raw.len() as u32 * 8, &OUTER, &[], &mut stats, |_| true)
+                .decode_checked(
+                    raw,
+                    raw.len() as u32 * 8,
+                    Some(&OUTER),
+                    &[],
+                    &mut stats,
+                    |_| true,
+                )
                 .is_none()
         };
         let original = [2, 2, 8, 16, 0xff, 0, 0];

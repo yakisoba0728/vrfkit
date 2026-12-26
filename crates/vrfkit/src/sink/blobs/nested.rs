@@ -6,7 +6,7 @@ use vrf_export::FieldValue;
 use vrf_schema::NetFieldExportGroup;
 
 use super::declared_at;
-use super::framing::{active_blind_array_bits, strict_nested_array_preflight};
+use super::framing::{strict_nested_array_preflight, strip_empty_trailer};
 use super::leaves::{decode_leaf_with_stats, finite_vector};
 use super::rules::{Leaf, NESTED_RULES, leaf_rule, rule_handles};
 use crate::sink::measured_routes::RouteSource;
@@ -135,7 +135,7 @@ pub(super) fn decode_effect_locations<'a>(
     retain: bool,
 ) -> Option<NestedMembers<'a>> {
     let (raw, bit_count) = (&container.raw_bits, container.bit_count);
-    if active_blind_array_bits(raw, bit_count) != bit_count {
+    if strip_empty_trailer(raw, bit_count) != bit_count {
         stats.ability_effect_locations_empty_trailers += 1;
         return Some(NestedMembers::new());
     }

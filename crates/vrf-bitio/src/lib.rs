@@ -473,6 +473,29 @@ impl<'a> BitReader<'a> {
         Ok(low as u32 | (chunk << LAST_INT_PACKED_SHIFT))
     }
 
+    /// Like [`Self::read_int_packed`], requiring the shortest encoding.
+    ///
+    /// Returns `Ok(None)` after consuming a complete integer with a redundant
+    /// high group. Truncation and overflow have the same errors and cursor
+    /// positions as the ordinary reader. A one-byte zero is `Ok(Some(0))`.
+    #[inline]
+    pub fn read_minimal_int_packed(&mut self) -> Result<Option<u32>> {
+        // Most handles, widths and terminators use one group. On continuation
+        // let the ordinary reader handle the full value at the original offset.
+        let mut probe = self.clone();
+        let first = probe.read_u8()?;
+        if first & 1 == 0 {
+            *self = probe;
+            return Ok(Some(u32::from(first >> 1)));
+        }
+        let start = self.position();
+        let value = self.read_int_packed()?;
+        // The top group must be nonzero. A successful read consumes at most
+        // five groups, so the shift is at most 28.
+        let groups = (self.position() - start) / 8;
+        Ok((value >= 1 << (7 * (groups - 1))).then_some(value))
+    }
+
     /// Read Unreal's `FBitReader::SerializeInt`: `floor(log2(max))` bits, plus
     /// one more only when the value can still reach `max`, so the width depends
     /// on the value. Inlined so a constant `max` folds `ilog2` and the mask away.
@@ -1159,8 +1182,19 @@ mod tests {
         let mut fast = BitReader::with_bit_len(data, bit_len).unwrap();
         fast.skip_bits(skip).unwrap();
         let mut slow = fast.clone();
+        let mut strict = fast.clone();
         let got = fast.read_int_packed();
         let want = reference_int_packed(&mut slow);
+        let minimal = want.clone().map(|value| {
+            let bytes = encode_int_packed(value).len();
+            (slow.position() - skip == bytes as u64 * 8).then_some(value)
+        });
+        assert_eq!(
+            strict.read_minimal_int_packed(),
+            minimal,
+            "{data:02x?} skip {skip} len {bit_len}"
+        );
+        assert_eq!(strict.position(), slow.position());
         assert_eq!(got, want, "{data:02x?} skip {skip} len {bit_len}");
         assert_eq!(
             fast.position(),

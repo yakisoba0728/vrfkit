@@ -162,7 +162,7 @@ pub struct ExportStats {
     /// byte. They preserve their parent raw row and emit no child rows.
     pub tracked_rewards_opaque_empty_variants: u64,
     /// Empty ActiveBlinds deltas whose trailing zero IntPacked was spared
-    /// (`active_blind_array_bits`); the parent row keeps the byte, and no other
+    /// (`strip_empty_trailer`); the parent row keeps the byte, and no other
     /// number moves if a build makes such trailers common.
     pub active_blinds_empty_trailers: u64,
     /// Empty VisibleCharacterOverrides deltas whose one trailing zero byte was

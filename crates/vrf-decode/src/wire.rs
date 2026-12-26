@@ -10,26 +10,6 @@ pub(crate) fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
         && (bits % 8 == 0 || raw[raw.len() - 1] >> (bits % 8) == 0)
 }
 
-/// Return `None` after consuming a complete but non-minimal encoding. Preserve
-/// the bit reader's cursor and typed error on truncation and overflow.
-#[inline]
-pub(crate) fn read_minimal_packed(r: &mut BitReader<'_>) -> Result<Option<u32>, BitError> {
-    // Most handles, widths and terminators use one group. On continuation
-    // let the ordinary reader handle the full value at the original offset.
-    let mut probe = r.clone();
-    let first = probe.read_u8()?;
-    if first & 1 == 0 {
-        *r = probe;
-        return Ok(Some(u32::from(first >> 1)));
-    }
-    let start = r.position();
-    let value = r.read_int_packed()?;
-    // The top group of a minimal multi-byte value must be nonzero. A
-    // successful read consumes at most five groups, so the shift is <= 28.
-    let groups = (r.position() - start) / 8;
-    Ok((value >= 1 << (7 * (groups - 1))).then_some(value))
-}
-
 /// Read a known handle and its width together if each fits in one byte.
 /// On a miss leave the reader untouched for the caller's usual error path.
 #[inline]
@@ -56,11 +36,13 @@ pub(crate) fn field_width<E: From<BitError> + Clone>(
     if let Some(width) = short_field_width(r, handle) {
         return Ok(width);
     }
-    let actual = read_minimal_packed(r)?.ok_or_else(|| overlong.clone())?;
+    let actual = r
+        .read_minimal_int_packed()?
+        .ok_or_else(|| overlong.clone())?;
     if actual.checked_sub(1) != Some(handle) {
         return Err(wrong(actual));
     }
-    read_minimal_packed(r)?.ok_or(overlong)
+    r.read_minimal_int_packed()?.ok_or(overlong)
 }
 
 /// The full branch is required. Keep the list finite even for a layout
@@ -90,7 +72,7 @@ pub(crate) fn window<E: From<BitError>>(
 
 /// Exactly one canonical IntPacked, including the entire declared width.
 pub(crate) fn exact_packed<E: From<BitError>>(mut r: BitReader<'_>, invalid: E) -> Result<u32, E> {
-    read_minimal_packed(&mut r)?
+    r.read_minimal_int_packed()?
         .filter(|_| r.at_end())
         .ok_or(invalid)
 }
@@ -244,7 +226,7 @@ mod tests {
             let (raw, bits) = w.finish();
             let mut r = BitReader::new(&raw);
             r.skip_bits(3).unwrap();
-            assert_eq!(read_minimal_packed(&mut r), Ok(Some(value)));
+            assert_eq!(r.read_minimal_int_packed(), Ok(Some(value)));
             assert_eq!(r.position(), u64::from(bits));
             if bits < 43 {
                 w[bits as usize - 8] = true;
@@ -252,7 +234,7 @@ mod tests {
                 let (raw, bits) = w.finish();
                 let mut r = BitReader::new(&raw);
                 r.skip_bits(3).unwrap();
-                assert_eq!(read_minimal_packed(&mut r), Ok(None));
+                assert_eq!(r.read_minimal_int_packed(), Ok(None));
                 assert_eq!(r.position(), u64::from(bits));
             }
         }
@@ -270,7 +252,7 @@ mod tests {
                     let mut checked = plain.clone();
                     let expected = plain.read_int_packed();
                     assert!(expected.is_err());
-                    assert_eq!(read_minimal_packed(&mut checked), expected.map(Some));
+                    assert_eq!(checked.read_minimal_int_packed(), expected.map(Some));
                     assert_eq!(plain.position(), checked.position());
                 }
             }

@@ -8,7 +8,7 @@ use vrf_decode::{
 use vrf_export::FieldValue;
 use vrf_schema::NetFieldExportGroup;
 
-use super::framing::{active_blind_array_bits, strict_nested_array_preflight};
+use super::framing::{strict_nested_array_preflight, strip_empty_trailer};
 use super::leaves::decode_leaf;
 use super::nested::{
     EFFECT_LOCATIONS_ARRAY, decode_effect_locations, decode_nested, effect_locations_declared,
@@ -131,15 +131,19 @@ impl ExportSink<'_> {
         let group = self.cache.get_group_by_path(&self.current_group_path);
         let names = declared_names(group);
         let mut walk = ArrayDecodeStats::default();
-        let flattened = if let Some(schema) = schema {
+        // Only a preflighted, counted trailer can shorten the window. The
+        // checked walker needs its exact storage as well as its bit length.
+        let raw = if array_bits < bit_count {
+            raw.strip_suffix(&[0]).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let flattened =
             decoder.decode_checked(raw, array_bits, schema, &names, &mut walk, |member| {
                 let valid = declared_member(group, kind, member);
                 self.stats.array_leaf_refusals += u64::from(!valid);
                 valid
-            })
-        } else {
-            decoder.decode_unique(raw, array_bits, None, &names, &mut walk)
-        };
+            });
         let Some(flattened) = self.stats.accept_array(&walk, flattened) else {
             return;
         };
@@ -232,7 +236,7 @@ fn measured_array_bits(
     let blinds = route == MeasuredArrayRoute::ActiveBlinds;
     let visible = route == MeasuredArrayRoute::VisibleCharacterOverrides;
     let array_bits = if blinds || visible {
-        active_blind_array_bits(raw, bit_count)
+        strip_empty_trailer(raw, bit_count)
     } else {
         bit_count
     };

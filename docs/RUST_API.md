@@ -989,13 +989,15 @@ in an otherwise clean walk. The single-object routes count repeated
 indices with other preflight failures in `array.errors`. The existing
 low-level walks continue to return repeated entries.
 
-Use `StructArrayDecoder::decode_checked` with a known schema when projecting
+Use `StructArrayDecoder::decode_checked` with `Some(schema)` when projecting
 members against live declarations. The supplied predicate sees an
 `ArrayMember` for every encountered field before descent, including nested
 containers. Return false for any unsupported declaration. The walk also
 requires unique keys, exact byte storage, zero padding, minimal packed
-headers and explicit terminators. Only a nonempty array with no updates
-may carry one extra zero byte. A refusal or malformed window returns
+headers and explicit terminators. With a schema only a nonempty array
+with no updates may carry one extra zero byte. Pass `None` for a flat
+array. This rejects every trailer and visits each member as a leaf.
+A refusal or malformed window returns
 `None`, even if some fields were already encountered. Keep the raw parent
 and defer side effects until the walk succeeds. The existing salvage
 methods retain their original behavior.
@@ -1006,6 +1008,7 @@ or check values it has no reason to retain.
 
 | Crate | Addition |
 |---|---|
+| `vrf-bitio` | `BitReader::read_minimal_int_packed` consumes a packed integer and returns `Ok(None)` for a redundant high group. A canonical zero returns `Ok(Some(0))`. Errors and cursor behavior match `read_int_packed`. |
 | `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
 | `vrf-bitio` | `MAX_ARCHIVE_FSTRING_BYTES` bounds an archive string body at 1 MiB including any terminator. Container metadata, schema paths, streaming levels and channel names share this bound. Field-specific limits still apply. |
 | `vrf-bitio` | `BitReader::validate_fstring(max_bytes)` checks and consumes the same UTF-8 or UTF-16 window as `read_fstring` without allocating. It is available with default features disabled. A trailing null is optional. `read_terminated_fstring` and `validate_terminated_fstring` require a null for every nonzero length. A missing null consumes the declared body and reports `InvalidString` at the length prefix. Both validators work without `alloc`. |
