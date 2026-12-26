@@ -291,11 +291,15 @@ def summarize(exports: list[Path], jobs: int = 1, top: int = 25) -> tuple[dict, 
     with tempfile.TemporaryDirectory(prefix="vrfkit-raw-priority-") as temp:
         shard_paths = [Path(temp) / f"shard-{index}.sqlite" for index in range(len(exports))]
         results: list[tuple[dict | None, dict | None]] = [(None, None)] * len(exports)
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
             pending = {pool.submit(_scan_export, directory, shard_paths[index]): index
                        for index, directory in enumerate(exports)}
             for future in as_completed(pending):
                 results[pending[future]] = future.result()
+        finally:
+            # An unexpected failure or Ctrl+C must not run the queued scans first.
+            pool.shutdown(wait=True, cancel_futures=True)
         connection = sqlite3.connect(Path(temp) / "aggregate.sqlite")
         try:
             _database(connection)

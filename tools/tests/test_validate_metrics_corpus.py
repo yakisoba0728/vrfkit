@@ -4,6 +4,7 @@ this run's (see `fresh_dir`).
 """
 import contextlib
 import importlib.util
+import io
 import json
 import sys
 import unittest
@@ -248,6 +249,31 @@ class MainWiringTests(TempDirTestCase):
             (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
         self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
 
+    def test_a_dying_sweep_cancels_the_replays_still_queued(self):
+        queued = []
+
+        class Pool(_SyncPool):
+            def submit(self, fn, replay_id):
+                future = Future()
+                if not queued:
+                    future.set_exception(KeyboardInterrupt())
+                queued.append(future)
+                return future
+
+        with mock.patch.object(guard, "ProcessPoolExecutor", Pool), \
+                mock.patch.object(guard, "as_completed", side_effect=iter), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_main(only=("a", "b", "c"))
+        self.assertEqual([future.cancelled() for future in queued], [False, True, True])
+
+    def test_a_section_that_changed_type_is_not_exact(self):
+        for reference, ours in (("1", "1.0"), ("1", "true"), ('{"a": [0]}', '{"a": [false]}')):
+            with self.subTest(reference=reference, ours=ours):
+                (guard.EXPORTS / "a" / "metrics.json").write_text(f'{{"combat": {reference}}}', encoding="utf-8")
+                with mock.patch.object(guard.cmb, "run_pipeline",
+                                       return_value=(json.loads(f'{{"combat": {ours}}}'), "ok", "")):
+                    self.assertEqual(guard.process("a")["sections"], {"combat": "differs"})
+
     def test_programming_errors_still_propagate(self):
         with mock.patch.object(guard, "process", side_effect=RuntimeError("unexpected")), \
                 self.assertRaisesRegex(RuntimeError, "unexpected"):
@@ -264,6 +290,19 @@ class MainWiringTests(TempDirTestCase):
             if not link_denied(exc):
                 raise
         self.assertEqual(guard.discover(), ["a"])
+
+    def test_discovery_matches_the_suffix_in_any_case_and_counts_references_without_a_replay(self):
+        for name in ("b", "c"):
+            (guard.EXPORTS / name).mkdir()
+            (guard.EXPORTS / name / "metrics.json").write_text("{}", encoding="utf-8")
+        (guard.VRF_DIR / "b.VRF").write_bytes(b"replay")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            found = guard.discover()
+        self.assertEqual(found, ["a", "b"])
+        self.assertIn("references: 3, without replay: 1", printed.getvalue())
+        self.assertEqual(guard.replay_path("b"), guard.VRF_DIR / "b.VRF")
+        self.assertEqual(guard.replay_path("a"), guard.VRF_DIR / "a.vrf")
 
     def test_discovery_denial_fails_cleanly_before_workers_or_summary(self):
         (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")

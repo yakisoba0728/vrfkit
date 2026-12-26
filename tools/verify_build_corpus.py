@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 from atomic_io import atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
@@ -294,6 +295,16 @@ class ProgressThrottle:
         self.written, self.last_time = completed, self.clock()
 
 
+def _write_progress(path: Path, rows: list) -> bool:
+    """Progress is advisory: a failed write warns and the audit goes on."""
+    try:
+        atomic_write_text(path, json.dumps(summarize(rows), indent=2) + "\n")
+    except OSError as exc:
+        print(f"warning: cannot write progress.json: {type(exc).__name__}", file=sys.stderr)
+        return False
+    return True
+
+
 def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
@@ -381,24 +392,30 @@ def _verify(args, parser):
     rows = []
     progress = ProgressThrottle()
     progress_path = args.work_dir / "progress.json"
+    stale = False
     try:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
                                  specifications, args.strict_guid_case)
                      for entry in sorted(unique.items())]
-            for task in as_completed(tasks):
-                row = task.result()
-                rows.append(row)
-                if len(rows) % 10 == 0 or len(rows) == len(unique):
-                    print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
-                if progress.due(len(rows)):
-                    atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
-                    progress.wrote(len(rows))
+            try:
+                for task in as_completed(tasks):
+                    row = task.result()
+                    rows.append(row)
+                    if len(rows) % 10 == 0 or len(rows) == len(unique):
+                        print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
+                    if progress.due(len(rows)):
+                        stale = not _write_progress(progress_path, rows)
+                        progress.wrote(len(rows))
+            except BaseException:
+                # Leaving the pool would otherwise run every queued replay first.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
     finally:
         # Throttled writes can leave the file behind the last completed
         # replay; a finished or aborted sweep must never leave it stale.
-        if rows and progress.written != len(rows):
-            atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
+        if rows and (stale or progress.written != len(rows)):
+            _write_progress(progress_path, rows)
     changed = sha256_file(args.exe) != exe_hash
     rows.sort(key=lambda row: row["sha256"])
     builds = summarize(rows)

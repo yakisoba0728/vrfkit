@@ -72,7 +72,7 @@ def f32(value, name):
     return rounded, struct.unpack("<I", packed)[0]
 
 
-def records(path, receipt, max_line_bytes):
+def records(path, receipt, max_line_bytes, *, preserve_negative_zero=False):
     """Yield bounded strict JSON objects; hash the decoded JSONL bytes."""
     before = path.stat()
     digest = hashlib.sha256()
@@ -86,7 +86,8 @@ def records(path, receipt, max_line_bytes):
             lines += 1
             try:
                 obj = strict_json_loads(line, ComparisonError, "duplicate JSON member",
-                                        "non-standard JSON numeric constant")
+                                        "non-standard JSON numeric constant",
+                                        preserve_negative_zero=preserve_negative_zero)
             except (ValueError, UnicodeError, RecursionError) as exc:
                 raise ComparisonError(f"invalid JSON object at line {lines}") from exc
             if not isinstance(obj, dict):
@@ -137,7 +138,8 @@ def _insert(connection, table, values):
 
 def load_reference(connection, path, receipt, max_rows, max_line_bytes):
     count = represented = 0
-    for row in records(path, receipt, max_line_bytes):
+    # The C# export spells -0.0 as `-0`, and the comparison is on f32 bits.
+    for row in records(path, receipt, max_line_bytes, preserve_negative_zero=True):
         count += 1
         if count > max_rows:
             raise ComparisonError("reference row limit exceeded")

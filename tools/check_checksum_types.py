@@ -45,6 +45,7 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass, field
+from itertools import compress, repeat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -52,6 +53,7 @@ import overlay_mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
                        strict_json_loads)
 import export_scan
+from check_entry_survival import unfinished_exports
 
 REPO = Path(__file__).resolve().parents[1]
 DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
@@ -560,11 +562,13 @@ class Checker:
         tails = self._encoded.get(key)
         if tails is None:
             suffixes = [(i, struct.pack("<I", i)) for i in indices]
-            tails = []
+            found, encoded = [], []
             for spelling in spellings:
                 body = spelling.lower().encode("utf-32-le")
-                tails.extend((spelling, i, body + suffix) for i, suffix in suffixes)
-            self._encoded[key] = tails
+                for i, suffix in suffixes:
+                    found.append((spelling, i))
+                    encoded.append(body + suffix)
+            tails = self._encoded[key] = (found, encoded)
         return tails
 
     def _find(self, checksum, spellings, indices, states):
@@ -572,13 +576,13 @@ class Checker:
         state is the CRC after the name under one labelled seed."""
         if not states:
             return []
-        tails = self._tails(spellings, indices)
+        found, encoded = self._tails(spellings, indices)
         hits = []
-        for label, state in states:
-            for spelling, index, tail in tails:
-                self.trials += 1
-                if zlib.crc32(tail, state) == checksum:
-                    hits.append(Hit(spelling, label, index))
+        matches = checksum.__eq__
+        for label, state in states:  # C-level loop: millions of trials
+            self.trials += len(encoded)
+            hits.extend(Hit(spelling, label, index) for spelling, index in compress(
+                found, map(matches, map(zlib.crc32, encoded, repeat(state)))))
         return hits
 
     def classify(self, field_type: str, name: str, checksum: int) -> Verdict:
@@ -1048,7 +1052,7 @@ def load_expected(path: Path, parents) -> list:
     mismatch with no word why, and a mistyped one would read STALE forever.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ExpectedListError(f"{path}: {exc}") from exc
     raw_items = data.get("expected") if isinstance(data, dict) else None
@@ -1203,12 +1207,12 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
                  "static-array element (index > 0)"):
         p(f"  {report.match_rules[rule]:>7}  {rule}")
     p("untestable, by reason:")
-    reasons = sorted(set(report.by_reason) | {NOT_REPRODUCED, ENUM_CAPABLE, OBJECT_UNREPRODUCED},
+    reasons = sorted(set(report.by_reason) | {spec.unreproduced for spec in CPP_TYPES.values()},
                      key=lambda r: (-report.by_reason[r], r))
     for reason in reasons:
         p(f"  {report.by_reason[reason]:>7}  {reason}")
     p("by resolution source (match / mismatch / untestable):")
-    for source in sorted({s for s, _ in report.by_source}):
+    for source in sorted({s for s, _ in report.by_source} | set(overlay_mirror.RESOLUTION_STEPS)):
         cells = " / ".join(str(report.by_source[(source, v)]) for v in VERDICTS)
         p(f"  {cells:>17}  {source}")
     p("by build (identities declared in that build; match / mismatch / untestable):")
@@ -1386,6 +1390,10 @@ def main(argv=None) -> int:
                              declared_checksums(ids))
     print_report(report, table_counts, table_bad, checker, declared_counts, skipped, len(ids),
                  siblings, outcome, args.expected)
+    unfinished = unfinished_exports(args.corpus) if args.corpus is not None else []
+    print(f"unfinished (tables without manifest.json): {len(unfinished)}")
+    for directory in unfinished:
+        console(f"  {directory}")
 
     orphans = declared_counts["checkpoint declarations without a group"]
     tested = report.by_verdict["match"] + len(report.mismatches)

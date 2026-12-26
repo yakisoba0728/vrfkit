@@ -63,12 +63,11 @@ class WireTests(unittest.TestCase):
 
 
 class CheckTests(TempDirTestCase):
-    def fixture(self, main, snapshot, *, conflict=False, observer=False):
+    def fixture(self, main, snapshot, *, conflict=False, observer=False, players=((8, ONE), (10, TWO))):
         root = self.tmp()
         decl = [dict(handle=h, name=n, compatible_checksum=c)
                 for h, n, c in [(20, "UniqueId", 1496955607), (23, "Subject", 739601100)]]
-        doc = dict(replay_build=BUILD, players=[dict(actor_net_guid=8, subject=ONE),
-                                               dict(actor_net_guid=10, subject=TWO)],
+        doc = dict(replay_build=BUILD, players=[dict(actor_net_guid=a, subject=s) for a, s in players],
                    net_field_export_groups=[dict(path=GROUP, fields=decl)])
         if observer:
             doc["net_field_export_groups"].append(dict(path=OBSERVER, fields=decl))
@@ -94,7 +93,7 @@ class CheckTests(TempDirTestCase):
     def test_observers_match_their_own_subject_and_remain_outside_the_player_list(self):
         other = ONE.replace("a", "c")
         obs = [dict(r, group_path=OBSERVER) for r in pair(12, other, other)]
-        src = self.fixture(pair() + obs, obs, observer=True)
+        src = self.fixture(pair() + obs, obs, observer=True, players=((8, ONE),))
         status, printed, error = run_cli(checker.main, "--export-dir", src)
         self.assertEqual(status, 0)
         self.assertNotIn(other, printed + error)
@@ -116,7 +115,7 @@ class CheckTests(TempDirTestCase):
         typed = projection()
         uid, subject = pair()
         row = dict(uid, value_str=typed)
-        src = self.fixture([row, subject], [row, subject])
+        src = self.fixture([row, subject], [row, subject], players=((8, ONE),))
         status, printed, error = run_cli(checker.main, "--export-dir", src)
         self.assertEqual((status, error), (0, ""))
         for private in (ONE, typed, account(ONE).hex()):
@@ -155,6 +154,17 @@ class CheckTests(TempDirTestCase):
                     self.assertEqual(report[stream]["decoded"], 1)
                     self.assertEqual(report[stream]["verified"], 0)
                     self.assertEqual(sum(report[stream]["reasons"].values()), 1)
+
+    def test_a_listed_player_with_no_verified_unique_id_fails_the_run(self):
+        for rows, players, missing in (([], ((8, ONE), (10, TWO)), 2), (pair(), ((8, ONE), (10, TWO)), 1),
+                                       (pair() + pair(10, TWO, TWO), ((8, ONE), (10, TWO)), 0),
+                                       (pair(), ((8, ONE),), 0)):
+            with self.subTest(rows=len(rows), players=len(players)):
+                status, printed, _ = run_cli(checker.main, "--export-dir",
+                                             self.fixture(rows, pair(), players=players))
+                self.assertEqual((status, json.loads(printed)["unverified_players"]), (int(bool(missing)), missing))
+        status, printed, _ = run_cli(checker.main, "--export-dir", self.fixture([], [], players=()))
+        self.assertEqual((status, json.loads(printed)["fields"]["checked"]), (1, 0))
 
     def test_missing_actor_net_guid_closes_the_input(self):
         src = self.fixture(pair(), [])

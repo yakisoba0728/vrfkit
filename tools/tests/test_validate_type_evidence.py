@@ -304,6 +304,14 @@ class ExportDiscoveryTests(TempDirTestCase):
         self.assertEqual(report["typed_mismatch_count"], 0)
         self.assertEqual(report["skipped_generated_dirs"], expected)
 
+    def test_a_killed_batchs_complete_export_is_not_counted_a_second_time(self):
+        root = self.tmp()
+        write_int_export(root / "key" / "export")
+        write_int_export(root / ".working-abcd1234" / "result" / "export")
+        report = validate(root, self.SPEC, compare_typed=True)
+        self.assertEqual((report["fields"]["g::f"]["rows"], report["parquet_files"]), (1, 1))
+        self.assertEqual(report["skipped_generated_dirs"], [str((root / ".working-abcd1234").resolve())])
+
     def test_a_killed_exports_staging_directory_is_not_read(self):
         root = self.tmp()
         write_int_export(root / "pub2")
@@ -334,6 +342,12 @@ class ExportDiscoveryTests(TempDirTestCase):
         write_int_export(root / "done")
         with self.assertRaisesRegex(ValueError, "typo"):
             validate(root, self.SPEC, export_ids=["done", "typo"])
+
+    def test_a_repeated_export_id_is_read_once(self):
+        root = self.tmp()
+        write_int_export(root / "done")
+        report = validate(root, self.SPEC, export_ids=["done", "done"])
+        self.assertEqual((report["fields"]["g::f"]["rows"], report["parquet_files"]), (1, 1))
 
     def test_only_leftovers_below_the_root_is_an_error_that_counts_them(self):
         root = self.tmp()
@@ -467,6 +481,23 @@ class SpecificationFileTests(TempDirTestCase):
                        "field": "MulticastNotifyHeal.EventInstigator",
                        "checksum": 3087885251, "type": "ObjectNetGuid"}, specs)
         self.assertEqual([s for s in specs if ":" in s["group"]], [])
+
+    def test_a_decode_failure_fails_the_run(self):
+        root, spec = self.fixture()
+        write_rows(root / "a", [row("g", "f", *VALID), row("g", "f", *MALFORMED)])
+        code, out, _ = run_cli(main, root, spec)
+        report = json.loads(out)
+        self.assertEqual((code, report["status"], report["failure_count"]), (1, "fail", 1))
+
+    def test_a_report_that_did_not_compare_typed_values_says_so(self):
+        root, spec = self.fixture()
+        for flags, count in ((("--compare-typed", "--allow-missing"), 0), ((), None)):
+            with self.subTest(flags=flags):
+                code, out, err = run_cli(main, root, spec, *flags)
+                report = json.loads(out)
+                self.assertEqual((code, report["typed_mismatch_count"]), (0, count), err)
+                self.assertEqual([report["provenance"][k] for k in ("compare_typed", "allow_missing")],
+                                 [bool(flags)] * 2)
 
     def test_allow_missing_lists_an_absent_identity_but_fails_when_none_is_observed(self):
         root = self.tmp()

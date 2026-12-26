@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import support  # puts tools/ on sys.path
 
 import compare_combat_report as guard
+from test_to_valplay_bundle import write_export
 
 SHAPE = "Rounds[].Reports[].Interactions[].DamageDealt"
 
@@ -23,24 +24,17 @@ def counters(pairs):
 
 
 class CompareTests(unittest.TestCase):
-    def test_identical_multisets_match(self):
-        both = [(SHAPE, {35: 2, 40: 1})]
-        _rows, ok, _ = guard.compare(counters(both), counters(both), {SHAPE})
-        self.assertTrue(ok)
-
-    def test_a_differing_count_does_not_match(self):
-        _rows, ok, _ = guard.compare(counters([(SHAPE, {35: 2})]),
-                                  counters([(SHAPE, {35: 1})]), {SHAPE})
-        self.assertFalse(ok)
-
-    def test_a_shape_absent_on_both_sides_still_matches(self):
-        _rows, ok, _ = guard.compare(counters([]), counters([]), {SHAPE})
-        self.assertTrue(ok)
-
-    def test_a_shape_present_on_one_side_only_does_not_match(self):
-        _rows, ok, _ = guard.compare(counters([(SHAPE, {35: 1})]), counters([]),
-                                  {SHAPE})
-        self.assertFalse(ok)
+    def test_the_multisets_decide_the_verdict(self):
+        for label, ours, theirs, expected in (
+                ("identical", {35: 2, 40: 1}, {35: 2, 40: 1}, True),
+                ("a differing count", {35: 2}, {35: 1}, False),
+                ("absent on both sides", None, None, True),
+                ("present on one side only", {35: 1}, None, False)):
+            with self.subTest(label):
+                sides = (counters([] if side is None else [(SHAPE, side)])
+                         for side in (ours, theirs))
+                _rows, ok, _ = guard.compare(*sides, {SHAPE})
+                self.assertIs(bool(ok), expected)
 
 
 class VacuousMatchTests(unittest.TestCase):
@@ -65,28 +59,19 @@ class VacuousMatchTests(unittest.TestCase):
 class ExitCodeTests(unittest.TestCase):
     """The verdict must reach the caller as the exit code."""
 
-    def test_matching_data_exits_zero(self):
+    def test_each_outcome_has_its_exit_code(self):
         both = [(SHAPE, {35: 2})]
-        self.assertEqual(guard.main(counters(both), counters(both), {SHAPE}), 0)
-
-    def test_differing_data_exits_nonzero(self):
-        code = guard.main(counters([(SHAPE, {35: 2})]),
-                          counters([(SHAPE, {35: 1})]), {SHAPE})
-        self.assertNotEqual(code, 0)
-
-    def test_comparing_nothing_does_not_exit_zero(self):
-        self.assertNotEqual(guard.main(counters([]), counters([]), {SHAPE}), 0)
-
-    def test_one_shape_missing_from_both_sides_is_not_a_pass(self):
-        """A matching shape must not carry the run past one nobody compared."""
         other = "Rounds[].Reports[].Interactions[].DidKill"
-        both = [(SHAPE, {35: 2})]
-        self.assertEqual(guard.main(counters(both), counters(both), {SHAPE, other}), 2)
-
-    def test_a_disagreement_outranks_a_missing_shape(self):
-        other = "Rounds[].Reports[].Interactions[].DidKill"
-        self.assertEqual(guard.main(counters([(SHAPE, {35: 2})]),
-                                    counters([(SHAPE, {35: 1})]), {SHAPE, other}), 1)
+        for label, ours, theirs, shapes, expected in (
+                ("matching data", both, both, {SHAPE}, 0),
+                ("differing data", both, [(SHAPE, {35: 1})], {SHAPE}, 1),
+                ("nothing compared", [], [], {SHAPE}, 2),
+                # A matching shape must not carry the run past one nobody compared.
+                ("one shape missing from both sides", both, both, {SHAPE, other}, 2),
+                ("a disagreement outranks a missing shape", both, [(SHAPE, {35: 1})],
+                 {SHAPE, other}, 1)):
+            with self.subTest(label):
+                self.assertEqual(guard.main(counters(ours), counters(theirs), shapes), expected)
 
 
 class InputTests(unittest.TestCase):
@@ -104,8 +89,6 @@ class InputTests(unittest.TestCase):
 
 class DeclaredLayoutTests(support.TempDirTestCase):
     def test_shifted_handles_use_the_export_declarations(self):
-        from test_to_valplay_bundle import write_export
-
         group = "/Game/Test.CombatReportComponent_C"
         prefix = "Rounds[0].Reports[0].Interactions[0]."
         fields = [
@@ -137,8 +120,6 @@ class DeclaredLayoutTests(support.TempDirTestCase):
             guard.load_ours(path)
 
     def test_dictionary_columns_match_plain_strings(self):
-        from test_to_valplay_bundle import write_export
-
         group = "/Game/Test.CombatReportComponent_C"
         prefix = "Rounds[0].Reports[0].Interactions[0]."
         fields = [
@@ -165,8 +146,6 @@ class ReferenceInputTests(support.TempDirTestCase):
     VALID = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports":[{"Interactions":[{"DamageDealt":35.0}]}]}]}}'
 
     def damage_export(self):
-        from test_to_valplay_bundle import write_export
-
         return write_export(self.tmp() / "export", [{
             "group_path": "/Game/Test.CombatReportComponent_C",
             "field_name": "Rounds[0].Reports[0].Interactions[0].DamageDealt",
@@ -204,8 +183,6 @@ class ReferenceInputTests(support.TempDirTestCase):
                     self.assertIn("FAILED:", error)
 
     def test_legacy_missing_manifest_and_present_malformed_manifest(self):
-        from test_to_valplay_bundle import write_export
-
         root = write_export(self.tmp() / "export", [])
         manifest = root / "manifest.json"
         manifest.unlink()

@@ -671,7 +671,11 @@ class MainTests(TempDirTestCase):
         self.assertIn("      2  match", out)
         self.assertIn("      0  untestable", out)
         self.assertIn("      0  static-array element (index > 0)", out)
-        self.assertIn(f"      0  {cct.ENUM_CAPABLE}", out)
+        for reason in {spec.unreproduced for spec in cct.CPP_TYPES.values()}:
+            self.assertIn(f"      0  {reason}", out)
+        for step in ("name", "b-prefix", "handle", "alias name", "alias b-prefix", "alias handle",
+                     "scoped", "engine reference", "checksum table"):
+            self.assertRegex(out, rf"(?m)^ +\d+ / 0 / 0  {step}$")
         # the identity partition and the checksum_table.rs partition both
         # print their zero mismatch line
         self.assertEqual(out.count("      0  mismatch"), 2, out)
@@ -974,6 +978,18 @@ class MainTests(TempDirTestCase):
         self.assertEqual((declared, orphans), (3, 2))
         self.assertEqual(unique, [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX)])
 
+    def test_unfinished_corpus_children_are_counted_and_listed(self):
+        write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+        code, out, err = run_main("--corpus", str(self.root))
+        self.assertIn("unfinished (tables without manifest.json): 0", out, err)
+        (self.root / "interrupted").mkdir()
+        (self.root / "interrupted" / "fields.parquet").write_bytes(b"")
+        (self.root / "empty").mkdir()
+        code, out, err = run_main("--corpus", str(self.root))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("unfinished (tables without manifest.json): 1", out)
+        self.assertIn("interrupted", out)
+
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         out_json = self.root / "report.json"
@@ -1100,6 +1116,12 @@ class ExpectedListLoadTests(TempDirTestCase):
     def test_an_item_loads_with_its_type_canonical(self):
         (item,) = self.load([listed(vrfkit_type="FieldType::VectorDouble")])
         self.assertEqual(item.shape, (ROTATION, "249", "Transform:FTransform", "VectorDouble", "FQuat"))
+
+    def test_a_repeated_key_refuses_the_whole_list(self):
+        path = self.tmp() / "expected.json"
+        path.write_text('{"expected": [{}], "expected": []}', encoding="utf-8")
+        with self.assertRaisesRegex(cct.ExpectedListError, "duplicate"):
+            cct.load_expected(path, self.PARENTS)
 
     def test_a_malformed_item_refuses_the_whole_list(self):
         no_reason = listed()

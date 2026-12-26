@@ -142,16 +142,28 @@ LINES = (
     ("Sink tally: {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
      "fields_emitted rpcs_emitted sink_actor_opens sink_actor_closes sink_content_blocks", "P"),
     ("Bunches: {}", "bunches", "PG"),
-    ("Malformed pkts: {}", "malformed_packets", "P"),
+    ("Malformed pkts: {}", "malformed_packets", "PG"),
+    ("Partial bunches: {} attempted / {} errors / {} accepted fragments / {} completed",
+     "partial_bunches partial_errors partial_fragments partial_completed", "G"),
+    ("Bunch header fails: {}", "bunch_header_failures", "G"),
     # `unresolved RPC raw` is preserved whole, legitimately nonzero; the four
     # before it are loss. `?` RPC loss (more preserved than failed) reads as None.
     ("Content failures: {} malformed / {} transform / {} field / {} RPC loss / "
      "{} unresolved RPC raw",
      "malformed_content_blocks transform_failures field_stream_failures rpc_payloads_lost "
      "unresolved_rpc_payloads_preserved", "PG"),
+    ("Content framing fails: {}", "content_block_framing_failures", "G"),
+    ("Unfinished partials: {} ({} bits)", "unfinished_partials unfinished_partial_bits", "G"),
+    ("Channel reopens: {}", "channel_reopens_while_open", "G"),
+    ("Opens w/o spawn: {}", "actor_opens_missing_spawn", "G"),
     ("Failed reopens: {}", "failed_reopens_while_open", "PG"),
     ("Unopened channel: {} bunches / {} bits",
      "bunches_on_unopened_channel unopened_channel_bits", "PG"),
+    ("Resource limits: {} channel / {} partial reassembly",
+     "channel_state_limit_failures partial_resource_limit_failures", "G"),
+    ("RepLayout exports: {}", "rep_layout_export_bunches", "G"),
+    ("GUID mapping: {} package maps / {} exported / {} required",
+     "package_map_exports exported_guids must_be_mapped_guids", "G"),
     ("Skipped bits: {}", "skipped_bits", "P"),
     ("Movement rows: {}", "movement_rows", "PG"),
     ("NetGUID rows: {}", "net_guid_rows", "P"),
@@ -236,6 +248,28 @@ LINES = (
     ("Checkpoint GUID entries: {} rows", "cp_guid_entry_rows_written", "P"),
     ("Checkpoint export groups: {} rows", "cp_export_group_rows_written", "P"),
     ("Checkpoint export fields: {} rows", "cp_export_field_rows_written", "P"),
+    ("Checkpoint net: {} bunches / {} blocks / {} fields / {} RPCs",
+     "cp_bunches cp_content_blocks cp_fields cp_rpcs", "G"),
+    ("Checkpoint partial:{} attempted / {} errors / {} accepted fragments / {} completed",
+     "cp_partial_bunches cp_partial_errors cp_partial_fragments cp_partial_completed", "G"),
+    # `skipped bits` covers a preserved unresolved RPC, legitimately nonzero.
+    ("Checkpoint loss: {} malformed packets / {} bunch headers / {} malformed blocks / "
+     "{} transform / {} field / {} RPC / {} unfinished partials ({} bits) / {} skipped bits",
+     "cp_malformed_packets cp_bunch_header_failures cp_malformed_content_blocks "
+     "cp_transform_failures cp_field_stream_failures cp_rpc_payloads_lost "
+     "cp_unfinished_partials cp_unfinished_partial_bits cp_skipped_bits", "G"),
+    ("Checkpoint framing fails: {}", "cp_content_block_framing_failures", "G"),
+    ("Checkpoint life: {} deleted / {} opens / {} closes / {} live reopens / "
+     "{} opens without spawn",
+     "cp_deleted_blocks cp_actor_opens cp_actor_closes cp_channel_reopens_while_open "
+     "cp_actor_opens_missing_spawn", "G"),
+    ("Checkpoint unopened: {} bunches / {} bits / {} failed reopens",
+     "cp_bunches_on_unopened_channel cp_unopened_channel_bits cp_failed_reopens_while_open", "G"),
+    ("Checkpoint limits: {} channel / {} partial reassembly",
+     "cp_channel_state_limit_failures cp_partial_resource_limit_failures", "G"),
+    ("Checkpoint GUIDs: {} package maps / {} RepLayout exports / {} exported / {} required",
+     "cp_package_map_exports cp_rep_layout_export_bunches cp_exported_guids "
+     "cp_must_be_mapped_guids", "G"),
     ("Overlay: {} decoded / {} errors / {} raw-skip / {} not-in-table / {} unnamed / "
      "{} conflicts / {} effect blobs",
      "cp_overlay_decoded_ok cp_overlay_decode_errors cp_overlay_raw_skip "
@@ -433,7 +467,8 @@ def label(key: str) -> str:
 
 
 def render(line: Line, values: dict[str, int]) -> str:
-    """`line` as summary.rs prints it, with `values` and thousands separators."""
+    """`line` with `values`, thousands separated for people: summary.rs prints
+    no separators, and `read` does not accept them."""
     parts = PLACEHOLDER.split(line.fmt)
     return parts[0] + "".join(f"{values[key]:,}{part}" for key, part in zip(line.keys, parts[1:]))
 
@@ -448,6 +483,11 @@ def tail(text: str, lines: int = 3, width: int = 200) -> str:
 # While Popen is starting, the child may already exist but the caller still
 # has no handle to stop it. Only the launching context defers interruption.
 _launching = ContextVar("launching", default=None)
+
+
+def _stop_signals() -> tuple:
+    others = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
+    return (signal.SIGINT, *others)
 
 
 @contextmanager
@@ -469,12 +509,41 @@ def termination_signals():
             raise error
         pending.append(error)
 
-    signals = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
     previous = {}
     try:
-        for signum in (signal.SIGINT, *signals):
+        for signum in _stop_signals():
             current = signal.getsignal(signum)
             if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
+                previous[signum] = current
+                signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextmanager
+def rearmed_signals():
+    """Let one more signal raise, for a cleanup wait inside `termination_signals`.
+
+    Ignored signals stay ignored, as does every signal after that one.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    raised = False
+
+    def stop(signum, frame):
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for signum in _stop_signals():
+            current = signal.getsignal(signum)
+            if callable(current):
                 previous[signum] = current
                 signal.signal(signum, stop)
         yield

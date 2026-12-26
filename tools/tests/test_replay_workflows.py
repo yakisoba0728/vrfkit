@@ -2,14 +2,17 @@
 import contextlib
 import io
 import json
+import os
 import shutil
+import signal
+import subprocess
 from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, denied_lstat, run_cli
+from support import TempDirTestCase, denied_listing, denied_lstat, run_cli
 from atomic_io import export_inputs, sha256_file
 import export_replays as batch
 import replay_timeline as timeline
@@ -36,9 +39,12 @@ class TimelineTests(TempDirTestCase):
     def test_rejects_source_overwrite(self):
         root = self.tmp()
         source = root / "events.parquet"
-        source.write_bytes(b"unchanged")
-        self.assertEqual(run_cli(timeline.main, "--export", root, "--out", source)[0], 1)
-        self.assertEqual(source.read_bytes(), b"unchanged")
+        pq.write_table(pa.table({"time1": [0], "word0": [1], "word1": [0], "group": ["roundStarted"]}), source)
+        before = source.read_bytes()
+        code, _, err = run_cli(timeline.main, "--export", root, "--out", source)
+        self.assertEqual(code, 1)
+        self.assertIn("output aliases an input", err)
+        self.assertEqual(source.read_bytes(), before)
 
     def test_bad_movement_keeps_the_previous_report(self):
         root = self.tmp()
@@ -56,6 +62,20 @@ class TimelineTests(TempDirTestCase):
                 self.assertIn(reason, err)
                 self.assertEqual(out.read_bytes(), b"previous")
 
+    def test_a_table_name_is_never_written_over_with_json(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"time1": [0], "word0": [1], "word1": [0], "group": ["roundStarted"]}),
+                       root / "events.parquet")
+        derived = root / "combat.parquet"
+        derived.write_bytes(b"derived table")
+        for out in (derived, root / "checkpoint_fields.parquet"):  # existing view, absent input
+            with self.subTest(out=out.name):
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out)
+                self.assertEqual(code, 1)
+                self.assertIn("output aliases an input", err)
+        self.assertEqual(derived.read_bytes(), b"derived table")
+        self.assertFalse((root / "checkpoint_fields.parquet").exists())
+
     def test_missing_input_diagnostic_escapes_paths_on_a_restricted_console(self):
         root = self.tmp()
         code, _, err = run_cli(timeline.main, "--export", root / "\uacb0\uacfc",
@@ -69,6 +89,13 @@ def child_process(waits):
     child.__enter__.return_value = child
     child.wait.side_effect = waits
     return child
+
+
+def report(corpus, files=1, excluded=0, exported=0, unchanged=0, failed=0):
+    """The two summary lines of one export_replays pass."""
+    return (f"corpus scope: {files} .vrf file(s) under {corpus} (top-level only); "
+            f"{excluded} more in subdirectories excluded; 0 linked directories not followed\n"
+            f"exported {exported} / unchanged {unchanged} / failed {failed}\n")
 
 
 class BatchTests(TempDirTestCase):
@@ -94,10 +121,117 @@ class BatchTests(TempDirTestCase):
             path.write_bytes(b"table")
         return 0
 
+    def test_every_pass_states_its_scope_and_counts_zeros_included(self):
+        with mock.patch.object(batch, "run_child", side_effect=self.child):
+            for counts in ({"exported": 1}, {"unchanged": 1}):
+                with self.subTest(counts=counts):
+                    out = run_cli(batch.main, *self.args)
+                    result, = counts
+                    self.assertEqual(out, (0, f"{result} match.vrf\n" + report(self.corpus, **counts), ""))
+
+    def test_one_pass_that_finds_no_replay_fails(self):
+        (self.corpus / "old").mkdir()
+        self.replay.rename(self.corpus / "old" / "match.vrf")
+        self.assertEqual(run_cli(batch.main, *self.args),
+                         (1, report(self.corpus, files=0, excluded=1),
+                          "FAILED: no .vrf file to export in the top-level folder\n"))
+
+    def test_watch_repeats_an_idle_report_only_when_the_scope_changes(self):
+        def on_sleep(n):
+            if n == 5:
+                (self.corpus / "old").mkdir()
+                (self.corpus / "old" / "older.vrf").write_bytes(b"old")
+            if n == 8:
+                raise KeyboardInterrupt
+
+        code, out, err, _, _ = self.watch(on_sleep)
+        self.assertEqual((code, err), (130, ""))
+        self.assertEqual(out, report(self.corpus) + "exported match.vrf\n" + report(self.corpus, exported=1)
+                         + report(self.corpus, excluded=1))
+
+    def test_a_transient_scan_error_does_not_end_the_watch(self):
+        hashes, seen = batch.sha256_file, []
+
+        def flaky(path):
+            if path == self.exe:
+                seen.append(path)
+                if len(seen) == 2:
+                    raise PermissionError("binary is being rebuilt")
+            return hashes(path)
+
+        def on_sleep(n):
+            if n == 3:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(batch, "sha256_file", side_effect=flaky):
+            code, out, err, _, run = self.watch(on_sleep)
+        self.assertEqual((code, run.call_count, err), (130, 1, "FAILED: binary is being rebuilt\n"))
+        self.assertIn("exported match.vrf\n", out)
+
+    def test_a_termination_signal_cancels_the_running_export(self):
+        signum = signal.SIGBREAK if os.name == "nt" else signal.SIGTERM
+        previous, cancelled = signal.getsignal(signum), []
+        child = child_process(None)
+
+        def wait(timeout=None):
+            command = popen.call_args.args[0]
+            marker = Path(command[command.index("--cancel-file") + 1])
+            if child.wait.call_count == 1:
+                self.assertNotEqual(signal.getsignal(signum), signal.SIG_DFL,
+                                    "the signal would kill the batch and orphan its export")
+                signal.raise_signal(signum)
+            cancelled.append(marker.exists())
+            return 1
+
+        child.wait.side_effect = wait
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child) as popen, \
+                self.assertRaises(SystemExit) as raised:
+            run_cli(batch.main, *self.args)
+        self.assertEqual((raised.exception.code, cancelled), (128 + signum, [True]))
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(signal.getsignal(signum), previous)
+
+    def test_a_second_signal_kills_the_running_export_and_a_third_changes_nothing(self):
+        other = signal.SIGBREAK if os.name == "nt" else signal.SIGTERM
+        for first, second in ((signal.SIGINT, signal.SIGINT), (other, other), (other, signal.SIGINT)):
+            before = [signal.getsignal(signum) for signum in (signal.SIGINT, other)]
+            signals, killed = [first, second], []
+            child = child_process(None)
+
+            def wait(timeout=None):
+                signal.raise_signal(signals.pop(0))
+                return 1  # Only reached if the signal was ignored.
+
+            def kill(process, **_):
+                signal.raise_signal(second)
+                killed.append(process)
+
+            child.wait.side_effect = wait
+            with (self.subTest(first=first, second=second),
+                  mock.patch.object(batch.subprocess, "Popen", return_value=child),
+                  mock.patch.object(batch, "kill_tree", side_effect=kill)):
+                try:
+                    code = run_cli(batch.main, *self.args)[0]
+                except SystemExit as exc:
+                    code = exc.code
+                self.assertEqual((code, killed, signals), (128 + first, [child], []))
+                self.assertEqual([signal.getsignal(s) for s in (signal.SIGINT, other)], before)
+
+    def test_an_unreadable_subdirectory_costs_the_counts_not_the_export(self):
+        (self.corpus / "old").mkdir()
+        with (denied_listing(self.corpus / "old"),
+              mock.patch.object(batch, "run_child", side_effect=self.child)):
+            code, out, err = run_cli(batch.main, *self.args)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "exported match.vrf\n" + report(self.corpus, excluded="?", exported=1)
+                         .replace("; 0 linked", "; ? linked"))
+
     def test_scan_or_setup_failure_stops_before_export(self):
-        for operation in ("find_replays", "sha256_file"):
-            with (self.subTest(operation=operation), mock.patch.object(batch, "run_child") as child,
-                  mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible"))):
+        for operation in ("listing", "sha256_file"):
+            failure = (denied_listing(self.corpus) if operation == "listing" else
+                       mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible")))
+            with (self.subTest(operation=operation), failure,
+                  mock.patch.object(batch, "run_child") as child):
                 code, out, err = run_cli(batch.main, *self.args)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("FAILED", err)
@@ -125,7 +259,8 @@ class BatchTests(TempDirTestCase):
         self.replay = self.replay.rename(self.corpus / "match-\uacb0\uacfc.vrf")
         with mock.patch.object(batch, "export_one", return_value="exported"):
             code, out, err = run_cli(batch.main, *self.args, encoding="cp1252")
-        self.assertEqual((code, out, err), (0, "exported match-\\uacb0\\uacfc.vrf\n", ""))
+        self.assertEqual((code, out, err),
+                         (0, "exported match-\\uacb0\\uacfc.vrf\n" + report(self.corpus, exported=1), ""))
 
     def test_interrupted_or_changed_input_never_publishes(self):
         def change(command, cancel):
@@ -178,7 +313,8 @@ class BatchTests(TempDirTestCase):
         # Poll 1: first sight. 2: unchanged since 1 -> export. 3: already done.
         # 4: changed since 3 -> wait. 5: unchanged since 4 -> export.
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(out.splitlines(), ["exported match.vrf", "exported match.vrf"])
+        export = "exported match.vrf\n" + report(self.corpus, exported=1)
+        self.assertEqual(out, report(self.corpus) + export + export)
         self.assertEqual(err, "")
         self.assertEqual(len(list(self.out.iterdir())), 2)
 
@@ -189,7 +325,7 @@ class BatchTests(TempDirTestCase):
                 raise KeyboardInterrupt
 
         code, out, _, _, run = self.watch(on_sleep)
-        self.assertEqual((code, run.call_count, out), (130, 0, ""))
+        self.assertEqual((code, run.call_count, out), (130, 0, report(self.corpus)))
 
     def test_a_failed_export_is_reported_and_the_watch_goes_on(self):
         calls = []
@@ -207,7 +343,8 @@ class BatchTests(TempDirTestCase):
         code, out, err, _, _ = self.watch(on_sleep, child=failing)
         self.assertEqual(code, 130)
         self.assertEqual(err.count("FAILED match.vrf: export failed"), 1)
-        self.assertEqual(out.splitlines(), ["exported match.vrf"])
+        self.assertEqual(out, report(self.corpus) + report(self.corpus, failed=1)
+                         + "exported match.vrf\n" + report(self.corpus, exported=1))
         self.assertEqual(len(calls), 2)
 
     def test_watch_cancellation_with_a_failed_marker_stops_instead_of_polling(self):
@@ -216,7 +353,7 @@ class BatchTests(TempDirTestCase):
                 mock.patch.object(batch.Path, "touch", side_effect=OSError("disk full")), \
                 mock.patch.object(batch.time, "sleep", side_effect=[None, AssertionError("still polling")]) as sleep:
             code, out, err = run_cli(batch.main, *self.args, "--watch", "5")
-        self.assertEqual((code, out), (130, ""))
+        self.assertEqual((code, out), (130, report(self.corpus)))
         sleep.assert_called_once_with(5)
         self.assertIn("disk full", err)
         child.terminate.assert_called_once_with()
@@ -240,7 +377,7 @@ class BatchTests(TempDirTestCase):
     def test_without_watch_one_pass_reports_a_failure_in_the_exit_code(self):
         with mock.patch.object(batch, "run_child", return_value=1):
             code, out, err = run_cli(batch.main, *self.args)
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual((code, out), (1, report(self.corpus, failed=1)))
         self.assertIn("FAILED match.vrf: export failed", err)
         self.assertEqual(list(self.out.iterdir()), [])
 
@@ -354,7 +491,7 @@ class ExportOneTests(TempDirTestCase):
             code, out, err = run_cli(batch.main, "--corpus", corpus,
                                      "--exe", self.exe, "--out", self.out)
         run.assert_called_once()
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual((code, out), (1, report(corpus, failed=1)))
         self.assertIn("FAILED match.vrf:", err)
         self.assertIn("Permission denied", err)
         self.assertNotIn("Traceback", err)
@@ -397,11 +534,33 @@ class RunChildTests(TempDirTestCase):
         with mock.patch.object(batch.subprocess, "Popen", return_value=child) as popen:
             self.assertEqual(batch.run_child(["vrfkit", "export"], self.tmp() / "cancel"), 7)
         options = popen.call_args.kwargs
-        if batch.os.name == "nt":
+        if os.name == "nt":
             self.assertEqual(options, {"creationflags": batch.subprocess.CREATE_NEW_PROCESS_GROUP})
         else:
             self.assertEqual(options, {"start_new_session": True})
         self.assertEqual(popen.call_args.args, (["vrfkit", "export"],))
+
+    def test_the_wait_is_polled_so_windows_can_interrupt_it(self):
+        child = child_process([subprocess.TimeoutExpired("vrfkit", 1)] * 2 + [7])
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child):
+            self.assertEqual(batch.run_child(["vrfkit"], self.tmp() / "cancel"), 7)
+        self.assertEqual(child.wait.call_count, 3)
+        self.assertTrue(all(call.kwargs.get("timeout", 0) > 0 for call in child.wait.call_args_list))
+
+    def test_a_child_that_will_not_stop_is_killed_before_the_interrupt_leaves(self):
+        running = subprocess.TimeoutExpired("vrfkit", 1)
+        for case, waits in (("grace expires", [KeyboardInterrupt, running]),
+                            ("second Ctrl+C", [KeyboardInterrupt, KeyboardInterrupt])):
+            cancel, child = self.tmp() / "cancel", child_process(waits)
+            killed = []
+            with self.subTest(case=case), \
+                    mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(batch, "CANCEL_GRACE_SECONDS", 0, create=True), \
+                    mock.patch.object(batch, "kill_tree", create=True, side_effect=lambda process, **_:
+                                      killed.append((process is child, cancel.exists()))), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                batch.run_child(["vrfkit"], cancel)
+            self.assertEqual(killed, [(True, True)], case)
 
     def test_an_interrupt_touches_the_cancel_marker_waits_and_reraises(self):
         cancel = self.tmp() / "cancel"

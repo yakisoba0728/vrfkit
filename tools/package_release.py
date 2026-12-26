@@ -96,7 +96,7 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
     require_workspace_version(tag, repository)
     archive = directory / archive_name(tag)
     expected = f"{sha256_file(archive)}  {archive.name}\n"
-    if archive.with_suffix(".zip.sha256").read_text(encoding="ascii") != expected:
+    if archive.with_suffix(".zip.sha256").read_bytes() != expected.encode("ascii"):
         raise ValueError("ZIP checksum or checksum filename does not match")
     with zipfile.ZipFile(archive) as bundle:
         names = bundle.namelist()

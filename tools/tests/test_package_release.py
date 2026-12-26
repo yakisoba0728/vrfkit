@@ -158,7 +158,14 @@ class ReleasePackageTests(TempDirTestCase):
 
     def recompute_checksum(self, archive):
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
+        archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii", newline="\n")
+
+    def test_a_checksum_file_sha256sum_would_refuse_is_refused(self):
+        archive = self.create()
+        sidecar = archive.with_suffix(".zip.sha256")
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"\n", b"\r\n"))
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.verify(self.TAG, self.COMMIT)
 
     def test_round_trip_verifies_provenance_and_required_files(self):
         archive = self.create()

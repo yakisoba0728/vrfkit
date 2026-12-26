@@ -203,7 +203,8 @@ across replays (`VRFKIT_JOBS`), not within one.
 Code: `crates/vrfkit/src/sink/intern.rs` and the name columns of `FieldRecord`
 in `crates/vrf-export/src/record.rs`.
 
-The reference replay emits 1,296,660 field rows but names only **475**
+When this was measured the reference replay emitted 1,296,660 field rows but
+named only **475**
 distinct group paths and 4,557 distinct field names. With `String` columns a
 row cost up to three heap allocations; interning makes it a refcount and lets
 buffered rows share one copy. The Parquet bytes do not change.
@@ -239,7 +240,7 @@ schema stamp; see [the 0.8.2 pass](#tier-1-hot-path-pass-and-rejected-experiment
 Code: `crates/vrfkit/src/sink/rpc.rs`.
 
 Walking ClassNetCache RPC payloads into one row per named parameter produces
-580,027 of the reference replay's 1,296,660 field rows (rows under a
+580,027 of the 1,296,660 field rows measured above (rows under a
 `_ClassNetCache` group with a function-qualified `Function.Param` name).
 
 ### Per-handle name and overlay memo
@@ -403,7 +404,8 @@ and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
 - **Bit reader and packet/movement hot paths** (`crates/vrf-bitio/src/lib.rs`,
   `crates/vrf-net/src/packet.rs`, `crates/vrf-movement/src/moves.rs`): 64-bit
   register fast path for `read_int_packed` when >=40 bits remain (keeping the
-  byte loop near EOF for exact `Eof { requested: 8 }` semantics), shifted
+  byte loop near EOF for exact `Eof { requested: 8 }` semantics; #108 replaced
+  both with one masked word read), shifted
   last-word load in `load_u64_padded`, `#[inline]` on `copy_bits_to`,
   `#[inline(always)]` on `parse_single_move` and `read_quantized_vector`, and
   in-place `parse_bunch_header` fill into the caller's header.
@@ -749,7 +751,8 @@ in all 145 pairs across five workloads. These were bundle, timeline and
 JSONL for fields, movement and checkpoint net GUIDs. Per-command median
 RSS fell by 24.0% to 27.6%. Paired CPU changes ranged from -1.0% to
 +1.6%. The tools leave the allocator to the caller. Wheels and platforms
-can differ. The PyArrow 15 environment used for compatibility tests
+can differ, and so can the host: [a later measurement](#python-tooling-follow-up)
+found a CPU cost of 9% to 12%. The PyArrow 15 environment used for compatibility tests
 already selected jemalloc.
 
 Allow space for temporary files when using the streaming extractors.
@@ -798,3 +801,72 @@ to retired user instructions in `validate` and 0.090% in serial
 checkpoint export. These differences isolate the two features within
 one build. The comparison with PR 104's parent includes other code
 changes. The shipping CLI has no such switches.
+
+## Whole-codebase passes (#107-#109)
+
+These figures come from the pull requests and were not measured again here.
+Each compares a pull request with its own base, so they do not add up.
+
+**#107, recovered readers.** No CPU, time or memory comparison was recorded.
+The output check covered all 1,073 replays: 13,527 of 13,949 checkpoint-export
+Parquet files were byte-identical to `266b6a77`, and the other 422 differed only
+in the `value_str` of newly typed movement rows (25,383 main, 132 checkpoint).
+
+**#108, Rust.** `0185fb11` -> `8f4d9c51` on the 13.01 reference replay, one CPU,
+medians of 11 alternating pairs.
+
+| Workload | Wall | CPU | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `validate` | -9.19% | -8.96% | -1.54% |
+| `export` | -6.58% | -5.40% | -0.75% |
+| `export --checkpoints` | -5.39% | -5.35% | -0.14% |
+| `export --checkpoints --low-resource` | -2.73% | -2.74% | -2.31% |
+| Movement wire records | -5.11% | -5.12% | -2.70% |
+| Diagnostics with payloads | -11.81% | -11.81% | -6.83% |
+
+Across the 1,073 replays, 40,774 Parquet files, 4,292 normalized manifests and
+665,260 counter values matched the base in six modes.
+
+**#109, Python.** Against `0185fb11`. The host, replay set and run order were not
+recorded, so use these to rank the tools rather than to predict a run.
+
+| Set | CPU | Wall | Peak RSS |
+| --- | ---: | ---: | ---: |
+| 15 workflows, 180 pairs | -20.4% | -12.1% | -25.6% |
+| 5 checks over many exports | -50.4% | -70.5% | -70.5% |
+
+The largest CPU drops were one `check_entry_survival` workload (-91.9%),
+`extract_blinds` (-48.3%), `extract_ability_resources` (-45.4%) and
+`extract_lives` (-36.6%). All 755 output pairs matched.
+
+## Python tooling follow-up
+
+Measured on the 13.01 reference replay's export (Python 3.13, one shared
+24-core Linux host). Outputs were compared by SHA-256.
+
+**The Arrow system pool is a trade, not a default.** `export_jsonl.py` on
+`fields`, two runs of each setting on each of three pinned cores:
+
+| Setting | CPU seconds | Peak RSS MiB |
+| --- | ---: | ---: |
+| mimalloc (this wheel's default) | 5.83-6.02 | 145-147 |
+| mimalloc, `MIMALLOC_PURGE_DELAY=0` | 6.87-6.99 | 120 |
+| The same with `MIMALLOC_ARENA_EAGER_COMMIT=0` | 7.07-7.22 | 101 |
+| `ARROW_DEFAULT_MEMORY_POOL=system` | 6.51-6.60 | 101 |
+
+Instructions differ by 0.6% and output bytes do not. Eight further pairs on one
+core gave the system pool +2.2% to +14.1% CPU. Unpinned runs on the same host
+had shown -7% to 0%, so compare allocators only on a pinned core.
+
+**Rejected in `export_jsonl.py`**, each with identical output:
+
+| Experiment | Result |
+| --- | --- |
+| Fold the JSON key text into the value tokens | CPU +8% to +12% |
+| 1,024-row or 512-row blocks | CPU +12% to +32% |
+| No float dictionary | CPU +30% (4% of the values are distinct) |
+| Check for non-finite values only on failure | instructions -3.1% on `movement`, +0.2% on `fields` |
+
+**Counting non-finite values in the bundle.** A text scan of each written block
+added 1.4% instructions. Encoding with `allow_nan=False` and counting only when
+that raises adds none that can be measured.

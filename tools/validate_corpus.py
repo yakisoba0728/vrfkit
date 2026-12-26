@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import corpus_scan
@@ -101,7 +102,33 @@ def oracle_entry(exe: Path, replay: Path, *, include_tail=False) -> dict:
     entry = {"branch": matches["branch"][1], "rate": matches["rate"][1]}
     for key in COUNTERS:
         entry[key] = int(matches[key][1]) if matches[key] else None
+    if entry["blocks"] == 0:
+        why = "the oracle reported 0 content blocks, so nothing was validated"
+        return {"error": f"{why}: {sc.tail(out, 3, 160)}" if include_tail else why}
     return entry
+
+
+def add_corpus_args(ap: argparse.ArgumentParser) -> None:
+    """The flags check_decode_errors_corpus.py shares with this tool."""
+    ap.add_argument("--recursive", action="store_true",
+                    help="also walk subdirectories of <corpus> -- see "
+                         "corpus_scan.py for why this is opt-in")
+    ap.add_argument("--redact-identifiers", action="store_true",
+                    help="replace corpus paths and replay filenames in output "
+                         "with private, run-local labels")
+
+
+def select_replays(scan: corpus_scan.CorpusScan, limit: int | None, redact: bool) -> list[Path]:
+    """The first `limit` discovered replays (None: all). An empty result is
+    reported here; the caller exits 2."""
+    files = scan.files
+    if limit is not None:
+        files = files[:limit]
+        print(f"limited to the first {len(files)} of {len(scan.files)} discovered")
+    if not files:
+        where = "<private corpus>" if redact else str(scan.scanned_root)
+        console(f"no .vrf under {where}", file=sys.stderr)
+    return files
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -110,12 +137,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("corpus", type=Path)
     ap.add_argument("limit", type=int, nargs="?", default=None,
                     help="only validate the first N discovered replays")
-    ap.add_argument("--recursive", action="store_true",
-                    help="also walk subdirectories of <corpus> -- see "
-                         "corpus_scan.py for why this is opt-in")
-    ap.add_argument("--redact-identifiers", action="store_true",
-                    help="replace corpus paths and replay filenames in output "
-                         "with private, run-local labels")
+    add_corpus_args(ap)
     args = ap.parse_args(argv[1:])
     if args.limit is not None and args.limit < 0:
         ap.error("limit must be non-negative")
@@ -130,74 +152,64 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def main(argv: list[str]) -> int:
-    args = parse_args(argv)
-    exe, root, jobs = args.exe, args.corpus, args.jobs
+@dataclass
+class Sweep:
+    """What the oracle said over a corpus; missing counters are counted, never summed as 0."""
+    ok: int = 0
+    failures: list = field(default_factory=list)          # (label, why)
+    branches: collections.Counter = field(default_factory=collections.Counter)
+    rates: list = field(default_factory=list)             # (rate, label)
+    skipping: list = field(default_factory=list)          # (bits, malformed or "?", rate, label)
+    totals: collections.Counter = field(default_factory=collections.Counter)
+    missing: collections.Counter = field(default_factory=collections.Counter)
 
-    scan = corpus_scan.discover_for_cli(root, args.recursive, args.redact_identifiers)
-    if scan is None:
-        return 1
-    console(corpus_scan.scope_line(scan, args.redact_identifiers))
-    files = scan.files
-    if args.limit is not None:
-        files = files[: args.limit]
-        print(f"limited to the first {len(files)} of {len(scan.files)} discovered")
-    if not files:
-        where = "<private corpus>" if args.redact_identifiers else str(root)
-        raise SystemExit(f"no .vrf under {where}")
+    def add(self, label: str, entry: dict, redact: bool) -> None:
+        if "error" in entry:
+            self.failures.append((label, corpus_scan.diagnostic(entry["error"], redact)))
+            return
+        self.ok += 1
+        self.branches[entry["branch"]] += 1
+        rate = float(entry["rate"])
+        self.rates.append((rate, label))
+        for key in COUNTERS:
+            if entry[key] is not None:
+                self.totals[key] += entry[key]
+            else:
+                self.missing[key] += 1
+        if entry["skipped"]:
+            malformed = entry["malformed"]
+            self.skipping.append((entry["skipped"], "?" if malformed is None else malformed, rate, label))
 
-    executable = "<vrfkit>" if args.redact_identifiers else str(exe)
-    console(f"\nvalidating {len(files)} replays with {executable} ({jobs} workers)\n")
-    ok = 0
-    failures: list[tuple[str, str]] = []
-    branches: collections.Counter[str] = collections.Counter()
-    rates: list[tuple[float, str]] = []
-    skipping: list[tuple[int, object, float, str]] = []
-    totals = collections.Counter()
-    missing: collections.Counter[str] = collections.Counter()
-    started = time.time()
 
+def _sweep(exe: Path, files: list[Path], jobs: int, redact: bool) -> Sweep:
+    sweep = Sweep()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         results = pool.map(lambda f: oracle_entry(exe, f, include_tail=True), files)
         for i, (f, entry) in enumerate(zip(files, results, strict=True), 1):
-            label = corpus_scan.replay_label(f, i, args.redact_identifiers)
-            if "error" in entry:
-                failures.append((label, corpus_scan.diagnostic(
-                    entry["error"], args.redact_identifiers)))
-                continue
-            ok += 1
-            branches[entry["branch"]] += 1
-            rate = float(entry["rate"])
-            rates.append((rate, label))
-            for key in ("blocks", "malformed", "skipped", "fields", "rpcs"):
-                if entry[key] is not None:
-                    totals[key] += entry[key]
-                else:
-                    missing[key] += 1  # Fail the run instead of silently summing zero.
-            if entry["skipped"]:
-                malformed = entry["malformed"]
-                skipping.append((entry["skipped"], "?" if malformed is None else malformed, rate, label))
+            sweep.add(corpus_scan.replay_label(f, i, redact), entry, redact)
             if i % 25 == 0 or i == len(files):
-                print(f"  [{i}/{len(files)}] ok={ok} failed={len(failures)}")
+                print(f"  [{i}/{len(files)}] ok={sweep.ok} failed={len(sweep.failures)}")
+    return sweep
 
-    elapsed = time.time() - started
-    print(f"\nelapsed {elapsed:.1f}s ({elapsed / max(len(files), 1):.2f}s per replay)")
-    print(f"succeeded: {ok}/{len(files)}")
-    print(f"failed   : {len(failures)}")
-    for name, why in failures[:15]:
+
+def _print_summary(sweep: Sweep, count: int, elapsed: float) -> None:
+    print(f"\nelapsed {elapsed:.1f}s ({elapsed / max(count, 1):.2f}s per replay)")
+    print(f"succeeded: {sweep.ok}/{count}")
+    print(f"failed   : {len(sweep.failures)}")
+    for name, why in sweep.failures[:15]:
         console(f"    {name}: {why}")
 
-    if missing:
+    if sweep.missing:
         print("\nWARNING: counters the oracle did not print (NOT counted as 0):")
-        for key, count in missing.most_common():
-            print(f"  {key}: absent on {count} replay(s)")
+        for key, absent in sweep.missing.most_common():
+            print(f"  {key}: absent on {absent} replay(s)")
 
     print("\nbranches seen:")
-    for b, c in branches.most_common():
+    for b, c in sweep.branches.most_common():
         console(f"  {c:>4}  {b}")
 
-    if rates:
-        rates.sort()
+    if sweep.rates:
+        rates = sorted(sweep.rates)
         print("\noracle pass rate:")
         console(f"  min    {rates[0][0]:.6f}%  ({rates[0][1]})")
         print(f"  median {rates[len(rates) // 2][0]:.6f}%")
@@ -209,19 +221,36 @@ def main(argv: list[str]) -> int:
 
     print("\ncorpus totals:")
     for key in COUNTERS:
-        print(f"  {key:<10} {totals[key]:>14,}")
-    print(f"\nreplays that skip bits: {len(skipping)}")
-    for skipped, malformed, rate, label in sorted(skipping, key=lambda item: -item[0]):
+        print(f"  {key:<10} {sweep.totals[key]:>14,}")
+    print(f"\nreplays that skip bits: {len(sweep.skipping)}")
+    for skipped, malformed, rate, label in sorted(sweep.skipping, key=lambda item: -item[0]):
         console(f"  {skipped:>12,} bits  malformed={malformed}  rate={rate:.6f}%  {label}")
 
-    found = problems(failures, missing)
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 1
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
+    files = select_replays(scan, args.limit, args.redact_identifiers)
+    if not files:
+        return 2
+
+    executable = "<vrfkit>" if args.redact_identifiers else str(args.exe)
+    console(f"\nvalidating {len(files)} replays with {executable} ({args.jobs} workers)\n")
+    started = time.time()
+    sweep = _sweep(args.exe, files, args.jobs, args.redact_identifiers)
+    _print_summary(sweep, len(files), time.time() - started)
+
+    found = problems(sweep.failures, sweep.missing)
     if found:
         print(f"\nFAILED: {len(found)} problem(s) across {len(files)} replays",
               file=sys.stderr)
         for line in found[:20]:
             console(f"    {line}", file=sys.stderr)
         return 1
-    print(f"\nOK: {ok}/{len(files)} replays validated, every counter printed on "
+    print(f"\nOK: {sweep.ok}/{len(files)} replays validated, every counter printed on "
           f"every one. Pass rates are reported above, not gated -- "
           f"check_corpus_baseline.py pins them per replay.")
     return 0

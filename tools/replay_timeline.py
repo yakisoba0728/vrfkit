@@ -19,7 +19,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import JsonRows, atomic_write_json, console, export_inputs, refuse_input_path
+from atomic_io import (JsonRows, atomic_write_json, console, export_inputs, protected_tables,
+                       refuse_input_path)
 from wire_bits import (column_records, movement_key, read_parquet, require_projection, rows_at,
                        selected_batches, text_mask)
 
@@ -43,6 +44,18 @@ def _bookmarks(export):
     return list(rows_at(events, pc.indices_nonzero(mask), 0))
 
 
+def _reject_nonfinite(hits, indices):
+    """Name the first selected physical row, and its first column, that is not finite."""
+    if not any(pa.types.is_dictionary(c.type) or (pa.types.is_floating(c.type) and
+               (c.type.bit_width == 16 or pc.all(pc.is_finite(c)).as_py() is False))
+               for c in hits.columns):
+        return
+    for index, row in zip(indices.to_numpy().tolist(), column_records(hits), strict=True):
+        for name, value in row.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"movement row {index} has nonfinite {name}")
+
+
 def _samples(export, start, end, pawn):
     def selected(batch):
         same = pc.equal(batch["character_net_guid"], pawn)
@@ -61,15 +74,7 @@ def _samples(export, start, end, pawn):
             if "packet_id" in hits.column_names:
                 movement_key(hits, "packet_id")
             indices = pc.add(positions, pa.scalar(base, type=positions.type))
-            # Check selected values before sorting. Fall back to row order to
-            # identify the first bad physical row and its first bad column.
-            if any(pa.types.is_dictionary(c.type) or (pa.types.is_floating(c.type) and
-                   (c.type.bit_width == 16 or pc.all(pc.is_finite(c)).as_py() is False))
-                   for c in hits.columns):
-                for index, row in zip(indices.to_numpy().tolist(), column_records(hits), strict=True):
-                    for name, value in row.items():
-                        if isinstance(value, float) and not math.isfinite(value):
-                            raise ValueError(f"movement row {index} has nonfinite {name}")
+            _reject_nonfinite(hits, indices)  # before sorting, while rows are in file order
             yield pa.RecordBatch.from_arrays([*hits.columns, indices], names=[*hits.column_names, "source_index"])
 
 
@@ -167,7 +172,9 @@ def main(argv=None):
     parser.add_argument("--effects", action="store_true")
     args = parser.parse_args(argv)
     try:
-        refuse_input_path(args.out, [Path(__file__), *export_inputs(args.export)])
+        # export_inputs covers tables this export lacks; protected_tables the derived ones.
+        refuse_input_path(args.out, [Path(__file__), *export_inputs(args.export),
+                                     *protected_tables(args.export)])
         result = _build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects, stream=True)
         atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:

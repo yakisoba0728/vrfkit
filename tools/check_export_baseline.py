@@ -12,7 +12,7 @@ tables too, under `--checkpoints`), checked three ways:
      (`MANIFEST_CHECKS`) must agree with it, and under `--checkpoints` every
      checkpoint GUID path must match the main stream's own declaration
      (`checkpoint_guid_crosscheck`).
-  3. BASELINE: every counter and each file's rows, bytes and SHA-256 against
+  3. BASELINE: every `P` counter of `summary_counters.LINES` and each file's rows, bytes and SHA-256 against
      a pinned JSON -- the data moving while the summary faithfully reports
      it. Bytes moving with every counter equal means the values moved, or
      the parquet crate did (Cargo.lock pins it).
@@ -553,6 +553,10 @@ def main() -> int:
                                               args.baseline)
     if refusal:
         console(refusal, file=sys.stderr)
+        return 2
+    if args.update and args.replay and stored.get("replay") not in (None, "", args.replay.name):
+        console(f"FAILED: {args.baseline.name} pins {stored['replay']}; --update would store "
+                f"{args.replay.name}'s figures under that name. Use a new --baseline.", file=sys.stderr)
         return 2
     replay = sc.baseline_input(args.replay, stored.get("replay", ""))
     if replay is None or not path_exists(replay):

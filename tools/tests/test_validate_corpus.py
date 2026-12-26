@@ -5,6 +5,7 @@ import contextlib
 import os
 import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from support import CONSOLE_CASES, TempDirTestCase, run_cli
@@ -169,7 +170,7 @@ if "badexit" in name:
     raise SystemExit(3)
 
 print("Branch: ++Ares-Core+release-13.01")
-print("Total content blocks: 100")
+print("Total content blocks: " + ("0" if "zeroblocks" in name else "100"))
 if "missingmalformed" not in name:
     print("Malformed framing:  0.5" if "junkmalformed" in name else "Malformed framing:  0")
 print("Skipped bits:  " + {"a": "12", "b": "3671"}.get(name.partition("skips")[0], "0"))
@@ -271,9 +272,17 @@ class MainWiringTests(TempDirTestCase):
                 self.assertNotIn(escaped, out)
 
     def test_an_empty_corpus_is_a_controlled_failure_not_a_silent_pass(self):
-        with self.assertRaises(SystemExit) as caught:
-            guard.main(["validate_corpus.py", sys.executable, str(self.corpus)])
-        self.assertIn("no .vrf under", str(caught.exception))
+        code, output = self.run_main()
+        self.assertEqual(code, 2, output)
+        self.assertIn("no .vrf under", output)
+
+    def test_a_replay_with_no_content_block_is_not_validated(self):
+        self.make_replay("zeroblocks.vrf")
+        entry = guard.oracle_entry(Path(sys.executable), self.corpus / "zeroblocks.vrf")
+        self.assertIn("0 content blocks", entry.get("error", ""))
+        code, output = self.run_main()
+        self.assertEqual(code, 1, output)
+        self.assertIn("0 content blocks", output)
 
     def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
         for redact in (False, True):

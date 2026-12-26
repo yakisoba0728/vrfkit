@@ -126,6 +126,21 @@ class AnalyzeExportTests(TempDirTestCase):
         self.assertEqual(recurrence.rows_by_build, Counter({"13.04": 2}))
         self.assertTrue(recurrence.payload_varied)
 
+    def test_rpc_rows_of_an_unresolved_group_are_not_properties(self):
+        """An unresolved ClassNetCache block keeps its leaf's bare group name."""
+        rows = [row(packet=1, group="Leaf", handle=2**32 - 1, bits=8, raw=b"\x01",
+                    name="__vrfkit_unresolved_class_net_cache_payload__"),
+                row(packet=2, group="Leaf", handle=7, bits=8, raw=b"\x02", name="_cnc_h7"),
+                row(packet=3, group="Leaf", handle=1, bits=8, raw=b"\x03", name="Real"),
+                row(packet=4, group="Leaf", handle=2, bits=8, raw=b"\x04", name=None)]
+        root = self.tmp()
+        self._write_export(root, rows)
+        inventory = raw_inventory.Inventory()
+        build = raw_inventory.analyze_export(root, inventory, 1)
+        self.assertEqual((inventory.field_rows[build], inventory.property_rows[build],
+                          inventory.named_raw_only_rows[build], inventory.unnamed_raw_rows[build]),
+                         (4, 2, 1, 1))
+
     def test_dictionary_columns_and_multiple_batches_keep_nulls_and_totals(self):
         group, rpc = "/private/group", "/private/Rpc_ClassNetCache"
         rows = [
@@ -511,6 +526,42 @@ class SubprocessTimeoutTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("TimeoutExpired", error.getvalue())
         self.assertNotIn("private-name", error.getvalue())
+
+
+class MainTests(TempDirTestCase):
+    def run_main(self, raw, exported="13.04", *flags):
+        """main() over one replay, with vrfkit's inspect and export replaced."""
+        root = self.tmp()
+        script, corpus = root / "vrfkit.exe", root / "corpus"
+        script.write_bytes(b"")
+        corpus.mkdir()
+        (corpus / "a.vrf").write_bytes(b"x")
+
+        def vrfkit(cmd, **_kwargs):
+            if cmd[1] == "export":
+                out = Path(cmd[cmd.index("--out") + 1])
+                out.mkdir()
+                (out / "manifest.json").write_text(json.dumps(
+                    {"replay_build": f"++Ares-Core+release-{exported}"}), encoding="utf-8")
+                write_rows(out / "fields.parquet", [
+                    row(packet=1, group="/G", handle=1, name=None, bits=8, raw=raw)], SCHEMA)
+            return subprocess.CompletedProcess(cmd, 0, stdout="Branch: release-13.04", stderr="")
+
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=vrfkit):
+            return run_cli(raw_inventory.main, script, corpus, "--format", "json")
+
+    def test_the_exit_code_is_the_payload_integrity_verdict(self):
+        for raw, expected in ((b"\x05", 0), (b"\x05\x06", 1), (None, 1)):
+            with self.subTest(raw=raw):
+                code, out, err = self.run_main(raw)
+                self.assertEqual(code, expected, err)
+                self.assertIn(f'"passed": {str(not expected).lower()}', out)
+                self.assertIn(f'"payload_preservation_violations": {expected}', out)
+
+    def test_a_build_that_changed_between_inspect_and_export_fails(self):
+        code, out, err = self.run_main(b"\x05", exported="13.05")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("RuntimeError", err)
 
 
 class CorpusDiscoveryTests(TempDirTestCase):

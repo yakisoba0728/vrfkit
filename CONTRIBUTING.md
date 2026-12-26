@@ -170,7 +170,8 @@ refuses a mismatch when creating and verifying the package, and
 `python tools/package_release.py version` prints the version to tag. Untagged CI
 runs package as `v<version>+ci.<commit-sha>`, so the check runs on every PR. The
 release job runs only after all checks succeed for that exact tagged commit, and
-only it receives `contents: write`.
+only it receives `contents: write`. It refuses a commit that is not an ancestor
+of `origin/main`, so after a squash merge tag the merged commit, not the branch's.
 
 Version numbers follow the CLI, which is what a release ships. A release bumps
 the patch version unless it breaks how `vrfkit` is invoked or what it writes;
@@ -204,14 +205,16 @@ workflow manually on its branch and inspect the `windows-release` and
 The corpus guards read their inputs from environment variables rather than
 hardcoded paths, so nothing in the tree points at one person's disk. The
 sweep above needs only `VRFKIT_INTEROP_DIR`, a private scratch root; the
-corpus variables are needed for §6 and nothing else.
+corpus variables are needed only for the regression guards in
+[docs/USAGE.md](docs/USAGE.md#regression-guards----after-non-trivial-changes).
 
 | Variable | What it points at | Read by |
 |---|---|---|
-| `VRFKIT_CORPUS_DIR` | Directory of `.vrf` replays; a bare filename in a baseline resolves against it | `check_export_baseline.py`, `check_corpus_baseline.py`, `check_metrics_baseline.py` |
+| `VRFKIT_CORPUS_DIR` | Directory of `.vrf` replays; a bare filename in a baseline resolves against it | `check_export_baseline.py`, `check_corpus_baseline.py`, `check_metrics_baseline.py`, `crates/vrf-container/tests/corpus.rs` |
 | `VRFKIT_INTEROP_DIR` | Private scratch root: the `write_interop_files` test writes `<root>/interop`, which `python_interop.py` reads (it also takes that directory as its argument). Unset, the Rust test falls back to the target directory and the script refuses to guess | `crates/vrf-export/tests/roundtrip.rs`, `crates/vrf-export/tests/python_interop.py` |
 | `VRFKIT_VALPLAY_DIR` | valplay checkout root | `check_metrics_baseline.py`, `validate_metrics_corpus.py` |
-| `VRFKIT_JOBS` | Worker count for the corpus sweeps; default is cores - 2, capped at 16 | `validate_corpus.py` |
+| `VRFKIT_JOBS` | Worker count for the corpus sweeps; default is cores - 2, capped at 16 | `validate_corpus.py`, `check_docs.py` |
+| `VRFKIT_CARGO_TOOLCHAIN` | Toolchain selector for the suite `check_docs.py` runs; default `+1.86.0`, empty means the default toolchain | `check_docs.py` |
 | `VRFKIT_REQUIRE_CORPUS` | Set (to a non-empty value for the Python tools) to turn "corpus absent, skipping" into a failure | `crates/vrf-container/tests/corpus.rs`, `check_export_baseline.py`, `check_corpus_baseline.py`, `bench_export.py` |
 
 `compare_combat_report.py` and `compare_rpc_params.py` take `--reference` and
@@ -253,8 +256,9 @@ These corrupt downstream consumers silently — no test fails when they break.
 - **No skip path.** Every walkable field emits `raw_bits` even when its type is
   unknown or decoding fails. Typed `value_*` columns are an *additive* overlay;
   a decode failure leaves them null with the raw bits intact.
-- **No silent success.** A block whose group cannot be resolved fails loudly
-  (counted in `validate`'s `RPC payload lost` line), never guessed.
+- **No silent success.** A block whose group cannot be resolved is never guessed:
+  it is kept whole as one raw row and counted in `validate`'s
+  `RPC unresolved/raw` line. `RPC payload lost` counts what was not kept.
 - **Byte-identical output.** Exported Parquet is reproducible run to run. If you
   change row buffering, batch sizes, or iteration order, verify the output is
   byte-identical (the baselines pin this).

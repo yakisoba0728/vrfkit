@@ -13,7 +13,7 @@ from support import run_cli
 class BuildVerificationDocsTests(unittest.TestCase):
     # The shape of crates/vrf-transform/src/lib.rs's registry block.
     REGISTRY = 'transforms! {\n    V1106 V11_06 "11.06" 0x3325_e3bd  0x3d: add 8, sbox;\n}\n'
-    REPORT = {"executable_changed": False, "builds": {
+    REPORT = {"executable_changed": False, "build_errors": [], "failures": [], "builds": {
         "++Ares-Core+release-11.06": {"passed": 2, "failed": 1, "replays": 3,
                                       "checkpoint_evidence": "observed",
                                       "counts": {"checkpoint_content_blocks": 5,
@@ -38,6 +38,8 @@ class BuildVerificationDocsTests(unittest.TestCase):
     def test_verification_methods_cannot_diverge(self):
         self.assertTrue(self.check(readme=self.README.replace(guard.BUILD_METHOD, "golden vectors")))
         self.assertTrue(self.check(usage=self.USAGE.replace("(1 builds)", "(8 builds)")))
+        self.assertIn("no `Payload transform (N builds)` count",
+                      " ".join(self.check(usage=self.USAGE.replace("(1 builds)", "(1 build)"))))
 
     def test_missing_or_duplicate_build_is_detected(self):
         self.assertTrue(self.check(readme=""))
@@ -50,7 +52,8 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report = deepcopy(self.REPORT)
         del report["executable_changed"]
         self.assertTrue(self.check(report=report))
-        self.assertEqual(self.check(report={"executable_changed": False, "builds": []}),
+        self.assertEqual(self.check(report={"executable_changed": False, "build_errors": [], "failures": [],
+                                            "builds": []}),
                          ["build audit expected an object for builds",
                           "build audit does not cover exactly the supported registry"])
         self.assertEqual(self.check(report=[]), ["build audit report is malformed"])
@@ -89,6 +92,13 @@ class BuildVerificationDocsTests(unittest.TestCase):
                 report[key] = value
                 self.assertEqual(self.check(report=report), expected)
 
+    def test_a_missing_failure_list_cannot_pass(self):
+        for key in ("build_errors", "failures"):
+            with self.subTest(missing=key):
+                report = deepcopy(self.REPORT)
+                del report[key]
+                self.assertEqual(self.check(report=report), [f"build audit {key} must be a list"])
+
     def test_a_one_cell_supported_build_row_is_reported_not_an_index_error(self):
         problems = self.check(readme="| 11.06 |")
         self.assertTrue(problems)
@@ -104,7 +114,7 @@ class BuildVerificationDocsTests(unittest.TestCase):
         )
         for row, reason in cases:
             with self.subTest(row=row):
-                report = {"executable_changed": False,
+                report = {"executable_changed": False, "build_errors": [], "failures": [],
                           "builds": {"++Ares-Core+release-11.06": row}}
                 self.assertEqual(self.check(report=report), [f"build audit 11.06: {reason}"])
 

@@ -18,7 +18,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, console
 
 TABLE_RS = Path(__file__).parent.parent / "crates" / "vrf-decode" / "src" / "table.rs"
 
@@ -166,7 +166,7 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #:
 #: DELIBERATELY NOT ADDED -- each failed the bar and keeps its raw bits:
 #: * BaseTeamState Wins, Points, InitialRole, TeamRole, TeamPlayerStates,
-#:   TeamComponent, TeamExclusiveTeamInfo: no source for a type.
+#:   TeamComponent: no source for a type.
 #: * AbilityCastsThisRound as a scalar: 16 to 6712 bits, a struct array (its
 #:   members are typed below).
 #: * Comp_AbilityFuelSystem FuelFull/FuelEmpty: 0-bit payloads.
@@ -174,8 +174,7 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #:   and FiniteSpeedMovementComponent.RequestedIgnoreActors: variable-width arrays.
 #: * ZoomMultiplierComponent CooldownOption/TransitionState: 2 bits, where
 #:   width cannot tell an enum from a SerializedInt.
-#: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01; NumCollisions:
-#:   i32 values only 0/1, indistinguishable from a widened Bool.
+#: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01.
 ADDITIONS = pins([
     # Both declared CombatReport handles: all 84,867 payloads consume exactly
     # as packed NetGUIDs and resolve to icon paths; no other group is admitted.
@@ -675,13 +674,16 @@ def targets(entries: dict, group: str, field: str) -> list[tuple[str, str]]:
 
 
 def apply(entries: dict) -> tuple[dict, list[str]]:
-    """`(entries with every pin set, problems)`: a glob that matches nothing,
-    or one entry pinned two ways."""
+    """`(entries with every pin set, problems)`: a glob that matches nothing
+    but exact pins' keys, or one entry pinned two ways."""
     fixed, pinned, problems = dict(entries), {}, []
-    for group, field, ftype in EXPECTED + WEAPON_PINS:
+    pins = EXPECTED + WEAPON_PINS
+    exact = {(group, field) for group, field, _ in pins if "*" not in group}
+    # Exact pins first: a glob must also be checked against the keys they add.
+    for group, field, ftype in sorted(pins, key=lambda pin: "*" in pin[0]):
         keys = targets(fixed, group, field)
-        if not keys:
-            problems.append(f"{field} in {group}: the pin matches no entry")
+        if "*" in group and exact.issuperset(keys):
+            problems.append(f"{field} in {group}: the pin matches no entry of its own")
         for key in keys:
             if pinned.setdefault(key, ftype) != ftype:
                 problems.append(f"{key}: pinned as {pinned[key]} and as {ftype}")
@@ -708,13 +710,13 @@ def main(argv: list[str] | None = None) -> int:
     fixed, problems = apply(entries)
     content = render_table(table, fixed)
     for line in problems:
-        print(f"FAILED: {line}", file=sys.stderr)
+        console(f"FAILED: {line}", file=sys.stderr)
     if check and content != on_disk:
         diff = list(difflib.unified_diff(on_disk.splitlines(), content.splitlines(),
                                          "table.rs", "applied", n=0, lineterm=""))
-        print(f"FAILED: applying the pins changes {TABLE_RS}; run without --check:\n"
-              + "\n".join(diff[:60]) + (f"\n... {len(diff) - 60} more" if len(diff) > 60 else ""),
-              file=sys.stderr)
+        console(f"FAILED: applying the pins changes {TABLE_RS}; run without --check:\n"
+                + "\n".join(diff[:60]) + (f"\n... {len(diff) - 60} more" if len(diff) > 60 else ""),
+                file=sys.stderr)
         return 1
     if problems:
         return 1
@@ -723,9 +725,9 @@ def main(argv: list[str] | None = None) -> int:
     changed = sum(entries.get(key) != ftype for key, ftype in fixed.items())
     kinds = Counter(ftype if ftype in ("FieldType::Raw", "FieldType::Skip") else "typed"
                     for ftype in fixed.values())
-    print(f"{'verified' if check else 'applied'}: all {expectation_count(content)} pins hold "
-          f"in {TABLE_RS}, {changed} entries changed; {len(fixed)} entries: {kinds['typed']} "
-          f"typed, {kinds['FieldType::Skip']} Skip, {kinds['FieldType::Raw']} Raw")
+    console(f"{'verified' if check else 'applied'}: all {expectation_count(content)} pins hold "
+            f"in {TABLE_RS}, {changed} entries changed; {len(fixed)} entries: {kinds['typed']} "
+            f"typed, {kinds['FieldType::Skip']} Skip, {kinds['FieldType::Raw']} Raw")
     return 0
 
 

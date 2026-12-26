@@ -68,6 +68,17 @@ PAIR_RE = re.compile(
 #: Field names that mark a ClassNetCache block rather than a RepLayout property.
 CNC_MARKERS = ("_cnc_h", "__vrfkit_unresolved_class_net_cache_payload__")
 
+
+def is_cnc_row(field_names):
+    """The mask of `CNC_MARKERS` rows; a null name is not one."""
+    import pyarrow.compute as pc
+
+    mask = pc.match_substring(field_names, CNC_MARKERS[0])
+    for marker in CNC_MARKERS[1:]:
+        mask = pc.or_(mask, pc.match_substring(field_names, marker))
+    return pc.fill_null(mask, False)
+
+
 #: A ClassNetCache pair routes its leaf's blocks to the target path plus this.
 CNC_GROUP_SUFFIX = "_ClassNetCache"
 
@@ -185,12 +196,6 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     import pyarrow.parquet as pq
     from wire_bits import require_projection, require_text_columns, text_mask
 
-    def is_cnc(field_names):
-        mask = pc.match_substring(field_names, CNC_MARKERS[0])
-        for marker in CNC_MARKERS[1:]:
-            mask = pc.or_(mask, pc.match_substring(field_names, marker))
-        return pc.fill_null(mask, False)
-
     out, cnc_bare = {}, {}
     with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
         columns = ["group_path", "field_name"]
@@ -199,7 +204,7 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
         for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
             grouped = pa.table({
                 "group": batch.column("group_path"),
-                "cnc": text_mask(batch, "field_name", is_cnc),
+                "cnc": text_mask(batch, "field_name", is_cnc_row),
             }).group_by("group", use_threads=False).aggregate([([], "count_all"), ("cnc", "sum")])
             for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
                                              grouped["count_all"].to_pylist(),

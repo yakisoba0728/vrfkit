@@ -83,8 +83,8 @@ FACTS = [
      ["FRotator", "FVector"], None,
      "MulticastAddSmokeScreenPoint.249 / MulticastAddAnchor.249 (raw)"),
     # The effect-placement RPCs' `249` is a different property: a top-level
-    # FRotator, typed RotationShort by name (no checksum-table entry).
-    (2526428638, [("Rotation", "FRotator")], ["FQuat", "FVector"], None,
+    # FRotator.
+    (2526428638, [("Rotation", "FRotator")], ["FQuat", "FVector"], "FieldType::RotationShort",
      "ClientPlayOneShotEffectAtLocation / ReplayPlay*AtLocation / ReplayRecord*.249"),
     (598402184, [("Location", "FVector")], ["FVector_NetQuantize"], "FieldType::VectorDouble",
      "the effect-placement RPCs' 248"),
@@ -108,7 +108,7 @@ FACTS = [
      ["APlayerMatchStatsComponent*", "UActorComponent*"], "FieldType::ObjectNetGuid",
      "BombPlayerState.PlayerMatchStatsComponent"),
     (1496955607, [("UniqueId", "FUniqueNetIdRepl")],
-     ["FString", "FUniqueNetId"], None,
+     ["FString", "FUniqueNetId"], "FieldType::UniqueNetIdRepl",
      "BombPlayerState.UniqueId"),
 ]
 
@@ -261,6 +261,8 @@ FIELD_TYPE_OF = {
     # X/Y/Z only, W implied.
     "FQuat": "FieldType::VectorDouble",
     "FVector": "FieldType::VectorDouble",
+    "FRotator": "FieldType::RotationShort",
+    "FUniqueNetIdRepl": "FieldType::UniqueNetIdRepl",
     "UAresAttributeSet*": "FieldType::ObjectNetGuid",
     "UAFKDetectionComponent*": "FieldType::ObjectNetGuid",
     "UPlayerScoreComponent*": "FieldType::ObjectNetGuid",
@@ -303,9 +305,9 @@ class FactTests(unittest.TestCase):
         committed = ect.load_committed()
         for checksum, chain, _rivals, table_type, where in FACTS:
             with self.subTest(where=where):
-                if table_type is None:
-                    continue
-                self.assertEqual(FIELD_TYPE_OF[chain[-1][1]], table_type)
+                if table_type is not None:
+                    self.assertEqual(field_type_of(chain[-1][1]), table_type)
+                # None: the table must hold no entry, which would go unchecked here.
                 self.assertEqual(committed.get(checksum), table_type)
 
 

@@ -115,6 +115,15 @@ class MovementProvenanceComparisonTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertEqual(report["value_comparison"]["mismatch_counts"]["vel_y_bits"], 1)
 
+    def test_a_negative_zero_integer_token_keeps_its_sign(self):
+        """The C# export spells -0.0 as `-0`, which `int` would read as +0.0."""
+        self.write()
+        text = self.reference.read_text(encoding="utf-8")
+        self.assertIn('"y": -0.0', text)
+        self.reference.write_text(text.replace('"y": -0.0', '"y": -0'), encoding="utf-8")
+        report = self.compare()
+        self.assertEqual(report["status"], "pass", report["value_comparison"])
+
     def test_duplicate_reference_identity_is_ambiguous_even_when_values_equal(self):
         self.write(reference=[reference_move(), reference_move()])
         report = self.compare()

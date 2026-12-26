@@ -8,6 +8,7 @@ from unittest.mock import patch
 import json
 import subprocess
 import tempfile
+import time
 from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 
@@ -778,7 +779,7 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(list(work.iterdir()), [keep])
         self.assertFalse(self.output.exists())
 
-    def progress_run(self, count, *, fail_at=None, jobs=1):
+    def progress_run(self, count, *, fail_at=None, fail_write=None, jobs=1):
         for number in range(count - 1):  # setUp already wrote a.vrf
             (self.corpus / f"r{number:03d}.vrf").write_bytes(f"sample-{number}".encode())
         calls = []
@@ -787,6 +788,8 @@ class AuditCommandTests(TempDirTestCase):
         def write(path, text):
             if path.name == "progress.json":
                 calls.append(sum(b["replays"] for b in json.loads(text).values()))
+                if len(calls) == fail_write:
+                    raise OSError("disk full")
             real_write(path, text)
 
         def inspect(entry, *args):
@@ -821,6 +824,46 @@ class AuditCommandTests(TempDirTestCase):
         code, writes, final = self.progress_run(6, fail_at=3)
         self.assertIsNone(code)
         self.assertEqual((writes, final), ([1, 3], 3))
+
+    def test_a_failed_last_progress_write_is_retried(self):
+        # The 26th replay is both the last one and a throttled rewrite.
+        with redirect_stderr(StringIO()) as errors:
+            code, writes, final = self.progress_run(26, fail_write=2)
+        self.assertEqual((code, writes, final), (0, [1, 26, 26], 26))
+        self.assertEqual(errors.getvalue().count("cannot write progress.json"), 1)
+
+    def test_a_progress_write_failure_is_a_warning_and_the_report_is_written(self):
+        real_write = audit.atomic_write_text
+
+        def write(path, text):
+            if path.name == "progress.json":
+                raise OSError("disk full")
+            real_write(path, text)
+
+        errors = StringIO()
+        with patch.object(audit, "atomic_write_text", side_effect=write), redirect_stderr(errors):
+            code, _ = self.run_command()
+        self.assertEqual(code, 0, errors.getvalue())
+        self.assertIn("warning: cannot write progress.json: OSError", errors.getvalue())
+        self.assertEqual(json.loads(self.output.read_bytes())["failures"], [])
+
+    def test_an_interrupted_sweep_cancels_the_queued_replays(self):
+        for number in range(5):
+            (self.corpus / f"r{number}.vrf").write_bytes(f"sample-{number}".encode())
+        calls = []
+
+        def inspect(entry, *args):
+            calls.append(entry[0])
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            time.sleep(0.2)
+            return {"sha256": entry[0], "branch": "b", "failures": [], "counts": {}}
+
+        with patch.object(audit, "audit_one", side_effect=inspect), \
+                patch.object(audit, "as_completed", side_effect=iter), \
+                self.assertRaises(KeyboardInterrupt):
+            audit.main(self.args + ["--jobs", "1"])
+        self.assertLessEqual(len(calls), 2)
 
     def test_progress_throttle_decisions(self):
         now = [0.0]

@@ -112,8 +112,8 @@ does. An unobserved route is off, not verified.
 ## What's new after 0.9.0
 
 Re-export to pick up the rows below; none changes a CLI argument or an existing
-column's meaning. Every item was checked on all 1,068 corpus replays (29 builds)
-with zero decode errors, zero array errors, truncations and residual bits, zero
+column's meaning. Unless a subsection says otherwise, every item was checked
+on all 1,068 corpus replays of the time (29 builds) with zero decode errors, zero array errors, truncations and residual bits, zero
 array-leaf errors, and an independent Python reader of the raw bits agreeing
 with every emitted value. A candidate that failed any of those on any build was
 narrowed or dropped; the dropped ones are listed under each heading.
@@ -205,7 +205,9 @@ Use `tools/check_spawn_rotations.py <export-root> --compare-typed`.
 
 **Paprika.** The projectiles begin attached. A force proxy can open at
 the origin. `tools/check_paprika_movement.py <export-root> --checkpoints --compare-typed`
-checks other actors' coordinates and reports missing evidence separately.
+checks other actors' coordinates and reports missing evidence separately. It
+fails on an anchor that no whole-unit fit explains; 5 of 314 anchors in 83
+replays matched none, and all 5 lie between the last two moving samples.
 With a root covering all three classes, add `--require-all`.
 
 * On 88 Pull and 153 Flash launches the first motion, clear attachment
@@ -294,8 +296,8 @@ emits its additive children before the retained raw parent.
 `tools/extract_checksum_types.py` was regenerated against all 1,073 manifests
 with the checksums of scoped identities excluded, so a scoped type never
 becomes reachable by checksum alone (the scoped invariant test enforces this).
-That added 154 checksum mappings from existing table donors and 96 more in
-Round 2; the one conflicting `ReplicatedMovement` checksum was excluded;
+That added 154 checksum mappings from existing table donors, and #105 added 96
+more; the one conflicting `ReplicatedMovement` checksum was excluded;
 `checksum_table.rs` now holds 716 mappings. The scoped evidence file keeps 258
 scoped identities including seven additional movement classes (the eight `bInPersistentData` identities and the nine
 `AttachComponent`/`CosmeticRandomSeed` identities moved to the global checksum
@@ -371,7 +373,8 @@ this form only. Do not publish the returned string.
 Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
 a counts-only comparison. Check the separate 328-bit `Subject` on the
 same actor and class within the same stream and checkpoint index, then
-check the manifest's player entry. All 10,673 main and 199,834 checkpoint
+check the manifest's player entry. A listed player without a verified main
+ID fails the check. All 10,673 main and 199,834 checkpoint
 IDs matched the separate Rust and Python readings and passed their
 identity checks. This includes two main and 32 snapshot observations
 of `BaseObserverPlayerState` on 13.04. The checker also compares the
@@ -828,9 +831,7 @@ A debuff shows up as a continuous effect played **on the affected player's own
 actor**, not on the caster's. `EffectManagerComponent`'s
 `MulticastPlayContinuousEffect` carries an `EffectContainer` NetGUID that
 resolves through `net_guids.parquet` to a named effect, and
-`MulticastStopContinuousEffect` closes it by `EffectID`. On the reference replay
-every one of the 55 nearsight applications has a matching stop, so start, end
-and victim are all recovered.
+`MulticastStopContinuousEffect` closes it by `EffectID`.
 
 On the reference replay every one of the 55 nearsight applications has a
 matching stop, so start, end and victim are all recovered, and an AoE applies
@@ -1251,14 +1252,14 @@ an interval owned through an earlier pawn.
 
 A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
-runs only on the builds `MeasuredArrayRoutes::for_branch`
-(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are sixteen routes:
-eleven structured ones, of which all eleven run on 13.01--13.06, 13.10, 13.11
-and china-13.11, ten on 13.08 (no projectile path) and 13.09, and a measured
-subset on 11.06--13.00 (`FocusProjectiles` on all builds that carry a character
-PC; `ActorListActors` on all but 12.10, 12.11 and 13.00); the three property
-arrays of [0.9.0](#structured-array-routes); and the two
-[`SoundTheAlarm` / `EffectLocations`](#whats-new-after-090) routes
+runs only on the builds `ArrayRoutePlan::for_branch`
+(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are 18 measured routes.
+All 18 run on 13.01--13.06, 13.09--13.11 and china-13.11, 17 on 13.08 (no
+projectile path) and a subset on 11.06--13.00. The three property arrays of
+[0.9.0](#structured-array-routes), the
+[`SoundTheAlarm` / `EffectLocations`](#whats-new-after-090) routes and the
+[`AttachChildren` / `AttachmentDataAssets`](#round-2-data-typing) routes have
+their own tables
 ([route table](LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
 
 | Array | Members | Column | Meaning |
@@ -1275,7 +1276,7 @@ arrays of [0.9.0](#structured-array-routes); and the two
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
-| `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; admitted builds [above](#whats-new-in-this-branch)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires both declarations: parent/member handles 45/46 (12.04+) or 47/48 (11.06-12.03), name `FocusProjectiles`, checksums 957945936 and 831657485; a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+| `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; admitted builds [above](#whats-new-in-this-branch)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires both declarations: parent/member handles 45/46 (12.04+) or 47/48 (11.06-12.03), name `FocusProjectiles`, checksums 957945936 and 831657485; a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. One trailing zero byte on an empty delta is spared and counted. References are not resolved to paths and imply no gameplay credit. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
 | `ActorListTransitionContext.Actors` (admitted builds [above](#whats-new-in-this-branch)) | `Actors` | `value_i64` | IntPacked `AActor*` NetGUID; declarations at 0/1 (11.06) or 1/2 (11.07+), checksums 898531397 and 4246115841; one trailing zero byte on an empty delta is spared and counted (`actor_list_actors_empty_trailers`) |
 | `PlayspaceComponent.AuthPlayspaces` (all 29 builds) | `AuthPlayspaces` | `value_i64` | IntPacked playspace NetGUID; declarations at 2/3, checksums 3019321445 and 2423962200; empty-delta trailers spared and counted (`playspace_auth_playspaces_empty_trailers`) |
 
@@ -1291,24 +1292,6 @@ structured walk increments the leaf decode error counter
 counts as an array error. `TransitionContext`
 (`EquippableStateMachineComponent`) is a packed NetGUID in `value_i64` too, and
 all its checkpoint observations are 0.
-
-### `FocusProjectiles` route in brief
-
-- Every character PC group (and `Pawn_Gumshoe_E_PossessableCamera_C`), admitted
-  on every build that carries the array (all but 12.10, 12.11 and 13.00); the
-  parent/member declarations must be 45/46 (12.04+) or 47/48 (11.06-12.03) with
-  checksums 957945936 and 831657485, or the parent stays raw and
-  `focus_projectiles_declaration_refusals` moves.
-- Grammar: a capacity, then changed indices each carrying one IntPacked NetGUID
-  member at encoded handle 47 (or 49 on the old layout); every element and the
-  array end on an explicit zero terminator, and one empty-delta zero byte is
-  spared (counted).
-- Output: additive `value_i64` children before the retained raw parent, counted
-  in `route_children_focus_projectiles`; references are not resolved to paths
-  and imply no gameplay credit.
-- Full-corpus measurement: 505,194 parents, 190,919 children, 2,365 trailers,
-  zero failures ([What's new in this branch](#whats-new-in-this-branch));
-  historical evidence is [the route](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 ### TrackedRewards: Rewards is derived, not typed
 
@@ -1584,8 +1567,8 @@ identity in both field tables, only the remapped groups' rows change (all
 named), every other file is byte-identical, and `check_component_remaps.py`
 reads the new pairs `ok` or `absent` where it read the parent's exports
 `broken`. The newly named rows without an overlay type (`CursorWorldLocation`,
-`RelativeLocation`, `TargetID`, the stealth flags, a section's `Life`) stay
-untyped until they are seen to decode.
+`RelativeLocation`, `TargetID`) stay untyped until they are seen to decode;
+`bStealthIsActive` and a section's `Life` have been typed since.
 
 Not added, and why:
 
@@ -1634,7 +1617,7 @@ handle. `bAlive` is 1 bit on every row and is typed `Bool` through the checksum
 table (every damage-section class declares that checksum).
 `LastKnownDamageOwner` is a packed NetGUID that consumes its window exactly --
 0, or the `DamageHandlerComponent` whose outer is the armour item's
-`Instigator` -- and stays named but untyped. `Life` is now typed `Float`
+`Instigator` -- and is typed `ObjectNetGuid`. `Life` is now typed `Float`
 through its checksum 962760191 (224,044 rows on five groups and 26 builds,
 finite 0.0..99999.0). The leaf's ClassNetCache rows stay bare by design.
 

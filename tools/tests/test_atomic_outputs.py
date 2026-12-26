@@ -7,6 +7,7 @@ import io
 import json
 import os
 import runpy
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -199,6 +200,47 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual((backup.read_bytes(), second.read_bytes()), (b"old", b"other"))
         self.assertIn(str(backup), errors.getvalue())
 
+    def test_pair_interrupted_while_rolling_back_keeps_the_backup(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if Path(dst) == second:
+                raise OSError("busy")
+            replace(src, dst)
+
+        with (mock.patch.object(os, "replace", side_effect=fail_second),
+              mock.patch.object(atomic_io, "_roll_back", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        backup, = root.glob("*.previous")
+        self.assertEqual((first.read_bytes(), backup.read_bytes()), (b"new", b"old"))
+
+    def test_a_pair_rewrite_keeps_each_targets_permissions(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        for modes in ((0o600, 0o600), (0o600, None), (0o664, 0o640)):
+            expected = []
+            for path, mode in zip((first, second), modes):
+                path.unlink(missing_ok=True)
+                path.write_bytes(b"old")
+                if mode is not None:
+                    path.chmod(mode)
+                expected.append(permissions(path))
+                if mode is None:
+                    path.unlink()  # A new file gets the umask's bits.
+            with self.subTest(modes=modes):
+                with atomic_io.staged_pair(first, second) as (left, right):
+                    left.write_bytes(b"new")
+                    atomic_io.atomic_write_text(right, "new")
+                self.assertEqual([permissions(first), permissions(second)], expected)
+
     def test_remove_tree_denied_stat_keeps_the_tree(self):
         root = self.tmp()
         victim = root / "victim"
@@ -342,6 +384,36 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual(output.read_bytes(), b"new")
         self.assertEqual(list(root.iterdir()), [output])
 
+    def test_new_outputs_get_the_umask_permissions_of_an_ordinary_file_or_directory(self):
+        self.addCleanup(os.umask, os.umask(0o027))
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        (root / "file").write_bytes(b"")
+        (root / "directory").mkdir()
+        atomic_io.atomic_write_text(root / "new", "x")
+        atomic_io.staged_output(source, root / "report", (), lambda _: {}, prefix=".test-")
+        self.assertEqual(
+            [permissions(root / name) for name in ("new", "report/receipt.json", "report")],
+            [permissions(root / name) for name in ("file", "file", "directory")])
+
+    def test_a_rewrite_keeps_the_targets_permissions_from_the_first_byte(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        out = self.tmp() / "out"
+        for mode in (0o600, 0o664):
+            out.write_bytes(b"old")
+            out.chmod(mode)
+            expected, staged = permissions(out), []
+
+            def write(handle):
+                staged.append(stat.S_IMODE(os.fstat(handle.fileno()).st_mode))
+                handle.write(b"new")
+
+            with self.subTest(mode=oct(mode)):
+                atomic_io.atomic_write_file(out, write)
+                self.assertEqual((permissions(out), staged, out.read_bytes()),
+                                 (expected, [expected], b"new"))
+
     def test_a_failed_unlink_does_not_hide_a_write_or_replace_error(self):
         for step in ("write", "replace"):
             root = self.tmp()
@@ -409,6 +481,29 @@ class AtomicOutputTests(TempDirTestCase):
         with mock.patch.object(atomic_io.os, "replace", side_effect=OSError("simulated")):
             self.assertEqual(run(out), 1)
         self.assertEqual(out.read_text(encoding="utf-8"), self.OLD)
+
+    def test_a_case_only_alias_of_an_input_is_refused(self):
+        """A case-insensitive file system gives one file both spellings."""
+        root = self.tmp()
+        source, alias = root / "fields.parquet", root / "Fields.PARQUET"
+        source.write_bytes(b"input")
+        try:
+            os.link(source, alias)
+        except FileExistsError:
+            pass  # already case-insensitive
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+            alias.write_bytes(b"input")
+            self.enterContext(mock.patch.object(os.path, "samefile", return_value=True))
+        with self.assertRaisesRegex(ValueError, "aliases an input"):
+            atomic_io.refuse_input_path(alias, [source])
+        # The same name elsewhere is not an alias, hard link or not.
+        (root / "copy").mkdir()
+        with linked_output(source, root / "copy" / "fields.parquet"):
+            atomic_io.refuse_input_path(root / "copy" / "fields.parquet", [source])
+            atomic_io.atomic_write_text(root / "copy" / "fields.parquet", "new")
+        self.assertEqual(source.read_bytes(), b"input")
 
     def test_benchmark_baseline_update_preserves_previous_file(self):
         root = self.tmp()
@@ -694,6 +789,10 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("output aliases an input or implementation file", err)
         self.assertEqual(source.read_bytes(), before)
+
+
+def permissions(path):
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 def pa_schema():

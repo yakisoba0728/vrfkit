@@ -322,7 +322,9 @@ def compare(cs, rust, rpcs=None):
 def print_records(label, differing):
     total = sum(differing.values())
     print(f"{label}: {total}")
-    for (key, values), n in sorted(differing.items(), key=repr)[:SHOW_RECORDS]:
+    # A frozenset's own repr follows the hash seed.
+    shown = sorted(differing.items(), key=lambda item: (repr(item[0][0]), repr(sorted(item[0][1]))))
+    for (key, values), n in shown[:SHOW_RECORDS]:
         packet, actor, obj, channel, func = key
         print(f"  packet {packet} actor {actor} object {obj} channel {channel} "
               f"{func} {dict(sorted(values))}" + (f" x{n}" if n > 1 else ""))
@@ -330,33 +332,30 @@ def print_records(label, differing):
         print(f"  ... {len(differing) - SHOW_RECORDS} more")
 
 
-def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
-         replay_sha256=None, expected=EXPECTED_DIFFERENCES):
-    """Exit 0 only if every parameter and record matches and nothing is stale;
-    exit 2 when a parameter carried nothing on either side, since it was not
-    compared (every one is present in the reference replay). `cs_records` /
-    `rust_records` and `replay_sha256` stand in for the files, for tests.
-    """
-    if cs_records is None or rust_records is None:
-        reference, parquet = parse_args(
-            argv, __doc__, DEFAULT_REFERENCE,
-            "rpc_received lines; the export's manifest.json must be beside it")
-        if missing_input(reference if cs_records is None else None,
-                         parquet if rust_records is None else None):
-            return 2
-        console(f"C# source: {reference}")
-        console(f"Rust source: {parquet}")
-        replay_sha256, source = reference_replay_sha256(reference)
-        try:
-            cs_records = load_cs_records(reference) if cs_records is None else cs_records
-            rust_records = load_rust_records(parquet) if rust_records is None else rust_records
-        except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
-            console(f"FAILED: {exc}", file=sys.stderr)
-            return 2
-    else:
-        source = "given by the caller" if replay_sha256 else "not given"
+def _load_inputs(argv, cs_records, rust_records):
+    """(C# records, vrfkit records, replay SHA-256, its source), reading what the
+    caller did not give, or an exit code."""
+    reference, parquet = parse_args(
+        argv, __doc__, DEFAULT_REFERENCE,
+        "rpc_received lines; the export's manifest.json must be beside it")
+    if missing_input(reference if cs_records is None else None,
+                     parquet if rust_records is None else None):
+        return 2
+    console(f"C# source: {reference}")
+    console(f"Rust source: {parquet}")
+    replay_sha256, source = reference_replay_sha256(reference)
+    try:
+        cs_records = load_cs_records(reference) if cs_records is None else cs_records
+        rust_records = load_rust_records(parquet) if rust_records is None else rust_records
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
+    return cs_records, rust_records, replay_sha256, source
 
-    console(f"Replay: {replay_sha256 or 'UNKNOWN'} ({source})")
+
+def _report_expected(cs_records, rust_records, replay_sha256, expected):
+    """Apply and print the expected differences: (vrfkit records kept, applied, stale,
+    unchecked)."""
     if replay_sha256 is None:
         # Neither applicable nor checkable: which replay these records come
         # from is exactly what an entry is keyed on.
@@ -377,6 +376,39 @@ def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
     for entry, why in stale:
         print(f"  STALE    {entry.describe()}: {why}")
     print()
+    return rust_kept, applied, stale, unchecked
+
+
+def _print_samples(cs: dict, rust: dict, rpcs: dict):
+    print()
+    print("=== Sample values (first 5 per function) ===")
+    for func_name, params in rpcs.items():
+        pname0, _vtype0 = params[0]
+        key = (func_name, pname0)
+        cs_sample = list(cs.get(key, collections.Counter()).most_common(5))
+        rust_sample = list(rust.get(key, collections.Counter()).most_common(5))
+        print(f"\n{func_name}.{pname0}:")
+        print(f"  C#:   {cs_sample}")
+        print(f"  Rust: {rust_sample}")
+
+
+def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
+         replay_sha256=None, expected=EXPECTED_DIFFERENCES):
+    """Exit 0 only if every parameter and record matches and nothing is stale;
+    exit 2 when a parameter carried nothing on either side, since it was not
+    compared (every one is present in the reference replay). `cs_records` /
+    `rust_records` and `replay_sha256` stand in for the files, for tests.
+    """
+    if cs_records is None or rust_records is None:
+        loaded = _load_inputs(argv, cs_records, rust_records)
+        if isinstance(loaded, int):
+            return loaded
+        cs_records, rust_records, replay_sha256, source = loaded
+    else:
+        source = "given by the caller" if replay_sha256 else "not given"
+
+    console(f"Replay: {replay_sha256 or 'UNKNOWN'} ({source})")
+    rust_kept, applied, stale, unchecked = _report_expected(cs_records, rust_records, replay_sha256, expected)
 
     checked_rpcs = rpcs or RPCS_TO_CHECK
     cs = values_by_param(cs_records, checked_rpcs)
@@ -420,17 +452,7 @@ def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
               f"RECORDS MATCH (floats to {FLOAT_PLACES} decimal places; "
               f"{len(applied)} expected difference(s) excluded)")
 
-    print()
-    print("=== Sample values (first 5 per function) ===")
-    for func_name, params in checked_rpcs.items():
-        pname0, _vtype0 = params[0]
-        key = (func_name, pname0)
-        cs_sample = list(cs.get(key, collections.Counter()).most_common(5))
-        rust_sample = list(rust.get(key, collections.Counter()).most_common(5))
-        print(f"\n{func_name}.{pname0}:")
-        print(f"  C#:   {cs_sample}")
-        print(f"  Rust: {rust_sample}")
-
+    _print_samples(cs, rust, checked_rpcs)
     return 1 if failed else 0
 
 
