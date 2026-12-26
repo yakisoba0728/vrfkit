@@ -21,7 +21,8 @@ import team_history
 import team_state
 from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
-COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "team_writes", "life_calls",
+COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "switch_events", "ultimate_events",
+          "team_writes", "life_calls",
           "participant_updates", "phases", "end_round_calls", "match_point_lists", "notification_calls",
           "controlled_notifications", "alarm_calls", "sighting_lists", "sightings", "score_bindings",
           "score_writes", "ceremony_writes", "clutch_player_writes", "clutch_flags", "rejected")
@@ -148,12 +149,19 @@ class Match:
         expected = Counter((name, r[column]) for r in self.rounds
                            for name, column in extract_rounds.SPIKE_COLUMNS.items() if r[column] is not None)
         self.objectives = {}
+        self.ultimates = []
         for i, row in enumerate(events):
-            group = event_candidate(row, *extract_rounds.SPIKE_COLUMNS)
+            group = event_candidate(row, *extract_rounds.SPIKE_COLUMNS, "characterUltimateUsed", "switchTeams")
             if group is None:
                 continue
             if event_issue(row, group):
-                raise WireError("objective_event")
+                raise WireError("objective_event" if group in extract_rounds.SPIKE_COLUMNS else "activity_event")
+            if group == "characterUltimateUsed":
+                self.ultimates.append({"event_row_ordinal": i, "time_ms": row["time1"], "word0": row["word0"]})
+                continue
+            if group == "switchTeams":
+                self.counts["switch_events"] += 1
+                continue
             key = group, row["time1"]
             if key in self.objectives:
                 raise WireError("duplicate_objective")
@@ -161,6 +169,7 @@ class Match:
         if Counter(self.objectives.keys()) != expected:
             raise WireError("objective_round")
         self.counts["objective_events"] = len(self.objectives)
+        self.counts["ultimate_events"] = len(self.ultimates)
 
     def _read_fields(self, rows, lives, routes):
         signals = []

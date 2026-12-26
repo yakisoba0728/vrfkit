@@ -10,6 +10,7 @@ from support import (TempDirTestCase, expected_source_hashes, retained_parquet_r
                      rewrite_parquet, run_cli)
 import tactical_export as source
 from test_extract_combat import load
+from test_life_events import switch, ultimate
 import extract_engagements as tool
 import match_report
 
@@ -195,6 +196,17 @@ class EngagementTests(TempDirTestCase):
         self.assertEqual(receipt["rejection_reasons"]["participants.missing_round_number"], 1)
         self.assertEqual(receipt["counts"]["rejected"], 2)
         self.assertEqual(receipt["participant_counts"]["missing_round_numbers"], 1)
+
+    def test_a_corrupt_ultimate_or_team_switch_cannot_supply_round_activity(self):
+        for event in (ultimate(120, 20), switch(210)):
+            for error in ({"group": "other"}, {"word0": 99}, {"payload_seconds": 0.0}):
+                src = source.fixture(self.tmp(), timeline=[*source.events(), dict(event, **error)])
+                for module in (tool, match_report):
+                    out = src.parent / module.__name__
+                    with self.subTest(reader=module.__name__, group=event["group"], error=error):
+                        code, stdout, stderr = run_cli(module.main, "--export-dir", src, "--out-dir", out)
+                        self.assertEqual((code, stdout == "", out.exists()), (1, True, False))
+                        self.assertIn("failed", stderr)
 
     def test_unlabeled_objective_tag_blocks_a_complete_tactical_view(self):
         timeline = source.events()
