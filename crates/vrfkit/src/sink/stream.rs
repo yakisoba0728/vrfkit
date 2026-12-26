@@ -114,7 +114,8 @@ impl ExportSink<'_> {
             } else {
                 "not_resolved_deleted"
             },
-            group_declared: resolved && cache.get_group_by_path(&self.current_group_path).is_some(),
+            group_declared: resolved
+                && super::paths::declared_index(cache, &self.current_group_path).is_some(),
             resolution_memo_hit: resolved && self.current_resolution_memo_hit,
             function_count,
             function_count_source: if resolved {

@@ -125,7 +125,7 @@ struct GroupLookup {
 
 impl GroupLookup {
     fn new(cache: &NetGuidCache, path: &str) -> Self {
-        let group = cache.group_index_by_path(path);
+        let group = super::paths::declared_index(cache, path);
         let slots = group
             .and_then(|i| cache.groups().get(i))
             .map_or(0, |g| g.fields.len().min(MAX_HANDLES));

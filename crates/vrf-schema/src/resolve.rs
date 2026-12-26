@@ -56,7 +56,10 @@ impl NetGuidCache {
     /// such as `Comp_*`).
     #[must_use]
     pub fn unique_leaf_match(&self, bare_name: &str) -> Option<&NetFieldExportGroup> {
-        if has_path_separator(bare_name) {
+        if bare_name.is_empty()
+            || bare_name.len() > self.max_leaf_len
+            || has_path_separator(bare_name)
+        {
             return None;
         }
         let mut scratch = [0; JOIN_STACK_CAP];
@@ -78,7 +81,10 @@ impl NetGuidCache {
     /// Names over 4096 UTF-8 bytes remain unresolved.
     #[must_use]
     pub fn resolve_cnc_for_instance_name(&self, bare_name: &str) -> Option<&NetFieldExportGroup> {
-        if bare_name.len() > MAX_INSTANCE_NAME_BYTES || has_path_separator(bare_name) {
+        if bare_name.is_empty()
+            || bare_name.len() > MAX_INSTANCE_NAME_BYTES
+            || has_path_separator(bare_name)
+        {
             return None;
         }
 
@@ -170,6 +176,24 @@ mod tests {
                 .unwrap();
         }
         cache
+    }
+
+    #[test]
+    fn an_empty_name_cannot_bind_a_suffix_alone() {
+        for suffix in [
+            "Component",
+            "_C",
+            "_ClassNetCache",
+            "Component_ClassNetCache",
+        ] {
+            let cache = cache_of(&[&format!("/Script/Game.{suffix}")]);
+            assert!(cache.unique_leaf_match("").is_none(), "{suffix}");
+            assert!(
+                cache.resolve_cnc_for_instance_name("").is_none(),
+                "{suffix}"
+            );
+            assert!(cache.unique_leaf_match(suffix).is_some(), "{suffix}");
+        }
     }
 
     #[test]
