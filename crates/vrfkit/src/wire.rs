@@ -19,7 +19,10 @@ use crate::FieldRecord;
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, asset, parameter, property};
 
-pub use vrf_decode::continuous_effects::{EffectSource, EffectStop, Error as StopError};
+use vrf_decode::continuous_effects::SnapshotScope;
+pub use vrf_decode::continuous_effects::{
+    ActiveEffect, EffectSocket, EffectSource, EffectStop, Error as EffectError, Tagged,
+};
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::replicated::{
@@ -50,11 +53,12 @@ pub enum Route {
     InputCapture,
     EffectStop,
     MeleeImpact,
+    ActiveEffects,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -72,6 +76,7 @@ impl Route {
         Self::InputCapture,
         Self::EffectStop,
         Self::MeleeImpact,
+        Self::ActiveEffects,
     ];
 }
 
@@ -103,6 +108,9 @@ pub enum Value {
     /// One melee hit result and the optional backstab parameter. The
     /// source actor is the weapon. The hit actor may be null.
     MeleeImpact(Box<MeleeImpact>),
+    /// One entire ServerActiveEffects array, including empty arrays and
+    /// sparse checkpoint observations. The source range covers the parent.
+    ActiveEffects(Vec<ActiveEffect>),
 }
 
 impl Value {
@@ -123,6 +131,10 @@ impl Value {
                 4 + usize::from(stop.stop_effect_type.is_some())
                     + usize::from(stop.stop_movement_time.is_some()),
             ),
+            Self::ActiveEffects(items) => {
+                let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
+                return (items.len() as u64, leaves);
+            }
             Self::TrackedRewards(delta) => {
                 let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();
                 return (delta.writes.len() as u64, leaves);
@@ -147,7 +159,7 @@ pub enum Error {
     #[error(transparent)]
     Input(#[from] InputError),
     #[error(transparent)]
-    EffectStop(#[from] StopError),
+    ContinuousEffect(#[from] EffectError),
     #[error(transparent)]
     Melee(#[from] MeleeError),
 }
@@ -218,6 +230,7 @@ impl<'a> Call<'a> {
 #[derive(Debug)]
 pub(crate) struct Capture {
     plan: Option<Plan>,
+    scope: SnapshotScope,
     start: usize,
     pub rows: Vec<Observation>,
     pub counts: Counts,
@@ -227,13 +240,19 @@ impl Capture {
     pub fn new(branch: &str) -> Self {
         Self {
             plan: Plan::new(branch),
+            scope: SnapshotScope::Main,
             start: 0,
             rows: Vec::new(),
             counts: Counts::default(),
         }
     }
 
+    pub fn set_checkpoint(&mut self) {
+        self.scope = SnapshotScope::Checkpoint;
+    }
+
     pub fn clear_packet(&mut self) {
+        self.scope = SnapshotScope::Main;
         self.start = 0;
         self.rows.clear();
     }
@@ -257,7 +276,7 @@ impl Capture {
             Err(
                 Error::Array(_)
                 | Error::Input(_)
-                | Error::EffectStop(_)
+                | Error::ContinuousEffect(_)
                 | Error::Melee(_)
                 | Error::Asset,
             ) => totals.wire_errors += 1,
@@ -278,7 +297,7 @@ impl Capture {
                 let value = self
                     .plan
                     .ok_or(Error::Unmeasured)
-                    .and_then(|plan| plan.property(cache, route, row));
+                    .and_then(|plan| plan.property(cache, route, row, self.scope));
                 self.record(std::slice::from_ref(row), route, value);
             } else if let Some((spec, source)) = asset(&fields[self.start..]) {
                 let value = self
@@ -301,11 +320,13 @@ impl Capture {
         start: usize,
         parameters: Option<&str>,
         call: Call<'_>,
-        checkpoint: bool,
     ) {
         let (earlier, rows) = fields.split_at(start);
         self.block(cache, earlier);
-        let plan = self.plan.filter(|_| !checkpoint).ok_or(Error::Unmeasured);
+        let plan = self
+            .plan
+            .filter(|_| self.scope == SnapshotScope::Main)
+            .ok_or(Error::Unmeasured);
         let (route, value) = match call {
             Call::Input(bits) => (
                 Route::InputCapture,

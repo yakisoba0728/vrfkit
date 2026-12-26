@@ -114,9 +114,21 @@ pub(crate) fn small_array<T, E: From<BitError> + Clone>(
     counts: std::ops::RangeInclusive<u8>,
     layout: E,
     invalid: E,
+    element: impl FnMut(&mut BitReader<'_>, &[T], bool) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    let r = window(raw, bits, invalid.clone())?;
+    small_array_reader(r, counts, layout, invalid, element)
+}
+
+/// Like [`small_array`] for a nested array with a bounded, possibly
+/// unaligned window. No copy or padding of the inner payload is needed.
+pub(crate) fn small_array_reader<T, E: From<BitError> + Clone>(
+    mut r: BitReader<'_>,
+    counts: std::ops::RangeInclusive<u8>,
+    layout: E,
+    invalid: E,
     mut element: impl FnMut(&mut BitReader<'_>, &[T], bool) -> Result<T, E>,
 ) -> Result<Vec<T>, E> {
-    let mut r = window(raw, bits, invalid.clone())?;
     let byte = r.read_u8()?;
     let count = byte >> 1;
     if byte & 1 != 0 || !counts.contains(&count) {

@@ -153,7 +153,7 @@ fn stops_require_live_member_checksums_and_manager_outer_identity() {
         let value = &wire.rows[0].value;
         match mutation {
             11 => assert_eq!(value, &Err(Error::Unmeasured)),
-            12 => assert!(matches!(value, Err(Error::EffectStop(_)))),
+            12 => assert!(matches!(value, Err(Error::ContinuousEffect(_)))),
             _ => assert_eq!(value, &Err(Error::Declaration), "mutation {mutation}"),
         }
         assert_eq!(wire.counts.get(Route::EffectStop).observed, 1);
@@ -199,7 +199,10 @@ fn bad_stops_do_not_swallow_the_next_call() {
         assert_eq!(obs.fields.start, start);
         start = obs.fields.end;
         assert!(!obs.fields.is_empty());
-        assert_eq!(matches!(obs.value, Err(Error::EffectStop(_))), i % 2 == 0);
+        assert_eq!(
+            matches!(obs.value, Err(Error::ContinuousEffect(_))),
+            i % 2 == 0
+        );
     }
     assert_eq!(start, sink.records.fields.len());
     let n = wire.counts.get(Route::EffectStop);

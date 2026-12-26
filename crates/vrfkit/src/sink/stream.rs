@@ -293,7 +293,6 @@ impl FieldSink for ExportSink<'_> {
                 start,
                 group.as_deref(),
                 call,
-                self.checkpoint_block_scope.is_some(),
             );
         }
         self.stats.rpcs_emitted += 1;
@@ -797,6 +796,8 @@ impl ReplicationSink for ExportSink<'_> {
     }
 }
 
+#[cfg(test)]
+mod active_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

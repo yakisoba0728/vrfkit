@@ -1,11 +1,14 @@
-//! Complete `EffectManagerComponent.MulticastStopContinuousEffect` calls.
+//! Continuous-effect stops and independent `ServerActiveEffects` snapshots.
 //!
-//! The caller verifies the function, manager and live parameter declarations.
+//! The caller verifies the manager, live declarations, tags and references.
 //! The stop need not have a matching play. Preserve repeated stops, omitted
 //! fields and the source's two distinct FName forms.
 
 use crate::wire;
 use vrf_bitio::{BitError, BitReader};
+
+mod active;
+pub use active::{ActiveEffect, EffectSocket, SnapshotScope, Tagged};
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +26,21 @@ pub enum EffectSource {
 }
 
 impl EffectSource {
+    fn read(self, r: &mut BitReader<'_>) -> Result<(), Error> {
+        let valid = match self {
+            EffectSource::IndexedZero => r.read_bits(9)? == 1,
+            EffectSource::DedicatedServerWorld => {
+                let mut name = [0; SERVER.len()];
+                if r.read_bit()? || r.read_i32()? != SERVER.len() as i32 + 1 {
+                    return Err(Error::Value);
+                }
+                r.copy_bits_to(&mut name, SERVER.len() as u64 * 8)?;
+                name == SERVER.as_bytes() && r.read_u8()? == 0 && r.read_i32()? == 0
+            }
+        };
+        valid.then_some(()).ok_or(Error::Value)
+    }
+
     /// Entire FName window, including the representation bit and number.
     #[must_use]
     pub const fn bit_count(self) -> u32 {
@@ -57,28 +75,29 @@ pub struct EffectStop {
     pub stop_movement_time: Option<f32>,
 }
 
-/// Reject the entire RPC when its envelope or any parameter is unsupported.
+/// Reject the entire RPC or array when a member or its framing is unsupported.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
     Bits(#[from] BitError),
-    #[error("invalid continuous-effect stop framing")]
+    #[error("invalid continuous-effect framing")]
     Framing,
-    #[error("unmeasured continuous-effect stop value")]
+    #[error("unmeasured continuous-effect value")]
     Value,
 }
 
 /// Measured order and FName representation on one exact replay branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StopLayout {
+pub struct Layout {
     source_first: bool,
     source: EffectSource,
     has_type: bool,
+    sparse_first: bool,
 }
 
-impl StopLayout {
-    /// `None` unless a complete stop call was observed on this branch.
+impl Layout {
+    /// `None` outside the measured branches.
     #[must_use]
     pub fn for_branch(branch: &str) -> Option<Self> {
         let version = wire::measured_version(branch)?;
@@ -94,10 +113,11 @@ impl StopLayout {
             source_first,
             source,
             has_type: !matches!(version, "12.10" | "13.00"),
+            sparse_first: version == "13.04",
         })
     }
 
-    /// Whether SourceID occupies slot 0 and EffectID slot 1.
+    /// Whether SourceID precedes EffectID in both stops and snapshots.
     #[must_use]
     pub fn source_first(self) -> bool {
         self.source_first
@@ -105,23 +125,12 @@ impl StopLayout {
 
     fn source(self, r: &mut BitReader<'_>, index: u32) -> Result<(), Error> {
         fixed(r, index, self.source.bit_count())?;
-        let valid = match self.source {
-            EffectSource::IndexedZero => r.read_bits(9)? == 1,
-            EffectSource::DedicatedServerWorld => {
-                let mut name = [0; SERVER.len()];
-                if r.read_bit()? || r.read_i32()? != SERVER.len() as i32 + 1 {
-                    return Err(Error::Value);
-                }
-                r.copy_bits_to(&mut name, SERVER.len() as u64 * 8)?;
-                name == SERVER.as_bytes() && r.read_u8()? == 0 && r.read_i32()? == 0
-            }
-        };
-        valid.then_some(()).ok_or(Error::Value)
+        self.source.read(r)
     }
 
     /// Decode exactly one RPC, from the clear checksum flag through the
     /// zero handle. The reader must be bounded to this call's declared bits.
-    pub fn decode_rpc(self, mut r: BitReader<'_>) -> Result<EffectStop, Error> {
+    pub fn decode_stop(self, mut r: BitReader<'_>) -> Result<EffectStop, Error> {
         if r.read_bit()? {
             return Err(Error::Framing);
         }

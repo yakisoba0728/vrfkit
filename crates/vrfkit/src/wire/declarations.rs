@@ -1,12 +1,14 @@
 //! Group and member signatures for the opt-in companion values. Always
 //! consult this pass's live cache, including for explicitly empty arrays.
 
-use super::{AssetId, EffectStop, Error, InputError, MeleeError, Route, StopError, Value};
+use super::{AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value};
 use crate::FieldRecord;
-use vrf_decode::continuous_effects::StopLayout;
+use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
 use vrf_decode::input_event::Layout as InputLayout;
 use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+mod active;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
 const CONTROLLER: &str =
@@ -84,7 +86,8 @@ const SWITCH: &[Signature] = &[
 pub(super) struct Plan {
     modifiers: ModifierLayout,
     input: Option<InputLayout>,
-    stop: StopLayout,
+    effects: EffectLayout,
+    empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
     characters: bool,
@@ -103,7 +106,11 @@ impl Plan {
         Some(Self {
             modifiers,
             input: InputLayout::for_branch(branch),
-            stop: StopLayout::for_branch(branch)?,
+            effects: EffectLayout::for_branch(branch)?,
+            empty_vectors_without_children: matches!(
+                version,
+                "13.01" | "13.02" | "13.04" | "13.05"
+            ),
             rewards: match version {
                 "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
                 | "12.02" | "12.03" => 21,
@@ -138,6 +145,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "SlotModifiers" => Some(Route::SlotModifiers),
         "MultiContents" => Some(Route::MultiContents),
         "TrackedRewards" => Some(Route::TrackedRewards),
+        "ServerActiveEffects" => Some(Route::ActiveEffects),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -222,6 +230,7 @@ impl Plan {
         cache: &NetGuidCache,
         route: Route,
         row: &FieldRecord,
+        scope: SnapshotScope,
     ) -> Result<Value, Error> {
         let path = row.group_path.as_ref();
         let group = cache.get_group_by_path(path).ok_or(Error::Declaration)?;
@@ -231,6 +240,10 @@ impl Plan {
         };
         let (raw, bits) = payload(row)?;
         match route {
+            Route::ActiveEffects => {
+                require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
+                active::snapshot(self, scope, cache, group, row, raw)
+            }
             Route::TrackedRewards => {
                 require(
                     path == "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -393,12 +406,12 @@ impl Plan {
             (STOP_RPC, 3_464_519_559),
             STOP_PARAMS,
         )?;
-        let stop = self.stop.decode_rpc(payload)?;
-        let first = rows.first().ok_or(StopError::Framing)?;
+        let stop = self.effects.decode_stop(payload)?;
+        let first = rows.first().ok_or(EffectError::Framing)?;
         require(source_component(cache, first, MANAGER, |name| {
             name == "EffectManager"
         }))?;
-        check_stop_members(group, self.stop.source_first(), first, rows, stop)?;
+        check_stop_members(group, self.effects.source_first(), first, rows, stop)?;
         Ok(Value::EffectStop(stop))
     }
 
@@ -513,10 +526,10 @@ fn check_stop_members(
     // when present. Early calls can precede a later slot's declaration.
     let mut iter = rows.iter();
     let mut member = |slot, sig: Signature, bits| {
-        let row = iter.next().ok_or(StopError::Framing)?;
+        let row = iter.next().ok_or(EffectError::Framing)?;
         require(argument(first, row, 2, STOP_RPC, sig) && declares(group, slot, &[sig]))?;
         if row.bit_count != bits {
-            return Err(StopError::Framing.into());
+            return Err(EffectError::Framing.into());
         }
         Ok::<_, Error>(row)
     };
@@ -536,24 +549,24 @@ fn check_stop_members(
         || local.value_bool() != Some(stop.local)
         || transient.value_bool() != Some(stop.transient)
     {
-        return Err(StopError::Value.into());
+        return Err(EffectError::Value.into());
     }
     if let Some(code) = stop.stop_effect_type {
         let row = member(5, ("StopEffectType", 2_591_136_279), 2)?;
         if row.raw_bits.as_deref() != Some(&[code][..])
             || (!row.value.is_none() && row.value_i64() != Some(i64::from(code)))
         {
-            return Err(StopError::Value.into());
+            return Err(EffectError::Value.into());
         }
     }
     if let Some(clock) = stop.stop_movement_time {
         let row = member(6, ("StopMovementTime", 244_888_268), 32)?;
         if row.value_f64().map(f64::to_bits) != Some(f64::from(clock).to_bits()) {
-            return Err(StopError::Value.into());
+            return Err(EffectError::Value.into());
         }
     }
     if iter.next().is_some() {
-        return Err(StopError::Framing.into());
+        return Err(EffectError::Framing.into());
     }
     Ok(())
 }

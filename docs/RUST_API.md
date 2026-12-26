@@ -396,6 +396,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `InputCapture` | A main-stream controller call with a signed player ID and a typed `InputEvent`. The two consecutive parameter rows belong to this single RPC. |
 | `EffectStop` | One main-stream continuous-effect stop with its ID, source, local and transient flags, optional numeric stop code and optional movement clock. |
 | `MeleeImpact` | One main-stream hit result with trace, impact, references, bone name and optional backstab flag. |
+| `ActiveEffects` | One complete `ServerActiveEffects` array with source, class, flags, transform members, clock and tagged float, vector and object lists. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -436,9 +437,30 @@ two-bit `stop_effect_type` is `Some(1)`. No label is established.
 An omitted code or clock stays `None`, and the transmitted clock value
 `-1.0` stays `Some(-1.0)`. Each call counts as one element with four
 to six parameter windows. `consumed_bits` sums those windows. The
-standalone `vrf_decode::continuous_effects::StopLayout` checks the whole
-RPC, including its clear prefix, parameter order and exact terminator.
+standalone `vrf_decode::continuous_effects::Layout::decode_stop` checks the
+whole RPC including its clear prefix, parameter order and exact terminator.
 Its caller must verify the declarations and manager identity.
+
+For `ActiveEffects`, the source is the parent field only. Its bit count
+includes all framing. `elements` counts transmitted items and `leaves`
+counts each item's direct members once, including one per transmitted
+tagged list. The reader checks the `EffectManager` outer, class packages,
+live member declarations and gameplay tag names. `Tagged::tag_index` is
+local to the current pass. `vector_249` keeps the three transmitted doubles
+without assigning the unnamed vector a meaning.
+
+Each checkpoint is independent. An absent member stays `None`, an explicit
+empty list is `Some(vec![])` and a zero NetGUID is `Some(0)` for a present
+optional reference. The first item normally has a full set of scalar and
+transform members. Only 13.04 had the measured sparse first item. Later
+checkpoint items can contain just the effect ID, class and clock. An empty
+`VectorValues` with neither child declared is accepted only in checkpoints
+on 13.01, 13.02, 13.04 and 13.05. A partially declared pair is refused.
+
+For an isolated parent, use `vrf_decode::continuous_effects::Layout::for_branch`
+and `decode_active` with the original `SnapshotScope`. This decoder checks the
+array bytes and layout. Its caller must check the declarations and references.
+A snapshot alone establishes neither a play nor a stop.
 
 For `MeleeImpact`, the source row identifies the weapon and its melee
 attack component. The hit result has separate NetGUIDs for the physical

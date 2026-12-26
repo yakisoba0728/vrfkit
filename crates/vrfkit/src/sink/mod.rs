@@ -815,6 +815,9 @@ impl<'a> ExportSink<'a> {
         field_row_offset: u64,
         block_index_offset: u32,
     ) {
+        if let Some(wire) = &mut self.records.wire {
+            wire.set_checkpoint();
+        }
         self.checkpoint_block_scope = Some((checkpoint, field_row_offset, block_index_offset));
     }
 

@@ -1,19 +1,19 @@
 use super::*;
 use vrf_testkit::{BitWrite, BitWriter, replay::effect_stop};
 
-fn layout(version: &str) -> StopLayout {
-    StopLayout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
+fn layout(version: &str) -> Layout {
+    Layout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
 }
 
 fn read(version: &str, bits: &BitWriter) -> Result<EffectStop, Error> {
     let (bytes, n) = bits.finish();
-    layout(version).decode_rpc(BitReader::with_bit_len(&bytes, n.into()).unwrap())
+    layout(version).decode_stop(BitReader::with_bit_len(&bytes, n.into()).unwrap())
 }
 
 #[test]
 fn declared_order_and_source_form_are_independent_of_the_optional_tail() {
-    assert_eq!(StopLayout::for_branch("13.11"), None);
-    assert_eq!(StopLayout::for_branch("++Ares-Core+release-13.12"), None);
+    assert_eq!(Layout::for_branch("13.11"), None);
+    assert_eq!(Layout::for_branch("++Ares-Core+release-13.12"), None);
     for (v, first, indexed) in [
         ("11.06", true, true),
         ("12.04", true, true),
@@ -66,7 +66,7 @@ fn every_cut_and_appended_zero_is_refused_at_every_alignment() {
                 for end in 0..=n + 8 {
                     let r = envelope.clone().sub_reader(end).unwrap();
                     assert_eq!(
-                        layout(v).decode_rpc(r).is_ok(),
+                        layout(v).decode_stop(r).is_ok(),
                         n == end,
                         "{v} {offset} {end}/{n}"
                     );
