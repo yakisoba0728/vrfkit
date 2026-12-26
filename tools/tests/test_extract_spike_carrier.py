@@ -342,6 +342,64 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertEqual(read_parquet(out)["owner_net_guid"].to_pylist(), [1510, 950, 45530])
         self.assertIn(r"\uacb0\uacfc.parquet", stdout)
 
+    def test_custody_requires_a_single_consistent_reference_projection(self):
+        for name, group, actor, obj in (("Owner", BOMB, 900, None),
+                                        ("Instigator", WINGMAN, 950, None),
+                                        ("CurrentEquippable", "AresInventory", 1510, 1508),
+                                        ("SpawnedCharacter", PLAYER_STATE, 256, None)):
+            for wrong in ({"value_str": "1510"}, {"raw_bits": b"\x00", "bit_count": 8},
+                          {"raw_bits": b"\xcd\x16", "bit_count": 15}):
+                with self.subTest(field=name, wrong=wrong):
+                    root = self.export()
+                    path = root / "fields.parquet"
+                    fields = read_parquet(path)
+                    schema = fields.schema.append(pa.field("bit_count", pa.uint32())).append(
+                        pa.field("value_str", pa.string()))
+                    rows = fields.to_pylist()
+                    rows.append(dict(rows[1], actor_net_guid=actor, object_net_guid=obj, field_name=name,
+                                     group_path=group, **wrong))
+                    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+                    self.assert_export_refused(spike.main, root, root / "custody", prior=b"previous",
+                                               prog="extract_spike_carrier.py")
+
+    def test_self_instigator_is_allowed_but_self_owner_is_not(self):
+        root = self.export()
+        path = root / "fields.parquet"
+        fields = read_parquet(path)
+        schema = fields.schema.append(pa.field("bit_count", pa.uint32()))
+        rows = fields.to_pylist()
+        rows.append(dict(rows[1], actor_net_guid=1510, field_name="Instigator", group_path=WRAITH))
+        for row in (rows[1], rows[-1]):
+            row.update(raw_bits=b"\xcd\x16", bit_count=16)
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+        self.assertEqual(spike.build(root)[0][0]["carrier_pawn_guid"], 1510)
+        rows[1].update(raw_bits=None, value_i64=900)
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            spike.build(root)
+
+    def test_proxy_inventory_does_not_cross_component_owners(self):
+        for obj in (1510, 123):
+            with self.subTest(obj=obj):
+                root = self.export()
+                path = root / "fields.parquet"
+                fields = read_parquet(path)
+                rows = fields.to_pylist()
+                for actor in (1510, 45530):
+                    rows.append(dict(rows[1], actor_net_guid=actor, object_net_guid=obj, value_i64=900,
+                                     field_name="NewCurrentEquippable", group_path="AresInventory"))
+                pq.write_table(pa.Table.from_pylist(rows, schema=fields.schema), path)
+                with self.assertRaises(ValueError):
+                    spike.build(root)
+
+    def test_tied_start_numbers_apply_the_same_rule_for_legacy_and_word0(self):
+        for field, numbers in (("word0", [6, 5]), ("metadata", ["6", "5"])):
+            events = {"group": ["roundStarted"] * 2, "time1": [60, 60], field: numbers}
+            with self.subTest(field=field):
+                self.assertEqual(spike._round_starts(events), ([(60, 5), (60, 6)], 0))
+                events[field] = [numbers[0], None]
+                self.assertEqual(spike._round_starts(events), ([(60, None), (60, 6)], 1))
+
     def test_an_untyped_owner_row_is_refused_not_silently_dropped(self):
         root = self.export()
         table = read_parquet(root / "fields.parquet")

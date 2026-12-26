@@ -314,24 +314,28 @@ def is_i64(value) -> bool:
     return type(value) is int and -(1 << 63) <= value < 1 << 63
 
 
-def read_round_starts(export: Path):
-    """Return parallel start times and round numbers for time-based joins.
-
-    An undecoded number ends the previous round. At a tied time the greatest
-    decoded number still wins for callers looking up the last start.
+def ordered_round_starts(rows):
+    """End the previous round even on an undecoded number. At tied times
+    the greatest decoded number is the last start for a time-based join.
     """
-    import pyarrow.compute as pc
-    from wire_bits import read_parquet, text_mask
-
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
-    rows = list(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    rows = list(rows)
     for time, number in rows:
         if not is_u32(time):
             raise ValueError(f"roundStarted event has no usable time: {time!r}")
         if number is not None and not is_u32(number):
             raise ValueError(f"roundStarted event has no usable round number: {number!r}")
     rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1]))
+    return rows
+
+
+def read_round_starts(export: Path):
+    """Return parallel start times and round numbers for time-based joins."""
+    import pyarrow.compute as pc
+    from wire_bits import read_parquet, text_mask
+
+    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
+    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
+    rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
 
 

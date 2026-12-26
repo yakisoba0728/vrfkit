@@ -1401,7 +1401,13 @@ The earlier 1,018-export audit resolved all plants using the full
 `SpawnedCharacter` history. The current `extract_spike_carrier.py` also
 splits proxy custody on actor-level `Instigator` changes, clears and closes.
 A proxy wake keeps its last instigator, and reopening after a close
-clears it. The `in_hand` flag requires an inventory write in the custody
+clears it. A typed custody reference must agree with any available raw
+window. A second populated typed column, a spike owning itself, or one
+inventory component on multiple actors invalidates the join. An actor
+can still name itself as `Instigator`. As in the gunfight and economy
+views, a time-based round lookup uses the greatest decoded round number
+among tied `roundStarted` events.
+The `in_hand` flag requires an inventory write in the custody
 interval, or the last inventory selection in its opening frame. At a
 handoff the packet and physical row determine which interval owns a
 write. A pickup can be referenced before its channel opens in the same

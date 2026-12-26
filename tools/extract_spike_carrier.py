@@ -43,9 +43,10 @@ import pyarrow.parquet as pq
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
                        refuse_input_path, run_file_cli)
 from domain_lifetimes import ACTOR_COLUMNS as ACTOR_COLUMNS, actor_boundaries, lifetime_index
-from export_scan import is_u32
-from player_identity import EARLIER_PROVENANCE, player_bodies
-from wire_bits import column_values, iter_selected, require_projection, require_text_columns, text_mask
+from export_scan import is_u32, ordered_round_starts
+from player_identity import EARLIER_PROVENANCE, PLAYER_STATE_GROUPS, player_bodies
+from wire_bits import (VALUE_COLUMNS, InputError, column_values, iter_selected, optional_scalar, owner_reference,
+                       remember_component, require_field_keys, require_projection, require_text_columns, text_mask)
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -146,11 +147,10 @@ def load(out_dir: Path):
     # timestamp/packet tie. Probe on the one dictionary column and stream so
     # the selected rows are never all held as Python objects.
     wanted = pa.array(SELECTED_FIELD_NAMES)
-    fields = iter_selected(
-        out_dir / "fields.parquet", list(FIELD_COLUMNS),
-        lambda batch: text_mask(batch, "field_name",
-                                pc.is_in, wanted),
-        probe_columns=["field_name"], as_tuple=True, require_columns=True)
+    optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
+    fields = iter_selected(out_dir / "fields.parquet", [*FIELD_COLUMNS, *optional],
+                           lambda batch: text_mask(batch, "field_name", pc.is_in, wanted),
+                           probe_columns=["field_name"], require_columns=FIELD_COLUMNS, fill_missing=optional)
 
     actors = actor_boundaries(out_dir / "actors.parquet")
     manifest = load_manifest(out_dir)
@@ -218,8 +218,7 @@ def _round_starts(events: dict) -> tuple[list, int]:
                 malformed += 1
                 number = None
             round_starts.append((t1, number))
-    round_starts.sort(key=lambda r: r[0])
-    return round_starts, malformed
+    return ordered_round_starts(round_starts), malformed
 
 
 class _Custody(NamedTuple):
@@ -231,38 +230,44 @@ class _Custody(NamedTuple):
 
 
 def _read_custody(fields) -> _Custody:
-    owner_log = defaultdict(list)
-    histories = defaultdict(list)
-    inventory = defaultdict(list)
-    spawned_rows = []
-    error = None
+    owner_log, histories, inventory = defaultdict(list), defaultdict(list), defaultdict(list)
+    spawned_rows, components, error = [], {}, None
     with closing(fields):
         for ordinal, row in fields:
-            t, packet, actor, obj, grp, name, value = row
-            position = t, packet, ordinal
+            actor, obj = row["actor_net_guid"], row["object_net_guid"]
+            grp, name, value = row["group_path"], row["field_name"], row["value_i64"]
             if name == PLAYER_FIELD:
-                spawned_rows.append(dict(zip(FIELD_COLUMNS, row, strict=True)))
-            elif error is not None:
+                spawned_rows.append(row)
+                if obj is not None or grp not in PLAYER_STATE_GROUPS:
+                    continue
+            if error is not None:
                 continue
-            elif (not is_u32(t) or not is_u32(packet) or not is_u32(actor)
-                  or obj is not None and not is_u32(obj) or value is not None and not is_u32(value)):
-                error = f"{name} at row {ordinal} has an invalid clock or NetGUID"
-            elif name == "Instigator":
-                if obj is None:
+            try:
+                require_field_keys(ordinal, row)
+                position = row["time_ms"], row["packet_id"], ordinal
+                if name == "Instigator" and obj is not None:
+                    continue
+                if not isinstance(grp, str):
+                    raise InputError(f"{name} at row {ordinal} has no group_path")
+                if name == "Owner":
+                    if obj is not None or leaf(grp) != BOMB_CLASS:
+                        continue
+                    owner_reference(row)
+                elif name in (PLAYER_FIELD, "Instigator") or grp.rsplit(".", 1)[-1] == "AresInventory":
+                    optional_scalar(row, "ref")
+                else:
+                    continue
+                if name in ("Owner", "Instigator"):
                     if value is None:
-                        error = f"Instigator row at {t} ms has no typed value; re-export"
-                    else:
-                        histories[actor].append((position, value))
-            elif not isinstance(grp, str):
-                error = f"{name} at row {ordinal} has no group_path"
-            elif name == "Owner":
-                if obj is None and leaf(grp) == BOMB_CLASS:
-                    if value is None:
-                        error = f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export"
-                    else:
-                        owner_log[actor].append((position, value))
-            elif grp.rsplit(".", 1)[-1] == "AresInventory":
-                inventory[actor].append((position, value))
+                        raise InputError(f"{name} row at {position[0]} ms has no typed value; re-export")
+                    target = owner_log if name == "Owner" else histories
+                    target[actor].append((position, value))
+                elif name != PLAYER_FIELD:
+                    remember_component(components, row)
+                    inventory[actor].append((position, value))
+            except InputError as exc:
+                # Finish collecting SpawnedCharacter. The identity reader diagnoses it first.
+                error = str(exc)
     for writes in inventory.values():
         writes.sort(key=itemgetter(0))
     return _Custody(owner_log, histories, inventory, spawned_rows, error)

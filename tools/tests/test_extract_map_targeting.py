@@ -465,6 +465,17 @@ class CasterTests(TargetingFixture):
                     self.assertEqual(plain[key], recovered[key])
                     self.assertNotIn("_order", plain[key][0])
 
+    def test_self_owner_cannot_link_map_clicks(self):
+        doc = self.build(owner(2000, 5, ABILITY), single(2500, 8, P1))
+        self.assertIsNone(doc["clicks"][0]["owner_net_guid"])
+        self.assertEqual(doc["counts"]["records whose owner is null"], 1)
+
+    def test_packed_owner_width_requires_an_integer(self):
+        records = targeting._Records({}, None)
+        for packet, width in enumerate((8, 8.0), 1):
+            records.add(packet, dict(owner(2000, packet, 100), raw_bits=b"\xc8", bit_count=width))
+        self.assertEqual(records.owner_writes[ABILITY], [((1, 1), 100), ((2, 2), None)])
+
     def test_a_disagreeing_owner_projection_breaks_the_previous_link(self):
         doc = self.build(dict(owner(2000, 5, B["pawn"]), raw_bits=b"\x00", bit_count=8),
                          cursor(2500, 8, P1))

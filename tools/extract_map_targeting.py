@@ -53,7 +53,7 @@ from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
 from wire_bits import (VALUE_COLUMNS, InputError, PendingTuples, check_typed_column, counted_vector, indexed_member,
                        iter_selected, owner_or_group, packed_guid, parse_array, require_field_keys,
-                       require_u32_keys, same_number, selected_guid_names, text_mask, unique_names)
+                       require_u32_keys, same_number, selected_guid_names, text_mask, unique_names, valid_window)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -172,7 +172,9 @@ class _Records:
             if owner is not None:
                 require_u32_keys(ordinal, row, "Owner", "value_i64")
                 raw = row["raw_bits"]
-                if raw is not None and (raw != packed_guid(owner) or len(raw) * 8 != row["bit_count"]):
+                width = row["bit_count"]
+                if (owner and owner == row["actor_net_guid"] or raw is not None and
+                        (not valid_window(raw, width) or width % 8 or raw != packed_guid(owner))):
                     owner = None  # conflicting evidence breaks the history, as does a null write
             self.owner_writes[row["actor_net_guid"]].append(((packet, ordinal), owner))
             return
