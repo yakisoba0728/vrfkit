@@ -23,7 +23,7 @@ import itertools
 import json
 import math
 from collections import Counter, defaultdict
-from functools import cache
+from functools import cache, lru_cache
 from operator import itemgetter
 from pathlib import Path
 
@@ -36,9 +36,9 @@ from domain_report import source_files
 from export_scan import is_u32
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import (InputError, column_rows, indexed_member, load_net_guids, optional_scalar,
-                       read_parquet, read_selected, require_field_keys, require_projection,
-                       require_text_columns, rows_at, selected_batches, text_mask, valid_window)
+from wire_bits import (InputError, column_records, column_rows, indexed_member, load_net_guids, optional_scalar,
+                       read_parquet, read_selected, require_projection, require_selected_keys,
+                       require_text_columns, selected_batches, text_mask, valid_window)
 
 
 MAGAZINE_PATH = "MagazineAmmo"
@@ -207,17 +207,18 @@ def _observation_fields(path):
         return text_mask(batch, "field_name", observed)
 
     # Older projections lack some or all raw and nonnumeric columns.
-    columns = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid",
-               "group_path", "field_name", "value_i64", "value_f64"]
+    keys = ("time_ms", "packet_id", "actor_net_guid")
+    columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
     extras = dict.fromkeys(("bit_count", "raw_bits", "value_bool", "value_str"))
     with pq.ParquetFile(path, pre_buffer=False) as source:
         columns.extend(k for k in extras if k in source.schema_arrow.names)
         require_projection(source, columns)
         require_text_columns(source.schema_arrow, "group_path", "field_name")
-        for offset, batch, selected in selected_batches(source, columns, mask):
-            for ordinal, row in rows_at(batch, pc.indices_nonzero(selected), offset):
-                require_field_keys(ordinal, row)
-                yield ordinal, extras | row
+        missing = extras.keys() - set(columns)
+        for _, batch, selected in selected_batches(source, columns, mask):
+            require_selected_keys(batch, selected, keys, ("object_net_guid",))
+            records = column_records(batch.filter(selected))
+            yield from (extras | row for row in records) if missing else records
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -283,26 +284,30 @@ class _Streams:
         self.untyped = dict.fromkeys(_UNTYPED_FIELDS, 0)
 
 
+@lru_cache(maxsize=4096)
 def _route(group, name):
     """Match the full class or a bare exported class, never an arbitrary suffix."""
+    bare = group.removeprefix("/Script/ShooterGame.")
+    if "/" not in bare:
+        group = bare
     if name in _COMPONENTS:
         if group == _COMPONENTS[name]:
-            return name, None
+            return group, name, None
     elif name in _ACTOR_CLASSES:
         if group in _ACTOR_CLASSES[name]:
-            return name, None
+            return group, name, None
     elif name == SHOT_EFFECT_ID:
         if group == "ReplayEffectComponent_ClassNetCache":
-            return name, None
+            return group, name, None
     elif name == WEAPON_RPC:
         if group.startswith("/Game/Equippables/Guns/") and group.endswith("_ClassNetCache"):
-            return name, None
+            return group, name, None
     else:
         root = name.partition("[")[0]
         slot, member = indexed_member(name, root)
         if ((root == "RoundInfos" and group == "OwnerExclusivePlayerInfo")
                 or (root == "TeamEconomy" and group in GAME)):
-            return member, slot
+            return group, member, slot
     return None
 
 
@@ -322,16 +327,12 @@ def _scalar(row, name, slot):
 def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     streams = _Streams()
     owners = {}
-    for ordinal, row in _observation_fields(export_dir / "fields.parquet"):
+    for ordinal, row in enumerate(_observation_fields(export_dir / "fields.parquet")):
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        group = row["group_path"] or ""
-        bare = group.removeprefix("/Script/ShooterGame.")
-        if "/" not in bare:
-            group = bare
-        route = _route(group, row["field_name"])
+        route = _route(row["group_path"] or "", row["field_name"])
         if route is None:
             continue
-        name, slot = route
+        group, name, slot = route
         if name in _COMPONENTS:
             if not obj:
                 streams.missing_component_guid += 1
