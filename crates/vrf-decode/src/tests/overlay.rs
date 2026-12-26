@@ -617,6 +617,38 @@ fn a_conflicting_declared_name_refuses_the_stale_handle_mapping() {
     assert_eq!(stats.not_in_table, 1, "the field is untyped, not failed");
 }
 
+/// An independently known property at the old handle can still be
+/// typed. Only a field left unresolved counts as a refused conflict.
+#[test]
+fn independent_evidence_survives_a_conflicting_handle() {
+    const ENTRIES: &[OverlayEntry] = &[entry("OldField", FieldType::Bool)];
+    const HANDLES: &[OverlayHandleEntry] = &[at(7, "OldField")];
+    let table = OverlayTable::with_handles(ENTRIES, HANDLES);
+    for (name, crc, raw, expected) in [
+        (
+            "PlayerID",
+            Some(2_396_673_102),
+            &(-61_i32).to_le_bytes()[..],
+            -61,
+        ),
+        ("Owner", None, &[12], 6),
+    ] {
+        let (result, stats) = run(
+            &table,
+            "/test",
+            Some(name),
+            Some(7),
+            crc,
+            Some(raw),
+            raw.len() as u32 * 8,
+        );
+        assert_eq!(result.and_then(|v| v.value_i64), Some(expected));
+        assert_eq!(stats.handle_conflicts_refused, 0);
+        assert_eq!(stats.not_in_table, 0);
+        assert_eq!(stats.decoded_ok, 1);
+    }
+}
+
 /// The refusal must NOT fire on a bare decimal wire name: `"248"`, an
 /// unresolved hardcoded FName index, declares nothing, and the handle fallback
 /// is the only thing that can type such a field.

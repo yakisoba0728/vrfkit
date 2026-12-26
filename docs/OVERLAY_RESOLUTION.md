@@ -29,6 +29,13 @@ under its stripped name, so the `b`-prefix fallback reuses the direct probe's
 hash instead of allocating a key on every miss; stripped keys are unique
 because `(group_path, field_name)` is.
 
+When using `resolve_overlay` or `resolve_field_type_with_checksum_hashed`,
+compute `group_hash_state` from the exact path passed to the lookup. Hash
+the Swiftplay path itself when querying a Swiftplay group. The resolver
+computes a separate hash if it needs the Bomb alias. Although every indexed
+hit checks the strings, a stale hash can hide a direct entry and allow a
+weaker fallback to supply a different type.
+
 ## The b-prefix fallback
 
 Code: `resolve_in_group` in `crates/vrf-decode/src/overlay.rs`, which
@@ -55,10 +62,12 @@ bare decimal FName index (`"248"`). When the replay declares a different real
 name there -- the shape of a game patch moving a property, e.g. handle 7
 mapped to `OldField: Int32` while the replay declares `NewField` carrying a
 `Float` -- reusing the mapping would report `1.0f32` as
-`value_i64 = 1065353216` with `Decode errors` still zero. Such a field stays
-untyped and is counted here. It is deliberately not a `decoded_err`: nothing
-failed to decode, the overlay declined to claim a type, and counting it would
-move the corpus off `Decode errors: 0` for a field never decoded.
+`value_i64 = 1065353216` with `Decode errors` still zero. The resolver
+discards the stale handle association. Independent evidence, such as a
+matching checksum on the new property, can still supply its type. Only a
+field that remains unresolved increments `handle_conflicts_refused`. It
+also increments `not_in_table`. It contributes no `decoded_err` because
+the overlay never tried to decode it.
 
 ## FRepMovement finiteness is enforced
 
