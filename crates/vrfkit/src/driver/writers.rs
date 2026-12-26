@@ -21,7 +21,7 @@ use vrf_export::{ExportError, Table, TableWriter};
 
 use crate::error::{CliError, io_at};
 
-/// One message per full Arrow batch. Even packets with many fields are split
+/// At most one Arrow batch per message. Even packets with many fields are split
 /// at that boundary, so the writer can use the received buffer in place.
 const WRITER_BATCH_ROWS: usize = vrf_export::writer::MAX_BUFFERED_ROWS;
 
@@ -132,6 +132,11 @@ pub(super) struct WriterThread<T> {
     recycled: Option<Receiver<Vec<T>>>,
     handle: Option<thread::JoinHandle<Result<(), ExportError>>>,
     batch: Vec<T>,
+    // Apply the table's byte cap before records can accumulate in the
+    // producer or the queue. The consumer enforces it across messages.
+    batch_bytes: usize,
+    byte_limit: usize,
+    row_bytes: fn(&T) -> usize,
     /// Names the failing table in an error message.
     table: &'static str,
     /// Why the writer stopped, once `ship` joined it. The error went to that
@@ -157,6 +162,9 @@ impl<T: Send + 'static> WriterThread<T> {
             recycled: Some(recycled),
             handle: Some(handle),
             batch: Vec::with_capacity(WRITER_BATCH_ROWS),
+            batch_bytes: 0,
+            byte_limit: 0,
+            row_bytes: |_| 0,
             table,
             failure: None,
         }
@@ -168,19 +176,22 @@ impl<T: Send + 'static> WriterThread<T> {
         Tb: Table<Row = T> + 'static,
         W: Write + Send + 'static,
     {
-        Self::spawn(table, move |batches, give_back| {
+        let mut worker = Self::spawn(table, move |batches, give_back| {
             for mut batch in batches {
                 writer.push_buffer(&mut batch)?;
                 let _ = give_back.try_send(batch);
             }
             writer.finish()
-        })
+        });
+        worker.byte_limit = Tb::MAX_BUFFERED_BYTES;
+        worker.row_bytes = Tb::retained_bytes;
+        worker
     }
 
     /// Move `records` into the pending batch, shipping it once it is full.
     /// Never grows the batch past [`WRITER_BATCH_ROWS`].
     pub(super) fn append(&mut self, records: &mut Vec<T>) -> Result<(), CliError> {
-        if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
+        if self.byte_limit == 0 && records.len() < WRITER_BATCH_ROWS - self.batch.len() {
             self.batch.append(records);
             return Ok(());
         }
@@ -190,20 +201,42 @@ impl<T: Send + 'static> WriterThread<T> {
     }
 
     fn extend(&mut self, mut rows: impl Iterator<Item = T>) -> Result<(), CliError> {
+        if self.byte_limit != 0 {
+            for row in rows {
+                let charge = (self.row_bytes)(&row);
+                if !self.batch.is_empty()
+                    && self.batch_bytes.saturating_add(charge) > self.byte_limit
+                {
+                    self.ship_and_recycle()?;
+                }
+                self.batch_bytes = self.batch_bytes.saturating_add(charge);
+                self.batch.push(row);
+                if self.batch_bytes >= self.byte_limit || self.batch.len() == WRITER_BATCH_ROWS {
+                    self.ship_and_recycle()?;
+                }
+            }
+            return Ok(());
+        }
         loop {
             let space = WRITER_BATCH_ROWS - self.batch.len();
             self.batch.extend(rows.by_ref().take(space));
             if self.batch.len() < WRITER_BATCH_ROWS {
                 return Ok(());
             }
-            self.ship()?;
-            // A blocked send gives the worker time to return a buffer.
-            self.batch = self
-                .recycled
-                .as_ref()
-                .and_then(|recycled| recycled.try_recv().ok())
-                .unwrap_or_else(|| Vec::with_capacity(WRITER_BATCH_ROWS));
+            self.ship_and_recycle()?;
         }
+    }
+
+    fn ship_and_recycle(&mut self) -> Result<(), CliError> {
+        self.ship()?;
+        self.batch_bytes = 0;
+        // A blocked send gives the worker time to return a buffer.
+        self.batch = self
+            .recycled
+            .as_ref()
+            .and_then(|recycled| recycled.try_recv().ok())
+            .unwrap_or_else(|| Vec::with_capacity(WRITER_BATCH_ROWS));
+        Ok(())
     }
 
     fn ship(&mut self) -> Result<(), CliError> {
@@ -315,6 +348,26 @@ mod tests {
         let (sizes, rows) = rx.recv().unwrap();
         assert_eq!(sizes, [n, n, n, n, 5]);
         assert!(rows.into_iter().eq(0..4 * n + 5));
+    }
+
+    #[test]
+    fn byte_budget_applies_across_packets_and_before_queueing() {
+        let (tx, rx) = mpsc::channel();
+        let mut writer = WriterThread::spawn("test", move |batches, _| {
+            tx.send(batches.into_iter().collect::<Vec<_>>()).unwrap();
+            Ok(())
+        });
+        writer.byte_limit = 10;
+        writer.row_bytes = |n| *n;
+        writer.append(&mut vec![2, 3]).unwrap();
+        assert_eq!(writer.batch_bytes, 5);
+        writer.extend([5, 0, 9, 2, 11, 1].into_iter()).unwrap();
+        assert_eq!(writer.batch_bytes, 1);
+        writer.finish().unwrap();
+        assert_eq!(
+            rx.recv().unwrap(),
+            [vec![2, 3, 5], vec![0, 9], vec![2], vec![11], vec![1]]
+        );
     }
 
     #[test]

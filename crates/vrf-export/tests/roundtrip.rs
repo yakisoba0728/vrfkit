@@ -470,20 +470,26 @@ fn make_actor_record(i: u32, is_open: bool) -> ActorRecord {
         class_path: if i % 4 == 0 {
             None
         } else {
-            Some(format!(
-                "/Game/Characters/Agent_{}/Agent_{}_PC.Agent_{}_PC_C",
-                i % 5,
-                i % 5,
-                i % 5
-            ))
+            Some(
+                format!(
+                    "/Game/Characters/Agent_{}/Agent_{}_PC.Agent_{}_PC_C",
+                    i % 5,
+                    i % 5,
+                    i % 5
+                )
+                .into(),
+            )
         },
         archetype_path: if is_open && i % 3 != 0 {
-            Some(format!(
-                "/Game/Characters/Agent_{}/Agent_{}_PC.Default__Agent_{}_PC_C",
-                i % 5,
-                i % 5,
-                i % 5
-            ))
+            Some(
+                format!(
+                    "/Game/Characters/Agent_{}/Agent_{}_PC.Default__Agent_{}_PC_C",
+                    i % 5,
+                    i % 5,
+                    i % 5
+                )
+                .into(),
+            )
         } else {
             None
         },
@@ -1042,7 +1048,7 @@ mod dictionary_encoding {
         (0..ROWS)
             .map(|i| PartialRecord {
                 source: if i % 2 == 0 { "main" } else { "checkpoint" },
-                checkpoint_id: (i % 2 == 1).then(|| format!("checkpoint-{i}")),
+                checkpoint_id: (i % 2 == 1).then(|| format!("checkpoint-{i}").into()),
                 payload_kind: "current_fragment",
                 reason: "missing_initial",
                 source_packet_id: i as i32,

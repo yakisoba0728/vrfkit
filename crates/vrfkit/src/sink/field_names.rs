@@ -37,6 +37,7 @@ use super::rpc::ParamRoute;
 /// block's path is a fresh `Arc`, and this bound is what stops the memo
 /// growing with them.
 const MAX_GROUPS: usize = 4_096;
+const MAX_GROUP_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Handles remembered per group; a handle past it is answered without the
 /// memo. Declared slot counts are far below it, but the handle is off the wire.
@@ -51,6 +52,7 @@ pub(super) struct FieldNameMemo {
     /// The entries, in the order they were created; `index` and `last` hold
     /// positions in it.
     groups: Vec<GroupNames>,
+    path_bytes: usize,
     /// The key and position of the entry the last call returned: a block's
     /// fields all name one path, so most calls skip the hash probe.
     last: Option<(usize, usize)>,
@@ -143,12 +145,18 @@ impl FieldNameMemo {
         let position = match self.last {
             Some((last_key, position)) if last_key == key => position,
             _ => {
-                if self.groups.len() >= MAX_GROUPS && !self.index.contains_key(&key) {
+                // Keep a lone outlier only until another path is requested.
+                if (self.groups.len() >= MAX_GROUPS
+                    || self.path_bytes.saturating_add(path.len()) > MAX_GROUP_PATH_BYTES)
+                    && !self.index.contains_key(&key)
+                {
                     self.index.clear();
                     self.groups.clear();
+                    self.path_bytes = 0;
                 }
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
+                    self.path_bytes += path.len();
                     groups.push(GroupNames {
                         path: Arc::clone(path),
                         lookup: GroupLookup::new(cache, path),
@@ -957,6 +965,11 @@ mod tests {
         memo.group(&cache, &first);
         assert_eq!(memo.groups.len(), MAX_GROUPS);
         memo.group(&cache, &Arc::from("Last"));
+        assert_eq!(memo.groups.len(), 1);
+        assert_eq!(memo.path_bytes, 4);
+        memo.path_bytes = MAX_GROUP_PATH_BYTES;
+        memo.group(&cache, &first);
+        assert_eq!(memo.path_bytes, first.len());
         assert_eq!(memo.groups.len(), 1);
     }
 

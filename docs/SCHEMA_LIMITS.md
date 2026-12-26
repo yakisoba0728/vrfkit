@@ -27,8 +27,26 @@ applies to cumulative path input. The existing per-group wire checks remain sepa
 represent 32 MiB of logical field-slot storage on the measured x86_64 target;
 the string budget measures logical UTF-8 lengths. Hash maps, temporary
 incoming groups, allocator overhead and spare vector capacity need additional
-memory. Neither budget limits total resident memory.
-GUID mappings and other parser components have their own resource behavior.
+memory. The limits are independent of total resident memory.
+
+## Packet and export limits
+
+A partial assembly can hold 256 KiB of payload. All assemblies together can
+hold 64 MiB. The largest observed across 1,073 main streams and their
+checkpoints was 213,062 bits. Either refusal follows the existing partial
+payload preservation and resource counter path. In an export, a single
+packet can stage at most 64 MiB of field records, including their struct
+sizes, raw bytes, text values and repeated names. The checkpoint pass can
+hold 64 MiB of partial records while waiting for the main pass, counting
+each row, payload and checkpoint ID. Exceeding either staging limit fails
+the export before publication.
+
+Main and checkpoint actor tables charge 8 MiB of paths per row group.
+Their field tables charge 32 MiB of names, text and payloads. The writer
+queue also enforces each table's budget per batch. A single oversized row
+travels alone. Shared paths and checkpoint IDs are charged per occurrence
+because Arrow stores each occurrence. Path lookup caches evict entries
+at 8 MiB of text per map. Eviction affects only lookup cost.
 
 ## Admission and error behavior
 

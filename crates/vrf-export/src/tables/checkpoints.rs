@@ -187,10 +187,7 @@ checkpoint_table! {
     ],
     columns: |rows| FieldRecord::columns(rows.iter().map(|r| &r.field)),
     budget_mib: 32,
-    bytes: |row| row.field.group_path.len()
-        + row.field.field_name.as_ref().map_or(0, |name| name.len())
-        + row.field.raw_bits.as_ref().map_or(0, |raw| raw.len())
-        + row.field.value_str().map_or(0, str::len),
+    bytes: |row| row.field.variable_bytes(),
 }
 
 // Listed numbers 0.77-0.98, unlisted 1.07-1.93. The spawn columns are listed
@@ -211,8 +208,7 @@ checkpoint_table! {
     ],
     columns: |rows| ActorRecord::columns(rows.iter().map(|r| &r.actor)),
     budget_mib: 8,
-    bytes: |row| row.actor.class_path.as_ref().map_or(0, String::len)
-        + row.actor.archetype_path.as_ref().map_or(0, String::len),
+    bytes: |row| row.actor.variable_bytes(),
     initial_capacity: 4096,
 }
 
@@ -355,6 +351,10 @@ mod tests {
             CheckpointFieldsTable::retained_bytes(&field(a.clone())),
             4 + 5 + 5 + 1
         );
+        let mut main = field(a.clone()).field;
+        main.value = crate::FieldValue::Str("text".into());
+        assert_eq!(crate::FieldsTable::retained_bytes(&main), 5 + 5 + 1 + 4);
+        assert_eq!(crate::FieldsTable::MAX_BUFFERED_BYTES, 32 * 1024 * 1024);
         let batch =
             CheckpointFieldsTable::build_batch(&[field(a.clone()), field(b.clone())]).unwrap();
         assert_eq!(u32s(&batch, "checkpoint_index"), &[3, 4]);
@@ -392,6 +392,10 @@ mod tests {
             CheckpointActorsTable::retained_bytes(&actor(a.clone())),
             4 + 5
         );
+        let mut main = actor(a.clone()).actor;
+        main.archetype_path = main.class_path.clone();
+        assert_eq!(crate::ActorsTable::retained_bytes(&main), 5 + 5);
+        assert_eq!(crate::ActorsTable::MAX_BUFFERED_BYTES, 8 * 1024 * 1024);
         let actors =
             CheckpointActorsTable::build_batch(&[actor(a.clone()), actor(b.clone())]).unwrap();
         assert_eq!(u32s(&actors, "checkpoint_index"), &[3, 4]);

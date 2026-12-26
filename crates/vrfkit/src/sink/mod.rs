@@ -694,15 +694,20 @@ pub struct RecordBuffers {
     pub checkpoint_blocks: Vec<CheckpointBlockRecord>,
 }
 
+// One packet can deliver several independently reassembled bunches. Bound
+// the rows retained until the pass can call the drain, including their text.
+const MAX_PACKET_FIELD_BYTES: usize = 64 * 1024 * 1024;
+
 /// The export sink: turns `vrf-net` events into records for the Parquet
 /// writers. It borrows the `NetGuidCache` mutably because `vrf-net` calls
 /// `GuidPathSink::register_path` mid-packet, for package-map export bunches
 /// that declare GUID -> path mappings inline.
 pub struct ExportSink<'a> {
     pub cache: &'a mut NetGuidCache,
-    /// A refusal from the infallible inline path callback. The pass returns
-    /// it before exposing a packet built with an incomplete schema.
+    /// A refusal from an infallible sink callback. The pass returns it
+    /// before exposing a packet built with missing schema or rows.
     pub(crate) schema_error: Option<vrf_schema::SchemaError>,
+    packet_field_bytes: usize,
     channel_state: &'a mut ChannelState,
     pub time_ms: u32,
     pub packet_id: u32,
@@ -766,6 +771,7 @@ impl<'a> ExportSink<'a> {
             stats,
             retain_rows: true,
             schema_error: None,
+            packet_field_bytes: 0,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -845,11 +851,11 @@ impl<'a> ExportSink<'a> {
     /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_rows {
+        if !self.retain_rows || self.schema_error.is_some() {
             return;
         }
         let row = build(&mut self.channel_state.names);
-        self.records.fields.push(FieldRecord {
+        let record = FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,
             channel_index: self.current_channel,
@@ -863,7 +869,21 @@ impl<'a> ExportSink<'a> {
             bit_count: row.bit_count,
             raw_bits: row.raw_bits,
             value: row.value,
-        });
+        };
+        let requested = self
+            .packet_field_bytes
+            .saturating_add(std::mem::size_of::<FieldRecord>())
+            .saturating_add(record.variable_bytes());
+        if requested > MAX_PACKET_FIELD_BYTES {
+            self.schema_error = Some(vrf_schema::SchemaError::ResourceLimit {
+                resource: "packet field bytes",
+                requested,
+                limit: MAX_PACKET_FIELD_BYTES,
+            });
+            return;
+        }
+        self.packet_field_bytes = requested;
+        self.records.fields.push(record);
         if self.checkpoint_block_scope.is_some() {
             if let Some(block) = self.records.checkpoint_blocks.last_mut() {
                 block.field_row_count += 1;
@@ -1000,6 +1020,29 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    #[test]
+    fn a_packet_field_budget_includes_names_and_stops_allocating_after_refusal() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        sink.packet_field_bytes =
+            super::MAX_PACKET_FIELD_BYTES - std::mem::size_of::<vrf_export::FieldRecord>() - 2;
+        sink.push_field(|_| super::FieldValues {
+            field_name: Some("AB".into()),
+            ..Default::default()
+        });
+        assert_eq!(sink.packet_field_bytes, super::MAX_PACKET_FIELD_BYTES);
+        sink.push_field(|_| super::FieldValues::default());
+        assert!(matches!(
+            sink.schema_error,
+            Some(vrf_schema::SchemaError::ResourceLimit {
+                resource: "packet field bytes",
+                ..
+            })
+        ));
+        sink.push_field(|_| panic!("packet must not retain further records"));
+        assert_eq!(sink.records.fields.len(), 1);
     }
 
     #[test]

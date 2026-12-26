@@ -46,6 +46,10 @@ pub type FieldWriter<W> = TableWriter<FieldsTable, W>;
 
 impl Table for FieldsTable {
     type Row = FieldRecord;
+    const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
+    fn retained_bytes(row: &FieldRecord) -> usize {
+        row.variable_bytes()
+    }
     const DEFAULT_ROW_GROUP_SIZE: usize = DEFAULT_ROW_GROUP_SIZE;
     // Listed numbers 0.66-0.95, unlisted 1.07-3.16.
     const DICTIONARY_COLUMNS: &'static [&'static str] = &[

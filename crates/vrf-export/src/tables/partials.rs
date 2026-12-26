@@ -22,7 +22,9 @@ impl Table for PartialsTable {
         &["source", "checkpoint_id", "payload_kind", "reason"];
     const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
     fn retained_bytes(row: &PartialRecord) -> usize {
-        row.raw_bits.len() + row.checkpoint_id.as_ref().map_or(0, String::len)
+        row.raw_bits
+            .len()
+            .saturating_add(row.checkpoint_id.as_deref().map_or(0, str::len))
     }
     fn schema() -> Arc<Schema> {
         partials_schema_ref()

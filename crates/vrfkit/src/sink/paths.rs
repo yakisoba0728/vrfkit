@@ -168,6 +168,7 @@ struct Resolution {
 /// number in the thousands, and the bound stops a
 /// hostile stream of fresh GUIDs from growing the table without limit.
 const MAX_ENTRIES: usize = 16_384;
+const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Memo for [`ExportSink::resolve_block`]; see the module docs.
 #[derive(Debug, Clone, Default)]
@@ -179,9 +180,11 @@ pub(super) struct BlockPathMemo {
     /// Resolutions whose every GUID lookup found a value, or can only change
     /// when the GUID's own entry is rewritten.
     settled: FxHashMap<BlockKey, Resolution>,
+    settled_bytes: usize,
     /// Resolutions that saw a GUID with no path (or an outer with none): a new
     /// GUID can change them.
     provisional: FxHashMap<BlockKey, Resolution>,
+    provisional_bytes: usize,
 }
 
 impl BlockPathMemo {
@@ -190,13 +193,16 @@ impl BlockPathMemo {
         let (schema, mutate, insert) = stamps;
         if self.stamps != (schema, mutate) {
             self.settled.clear();
+            self.settled_bytes = 0;
             self.provisional.clear();
+            self.provisional_bytes = 0;
             self.stamps = (schema, mutate);
             self.insert_stamp = insert;
             return None;
         }
         if self.insert_stamp != insert {
             self.provisional.clear();
+            self.provisional_bytes = 0;
             self.insert_stamp = insert;
         }
         self.settled
@@ -207,15 +213,23 @@ impl BlockPathMemo {
 
     /// Remember a resolution made under the stamps `get` last saw.
     fn insert(&mut self, key: BlockKey, resolution: Resolution, saw_missing_guid: bool) {
-        let table = if saw_missing_guid {
-            &mut self.provisional
+        let (table, bytes) = if saw_missing_guid {
+            (&mut self.provisional, &mut self.provisional_bytes)
         } else {
-            &mut self.settled
+            (&mut self.settled, &mut self.settled_bytes)
         };
-        if table.len() >= MAX_ENTRIES {
-            table.clear();
+        let charge = resolution.path.len();
+        if charge > MAX_PATH_BYTES {
+            return;
         }
-        table.insert(key, resolution);
+        if table.len() >= MAX_ENTRIES || charge > MAX_PATH_BYTES - *bytes {
+            table.clear();
+            *bytes = 0;
+        }
+        *bytes += charge;
+        if let Some(old) = table.insert(key, resolution) {
+            *bytes -= old.path.len();
+        }
     }
 }
 
@@ -488,16 +502,25 @@ impl<'a> BlockLookup<'a> {
 
 impl ExportSink<'_> {
     /// Actor opens and closes carry the same class and archetype paths.
-    /// Build only the strings owned by the record.
+    /// Share the cache's exact paths and intern composed class names.
     pub(super) fn actor_paths(
-        &self,
+        &mut self,
         archetype: Option<NetworkGuid>,
-    ) -> (Option<String>, Option<String>) {
-        let (outer, path) = traced_archetype_paths(self.cache, archetype, &mut false);
-        let class = combined_candidate(outer, path)
-            .map(|parts| parts.concat())
-            .or_else(|| outer.map(str::to_owned));
-        (class, path.map(str::to_owned))
+    ) -> (Option<Arc<str>>, Option<Arc<str>>) {
+        let Some(guid) = archetype.filter(|guid| guid.is_valid()) else {
+            return (None, None);
+        };
+        let path = self.cache.get_path_arc_by_guid(guid.0);
+        let outer = self.cache.get_outer_path_arc(guid.0);
+        let class = match combined_candidate(outer.as_deref(), path.as_deref()) {
+            Some(parts) if !parts[1].is_empty() => Some(
+                self.channel_state
+                    .names
+                    .intern_fmt(|name| name.extend(parts)),
+            ),
+            _ => outer,
+        };
+        (class, path)
     }
 
     /// A ClassNetCache block's function count: its group's declared slot count,
@@ -984,6 +1007,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provisional_path_bytes_are_released_at_the_same_boundaries_as_the_memo() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        let header = actor_block(true);
+        sink.on_content_block(3, NetworkGuid(42), &header);
+        let bytes = sink.current_group_path.len();
+        let memo = &mut sink.channel_state.block_paths;
+        assert_eq!(memo.provisional_bytes, bytes);
+        let key = *memo.provisional.keys().next().unwrap();
+        let same = memo.provisional[&key].clone();
+        memo.insert(key, same.clone(), true);
+        assert_eq!(memo.provisional_bytes, bytes);
+        memo.provisional_bytes = MAX_PATH_BYTES;
+        memo.insert(
+            BlockKey {
+                channel_index: 8,
+                ..key
+            },
+            same,
+            true,
+        );
+        assert_eq!(memo.provisional_bytes, bytes);
+        assert_eq!(memo.provisional.len(), 1);
+        assert!(memo.get(&key, (0, 0, 1)).is_none());
+        assert_eq!(memo.provisional_bytes, 0);
+    }
+
     /// A repeat registration that changes nothing leaves the memo standing (if
     /// every re-declaration moved a stamp, the hit rate would collapse). The
     /// asserts read the memo's hit flag, so they hold whichever stamp moves.
@@ -1220,7 +1271,10 @@ mod tests {
             rig.cache.set_net_guid_path(9, &package, None).unwrap();
             let mut sink = rig.sink();
             sink.on_actor_open(&channel_open(5, 42, 8));
-            assert_eq!(sink.records.actors[0].class_path.as_ref(), Some(&combined));
+            assert_eq!(
+                sink.records.actors[0].class_path.as_deref(),
+                Some(combined.as_str())
+            );
             sink.on_content_block(5, NetworkGuid(42), &actor_block(true));
             (
                 sink.current_group_path.to_string(),

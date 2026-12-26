@@ -407,7 +407,7 @@ fn decode_records(
     let mut emit = |buffers: &mut RecordBuffers| {
         for partial in &mut buffers.partials {
             partial.source = "checkpoint";
-            partial.checkpoint_id = Some(metadata.identity.checkpoint_id.to_string());
+            partial.checkpoint_id = Some(metadata.identity.checkpoint_id.clone());
         }
         rows.fields += buffers.fields.len() as u64;
         rows.movement += buffers.movement.len() as u64;

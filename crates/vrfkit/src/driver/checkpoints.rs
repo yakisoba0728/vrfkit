@@ -13,7 +13,7 @@ use vrf_export::{
     CheckpointActorRecord, CheckpointActorsTable, CheckpointBlocksTable,
     CheckpointExportFieldsTable, CheckpointExportGroupsTable, CheckpointFieldRecord,
     CheckpointFieldsTable, CheckpointGuidEntriesTable, CheckpointNetGuidRecord,
-    CheckpointNetGuidsTable, PartialRecord,
+    CheckpointNetGuidsTable, PartialRecord, PartialsTable, Table,
 };
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
@@ -122,6 +122,26 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
     }
 }
 
+// These rows wait until all main partials are written. Cap their cumulative
+// size across snapshots, including the row structs even for empty payloads.
+const MAX_CHECKPOINT_PARTIAL_BYTES: usize = 64 * 1024 * 1024;
+
+fn reserve_partial_rows(used: &mut usize, incoming: &[PartialRecord]) -> Result<(), CliError> {
+    let mut bytes = *used;
+    for row in incoming {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<PartialRecord>())
+            .saturating_add(PartialsTable::retained_bytes(row));
+        if bytes > MAX_CHECKPOINT_PARTIAL_BYTES {
+            return Err(CliError::Usage(format!(
+                "checkpoint partial rows exceed the {MAX_CHECKPOINT_PARTIAL_BYTES}-byte buffer limit"
+            )));
+        }
+    }
+    *used = bytes;
+    Ok(())
+}
+
 /// What the checkpoint pass hands back to the main thread.
 #[derive(Default)]
 pub(super) struct CheckpointPass {
@@ -129,6 +149,7 @@ pub(super) struct CheckpointPass {
     /// Labelled with their checkpoint, for the main thread's
     /// `partials.parquet` writer, which counts them.
     pub partials: Vec<PartialRecord>,
+    partial_bytes: usize,
 }
 
 /// Decode every Checkpoint chunk in file order into `writers`, then close
@@ -158,7 +179,11 @@ fn process_chunk<W: Write + Send>(
     out: &mut CheckpointPass,
     plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
-    let CheckpointPass { stats, partials } = out;
+    let CheckpointPass {
+        stats,
+        partials,
+        partial_bytes,
+    } = out;
     let decoded = decode_checkpoint(
         payload,
         replay,
@@ -192,6 +217,7 @@ fn process_chunk<W: Write + Send>(
                             checkpoint: metadata.identity.clone(),
                             actor,
                         }))?;
+                    reserve_partial_rows(partial_bytes, &buffers.partials)?;
                     partials.append(&mut buffers.partials);
                 }
             }
@@ -271,6 +297,19 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let cost = out
+            .partials
+            .iter()
+            .map(|row| {
+                std::mem::size_of::<PartialRecord>() + row.raw_bits.len() + "checkpoint0".len()
+            })
+            .sum::<usize>();
+        assert_eq!(out.partial_bytes, cost);
+        let mut used = MAX_CHECKPOINT_PARTIAL_BYTES - cost;
+        reserve_partial_rows(&mut used, &out.partials).unwrap();
+        assert_eq!(used, MAX_CHECKPOINT_PARTIAL_BYTES);
+        assert!(reserve_partial_rows(&mut used, &out.partials).is_err());
+        assert_eq!(used, MAX_CHECKPOINT_PARTIAL_BYTES);
         let labels: Vec<_> = (out.partials.iter())
             .map(|row| (row.source, row.checkpoint_id.as_deref()))
             .collect();
