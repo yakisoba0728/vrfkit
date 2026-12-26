@@ -20,6 +20,7 @@ import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 import extract_recovered_rpcs as rpc
 from atomic_io import load_manifest
+from export_scan import is_u32
 from replication_schema import registries
 from wire_bits import ExactBits, WireError, iter_selected, text_mask
 
@@ -51,7 +52,7 @@ def selected(export, stream):
         columns = [*columns, "checkpoint_index", "checkpoint_id"]
         # Snapshots often have no windows. Main-stream groups are dense.
         probe = ["group_path", "field_name"]
-    return iter_selected(export / f"{stream}.parquet", columns, _mask, probe_columns=probe)
+    return iter_selected(export / f"{stream}.parquet", columns, _mask, probe_columns=probe, presence=gas.PROJECTION)
 
 
 def paired(rows):
@@ -98,13 +99,12 @@ def require_child(row, bits, child, schema):
 
 def classify(row, ordinal, child, call, stream, build, effects, volume, guids, actors):
     leaf, name = row["group_path"], row["field_name"]
+    gas.check_window(row, stream)
     whole = name == gas.UNRESOLVED
     if row["handle"] != (0xffffffff if whole else 0) or row["compatible_checksum"] is not None:
         raise WireError("route_identity")
     bits = window(row)
     scope = row.get("checkpoint_index")
-    if stream == "checkpoint_fields" and scope is None:
-        raise WireError("missing_checkpoint")
     schema = effects.get(scope)
     if leaf == gas.BARE and whole:
         require_child(row, bits, child, schema)
@@ -121,7 +121,7 @@ def classify(row, ordinal, child, call, stream, build, effects, volume, guids, a
     else:
         if call is None or not whole:
             raise WireError("unclassified")
-        if (call["identity"] != {k: v for k, v in row.items() if k != "raw_bits"}
+        if (call["identity"] != {k: v for k, v in row.items() if k not in ("raw_bits", "projected")}
                 or call["raw_bits_hex"] != bits.raw.hex()):
             raise WireError("rpc_source_mismatch")
         if call["status"] != "decoded" or call["call"] is None:
@@ -163,7 +163,8 @@ def audit_stream(export, stream, build, quality, effects, volume, records):
         whole = row["field_name"] == gas.UNRESOLVED
         counts["windows"] += 1
         counts["whole" if whole else "tails"] += 1
-        counts["input_bits"] += row["bit_count"] or 0
+        if is_u32(row["bit_count"]):
+            counts["input_bits"] += row["bit_count"]
         if whole and row["group_path"] == gas.BARE:
             counts["abilities_parents"] += 1
         try:

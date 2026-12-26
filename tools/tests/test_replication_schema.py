@@ -106,6 +106,25 @@ class CheckpointKeys(TempDirTestCase):
             with self.subTest(table=bad), self.assertRaisesRegex(ValueError, "checkpoint_index"):
                 registries(root, True)
 
+    def test_registry_schemas_are_checked_before_any_guid_or_class_join(self):
+        for key in ("net_guid", "outer_net_guid", "actor_net_guid", "checkpoint_index",
+                    "event", "class_path", "path"):
+            text = key in ("event", "class_path", "path")
+            for bad in ([b"x"] if text else [2., -1, 2**32]):
+                for checkpoint in ((True,) if key == "checkpoint_index" else (True, False)):
+                    with self.subTest(key=key, value=bad, checkpoint=checkpoint):
+                        root = self.tmp()
+                        for name, row in (("net_guids", dict(net_guid=2, path="A", outer_net_guid=0)),
+                                          ("actors", dict(actor_net_guid=2, event="open", class_path="A"))):
+                            if checkpoint:
+                                row["checkpoint_index"] = 2
+                            if key in row:
+                                row[key] = bad
+                            prefix = "checkpoint_" if checkpoint else ""
+                            pq.write_table(pa.Table.from_pylist([row]), root / f"{prefix}{name}.parquet")
+                        with self.assertRaisesRegex(ValueError, key):
+                            registries(root, checkpoint)
+
     def test_snapshot_lookup_refuses_the_main_stream_as_a_scope(self):
         root = self.tmp()
         pq.write_table(pa.table({"checkpoint_index": [0], "net_guid": [2], "path": ["a"],

@@ -12,7 +12,7 @@ from itertools import repeat
 
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (checkpoint_groups, column_rows, column_values, read_parquet,
-                       require_checkpoint_keys)
+                       InputError, require_text_columns, uint32_column)
 
 
 @dataclass
@@ -81,7 +81,11 @@ def registries(export, checkpoint):
 
     def rows(name, *columns):
         table = read_parquet(export / f"{prefix}{name}.parquet", columns=[*keys, *columns])
-        require_checkpoint_keys(table, *keys)
+        for column in (*keys, *columns):
+            if column in ("path", "class_path", "event"):
+                require_text_columns(table.schema, column)
+            elif uint32_column(table[column], column, prefix + name).null_count and column != "outer_net_guid":
+                raise InputError(f"null {column} in {prefix}{name}")
         if checkpoint:
             return column_rows(table)
         return zip(repeat(None, len(table)), *(column_values(c) for c in table.columns), strict=True)

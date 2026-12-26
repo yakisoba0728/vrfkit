@@ -12,7 +12,8 @@ import math
 import struct
 
 from domain_lifetimes import Dormancy
-from wire_bits import WireError
+from export_scan import is_u32
+from wire_bits import WireError, require_u32_keys
 
 # The classes on which the map-to-effect location relation was measured.
 SMOKES = {"Ability_Smonk_E_MapTargetSmokeV2_C", "Ability_Iris_E_MT_Smoke_Production_C",
@@ -23,10 +24,20 @@ CAST_COLUMNS = ("component_actor_net_guid", "slot", "round", "round_phase", "cas
                 "cast_x", "cast_y", "cast_z", "first_seen_ms", "last_seen_ms", "effect_locations")
 
 
+def _valid_axis(value):
+    return type(value) in (int, float) and abs(value) <= 1e37
+
+
+def _prior_owner(owner, value, ordinal, at):
+    return (owner and is_u32(owner["value"]) and owner["value"] and owner["value"] == value
+            and owner["physical_row_ordinal"] < ordinal and owner["time_ms"] <= at["time_ms"]
+            and owner["packet_id"] <= at["packet_id"])
+
+
 def spawn_axis(value):
     """Spawn coordinates use a divisor of ten, then export to binary32.
     Round half away from zero. A nearby binary32 value is not a match."""
-    if not math.isfinite(value) or abs(value) > 1e37:
+    if not _valid_axis(value):
         raise WireError("invalid_effect_location")
     units = math.floor(abs(value) * 10 + 0.5)
     return struct.unpack("<f", struct.pack("<f", math.copysign(units / 10, value)))[0]
@@ -49,6 +60,9 @@ class Timeline:
         dormancy = Dormancy()
         for index, actor in enumerate(actors):
             guid = actor["actor_net_guid"]
+            if guid is None:
+                continue
+            require_u32_keys(index, actor, "actors", "actor_net_guid", "packet_id", "time_ms")
             if not guid or guid & 1:
                 continue
             woke = dormancy.continues(guid, actor["event"])
@@ -66,7 +80,7 @@ class Timeline:
         for event in events:
             time, number = event["time1"], event["word0"]
             if event["group"] == "roundStarted":
-                if number is None or time is None or self.starts.setdefault(time, number) != number:
+                if not is_u32(number) or not is_u32(time) or self.starts.setdefault(time, number) != number:
                     raise WireError("round_boundary")
         self.times = sorted(self.starts)
 
@@ -75,7 +89,7 @@ class Timeline:
         return self.starts[self.times[i - 1]] if i else None
 
     def actor(self, guid):
-        if guid in self.conflicts:
+        if not is_u32(guid) or guid in self.conflicts:
             return None
         return self.opens.get(guid)
 
@@ -120,15 +134,14 @@ class CastIndex:
                          location_count=len(call["locations"]), position=position, owner=owner,
                          cast_index=None, effect_location_index=None)
             self.points.append(point)
-            if (owner is None or not owner["value"] or owner["value"] != call["owner_net_guid"]
-                    or owner["physical_row_ordinal"] >= call["source_row_ordinal"]):
+            if not _prior_owner(owner, call["owner_net_guid"], call["source_row_ordinal"], call):
                 point["status"] = "owner_unverified"
                 continue
             if call["locations_source"] not in (
                     "typed row", "child rows and window agree", "recovered ClassNetCache"):
                 point["status"] = "unverified_location"
                 continue
-            if not position or not all(v is not None and math.isfinite(v) for v in xyz(position)):
+            if not position or not all(map(_valid_axis, xyz(position))):
                 point["status"] = "missing_location"
                 continue
             x, y, z = xyz(position)
@@ -179,7 +192,7 @@ class CastIndex:
 
     def find(self, source, opening):
         position = tuple(opening["spawn_" + k] for k in "xyz")
-        if not all(v is not None and math.isfinite(v) for v in position):
+        if not all(map(_valid_axis, position)):
             return []
         return [(i, j) for i, j in self.by_spawn.get((source, position), ())
                 if abs(self.casts[i]["first_seen_ms"] - opening["time_ms"]) <= SPAWN_MS]
@@ -224,8 +237,7 @@ def associate(index, timeline, inventory, owner, record):
             or not all(timeline.current(v["time_ms"]) == number for v in observations)):
         return "round_disagreement"
     record["item_owner"] = owner
-    if (owner is None or owner["value"] != source
-            or owner["physical_row_ordinal"] >= first["physical_row_ordinal"]):
+    if not _prior_owner(owner, source, first["physical_row_ordinal"], first):
         return "owner_unverified"
     # The named slot comes from the independent statistics stream. Require
     # exactly one matching item in its observed contents at the first update.
@@ -239,8 +251,9 @@ def associate(index, timeline, inventory, owner, record):
     if len(choices) != 1:
         return "ambiguous_item" if choices else "slot_disagreement"
     (k,) = choices
-    witness = inventory.lookup(source, cast["slot"], k)
-    if max(witness["contents_row_ordinal"], witness["slot_row_ordinal"]) >= first["physical_row_ordinal"]:
+    witness = inventory.lookup(source, cast["slot"], k, at=(first["time_ms"], first["packet_id"]))
+    if (witness["status"] != "observed"
+            or max(witness["contents_row_ordinal"], witness["slot_row_ordinal"]) >= first["physical_row_ordinal"]):
         return "inventory_order"
     order = cast["slot_order"]
     if cast["order_evidence"] == "multi_click" and index.points[cast["order_point_index"]]["actor_net_guid"] != item:

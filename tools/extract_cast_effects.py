@@ -22,7 +22,7 @@ from effect_links import actor_ref, witness
 import extract_ability_stats as stats
 import extract_gameplay_effects as gas
 import extract_map_targeting as maps
-from inventory_slots import BUILDS, INVENTORY, MULTI, SLOT_FIELDS, InventoryState
+from inventory_slots import BUILDS, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
 from wire_bits import PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text
 
@@ -80,6 +80,7 @@ def context_groups(directory, counts):
                     groups[key] = {**context, "updates": [], "cast_index": None}
                 groups[key]["updates"].append({
                     "physical_row_ordinal": w["physical_row_ordinal"], "time_ms": row["time_ms"],
+                    "packet_id": row["packet_id"],
                     "target_net_guid": row["actor_net_guid"], "component_net_guid": row["object_net_guid"],
                     "replication_id": item["replication_id"], "definition_net_guid": item["definition_net_guid"]})
                 counts["candidate_updates"] += 1
@@ -100,7 +101,8 @@ def state_rows(export, groups, clicks):
         return pc.or_(owner, inventory)
 
     columns = [*gas.COLUMNS, "value_i64"]
-    for i, row in iter_selected(export / "fields.parquet", columns, mask):
+    presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
+    for i, row in iter_selected(export / "fields.parquet", columns, mask, presence=presence):
         if row["field_name"] == "Owner" or (row["group_path"], row["field_name"]) in SLOT_FIELDS:
             yield i, row
 
@@ -155,11 +157,7 @@ class Evidence:
                 self.inventory.observe(i, row, self.build)
                 write = witness(row, i, row["value_i64"])
             except WireError as error:
-                actor = row["actor_net_guid"]
-                if path == INVENTORY:
-                    self.inventory.slots.pop((actor, h - 2), None)
-                else:
-                    self.inventory.items.pop((actor, row["object_net_guid"]), None)
+                self.inventory.discard(row)
                 write = self.reject(row, i, error)
             write_line(self.out, write)
 
@@ -172,6 +170,9 @@ def resolve(groups, index, timeline, evidence, counts):
         owner = evidence.owner(record["associated_net_guid"], ordinal)
         status = associate(index, timeline, evidence.inventory, owner, record)
         record["status"] = status
+        # The existing public context format stores ordinals and times only.
+        for update in record["updates"]:
+            del update["packet_id"]
         if status != "linked":
             continue
         matched.add(record["cast_index"])

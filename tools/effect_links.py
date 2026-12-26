@@ -30,7 +30,8 @@ def _private(row):
 def actor_ref(row, declared):
     name = row["field_name"]
     h, checksum = REFERENCES[name]
-    if (row["object_net_guid"] is not None or row["handle"] != h
+    if (row["object_net_guid"] is not None or type(row["handle"]) is not int or row["handle"] != h
+            or type(row["compatible_checksum"]) is not int or row.get("other_typed")
             or row["compatible_checksum"] != checksum
             or declared.get(row["group_path"], {}).get(h) != (name, checksum)):
         raise WireError("actor_reference_identity")

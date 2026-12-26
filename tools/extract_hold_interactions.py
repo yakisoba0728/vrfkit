@@ -25,10 +25,10 @@ import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, text, text_mask
+from wire_bits import WireError, iter_selected, require_u32_keys, text, text_mask
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
-COLUMNS = [*actions.COLUMNS, "value_f64"]
+COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
 COUNTS = ("user_packets", "starts", "clears", "change_only", "rewrites", "unlinked_rewrites",
           "orphan_clears", "closed", "interrupted", "clock_replaced", "open_at_end", "rejected",
           "auth_packets", "reciprocal_starts", "clock_offsets", "with_progress", "progress_samples",
@@ -36,7 +36,8 @@ COUNTS = ("user_packets", "starts", "clears", "change_only", "rewrites", "unlink
 
 
 def _packet_key(pair):
-    row = pair[1]
+    ordinal, row = pair
+    require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id", "channel_index", "actor_net_guid")
     return tuple(row[k] for k in wire.ID)
 
 
@@ -85,7 +86,7 @@ def _spans(users, counts):
             prior = users[span["start_user_index"]]
             origin = prior["windows"][0]
             if (values and row["channel_index"] == origin["channel_index"]
-                    and row["time_ms"] >= origin["time_ms"]):
+                    and row["time_ms"] >= origin["time_ms"] and row["packet_id"] >= origin["packet_id"]):
                 step = values["ChangeId"] - prior["values"]["ChangeId"]
             if kind == "clear" and step == 1:
                 span.update(status="closed", end_user_index=i)
@@ -106,20 +107,23 @@ def _spans(users, counts):
     return spans
 
 
-def _points(spawns, points, actor, start, end, time_ms):
+def _points(spawns, points, actor, start, end):
     """Require one preceding state and a continuous association through the clear."""
     states = {}
+    time_ms = end["time_ms"]
     for item in spawns:
-        if item["physical_row_ordinal"] >= start:
+        if item["physical_row_ordinal"] >= start["physical_row_ordinal"]:
             break
         states[item["actor_net_guid"]] = item
     matches = [s for s in states.values() if s["value"] == actor]
     if len(matches) != 1:
         return None
     spawn, = matches
+    if spawn["time_ms"] > start["time_ms"] or spawn["packet_id"] > start["packet_id"]:
+        return None
     state = spawn["actor_net_guid"]
     for item in spawns:
-        if (start <= item["physical_row_ordinal"] <= end
+        if (start["physical_row_ordinal"] <= item["physical_row_ordinal"] <= end["physical_row_ordinal"]
                 and (item["actor_net_guid"] == state or item["value"] == actor)):
             return None
     result = {"state_net_guid": state, "spawn": spawn}
@@ -130,6 +134,7 @@ def _points(spawns, points, actor, start, end, time_ms):
         prior = earlier[-1] if earlier else None
         diff = None
         if (len(writes) == 1 and prior and prior["physical_row_ordinal"] < writes[0]["physical_row_ordinal"]
+                and prior["packet_id"] <= writes[0]["packet_id"]
                 and writes[0]["value"] is not None and prior["value"] is not None):
             diff = writes[0]["value"] - prior["value"]
         result[key] = {"earlier": prior, "at_end": writes, "difference": diff}
@@ -193,8 +198,7 @@ def _holds(users, spans, guids, actors, authority, samples, clocks, spawns, poin
             if proof and not any(tick < e["time_ms"] < t for e in auth):
                 result["progress"] = _progress(samples[target, component], tick, t, offset)
             if span["status"] == "closed":
-                result["ultimate_points"] = _points(spawns, points, actor, start["physical_row_ordinal"],
-                                                     end["physical_row_ordinal"], t)
+                result["ultimate_points"] = _points(spawns, points, actor, start, end)
         counts[result["status"]] += 1
         counts["reciprocal_starts"] += proof is not None
         counts["clock_offsets"] += offset is not None

@@ -15,10 +15,11 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
+from export_scan import is_u32
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
-from wire_bits import PendingTuples, WireError, iter_selected, raw_hex, text
+from wire_bits import VALUE_COLUMNS, InputError, PendingTuples, WireError, iter_selected, raw_hex, text
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
@@ -40,6 +41,7 @@ STREAMS = ("fields", "checkpoint_fields")
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           *(f"{prefix}{table}.parquet" for prefix in ("", "checkpoint_")
             for table in ("fields", "actors", "net_guids")))
+PROJECTION = ("projected", VALUE_COLUMNS)
 COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index",
            "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
 
@@ -133,21 +135,36 @@ def _columns(stream):
 
 
 def selected_rows(export, stream):
-    return iter_selected(export / f"{stream}.parquet", _columns(stream), _mask)
+    return iter_selected(export / f"{stream}.parquet", _columns(stream), _mask, presence=PROJECTION)
 
 
 def _pending(stream, limit_bytes):
-    return PendingTuples(_mask, _columns(stream), limit_bytes=limit_bytes)
+    return PendingTuples(_mask, _columns(stream), limit_bytes=limit_bytes, presence=PROJECTION)
+
+
+def check_window(row, stream):
+    """Both preserved windows and decoded deltas require exact coordinates and no projections."""
+    if row.get("projected"):
+        raise WireError("effect_projection")
+    if (not all(is_u32(row[key]) for key in ("actor_net_guid", "time_ms", "packet_id", "channel_index"))
+            or row["object_net_guid"] is not None and not is_u32(row["object_net_guid"])):
+        raise WireError("window_coordinates")
+    if stream == "checkpoint_fields" and not is_u32(row["checkpoint_index"]):
+        raise WireError("missing_checkpoint")
+    if not is_u32(row["handle"]):
+        raise WireError("route_identity")
 
 
 def observation(row, ordinal, stream, build, schema, guids, actors):
     route = ROUTES[(row["group_path"], row["field_name"])]
-    info = {k: v for k, v in row.items() if k != "raw_bits"}
+    info = {k: v for k, v in row.items() if k not in ("raw_bits", "projected")}
     raw = row["raw_bits"]
     record = {"population": stream, "physical_row_ordinal": ordinal, "route": route,
               "identity": info, "raw_bits_hex": raw_hex(raw),
-              "target_class": actors.get(row["actor_net_guid"]), "delta": None}
+              "target_class": None, "delta": None}
     try:
+        check_window(row, stream)
+        record["target_class"] = actors.get(row["actor_net_guid"])
         accepted = ACCEPTED.get((stream, route))
         if not accepted:
             raise WireError("unvalidated_stream")
@@ -160,7 +177,8 @@ def observation(row, ordinal, stream, build, schema, guids, actors):
             if record["target_class"] != TRAP_CLASS:
                 raise WireError("trap_actor")
             expected = TRAP
-        if guids.get(row["object_net_guid"]) != (expected, row["actor_net_guid"]):
+        if (not row["actor_net_guid"] or not row["object_net_guid"]
+                or guids.get(row["object_net_guid"]) != (expected, row["actor_net_guid"])):
             raise WireError("component_identity")
         if schema is None:
             raise WireError("missing_or_conflicting_schema")
@@ -188,7 +206,7 @@ class Histories:
     def __init__(self, counts, output):
         self.counts = counts
         self.output = output
-        self.keys = {}
+        self.keys, self.clocks = {}, {}
         self.open = defaultdict(dict)
 
     def close(self, item, reason, record=None):
@@ -202,6 +220,12 @@ class Histories:
     def update(self, record):
         meta, delta = record["identity"], record["delta"]
         key = (meta["actor_net_guid"], meta["object_net_guid"])
+        if delta is not None:
+            previous = self.clocks.get(key)
+            now = meta["time_ms"], meta["packet_id"]
+            if previous and (now[0] < previous[0] or now[1] < previous[1]):
+                raise InputError("gameplay effect updates out of order")
+            self.clocks[key] = now
         active = self.open[key]
         if delta is None or self.keys.get(key, 0) != delta["base_replication_key"]:
             if delta is not None:

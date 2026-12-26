@@ -114,6 +114,7 @@ class Evidence:
 
     def _delta(self, i, row, decoder, schema, actors):
         selected = {k: row[k] for k in gas.COLUMNS}
+        selected["projected"] = any(row[k] is not None for k in gas.VALUE_COLUMNS)
         record = gas.observation(selected, i, "fields", decoder.build, schema, decoder.registry, actors)
         delta = record["delta"]
         if delta is None:

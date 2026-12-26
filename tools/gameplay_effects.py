@@ -171,6 +171,8 @@ def decode(raw: bytes, bit_count: int, schema: Schema, *, wrapped: bool) -> dict
     """One exact update or a WireError. No per-item checksum bit, no suffix."""
     schema.check()
     bits = _Reader(raw, bit_count)
+    if bit_count % 8 and raw[-1] >> (bit_count % 8):
+        raise WireError("effect_padding")
     if wrapped:
         if bits.serialize_int(schema.slots) != 1:
             raise WireError("cnc_handle")

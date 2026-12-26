@@ -26,7 +26,7 @@ SMOKE = targeting.SMOKE
 CLICK = (10.125, -3.25, 1.0)
 LOCATION = (10.125, -3.25, 66.0)
 OTHER = (13.25, -16.5, 4.0)
-OWNER = {"physical_row_ordinal": 2, "value": PAWN}
+OWNER = {"physical_row_ordinal": 2, "value": PAWN, "time_ms": 90, "packet_id": 1}
 
 
 def cast(location=LOCATION, **changes):
@@ -60,6 +60,23 @@ def spawned(value=7777):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_aliased_clocks_coordinates_and_actor_ids_never_bless_an_effect(self):
+        index = links.CastIndex([cast()])
+        for change in (dict(time_ms=201), dict(packet_id=11), dict(value=80.0)):
+            index.click(0, click([CLICK]), dict(OWNER, **change))
+            self.assertEqual(index.points[-1]["status"], "owner_unverified")
+        for value in (False, True, "0", 2**1024):
+            with self.subTest(value=value), self.assertRaisesRegex(WireError, "invalid_effect_location"):
+                links.spawn_axis(value)
+        for field in ("word0", "time1"):
+            start = {"group": "roundStarted", "time1": 1, "word0": 1, field: True}
+            with self.subTest(field=field), self.assertRaisesRegex(WireError, "round_boundary"):
+                links.Timeline([], [start])
+        for field in ("actor_net_guid", "packet_id", "time_ms"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                links.Timeline([dict(spawn(), **{field: float(spawn()[field])})], [])
+        self.assertIsNone(links.Timeline([spawn()], []).actor(float(CAUSER)))
+
     def test_context_word_checks_count_only_first_observations_in_the_linked_slot(self):
         index = links.CastIndex([
             cast(first_seen_ms=201), cast(first_seen_ms=199), cast(first_seen_ms=200),
@@ -164,7 +181,7 @@ class MatchingTests(unittest.TestCase):
         actors = [open_actor(PAWN, "Character"), open_actor(ITEM, SMOKE), spawn()]
         event = {"time1": 1, "word0": 1, "group": "roundStarted"}
         context = {"source_net_guid": PAWN, "causer_net_guid": CAUSER, "associated_net_guid": ITEM,
-                   "extra_word": 0, "updates": [{"physical_row_ordinal": 8, "time_ms": 201}]}
+                   "extra_word": 0, "updates": [{"physical_row_ordinal": 8, "time_ms": 201, "packet_id": 11}]}
         for current, expected in ((actors, "ambiguous_location"), (actors + [spawn()], "unresolved_actor"),
                                   (actors + [dict(spawn(), event="close")], "outside_actor_interval")):
             tl = links.Timeline(current, [event])
@@ -262,6 +279,28 @@ class IntegrationTests(TempDirTestCase):
             self.assertEqual(receipt["counts"]["linked_contexts"], 0)
             self.assertEqual(receipt["counts"]["rejected"], int("bad_inventory" in kw or "wrong_owner" in kw))
             self.assertIsNone(effects.records(out, "contexts")[0]["cast_index"])
+
+    def test_incompatible_inventory_or_owner_evidence_breaks_the_link(self):
+        for index, key, bad in ((1, "value_bool", False), (2, "value_f64", 0.),
+                                (0, "value_str", ""), (0, "time_ms", 211), (0, "packet_id", 211),
+                                (1, "packet_id", 211), (2, "time_ms", 211)):
+            root = self.tmp()
+            src = synthetic(root)
+            file = src / "fields.parquet"
+            with pq.ParquetFile(file) as reader:
+                table = reader.read()
+            rows = table.to_pylist()
+            rows[index][key] = bad
+            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), file)
+            with self.subTest(index=index, key=key):
+                if key == "value_str":  # The map reader checks Owner before the inventory scan.
+                    with self.assertRaisesRegex(WireError, "Owner"):
+                        tool.extract(src, root / "report")
+                    continue
+                receipt = tool.extract(src, root / "report")
+                self.assertEqual(receipt["counts"]["linked_contexts"], 0)
+                if key.startswith("value_"):
+                    self.assertGreaterEqual(receipt["counts"]["invalid_state_writes"], 1)
 
     def test_declaration_and_build_drift_refuse_publication(self):
         old = "++Ares-Core+release-11.06"

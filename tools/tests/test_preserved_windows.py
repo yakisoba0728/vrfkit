@@ -64,7 +64,8 @@ def setup(root, main, checkpoints=(), **kwargs):
 
 
 def bare_patch():
-    return field_row(group_path="PatchVolume", field_name=U, handle=0xffffffff, **window_row())
+    return field_row(group_path="PatchVolume", field_name=U, handle=0xffffffff, time_ms=10,
+                     packet_id=2, channel_index=3, actor_net_guid=20, object_net_guid=30, **window_row())
 
 
 def arm():
@@ -96,6 +97,29 @@ class PreservedTests(TempDirTestCase):
         self.assertEqual(main_result["counts"]["paired_children"], 1)
         self.assertEqual(result["checkpoint_fields"]["routes"], {"rep_layout_tail": 1})
         self.assertEqual(run_cli(audit.main, "--export-dir", str(src))[0], 0)
+
+    def test_preserved_primary_and_child_projections_are_raw_only(self):
+        for rows, i in ((pair(), 0), (pair(), 1), ([bare_patch()], 0), ([arm()], 0)):
+            rows[i]["value_bool"] = False
+            with self.subTest(name=rows[i]["group_path"], i=i):
+                result = audit.check(setup(self.tmp(), rows))["fields"]
+                self.assertEqual(result["counts"]["rejected"], 1)
+                self.assertFalse(result["routes"])
+
+    def test_patch_primaries_with_missing_coordinates_cannot_be_counted(self):
+        for key in ("time_ms", "packet_id", "actor_net_guid", "channel_index"):
+            bad = dict(bare_patch(), **{key: None})
+            with self.subTest(key=key):
+                self.assertEqual(audit.check(setup(self.tmp(), [bad]))["fields"]["errors"],
+                                 {"window_coordinates": 1})
+
+    def test_nonintegral_coordinates_never_match_a_preserved_parent(self):
+        for key in ("time_ms", "packet_id", "actor_net_guid", "handle", "channel_index"):
+            parent, child = pair()
+            parent[key] = float(parent[key])
+            with self.subTest(key=key), patch.object(audit, "selected", return_value=enumerate([parent, child])):
+                src = setup(self.tmp(), pair())
+                self.assertFalse(audit.check(src)["fields"]["ok"])
 
     def test_bad_parent_or_bad_child_never_counts_as_success(self):
         for change in (dict(packet_id=9), dict(channel_index=6), dict(actor_net_guid=12),
