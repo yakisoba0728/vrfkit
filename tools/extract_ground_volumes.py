@@ -38,7 +38,7 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from export_scan import declaration_groups, declaration_members
-from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
+from wire_bits import (VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
                        iter_selected, load_net_guids, raw_hex, read_parquet, require_text_columns,
                        require_u32_keys, same_coordinates, text_mask)
 
@@ -364,7 +364,8 @@ def _selected_rows(path, checkpoint, collect):
     groups, names = pa.array(list(ROUTE_BY_GROUP)), pa.array(list(WINDOW_KINDS))
     return iter_selected(path, columns, lambda b: pc.and_(
         text_mask(b, "group_path", pc.is_in, groups),
-        text_mask(b, "field_name", pc.is_in, names)), collect=collect)
+        text_mask(b, "field_name", pc.is_in, names)), collect=collect,
+        presence=("projected", VALUE_COLUMNS), text_columns=("group_path", "field_name"))
 
 
 def owner_classes(export_dir: Path) -> dict:
@@ -384,7 +385,7 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
     route = ROUTE_BY_GROUP[row["group_path"]]
     record = {"population": population, "physical_row_ordinal": ordinal, "route": route,
               "window_kind": WINDOW_KINDS[row["field_name"]],
-              "identity": {k: v for k, v in row.items() if k != "raw_bits"},
+              "identity": {k: v for k, v in row.items() if k not in ("raw_bits", "projected")},
               "raw_bits_hex": raw_hex(row["raw_bits"])}
     items, counts = [], Counter()
     try:
@@ -395,7 +396,8 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
             raise WireError("unvalidated_build")
         # REP_LAYOUT_TAIL rows carry handle 0 and UNRESOLVED_CNC rows u32::MAX.
         expected = 0 if row["field_name"] == REP_LAYOUT_TAIL else 0xFFFFFFFF
-        if row["handle"] != expected or not same_coordinates(row, row):
+        if (row["handle"] != expected or not same_coordinates(row, row)
+                or row["compatible_checksum"] is not None or row.get("projected")):
             raise WireError("route_identity")
         entries, items, counts = decode_window(row["raw_bits"], row["bit_count"], schema)
         record["status"] = "decoded_exact"

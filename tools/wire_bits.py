@@ -1335,7 +1335,7 @@ def require_projection(source, columns):
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False, require_columns=False, collect=(), presence=None):
+                  as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=()):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -1352,6 +1352,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     the requested column order. A missing column on a selected batch is an
     error in this mode because it would shift every following value.
     Set `require_columns` to check the projection even for an empty result.
+    `text_columns` also checks the types of specific labels before filtering.
     Other readers may deliberately request optional fields for old exports.
 
     For presence=(label, names), append one Boolean indicating whether any
@@ -1373,6 +1374,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
             require_projection(source, columns)
+        if text_columns:
+            require_text_columns(source.schema_arrow, *text_columns)
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names

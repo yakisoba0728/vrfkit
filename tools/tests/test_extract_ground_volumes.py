@@ -723,6 +723,24 @@ class CliTests(TempDirTestCase):
         self.assertEqual(set(receipt["counts"]), set(gv.COUNTERS))
         self.assertTrue(all(value == 0 for value in receipt["counts"].values()))
 
+    def test_a_raw_marker_cannot_also_be_a_typed_value_or_claim_a_checksum(self):
+        for key, value in (("value_bool", False), ("value_str", ""), ("value_i64", 0),
+                           ("value_f64", 0.), ("compatible_checksum", 1)):
+            root = self.tmp()
+            source = make_export(root, [window_row()])
+            path = source / "fields.parquet"
+            if key == "compatible_checksum":
+                replace_column_value(path, key, value)
+            else:
+                pq.write_table(read_parquet(path).append_column(key, pa.array([None, value])), path)
+            with self.subTest(key=key):
+                receipt = gv.extract(source, root / "out")
+                self.assertEqual(receipt["counts"]["rejected"], 1)
+                self.assertEqual(receipt["counts"]["changed_items"], 0)
+                record = json.loads((root / "out/windows.ndjson").read_bytes())
+                self.assertNotIn("projected", record["identity"])
+                self.assertTrue(record["raw_bits_hex"])
+
     def test_non_integer_owner_cannot_link_a_valid_polygon(self):
         root = self.tmp()
         source = make_export(root, [window_row()])

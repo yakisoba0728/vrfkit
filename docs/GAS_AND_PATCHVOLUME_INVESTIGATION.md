@@ -283,5 +283,11 @@ builds cause a rejection and a nonzero exit. On the earlier 1,018-export
 sample this reader produced 4,430,654 observations with zero rejections
 and an independent reader agreed with every boundary.
 
+Both the numeric and gameplay readers expect raw windows. A populated
+typed column (including zero, false or the empty string) or a checksum
+on one of these markers rejects the row. The numeric reader stops before
+publication if its source coordinates are invalid or the ID changes for
+one checkpoint index.
+
 `PatchVolume` uses a related delta header and a different item schema.
 See [ground volume cells and their status](GROUND_VOLUMES.md).

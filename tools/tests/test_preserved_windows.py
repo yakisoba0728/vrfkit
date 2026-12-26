@@ -98,6 +98,29 @@ class PreservedTests(TempDirTestCase):
         self.assertEqual(result["checkpoint_fields"]["routes"], {"rep_layout_tail": 1})
         self.assertEqual(run_cli(audit.main, "--export-dir", str(src))[0], 0)
 
+    def test_checkpoint_field_and_registry_labels_must_agree(self):
+        for name in ("export_fields", "export_groups", "net_guids", "actors"):
+            with self.subTest(table=name):
+                src = setup(self.tmp(), [], [checkpoint()])
+                path = src / ("checkpoint_" + name + ".parquet")
+                write_rows(path, [dict(row, checkpoint_id="changed") for row in read_parquet(path).to_pylist()])
+                code, _, errors = run_cli(audit.main, "--export-dir", src)
+                self.assertEqual(code, 1)
+                self.assertNotIn(str(src), errors)
+
+    def test_reused_rpc_records_must_have_real_unsigned_ordinals_and_exact_coordinate_types(self):
+        for key, alias in (("physical_row_ordinal", False), ("physical_row_ordinal", 0.),
+                           ("channel_index", 1.), ("actor_net_guid", 22.)):
+            src = setup(self.tmp(), [arm()])
+            registry, actors = audit.registries(src, False)
+            record, = audit.rpc.observations(src, audit.rpc.schema_for(src), registry[None], actors[None])
+            if key == "physical_row_ordinal":
+                record[key] = alias
+            else:
+                record["identity"][key] = float(record["identity"][key])
+            with self.subTest(key=key, value=alias):
+                self.assertFalse(audit.check(src, records=[record])["ok"])
+
     def test_preserved_primary_and_child_projections_are_raw_only(self):
         for rows, i in ((pair(), 0), (pair(), 1), ([bare_patch()], 0), ([arm()], 0)):
             rows[i]["value_bool"] = False

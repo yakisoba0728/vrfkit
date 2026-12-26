@@ -145,8 +145,12 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   evidence in the spike interaction and gunfight reports.
 - Reject invalid checkpoint declaration keys and non-text names in the
   shared readers. A member with an out-of-range handle or a different
-  exported slot invalidates its own checkpoint scope.
-
+  exported slot invalidates its own checkpoint scope. Match snapshot labels
+  across selected fields, actor opens, NetGUIDs and declarations. Repeated
+  IDs at different indices still belong to independent snapshots.
+- Reject conflicting typed values on raw FastArray and ground-volume
+  windows. Check the original row and coordinate types when reusing an
+  RPC decode in the preserved-window audit.
 - Tie spike custody to one actor lifetime and retain the order of inventory
   changes within a frame. Map clicks use the ability actor's owner through
   the click row. Multi-click vector checks require exact finite coordinates.

@@ -23,6 +23,9 @@ to, input hashes before/after, and the hashes of the tool and of
 `wire_bits.py`). Rejected windows, including missing payloads, keep their
 status and cause a nonzero exit. A non-null `raw_bits` value of the wrong
 data type stops publication because it cannot be preserved as bytes.
+A raw window with a typed value, a checksum or inconsistent coordinates
+cannot supply any cells. A missing class on one open and a named class on
+another open of the same actor leave its owner class ambiguous.
 
 ## What was established
 

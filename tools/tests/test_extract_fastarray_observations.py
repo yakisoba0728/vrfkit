@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, replace_column_value, retained_parquet_readers, run_cli
+from support import TempDirTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
 import extract_fastarray_observations as fast
 from wire_fixtures import packed
 
@@ -181,6 +181,24 @@ class FastArrayTests(TempDirTestCase):
             with self.subTest(key=key):
                 self.assertEqual(run(source, root / "out"), (1, ""))
                 self.assertFalse((root / "out").exists())
+
+    def test_raw_projections_are_retained_as_rejections_even_for_false_or_empty(self):
+        for key, value in (("value_bool", False), ("value_str", ""), ("value_i64", 0),
+                           ("value_f64", 0.), ("compatible_checksum", 1)):
+            root = self.tmp()
+            row = field_row(CHAINED, *payload())
+            source = write_export(root, "++Ares-Core+release-13.05", fields=[row])
+            path = source / "fields.parquet"
+            if key == "compatible_checksum":
+                replace_column_value(path, key, value)
+            else:
+                pq.write_table(read_parquet(path).append_column(key, pa.array([value])), path)
+            with self.subTest(key=key):
+                self.assertEqual(run(source, root / "out")[0], 1)
+                record, = records(root / "out")
+                self.assertIsNone(record["structure"])
+                self.assertTrue(record["raw_bits_hex"])
+                self.assertNotIn("projected", record["identity"])
 
     def test_conflicting_labels_at_one_index_prevent_publication(self):
         row = field_row(CHAINED, *payload())

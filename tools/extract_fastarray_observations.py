@@ -12,16 +12,17 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import run_report_cli, sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
-from wire_bits import (Bits as _Bits, InputError, WireError, fastarray_header, raw_hex, remember_checkpoint,
-                       require_projection, require_text_columns, rows_at, same_coordinates, text, text_mask)
+from wire_bits import (VALUE_COLUMNS, Bits as _Bits, InputError, WireError, fastarray_header, field_pairs,
+                       iter_selected, raw_hex, remember_checkpoint, same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -102,69 +103,51 @@ def decode(raw: bytes, bit_count: int) -> dict:
             "consumed_bits": reader.pos}
 
 
-def route_mask(groups: pa.Array, names: pa.Array) -> pa.Array:
-    """True where a row's (group_path, field_name) is exactly one route's pair."""
-    pairs = [pc.fill_null(pc.and_(pc.equal(groups, group), pc.equal(names, name)), False)
-             for group, name in ROUTES.values()]
-    mask = pairs[0]
-    for pair in pairs[1:]:
-        mask = pc.or_(mask, pair)
-    return mask
-
-
+_ROUTES = field_pairs(ROUTES.values())
 _ROUTE_NAMES = pa.array(sorted({name for _, name in ROUTES.values()}))
 
 
-def _route_positions(batch, unselected):
-    """Resolve exact pairs only at field-name hits, preserving physical order."""
-    pairs = batch.select(["group_path", "field_name"])
-    named = pc.indices_nonzero(text_mask(
-        batch, "field_name", pc.is_in, _ROUTE_NAMES))
-    if not len(named):
-        return named
-    candidates = pairs.take(named)
-    exact = route_mask(text(candidates, "group_path"), text(candidates, "field_name"))
-    positions = named.filter(exact)
+def _mask(batch, unselected):
+    """Keep exact pairs. Count route names under other groups in the same pass."""
+    exact = _ROUTES(batch)
     if unselected is not None:
-        unselected[0] += len(named) - len(positions)
-    return positions
+        named = text_mask(batch, "field_name", pc.is_in, _ROUTE_NAMES)
+        unselected[0] += pc.sum(pc.and_(named, pc.invert(exact))).as_py() or 0
+    return exact
 
 
 def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
-    """(physical row ordinal, row) of every route row, in one pass. When
-    `unselected` is a one-element list, the rows `unselected_route_name_rows`
-    counts are added to it by the same pass."""
+    """Physical ordinals and fields on the measured routes, including rejections."""
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
-    ordinal, labels = 0, {}
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group_path", "field_name")
-        for batch in source.iter_batches(batch_size=32768, columns=columns, use_threads=False):
-            positions = _route_positions(batch, unselected)
-            for index, row in rows_at(batch, positions, ordinal):
-                if checkpoint and not remember_checkpoint(labels, row):
-                    raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
-                if not same_coordinates(row, row):
-                    raise InputError(f"invalid FastArray coordinates at row {index}")
-                yield index, row
-            ordinal += batch.num_rows
+    labels = {}
+    rows = iter_selected(path, columns, partial(_mask, unselected=unselected), batch_size=32768,
+                         require_columns=True, text_columns=("group_path", "field_name"),
+                         presence=("projected", VALUE_COLUMNS))
+    with closing(rows):
+        for index, row in rows:
+            if checkpoint and not remember_checkpoint(labels, row):
+                raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
+            if not same_coordinates(row, row):
+                raise InputError(f"invalid FastArray coordinates at row {index}")
+            if not row["projected"]:
+                del row["projected"]
+            yield index, row
 
 
 def unselected_route_name_rows(path: Path) -> int:
-    """Rows carrying a route's field name under a group no route pairs it
-    with: counted, neither selected nor decoded (0 on every measured export)."""
+    """Count a valid route name under another group without loading payloads."""
     total = [0]
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(columns=["group_path", "field_name"],
                                          batch_size=65536, use_threads=False):
-            _route_positions(batch, total)
+            _mask(batch, total)
     return total[0]
 
 
 def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
     route = ROUTE_BY_IDENTITY.get((row["group_path"], row["field_name"]))
     result = {"population": population, "route": route, "physical_row_ordinal": ordinal,
-              "identity": {k: v for k, v in row.items() if k != "raw_bits"},
+              "identity": {k: v for k, v in row.items() if k not in ("raw_bits", "projected")},
               "raw_bits_hex": raw_hex(row["raw_bits"])}
     try:
         if route is None or population not in STREAMS:
@@ -175,7 +158,8 @@ def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
                             else "unvalidated_main_route")
         if build not in accepted:
             raise WireError("unvalidated_build")
-        if type(row["handle"]) is not int or row["handle"] != ROUTE_HANDLE:
+        if (type(row["handle"]) is not int or row["handle"] != ROUTE_HANDLE
+                or row.get("compatible_checksum") is not None or row.get("projected")):
             raise WireError("route_identity")
         result["structure"] = decode(row["raw_bits"], row["bit_count"])
         result["status"] = "structural_exact"
@@ -207,8 +191,8 @@ def tally(counts: Counter, prefix: str, record: dict) -> None:
 
 def extract(export_dir: Path, out_dir: Path) -> dict:
     def write(stage: Path) -> dict:
-        manifest = strict_json_loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("replay_build"), str):
+        manifest = load_manifest(export_dir)
+        if not isinstance(manifest.get("replay_build"), str):
             raise ValueError("manifest must declare a replay_build string")
         build = manifest["replay_build"]
         counts, reasons = empty_counts(), Counter()
