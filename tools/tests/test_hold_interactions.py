@@ -272,7 +272,8 @@ class Reports(TempDirTestCase):
                 self.assertIsNone(read(out, "holds")[0]["ultimate_points"])
 
     def test_one_fields_scan_and_cap_fallback_match(self):
-        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 2, 3)
+        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 1, 3,
+                                               limit="extract_hold_interactions.PENDING_LIMIT")
 
     def test_reciprocal_orb_with_progress_and_same_time_points(self):
         doc, dest = self.analyze(scenario())
@@ -481,6 +482,12 @@ class InteractionEffectTests(TempDirTestCase):
         for file in snapshot.glob("checkpoint_*.parquet"):
             file.rename(source / file.name)
         return source, root / "out"
+
+    def test_effects_share_the_hold_scan_and_roll_back_independently_on_overflow(self):
+        source, _ = self.source()
+        self.assert_fields_passes_and_fallback(
+            lambda export, out: tool.extract(export, out, with_effects=True), source, (1, 1), (4, 1),
+            limit="extract_hold_interactions.PENDING_LIMIT")
 
     def test_effect_history_stays_distinct_from_the_hold(self):
         source, out = self.source()

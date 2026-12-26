@@ -563,6 +563,18 @@ class ExtractionTests(TempDirTestCase):
                 records = tool.observations(export, manifest, Counter(), Counter(), collected=pending)
                 self.assertEqual([r["status"] for r in records], ["decoded", "player_id_disagreement"])
 
+    def test_join_tally_keeps_rejected_and_unrequested_calls_in_the_denominator(self):
+        jump = window(3, BitWriter().write(1, 2))
+        p, d = call(select(0))
+        rows = [*state(), *call(jump), p, d, dict(p, value_i64=25), d, p, field_row(field_name="gap"), d]
+        src = generate(self.tmp(), rows)
+        manifest = json.loads((src / "manifest.json").read_bytes())
+        counts = Counter()
+        selected = list(tool.observations(src, manifest, counts, Counter(), want=lambda v: v["tag"] == 3))
+        self.assertEqual(counts["calls"], 5)
+        self.assertEqual([r["status"] for r in selected],
+                         ["decoded", "player_id_disagreement", "missing_data", "missing_player_id"])
+
     def test_input_join_selects_accepted_calls_only_after_validating_every_window(self):
         raw = window(3, BitWriter().write(1, 2))
         p, d = call(select(0))

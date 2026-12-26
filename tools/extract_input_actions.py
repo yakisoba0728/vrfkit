@@ -224,6 +224,7 @@ def _records(export, build, declared, counts, reasons, rows, want=None):
     valid_build = build in BUILDS
 
     def record(player, data):
+        counts["calls"] += 1
         return _record(player, data, build, declared, characters, inventory, classes, want)
 
     pending = None
@@ -267,11 +268,11 @@ def _records(export, build, declared, counts, reasons, rows, want=None):
         yield record(pending, None)
 
 
-def observations(export, manifest, counts, reasons, *, collected=None):
-    """The same ordered observations used by the full action report."""
+def observations(export, manifest, counts, reasons, *, collected=None, want=None):
+    """Count every call. Yield all failures and the decoded inputs selected by want."""
     rows = (_rows(export / "fields.parquet") if collected is None or collected.overflow else iter(collected))
     with closing(rows):
-        yield from _records(export, manifest["replay_build"], _declared(manifest), counts, reasons, rows)
+        yield from _records(export, manifest["replay_build"], _declared(manifest), counts, reasons, rows, want)
 
 
 def write(export, stage):
@@ -298,7 +299,6 @@ def write(export, stage):
                 releases["trailing_slot_zero"] += batch["trailing_slot_zero"]
                 releases["jump"] += batch["jump_release"]
                 releases["interaction"] += batch["interaction_release"]
-            counts["calls"] += 1
             write_line(handle, record)
             value = record["input"]
             if value is None:

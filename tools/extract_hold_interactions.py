@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
 import json
 from pathlib import Path
@@ -25,9 +26,10 @@ import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, require_u32_keys, text, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, require_u32_keys, text, text_mask
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
+PENDING_LIMIT = 64 << 20  # Shared across the input, clock and optional effect selections.
 COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
 COUNTS = ("user_packets", "starts", "clears", "change_only", "rewrites", "unlinked_rewrites",
           "orphan_clears", "closed", "interrupted", "clock_replaced", "open_at_end", "rejected",
@@ -56,19 +58,8 @@ def _fields(export, *, collect=()):
     return iter_selected(export / "fields.parquet", COLUMNS, mask, collect=collect)
 
 
-def _clocks(export, queries):
-    """Only read actor clocks at observed starts. Check exact coordinates again."""
-    ticks = pa.array(sorted({t for _, t in queries}), type=pa.uint32())
-
-    def mask(batch):
-        return pc.and_(text_mask(batch, "field_name", pc.equal, wire.TIME),
-                       pc.is_in(batch.column("time_ms"), value_set=ticks))
-
-    if queries:
-        for ordinal, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
-            key = row["actor_net_guid"], row["time_ms"]
-            if key in queries:
-                yield key, ordinal, row
+def _clocks(batch):
+    return text_mask(batch, "field_name", pc.equal, wire.TIME)
 
 
 def _spans(users, counts):
@@ -278,74 +269,85 @@ def write(export, stage, *, with_effects=False):
         reasons[reason] += 1
         rejections.append({"reason": reason, "windows": [witness(r, i, None) for i, r in rows]})
 
-    pending = actions.pending_rows()
-    for key, fields in groupby(_fields(export, collect=(pending,)), _packet_key):
-        rows = list(fields)
-        _, _, _, a, o, group = key
-        if group == wire.USER:
-            users.append(_packet(rows, declared, guids, build, len(users), counts, reasons))
-        elif group == wire.USABLE:
-            target = []
-            for ordinal, row in rows:
-                if row["field_name"] != "HighestProgress":
-                    target.append((ordinal, row))
-                    continue
-                counts["progress_samples"] += 1
-                try:
-                    value = wire.progress(row, declared, guids, build)
-                except WireError as error:
-                    reject(str(error), [(ordinal, row)])
-                    value = None
-                samples[a, o].append(witness(row, ordinal, value))
-            if target:
-                counts["auth_packets"] += 1
-                try:
-                    ref = wire.target_user(target, declared, guids, build)
-                except WireError as error:
-                    reject(str(error), target)
-                    ref = None
-                authority[a, o].append({"time_ms": target[0][1]["time_ms"], "user_net_guid": ref,
-                                        "windows": [witness(r, i, ref) for i, r in target]})
-        else:
-            for ordinal, row in rows:
-                try:
-                    value = wire.state_value(row, declared, build)
-                except WireError as error:
-                    reject(str(error), [(ordinal, row)])
-                    value = None
-                name = row["field_name"]
-                dest = spawns if name == wire.SPAWN else points[a, name]
-                dest.append(witness(row, ordinal, value))
+    limit = max(1, PENDING_LIMIT // (3 if with_effects else 2))
+    pending = actions.pending_rows(limit_bytes=limit)
+    times = PendingTuples(_clocks, COLUMNS, limit_bytes=limit)
+    gas = {"fields": effects._pending("fields", limit)} if with_effects else {}
+    with closing(_fields(export, collect=(pending, times, *gas.values()))) as source:
+        for key, fields in groupby(source, _packet_key):
+            rows = list(fields)
+            _, _, _, a, o, group = key
+            if group == wire.USER:
+                users.append(_packet(rows, declared, guids, build, len(users), counts, reasons))
+            elif group == wire.USABLE:
+                target = []
+                for ordinal, row in rows:
+                    if row["field_name"] != "HighestProgress":
+                        target.append((ordinal, row))
+                        continue
+                    counts["progress_samples"] += 1
+                    try:
+                        value = wire.progress(row, declared, guids, build)
+                    except WireError as error:
+                        reject(str(error), [(ordinal, row)])
+                        value = None
+                    samples[a, o].append(witness(row, ordinal, value))
+                if target:
+                    counts["auth_packets"] += 1
+                    try:
+                        ref = wire.target_user(target, declared, guids, build)
+                    except WireError as error:
+                        reject(str(error), target)
+                        ref = None
+                    authority[a, o].append({"time_ms": target[0][1]["time_ms"], "user_net_guid": ref,
+                                            "windows": [witness(r, i, ref) for i, r in target]})
+            else:
+                for ordinal, row in rows:
+                    try:
+                        value = wire.state_value(row, declared, build)
+                    except WireError as error:
+                        reject(str(error), [(ordinal, row)])
+                        value = None
+                    name = row["field_name"]
+                    dest = spawns if name == wire.SPAWN else points[a, name]
+                    dest.append(witness(row, ordinal, value))
 
     spans = _spans(users, counts)
     queries = {(user["windows"][0]["actor_net_guid"], user["windows"][0]["time_ms"])
                for user in users if user["kind"] in ("start", "rewrite")}
-    for key, ordinal, row in _clocks(export, queries):
-        try:
-            value = wire.transform_time(row, declared, actors)
-        except WireError as error:
-            reject(str(error), [(ordinal, row)])
-            value = None
-        clocks[key].append(witness(row, ordinal, value))
+    with closing(times.dict_rows(export / "fields.parquet")) as rows:
+        for ordinal, row in rows:
+            key = row["actor_net_guid"], row["time_ms"]
+            if key not in queries:
+                continue
+            try:
+                value = wire.transform_time(row, declared, actors)
+            except WireError as error:
+                reject(str(error), [(ordinal, row)])
+                value = None
+            clocks[key].append(witness(row, ordinal, value))
 
-    for record in actions.observations(export, manifest, input_counts, association_errors, collected=pending):
-        counts["input_calls"] += 1
-        if record["input"] is None:
-            reason = "input_" + record["status"]
-            rejections.append({"reason": reason, "input_record": record})
-            reasons[reason] += 1
-            counts["rejected"] += 1
-        elif record["input"]["tag"] == 10:
+    captured = actions.observations(export, manifest, input_counts, association_errors,
+                                    collected=pending, want=lambda data: data["tag"] == 10)
+    with closing(captured):
+        for record in captured:
+            if record["input"] is None:
+                reason = "input_" + record["status"]
+                rejections.append({"reason": reason, "input_record": record})
+                reasons[reason] += 1
+                counts["rejected"] += 1
+                continue
             counts["interaction_inputs"] += 1
             link = record["association"]
             if link["status"] == "mapped":
                 inputs[link["character_net_guid"], record["identity"]["time_ms"]].append(record)
+    counts["input_calls"] = input_counts["calls"]
 
     holds = _holds(users, spans, guids, actors, authority, samples, clocks, spawns, points, inputs, counts)
     hashes = {}
     effect_counts = None
     if with_effects:
-        upstream = effects.extract(export, stage / "effects")
+        upstream = effects._extract(export, stage / "effects", gas)
         hashes["effects/receipt.json"] = sha(stage / "effects" / "receipt.json")
         if rejected := upstream["counts"]["rejected"]:
             reasons["effect_window"] += rejected
