@@ -34,15 +34,16 @@ from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from damage_calls import CNC, read_value
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
-from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
+from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (VALUE_COLUMNS, InputError, actor_class_names, character_deaths, check_typed_column,
                        finite_vector_text, iter_selected, load_net_guids, require_field_keys,
-                       require_u32_keys, string_flags)
+                       require_text_columns, require_u32_keys, text_mask)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -173,20 +174,13 @@ _DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "o
                    "field_name", "group_path", "raw_bits", "bit_count", *VALUE_COLUMNS]
 
 
-def _damage_field(name):
-    if name is None:
-        return False
-    if not isinstance(name, str):
-        raise InputError("fields.parquet has a non-string field_name")
-    return name.startswith("MulticastNotifyDamage_")
-
-
-def invocations(export: Path, counts: Counter):
+def invocations(export: Path, counts: Counter, *, collect=()):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
     def mask(batch):
-        return string_flags(batch.column("field_name"), _damage_field)
+        require_text_columns(batch.schema, "field_name")
+        return text_mask(batch, "field_name", pc.starts_with, "MulticastNotifyDamage_")
 
-    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask)) as rows:
+    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask, collect=collect)) as rows:
         yield from _group_damage(rows, counts)
 
 
@@ -194,14 +188,13 @@ def _check_parameter(ordinal, row, parameter, source):
     # A legacy export can omit raw bits and unused projections. The selected
     # parameter must still have its own typed column, even if its value is null.
     typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
+    value = row[source]
+    if value is not None and row.get("raw_bits") is not None:
+        read_value(typed, parameter)  # Includes the exclusive typed-column check.
+        return
     reason = f"fields row {ordinal} has invalid {parameter}"
     check_typed_column(typed, source, reason)
-    value = row[source]
-    if value is None:
-        return
-    if row.get("raw_bits") is not None:
-        read_value(typed, parameter)
-    elif source == "value_i64":
+    if value is not None and source == "value_i64":
         if parameter == "RespawnNumber":
             valid = -(1 << 31) <= value < (1 << 31)
         elif parameter == "RegionalDamage":
@@ -240,25 +233,21 @@ def _group_damage(rows, counts):
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
     manifest = load_manifest(export)
-    identity = load_player_bodies(export, manifest)
-    counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
-    bodies = identity.subjects
-    body_guids = set(bodies) | identity.conflicts
-    body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
+    pending = pending_bodies()
     subject_of_state = manifest_subjects(manifest)
     classes, conflicts = actor_class_names(export)
     counts["actor GUIDs with two classes"] += len(conflicts)
     net_paths = net_guid_paths(export)
-    rows, blows, deaths = [], defaultdict(list), defaultdict(list)
+    rows = []
     empty_event = dict.fromkeys(SCHEMA.names)
-    for first, parameters in invocations(export, counts):
+    for first, parameters in invocations(export, counts, collect=(pending,)):
         function = first["field_name"].split(".", 1)[0]
         counts[function] += 1
         victim = first["actor_net_guid"]
         out = empty_event.copy()
         out.update(time_ms=first["time_ms"], packet_id=first["packet_id"],
                    function=function.rsplit("_", 1)[1], victim_actor_net_guid=victim,
-                   victim_class_path=classes.get(victim), victim_subject=bodies.get(victim))
+                   victim_class_path=classes.get(victim))
         for parameter, (column, value_column) in _SCALAR_COLUMNS.items():
             row = parameters.get(parameter)
             if row is None:
@@ -299,6 +288,23 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             out["damage_type_name"] = net_paths.get(out["damage_type"])
             counts["damage types without a name"] += out["damage_type_name"] is None
         rows.append(out)
+
+    _pair_feed(export, rows, counts, load_player_bodies(export, manifest, pending=pending))
+    if counts["killing blows without a death"] or counts["deaths without a killing blow"]:
+        problems.append("the kill feed does not pair one to one with characterDeath")
+    return rows, counts, problems
+
+
+def _pair_feed(export, rows, counts, identity):
+    """Resolve bodies after the scan so a later SpawnedCharacter can prove an earlier hit."""
+    counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
+    bodies = identity.subjects
+    body_guids = set(bodies) | identity.conflicts
+    body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
+    blows, deaths = defaultdict(list), defaultdict(list)
+    for out in rows:
+        victim = out["victim_actor_net_guid"]
+        out["victim_subject"] = bodies.get(victim)
         if out["killed"]:
             if victim in body_guids:
                 blows[victim].append(out["time_ms"])
@@ -328,9 +334,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         counts["kill feed pairs"] += paired
         counts["killing blows without a death"] += len(blow_all) - paired
         counts["deaths without a killing blow"] += len(death_all) - paired
-    if counts["killing blows without a death"] or counts["deaths without a killing blow"]:
-        problems.append("the kill feed does not pair one to one with characterDeath")
-    return rows, counts, problems
 
 
 def main(argv=None) -> int:

@@ -26,11 +26,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
-from export_scan import is_u32
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
 from wire_bits import (indexed_member, iter_selected, load_net_guids, optional_scalar,
-                       require_text_columns, text_mask)
+                       require_selected_keys, require_text_columns, text_mask)
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
@@ -107,8 +106,6 @@ class _Observations:
         # packet; a parent ActiveBlinds row ends its already-emitted leaves.
         context = values[:len(CONTEXT)]
         group, name = context[-1], values[len(CONTEXT)] or ""
-        if not all(map(is_u32, context[:4])) or (context[4] is not None and not is_u32(context[4])):
-            raise ValueError("invalid effect coordinates")
         blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[")
         # Orphan rows remain observations for their original target. Never
         # borrow them to satisfy a parent in another packet or on another actor.
@@ -212,7 +209,9 @@ def build(export_dir: Path, *, array=list) -> dict:
     groups = pa.array([BLIND_GROUP, EFFECT_GROUP])
 
     def selected(batch):
-        return text_mask(batch, "group_path", pc.is_in, groups)
+        mask = text_mask(batch, "group_path", pc.is_in, groups)
+        require_selected_keys(batch, mask, CONTEXT[:4], ("object_net_guid",))
+        return mask
 
     found = _Observations(array(), columns, bodies, paths,
                           parent_only=manifest.get("replay_build") in PARENT_ONLY_BUILDS)

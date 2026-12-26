@@ -62,6 +62,9 @@ class DamageFixture(ExportTestCase):
 
 
 class ExtractDamageEventsTests(DamageFixture):
+    def test_damage_and_player_body_identity_share_the_primary_scan(self):
+        self.assert_shared_bodies(damage.build, self.write(invocation(100, PAWN, killed=True), [(100, PAWN)]))
+
     def test_bad_roster_is_refused_before_publishing(self):
         self.assert_rejects_bad_roster(damage.main, self.write(invocation(100, WALL), []))
 

@@ -827,6 +827,23 @@ def uint32_column(column, name, source):
     raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
 
 
+def require_selected_keys(batch, selected, required, nullable=()):
+    """Validate field coordinates without checking unrelated rows.
+
+    Native uint32 columns already establish the range. For older exports,
+    select before casting so even a negative foreign value is irrelevant.
+    """
+    for key in (*required, *nullable):
+        values = batch.column(key)
+        if values.type == pa.uint32() and (not values.null_count or key in nullable):
+            continue
+        hits = values.filter(selected)
+        if key in required and hits.null_count:
+            raise InputError(f"fields.parquet has a null {key}")
+        if len(hits) > hits.null_count:
+            uint32_column(hits, key, "fields")
+
+
 def movement_key(batch, name):
     """Check a movement coordinate before arithmetic or key comparisons."""
     column = uint32_column(batch[name], name, "movement")

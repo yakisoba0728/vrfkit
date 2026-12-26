@@ -151,6 +151,16 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["player_blind_update"], 0)
         self.assertEqual(doc["records"][0]["values"]["CausingActor"], 100)
 
+    def test_invalid_coordinates_in_other_groups_cannot_affect_an_observation(self):
+        row = self.row(20, "MulticastPlayContinuousEffect.EffectID", 51, rpc=True)
+        unrelated = dict(row, group_path="Other", time_ms=None, actor_net_guid=None)
+        record, = self.export([unrelated, row])["records"]
+        self.assertEqual(record["values"], {"EffectID": 51})
+        for column in ("time_ms", "packet_id", "channel_index", "actor_net_guid"):
+            with self.subTest(column=column), self.assertRaises(ValueError):
+                self.export([row, dict(row, **{column: None})])
+        self.assertIsNone(self.export([dict(row, object_net_guid=None)])["records"][0]["object_net_guid"])
+
     def test_a_float_alias_cannot_identify_a_subject_or_a_container_path(self):
         self.export([self.row(20, "MulticastPlayContinuousEffect.EffectContainer", 99, rpc=True)])
         path = self.root / "fields.parquet"

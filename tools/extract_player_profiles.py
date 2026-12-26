@@ -39,11 +39,11 @@ from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_load
 from domain_report import closed_counts
 from export_scan import is_u32
 from levitation_force import CNC as FORCE_GROUP
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from team_state import GAME
 from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, actor_class_names,
-                       check_typed_column, exact_ref, iter_selected, load_net_guids, property_names,
-                       require_field_keys, require_text_columns, same_number, text_mask,
+                       check_typed_column, exact_ref, iter_selected, load_net_guids,
+                       require_selected_keys, require_text_columns, same_number, text_mask,
                        valid_window, vector_double)
 
 SCHEMA_VERSION = 1
@@ -252,15 +252,18 @@ def _resolver(export: Path):
 
 def _mask(batch):
     require_text_columns(batch.schema, "group_path", "field_name")
-    state_group = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
-    field = property_names(batch.column("field_name"))
-    state = pc.and_(state_group, pc.is_in(field, pa.array(STATE_FIELDS)))
-    callout = pc.and_(text_mask(batch, "group_path", pc.equal, CALLOUT_GROUP),
-                      pc.equal(field, "CurrentRegion"))
+
+    def route(groups, predicate, *args):
+        group = text_mask(batch, "group_path", pc.is_in, groups)
+        names = text_mask(batch, "field_name", lambda n: predicate(
+            pc.replace_substring_regex(n, PROPERTY_SUFFIX.pattern, ""), *args))
+        return pc.and_(group, names)
+
+    state = route(pa.array(PLAYER_STATE_GROUPS), pc.is_in, pa.array(STATE_FIELDS))
+    callout = route(pa.array([CALLOUT_GROUP]), pc.equal, "CurrentRegion")
     force = pc.and_(text_mask(batch, "group_path", pc.equal, FORCE_GROUP),
-                    pc.starts_with(field, "NetMulticast"))
-    game_state = text_mask(batch, "group_path", pc.is_in, GAME_GROUPS)
-    server = pc.and_(game_state, pc.equal(field, FRAME_TIME))
+                    text_mask(batch, "field_name", pc.starts_with, "NetMulticast"))
+    server = route(GAME_GROUPS, pc.equal, FRAME_TIME)
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
 
@@ -270,6 +273,7 @@ class _Scan:
     def __init__(self):
         self.state = defaultdict(lambda: defaultdict(list))  # player state -> field -> [value, ...]
         self.regions = defaultdict(list)  # subject -> [region id, ...]
+        self.callouts = []  # (actor, optional region) in wire order
         self.applies, self.removes, self.frames = defaultdict(list), Counter(), []
         self.next_member = None
 
@@ -296,24 +300,31 @@ def _add_force(scan: _Scan, ordinal: int, row: dict, field: str, counts: Counter
         counts["force module end-of-life cleanup rows"] += 1
 
 
-def _add_callout(scan: _Scan, row: dict, field: str, bodies: dict, counts: Counter) -> None:
-    counts["callout rows"] += 1
-    subject = bodies.get(row["actor_net_guid"])
-    if subject is None:
-        counts["callout rows of actors that are not a player body"] += 1
-    elif (region := _value(row, field, counts)) is not None:
-        if region:
+def _regions(scan: _Scan, bodies: dict, counts: Counter) -> None:
+    """Resolve in file order after the complete SpawnedCharacter history."""
+    counts["callout rows"] = len(scan.callouts)
+    for actor, region in scan.callouts:
+        subject = bodies.get(actor)
+        if subject is None:
+            counts["callout rows of actors that are not a player body"] += 1
+        elif region is None:
+            counts["rows with no usable value"] += 1
+        elif region:
             scan.regions[subject].append(region)
         else:
             counts["callout rows naming no region"] += 1
+    scan.callouts.clear()
 
 
-def _scan(export: Path, players: dict, bodies: dict, counts: Counter) -> _Scan:
+def _scan(export: Path, players: dict, pending, counts: Counter) -> _Scan:
+    def selected(batch):
+        mask = _mask(batch)
+        optional = ("object_net_guid", "channel_index") if "channel_index" in batch.schema.names else ("object_net_guid",)
+        require_selected_keys(batch, mask, _COLUMNS[:3], optional)
+        return mask
+
     scan = _Scan()
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
-        require_field_keys(ordinal, row)
-        if row.get("channel_index") is not None and not is_u32(row["channel_index"]):
-            raise InputError(f"fields row {ordinal} has invalid channel_index")
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, selected, collect=(pending,)):
         if len(row) < len(_COLUMNS):
             row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
         group, field = row["group_path"], PROPERTY_SUFFIX.sub("", row["field_name"])
@@ -324,7 +335,11 @@ def _scan(export: Path, players: dict, bodies: dict, counts: Counter) -> _Scan:
                 continue
             scan.state[row["actor_net_guid"]][field].append(_value(row, field, counts))
         elif group == CALLOUT_GROUP:
-            _add_callout(scan, row, field, bodies, counts)
+            try:
+                value = _checked_value(row, field, "value_i64")
+            except WireError:
+                value = None
+            scan.callouts.append((row["actor_net_guid"], value if is_u32(value) else None))
         elif group == FORCE_GROUP:
             _add_force(scan, ordinal, row, field, counts)
         elif (value := _value(row, FRAME_TIME, counts)) is not None:
@@ -410,9 +425,11 @@ def build(export: Path) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     loadouts = read_loadouts(manifest, counts)
     players = {state: subject for state, subject in manifest_subjects(manifest).items() if subject}
-    bodies = load_player_bodies(export, manifest).subjects
+    pending = pending_bodies()
     name_of = _resolver(export)
-    scan = _scan(export, players, bodies, counts)
+    scan = _scan(export, players, pending, counts)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    _regions(scan, bodies, counts)
     force_modules = _force_modules(scan.applies, name_of, bodies, counts)
     profiles = []
     for guid, subject in sorted(players.items(), key=lambda kv: kv[1]):

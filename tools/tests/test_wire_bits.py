@@ -916,6 +916,25 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(KeyError, "missing"):
             wire.read_selected(path, ["t", "missing"], mask)
 
+    def test_field_coordinates_are_validated_only_for_the_selected_rows(self):
+        selected = pa.array([True, False, None])
+        for dtype in (pa.uint32(), pa.int64(), pa.uint64()):
+            foreign = -1 if dtype == pa.int64() else 0
+            batch = pa.record_batch([pa.array([1, None, foreign], dtype),
+                                     pa.array([None, foreign, 1], dtype)], names=["actor", "object"])
+            wire.require_selected_keys(batch, selected, ("actor",), ("object",))
+            with self.assertRaisesRegex(ValueError, "actor"):
+                wire.require_selected_keys(batch, pa.array([False, True, False]), ("actor",))
+            with self.assertRaisesRegex(ValueError, "object"):
+                wire.require_selected_keys(batch, selected, ("object",))
+        for value in (-1, 2**32, 1.0, True, "1"):
+            batch = pa.record_batch([pa.array([value, None, None])], names=["actor"])
+            with self.subTest(value=value):
+                wire.require_selected_keys(batch, pa.array([False, True, False]), (), ("actor",))
+                for args in ((("actor",), ()), ((), ("actor",))):
+                    with self.assertRaisesRegex(ValueError, "actor"):
+                        wire.require_selected_keys(batch, selected, *args)
+
     def test_selected_keys_are_checked_only_on_hits_and_keep_nullable_values(self):
         path = self.tmp() / "fields.parquet"
         pq.write_table(pa.table({"id": [2**32 - 1, -1, None, 0],

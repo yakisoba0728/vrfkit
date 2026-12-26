@@ -95,6 +95,14 @@ class PlayerStateTests(ProfileFixture):
         with self.assertRaisesRegex(KeyError, "group_path"):
             profiles._mask(pa.table({"time_ms": [1]}))
 
+    def test_player_body_resolution_uses_the_profile_scan(self):
+        rows = [*self.base_rows(), row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", value_i64=7),
+                row(9, 3, B["pawn"], CALLOUT, "CurrentRegion"), row(9, 4, 500, CALLOUT, "CurrentRegion")]
+        result = profiles.build(self.write(rows))
+        self.assertEqual(result["counts"]["rows with no usable value"], 1)
+        self.assertEqual(result["counts"]["callout rows of actors that are not a player body"], 1)
+        self.assert_shared_bodies(profiles.build, self.export)
+
     def test_game_specific_data_must_be_a_sequence_of_entries(self):
         for value in ("text", {}, False, 5):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "game_specific_data"):
