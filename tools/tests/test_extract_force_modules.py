@@ -15,6 +15,7 @@ import test_gameplay_effects as gas
 import test_input_actions as inputs
 
 import extract_force_modules as tool
+import force_damage
 import rope_evidence
 
 USER = "/Script/ShooterGame.InteractableUserComponent"
@@ -117,6 +118,31 @@ def load(out, file):
 
 
 class IntegrationTests(TempDirTestCase):
+    def test_witness_masks_check_both_halves_of_the_actor_time_key(self):
+        export = self.tmp()
+        for actor, tick in ((5, 2**32 + 2), (2**32 + 6, 2), (6., 2), (6, 2.)):
+            table = pa.table({"actor_net_guid": [actor], "time_ms": [tick], "group_path": [USER],
+                              "field_name": [damage.POINT + ".DamageTaken"]})
+            pq.write_table(table, export / "fields.parquet")
+            with self.subTest(route="damage", actor=actor, tick=tick), self.assertRaises(ValueError):
+                list(force_damage._calls(export, {(6, 2)}))
+            with self.subTest(route="rope", actor=actor, tick=tick), self.assertRaises(ValueError):
+                rope_evidence._mask({(6, 2)})(table.to_batches()[0])
+
+    def test_witness_masks_preserve_the_full_unsigned_range_and_skip_nulls(self):
+        last = 2**32 - 1
+        table = pa.table({"actor_net_guid": [last, last, None], "time_ms": [last, 0, last],
+                          "group_path": [USER] * 3, "field_name": [damage.POINT + ".DamageTaken"] * 3})
+        export = self.tmp()
+        pq.write_table(table, export / "fields.parquet")
+        rows, = force_damage._calls(export, {(last, last)})
+        self.assertEqual([i for i, _ in rows], [0])
+        mask = rope_evidence._mask({(last, last)})(table.to_batches()[0])
+        self.assertEqual(mask.to_pylist(), [True, False, False])
+        for actor, tick in ((6, 2**32 + 2), (True, 2), (6, -1)):
+            with self.subTest(actor=actor, tick=tick), self.assertRaises(ValueError):
+                rope_evidence._mask({(actor, tick)})
+
     def test_rope_witnesses_share_the_input_scan_without_changing_order(self):
         receipt, out = self.assert_fields_passes_and_fallback(
             tool.extract, fixture(self.tmp(), rope()), (2, 1), (3, 1))

@@ -10,18 +10,15 @@ from collections import defaultdict
 from contextlib import closing
 from itertools import groupby
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import write_line
 import continuous_effects as fx
 from continuous_tracks import KEY
-from effect_links import witness
+from effect_links import witness, witness_mask
 import extract_gameplay_effects as gas
 import extract_input_actions as actions
 from force_modules import ROPE, ZIPLINE
 import hold_interactions as users
-from wire_bits import FIELDS as COLUMNS, WireError, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError
 
 PATHS = {
     ROPE: ("FXC_Ascender_OnRope_C", "Default__Debuff_RopeAscender_C"),
@@ -30,15 +27,7 @@ PATHS = {
 
 
 def _mask(queries):
-    keys = pa.array(sorted({(a << 32) | t for a, t in queries}), pa.uint64())
-    groups = pa.array(sorted({fx.CNC, users.USER, *(g for g, _ in gas.ROUTES)}))
-
-    def mask(batch):
-        actor = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
-        key = pc.add(actor, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(key, keys), text_mask(batch, "group_path", pc.is_in, groups))
-
-    return mask
+    return witness_mask(queries, "group_path", {fx.CNC, users.USER, *(g for g, _ in gas.ROUTES)})
 
 
 def _selected(rows):

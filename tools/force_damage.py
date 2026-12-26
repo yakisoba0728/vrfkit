@@ -8,15 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import write_line
 from continuous_values import scalar, small
-from effect_links import witness
+from effect_links import witness, witness_mask
 from inventory_slots import BUILDS, reference
 from wire_bits import (COORDINATE_COLUMNS as ID, VALUE_COLUMNS, WireError, check_typed_column,
-                       iter_selected, same_coordinates, text_mask)
+                       iter_selected, same_coordinates)
 
 BASE = "/Script/ShooterGame.DamageableComponent"
 CNC = BASE + "_ClassNetCache"
@@ -113,13 +110,8 @@ class Observations:
 
 
 def _calls(export, queries):
-    keys = pa.array(sorted({(a << 32) | t for a, t in queries}), pa.uint64())
-    names = pa.array([fn + "." + name for fn in CALLS for name in KEYS[:len(CHECKS[fn])]])
-
-    def mask(batch):
-        ids = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
-        time = pc.add(ids, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(time, keys), text_mask(batch, "field_name", pc.is_in, names))
+    names = [fn + "." + name for fn in CALLS for name in KEYS[:len(CHECKS[fn])]]
+    mask = witness_mask(queries, "field_name", names)
 
     pending = []
     columns = [*ID, "field_name", "compatible_checksum", "raw_bits", "bit_count", *VALUE_COLUMNS]

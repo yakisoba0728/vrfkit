@@ -1,12 +1,35 @@
 """Main-stream field evidence for the gameplay effect joins."""
 from __future__ import annotations
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 # Retain this import for callers using effect_links.write_line.
 from atomic_io import write_line as write_line
+from export_scan import is_u32
 from inventory_slots import reference
-from wire_bits import FIELD_IDENTITY, InputError, WireError, has_other_typed, raw_hex, same_coordinates
+from wire_bits import (FIELD_IDENTITY, InputError, WireError, has_other_typed, pack_u32_keys,
+                       raw_hex, same_coordinates, text_mask, uint32_column)
 
 REFERENCES = {"Owner": (11, 1022089157), "Instigator": (13, 220456479)}
+
+
+def witness_mask(queries, column, labels):
+    """Select matching actor and tick pairs without overlap or a signed cast."""
+    keys = set()
+    for actor, tick in queries:
+        if not is_u32(actor) or not is_u32(tick):
+            raise InputError("invalid actor or time in witness query")
+        keys.add((actor << 32) | tick)
+    wanted = pa.array(sorted(keys), pa.uint64())
+    names = pa.array(sorted(labels))
+
+    def mask(batch):
+        packed = pack_u32_keys(*(uint32_column(batch[name], name, "fields")
+                                 for name in ("actor_net_guid", "time_ms")))
+        return pc.and_(pc.is_in(packed, wanted), text_mask(batch, column, pc.is_in, names))
+
+    return mask
 
 
 def _private(row):
