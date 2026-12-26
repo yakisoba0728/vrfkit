@@ -192,9 +192,8 @@ class EquipmentTests(unittest.TestCase):
             with self.subTest(object=bad), self.assertRaises(WireError):
                 make_equipment([(1, make_row(obj=bad))], reg=registry(obj=bad))
         for actor in (0, 11, None, True):
-            with self.subTest(actor=actor), self.assertRaises(WireError):
-                make_equipment([(1, make_row(actor=actor))],
-                               actors=roster(open_row(actor=actor if actor else 0)))
+            with self.subTest(actor=actor), self.assertRaisesRegex(WireError, "input_equipment_actor"):
+                make_equipment([(1, make_row(actor=actor))])
         for obj in (0, 21, None, True):
             with self.subTest(obj=obj), self.assertRaises(WireError):
                 make_equipment([(1, make_row(obj=obj))])

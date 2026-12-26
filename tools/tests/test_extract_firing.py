@@ -17,6 +17,7 @@ import test_firing_motion as motion
 import test_input_actions as inp
 import test_location_effects as loc
 from wire_fixtures import field_row
+import domain_report
 import extract_firing as tool
 
 
@@ -263,7 +264,7 @@ class ExportTests(TempDirTestCase):
     def test_failed_history_or_button_write_closes_the_reader(self):
         src = fixture(self.tmp())
         for name in ("history.ndjson", "buttons.ndjson"):
-            with self.subTest(name=name), self.assert_failed_write_closes_readers(tool, name) as out:
+            with self.subTest(name=name), self.assert_failed_write_closes_readers(domain_report, name) as out:
                 tool.extract(src, out)
 
 

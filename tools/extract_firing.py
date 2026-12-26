@@ -13,9 +13,8 @@ from itertools import groupby
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output
+from domain_report import Report, source_files
 import combat_actors as actors
 import combat_stream as stream
 import damage_calls as damage
@@ -82,22 +81,15 @@ def _near(sample):
     return bool(sample and sample["horizontal_cm"] <= 10 and 35 <= sample["height_cm"] <= 90)
 
 
-class Firing:
+class Firing(Report):
     def __init__(self, roster, files):
-        self.files, self.roster = files, roster
+        super().__init__(files, COUNTS)
+        self.roster = roster
         args = roster.build, roster.declared, roster.registry, roster.actors
         self.damage, self.location = damage.Decoder(*args), location.Decoder(*args)
         self.equipment = gear.Equipment(self.location)
         self.buttons = context.Buttons()
         self.shots, self.points = [], []
-        self.counts, self.reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
-
-    def emit(self, name, record):
-        self.counts[name] += 1
-        if record.get("status", "decoded") != "decoded":
-            self.counts["rejected"] += 1
-            self.reasons[record["status"]] += 1
-        write_line(self.files[name], record)
 
     def _command(self, rows):
         i, first = rows[0]
@@ -127,7 +119,7 @@ class Firing:
         if hit["function"] == damage.POINT:
             self.points.append(hit)
 
-    def read(self, export):
+    def read(self, export, manifest):
         pending = inputs.pending_rows()
         with closing(_source(export, collect=(pending,))) as selected:
             for key, block in groupby(selected, key=lambda item: item[0]):
@@ -146,7 +138,6 @@ class Firing:
                             self.emit("history", record)
         # Reuse the complete input pair and release batch readers. Retain
         # rejected calls as well as every primary and secondary button edge.
-        manifest = strict_json_loads((export / "manifest.json").read_bytes())
         errors = Counter()
         source = inputs.observations(export, manifest, Counter(), errors, collected=pending)
         with closing(source):
@@ -227,11 +218,12 @@ class Firing:
 
 
 def write(export, stage):
-    roster = stream.roster(export)
+    manifest = load_manifest(export)
+    roster = stream.roster(export, manifest)
     with ndjson_files(stage, OUTPUTS) as files:
         data = Firing(roster, files)
-        data.read(export)
-        data.compare(Motion.read(export))
+        data.read(export, manifest)
+        data.compare(Motion.for_events(export, data.shots, data.points))
     return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
             "rejection_reasons": data.reasons,
             **report_hashes(stage, SOURCES)}
