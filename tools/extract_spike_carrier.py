@@ -310,15 +310,11 @@ def _bomb_intervals(bomb: int, changes: list, close: tuple | None, bodies, inven
         until = changes[n + 1][0] if n + 1 < len(changes) else close
         t, end = position[0], until[0] if until else None
         rows.append({
-            "bomb_net_guid": bomb,
-            "from_ms": t,
-            "to_ms": end,
+            "bomb_net_guid": bomb, "from_ms": t, "to_ms": end,
             "duration_ms": (end - t) if end is not None else None,
             "owner_net_guid": owner,
             # None, never "": "" would group as a real category.
-            "owner_class": owner_class,
-            "holder_kind": kind,
-            "carrier_pawn_guid": carrier,
+            "owner_class": owner_class, "holder_kind": kind, "carrier_pawn_guid": carrier,
             "carrier_subject": bodies.subjects.get(carrier) or None,
             # The manifest's (last) SpawnedCharacter or an earlier one.
             "carrier_identity_provenance": bodies.provenance.get(carrier),
@@ -359,19 +355,11 @@ def build(out_dir: Path):
 
 
 SCHEMA = pa.schema([
-    pa.field("round_number", pa.int32()),
-    pa.field("bomb_net_guid", pa.int64()),
-    pa.field("from_ms", pa.int64()),
-    pa.field("to_ms", pa.int64()),
-    pa.field("duration_ms", pa.int64()),
-    pa.field("owner_net_guid", pa.int64()),
-    pa.field("owner_class", pa.string()),
-    pa.field("holder_kind", pa.string()),
-    pa.field("carrier_pawn_guid", pa.int64()),
-    pa.field("carrier_subject", pa.string()),
-    pa.field("carrier_identity_provenance", pa.string()),
-    pa.field("via_proxy_class", pa.string()),
-    pa.field("in_hand", pa.bool_()),
+    ("round_number", pa.int32()), ("bomb_net_guid", pa.int64()),
+    ("from_ms", pa.int64()), ("to_ms", pa.int64()), ("duration_ms", pa.int64()),
+    ("owner_net_guid", pa.int64()), ("owner_class", pa.string()), ("holder_kind", pa.string()),
+    ("carrier_pawn_guid", pa.int64()), ("carrier_subject", pa.string()),
+    ("carrier_identity_provenance", pa.string()), ("via_proxy_class", pa.string()), ("in_hand", pa.bool_()),
 ])
 
 

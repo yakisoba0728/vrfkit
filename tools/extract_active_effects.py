@@ -194,26 +194,19 @@ def _row(guid: int, open_rec: tuple, close_ms):
             type(v) in (int, float) and abs(v) <= MAX_FLOAT32 for v in (x, y, z)):
         raise ValueError("expected three finite float32 spawn coordinates")
     return {
-        "actor_net_guid": guid,
-        "class_path": cp,
-        "effect_type": classify(cp),
-        "actor_kind": actor_kind(cp),
-        "agent": agent_codename(cp),
-        "spawn_x": x,
-        "spawn_y": y,
-        "spawn_z": z,
-        "open_ms": open_ms,
-        "close_ms": close_ms,
+        "actor_net_guid": guid, "class_path": cp, "effect_type": classify(cp),
+        "actor_kind": actor_kind(cp), "agent": agent_codename(cp),
+        "spawn_x": x, "spawn_y": y, "spawn_z": z, "open_ms": open_ms, "close_ms": close_ms,
         "duration_ms": (close_ms - open_ms) if close_ms is not None else None,
     }
 
 
 TRACK_FIELDS = ("ReplicatedMovement", "MulticastAddSmokeScreenPoint.Translation")
+TRACK_AXES = ("x", "y", "z", "vx", "vy", "vz", "yaw")
 TRACK_SCHEMA = pa.schema([
-    pa.field("time_ms", pa.int64()), pa.field("packet_id", pa.int64()),
-    pa.field("actor_net_guid", pa.int64()), pa.field("class_name", pa.string()),
-    pa.field("source", pa.string()),
-    *(pa.field(axis, pa.float64()) for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw")),
+    ("time_ms", pa.int64()), ("packet_id", pa.int64()), ("actor_net_guid", pa.int64()),
+    ("class_name", pa.string()), ("source", pa.string()),
+    *((axis, pa.float64()) for axis in TRACK_AXES),
 ])
 
 
@@ -271,24 +264,16 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                 # No value, or text that is not the vector it should be: a row
                 # with null coordinates and a count, never a plausible position.
                 untyped[out["class_name"]] += 1
-                for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
-                    out[axis] = None
+                out.update(dict.fromkeys(TRACK_AXES))
             rows.append(out)
     return rows, untyped
 
 
 SCHEMA = pa.schema([
-    pa.field("actor_net_guid", pa.int64()),
-    pa.field("class_path", pa.string()),
-    pa.field("effect_type", pa.string()),
-    pa.field("actor_kind", pa.string()),
-    pa.field("agent", pa.string()),
-    pa.field("spawn_x", pa.float32()),
-    pa.field("spawn_y", pa.float32()),
-    pa.field("spawn_z", pa.float32()),
-    pa.field("open_ms", pa.int64()),
-    pa.field("close_ms", pa.int64()),
-    pa.field("duration_ms", pa.int64()),
+    ("actor_net_guid", pa.int64()),
+    *((name, pa.string()) for name in ("class_path", "effect_type", "actor_kind", "agent")),
+    *((name, pa.float32()) for name in ("spawn_x", "spawn_y", "spawn_z")),
+    *((name, pa.int64()) for name in ("open_ms", "close_ms", "duration_ms")),
 ])
 
 
