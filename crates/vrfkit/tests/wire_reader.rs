@@ -79,7 +79,7 @@ fn replay() -> Vec<u8> {
 fn check_counts(counts: Option<&Counts>, enabled: bool, valid: bool) {
     assert_eq!(counts.is_some(), enabled);
     if let Some(counts) = counts {
-        assert_eq!(counts.iter().len(), 13);
+        assert!(counts.iter().map(|(route, _)| route).eq(Route::ALL));
         for (route, c) in counts.iter() {
             assert_eq!(c, counts.get(route));
             if route != Route::TeamSwitches {
