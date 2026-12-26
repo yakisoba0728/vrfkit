@@ -250,151 +250,158 @@ def build(raw, actor_rows, *, array=list):
     return _build(_traces(actor_rows), raw["observations"], array)
 
 
-def _build(traces, source, array):
-    actors, channels = traces
-    # Accept both the standalone raw document and the private projection.
-    observations = []
-    for obs in source:
-        if "source_rows" in obs:
-            ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
-        else:
-            ordinals = obs["physical_row_ordinals"]
-        observations.append((ordinals, obs))
-    del source
-    observations.sort(key=lambda item: min(item[0]))
-    scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
-    last_objects, last_clocks, previous = {}, {}, {}
-    barrier_ends = {}
-    # Every section admitted below contributes to both tie domains. Know
-    # those before emitting a node, so the packet comparison can use its
-    # actual predecessor while it is still in previous.
-    packet_ties = collections.Counter()
+def _ordered(source):
+    """Resolve both tie domains before emitting nodes in stable physical order."""
+    observations, packet_ties = [], collections.Counter()
     time_groups = collections.defaultdict(list)
-    for _, obs in observations:
-        ident = obs["identity"]
-        if obs["section_state"]["status"] == "validated_array" and not obs.get("schema_errors"):
-            for section in obs["section_state"]["sections"]:
+    for obs in source:
+        ordinals = ([r["physical_row_ordinal"] for r in obs["source_rows"]]
+                    if "source_rows" in obs else obs["physical_row_ordinals"])
+        observations.append((ordinals, obs))
+        ident, state = obs["identity"], obs["section_state"]
+        if state["status"] == "validated_array" and not obs.get("schema_errors"):
+            for section in state["sections"]:
                 key = ident["actor_net_guid"], ident["object_net_guid"], section["changed_component_ref"]
                 packet_ties[(*key, ident["packet_id"])] += 1
                 time_groups[(*key, ident["time_ms"])].append(ident["packet_id"])
+    # Pop from the end to release observations while streaming the result.
+    observations.sort(key=lambda item: min(item[0]))
+    observations.reverse()
+    return observations, packet_ties, time_groups
+
+
+class _Epochs:
+    """Track actor changes and the full physical span of each section barrier."""
+
+    def __init__(self):
+        self.last, self.ends = {}, {}
+        self.scopes = collections.Counter()
+
+    def advance(self, scope, obs, ordinals, invalid, ambiguities):
+        actor, obj = scope
+        ident = obs["identity"]
+        clock = ident["time_ms"], ident["packet_id"]
+        if not all(map(is_u32, clock)):
+            if not obs.get("schema_errors"):
+                raise ValueError("invalid section clock")
+            clock = None
+        last_obj, last_clock, epoch = self.last.get(actor, (obj, None, 0))
+        regression = clock is not None and last_clock is not None and (
+            clock[0] < last_clock[0] or clock[1] < last_clock[1])
+        epoch += obj != last_obj or regression
+        self.last[actor] = obj, clock, epoch
+        # Break again after the final member. A disjoint group can surround
+        # an observation of a different object on the same actor.
+        if scope in self.ends or actor in self.ends:
+            self.scopes[scope] += 1
+            for key in (scope, actor):
+                if key in self.ends and min(ordinals) > self.ends[key]:
+                    del self.ends[key]
+        if invalid or obs["route"] == RESET or ambiguities:
+            self.scopes[scope] += 1
+        if invalid and len(ordinals) > 1 or not invalid and "disjoint_physical_segments" in ambiguities:
+            end = max(ordinals)
+            key = actor if not invalid or end - min(ordinals) + 1 > len(ordinals) else scope
+            self.ends[key] = max(self.ends.get(key, -1), end)
+        return self.scopes[scope], epoch, regression
+
+
+def _continuity(node, prior):
+    """Reasons for censoring the incoming time-ordered comparison."""
+    origin, life = node["origin"], node["actor_lifecycle"]
+    ident = origin["coordinate"]
+    reasons, comparisons = [], []
+    if node["same_time_tie"]:
+        reasons.append("same_time_tie")
+    if origin["route"] == RESET:
+        reasons.append("reset_state")
+    if node["raw_observation_ambiguities"]:
+        reasons.append("raw_observation_ambiguous")
+    if node["clock_regression"]:
+        reasons.append("clock_regression")
+    if life["status"] != "active":
+        reasons.append("lifecycle_unresolved")
+    if prior is None:
+        reasons.append("no_prior_node")
+    else:
+        previous = prior["origin"]["coordinate"]
+        if prior["epoch"] != node["epoch"] or prior["actor_epoch"] != node["actor_epoch"]:
+            reasons.append("persistent_barrier_epoch")
+        if prior["same_time_tie"]:
+            reasons.append("prior_tie_censor")
+        if prior["clock_regression"]:
+            reasons.append("prior_clock_regression")
+        if prior["raw_observation_ambiguities"]:
+            reasons.append("prior_raw_observation_ambiguous")
+        if prior["actor_lifecycle"]["status"] != "active":
+            reasons.append("prior_lifecycle_unresolved")
+        elif life["status"] == "active" and prior["actor_lifecycle"] != life:
+            reasons.append("actor_channel_instance_changed")
+        if previous["channel_index"] != ident["channel_index"]:
+            reasons.append("channel_changed")
+        if (ident["time_ms"], ident["packet_id"]) <= (previous["time_ms"], previous["packet_id"]):
+            reasons.append("nonincreasing_clock")
+        if prior["state_key"]["changed_component_path"] != node["state_key"]["changed_component_path"]:
+            reasons.append("section_path_changed")
+        comparisons = _token_comparison(prior["raw_lifecycle_tokens"], node["raw_lifecycle_tokens"],
+                                        prior["origin"]["route"], origin["route"])
+        if any(c["raw_equal"] is False for c in comparisons):
+            reasons.append("opaque_token_changed")
+        if any(c["raw_equal"] is None for c in comparisons):
+            reasons.append("opaque_token_gap")
+    return {"eligible": not reasons, "reasons": sorted(reasons), "scope": "ordered_observation_comparison_only",
+            "game_life": "unproved", "component_life": "unproved"}, comparisons
+
+
+def _build(traces, source, array):
+    actors, channels = traces
+    observations, packet_ties, time_groups = _ordered(source)
+    del source
+    epochs, previous = _Epochs(), {}
     nodes, barriers, warnings = array(), array(), array()
     strict_counts = _view_counts("continuity")
     packet_counts = _view_counts("packet_view")
     packet_counts["resolved_from_strict_ineligible"] = 0
-    # Consume the private list in stable order. Release each group once its
-    # nodes have been written instead of retaining all the input to the end.
-    observations.reverse()
     while observations:
         ordinals, obs = observations.pop()
         ident, state = obs["identity"], obs["section_state"]
-        actor_id, object_id = ident["actor_net_guid"], ident["object_net_guid"]
-        scope = actor_id, object_id
-        clock = ident["time_ms"], ident["packet_id"]
-        object_changed = actor_id in last_objects and last_objects[actor_id] != object_id
-        previous_clock = last_clocks.get(actor_id)
-        if not all(map(is_u32, clock)):
-            if not obs.get("schema_errors"):
-                raise ValueError("invalid section clock")
-            clock = None  # The raw observation survives as a schema barrier.
-        clock_regressed = clock is not None and previous_clock is not None and (
-            clock[0] < previous_clock[0] or clock[1] < previous_clock[1])
-        if object_changed or clock_regressed:
-            actor_epochs[actor_id] += 1
-        last_objects[actor_id], last_clocks[actor_id] = object_id, clock
-        # An invalid group can straddle a valid one. Break adjacency again
-        # after its final row, so a node inside it cannot seed the next link.
-        if scope in barrier_ends or actor_id in barrier_ends:
-            scope_epochs[scope] += 1
-            for key in (scope, actor_id):
-                if key in barrier_ends and min(ordinals) > barrier_ends[key]:
-                    del barrier_ends[key]
+        scope = ident["actor_net_guid"], ident["object_net_guid"]
+        invalid = state["status"] != "validated_array" or bool(obs.get("schema_errors"))
+        ambiguities = [r for r in obs.get("ambiguity_reasons", []) if r != "scalar_delta_relation_mismatch"]
+        epoch, actor_epoch, regression = epochs.advance(scope, obs, ordinals, invalid, ambiguities)
         origin = {"physical_row_ordinals": ordinals, "route": obs["route"], "coordinate": ident}
-        if state["status"] != "validated_array" or obs.get("schema_errors"):
-            scope_epochs[scope] += 1
-            if len(ordinals) > 1:
-                key = actor_id if max(ordinals) - min(ordinals) + 1 > len(ordinals) else scope
-                barrier_ends[key] = max(barrier_ends.get(key, -1), max(ordinals))
+        tokens = obs.get("raw_lifecycle_tokens", {})
+        if invalid:
             barriers.append({"kind": "schema_invalid" if obs.get("schema_errors") else state["status"],
-                "actor_object": list(scope), "epoch_after": scope_epochs[scope], "origin": origin,
-                "schema_errors": obs.get("schema_errors", []),
-                "array_error": state.get("error"),
-                "raw_lifecycle_tokens": obs.get("raw_lifecycle_tokens", {})})
+                             "actor_object": list(scope), "epoch_after": epoch, "origin": origin,
+                             "schema_errors": obs.get("schema_errors", []), "array_error": state.get("error"),
+                             "raw_lifecycle_tokens": tokens})
             continue
-        reset = obs["route"] == RESET
-        raw_ambiguities = [r for r in obs.get("ambiguity_reasons", [])
-                           if r != "scalar_delta_relation_mismatch"]
-        if reset or raw_ambiguities:
-            scope_epochs[scope] += 1
-        if "disjoint_physical_segments" in raw_ambiguities:
-            barrier_ends[actor_id] = max(barrier_ends.get(actor_id, -1), max(ordinals))
         relation = state.get("relation")
         if isinstance(relation, dict) and relation.get("matches") is False:
             warnings.append({"kind": "scalar_relation_mismatch", "origin": origin, "relation": relation})
-        lifetime = _lifetime(actors, channels, ident)
         if not state["sections"]:
             continue
+        lifetime = _lifetime(actors, channels, ident)
         packet_life = _lifetime(actors, channels, ident, active_at_packet)
         for section in state["sections"]:
             key = (*scope, section["changed_component_ref"])
             prior = previous.get(key) if key[2] else None  # A null GUID identifies no component.
-            reasons = []
             packets = time_groups[(*key, ident["time_ms"])]
-            tied = len(packets) > 1
-            if tied:
-                reasons.append("same_time_tie")
-            if reset:
-                reasons.append("reset_state")
-            if raw_ambiguities:
-                reasons.append("raw_observation_ambiguous")
-            if clock_regressed:
-                reasons.append("clock_regression")
-            if lifetime["status"] != "active":
-                reasons.append("lifecycle_unresolved")
-            comparisons = []
-            if prior is None:
-                reasons.append("no_prior_node")
-            else:
-                if prior["epoch"] != scope_epochs[scope] or prior["actor_epoch"] != actor_epochs[actor_id]:
-                    reasons.append("persistent_barrier_epoch")
-                if prior["same_time_tie"]:
-                    reasons.append("prior_tie_censor")
-                if prior["clock_regression"]:
-                    reasons.append("prior_clock_regression")
-                if prior["raw_observation_ambiguities"]:
-                    reasons.append("prior_raw_observation_ambiguous")
-                if prior["actor_lifecycle"]["status"] != "active":
-                    reasons.append("prior_lifecycle_unresolved")
-                elif lifetime["status"] == "active" and prior["actor_lifecycle"] != lifetime:
-                    reasons.append("actor_channel_instance_changed")
-                p_coord = prior["origin"]["coordinate"]
-                if p_coord["channel_index"] != ident["channel_index"]:
-                    reasons.append("channel_changed")
-                if clock <= (p_coord["time_ms"], p_coord["packet_id"]):
-                    reasons.append("nonincreasing_clock")
-                if prior["state_key"]["changed_component_path"] != section.get("changed_component_path"):
-                    reasons.append("section_path_changed")
-                comparisons = _token_comparison(prior["raw_lifecycle_tokens"], obs.get("raw_lifecycle_tokens", {}),
-                                                prior["origin"]["route"], obs["route"])
-                if any(c["raw_equal"] is False for c in comparisons):
-                    reasons.append("opaque_token_changed")
-                if any(c["raw_equal"] is None for c in comparisons):
-                    reasons.append("opaque_token_gap")
             node = {"node_id": [min(ordinals), section["index"]],
-                "state_key": {"actor_net_guid": actor_id, "object_net_guid": object_id,
-                    "changed_component_ref": key[2], "changed_component_path": section.get("changed_component_path")},
-                "epoch": scope_epochs[scope], "actor_epoch": actor_epochs[actor_id], "origin": origin,
-                "life_result": section["life_result"], "delta_life": section["delta_life"],
-                "alive_after_change": section["alive_after_change"], "same_time_tie": tied,
-                "raw_observation_ambiguities": raw_ambiguities,
-                "clock_regression": clock_regressed, "previous_node_id": prior["node_id"] if prior else None,
-                "observed_before_after_difference": section["life_result"] - prior["life_result"] if prior else None,
-                "continuity": {"eligible": not reasons, "reasons": sorted(set(reasons)),
-                    "scope": "ordered_observation_comparison_only", "game_life": "unproved", "component_life": "unproved"},
-                "actor_lifecycle": lifetime, "raw_lifecycle_tokens": obs.get("raw_lifecycle_tokens", {}),
-                "raw_token_comparisons": comparisons, "scalar_relation": relation,
-                "route_arithmetic": _arithmetic(prior, section, obs["route"])}
-            node["packet_view"] = _packet_view(
-                node, prior, packet_life, packet_ties[(*key, ident["packet_id"])], packets)
+                    "state_key": {"actor_net_guid": scope[0], "object_net_guid": scope[1],
+                                  "changed_component_ref": key[2], "changed_component_path": section.get("changed_component_path")},
+                    "epoch": epoch, "actor_epoch": actor_epoch, "origin": origin,
+                    "life_result": section["life_result"], "delta_life": section["delta_life"],
+                    "alive_after_change": section["alive_after_change"], "same_time_tie": len(packets) > 1,
+                    "raw_observation_ambiguities": ambiguities, "clock_regression": regression,
+                    "previous_node_id": prior["node_id"] if prior else None,
+                    "observed_before_after_difference": section["life_result"] - prior["life_result"] if prior else None,
+                    "continuity": None, "actor_lifecycle": lifetime, "raw_lifecycle_tokens": tokens,
+                    "raw_token_comparisons": None, "scalar_relation": relation,
+                    "route_arithmetic": _arithmetic(prior, section, obs["route"])}
+            node["continuity"], node["raw_token_comparisons"] = _continuity(node, prior)
+            node["packet_view"] = _packet_view(node, prior, packet_life, packet_ties[(*key, ident["packet_id"])], packets)
             _count_node(strict_counts, node, "continuity")
             _count_node(packet_counts, node, "packet_view")
             if node["packet_view"]["eligible"] and not node["continuity"]["eligible"]:
