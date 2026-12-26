@@ -37,6 +37,11 @@ DEFAULT_EVIDENCE = REPO / "tools/fixtures/public_fixture_type_evidence.json"
 NET_ZERO, SINK_ZERO = summary_counters.NET_ZERO, summary_counters.SINK_ZERO
 CHECKPOINT_SINK_ZERO = summary_counters.CHECKPOINT_SINK_ZERO
 SINK_NET_EQUAL = summary_counters.SINK_NET_EQUAL
+NET_COUNTS = sorted({*NET_ZERO, "content_blocks", "skipped_bits", "rpc_stream_failures",
+                     "unresolved_rpc_payloads_preserved"})
+SINK_COUNTS = sorted({*SINK_ZERO, *CHECKPOINT_SINK_ZERO, *baseline.SINK_TALLY_KEYS, "movement_fast_forward_flags",
+                      "overlay_decoded_ok", "overlay_raw_or_skip", "overlay_not_in_table", "overlay_no_field_name",
+                      "struct_blobs_decoded", "overlay_handle_conflicts_refused", "cnc_bruteforce_payloads_attempted"})
 
 
 def require_count(obj, key):
@@ -59,15 +64,16 @@ def manifest_counts(manifest):
     if not isinstance(checkpoints, dict):
         raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
-    for source, required in (
-        (manifest, summary_counters.MANIFEST_ZERO),
-        (quality, summary_counters.QUALITY_ZERO),
-        (checkpoints, summary_counters.CHECKPOINT_ZERO),
-    ):
-        for key in required:
-            counts[key] = require_count(source, key)
-            if counts[key]:
-                failures.append(f"{key}={counts[key]}")
+    def collect(source, keys, zero, prefix=""):
+        for key in keys:
+            name = prefix + key
+            counts[name] = require_count(source, key)
+            if key in zero and counts[name]:
+                failures.append(f"{name}={counts[name]}")
+
+    for source, required in ((manifest, summary_counters.MANIFEST_ZERO), (quality, summary_counters.QUALITY_ZERO),
+                             (checkpoints, summary_counters.CHECKPOINT_ZERO)):
+        collect(source, required, required)
     for prefix, scope in (("main", quality), ("checkpoint", checkpoints)):
         if not isinstance(scope["net"], dict) or not isinstance(scope["sink"], dict):
             raise ValueError(f"manifest {prefix} net and sink must be JSON objects")
@@ -75,32 +81,9 @@ def manifest_counts(manifest):
             scope["sink"], require_work=prefix == "main"))
         if summary_counters.obsolete_movement_contract(scope["sink"]):
             raise ValueError(summary_counters.OBSOLETE_MOVEMENT_CONTRACT)
-        for category, zero_keys in (("net", NET_ZERO), ("sink", SINK_ZERO)):
-            source = scope[category]
-            keys = set(zero_keys)
-            if category == "net":
-                keys.update(("content_blocks", "skipped_bits", "rpc_stream_failures",
-                             "unresolved_rpc_payloads_preserved"))
-            else:
-                keys.update(("overlay_decoded_ok", "overlay_raw_or_skip",
-                             "overlay_not_in_table", "overlay_no_field_name",
-                             "struct_blobs_decoded", "rpc_suffix_bits_dropped",
-                             "overlay_handle_conflicts_refused",
-                             "cnc_bruteforce_payloads_attempted",
-                             *summary_counters.MOVEMENT_COUNTERS, "movement_fast_forward_flags",
-                             "active_blinds_empty_trailers",
-                             "visible_character_overrides_empty_trailers",
-                             *summary_counters.ROUTES,
-                             *summary_counters.FOCUS_PROJECTILES_COUNTERS,
-                             *summary_counters.ABILITY_EFFECT_LOCATIONS_COUNTERS,
-                             *summary_counters.SINGLE_OBJECT_ARRAY_COUNTERS))
-            if category == "sink" and prefix == "checkpoint":
-                zero_keys = zero_keys + CHECKPOINT_SINK_ZERO
-            for key in sorted(keys):
-                name = f"{prefix}_{key}"
-                counts[name] = require_count(source, key)
-                if key in zero_keys and counts[name]:
-                    failures.append(f"{name}={counts[name]}")
+        collect(scope["net"], NET_COUNTS, NET_ZERO, prefix + "_")
+        zero = SINK_ZERO + CHECKPOINT_SINK_ZERO if prefix == "checkpoint" else SINK_ZERO
+        collect(scope["sink"], SINK_COUNTS, zero, prefix + "_")
         for sink_key, net_key in SINK_NET_EQUAL:
             tally = counts[f"{prefix}_{sink_key}"] = require_count(scope["sink"], sink_key)
             framed = counts[f"{prefix}_{net_key}"] = require_count(scope["net"], net_key)
@@ -267,11 +250,8 @@ def summarize(rows):
             aggregate.update(table)
     for build in builds.values():
         build["input_sha256"].sort()
-        if (not build["counts"].get("checkpoint_content_blocks")
-                or not build["counts"].get("checkpoint_overlay_decoded_ok")):
-            build["checkpoint_evidence"] = "absent"
-        else:
-            build["checkpoint_evidence"] = "observed"
+        measured = all(build["counts"].get(key) for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok"))
+        build["checkpoint_evidence"] = "observed" if measured else "absent"
     return dict(sorted(builds.items()))
 
 

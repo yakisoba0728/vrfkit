@@ -24,15 +24,13 @@ import threading
 import time
 from types import SimpleNamespace
 
-from atomic_io import (atomic_write_json, is_dir, output_entry, path_exists, path_lexists,
+from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, atomic_write_json, is_dir, output_entry, path_exists, path_lexists,
                        sha256_file, strict_json_loads)
 import summary_counters as sc
 
 
-MAIN_TABLES = ("actors", "events", "fields", "movement", "net_guids", "partials")
-CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_export_fields",
-                     "checkpoint_export_groups", "checkpoint_fields",
-                     "checkpoint_guid_entries", "checkpoint_net_guids")
+MAIN_TABLES = tuple(sorted(PARQUET_FILES))
+CHECKPOINT_TABLES = tuple(sorted(CHECKPOINT_PARQUET_FILES))
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
 NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
 QUALITY_ZERO = sc.QUALITY_ZERO
