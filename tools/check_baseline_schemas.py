@@ -66,12 +66,6 @@ def _object(path: Path, data: dict, key: str, problems: list[str]) -> dict:
     return {}
 
 
-def _replay_name(value) -> bool:
-    # Match corpus discovery for both POSIX and Windows baseline labels.
-    return (isinstance(value, str) and "\0" not in value and not value.endswith(("/", "\\"))
-            and PureWindowsPath(value).suffix.casefold() == ".vrf")
-
-
 def _nonnegative_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -82,7 +76,7 @@ def validate_bench_baseline(path: Path, data: dict) -> list[str]:
     timings = {"export"} | ({"export_checkpoints"} & set(data))
     _keys(path, data, {"replay"} | timings, problems)
     replay = data.get("replay")
-    if not _replay_name(replay):
+    if not sc.replay_name(replay):
         problems.append(f"{path.name}: replay must name a .vrf file")
     for key in sorted(timings):
         elapsed = data.get(key)
@@ -101,7 +95,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
     _keys(path, replays, set(BUILDS), problems)
     _keys(path, metrics, set(BUILDS), problems)
     for build, replay in replays.items():
-        if not _replay_name(replay):
+        if not sc.replay_name(replay):
             problems.append(f"{path.name}: replays.{build} must name a .vrf file")
     for build, values in metrics.items():
         problems.extend(f"{path.name}: {problem}" for problem in sc.metric_problems(build, values))
@@ -111,7 +105,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
 def validate_export_baseline(path: Path, data: dict) -> list[str]:
     problems: list[str] = []
     _keys(path, data, {"replay", "counters", "parquet"}, problems)
-    if not _replay_name(data.get("replay")):
+    if not sc.replay_name(data.get("replay")):
         problems.append(f"{path.name}: replay must name a .vrf file")
 
     checkpoint = path.name.startswith("checkpoint_")
@@ -159,7 +153,7 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
     if not per_file:
         problems.append(f"{path.name}: per_file must contain at least one replay")
     for name, entry in per_file.items():
-        if not _replay_name(name) or not isinstance(entry, dict):
+        if not sc.replay_name(name) or not isinstance(entry, dict):
             problems.append(f"{path.name}: invalid per_file entry {name!r}")
             continue
         _keys(path, entry, {"branch", "rate", *CORPUS_TOTALS}, problems)

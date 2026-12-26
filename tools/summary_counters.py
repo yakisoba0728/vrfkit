@@ -779,6 +779,12 @@ def missing_sections(path: Path, stored: dict, sections) -> bool:
     return True
 
 
+def replay_name(value) -> bool:
+    # Match corpus discovery for both POSIX and Windows baseline labels.
+    return (isinstance(value, str) and "\0" not in value and not value.endswith(("/", "\\"))
+            and PureWindowsPath(value).suffix.casefold() == ".vrf")
+
+
 def input_path(raw: str) -> Path:
     """Refuse an empty command-line override before Path turns it into "."."""
     if not raw:
@@ -851,6 +857,8 @@ def checked_input(args, label, sections, records) -> tuple[dict, Path] | int:
         if label == "replay" and args.update and given and named and named != given.name:
             raise ValueError(f"{args.baseline.name} pins {named}; --update would store "
                              f"{given.name}'s figures under that name. Use a new --baseline.")
+        if label == "replay" and args.update and (named or given) and not replay_name(named or str(given)):
+            raise ValueError("replay must name a .vrf file")
         source = baseline_input(given, named)
         if source is None or not path_exists(source):
             message = (f"no {label} named (pass --{label} or store one in the baseline)"

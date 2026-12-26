@@ -970,6 +970,16 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"counter {key}: {actual}", output)
 
+    def test_update_cannot_publish_a_label_the_schema_rejects(self):
+        root = self.tmp()
+        (root / "not-a-replay.txt").touch()
+        code, output, measured = self.run_main(root, "--replay", "not-a-replay.txt",
+                                               "--update", corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn(".vrf", output)
+        measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
+
     def test_an_absolute_replay_is_refused_before_the_export_runs(self):
         root = self.tmp()
         (root / "match.vrf").write_bytes(b"replay")
