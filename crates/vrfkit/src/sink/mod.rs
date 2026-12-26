@@ -137,8 +137,8 @@ impl ChannelState {
     /// Captured player identities, for the manifest `players` array.
     #[cfg(feature = "export")]
     #[must_use]
-    pub fn players(&self) -> &FxHashMap<u32, PlayerIdentity> {
-        &self.players
+    pub fn into_players(self) -> FxHashMap<u32, PlayerIdentity> {
+        self.players
     }
 }
 

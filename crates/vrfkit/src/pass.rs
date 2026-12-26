@@ -238,9 +238,11 @@ impl Pass<'_> {
     /// Drop the decode state and keep the [`PassSummary`]. Call after
     /// [`Self::finish`] and after the last buffered row was written.
     pub fn into_summary(self) -> PassSummary {
-        let mut players: Vec<_> = (self.channels.players().iter())
+        let mut players: Vec<_> = self
+            .channels
+            .into_players()
+            .into_iter()
             .filter(|(_, id)| id.subject.is_some())
-            .map(|(&guid, id)| (guid, id.clone()))
             .collect();
         players.sort_unstable_by_key(|(guid, _)| *guid);
         PassSummary {

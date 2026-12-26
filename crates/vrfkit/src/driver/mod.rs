@@ -257,25 +257,18 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// Run the main pass on this thread and the snapshot `task` beside it. A
-/// failed or panicking main pass raises `abort` before the worker is joined,
-/// so the worker can stop at its next chunk. `after_main` sees the main result
-/// before the worker is awaited. Returns the main result and the task's,
-/// `None` when there was none.
+/// A main error takes precedence. Raise `abort` on failure or unwind so
+/// the concurrent snapshot pass stops at its next chunk, then join it.
 fn run_passes<M, C: Send>(
     abort: &AtomicBool,
     main: impl FnOnce() -> Result<M, CliError>,
-    task: Option<impl FnOnce() -> Result<C, CliError> + Send>,
-    after_main: impl FnOnce(&Result<M, CliError>),
-) -> Result<(M, Option<C>), CliError> {
+    task: impl FnOnce() -> Result<C, CliError> + Send,
+    after_main: impl FnOnce(),
+) -> Result<(M, C), CliError> {
     thread::scope(|scope| {
-        let worker = task
-            .map(|run| {
-                thread::Builder::new()
-                    .name("checkpoints".into())
-                    .spawn_scoped(scope, run)
-            })
-            .transpose()
+        let worker = thread::Builder::new()
+            .name("checkpoints".into())
+            .spawn_scoped(scope, task)
             .map_err(|error| {
                 std::io::Error::new(error.kind(), format!("starting checkpoint worker: {error}"))
             })?;
@@ -283,16 +276,117 @@ fn run_passes<M, C: Send>(
         let main = main();
         if main.is_ok() {
             std::mem::forget(abort_guard);
+            after_main();
         } else {
             drop(abort_guard);
         }
-        after_main(&main);
-        let checkpoints = worker.map(|worker| {
-            (worker.join())
-                .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
-        });
-        // Join even on main failure, then give the main error priority.
-        Ok((main?, checkpoints.transpose()?))
+        let checkpoints = worker
+            .join()
+            .map_err(|_| CliError::Usage("checkpoint pass panicked".to_owned()));
+        Ok((main?, checkpoints??))
+    })
+}
+
+struct WrittenTables {
+    summary: PassSummary,
+    totals: RunTotals,
+    checkpoints: Option<checkpoints::CheckpointStats>,
+    error_report: OverlayErrorReport,
+}
+
+/// Decode into staging. Return only after all table handles have synced.
+/// The caller still owns the transaction and decides when to publish it.
+fn write_tables(
+    replay: &Replay<'_>,
+    input: FileInput,
+    mut checkpoint_input: Option<CheckpointInput>,
+    out_path: &Path,
+    options: &Options<'_>,
+    start: Instant,
+) -> Result<WrittenTables, CliError> {
+    // Keep a handle to the very file each writer flushes, even after its
+    // thread exits. Opening the name again can miss a delayed write error.
+    let mut files = Vec::new();
+    let mut create = |name: &str| -> Result<BufWriter<fs::File>, CliError> {
+        let path = out_path.join(name);
+        let file = fs::File::create_new(&path).map_err(|error| io_at(&path, error))?;
+        let handle = file.try_clone().map_err(|error| io_at(&path, error))?;
+        files.push((path, handle));
+        Ok(BufWriter::new(file))
+    };
+
+    let mut tables = MainTables::open(&mut create, options.serial)?;
+    let mut pass = Pass::new(replay)?;
+    let mut totals = RunTotals::default();
+
+    let mut progress = options.main_progress(start);
+    options.stage("main");
+    // Raised when the main pass fails, so a concurrent snapshot pass stops at
+    // its next chunk instead of decoding the rest of a replay whose export
+    // is already lost.
+    let abort = AtomicBool::new(false);
+    let main = || {
+        input.walk(replay, false, options.serial, &mut progress, &mut |chunk| {
+            tables.write_chunk(chunk, &mut pass, &mut totals)
+        })
+    };
+    let run_checkpoints = |input: CheckpointInput, writers| {
+        checkpoints::run(replay, writers, |on_checkpoint| {
+            input.for_each_chunk(&mut |payload| {
+                options.check()?;
+                check_not_aborted(&abort)?;
+                on_checkpoint(payload)
+            })
+        })
+    };
+
+    // Serial mode leaves the checkpoint cursor untouched until the main
+    // writers close, so the two sets of encoders never coexist.
+    let mut checkpoints = None;
+    totals.unknown_chunks = if let Some(cursor) = checkpoint_input.take_if(|_| !options.serial) {
+        let writers = checkpoints::CheckpointWriters::new(&mut create, false)?;
+        let (unknown, snapshots) = run_passes(
+            &abort,
+            main,
+            move || run_checkpoints(cursor, writers),
+            || options.stage("checkpoints"),
+        )?;
+        checkpoints = Some(snapshots);
+        unknown
+    } else {
+        main()?
+    };
+    options.check()?;
+    options.stage("finishing tables");
+
+    let (mut summary, partials) = tables.finish_main_pass(pass, &mut totals)?;
+    write_net_guids(&mut create, &mut summary.cache, &mut totals)?;
+
+    if let Some(input) = checkpoint_input {
+        options.stage("checkpoints");
+        let writers = checkpoints::CheckpointWriters::new(create, true)?;
+        checkpoints = Some(run_checkpoints(input, writers)?);
+    }
+    options.check()?;
+    let error_report = absorb_checkpoint_pass(checkpoints.as_mut(), partials, &mut totals)?;
+
+    // Even partials and the last checkpoint footer have now been flushed.
+    for (path, file) in files {
+        file.sync_all().map_err(|error| io_at(&path, error))?;
+    }
+
+    totals.export_groups = summary.cache.group_count();
+    totals.total_packets = summary.packets;
+    totals.frames = summary.frames;
+    totals.frame_skips = summary.frame_skips;
+    totals.non_finite_frame_times = summary.non_finite_frame_times;
+    totals.elapsed = start.elapsed();
+
+    Ok(WrittenTables {
+        summary,
+        totals,
+        checkpoints: checkpoints.map(|cp| cp.stats),
+        error_report,
     })
 }
 
@@ -318,118 +412,33 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let output = OutputTransaction::begin(&destination, Path::new(vrf_path))?;
     // A linked --out is published at its target; name that directory from here on.
     let destination = output.link_target().map_or(destination, Path::to_path_buf);
-    let out_path = output.path();
-
-    // Keep a handle to the very file each writer flushes, even after its
-    // thread exits. Opening the name again can miss a delayed write error.
-    let mut files = Vec::new();
-    let mut create = |name: &str| -> Result<BufWriter<fs::File>, CliError> {
-        let path = out_path.join(name);
-        let file = fs::File::create_new(&path).map_err(|error| io_at(&path, error))?;
-        let handle = file.try_clone().map_err(|error| io_at(&path, error))?;
-        files.push((path, handle));
-        Ok(BufWriter::new(file))
-    };
-
-    let mut tables = MainTables::open(&mut create, options.serial)?;
-    // A serial run opens the snapshot tables only after the main pass is
-    // done and released, so the two passes' encoders and decode state never
-    // coexist; a concurrent one needs them up front.
-    let checkpoint_writers = (with_checkpoints && !options.serial)
-        .then(|| checkpoints::CheckpointWriters::new(&mut create, false))
-        .transpose()?;
-
-    let mut pass = Pass::new(&replay)?;
-    let mut totals = RunTotals::default();
-
-    let mut progress = options.main_progress(start);
-    options.stage("main");
-    // Raised when the main pass fails, so a concurrent snapshot pass stops at
-    // its next chunk instead of decoding the rest of a replay whose export
-    // is already lost.
-    let abort = AtomicBool::new(false);
-    let main = || {
-        input.walk(
-            &replay,
-            false,
-            options.serial,
-            &mut progress,
-            &mut |chunk| tables.write_chunk(chunk, &mut pass, &mut totals),
-        )
-    };
-    let run_checkpoints = |input: CheckpointInput, writers| {
-        checkpoints::run(&replay, writers, |on_checkpoint| {
-            input.for_each_chunk(&mut |payload| {
-                options.check()?;
-                check_not_aborted(&abort)?;
-                on_checkpoint(payload)
-            })
-        })
-    };
-
-    // A main error takes precedence over any concurrent checkpoint error.
-    // Serial mode defers the snapshot walk until the main writers close.
-    let (unknown_chunks, mut checkpoints, serial_input) = if options.serial {
-        (main()?, None, checkpoint_input)
-    } else {
-        let task = checkpoint_writers
-            .zip(checkpoint_input)
-            .map(|(writers, input)| move || run_checkpoints(input, writers));
-        let (main, checkpoints) = run_passes(&abort, main, task, |main| {
-            if with_checkpoints && main.is_ok() {
-                options.stage("checkpoints");
-            }
-        })?;
-        (main, checkpoints, None)
-    };
-
-    totals.unknown_chunks = unknown_chunks;
-    options.check()?;
-    options.stage("finishing tables");
-
-    let (mut summary, partials) = tables.finish_main_pass(pass, &mut totals)?;
-    write_net_guids(&mut create, &mut summary.cache, &mut totals)?;
-
-    if let Some(input) = serial_input {
-        options.stage("checkpoints");
-        let writers = checkpoints::CheckpointWriters::new(create, true)?;
-        checkpoints = Some(run_checkpoints(input, writers)?);
-    }
-    options.check()?;
-    let error_report = absorb_checkpoint_pass(checkpoints.as_mut(), partials, &mut totals)?;
-
-    // Even partials and the last checkpoint footer have now been flushed.
-    for (path, file) in files {
-        file.sync_all().map_err(|error| io_at(&path, error))?;
-    }
-
-    let net_stats = &summary.net;
-    totals.export_groups = summary.cache.group_count();
-    totals.total_packets = summary.packets;
-    totals.frames = summary.frames;
-    totals.frame_skips = summary.frame_skips;
-    totals.non_finite_frame_times = summary.non_finite_frame_times;
-    totals.elapsed = start.elapsed();
+    let WrittenTables {
+        summary,
+        mut totals,
+        checkpoints,
+        error_report,
+    } = write_tables(
+        &replay,
+        input,
+        checkpoint_input,
+        output.path(),
+        &options,
+        start,
+    )?;
 
     // Before the summary, so the path it prints names a file that exists.
-    let staged_manifest_path = out_path.join(MANIFEST);
-    let players: Vec<_> = summary
-        .players
-        .iter()
-        .map(|(guid, id)| (*guid, id))
-        .collect();
     manifest::write_manifest(
-        &staged_manifest_path,
+        &output.path().join(MANIFEST),
         vrf_path,
         file_size,
         &preamble,
         &summary.cache,
-        &players,
+        &summary.players,
         &ManifestQuality {
             run: &totals,
-            net: net_stats,
+            net: &summary.net,
             error_report: &error_report,
-            checkpoints: checkpoints.as_ref().map(|cp| &cp.stats),
+            checkpoints: checkpoints.as_ref(),
         },
     )?;
 
@@ -446,10 +455,10 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     summary::print(
         &mut std::io::stderr().lock(),
         &destination,
-        net_stats,
+        &summary.net,
         &totals,
         &error_report,
-        checkpoints.as_ref().map(|cp| &cp.stats),
+        checkpoints.as_ref(),
         &manifest_path,
     );
 
@@ -664,8 +673,8 @@ mod tests {
         let result = run_passes(
             &abort,
             || Err::<(), _>(CliError::Usage("main pass failed".to_owned())),
-            Some(snapshot_pass(&abort, &processed, Duration::from_secs(5))),
-            |_| {},
+            snapshot_pass(&abort, &processed, Duration::from_secs(5)),
+            || {},
         );
         assert!(result.unwrap_err().to_string().contains("main pass failed"));
         assert!(abort.load(Ordering::Acquire));
@@ -677,19 +686,18 @@ mod tests {
     fn a_successful_main_pass_lets_the_snapshot_pass_finish() {
         let abort = AtomicBool::new(false);
         let processed = AtomicUsize::new(0);
-        let (main, checkpoints) = run_passes(
+        let (main, ()) = run_passes(
             &abort,
             || {
                 // The worker may be waiting on an abort that never comes; the
                 // bounded wait in `snapshot_pass` ends it.
                 Ok(7)
             },
-            Some(snapshot_pass(&abort, &processed, Duration::ZERO)),
-            |_| {},
+            snapshot_pass(&abort, &processed, Duration::ZERO),
+            || {},
         )
         .unwrap();
         assert_eq!(main, 7);
-        assert_eq!(checkpoints, Some(()));
         assert_eq!(processed.load(Ordering::Relaxed), CHUNKS);
         assert!(!abort.load(Ordering::Acquire));
     }
@@ -699,8 +707,8 @@ mod tests {
         let error = run_passes(
             &AtomicBool::new(false),
             || Ok(()),
-            Some(|| -> Result<(), CliError> { panic!("checkpoint failed") }),
-            |_| {},
+            || -> Result<(), CliError> { panic!("checkpoint failed") },
+            || {},
         )
         .unwrap_err();
         assert!(error.to_string().contains("checkpoint pass panicked"));
@@ -714,8 +722,8 @@ mod tests {
             run_passes(
                 &abort,
                 || -> Result<(), CliError> { panic!("boom") },
-                Some(snapshot_pass(&abort, &processed, Duration::from_secs(5))),
-                |_| {},
+                snapshot_pass(&abort, &processed, Duration::from_secs(5)),
+                || {},
             )
         }));
         assert!(caught.is_err());

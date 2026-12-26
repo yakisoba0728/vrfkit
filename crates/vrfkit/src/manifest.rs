@@ -39,109 +39,19 @@ pub fn write_manifest(
     file_size: u64,
     preamble: &Preamble,
     cache: &NetGuidCache,
-    players: &[(u32, &PlayerIdentity)],
+    players: &[(u32, PlayerIdentity)],
     quality: &ManifestQuality<'_>,
 ) -> Result<(), CliError> {
-    let stats = quality.net;
-    let header = &preamble.header;
-    let ver = &header.replay_version;
-    let info = &preamble.info;
-
     let mut text = String::with_capacity(1 << 16);
     let mut doc = Object::begin(&mut text, 0);
-    // The first six keys are read by tools/to_valplay_bundle.py; keep their
-    // names and types stable.
-    doc.add("source_file", verbatim(source_file))
-        .add("source_size_bytes", file_size)
-        .add("replay_build", verbatim(&ver.branch))
-        .add(
-            "replay_version",
-            format_args!("\"{}.{}.{}\"", ver.major, ver.minor, ver.patch),
-        )
-        .add("replay_changelist", ver.changelist)
-        .add("duration_ms", info.length_in_ms)
-        .add("elapsed_ms", quality.run.elapsed.as_millis())
-        .add("friendly_name", verbatim(&info.friendly_name))
-        .add("is_live", info.is_live)
-        .add("compressed", info.compressed)
-        .add("encrypted", info.encrypted)
-        // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
-        // 1601), raw: the wire records no timezone.
-        .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy.
-        .add("info_network_version", info.network_version)
-        // The header's own, validated copies (19 and 32): the unvalidated
-        // `info_network_version` above is the one that differs between builds.
-        .add("header_network_version", header.network_version)
-        .add(
-            "engine_network_protocol_version",
-            header.engine_network_protocol_version,
-        )
-        .add("network_checksum", header.network_checksum)
-        .add(
-            "game_network_protocol_version",
-            header.game_network_protocol_version,
-        )
-        // Entries in the two custom-version tables; the entries themselves
-        // are `vrfkit inspect --json`'s.
-        .add("custom_version_count", header.custom_versions.len())
-        .add("info_custom_version_count", info.custom_versions.len())
-        // The 12.06+ extension text; null for the legacy layout, and for an
-        // extension that is not exactly one NUL-terminated string.
-        .add(
-            "valorant_header_extension",
-            Optional(header.valorant_header_extension.as_deref().map(verbatim)),
-        )
-        .guid(Some(header.guid))
-        .add("ue4_version", header.ue4_version)
-        .add("ue5_version", header.ue5_version)
-        .add("package_version_license", header.package_version_license)
-        .add("flags", header.flags)
-        .add("platform", verbatim(&header.platform))
-        .add("build_config", header.build_config)
-        .add("build_target_type", header.build_target_type)
-        // Expected zero; see `ReplayHeader::trailing_bytes`.
-        .add("header_trailing_bytes", header.trailing_bytes);
-    doc.recording_limits(header);
-    doc.levels(header, verbatim);
-    // After the scalars, so the readable metadata precedes the large blob.
-    doc.array(
-        "game_specific_data",
-        header.game_specific_data.iter(),
-        |out, _, entry| {
-            let _ = write!(out, "{}", verbatim(entry));
-        },
-    );
-
-    doc.object("stats", |summary| {
-        summary
-            .add("packet_count", quality.run.total_packets)
-            .add("bunch_count", stats.bunches)
-            .add("malformed_packet_count", stats.malformed_packets)
-            .add("partial_error_count", stats.partial_errors)
-            .add("partial_fragments", stats.partial_fragments)
-            .add("partial_completed", stats.partial_completed);
-    });
-    doc.object("counts", |counts| {
-        counts
-            .add("content_blocks", stats.content_blocks)
-            .add("rep_layout_blocks", stats.rep_layout_blocks)
-            .add("class_net_cache_blocks", stats.class_net_cache_blocks)
-            .add("deleted_blocks", stats.deleted_blocks)
-            .add("fields", stats.fields)
-            .add("rpcs", stats.rpcs)
-            .add("actor_opens", stats.actor_opens)
-            .add("actor_closes", stats.actor_closes)
-            .add("exported_guids", stats.exported_guids)
-            .add("skipped_bits", stats.skipped_bits)
-            .add("malformed_content_blocks", stats.malformed_content_blocks);
-    });
+    write_source(&mut doc, source_file, file_size, preamble, quality.run);
+    write_counts(&mut doc, quality);
     // Every loss and fallback counter, checkpoint pass included; `stats` and
     // `counts` above stay unchanged for the readers they already have.
     doc.object("quality", |out| write_quality(out, quality));
 
-    doc.array("players", players.iter(), |out, _, &(guid, id)| {
-        write_player(out, guid, id)
+    doc.array("players", players, |out, _, (guid, id)| {
+        write_player(out, *guid, id)
     });
     // Net-field exports the cache could not place (an out-of-range handle), and
     // declarations that renamed what later rows mean. Expected zero.
@@ -178,6 +88,100 @@ pub fn write_manifest(
         })
         .map_err(|error| io_at(path, error))?;
     Ok(())
+}
+
+fn write_source(
+    doc: &mut Object<'_>,
+    source_file: &str,
+    file_size: u64,
+    preamble: &Preamble,
+    run: &RunTotals,
+) {
+    let header = &preamble.header;
+    let ver = &header.replay_version;
+    let info = &preamble.info;
+
+    // The first six keys are read by tools/to_valplay_bundle.py; keep their
+    // names and types stable.
+    doc.add("source_file", verbatim(source_file))
+        .add("source_size_bytes", file_size)
+        .add("replay_build", verbatim(&ver.branch))
+        .add(
+            "replay_version",
+            format_args!("\"{}.{}.{}\"", ver.major, ver.minor, ver.patch),
+        )
+        .add("replay_changelist", ver.changelist)
+        .add("duration_ms", info.length_in_ms)
+        .add("elapsed_ms", run.elapsed.as_millis())
+        .add("friendly_name", verbatim(&info.friendly_name))
+        .add("is_live", info.is_live)
+        .add("compressed", info.compressed)
+        .add("encrypted", info.encrypted)
+        // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
+        // 1601), raw: the wire records no timezone.
+        .add("timestamp_ticks", info.timestamp)
+        // The info section's unvalidated copy.
+        .add("info_network_version", info.network_version)
+        // The header's own, validated copies (19 and 32): the unvalidated
+        // `info_network_version` above is the one that differs between builds.
+        .add("header_network_version", header.network_version)
+        .add(
+            "engine_network_protocol_version",
+            header.engine_network_protocol_version,
+        )
+        .add("network_checksum", header.network_checksum)
+        .add(
+            "game_network_protocol_version",
+            header.game_network_protocol_version,
+        )
+        // Entries in the two custom-version tables; the entries themselves
+        // are `vrfkit inspect --json`'s.
+        .add("custom_version_count", header.custom_versions.len())
+        .add("info_custom_version_count", info.custom_versions.len())
+        // The 12.06+ extension text; null for the legacy layout, and for an
+        // extension that is not exactly one NUL-terminated string.
+        .add(
+            "valorant_header_extension",
+            Optional(header.valorant_header_extension.as_deref().map(verbatim)),
+        )
+        .guid(Some(header.guid));
+    doc.build_settings(header, verbatim, "header_trailing_bytes");
+    doc.levels(header, verbatim);
+    // After the scalars, so the readable metadata precedes the large blob.
+    doc.array(
+        "game_specific_data",
+        header.game_specific_data.iter(),
+        |out, _, entry| {
+            let _ = write!(out, "{}", verbatim(entry));
+        },
+    );
+}
+
+fn write_counts(doc: &mut Object<'_>, quality: &ManifestQuality<'_>) {
+    let stats = quality.net;
+    doc.object("stats", |summary| {
+        summary
+            .add("packet_count", quality.run.total_packets)
+            .add("bunch_count", stats.bunches)
+            .add("malformed_packet_count", stats.malformed_packets)
+            .add("partial_error_count", stats.partial_errors)
+            .add("partial_fragments", stats.partial_fragments)
+            .add("partial_completed", stats.partial_completed);
+    });
+    doc.object("counts", |counts| {
+        counts
+            .add("content_blocks", stats.content_blocks)
+            .add("rep_layout_blocks", stats.rep_layout_blocks)
+            .add("class_net_cache_blocks", stats.class_net_cache_blocks)
+            .add("deleted_blocks", stats.deleted_blocks)
+            .add("fields", stats.fields)
+            .add("rpcs", stats.rpcs)
+            .add("actor_opens", stats.actor_opens)
+            .add("actor_closes", stats.actor_closes)
+            .add("exported_guids", stats.exported_guids)
+            .add("skipped_bits", stats.skipped_bits)
+            .add("malformed_content_blocks", stats.malformed_content_blocks);
+    });
 }
 
 /// Recognise output written by vrfkit before replacing an existing directory.
