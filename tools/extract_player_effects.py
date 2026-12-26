@@ -6,7 +6,8 @@ target (player_identity.py). Every
 observation is kept, blinds on non-player actors included. These are
 replicated updates and RPC observations, not hit counts, cast attribution or
 effect intervals; checkpoint snapshots are excluded. blind_coverage_counts
-checks each ActiveBlinds parent against its emitted children. Re-export if
+checks each ActiveBlinds parent against its emitted children. On 11.06-12.09
+use extract_blinds.py for the raw arrays. On supported builds re-export if
 missing_or_partial is nonzero. Unknown means the evidence was insufficient.
 """
 
@@ -31,6 +32,11 @@ from wire_bits import iter_selected, load_net_guids, text_mask
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
+# These declared branches carry raw parents, but the measured Rust route
+# does not expand them. Other builds must still pass the actual row checks.
+PARENT_ONLY_BUILDS = frozenset(f"++Ares-Core+release-{v}" for v in (
+    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
+    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09"))
 EFFECT_GROUP = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",
@@ -84,10 +90,12 @@ class _Observations:
     """Assemble invocation records from rows in wire order, judging each
     ActiveBlinds parent against the children that preceded it."""
 
-    def __init__(self, records, columns: list, bodies, paths: dict):
+    def __init__(self, records, columns: list, bodies, paths: dict, *, parent_only=False):
         self.records = records
         self.tally = Counter()
-        self.coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
+        self.parent_only = parent_only
+        self.coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown",
+                                       "unsupported_build"), 0)
         self._columns, self._bodies, self._paths = columns, bodies, paths
         self._pending = self._pending_key = None
         self._children = []
@@ -110,7 +118,8 @@ class _Observations:
                 self._finish()
                 if name == BLIND_PARENT:
                     self.tally["blind_parent_rows"] += 1
-                    self.coverage[blind_coverage(row, self._children)] += 1
+                    status = "unsupported_build" if self.parent_only else blind_coverage(row, self._children)
+                    self.coverage[status] += 1
                     self._children.clear()
                 return
             self._children.append(row)
@@ -170,7 +179,8 @@ class _Observations:
 def _totals(found: _Observations, bodies) -> dict:
     tally = found.tally
     return {**{key: tally[key] for key in COUNTERS},
-            "blind_coverage": ("children_observed" if tally["blind_update"] else
+            "blind_coverage": ("unsupported_build" if found.parent_only else
+                               "children_observed" if tally["blind_update"] else
                                "parents_without_children" if tally["blind_parent_rows"] else
                                "no_rows"),
             "blind_coverage_counts": found.coverage,
@@ -194,7 +204,8 @@ def build(export_dir: Path, *, array=list) -> dict:
     def selected(batch):
         return text_mask(batch, "group_path", pc.is_in, groups)
 
-    found = _Observations(array(), columns, bodies, paths)
+    found = _Observations(array(), columns, bodies, paths,
+                          parent_only=manifest.get("replay_build") in PARENT_ONLY_BUILDS)
     with closing(iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)) as fields:
         for _, values in fields:
             found.add(values)
@@ -211,7 +222,10 @@ def build(export_dir: Path, *, array=list) -> dict:
 def main(argv: list[str] | None = None) -> int:
     def summary(doc, out):
         totals = doc["totals"]
-        if totals["blind_coverage_counts"]["missing_or_partial"] or totals["blind_orphan_child_rows"]:
+        if totals["blind_coverage"] == "unsupported_build":
+            print("WARNING: this build exports only ActiveBlinds parent arrays. "
+                  "Use extract_blinds.py to read them.", file=sys.stderr)
+        elif totals["blind_coverage_counts"]["missing_or_partial"] or totals["blind_orphan_child_rows"]:
             print("WARNING: incomplete or inconsistent ActiveBlinds evidence. "
                   "Re-export before interpreting blind counts.", file=sys.stderr)
         return [json.dumps(totals, sort_keys=True)]
