@@ -18,7 +18,7 @@ from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations, snapshot_index
-from wire_bits import OTHER_TYPED, Bits, WireError, field_pairs, iter_selected, raw_hex, require_u32_keys
+from wire_bits import OTHER_TYPED, Bits, WireError, field_pairs, has_other_typed, iter_selected, raw_hex, require_u32_keys
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -59,7 +59,7 @@ def _component(rows, inventory, index):
         if name in values or COMPONENTS.get(h) != (name, row["compatible_checksum"]):
             raise WireError("component_member")
         raw, width = row["raw_bits"], row["bit_count"]
-        if row.get("other_typed") or name != "Inventory" and row["value_i64"] is not None:
+        if has_other_typed(row) or name != "Inventory" and row["value_i64"] is not None:
             raise WireError("component_overlay")
         if name == "Inventory":
             values[name] = reference(raw, width, row["value_i64"])

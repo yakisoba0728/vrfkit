@@ -737,6 +737,23 @@ class ReportTests(TempDirTestCase):
         _, _, _, _, (event,) = self.report([*begin(), enter(), *earlier, finish()])
         self.assertEqual(event["transfers"], [])
 
+    def test_equipment_coordinates_reject_numeric_aliases_and_self_references(self):
+        from reload_evidence import Equipment
+        for record in (*begin(), enter()):
+            for field, (bad,) in rpc_key_aliases([record]):
+                with self.subTest(name=record["field_name"], field=field):
+                    decoder = wire.Decoder(BUILD, EQUIPMENT, MORE, wire.Actors(actors()))
+                    witness = Equipment(decoder).observe(8, bad)
+                    self.assertNotEqual(witness["status"], "decoded")
+                    self.assertIsNone(witness["value"])
+            obj = record["object_net_guid"]
+            if obj:
+                actor = record["actor_net_guid"]
+                decoder = wire.Decoder(BUILD, EQUIPMENT, MORE | {actor: MORE[obj]}, wire.Actors(actors()))
+                with self.subTest(name=record["field_name"], obj=obj):
+                    witness = Equipment(decoder).observe(8, record | {"object_net_guid": actor})
+                    self.assertIsNone(witness["value"])
+
     def test_conflicting_equipment_projections_invalidate_the_preceding_observation(self):
         for i, write in enumerate(begin()):
             with self.subTest(i=i):

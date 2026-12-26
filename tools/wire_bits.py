@@ -51,6 +51,12 @@ class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
 
 
+def has_other_typed(row):
+    """A non-integer projection, as individual values or the OTHER_TYPED scan flag."""
+    return (row.get("other_typed", False) is not False or row.get("value_f64") is not None
+            or row.get("value_bool") is not None or row.get("value_str") is not None)
+
+
 def check_typed_column(row, column, reason, *, expected=None):
     """Allow only the named optional projection, with its exact exported type.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 # Retain this import for callers using effect_links.write_line.
 from atomic_io import write_line as write_line
 from inventory_slots import reference
-from wire_bits import InputError, WireError, raw_hex
+from wire_bits import InputError, WireError, has_other_typed, raw_hex, same_coordinates
 
 REFERENCES = {"Owner": (11, 1022089157), "Instigator": (13, 220456479)}
 
@@ -30,9 +30,8 @@ def _private(row):
 def actor_ref(row, declared):
     name = row["field_name"]
     h, checksum = REFERENCES[name]
-    if (row["object_net_guid"] is not None or type(row["handle"]) is not int or row["handle"] != h
-            or type(row["compatible_checksum"]) is not int or row.get("other_typed")
-            or row["compatible_checksum"] != checksum
+    if (row["object_net_guid"] is not None or not same_coordinates(row, row) or has_other_typed(row)
+            or row["handle"] != h or row["compatible_checksum"] != checksum
             or declared.get(row["group_path"], {}).get(h) != (name, checksum)):
         raise WireError("actor_reference_identity")
     return reference(row["raw_bits"], row["bit_count"], row["value_i64"])

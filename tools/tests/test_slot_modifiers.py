@@ -132,6 +132,22 @@ class SlotTests(TempDirTestCase):
                     with self.assertRaisesRegex(ValueError, key):
                         list(tool._packet(enumerate(rows), "checkpoint_fields", OLD, {}))
 
+    def test_inventory_decoders_accept_the_same_projections_before_and_after_masking(self):
+        slot, modifier = fixture(OLD)[0], fixture(OLD)[16]
+        for change in (dict(value_bool=False), dict(value_f64=0.), dict(value_str=""),
+                       dict(other_typed=True), dict(other_typed=1), dict(other_typed=0)):
+            for decode, source in ((slots.slot_value, slot), (slots.slot_modifiers, modifier)):
+                with self.subTest(decode=decode, change=change), self.assertRaises(WireError):
+                    decode(source | change, OLD)
+            parts = list(enumerate(fixture(OLD)[17:19]))
+            with self.subTest(component=change), self.assertRaises(WireError):
+                tool._component([(0, parts[0][1] | change), parts[1]], 940, 0)
+        history = slots.InventoryState()
+        history.observe(1, slot, OLD)
+        with self.assertRaises(WireError):
+            history.observe(2, slot | {"object_net_guid": 62}, OLD)
+        self.assertEqual(history.lookup(62, 0, 0)["status"], "unknown_slot")
+
     def test_negative_and_numeric_aliases_do_not_select_items(self):
         state = slots.InventoryState()
         state.observe(5, fixture(OLD)[0], OLD)

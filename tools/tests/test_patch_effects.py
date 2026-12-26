@@ -128,6 +128,16 @@ class SourcesTests(TempDirTestCase):
             with self.subTest(value=value):
                 self.assertEqual(patches.positions(root, [(TARGET, 5, 120)]), [None])
 
+    def test_reference_filters_validate_every_coordinate_and_projection(self):
+        for name in ("Owner", "Instigator"):
+            row = ref(name, 600)
+            for key, (bad,) in rpc_key_aliases([row]):
+                with self.subTest(name=name, key=key), self.assertRaises(WireError):
+                    report.actor_ref(bad, DECL)
+            for wrong in (dict(value_bool=False), dict(value_f64=600.), dict(value_str="")):
+                with self.subTest(name=name, wrong=wrong), self.assertRaises(WireError):
+                    report.actor_ref(row | wrong, DECL)
+
     def test_actor_reference_requires_the_proper_declaration_and_typed_agreement(self):
         for name in ("Owner", "Instigator"):
             r = ref(name, 600)

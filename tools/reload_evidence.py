@@ -12,7 +12,7 @@ from operator import itemgetter
 from continuous_values import scalar
 from effect_links import actor_ref, witness
 from inventory_slots import BUILDS, INVENTORY, SHIFTED, reference
-from wire_bits import WireError, check_typed_column, require_u32_keys
+from wire_bits import WireError, check_typed_column, require_u32_keys, same_coordinates
 
 MACHINE = "/Script/ShooterGame.EquippableStateMachineComponent"
 AMMO = "/Script/ShooterGame.AmmoComponent"
@@ -82,8 +82,8 @@ class Equipment:
     def _value(self, row):
         actor, name, obj = row["actor_net_guid"], row["field_name"], row["object_net_guid"]
         opened = self.decoder.actors.at(actor, row)
-        if (not opened or actor & 1 or opened["channel_index"] != row["channel_index"]
-                or self.decoder.build not in BUILDS):
+        if (not opened or actor & 1 or not same_coordinates(row, row)
+                or opened["channel_index"] != row["channel_index"] or self.decoder.build not in BUILDS):
             raise WireError("equipment_actor")
         check_typed_column(row, "value_i64", "equipment_projection")
         if name == "Owner":

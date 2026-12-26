@@ -28,8 +28,7 @@ import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import (VALUE_COLUMNS, PendingTuples, WireError, check_typed_column, column_records, read_parquet,
-                       same_coordinates, text_mask)
+from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, text_mask
 
 PENDING_LIMIT = 16 << 20
 
@@ -118,9 +117,6 @@ class Links:
                 patch.refs.pop(name, None)
                 if row["group_path"] != patch.path or not patch.live(row["time_ms"]):
                     raise WireError("patch_actor_reference")
-            if not same_coordinates(row, row):
-                raise WireError("patch_actor_reference")
-            check_typed_column(row, "value_i64", "actor_reference_identity")
             value = actor_ref(row, self.declared)
             write = witness(row, ordinal, value)
             if name == "Owner":

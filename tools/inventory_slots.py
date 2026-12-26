@@ -6,7 +6,7 @@ ItemSlots reference selects a slot object which can itself change contents.
 from __future__ import annotations
 
 from export_scan import is_u32
-from wire_bits import Bits, InputError, WireError, parse_array
+from wire_bits import Bits, InputError, WireError, has_other_typed, parse_array
 
 INVENTORY = "/Script/ShooterGame.AresInventory"
 SINGLE = "/Script/ShooterGame.ItemSlot"
@@ -83,7 +83,7 @@ def slot_modifiers(row, build):
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h = 26 if build in SHIFTED else 25
-    if row.get("other_typed") or row.get("value_i64") is not None:
+    if has_other_typed(row) or row.get("value_i64") is not None:
         raise WireError("modifier_overlay")
     if (type(row["handle"]) is not int or type(row["compatible_checksum"]) is not int
             or (row["group_path"], row["field_name"], row["handle"], row["compatible_checksum"]) != (
@@ -119,7 +119,7 @@ def slot_value(row, build, previous_count=0):
     h, checksum = row["handle"], row["compatible_checksum"]
     group, name = row["group_path"], row["field_name"]
     raw, width = row["raw_bits"], row["bit_count"]
-    if row.get("other_typed") or (group == MULTI and row.get("value_i64") is not None):
+    if has_other_typed(row) or (group == MULTI and row.get("value_i64") is not None):
         raise WireError("slot_overlay")
     if not is_u32(h) or not is_u32(checksum):
         raise WireError("slot_identity")
@@ -164,7 +164,7 @@ class InventoryState:
     def observe(self, ordinal, row, build):
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         prior = self.discard(row)
-        if not is_u32(actor) or not is_u32(obj) or not actor or not obj:
+        if not is_u32(actor) or not is_u32(obj) or not actor or not obj or actor == obj:
             raise WireError("slot_object")
         clock = row["time_ms"], row["packet_id"]
         if not all(map(is_u32, clock)) or prior and not _by(prior, clock):
