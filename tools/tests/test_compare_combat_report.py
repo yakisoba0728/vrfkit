@@ -24,6 +24,15 @@ def counters(pairs):
 
 
 class CompareTests(unittest.TestCase):
+    def test_default_scope_and_three_decimal_precision_are_part_of_the_gate(self):
+        root = "Rounds[].Reports[].Interactions[]."
+        direct = {"DamageDealt", "HitsDealt", "DamageReceived", "HitsReceived", "DidKill", "AssistType"}
+        regional = {f"{side}Interactions[].Regions[].{leaf}" for side in ("Dealt", "Received")
+                    for leaf in ("Damage", "Hits")}
+        self.assertEqual(guard.INTERESTING, {root + suffix for suffix in direct | regional})
+        self.assertEqual(guard.norm(12.3454, SHAPE), 12.345)
+        self.assertEqual(guard.norm(12.3456, SHAPE), 12.346)
+
     def test_the_multisets_decide_the_verdict(self):
         for label, ours, theirs, expected in (
                 ("identical", {35: 2, 40: 1}, {35: 2, 40: 1}, True),

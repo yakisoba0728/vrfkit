@@ -28,6 +28,24 @@ class TotalCountTests(TempDirTestCase):
                                       {"stats": {"bunch_count": vrfkit_count}})
         return next(line for line in report.splitlines() if line.startswith("Bunches"))
 
+    def test_distinct_manifest_totals_and_path_directions(self):
+        cs = dict(stats=dict(packet_count=11, bunch_count=12),
+                  counts=dict(actor_spawned=13, actor_closed=14, movement=15, rpc_received=16),
+                  net_field_export_groups=[dict(path=name) for name in ("A", "B")])
+        vk = dict(stats=dict(packet_count=21, bunch_count=22),
+                  counts=dict(actor_opens=23, actor_closes=24, movement_rows=35, rpcs=26),
+                  quality=dict(movement_rows=25),
+                  net_field_export_groups=[dict(path=name) for name in ("B", "C", "D")])
+        totals = guard.compare_totals(cs, vk)
+        for i, label in enumerate(("Packets", "Bunches", "Actor opens", "Actor closes",
+                                   "Movement rows", "RPCs (total)"), 1):
+            line = next(row for row in totals.splitlines() if row.startswith(label))
+            self.assertEqual(line[len(label):].split(), [str(i + 10), str(i + 20), "\u2717"])
+        paths = guard.compare_group_paths(cs, vk, self.tmp() / "absent")
+        self.assertIn("Both: 1\nC# only: 1\nvrfkit only: 2", paths)
+        self.assertIn("### C# only (1):\n  A\n", paths)
+        self.assertIn("### vrfkit only (2):\n  C\n  D", paths)
+
     def test_bunches_use_bunch_count_not_packets_containing_bunches(self):
         # Both names are emitted independently by the reference schema v9.
         row = self.bunch_row({"packets_with_bunches": 8, "bunch_count": 21}, 21)
@@ -277,6 +295,14 @@ class CliTests(TempDirTestCase):
                                       for name, value in self.STUBS.items()}):
             return run_cli(guard.main, *argv, encoding=encoding)
 
+    def test_empty_coverage_writes_the_report_and_returns_one(self):
+        root, cs, vk = self.exports()
+        out = root / "empty.txt"
+        code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("measured nothing", stderr)
+        self.assertIn(out.read_text(encoding="utf-8"), stdout)
+
     def test_without_out_the_report_stays_in_the_vrfkit_export(self):
         _, cs, vk = self.exports()
         code, stdout, _ = self.run_main(cs, vk)
@@ -521,6 +547,20 @@ class MovementMultiplicityTests(TempDirTestCase):
             "yaw": 0,
             "pitch": 0,
         }
+
+    def test_axis_joins_and_all_four_statistics_are_independent(self):
+        reference = dict(self.csharp_row(2), position=dict(x=2, y=11, z=17),
+                         velocity=dict(x=23, y=37, z=47), yaw=53, pitch=71)
+        base = dict(time_ms=100, character_net_guid=42, pos_x=2, pos_y=11, pos_z=17,
+                    vel_x=23, vel_y=37, vel_z=47, yaw=53, pitch=71)
+        for axis in "xyz":
+            measured = base.copy()
+            for key, delta in (("pos_" + axis, 1), ("vel_" + axis, 2), ("yaw", 3), ("pitch", 4)):
+                measured[key] += delta
+            report = self.compare([reference], [measured])
+            for diff, label in enumerate(("Position (max axis)", "Velocity (max axis)", "Yaw", "Pitch"), 1):
+                self.assertIn(f"{label} (1 rows): max={diff}.0000, mean={diff}.0000, "
+                              f"p99={diff}.0000, median={diff}.0000", report)
 
     def test_malformed_reference_movement_cannot_alias_numeric_values(self):
         base = dict(self.csharp_row(1), time_ms=1, shooter_character_net_guid=1, packet_id=1, timestamp=1)
