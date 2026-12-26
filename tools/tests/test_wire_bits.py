@@ -387,6 +387,20 @@ class ParseArrayTests(unittest.TestCase):
 
 
 class LeafDecoderTests(unittest.TestCase):
+    def test_fstring_keeps_the_following_bits_aligned_for_both_text_widths(self):
+        for length, payload, text in ((0, b"", ""), (3, b"hi\0", "hi"),
+                                      (-2, "x\0".encode("utf-16-le"), "x")):
+            body = struct.pack("<i", length) + payload
+            width = len(body) * 8 + 6
+            data = 5 | int.from_bytes(body, "little") << 3 | 6 << (width - 3)
+            bits = wire.ExactBits(data.to_bytes((width + 7) // 8, "little"), width)
+            self.assertEqual((bits.read(3), bits.fstring(), bits.read(3)), (5, text, 6))
+            bits.finish()
+        for length in (-2**31, 2**31 - 1):
+            bits = wire.Bits(struct.pack("<i", length), 32)
+            with self.assertRaisesRegex(wire.WireError, "truncated"):
+                bits.fstring()
+
     def test_signed_effect_ids_need_the_entire_64_bit_window(self):
         for ident in (-(1 << 63), -1, 0, 1, (1 << 63) - 1):
             row = dict(value_i64=ident, value_bool=None, value_str=None, value_f64=None,

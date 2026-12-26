@@ -390,8 +390,9 @@ this form only. Do not publish the returned string.
 
 Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
 a counts-only comparison. Check the separate 328-bit `Subject` on the
-same actor and class within the same stream and checkpoint index, then
-check the manifest's player entry. A listed player without a verified main
+same actor and class within the same stream and checkpoint index. Each
+index needs a single nonempty text ID, though two indices can have the
+same ID. Then check the manifest's player entry. A listed player without a verified main
 ID fails the check. All 10,673 main and 199,834 checkpoint
 IDs matched the separate Rust and Python readings and passed their
 identity checks. This includes two main and 32 snapshot observations

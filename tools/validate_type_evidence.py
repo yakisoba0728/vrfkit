@@ -105,16 +105,6 @@ class Bits(wire_bits.Bits):
         """``FBitReader::SerializeInt``; a maximum under 2 has no bits to read."""
         return self.serialize_int(max_value) if max_value >= 2 else 0
 
-    def fstring(self) -> str:
-        length = _signed(self.bits(32), 32)
-        if length == 0:
-            return ""
-        unit = 1 if length > 0 else 2
-        data = bytes(self.bits(8) for _ in range(abs(length) * unit))
-        if data[-unit:] != b"\0" * unit:
-            raise ValueError("FString lacks its terminator")
-        return data[:-unit].decode("utf-8" if unit == 1 else "utf-16-le")
-
 
 def fname(reader: Bits) -> str:
     """An isHardcoded bit, then an IntPacked index (its decimal string) or an

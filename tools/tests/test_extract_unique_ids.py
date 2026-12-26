@@ -303,6 +303,26 @@ class DecodeTests(UniqueIdFixture):
 
 
 class CliTests(UniqueIdFixture):
+    def test_corrupt_label_or_overlapping_identity_column_is_not_a_match(self):
+        raw, count = unique_window()
+        for key, value in (("field_name", b"UniqueId"), ("group_path", 2),
+                           ("value_bool", False), ("value_i64", 0), ("value_f64", 0.),
+                           ("value_str", typed_json().encode())):
+            with self.subTest(key=key):
+                self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())])
+                path = self.export / "fields.parquet"
+                table = read_parquet(path)
+                pq.write_table(table.set_column(table.schema.get_field_index(key), key,
+                                                pa.array([value])), path)
+                self.assert_export_refused(unique_ids.main, self.export, self.root / "report.json",
+                                           prior=b"previous")
+
+    def test_projection_checked_even_if_no_identity_row_was_selected(self):
+        self.write([])
+        path = self.export / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["raw_bits"]), path)
+        self.assert_export_refused(unique_ids.main, self.export, self.root / "report.json", prior=b"previous")
+
     def test_an_unsupported_arrow_cast_is_a_clean_input_failure(self):
         self.write([])
         pq.write_table(pa.table({"field_name": [[1]]}), self.export / "fields.parquet")

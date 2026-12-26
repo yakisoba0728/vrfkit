@@ -334,6 +334,20 @@ class Bits:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
 
+    def fstring(self, *, terminator="FString lacks its terminator"):
+        """Read one null-terminated archive string, including unaligned fields."""
+        length = self.i32()
+        if not length:
+            return ""
+        unit = 1 if length > 0 else 2
+        width = abs(length) * unit * 8
+        if width > self.remaining():
+            raise WireError(self.TRUNCATED)
+        data = self.take_bytes(width)
+        if data[-unit:] != b"\0" * unit:
+            raise WireError(terminator)
+        return data[:-unit].decode("utf-8" if unit == 1 else "utf-16-le")
+
     def packed(self, *, runaway_first=False) -> int:
         """Unreal SerializeIntPacked, seven value bits and one continue bit.
 
