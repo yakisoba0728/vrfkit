@@ -16,10 +16,12 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   are checked before use. Final SIMD words still pad reads and clip
   writes at the edge of a buffer.
 - Mermaid reads near and far offsets with checked iterators, shares one
-  length decoder across the three long commands, and checks the declared
-  literal and output bounds. Short runs use fixed-size slice copies when
-  disjoint. Overlapping matches keep the original eight-byte history
-  semantics. Out-of-range copy requests return errors.
+  length decoder across the three long commands, and checks extended
+  distance and count words before use. Both segments must consume their
+  declared tables exactly. Literal addition reads eight bytes at a time
+  and writes precisely the span specified by the command. Short runs use
+  fixed-size slice copies when disjoint. Overlapping matches keep the
+  original eight-byte history semantics. Out-of-range copies return errors.
 - Kraken and Leviathan share bounded offset, length and literal tables.
   A fresh match must supply a backward distance. Each Leviathan command
   and literal lane consumes exactly its own declared bytes, including

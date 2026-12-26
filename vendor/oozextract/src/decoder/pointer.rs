@@ -2,7 +2,6 @@ use crate::decoder::Core;
 use crate::ooz::error::{ErrorBuilder, ErrorContext, Res, ResultBuilder};
 use std::fmt::{Display, Formatter};
 use std::mem::size_of;
-use wide::{u8x16, u64x2};
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub enum PointerDest {
@@ -77,9 +76,6 @@ impl<const DEST: u8> Pointer<DEST> {
 
     pub const fn dest(&self) -> PointerDest {
         Self::INTO
-    }
-    pub const fn is_null(&self) -> bool {
-        DEST == PointerDest::Null as u8
     }
 }
 
@@ -333,22 +329,18 @@ impl Core<'_> {
         if n == 0 {
             return Ok(());
         }
-        if rhs.index.abs_diff(dest.index) < 16 || n <= 8 {
-            for i in 0..=(n - 1) / 8 {
-                let l: u8x16 =
-                    bytemuck::cast(u64x2::splat(u64::from_ne_bytes(self.get_arr(lhs + i * 8)?)));
-                let r: u8x16 =
-                    bytemuck::cast(u64x2::splat(u64::from_ne_bytes(self.get_arr(rhs + i * 8)?)));
-                let sum: u64x2 = bytemuck::cast(l + r);
-                self.set_arr(dest + i * 8, sum.as_array_ref()[0].to_ne_bytes())?
-            }
-        } else {
-            for i in 0..=(n - 1) / 16 {
-                let l = u8x16::from(self.get_arr(lhs + i * 16)?);
-                let r = u8x16::from(self.get_arr(rhs + i * 16)?);
-                let sum = l + r;
-                self.set_arr(dest + i * 16, *sum.as_array_ref())?
-            }
+        self.get_slice(lhs, n)?;
+        self.get_slice(rhs, n)?;
+        self.get_slice(dest, n)?;
+        // Each history word is sampled before writing it. The final
+        // addition may read padding, but only the requested bytes belong
+        // to this run. Bytes after it can be another stream's history.
+        for i in (0..n).step_by(8) {
+            let left: [u8; 8] = self.get_arr(lhs + i)?;
+            let right: [u8; 8] = self.get_arr(rhs + i)?;
+            let bytes: [u8; 8] = std::array::from_fn(|j| left[j].wrapping_add(right[j]));
+            let len = (n - i).min(8);
+            copy_run(&mut self.writable(dest + i)?[..len], &bytes[..len]);
         }
         Ok(())
     }
@@ -404,6 +396,54 @@ impl Core<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_literals_do_not_touch_the_next_run() {
+        const N: usize = 48;
+        let initial: [u8; N] = std::array::from_fn(|i| i as u8 * 5);
+        let literals: [u8; N] = std::array::from_fn(|i| 255 - i as u8);
+        for dst in 1..=N {
+            for src in 0..dst {
+                for len in 0..=N - dst {
+                    let mut expected = initial;
+                    for i in (0..len).step_by(8) {
+                        let history = expected;
+                        for k in i..len.min(i + 8) {
+                            expected[dst + k] = history[src + k].wrapping_add(literals[k]);
+                        }
+                    }
+                    let mut actual = initial;
+                    Core::new(&literals, &mut actual, &mut [], &mut [], 0, N)
+                        .copy_64_add(output(dst), input(0), output(src), len)
+                        .expect("valid literals");
+                    assert_eq!(actual, expected, "add {src} to {dst} for {len} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn added_literals_require_three_complete_ranges_before_writing() {
+        for (dst, left, right, len) in [
+            (14, 0, 0, 3),
+            (8, 15, 0, 2),
+            (8, 0, 15, 2),
+            (usize::MAX, 0, 0, 1),
+            (8, usize::MAX, 0, 1),
+            (8, 0, usize::MAX, 1),
+            (8, 0, 0, usize::MAX),
+        ] {
+            let mut actual = [1; 16];
+            let result = Core::new(&[2; 16], &mut actual, &mut [], &mut [], 0, 16).copy_64_add(
+                output(dst),
+                input(left),
+                output(right),
+                len,
+            );
+            assert!(result.is_err());
+            assert_eq!(actual, [1; 16]);
+        }
+    }
 
     #[test]
     fn every_run_in_a_small_buffer_matches_eight_byte_copy_semantics() {

@@ -1,5 +1,5 @@
-//! Shared entropy tables and history for Kraken and Leviathan. The two
-//! formats put the same offset and length tables at different positions.
+//! Shared bounded entropy tables for Mermaid, Kraken and Leviathan.
+//! Kraken and Leviathan also use the same packed distances and history.
 
 use crate::decoder::Core;
 use crate::decoder::pointer::{self, Pointer, PointerDest};
@@ -32,9 +32,9 @@ impl<const DST: u8> Tables<DST> {
         dst: &mut Output,
         first: bool,
     ) -> Res<Self> {
-        core.assert_le(13, size)?;
         let end = src + size;
         if first {
+            core.assert_le(8, size)?;
             core.copy_bytes(*dst, src, 8)?;
             *dst += 8;
             src += 8;
@@ -123,6 +123,21 @@ impl<const DST: u8> Tables<DST> {
 }
 
 impl Tables<{ PointerDest::TEMP }> {
+    pub(super) fn position(&self) -> Input {
+        self.src
+    }
+
+    pub(super) fn take_input(&mut self, size: usize) -> Res<Input> {
+        self.assert_le(size, self.end - self.src)?;
+        let start = self.src;
+        self.src += size;
+        Ok(start)
+    }
+
+    pub(super) fn read_le(&mut self, core: &mut Core, size: usize) -> Res<usize> {
+        core.get_le_bytes(self.take_input(size)?, size)
+    }
+
     pub(super) fn lanes(
         &mut self,
         core: &mut Core,

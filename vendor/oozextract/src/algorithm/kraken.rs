@@ -21,6 +21,7 @@ impl Algorithm for Kraken {
         core.assert_le(mode, 1)?;
         let end = dst + dst_size;
         let first = dst == dst_start;
+        core.assert_le(13, src_used)?;
         let mut tables =
             Tables::<{ PointerDest::SCRATCH }>::new(core, src, src_used, &mut dst, first)?;
         // The excess-bytes flag is unsupported.

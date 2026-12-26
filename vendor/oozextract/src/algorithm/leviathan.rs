@@ -24,6 +24,7 @@ impl Algorithm for Leviathan {
         let end = dst + dst_size;
         let first = dst == dst_start;
         let lane_count = *[1, 1, 2, 4, 16, 16].get(mode).msg_of(&"literal mode")?;
+        core.assert_le(13, src_used)?;
         let mut tables =
             Tables::<{ PointerDest::TEMP }>::new(core, src, src_used, &mut dst, first)?;
         let packed = tables.offsets(core, dst_size / 3, dst_size / 5)?;
