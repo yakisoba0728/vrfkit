@@ -6,7 +6,7 @@ import unittest
 
 import support
 from wire_bits import WireError
-from wire_fixtures import field_row, packed
+from wire_fixtures import field_row, packed, rpc_key_aliases
 from movement_evidence import Actors
 from test_force_modules import actor_rows, common
 
@@ -58,6 +58,21 @@ def decoded(declared, rows, branch="13.05", registry=REGISTRY):
 
 
 class DamageTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_identify_a_damage_witness(self):
+        declared, rows = notification()
+        indices, source = zip(*rows)
+        for key, changed in rpc_key_aliases(source):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decoded(declared, list(zip(indices, changed, strict=True)))
+
+    def test_force_damage_fields_cannot_have_a_second_or_inexact_projection(self):
+        for i, changes in ((0, {"value_f64": 21}), (1, {"value_str": "40"}), (2, {"value_bool": 1}),
+                           (4, {"value_bool": False}), (8, {"value_i64": 2}), (9, {"value_i64": 4.})):
+            declared, rows = notification()
+            rows[i][1].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(WireError):
+                decoded(declared, rows)
+
     def test_both_damage_routes_and_all_three_parameter_shifts(self):
         for fn in (DIRECT, POINT):
             for layout, build in enumerate(("12.08", "13.09", "13.10")):

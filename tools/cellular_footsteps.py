@@ -72,6 +72,8 @@ def footstep(rows, build, declared, actors, registry):
     if not rows or build not in BUILDS or build.removeprefix(cg.PREFIX) not in cg.VERSIONS[cg.THORNE]:
         raise WireError("cellular_footstep_scope")
     first = rows[0][1]
+    if not effects.same_coordinates(first, first):
+        raise WireError("cellular_footstep_actor")
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
     opened = actors.at(actor, first)
     path = opened["class_path"] if opened else ""

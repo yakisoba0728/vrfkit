@@ -70,6 +70,25 @@ def require_u32_keys(ordinal, row, source, *keys):
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
+def same_coordinates(row, first):
+    """Check each member of an RPC, including its head, before joining.
+
+    Checksums belong to individual parameters. They may be absent, but
+    Python's equality between bool, float and int is never wire evidence.
+    """
+    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index", "handle"):
+        value = row[key]
+        if value != first[key]:
+            return False
+        if value is None and key == "object_net_guid":
+            continue
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            return False
+    checksum = row["compatible_checksum"]
+    return (isinstance(row["group_path"], str) and row["group_path"] == first["group_path"]
+            and (checksum is None or type(checksum) is int and 0 <= checksum <= 0xFFFFFFFF))
+
+
 def indexed_member(name, root):
     """Split a replicated array leaf. The wire index is canonical ASCII decimal."""
     index, _, member = name[len(root) + 1:].partition("].")

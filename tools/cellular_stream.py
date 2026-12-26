@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 import cellular_footsteps as steps
 import cellular_grid as grid
 import continuous_effects as effects
-from wire_bits import WireError, iter_selected, packed_guid, text_mask
+from wire_bits import WireError, iter_selected, packed_guid, require_text_columns, require_u32_keys, text_mask
 
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
            "value_bool", "value_i64", "value_f64", "value_str"]
@@ -22,11 +22,13 @@ COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count
 
 def checkpoints(export):
     def wanted(batch):
+        require_text_columns(batch.schema, "path")
         return text_mask(batch, "path", pc.equal, steps.FOOT)
 
     ids = defaultdict(set)
     cols = ["checkpoint_index", "path", "net_guid"]
-    for _, row in iter_selected(export / "checkpoint_net_guids.parquet", cols, wanted):
+    for i, row in iter_selected(export / "checkpoint_net_guids.parquet", cols, wanted):
+        require_u32_keys(i, row, "checkpoint_net_guids", "checkpoint_index", "net_guid")
         ids[row["checkpoint_index"]].add(row["net_guid"])
     return ids
 
@@ -81,6 +83,8 @@ def _shots(path, columns, heads):
     call = []
     seen = set()
     for i, row in iter_selected(path, columns, mask):
+        if "checkpoint_index" in row:
+            require_u32_keys(i, row, "checkpoint_fields", "checkpoint_index")
         if call and (i in heads or row["field_name"] == steps.CONTAINER or i != call[-1][0] + 1
                      or row.get("checkpoint_index") != call[0][1].get("checkpoint_index")):
             yield "footsteps", call
@@ -103,6 +107,8 @@ def groups(export, population, targets, *, collect=()):
     mask = _mask(set().union(*targets.values()))
     current, heads = [], {}
     for i, row in iter_selected(path, columns, mask, collect=collect):
+        if population != "fields":
+            require_u32_keys(i, row, population, "checkpoint_index")
         kind = _is_patch(row)
         scope = row.get("checkpoint_index")
         if current:

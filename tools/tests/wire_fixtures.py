@@ -153,6 +153,17 @@ def conflicting_integer_overlays(row):
             yield dict(row, value_i64=value, **{column: other})
 
 
+def rpc_key_aliases(rows):
+    """One nonintegral-typed coordinate in an otherwise unchanged RPC."""
+    for i in {0, len(rows) - 1}:
+        row = rows[i]
+        for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index",
+                    "handle", "compatible_checksum"):
+            if row.get(key) is not None:
+                alias = dict(row, **{key: float(row[key])})
+                yield (i, key), [*rows[:i], alias, *rows[i + 1:]]
+
+
 def malformed_windows(row):
     """Keep the encoded size or value while changing one Parquet column's type."""
     raw = row["raw_bits"]

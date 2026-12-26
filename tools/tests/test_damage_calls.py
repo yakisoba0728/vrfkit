@@ -9,7 +9,7 @@ import unittest
 import support  # Puts tools/ on sys.path.
 from movement_evidence import Actors
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed
+from wire_fixtures import BitWriter, array, field_row, packed, rpc_key_aliases
 import damage_calls as wire
 
 BASE = "/Script/ShooterGame.DamageableComponent"
@@ -202,6 +202,11 @@ def smoke_hit(x=-900, y=-1170):
 
 
 class DamageTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases(rows()):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(changed)
+
     def test_all_positive_saturation_requires_matching_origin_and_call(self):
         def read(src, package=STICKY, path=SMOKE):
             opens = [dict(z, class_path=path) if z["actor_net_guid"] == 80 else z for z in actors()]

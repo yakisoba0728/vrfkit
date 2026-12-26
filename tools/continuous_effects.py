@@ -10,7 +10,7 @@ from functools import lru_cache, partial
 import continuous_values as payload
 from inventory_slots import BUILDS, LEGACY, reference
 from movement_evidence import Actors
-from wire_bits import WireError, check_typed_column, valid_window
+from wire_bits import WireError, check_typed_column, same_coordinates, valid_window
 
 BASE = "/Script/ShooterGame.EffectManagerComponent"
 SUFFIX = "_ClassNetCache"
@@ -101,13 +101,6 @@ def split_calls(fields, heads):
         previous, last = fn, index
     if call:
         yield call
-
-
-def same_coordinates(row, first):
-    for key in COORDINATES:
-        if row[key] != first[key]:
-            return False
-    return True
 
 
 def parameters(rows, sig, needed):

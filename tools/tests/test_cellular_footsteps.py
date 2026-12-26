@@ -15,7 +15,7 @@ from cellular_fixtures import (BASE, BUILD, C, FOOT, OPEN, OPEN_PC, P, PACKAGE, 
                                SHOT, TAGS, T, actor, footstep, grid as raw_grid, pair, pulse, sample)
 from movement_evidence import Actors, Movement
 from wire_bits import WireError
-from wire_fixtures import array, malformed_windows, packed
+from wire_fixtures import array, malformed_windows, packed, rpc_key_aliases
 
 VERSION = BUILD + "13.01"
 
@@ -82,6 +82,11 @@ class PulseTests(unittest.TestCase):
 
 
 class FootstepTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases([r for _, r in footstep()]):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(list(enumerate(changed)))
+
     def test_additional_pawns_are_recipients_and_use_their_own_clocks(self):
         for build, relative in (
             ("13.04", "AggroBot/S0/Ability_X/Pawn_Aggrobot_RollyPolly.Pawn_Aggrobot_RollyPolly_C"),

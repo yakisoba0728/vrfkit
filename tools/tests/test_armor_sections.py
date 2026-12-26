@@ -7,7 +7,7 @@ import armor_sections as sections
 from test_armor_wire import (BASIC, BUILD, DECL, HEAVY, NATIVE, PLASMA, PREFIX, REGISTRY,
                              SLOTS, decoder, opening, source)
 from wire_bits import WireError
-from wire_fixtures import array, packed
+from wire_fixtures import array, packed, rpc_key_aliases
 
 BASE = "/Script/ShooterGame.DamageableComponent"
 CACHE = BASE + "_ClassNetCache"
@@ -91,6 +91,12 @@ def swap(rows, at=-2, **changes):
 
 
 class SectionTests(unittest.TestCase):
+    def test_coordinate_types_are_checked_before_a_section_join(self):
+        indices, source = zip(*call())
+        for key, changed in rpc_key_aliases(source):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                sections.decode(environment(), list(zip(indices, changed, strict=True)))
+
     def test_full_windows_cover_all_three_calls_and_both_member_shifts(self):
         for fn in (POINT, DIRECT, RESET):
             for version in (PRE, BUILD, LATE):

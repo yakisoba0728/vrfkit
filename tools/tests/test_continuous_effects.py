@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed
+from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed, rpc_key_aliases
 import continuous_effects as wire
 import continuous_values
 import extract_continuous_effects as tool
@@ -122,6 +122,11 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases(rows()):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(changed)
+
     def test_array_cache_never_masks_a_malformed_window(self):
         reader = wire.Decoder(BUILD, declarations(), REG, wire.Actors(actors()))
         reader.decode(list(enumerate(rows())))

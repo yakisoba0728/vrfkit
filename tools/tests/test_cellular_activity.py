@@ -76,6 +76,15 @@ class ActivityTests(unittest.TestCase):
         compare(index)
         self.assertEqual([v["grid_row_ordinal"] for v in shots], [20, 30])
 
+    def test_a_grid_is_not_available_after_the_patch_closes(self):
+        closed = dict(OPEN, event="close", class_path=None, packet_id=8, time_ms=875)
+        history = Activity({"grids": [grid(t=810, packet=6)]})
+        active = add(history, 40, stamp=825, packet=7, events=(OPEN, OPEN_PC, closed))
+        expired = add(history, 50, events=(OPEN, OPEN_PC, closed))
+        self.assertEqual((active["patch_open_ordinal"], active["grid_row_ordinal"]), (0, 10))
+        self.assertIsNone(expired["patch_open_ordinal"])
+        self.assertIsNone(expired["grid_row_ordinal"])
+
     def test_select_all_same_window_items_only_on_the_same_pair(self):
         shots = [step(), step(91, actor=102), step(92, patch=202)]
         index = Activity({"footsteps": shots})

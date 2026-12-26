@@ -14,7 +14,7 @@ from damage_calls import check_column, read_value
 import extract_section_observations as sections
 from force_damage import BASE, CNC
 from inventory_slots import BUILDS
-from wire_bits import WireError
+from wire_bits import WireError, same_coordinates
 
 HEAL = "MulticastNotifyHeal"
 DECAY = "MulticastNotifyOverhealDecay"
@@ -148,6 +148,8 @@ class Decoder:
         if not rows:
             raise WireError("health_empty")
         start, first = rows[0]
+        if not same_coordinates(first, first):
+            raise WireError("health_coordinates")
         slot = first["handle"]
         group_path = first["group_path"]
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
@@ -177,14 +179,10 @@ class Decoder:
         name, members, layout = signature
         expected = iter(layout)
         children, out = [], {}
-        time_ms, packet_id, channel_index = first["time_ms"], first["packet_id"], first["channel_index"]
         array_prefix = fn + "." + name + "["
         parameter_prefix = fn + "."
         for offset, (i, row) in enumerate(rows):
-            if (i != start + offset or row["time_ms"] != time_ms or row["packet_id"] != packet_id
-                    or row["channel_index"] != channel_index or row["actor_net_guid"] != actor
-                    or row["object_net_guid"] != obj or row["group_path"] != group_path
-                    or row["handle"] != slot):
+            if i != start + offset or not same_coordinates(row, first):
                 raise WireError("health_coordinates")
             path = row["field_name"] or ""
             if path.startswith(array_prefix):

@@ -12,9 +12,10 @@ from continuous_effects import PREFIX, class_package, split_calls
 import continuous_values as payload
 import damage_arrays as arrays
 from extract_section_observations import array_layout
-from force_damage import BASE, CALLS, CHECKS, CNC, DIRECT, ID, KEYS, LATE, MIDDLE, POINT, POSITIONS
-from inventory_slots import BUILDS, reference
-from wire_bits import ExactBits, WireError
+from force_damage import (BASE, CALLS, CHECKS, CNC, DIRECT, KEYS, LATE, MIDDLE, POINT, POSITIONS,
+                          check_column, read_scalar)
+from inventory_slots import BUILDS
+from wire_bits import ExactBits, WireError, same_coordinates
 
 # Additional scalar slots beyond force_damage's witnesses. The suffix starting
 # at KillsForKiller has the same checksums on both routes.
@@ -41,7 +42,6 @@ TAIL = (
     ("DeathAnimMontage", 106995534), ("DeathMontageEffectOverride", 1712763745),
     ("DeathMontageEffectOverrideContext", 2397897524), ("DeathMontageEffectOverrideIsQueued", 2973509700),
 )
-TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 POST_DEATH = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
 WORLD_SMOKE = "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C"
 SMOKE_DAMAGE = {
@@ -85,12 +85,6 @@ def _signature(fn, build, version, params):
     return valid, needed, tuple(members.values())
 
 
-def check_column(row, expected):
-    for column, kind in TYPES.items():
-        if row[column] is not None and (column != expected or type(row[column]) is not kind):
-            raise WireError("damage_typed_column")
-
-
 def _vector(row, key):
     raw, width = row["raw_bits"], row["bit_count"]
     bits = ExactBits(raw, width)
@@ -129,12 +123,6 @@ def _smoke_direction(version, path, params, registry):
 
 def read_value(row, key):
     """Read one scalar from a verified damage, heal, decay or section call."""
-    if key.startswith("b") or key == "DeathMontageEffectOverrideIsQueued":
-        check_column(row, "value_bool")
-        return bool(payload.small(row, 1, "value_bool"))
-    if key in ("DamageTaken", "DamageDealt", "NetTimestamp", "FalloffMultiplier", "HealTaken", "DecayApplied"):
-        check_column(row, "value_f64")
-        return payload.scalar(row, "<f", "value_f64")
     if key == "DamagedBone":
         check_column(row, "value_str")
         return payload.name(row, numbered=True)
@@ -142,15 +130,7 @@ def read_value(row, key):
                "DamageImpactBoneRelativeLocation"):
         check_column(row, "value_str")
         return _vector(row, key)
-    check_column(row, "value_i64")
-    if key in ("RespawnNumber", "VictimRespawnNumber", "LifeChangeEventIndex", "KillsForKiller", "KillsForVictim"):
-        return payload.scalar(row, "<i", "value_i64")
-    if key == "RegionalDamage":
-        return payload.small(row, 8, "value_i64")
-    value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-    if key == "DamageIconOverride" and value:
-        raise WireError("damage_icon")
-    return value
+    return read_scalar(row, key)
 
 
 class Decoder:
@@ -182,7 +162,7 @@ class Decoder:
         valid, needed, members = self.signatures[fn]
         last, out, children = -1, {}, []
         for offset, (index, r) in enumerate(rows):
-            if index != start + offset or any(first[c] != r[c] for c in ID):
+            if index != start + offset or not same_coordinates(r, first):
                 raise WireError("damage_coordinates")
             name = r["field_name"] or ""
             if name.startswith(fn + ".LifeChangeEvents["):

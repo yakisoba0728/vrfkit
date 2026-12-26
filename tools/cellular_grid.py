@@ -9,7 +9,7 @@ import math
 import struct
 
 from inventory_slots import BUILDS
-from wire_bits import InputError, WireError, parse_array, valid_window
+from wire_bits import InputError, WireError, parse_array, same_coordinates, valid_window
 
 PREFIX = "++Ares-Core+release-"
 CNC = "_ClassNetCache"
@@ -43,6 +43,8 @@ COORD = ("time_ms", "packet_id", "actor_net_guid", "channel_index", "object_net_
 
 def route(build, row, actors, declared, fn, slot, checksum):
     """Require an in-lifetime actor RPC with its own build and cache."""
+    if not same_coordinates(row, row):
+        raise WireError("cellular_route")
     actor = row["actor_net_guid"]
     opened = actors.at(actor, row)
     path = opened["class_path"] if opened else None
@@ -111,7 +113,7 @@ def _parameters(rows):
     result = {}
     for j, (h, (ordinal, row)) in enumerate(zip(slots, rows, strict=True)):
         name, checksum = PARAMS[h]
-        if (ordinal != start + j or any(row[k] != first[k] for k in COORD)
+        if (ordinal != start + j or not same_coordinates(row, first)
                 or row["field_name"] != GRID + "." + name or row["compatible_checksum"] != checksum
                 or any(row[c] is not None for c in ("value_i64", "value_f64", "value_bool", "value_str"))):
             raise WireError("cellular_parameter")

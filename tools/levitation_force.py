@@ -17,7 +17,7 @@ from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
 from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, iter_selected,
-                       require_vector_double, same_number, text_mask, valid_window, vector_text_matches)
+                       require_vector_double, same_coordinates, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -99,7 +99,8 @@ def _decode(call, function, declared, guids, scene):
         raise WireError("force_parameters")
     first = call[0][1]
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
-    if (not scene.opening(actor) or scene.channel(actor, first) != first["channel_index"]
+    if (not same_coordinates(first, first) or first["group_path"] != CNC
+            or not scene.opening(actor) or scene.channel(actor, first) != first["channel_index"]
             or not scene.live_class(actor, first).endswith("_PC_C")
             or guids.get(obj) != ("ForceModuleManager", actor)):
         raise WireError("force_component")
@@ -107,9 +108,7 @@ def _decode(call, function, declared, guids, scene):
     for i, ((ordinal, row), (name, checksum)) in enumerate(zip(call, signature)):
         if (parameters.get(i) != (name, checksum) or row["field_name"] != function + "." + name
                 or row["handle"] != slot or row["compatible_checksum"] != checksum
-                or ordinal != call[0][0] + i
-                or any(row[k] != first[k] for k in (
-                    "time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index"))):
+                or ordinal != call[0][0] + i or not same_coordinates(row, first)):
             raise WireError("force_member")
         result[name] = _parameter(row, name)
     return result

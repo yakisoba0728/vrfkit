@@ -11,7 +11,7 @@ import struct
 from continuous_values import scalar, small, transform
 from inventory_slots import BUILDS, reference
 from levitation_force import APPLY, BASE, CNC, REMOVE, SIGNATURES
-from wire_bits import ExactBits, MAX_ELEMENTS, WireError
+from wire_bits import ExactBits, MAX_ELEMENTS, WireError, check_typed_column, same_coordinates
 
 CLEAN = "NetMulticastEnforceEndOfLifeCleanup"
 ACTIVE = "AuthActivePredictedForceModules"
@@ -144,6 +144,7 @@ def _array(row, guids, predicted):
 
 def _records(rows, declared, guids, predicted):
     first = rows[0][1]
+    check_typed_column(first, None, "force_overlay")
     group = BASE if predicted else BASE + ":" + CLEAN
     fields = PREDICTED if predicted else CLEARED
     key, crc = (ACTIVE, PREDICTED[2][1]) if predicted else (CLEANUP, CLEARED[0][1])
@@ -158,6 +159,9 @@ def _records(rows, declared, guids, predicted):
 
 
 def _parameter(name, row):
+    column = ("value_str" if name == "SourceLocation" else
+              "value_f64" if name in ("Duration", "NetTimestamp") else "value_i64")
+    check_typed_column(row, column, "force_overlay")
     if name in ("Character", "Source", "ContextActor", "Module"):
         return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
     if name == "SourceLocation":
@@ -185,7 +189,7 @@ def _rpc(rows, declared, guids):
     for i, (ordinal, row) in enumerate(rows):
         role, _, key = (row["field_name"] or "").partition(".")
         h, check = expected.get(key, (-1, None))
-        if (ordinal != start + i or any(row[k] != first[k] for k in IDENTITY)
+        if (ordinal != start + i or not same_coordinates(row, first)
                 or role != fn or h <= last or params.get(h) != (key, check)
                 or row["compatible_checksum"] != check):
             raise WireError("force_parameter")
@@ -211,6 +215,8 @@ def decode(rows, build, declared, guids, actors):
     if build not in BUILDS or not rows or not declared:
         raise WireError("force_scope")
     first = rows[0][1]
+    if not same_coordinates(first, first):
+        raise WireError("force_component")
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
     opening = actors.at(actor, first)
     if (not actor or actor & 1 or not obj or obj & 1 or not opening

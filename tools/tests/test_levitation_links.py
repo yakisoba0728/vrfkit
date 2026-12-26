@@ -2,8 +2,10 @@
 import struct
 
 from support import TempDirTestCase, run_cli
+from levitation_tracks import Scene
+from replication_schema import Declarations
 from wire_bits import WireError
-from wire_fixtures import field_row, malformed_windows, packed
+from wire_fixtures import field_row, malformed_windows, packed, rpc_key_aliases
 import levitation_force as force
 import test_gameplay_effects as gas
 import test_levitation as base
@@ -58,6 +60,18 @@ def forces():
 
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
+
+    def test_force_coordinates_include_the_cache_and_exact_key_types(self):
+        actors, rows = forces()
+        fields = [row for row in rows if row["field_name"].startswith(APPLY)]
+        args = (APPLY, Declarations(DECLARED), {36: ("ForceModuleManager", 20)}, Scene(actors, []))
+        self.assertEqual(force._decode(list(enumerate(fields)), *args)["HandleNumber"], 41)
+        for key, changed in rpc_key_aliases(fields):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                force._decode(list(enumerate(changed)), *args)
+        fields[-1]["group_path"] = "different"
+        with self.assertRaises(WireError):
+            force._decode(list(enumerate(fields)), *args)
 
     def test_death_link_rejects_a_fractional_clock(self):
         root = self.tmp()
