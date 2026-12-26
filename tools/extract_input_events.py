@@ -9,8 +9,8 @@ code on tag 10.
 
 Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
 `InputEventData` (a bit window). They are paired by invocation (the rows of
-one actor, object, channel, packet and time; a parameter that repeats opens a
-new invocation).
+one actor, object, channel, packet, time, group and function handle must be
+adjacent). A parameter that repeats opens a new invocation.
 `PlayerID` is a small player index (256..265 on the three
 ten-player exports measured, 256 on the one-player 12.10 export), not a
 net GUID, so it is reported as the integer on the wire and never joined to a
@@ -58,7 +58,7 @@ TAG_BITS, FLAG_BITS = 4, 1
 PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
 _COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "field_name", "bit_count", "raw_bits", "value_i64"]
+            "group_path", "handle", "field_name", "bit_count", "raw_bits", "value_i64"]
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -133,11 +133,12 @@ def _input_rows(path, build):
 
     def checked(batch):
         selected = _mask(batch)
-        require_selected_keys(batch, selected, _COLUMNS[:4], ("object_net_guid",))
+        require_selected_keys(batch, selected, _COLUMNS[:4], ("object_net_guid", "handle"))
         return selected
 
     yield from iter_selected(path, _COLUMNS, checked, batch_size=16384, as_tuple=True,
-                             presence=OTHER_TYPED, text_columns=("field_name",))
+                             presence=OTHER_TYPED, text_columns=("field_name", "group_path"),
+                             fill_missing=("group_path", "handle"))
 
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:
@@ -155,7 +156,7 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
     events = array() if include_events else None
     current = pid = data = None
     has_pid = False
-    last_packet = -1
+    last_packet = last_member = -1
 
     def finish():
         if current is None:
@@ -168,8 +169,8 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             counts["input events without a PlayerID"] += 1
         _event(current, data, pid, counts, subtypes, players, events)
 
-    for _, row in _input_rows(export / "fields.parquet", replay_build):
-        time_ms, packet, channel, actor, obj, name, width, raw, typed, other_typed = row
+    for ordinal, row in _input_rows(export / "fields.parquet", replay_build):
+        time_ms, packet, channel, actor, obj, group, handle, name, width, raw, typed, other_typed = row
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         else:
@@ -181,8 +182,9 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             continue
         # A repeated parameter starts another call at the same coordinates.
         # An unreadable PlayerID still occupies its slot.
-        key = time_ms, packet, channel, actor, obj
-        same = current == key
+        key = time_ms, packet, channel, actor, obj, group, handle
+        same = current == key and ordinal == last_member + 1
+        last_member = ordinal
         if not same or (has_pid if player else data is not None):
             if same:
                 counts["input event calls sharing a packet"] += 1
@@ -217,7 +219,7 @@ _SEQUENCE_COUNT_KEYS = {
 
 
 def _event(call, data, pid, counts, subtypes, players, events):
-    time_ms, packet, channel, _, _ = call
+    time_ms, packet, channel = call[:3]
     framed = decode_window(*data)
     entry = players[pid]
     entry["events"] += 1

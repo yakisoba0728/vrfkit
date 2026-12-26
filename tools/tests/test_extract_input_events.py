@@ -226,6 +226,35 @@ class PairingTests(EventsFixture):
             self.assertEqual(len(readers), 2)
             self.assertTrue(all(reader.closed for reader in readers))
 
+    def test_filtered_gaps_and_foreign_routes_never_lend_a_player_id_to_a_capture(self):
+        player, data = call(10, 9, 256, seq_event(1))
+        for rows in ([player, dict(player, field_name="Unrelated"), data],
+                     [data, dict(data, field_name=events.RPC + ".Other"), player],
+                     [player, dict(data, group_path="foreign")],
+                     [dict(player, handle=0), dict(data, handle=1)]):
+            with self.subTest(rows=rows):
+                doc = self.build(rows, include_events=True)
+                self.assertIsNone(doc["events"][0]["player_id"])
+                self.assertEqual(doc["counts"]["input events without a PlayerID"], 1)
+                self.assertEqual(doc["counts"]["PlayerID rows without an input event"], 1)
+
+    def test_legacy_columns_can_be_missing_but_do_not_hide_a_route_change(self):
+        player, data = call(10, 9, 256, seq_event(1))
+        path = self.write([player, dict(data, group_path="other")]) / "fields.parquet"
+        table = read_parquet(path).drop(["handle"])
+        for projected, expected in ((table, None), (table.drop(["group_path"]), 256)):
+            pq.write_table(projected, path, row_group_size=1)
+            result = events.build(self.export, include_events=True)
+            self.assertEqual(result["events"][0]["player_id"], expected)
+
+    def test_malformed_route_coordinates_cannot_pair_a_capture(self):
+        for key, value in (("group_path", GROUP.encode()), ("handle", 0.0), ("handle", -1)):
+            with self.subTest(key=key, value=value):
+                path = self.write(call(10, 9, 256, seq_event(1))) / "fields.parquet"
+                replace_column_value(path, key, value)
+                with self.assertRaisesRegex(ValueError, key):
+                    events.build(self.export)
+
     def test_no_capture_call_on_a_controller_that_is_its_own_component(self):
         pair = call(10, 9, 256, seq_event(1))
         with self.assertRaisesRegex(ValueError, "object_net_guid"):

@@ -23,8 +23,8 @@ from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
 from replication_schema import main_declarations
-from wire_bits import (OTHER_TYPED, PendingTuples, WireError, column_records, iter_selected, raw_hex,
-                       read_parquet, text_mask, valid_window)
+from wire_bits import (OTHER_TYPED, PendingTuples, WireError, iter_selected, raw_hex, read_selected,
+                       text_mask, valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -62,12 +62,12 @@ def _declared(manifest):
 
 def _classes(export):
     classes = {}
-    actors = read_parquet(export / "actors.parquet", columns=["event", "actor_net_guid", "class_path"])
-    for row in column_records(actors):
-        if row["event"] == "open":
-            guid, path = row["actor_net_guid"], row["class_path"]
-            if classes.setdefault(guid, path) != path:
-                classes[guid] = None
+    rows = read_selected(export / "actors.parquet", ["event", "actor_net_guid", "class_path"],
+                         lambda b: text_mask(b, "event", pc.equal, "open"),
+                         u32_keys=("actor_net_guid",), text_columns=("event", "class_path"))
+    for guid, path in zip(rows["actor_net_guid"], rows["class_path"], strict=True):
+        if classes.setdefault(guid, path) != path:
+            classes[guid] = None
     return classes
 
 
@@ -163,7 +163,8 @@ def _record(player, data, build, declared, characters, inventory, classes, want)
             raise WireError("route_identity")
         if (not is_u32(p.time_ms) or not is_u32(p.packet_id) or not is_u32(p.channel_index)
                 or not is_u32(p.actor_net_guid)
-                or p.object_net_guid is not None and not is_u32(p.object_net_guid)):
+                or p.object_net_guid is not None and not is_u32(p.object_net_guid)
+                or p.object_net_guid and p.object_net_guid == p.actor_net_guid):
             raise WireError("capture_coordinates")
         pid = _id(p)
         if d.value_i64 is not None or d.other_typed:

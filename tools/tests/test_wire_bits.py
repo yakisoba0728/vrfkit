@@ -516,6 +516,17 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def test_missing_optional_projection_is_null_for_the_mask_and_the_tuple(self):
+        path = self.tmp() / "legacy.parquet"
+        pq.write_table(pa.table({"x": [3, 1, 4], "present": [2, 0, None]}), path)
+        columns = ["x", "absent", "present"]
+        mask = lambda batch: wire.pc.and_(batch["absent"].is_null(), wire.pc.greater(batch["x"], 1))
+        kwargs = dict(fill_missing=("absent", "present"), require_columns=["x"], batch_size=1)
+        result = list(wire.iter_selected(path, columns, mask, as_tuple=True, **kwargs))
+        self.assertEqual(result, [(0, (3, None, 2)), (2, (4, None, None))])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            list(wire.iter_selected(path, columns, mask, fill_missing=("present",), require_columns=True))
+
     def test_main_and_checkpoint_field_projections_preserve_tuple_positions(self):
         path = self.tmp() / "fields.parquet"
         row = field_row(time_ms=17, packet_id=8, channel_index=4, actor_net_guid=26,
@@ -990,6 +1001,13 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(wire.read_selected(path, ["t", "v"], mask), {"t": [], "v": []})
         with self.assertRaisesRegex(KeyError, "missing"):
             wire.read_selected(path, ["t", "missing"], mask)
+
+    def test_selected_required_keys_cannot_hide_nulls_inside_an_integer_dictionary(self):
+        values = pa.DictionaryArray.from_arrays(pa.array([1, 0]), pa.array([8, None], pa.uint32()))
+        batch = pa.record_batch([values], names=["actor_net_guid"])
+        wire.require_selected_keys(batch, pa.array([False, True]), ("actor_net_guid",))
+        with self.assertRaisesRegex(ValueError, "actor_net_guid"):
+            wire.require_selected_keys(batch, pa.array([True, False]), ("actor_net_guid",))
 
     def test_selected_coordinates_never_accept_an_actor_as_its_own_subobject(self):
         for kind in (pa.uint32(), pa.int64(), pa.uint64()):

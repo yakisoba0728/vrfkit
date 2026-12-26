@@ -949,6 +949,8 @@ def require_selected_keys(batch, selected, required, nullable=()):
         if not identity and values.type == pa.uint32() and (not values.null_count or key in nullable):
             continue
         hits = values.filter(selected)
+        if pa.types.is_dictionary(hits.type):
+            hits = pc.dictionary_decode(hits)
         if key in required and hits.null_count:
             raise InputError(f"fields.parquet has a null {key}")
         if len(hits) > hits.null_count:
@@ -1419,7 +1421,8 @@ def require_projection(source, columns):
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=()):
+                  as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=(),
+                  fill_missing=()):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -1438,7 +1441,9 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     Set `require_columns` to True to check the projection even on an empty
     result, or pass the required subset alongside optional columns.
     `text_columns` also checks the types of specific labels before filtering.
-    Other readers may deliberately request optional fields for old exports.
+    For old exports, `fill_missing` lists optional columns to append as
+    nulls before the main mask and projection. Probes and required columns
+    still need real data. By default, missing optional dict keys are omitted.
 
     For presence=(label, names), append one Boolean indicating whether any
     of those optional columns has a non-null value. The mask sees the input
@@ -1459,8 +1464,14 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
             require_projection(source, columns if require_columns is True else require_columns)
+        missing = ()
+        if fill_missing:
+            if columns is None or not set(fill_missing) <= set(columns):
+                raise ValueError("fill_missing requires projected columns")
+            missing = tuple(dict.fromkeys(k for k in fill_missing if k not in source.schema_arrow.names))
+            require_projection(source, set(fill_missing) - set(missing))
         if text_columns:
-            require_text_columns(source.schema_arrow, *text_columns)
+            require_text_columns(source.schema_arrow, *(k for k in text_columns if k not in missing))
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
@@ -1477,7 +1488,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                 primary_columns = columns
                 read_columns = [*read_columns, *extra]
         for ordinal, batch, selected in selected_batches(
-                source, read_columns, mask, window, probe_columns, batch_size=batch_size):
+                source, read_columns, mask, window, probe_columns, batch_size=batch_size, missing=missing):
             if collect:
                 yield from _collect_rows(batch, ordinal, selected, collect, primary_columns, order, presence)
             else:
@@ -1491,7 +1502,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
             del batch, selected
 
 
-def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
+def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536, missing=()):
     """Yield physical base ordinal, projected batch and mask from an open ParquetFile.
 
     As in iter_selected, time windows and probes can skip whole row groups.
@@ -1521,6 +1532,10 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
             options["row_groups"] = [group]
         for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                          use_threads=False, **options):
+            if missing:
+                nulls = pa.nulls(batch.num_rows)
+                batch = pa.RecordBatch.from_arrays([*batch.columns, *([nulls] * len(missing))],
+                                                   names=[*batch.schema.names, *missing])
             yield ordinal, batch, mask(batch)
             ordinal += batch.num_rows
             del batch

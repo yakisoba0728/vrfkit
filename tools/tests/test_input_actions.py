@@ -417,6 +417,24 @@ class ExtractionTests(TempDirTestCase):
                 tool.extract(src, root / "result")
             self.assertFalse((root / "result").exists())
 
+    def test_a_capture_cannot_use_the_same_guid_for_actor_and_subobject(self):
+        root = self.tmp()
+        rows = [dict(r, object_net_guid=r["actor_net_guid"]) for r in call(select(0))]
+        self.assert_rejected_parameters(generate(root, rows), root / "result", 1)
+
+    def test_item_classes_require_text_and_unsigned_actor_identifiers(self):
+        for key, kind in (("actor_net_guid", pa.float64()), ("class_path", pa.binary()), ("event", pa.binary())):
+            with self.subTest(key=key):
+                root = self.tmp()
+                src = generate(root, call(item(8, 666)))
+                path = src / "actors.parquet"
+                table = read_parquet(path)
+                table = table.set_column(table.schema.get_field_index(key), key, table[key].cast(kind))
+                pq.write_table(table, path)
+                with self.assertRaisesRegex(ValueError, key):
+                    tool.extract(src, root / "result")
+                self.assertFalse((root / "result").exists())
+
     def test_identical_missing_coordinates_cannot_establish_a_call(self):
         root = self.tmp()
         coords = ("time_ms", "packet_id", "actor_net_guid", "channel_index")
