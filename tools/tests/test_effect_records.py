@@ -149,6 +149,28 @@ class RecordTests(unittest.TestCase):
         self.assertIsNone(attempt(extra=(f.command(1, i=76, t=4500, p=32),))["stop_row_ordinal"])
         self.assertIsNone(attempt(extra=(f.command(2, i=79, t=7800, p=39),))["stop_row_ordinal"])
 
+    def test_foreign_or_regressing_command_still_bounds_start_writes(self):
+        # The stop is on another component or predates the start. Neither
+        # qualifies as a stop, but the later writes cannot cross it.
+        for delta in (dict(object_net_guid=14), dict(time_ms=899), dict(packet_id=17),
+                      dict(time_ms=None), dict(packet_id=None)):
+            reader = f.reader(reg=f.REG | {14: f.REG[12]})
+            stop = f.change(f.command(5, i=59, t=900, p=19), **delta)
+            output = attempt(omit=(70, 80, 81), extra=(stop,), dc=reader)
+            self.assertIsNone(output["stop_row_ordinal"])
+            for key in ("state", "current_defuser", "using_component", "using_clock"):
+                with self.subTest(key=key, delta=delta):
+                    self.assertIsNone(output[key + "_row_ordinal"])
+
+    def test_writes_before_a_stop_in_field_order_also_need_packet_order(self):
+        for packet in (19, 20, 21):
+            stop = f.command(5, i=66, t=900, p=packet)
+            output = attempt(omit=(70, 80, 81), extra=(stop,))
+            self.assertEqual(output["stop_row_ordinal"], 66)
+            for key, ordinal in (("state", 63), ("current_defuser", 64), ("using_component", 60), ("using_clock", 61)):
+                with self.subTest(key=key, packet=packet):
+                    self.assertEqual(output[key + "_row_ordinal"], ordinal if packet >= 20 else None)
+
     def test_changes_never_supply_the_wrong_witness(self):
         for i, raw, key in ((60, packed(65), "using_component"), (61, struct.pack("<f", -1.), "using_clock"),
                             (63, b"\0", "state"), (64, packed(50), "current_defuser"),
