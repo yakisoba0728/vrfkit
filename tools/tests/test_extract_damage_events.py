@@ -76,6 +76,18 @@ class ExtractDamageEventsTests(DamageFixture):
         rows, counts, problems = damage.build(self.write(invocation(100, PAWN) + invocation(100, PAWN), []))
         self.assertEqual((len(rows), counts["repeated-parameter splits"], problems), (2, 1, []))
 
+    def test_unknown_functions_and_clock_or_ordinal_gaps_split_invocations(self):
+        rows = invocation(100, WALL)
+        for gap in ("OtherRPC", "MulticastNotifyDamage_Unknown.Value"):
+            fields = rows[:3] + [(100, WALL, gap, None, None, None, None)] + rows[3:]
+            result, counts, problems = damage.build(self.write(fields, []))
+            self.assertEqual(len(result), 2)
+            self.assertFalse(problems)
+            self.assertEqual(counts["unrecognised damage function rows"], int(gap != "OtherRPC"))
+            self.assertEqual(counts["damage calls without a damager subject"], 1)
+        result, counts, _ = damage.build(self.write(rows[:3] + invocation(110, WALL)[3:], []))
+        self.assertEqual([r["time_ms"] for r in result], [100, 110])
+
     def test_the_victim_is_the_rows_actor_and_names_resolve(self):
         rows, _, _ = damage.build(self.write(invocation(100, WALL, character=0), []))
         row = rows[0]
@@ -110,6 +122,23 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assertEqual(counts["deaths without a killing blow"], 1)
         _, counts, _ = damage.build(self.write(kills, [(118, PAWN)]))  # the death after the blow
         self.assertEqual(counts["killing blows without a death"], 1)
+
+    def test_unlabelled_spawned_body_still_pairs_with_its_character_death(self):
+        export = self.write(invocation(108, PAWN, killed=True), [(100, PAWN)])
+        (export / "manifest.json").write_text('{"players":[]}', encoding="utf-8")
+        rows, counts, problems = damage.build(export)
+        self.assertIsNone(rows[0]["victim_subject"])
+        self.assertEqual((counts["kill feed pairs"], problems), (1, []))
+        self.assertEqual(counts["player_identity spawned_character_player_states_not_in_manifest"], 1)
+        self.assertEqual(counts["killing blows on a body without a subject"], 1)
+
+    def test_non_body_events_are_counted_outside_the_player_pairing(self):
+        export = self.write(invocation(108, WALL, killed=True), [(100, WALL)])
+        _, counts, problems = damage.build(export)
+        self.assertEqual(problems, [])
+        self.assertEqual((counts["characterDeath events"], counts["kill feed pairs"]), (1, 0))
+        self.assertEqual(counts["characterDeath events without a player body"], 1)
+        self.assertEqual(counts["killing blows without a player body"], 1)
 
     def test_a_pawn_two_players_claim_is_still_a_body_in_the_kill_feed(self):
         rows, counts, problems = damage.build(

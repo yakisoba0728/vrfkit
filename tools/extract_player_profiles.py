@@ -18,7 +18,10 @@ ignoring writes that could not be read. A typed value must occupy its expected c
 and agree with any independently decodable raw window. Missing or malformed
 raw evidence leaves a valid typed value usable. Untyped frame times use a
 32-bit little-endian float and untyped flags such as `bUseCustomColor` use a
-single bit. The report counts these fallbacks and unreadable values.
+single bit. Force apply members with no typed value require a complete raw
+window. Only an absent row is an omitted member. The report counts all
+fallbacks and unreadable writes. A failed last write clears the current
+measurement but leaves earlier readings in historical summaries.
 """
 
 from __future__ import annotations
@@ -78,7 +81,8 @@ COUNT_KEYS = (
     "player state rows", "player state rows of players not in the manifest",
     "untyped one-bit rows read from the bit", "rows with no usable value",
     "callout rows", "callout rows of actors that are not a player body", "callout rows naming no region",
-    "force module applies",
+    "force module applies", "force apply members without typed values",
+    "force apply members read from raw bits",
     "force module applies sharing a packet", "force module applies with an unnamed module",
     "force module applies with an unnamed source", "force module removes",
     "force module end-of-life cleanup rows", "frame times typed", "frame times read from 32 raw bits",
@@ -168,8 +172,6 @@ def _checked_value(row, field, column):
     value = row[column]
     raw, bits = row.get("raw_bits"), row.get("bit_count")
     if field == "SourceLocation":
-        if value is None:
-            return None
         xyz, _ = vector_double(value, raw if valid_window(raw, bits, 192) else None, bits)
         return xyz
     if value is None:
@@ -184,15 +186,17 @@ def _checked_value(row, field, column):
     return value
 
 
-def _value(row, field, counts, *, optional=False):
+def _value(row, field, counts, *, force_apply=False):
     column = _TYPED_COLUMNS.get(field, "value_i64")
+    untyped = force_apply and all(row[key] is None for key in VALUE_COLUMNS)
+    if untyped:
+        counts["force apply members without typed values"] += 1
     try:
         value = _checked_value(row, field, column)
+        if untyped and field != "SourceLocation":
+            value = _raw_value(field, column, row.get("raw_bits"), row.get("bit_count"))
     except WireError:
         value = None
-    else:
-        if value is None and optional and field != "SourceLocation" and not row.get("raw_bits"):
-            return None  # A scalar member of a force apply that was not sent is not a failed read.
     if field == FRAME_TIME:
         if value is None:
             counts["frame times unreadable"] += 1
@@ -204,6 +208,8 @@ def _value(row, field, counts, *, optional=False):
     elif value is None or (column == "value_f64" and not math.isfinite(value)):
         counts["rows with no usable value"] += 1
         return None
+    elif untyped:
+        counts["force apply members read from raw bits"] += 1
     elif row[column] is None:
         counts["untyped one-bit rows read from the bit"] += 1
     return value
@@ -275,7 +281,7 @@ def _add_force(scan: _Scan, row: dict, field: str, counts: Counter) -> None:
                 counts["force module applies sharing a packet"] += 1
             packet_applies.append({})
         # Repetition of even an unused member starts a new invocation.
-        packet_applies[-1][member_name] = (_value(row, member_name, counts, optional=True)
+        packet_applies[-1][member_name] = (_value(row, member_name, counts, force_apply=True)
                                            if member_name in _FORCE_MEMBERS else None)
     elif field == REMOVE + "ModuleType":
         counts["force module removes"] += 1
@@ -352,24 +358,24 @@ def _spectating(fields: dict, players: dict) -> dict:
             "subjects": dict(sorted(Counter(players.get(t, "unknown") for t in targets).items()))}
 
 
+def _last(fields: dict, name: str):
+    values = fields.get(name)
+    return values[-1] if values else None
+
+
 def _ultimate(fields: dict) -> dict:
     points = _sent(fields, "NumUltimatePoints")
-    acquired = _sent(fields, "TotalAcquiredUltimatePoints")
     active = _sent(fields, "bUltimateActive")
-    return {"points_peak": max(points, default=None), "points_last": points[-1] if points else None,
-            "total_acquired_last": acquired[-1] if acquired else None,
+    return {"points_peak": max(points, default=None), "points_last": _last(fields, "NumUltimatePoints"),
+            "total_acquired_last": _last(fields, "TotalAcquiredUltimatePoints"),
             "activations": sum(1 for a, b in zip([False, *active], active) if b is True and a is not True)}
 
 
 def _profile(fields: dict, visits: list, players: dict) -> dict:
     """The player-state, spectating and callout members of one profile."""
-    def last(name):
-        values = _sent(fields, name)
-        return values[-1] if values else None
-
-    return {"competitive_tier": last("CompetitiveTier"),
+    return {"competitive_tier": _last(fields, "CompetitiveTier"),
             "competitive_tiers_seen": sorted(set(_sent(fields, "CompetitiveTier"))),
-            "crosshair": {name: last(name) for name in (*CROSSHAIR_FLOATS, *CROSSHAIR_FLAGS)},
+            "crosshair": {name: _last(fields, name) for name in (*CROSSHAIR_FLOATS, *CROSSHAIR_FLAGS)},
             "ultimate": _ultimate(fields),
             "ping_ms": _distribution(_sent(fields, "Ping")),
             "spectating": _spectating(fields, players),

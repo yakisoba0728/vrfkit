@@ -20,9 +20,10 @@ equippable table's name, else `ABILITY_NAMES`' (the equippable table prices
 weapons by name, so its entries are not extended here). `damage_type` is the
 DamageType class's NetGUID and `damage_type_name` its net_guids.parquet path.
 
-Killing blows on a player body (conflicting claims included) must pair one to
-one, in time order per victim, with `events.characterDeath` (victim = word1);
-anything unpaired fails the run.
+A SpawnedCharacter write proves a player body even when the manifest omits
+the player's subject. Killing blows and characterDeath events (victim = word1)
+on these bodies must pair one to one in time order. Non-body victims are
+counted separately. Missing event keys still fail the pairing check.
 """
 
 from __future__ import annotations
@@ -126,6 +127,9 @@ SCHEMA = pa.schema([
     ("damage_type_name", pa.string()), ("weapon_source", pa.string()),
 ])
 COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
+              "unrecognised damage function rows", "damage calls without a damager subject",
+              "killing blows on a body without a subject", "killing blows without a player body",
+              "characterDeath events without a player body",
               "untyped parameter rows", "non-finite scalar values", "unparsed vectors",
               "actor GUIDs with two classes",
               "weapon GUIDs without a class", "weapon classes from net_guids",
@@ -197,10 +201,11 @@ def invocations(export: Path, counts: Counter):
 
 
 def _group_damage(rows, counts):
-    key, current, first = None, None, None
+    key, current, first, previous = None, None, None, None
     for ordinal, row in rows:
         function, _, parameter = row["field_name"].partition(".")
         if function not in FUNCTIONS:
+            counts["unrecognised damage function rows"] += 1
             continue
         require_field_clock(ordinal, row)
         for name in ("actor_net_guid", "channel_index", "object_net_guid"):
@@ -208,14 +213,15 @@ def _group_damage(rows, counts):
                 continue
             if not is_u32(row[name]):
                 raise InputError(f"fields row {ordinal} has invalid {name}")
-        row_key = (row["packet_id"], row["channel_index"], row["actor_net_guid"],
+        row_key = (row["time_ms"], row["packet_id"], row["channel_index"], row["actor_net_guid"],
                    row["object_net_guid"], function)
-        if row_key != key or parameter in current:
-            if row_key == key:
+        if row_key != key or ordinal != previous + 1 or parameter in current:
+            if row_key == key and ordinal == previous + 1:
                 counts["repeated-parameter splits"] += 1
             if current is not None:
                 yield first, current
             key, current, first = row_key, {}, row
+        previous = ordinal
         source = _PARAMETER_COLUMNS.get(parameter)
         if source is not None:
             # A legacy export may omit unused projections. Reading a required
@@ -233,6 +239,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     identity = load_player_bodies(export, manifest)
     counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
     bodies = identity.subjects
+    body_guids = set(bodies) | identity.conflicts
+    body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
     subject_of_state = manifest_subjects(manifest)
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
@@ -278,6 +286,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         for column in GUID_COLUMNS:
             out[column] = out[column] or None  # GUID 0 is the null reference
         out["damager_subject"] = subject_of_state.get(out["damager_player_state"])
+        counts["damage calls without a damager subject"] += out["damager_subject"] is None
         causer = parameters.get("DamageCauser")
         causer_guid = causer["value_i64"] if causer else None
         if causer is not None and causer_guid is None:
@@ -292,10 +301,18 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             out["damage_type_name"] = net_paths.get(out["damage_type"])
             counts["damage types without a name"] += out["damage_type_name"] is None
         rows.append(out)
-        if out["killed"] and (out["victim_subject"] or victim in identity.conflicts):
-            blows[victim].append(out["time_ms"])
+        if out["killed"]:
+            if victim in body_guids:
+                blows[victim].append(out["time_ms"])
+                counts["killing blows on a body without a subject"] += out["victim_subject"] is None
+            else:
+                counts["killing blows without a player body"] += 1
 
     for _, time_ms, victim in character_deaths(export):
+        counts["characterDeath events"] += 1
+        if victim and victim not in body_guids:
+            counts["characterDeath events without a player body"] += 1
+            continue
         deaths[victim].append(time_ms)
     for victim in blows.keys() | deaths.keys():
         blow_all, death_all = blows[victim], deaths[victim]
@@ -310,7 +327,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 paired += 1
                 cursor += 1
         counts["killing blows on a player body"] += len(blow_all)
-        counts["characterDeath events"] += len(death_all)
         counts["kill feed pairs"] += paired
         counts["killing blows without a death"] += len(blow_all) - paired
         counts["deaths without a killing blow"] += len(death_all) - paired

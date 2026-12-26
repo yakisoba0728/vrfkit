@@ -236,11 +236,13 @@ class PlayerStateTests(ProfileFixture):
         self.assertEqual(document["counts"]["force module end-of-life cleanup rows"], 1)
         self.assertEqual(document["force_modules"], [])
 
-    def test_a_force_member_sent_as_bits_nobody_read_is_counted_not_taken_as_unsent(self):
+    def test_only_a_present_but_unreadable_force_member_counts_as_a_failed_read(self):
         document = self.build([row(10, 2, 6, FORCE, profiles.APPLY + "ModuleType", bit_count=3,
                                    raw_bits=b"\1"),
                                row(10, 2, 6, FORCE, profiles.APPLY + "Duration", bit_count=0)])
-        self.assertIsNone(document["force_modules"][0]["module_type"])
+        self.assertEqual(document["force_modules"][0]["module_type"], 1)
+        self.assertEqual(document["counts"]["force apply members read from raw bits"], 1)
+        self.assertIsNone(document["force_modules"][0]["duration"])
         self.assertEqual(document["counts"]["rows with no usable value"], 1)
 
     def test_a_member_never_replicated_is_null_not_zero(self):
@@ -283,8 +285,21 @@ class PlayerStateTests(ProfileFixture):
                 row(10, 2, A["ps"], PS, "LineLength", value_f64=float("inf"))]
         document = self.build(rows)
         a = self.player(document, "subject-a")
-        self.assertEqual((a["crosshair"]["Opacity"], a["crosshair"]["LineLength"]), (0.5, None))
+        self.assertEqual((a["crosshair"]["Opacity"], a["crosshair"]["LineLength"]), (None, None))
         self.assertEqual(document["counts"]["rows with no usable value"], 2)
+
+    def test_an_unreadable_last_write_keeps_history_but_clears_the_current_value(self):
+        names = ("CompetitiveTier", "NumUltimatePoints", "TotalAcquiredUltimatePoints")
+        rows = [row(10, 2, A["ps"], PS, key, value_i64=7) for key in names]
+        rows += [row(11, 3, A["ps"], PS, key, value_bool=False, value_i64=8) for key in names]
+        document = self.build(rows)
+        player = self.player(document, "subject-a")
+        self.assertEqual(player["competitive_tiers_seen"], [7])
+        self.assertEqual(player["ultimate"]["points_peak"], 7)
+        self.assertIsNone(player["competitive_tier"])
+        self.assertIsNone(player["ultimate"]["points_last"])
+        self.assertIsNone(player["ultimate"]["total_acquired_last"])
+        self.assertEqual(document["counts"]["rows with no usable value"], 3)
 
     def test_state_conflicts_cannot_supply_a_measurement(self):
         rows = [row(10, 2, A["ps"], PS, "Ping", value_bool=False, value_i64=41),
@@ -455,6 +470,27 @@ class ServerAndWorldTests(ProfileFixture):
                          ["ForceModule_Tag_Heavy_C", "DeathForceModule_C"])
         self.assertEqual(same_pkt["counts"]["force module applies"], 2)
         self.assertEqual(same_pkt["counts"]["force module applies sharing a packet"], 1)
+
+    def test_untyped_force_members_use_only_complete_windows_and_count_absent_data(self):
+        raw = {"Character": packed(A["pawn"]), "Module": packed(7001), "Source": packed(8001),
+               "SourceLocation": struct.pack("<3d", 1, 2, 3), "Duration": float32(0.5),
+               "HandleNumber": bytes([255]) * 4, "ModuleType": bytes([3]), "NetTimestamp": float32(1.)}
+        rows = [row(10, 2, 6, FORCE, profiles.APPLY + name, raw_bits=data, bit_count=8 * len(data))
+                for name, data in raw.items()]
+        rows += [row(12, 3, 6, FORCE, profiles.APPLY + name) for name in raw]
+        rows.append(row(13, 4, 6, FORCE, profiles.APPLY + "Source", raw_bits=bytes([1]), bit_count=8))
+        result = self.build(rows)
+        first, missing, invalid = result["force_modules"]
+        self.assertEqual((first["subject"], first["module"], first["source"], first["module_type"]),
+                         ("subject-a", "ForceModule_Tag_Heavy_C", "Vandal_C", 3))
+        self.assertEqual((first["source_z"], first["duration"], first["handle_number"], first["net_timestamp"]),
+                         (3.0, 0.5, 0xffffffff, 1.0))
+        self.assertIsNone(missing["subject"])
+        self.assertIsNone(invalid["source_net_guid"])
+        self.assertEqual(result["counts"]["force apply members without typed values"], 17)
+        self.assertEqual(result["counts"]["force apply members read from raw bits"], 8)
+        self.assertEqual(result["counts"]["rows with no usable value"], 9)
+        self.assertEqual(result["counts"]["untyped one-bit rows read from the bit"], 0)
 
     def test_agreeing_force_values_and_an_unsigned_handle(self):
         rows = self.apply(10, 2)

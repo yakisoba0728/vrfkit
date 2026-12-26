@@ -152,8 +152,9 @@ class HolderTests(GunfightFixture):
         self.assertEqual([r["subject"] for r in document["ammo"]], ["subject-a", "subject-b", "subject-a"])
 
     def test_an_owner_written_in_the_same_packet_applies_to_that_packet(self):
-        document = self.build([owner(1500, 20, B["pawn"]), ammo(1500, 20, MAG, 24)])
-        self.assertEqual(document["ammo"][0]["subject"], "subject-b")
+        for rows in ([owner(1500, 20, B["pawn"]), ammo(1500, 20, MAG, 24)],
+                     [ammo(1500, 20, MAG, 24), owner(1500, 20, B["pawn"])]):
+            self.assertEqual(self.build(rows)["ammo"][0]["subject"], "subject-b")
 
     def test_an_owner_of_zero_is_unowned_and_counted(self):
         document = self.build([owner(1500, 20, 0), ammo(1600, 25, MAG, 24)])
