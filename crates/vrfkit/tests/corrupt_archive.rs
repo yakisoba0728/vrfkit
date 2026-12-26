@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::*;
 use vrf_container::ContainerError;
-use vrfkit::{ReadError, ReadOptions, ReplayError, ReplayReader};
+use vrfkit::{CheckpointReader, ReadError, ReadOptions, ReplayError, ReplayReader};
 
 /// The `Display` prefix of `ContainerError::OodleDecompression`, whichever way
 /// the codec refused the stream.
@@ -136,6 +136,71 @@ fn a_bad_archive_in_a_checkpoint_carries_the_checkpoint() {
     }
 }
 
+#[test]
+fn direct_reads_reject_an_unsupported_branch_before_a_bad_archive() {
+    let dir = scratch("corrupt-archive", "branch");
+    let path = dir.join("input.vrf");
+    let mut data = replay_info(&Info {
+        compressed: true,
+        ..Info::default()
+    });
+    data.extend(chunk(0, &header_payload_for_branch("future", 0, &[0; 4])));
+    data.extend(chunk(
+        2,
+        &checkpoint(7, &archive_that_panics_the_codec(), 0),
+    ));
+    std::fs::write(&path, &data).unwrap();
+    let mut reader = CheckpointReader::open(&path).unwrap();
+    assert_eq!(reader.metadata().header.replay_version.branch, "future");
+    assert_eq!(reader.checkpoints().len(), 1);
+    let options = ReadOptions::default().with_checkpoints(true);
+    let sequential = ReplayReader.read_with_options::<Infallible>(&data, options, |_| panic!());
+    assert!(matches!(
+        sequential,
+        Err(ReadError::Replay(ReplayError::UnsupportedBranch { branch, .. })) if branch == "future"
+    ));
+    assert!(matches!(
+        reader.read::<Infallible>(1, options, |_| panic!()),
+        Err(ReadError::Replay(ReplayError::CheckpointIndex { .. }))
+    ));
+    // The refusal even precedes a second seek when the body disappears.
+    for _ in 0..2 {
+        assert!(matches!(
+            reader.read::<Infallible>(0, options, |_| panic!()),
+            Err(ReadError::Replay(ReplayError::UnsupportedBranch { branch, .. })) if branch == "future"
+        ));
+        std::fs::write(&path, []).unwrap();
+    }
+}
+
+#[test]
+fn a_later_direct_read_recovers_after_a_bad_compressed_archive() {
+    let dir = scratch("corrupt-archive", "direct");
+    let path = dir.join("input.vrf");
+    let mut data = corrupt_checkpoint();
+    let plain = checkpoint_tables(&frame(2.0, &[], 0, &[]));
+    data.extend(chunk(
+        2,
+        &checkpoint(2, &archive_with_unread_input(&plain, 0), 0),
+    ));
+    std::fs::write(&path, data).unwrap();
+    let mut reader = CheckpointReader::open(path).unwrap();
+    let options = ReadOptions::default();
+    for _ in 0..2 {
+        assert!(matches!(
+            reader.read::<Infallible>(0, options, |_| panic!()),
+            Err(ReadError::Replay(ReplayError::Checkpoint {
+                checkpoint_index: 0, error, ..
+            })) if caught(&error)
+        ));
+        let summary = reader
+            .read(1, options, |_| Ok::<_, Infallible>(()))
+            .unwrap();
+        assert_eq!(summary.metadata.identity.checkpoint_index, 1);
+        assert_eq!(summary.frames, 1);
+    }
+}
+
 /// The binary reports the corrupt archive as an error line with exit 1 (not
 /// the 101 of an escaped panic), and its panic hook keeps the codec's own
 /// `panicked at` report off stderr if the codec panicked.
@@ -148,6 +213,7 @@ fn the_cli_reports_a_corrupt_archive_as_an_error() {
     std::fs::write(&snapshot, corrupt_checkpoint()).unwrap();
     let mut runs = vec![
         vec!["validate", path_arg(&main)],
+        vec!["gameplay", path_arg(&main)],
         vec!["gameplay", path_arg(&main), "--json"],
         vec!["diag", path_arg(&main)],
         vec!["diag", path_arg(&snapshot)],
@@ -159,6 +225,9 @@ fn the_cli_reports_a_corrupt_archive_as_an_error() {
     for args in runs {
         let run = vrfkit(&args);
         assert_eq!(run.code, Some(1), "{args:?}: {}", run.stderr);
+        if args[0] == "gameplay" {
+            assert!(run.stdout.is_empty(), "{args:?}: {}", run.stdout);
+        }
         assert!(
             run.stderr
                 .lines()

@@ -496,8 +496,8 @@ impl RowCounts {
 
 /// Decode one checkpoint chunk after the `seen` ones, handing `consumer` its
 /// events in the decoder's order and then its summary, which is returned.
-pub(crate) fn read_checkpoint(
-    payload: &[u8],
+pub(crate) fn read_checkpoint<'p>(
+    payload: impl FnOnce() -> Result<&'p [u8], CliError>,
     replay: &Replay<'_>,
     options: ReadOptions,
     seen: &CheckpointTotals,
@@ -582,7 +582,7 @@ fn read_main_stream(
             }
             Chunk::Checkpoint(payload) if options.checkpoints => {
                 let summary = read_checkpoint(
-                    payload,
+                    || Ok(payload),
                     &replay,
                     options,
                     &checkpoints,

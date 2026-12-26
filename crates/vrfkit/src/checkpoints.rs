@@ -284,8 +284,8 @@ pub(crate) enum CheckpointMode {
 /// Shared framing, table ingestion, fresh stream state and packet traversal.
 /// Adapters only route the borrowed/owned records; they cannot choose a
 /// different checkpoint parser or reuse a previous snapshot's cache.
-pub(crate) fn decode_checkpoint<'a>(
-    payload: &[u8],
+pub(crate) fn decode_checkpoint<'a, 'p>(
+    payload: impl FnOnce() -> Result<&'p [u8], CliError>,
     replay: &Replay<'a>,
     completed: u64,
     options: CheckpointDecode<'_>,
@@ -301,7 +301,10 @@ pub(crate) fn decode_checkpoint<'a>(
         mode,
         scratch: plain,
     } = options;
-    let cp = parse_checkpoint_chunk_with_id(payload)
+    // An index can cover an unsupported branch. Refuse it here just as the
+    // main pass does, before fetching or inflating any selected body.
+    let mut pass = Pass::with_schema_limits(replay, schema_limits)?;
+    let cp = parse_checkpoint_chunk_with_id(payload()?)
         .map_err(|(id, error)| CliError::from(error).in_checkpoint(index, id))?;
     let unread = decompress_checkpoint_into(cp.archive, replay.compressed, replay.encrypted, plain)
         .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp.id)))?;
@@ -314,7 +317,6 @@ pub(crate) fn decode_checkpoint<'a>(
         archive_size_bytes: cp.size_in_bytes as u64,
         trailing_bytes: (cp.trailing_bytes + unread) as u64,
     };
-    let mut pass = Pass::with_schema_limits(replay, schema_limits)?;
     let (tables, rows) = match mode {
         CheckpointMode::Diagnostics { include_payloads } => {
             // Use the same table parser with its no-op observer. No declaration

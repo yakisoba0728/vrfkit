@@ -396,7 +396,7 @@ fn process_checkpoint_chunk(
     // labels are not restated here. Its rows are counted in place.
     let mut scratch = Vec::new();
     let mut decoded = decode_checkpoint(
-        payload,
+        || Ok(payload),
         replay,
         cp.chunks,
         CheckpointDecode {

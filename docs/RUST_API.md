@@ -694,8 +694,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Opening validates the preamble, outer extents and checkpoint headers.
 Malformed headers stop indexing. The scan skips archive bodies, ReplayData
-and Event bodies. Selected snapshots use the stream decoder and its size
-limits. The index holds no account or declaration text from the snapshots.
+and Event bodies. Unsupported branches can still be indexed. Reading a
+valid ordinal checks branch support before fetching the body. Selected
+snapshots use the stream decoder and its size limits. The index holds no
+account or declaration text from the snapshots.
 `open_with_limit(path, maximum)` bounds the retained location count. The
 default is 1,048,576 entries and refusal is
 `ReplayError::CheckpointIndexLimit`. The reader reuses one encoded and one

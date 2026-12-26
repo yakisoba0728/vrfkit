@@ -158,7 +158,6 @@ impl CheckpointReader {
                 index,
                 count: self.locations.len(),
             })?;
-        let payload = self.file.indexed_payload(location, &mut self.payload)?;
         let replay = Replay::new(&self.preamble);
         let scope = CheckpointTotals {
             chunks: index.into(),
@@ -166,7 +165,7 @@ impl CheckpointReader {
         };
         with_consumer_error(|stop| {
             read_checkpoint(
-                payload,
+                || self.file.indexed_payload(location, &mut self.payload),
                 &replay,
                 options,
                 &scope,

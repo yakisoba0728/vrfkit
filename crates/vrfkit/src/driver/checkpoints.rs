@@ -185,7 +185,7 @@ fn process_chunk<W: Write + Send>(
         partial_bytes,
     } = out;
     let decoded = decode_checkpoint(
-        payload,
+        || Ok(payload),
         replay,
         stats.chunks,
         CheckpointDecode {
