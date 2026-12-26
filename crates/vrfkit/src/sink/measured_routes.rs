@@ -255,6 +255,17 @@ impl ArrayRoutePlan {
         Some(Self { layout, routes })
     }
 
+    /// The three short fixtures wrote initial round reports only.
+    pub(crate) fn supports_combat_participants(branch: &str) -> bool {
+        Self::pinned(branch).is_some()
+            && !matches!(
+                branch,
+                "++Ares-Core+release-12.10"
+                    | "++Ares-Core+release-12.11"
+                    | "++Ares-Core+release-13.00"
+            )
+    }
+
     pub(crate) fn supports_kill_data(self) -> bool {
         self.routes.admits(MeasuredArrayRoute::KillData)
     }

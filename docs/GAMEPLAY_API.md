@@ -21,6 +21,11 @@ use vrfkit::gameplay::{self, KillMatch};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (game, replay) = gameplay::read_path("match.vrf")?;
     println!("ReplayData blocks {:?}", replay.block_verdict());
+    for player in game.roster.players() {
+        let team = player.team().map_or("unknown", |t| t.as_str());
+        println!("PlayerState {}  {team}  ({} reports)",
+                 player.player_state_net_guid, player.team_reports.len());
+    }
     for death in &game.ledger.deaths {
         if let KillMatch::Matched { observation_index, replication_lag_ms } = death.corroboration {
             let update = &game.ledger.observations[observation_index];
@@ -69,6 +74,34 @@ Multiple PlayerStates claiming the same nonzero body leave it in
 A `RosterBuilder` alone needs only `observe(&event)` and `finish()`. Use
 the whole-replay roster for reconnects. Use `MainIdentityTimeline` for
 queries that must exclude future writes.
+
+### Team evidence
+
+`Player::team()` returns `Some(Team::Blue)` or `Some(Team::Red)` only if
+at least one combat interaction names the subject and every such pair
+agrees. Empty or conflicting evidence gives `None`. Use `reports_for(team)`
+to inspect the counts. Role changes, scores, opposing players and the
+reporter's own identity never determine the participant's team.
+
+Each `TeamReport` in `player.team_reports` keeps the reporting actor,
+component, packet and time in `source`, along with all three array indices,
+the physical subject row and the parent row. The team occupies the row
+immediately after the subject. The checked reader verifies the live
+declarations and unique nested paths before projecting the children.
+The roster requires the exact same
+`Rounds[i].Reports[j].Interactions[k]` prefix, a valid
+`OwnerExclusivePlayerInfo` actor and channel, and matching typed and raw
+values for `ParticipantSubject` and `ParticipantTeamName`. Sparse writes
+from separate updates never form a pair. These indices describe wire
+positions. Use the [round table](#played-rounds-and-spike-evidence) for
+played intervals.
+
+`roster.team_coverage` counts all pairs, those without a matching roster
+subject and individual fields without an adjacent partner. A repeated
+subject on two PlayerStates shares the same reports. Counts in the coverage
+object include each pair once. The `supported` flag requires a measured
+interaction layout. The 12.10, 12.11 and 13.00 fixtures carried only initial
+round reports. Unknown branches also have no enabled team projection.
 
 ### Played rounds and spike evidence
 
@@ -176,9 +209,9 @@ JSON report uses `schema_version` 1 and the following top-level values.
 
 | Key | Contents |
 | --- | --- |
-| `replay_build`, `coverage` | Replay branch, block verdict, skipped checkpoints, partial and decode counts, unknown Events, KillData route and parent count |
-| `counts` | Player, played, awarded, death, match and unmatched totals, actor wakes, round diagnostics, reward windows, lives, actor links and unseen truncations, including zeroes |
-| `players`, `conflicting_bodies` | Replay-local PlayerState and body GUIDs, plus contested bodies |
+| `replay_build`, `coverage` | Replay branch, block verdict, skipped checkpoints, partial and decode counts, unknown Events, `team_reports_supported`, KillData route and parent count |
+| `counts` | Player, `team_pairs`, `unmatched_team_pairs`, `unpaired_team_fields`, played, awarded, death, match and unmatched totals, actor wakes, round diagnostics, reward windows, lives, actor links and unseen truncations, including zeroes |
+| `players`, `conflicting_bodies` | Replay-local PlayerState and body GUIDs, optional `team`, `blue_reports` and `red_reports` counts, plus contested bodies |
 | `rounds`, `awarded` | Played intervals with both clocks, winner, spike and ceremony evidence, then separate surrender awards |
 | `deaths`, `kill_data` | Physical Event and parent ordinals, identities, status, candidate counts, mutually unique indices, update members and revision links |
 | `rewards` | One row per life with info and player references, slot, first and last times, physical parent rows, end reason, reward name, instances, codes and nine optional `word_bits` rendered as unsigned little-endian bit patterns |

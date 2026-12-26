@@ -31,6 +31,16 @@ pub enum Team {
 }
 
 impl Team {
+    /// Parse only the two measured team names, case-sensitive.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "Blue" => Some(Self::Blue),
+            "Red" => Some(Self::Red),
+            _ => None,
+        }
+    }
+
     /// The exact TeamName / WinningTeam spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -72,11 +82,7 @@ impl RoundWin {
         if round_number as usize != row.index {
             return None;
         }
-        let winning_team = match row.winning_team.as_deref()? {
-            "Blue" => Team::Blue,
-            "Red" => Team::Red,
-            _ => return None,
-        };
+        let winning_team = Team::from_label(row.winning_team.as_deref()?)?;
         let winning_role = AresTeamRole::from_label(row.winning_team_role.as_deref()?)?;
         for team in &row.teams {
             if (team.team_name.as_deref()? == winning_team.as_str())

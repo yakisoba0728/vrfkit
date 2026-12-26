@@ -807,4 +807,249 @@ mod roster {
             assert_eq!(builder.finish(), Err(expected));
         }
     }
+
+    fn observed_teams(build: &str) -> RosterBuilder {
+        let mut meta = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        meta.header.replay_version.branch = format!("++Ares-Core+release-{build}");
+        let mut b = RosterBuilder::default();
+        b.observe(&ReplayEvent::Metadata(&meta)).unwrap();
+        b
+    }
+
+    fn reporter(b: &mut RosterBuilder, event: &'static str, class: &str, channel: u32) {
+        let mut actor = actor(1, 80, channel, event);
+        actor.class_path = Some(class.into());
+        b.observe(&ReplayEvent::Records(ReplayRecords {
+            actors: &[actor],
+            ..batch(&[], &[])
+        }))
+        .unwrap();
+    }
+
+    fn reports() -> RosterBuilder {
+        let mut b = observed_teams("13.11");
+        reporter(
+            &mut b,
+            "open",
+            crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO,
+            80,
+        );
+        b
+    }
+
+    fn pair(digit: &str, team: &str) -> Vec<FieldRecord> {
+        use vrf_testkit::{BitWrite, pack};
+        let path = "Rounds[1].Reports[2].Interactions[3]";
+        let mut who = subject(80, digit);
+        who.group_path = crate::groups::BOMB_COMBAT_REPORT.into();
+        who.object_net_guid = Some(82);
+        who.field_name = Some(format!("{path}.ParticipantSubject").into());
+        who.compatible_checksum = None;
+        who.handle = 11;
+        let mut bits = Vec::new();
+        bits.bit(false).fstring(team).i32(0);
+        let name = FieldRecord {
+            field_name: Some(format!("{path}.ParticipantTeamName").into()),
+            handle: 12,
+            value: FieldValue::Str(team.into()),
+            raw_bits: Some(pack(&bits).into()),
+            bit_count: bits.len() as u32,
+            ..who.clone()
+        };
+        // Build the three nested RepLayout arrays around the two writes.
+        let mut inner = Vec::new();
+        inner
+            .int_packed(4)
+            .int_packed(4)
+            .int_packed(12)
+            .int_packed(328)
+            .bytes(who.raw_bits.as_deref().unwrap())
+            .int_packed(13)
+            .int_packed(bits.len() as u32)
+            .extend_bits(&bits)
+            .int_packed(0)
+            .int_packed(0);
+        for (slot, handle) in [(3, 10), (2, 4)] {
+            let mut outer = Vec::new();
+            outer
+                .int_packed(slot)
+                .int_packed(slot)
+                .int_packed(handle + 1)
+                .int_packed(inner.len() as u32)
+                .extend_bits(&inner)
+                .int_packed(0)
+                .int_packed(0);
+            inner = outer;
+        }
+        let parent = FieldRecord {
+            field_name: Some("Rounds".into()),
+            handle: 2,
+            compatible_checksum: Some(3_363_157_907),
+            value: FieldValue::None,
+            raw_bits: Some(pack(&inner).into()),
+            bit_count: inner.len() as u32,
+            ..who.clone()
+        };
+        vec![who, name, parent]
+    }
+
+    #[test]
+    fn participant_pairs_retain_source_indices_and_join_subjects_in_either_order() {
+        use crate::gameplay::Team;
+        let mut b = reports();
+        let account = subject(STATE, "a");
+        b.observe(&event(&[subject(74, "b")])).unwrap();
+        b.observe(&event(&pair("a", "Red"))).unwrap();
+        b.observe(&event(&pair("b", "Blue"))).unwrap();
+        b.observe(&event(&[
+            account.clone(),
+            subject(70, "a"),
+            subject(76, "c"),
+        ]))
+        .unwrap();
+        b.observe(&event(&pair("d", "Blue"))).unwrap();
+        let roster = b.finish().unwrap();
+        assert!(!format!("{roster:?}").contains(account.value_str().unwrap()));
+        assert!(roster.team_coverage.supported);
+        assert_eq!(roster.team_coverage.pairs, 3);
+        assert_eq!(roster.team_coverage.unmatched_pairs, 1);
+        assert_eq!(roster.team_coverage.unpaired_fields, 0);
+        let player = roster.state(STATE).unwrap();
+        assert_eq!(player.team(), Some(Team::Red));
+        assert_eq!(roster.state(74).unwrap().team(), Some(Team::Blue));
+        assert_eq!(roster.state(76).unwrap().team(), None);
+        assert!(std::sync::Arc::ptr_eq(
+            &player.team_reports,
+            &roster.state(70).unwrap().team_reports
+        ));
+        let r = player.team_reports[0];
+        assert_eq!(
+            (r.round_index, r.report_index, r.interaction_index),
+            (1, 2, 3)
+        );
+        assert_eq!((r.subject_row_ordinal, r.parent_row_ordinal), (1, 3));
+        assert_eq!(r.source.actor_net_guid, 80);
+        assert_eq!(r.source.object_net_guid, Some(82));
+    }
+
+    #[test]
+    fn a_team_conflict_is_not_resolved_by_majority_or_the_last_write() {
+        use crate::gameplay::Team;
+        let mut b = reports();
+        b.observe(&event(&[subject(STATE, "a")])).unwrap();
+        for value in ["Red", "Blue", "Red"] {
+            b.observe(&event(&pair("a", value))).unwrap();
+        }
+        let roster = b.finish().unwrap();
+        let p = roster.state(STATE).unwrap();
+        assert_eq!(p.team(), None);
+        assert_eq!(p.reports_for(Team::Red), 2);
+        assert_eq!(p.reports_for(Team::Blue), 1);
+    }
+
+    #[test]
+    fn team_fields_never_cross_an_invocation_an_index_or_a_nonparticipant_row() {
+        let mut b = reports();
+        let mut rows = pair("a", "Red");
+        rows[1].field_name =
+            Some("Rounds[1].Reports[2].Interactions[0].ParticipantTeamName".into());
+        b.observe(&event(&rows)).unwrap();
+        let mut rows = pair("a", "Red");
+        let mut extra = rows[1].clone();
+        extra.handle = 13;
+        extra.field_name =
+            Some("Rounds[1].Reports[2].Interactions[3].ParticipantCharacterIcon".into());
+        rows.insert(1, extra);
+        b.observe(&event(&rows)).unwrap();
+        let rows = pair("a", "Red");
+        b.observe(&event(&[rows[0].clone(), rows[2].clone()]))
+            .unwrap();
+        b.observe(&event(&rows[1..])).unwrap();
+        let roster = b.finish().unwrap();
+        assert_eq!(roster.team_coverage.pairs, 0);
+        assert_eq!(roster.team_coverage.unpaired_fields, 6);
+    }
+
+    #[test]
+    fn team_projection_requires_a_measured_build_and_a_compatible_reporting_actor() {
+        for build in ["12.10", "12.11", "13.00", "unknown", "13.11-test"] {
+            let mut b = observed_teams(build);
+            b.observe(&event(&pair("a", "Blue"))).unwrap();
+            let coverage = b.finish().unwrap().team_coverage;
+            assert!(!coverage.supported);
+            assert_eq!(coverage.pairs, 0);
+        }
+        let mut b = observed_teams("11.06");
+        assert_eq!(
+            b.observe(&event(&pair("a", "Blue"))),
+            Err(RosterError::Team)
+        );
+        let mut b = reports();
+        reporter(&mut b, "dormant", "", 80);
+        reporter(
+            &mut b,
+            "open",
+            crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO,
+            88,
+        );
+        let mut rows = pair("a", "Blue");
+        for row in &mut rows {
+            row.channel_index = 88;
+        }
+        b.observe(&event(&rows)).unwrap();
+        reporter(&mut b, "dormant", "", 88);
+        reporter(&mut b, "open", "Unrelated", 90);
+        assert_eq!(b.finish(), Err(RosterError::Team));
+    }
+
+    #[test]
+    fn team_source_path_and_raw_values_must_agree() {
+        for mutation in 0..16 {
+            let mut b = reports();
+            let mut rows = pair("a", "Blue");
+            match mutation {
+                0 => rows[0].compatible_checksum = Some(1),
+                1 => {
+                    rows[1].field_name =
+                        Some("Rounds[01].Reports[2].Interactions[3].ParticipantTeamName".into())
+                }
+                2 => rows[2].compatible_checksum = None,
+                3 => rows[2].handle += 1,
+                4 => rows[2].raw_bits = None,
+                5 => rows[1].raw_bits.as_mut().unwrap()[13] |= 2,
+                6 => rows[0].raw_bits.as_mut().unwrap()[4] = b'c',
+                7 => rows[1].value = FieldValue::Str("Red".into()),
+                8 => rows[1].raw_bits.as_mut().unwrap()[4] ^= 2,
+                9 => rows[1].raw_bits.as_mut().unwrap()[10] = 2,
+                10 => rows[1].bit_count -= 1,
+                11 => rows = pair("a", "Green"),
+                12 => {
+                    for r in &mut rows {
+                        r.object_net_guid = Some(80);
+                    }
+                }
+                13 => {
+                    for r in &mut rows {
+                        r.object_net_guid = Some(81);
+                    }
+                }
+                14 => {
+                    for r in &mut rows {
+                        r.channel_index = 27;
+                    }
+                }
+                _ => {
+                    for r in &mut rows {
+                        r.actor_net_guid = 91;
+                    }
+                }
+            }
+            assert_eq!(
+                b.observe(&event(&rows)),
+                Err(RosterError::Team),
+                "mutation {mutation}"
+            );
+            assert_eq!(b.finish(), Err(RosterError::Team));
+        }
+    }
 }

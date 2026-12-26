@@ -10,10 +10,10 @@ use thiserror::Error;
 
 use super::{
     GameplayError, GameplayKind, Roster, RosterBuilder, RosterError, checked_payload, native_event,
-    records::same_source,
+    records::{parent, same_source},
 };
 use crate::sink::ArrayRoutePlan;
-use crate::{EventChunk, FieldRecord, ReplayEvent, ReplaySummary};
+use crate::{EventChunk, ReplayEvent, ReplaySummary};
 
 pub use ledger::{
     Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation,
@@ -115,6 +115,7 @@ impl MatchBuilder {
             if self.branch.is_some() {
                 return Err(MatchError::Incomplete);
             }
+            self.roster.observe(event)?;
             self.branch = Some(metadata.header.replay_version.branch.clone());
             return Ok(());
         }
@@ -230,27 +231,6 @@ impl MatchBuilder {
             unknown_events: self.unknown_events,
         })
     }
-}
-
-// Child rows precede their exact parent in the Reader. Keep each invocation
-// separate even when the next change touches different indices in one packet.
-fn parent<'a>(fields: &'a [FieldRecord], index: usize, name: &str) -> &'a [FieldRecord] {
-    let parent = &fields[index];
-    let count = fields[..index]
-        .iter()
-        .rev()
-        .take_while(|field| {
-            same_source(parent, field)
-                && field.group_path == parent.group_path
-                && field.time_ms == parent.time_ms
-                && field
-                    .field_name
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix(name))
-                    .is_some_and(|suffix| suffix.starts_with('['))
-        })
-        .count();
-    &fields[index - count..=index]
 }
 
 /// Read a complete match and its main-stream decode summary without an export.

@@ -1,12 +1,17 @@
 //! A whole-replay roster. Keep this distinct from packet-scoped body queries.
 
+mod teams;
+pub use teams::{TeamCoverage, TeamReport};
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use thiserror::Error;
 pub use vrf_decode::connection_status::Subject;
 
 use super::{IdentityError, spawned_character_observation};
-use crate::groups::BOMB_PLAYER_STATE;
+use crate::groups::{BOMB_COMBAT_REPORT, BOMB_PLAYER_STATE};
+use crate::sink::ArrayRoutePlan;
 use crate::{FieldRecord, ReplayEvent};
 
 /// One actor-level SpawnedCharacter write in packet order, including clears.
@@ -26,6 +31,9 @@ pub struct BodyWrite {
 pub struct Player {
     pub player_state_net_guid: u32,
     pub subject: Option<Subject>,
+    /// Main-stream evidence for this subject, including contradictory
+    /// observations. No report is inferred from an opponent or a score.
+    pub team_reports: Arc<[TeamReport]>,
     /// Every write, including duplicate values and disconnects.
     pub history: Vec<BodyWrite>,
     /// Distinct nonzero bodies in order of their last write.
@@ -58,6 +66,7 @@ pub enum BodyClaim<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Roster {
+    pub team_coverage: TeamCoverage,
     states: BTreeMap<u32, Player>,
     owners: BTreeMap<u32, Option<u32>>,
 }
@@ -116,17 +125,21 @@ pub enum RosterError {
     Character(#[from] IdentityError),
     #[error("PlayerState Subject has an invalid declaration or inconsistent raw and typed values")]
     Subject,
+    #[error("combat participant evidence has an invalid source, path or value")]
+    Team,
     #[error("one PlayerState declared conflicting account subjects")]
     Conflict,
     #[error("SpawnedCharacter writes are out of packet order")]
     Order,
 }
 
-/// Retains only subject and body writes. Use a fresh builder for each replay.
+/// Collects account, body and direct team evidence. Use a fresh builder for each replay.
 /// Call [`Self::observe`] on every notification and [`Self::finish`] only
 /// after the reader completes. A refused observation invalidates the builder.
 #[derive(Debug, Default)]
 pub struct RosterBuilder {
+    teams: teams::Builder,
+    fields: u64,
     states: BTreeMap<u32, Player>,
     error: Option<RosterError>,
 }
@@ -141,13 +154,34 @@ impl RosterBuilder {
         if let Some(error) = self.error {
             return Err(error);
         }
-        if let ReplayEvent::Records(records) = event {
-            for row in records.fields {
-                if let Err(error) = self.field(row) {
+        if let ReplayEvent::Metadata(metadata) = event {
+            self.teams.coverage.supported = ArrayRoutePlan::supports_combat_participants(
+                &metadata.header.replay_version.branch,
+            );
+        } else if let ReplayEvent::Records(records) = event {
+            if self.teams.coverage.supported {
+                for actor in records.actors {
+                    self.teams.actor(actor);
+                }
+            }
+            for (index, row) in records.fields.iter().enumerate() {
+                let result = if self.teams.coverage.supported
+                    && row.field_name.as_deref() == Some("Rounds")
+                    && row.group_path.as_ref() == BOMB_COMBAT_REPORT
+                {
+                    self.teams.parent(
+                        super::records::parent(records.fields, index, "Rounds"),
+                        self.fields + index as u64,
+                    )
+                } else {
+                    self.field(row)
+                };
+                if let Err(error) = result {
                     self.error = Some(error);
                     return Err(error);
                 }
             }
+            self.fields += records.fields.len() as u64;
         }
         Ok(())
     }
@@ -166,6 +200,7 @@ impl RosterBuilder {
         let player = self.states.entry(state).or_insert_with(|| Player {
             player_state_net_guid: state,
             subject: None,
+            team_reports: Arc::default(),
             history: Vec::new(),
             character_net_guids: Vec::new(),
         });
@@ -218,6 +253,7 @@ impl RosterBuilder {
             player.character_net_guids.reverse();
         }
         Ok(Roster {
+            team_coverage: self.teams.finish(&mut self.states)?,
             states: self.states,
             owners,
         })
@@ -232,10 +268,10 @@ fn read_subject(row: &FieldRecord) -> Result<Subject, RosterError> {
     {
         return Err(RosterError::Subject);
     }
-    let raw = row.raw_bits.as_deref().ok_or(RosterError::Subject)?;
-    let subject = Subject::from_fstring(raw, row.bit_count).map_err(|_| RosterError::Subject)?;
-    if row.value_str() != Some(subject.as_str()) {
-        return Err(RosterError::Subject);
-    }
-    Ok(subject)
+    read_account(row).ok_or(RosterError::Subject)
+}
+
+fn read_account(row: &FieldRecord) -> Option<Subject> {
+    let subject = Subject::from_fstring(row.raw_bits.as_deref()?, row.bit_count).ok()?;
+    (row.value_str() == Some(subject.as_str())).then_some(subject)
 }

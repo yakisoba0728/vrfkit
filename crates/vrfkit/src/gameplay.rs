@@ -23,7 +23,10 @@ pub use summary::{
     RoundWin, SiteSource, Spike, Team, read_path,
 };
 
-pub use roster::{BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject};
+pub use roster::{
+    BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject, TeamCoverage,
+    TeamReport,
+};
 
 pub use identity::{
     BodyIdentity, IdentityError, IdentityResolution, IdentityUnresolved, MainIdentityTimeline,

@@ -22,7 +22,7 @@ use crate::{
 mod tests;
 
 /// A decoded account subject identifier, redacted in `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Subject {
     value: [u8; 36],
 }

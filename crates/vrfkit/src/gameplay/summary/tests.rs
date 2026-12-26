@@ -3,7 +3,7 @@
 use super::*;
 use crate::gameplay::{ActorReference, PHASE_FIELD, PHASE_GROUP, records::KILL_DATA_GROUP};
 use crate::groups::BOMB_GAME_STATE;
-use crate::{ActorRecord, FieldValue};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 
 fn field(name: &str, time_ms: u32, value: FieldValue) -> FieldRecord {
     FieldRecord {
@@ -901,5 +901,17 @@ mod reward_ledger {
         b.observe(&[info(2)], &[delta(1, vec![named(1, "A")])], 0)
             .unwrap();
         assert_eq!(b.finish(&observed(1)), Err(MatchError::Rewards));
+    }
+}
+
+#[test]
+fn match_builder_forwards_branch_coverage_to_the_embedded_roster() {
+    let mut meta = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+    for (branch, supported) in [("12.10", false), ("13.11", true), ("china-13.11", true)] {
+        meta.header.replay_version.branch = format!("++Ares-Core+release-{branch}");
+        let mut builder = MatchBuilder::default();
+        builder.observe(&ReplayEvent::Metadata(&meta)).unwrap();
+        let roster = builder.roster.finish().unwrap();
+        assert_eq!(roster.team_coverage.supported, supported, "{branch}");
     }
 }

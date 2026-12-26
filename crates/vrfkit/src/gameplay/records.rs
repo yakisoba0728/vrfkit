@@ -95,7 +95,7 @@ pub struct RecordProvenance {
 }
 
 impl RecordProvenance {
-    fn of(field: &FieldRecord) -> Self {
+    pub(super) fn of(field: &FieldRecord) -> Self {
         Self {
             time_ms: field.time_ms,
             packet_id: field.packet_id,
@@ -117,6 +117,27 @@ struct Frame<'a> {
     seen: Option<HashSet<&'a str>>,
     /// The sink could not walk the whole invocation, so members are missing.
     incomplete: bool,
+}
+
+// Child rows precede their exact parent in the Reader. Keep each invocation
+// separate even when the next change touches different indices in one packet.
+pub(super) fn parent<'a>(fields: &'a [FieldRecord], index: usize, name: &str) -> &'a [FieldRecord] {
+    let parent = &fields[index];
+    let count = fields[..index]
+        .iter()
+        .rev()
+        .take_while(|field| {
+            same_source(parent, field)
+                && field.group_path == parent.group_path
+                && field.time_ms == parent.time_ms
+                && field
+                    .field_name
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(name))
+                    .is_some_and(|suffix| suffix.starts_with('['))
+        })
+        .count();
+    &fields[index - count..=index]
 }
 
 /// Whether two rows came from one packet, channel, actor and subobject.
@@ -239,7 +260,7 @@ fn array_events<T>(
 }
 
 /// `"[3].Member"` into `(3, "Member")`.
-fn split_index(rest: &str) -> Option<(usize, &str)> {
+pub(super) fn split_index(rest: &str) -> Option<(usize, &str)> {
     let inner = rest.strip_prefix('[')?;
     let (index, member) = inner.split_once("].")?;
     // Members are compared by spelling before grouping by index. Accept

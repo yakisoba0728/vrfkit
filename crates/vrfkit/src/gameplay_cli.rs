@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use crate::gameplay::{
     self, Death, DeathIdentity, DeathRound, KillMatch, KillObservation, MatchSummary, PlayedRound,
-    RewardEnd, RewardLedger, RewardLife, SiteSource,
+    RewardEnd, RewardLedger, RewardLife, SiteSource, Team,
 };
 use crate::json::{Object, Optional, ascii};
 use crate::{ReadError, ReplayError, ReplaySummary, ValidationVerdict};
@@ -28,6 +28,11 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         let ledger = &game.ledger;
         writeln!(out, "ReplayData blocks  {:?}", replay.block_verdict())?;
         writeln!(out, "Players            {}", game.roster.players().count())?;
+        writeln!(
+            out,
+            "Teams observed     {}",
+            game.roster.players().filter(|p| p.team().is_some()).count()
+        )?;
         writeln!(out, "Played rounds      {}", rounds.played.len())?;
         writeln!(out, "Unplayed awards    {}", rounds.awarded.len())?;
         writeln!(out, "Native deaths      {}", ledger.deaths.len())?;
@@ -64,6 +69,7 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
     let mut root = Object::begin(&mut out, 0);
     let ledger = &game.ledger;
     let counts = game.rounds.counts;
+    let teams = game.roster.team_coverage;
     let verdict = match replay.block_verdict() {
         ValidationVerdict::Passed => "passed",
         ValidationVerdict::ValidationFailed => "failed",
@@ -80,11 +86,15 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
                 .add("partial_rows", replay.partial_rows)
                 .add("decode_errors", replay.decode_error_count)
                 .add("unknown_events", game.unknown_events)
+                .add("team_reports_supported", teams.supported)
                 .add("kill_data_supported", ledger.kill_data_supported)
                 .add("kill_data_parents", ledger.kill_data_parents);
         })
         .object("counts", |o| {
             o.add("players", game.roster.players().count())
+                .add("team_pairs", teams.pairs)
+                .add("unmatched_team_pairs", teams.unmatched_pairs)
+                .add("unpaired_team_fields", teams.unpaired_fields)
                 .add("played", game.rounds.played.len())
                 .add("awarded", game.rounds.awarded.len())
                 .add("deaths", ledger.deaths.len())
@@ -115,6 +125,12 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
         .array("players", game.roster.players(), |out, level, player| {
             let mut o = Object::begin(out, level);
             o.add("actor_net_guid", player.player_state_net_guid)
+                .add(
+                    "team",
+                    Optional(player.team().map(|team| ascii(team.as_str()))),
+                )
+                .add("blue_reports", player.reports_for(Team::Blue))
+                .add("red_reports", player.reports_for(Team::Red))
                 .add("character_net_guid", Optional(player.character_net_guid()))
                 .array(
                     "character_net_guids",

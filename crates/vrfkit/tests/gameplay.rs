@@ -1488,6 +1488,9 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
         assert_eq!(json_u64(header, key), 1);
     }
     for key in [
+        "team_pairs",
+        "unmatched_team_pairs",
+        "unpaired_team_fields",
         "reward_windows",
         "reward_lives",
         "reward_actors",
@@ -1499,6 +1502,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     assert!(run.stdout.contains("\"rewards\": []"));
     assert!(run.stdout.contains("\"round_number\": 17"));
     assert!(run.stdout.contains("\"kill_data_supported\": false"));
+    assert!(run.stdout.contains("\"team_reports_supported\": false"));
     assert!(
         run.stdout
             .contains("\"round_status\": \"event_time_round_boundary\"")
@@ -1512,6 +1516,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     let text = vrfkit(&["gameplay", path_arg(&input)]);
     assert_eq!(text.code, Some(0));
     assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
+    assert_eq!(line_value(&text.stdout, "Teams observed"), "0");
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
     for data in [
         match_replay(12),
