@@ -15,8 +15,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 from export_scan import is_u32
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
@@ -270,8 +270,7 @@ def write(export, stage):
         "schema_version": 1, "replay_build": schema.build, "counts": counts,
         "rejection_reasons": reasons, "functions": functions, "components": leaves, "level_actors": levels,
         "child_actors": children, "machine_relations": relations,
-        "slot_evidence": slots, "calls_sha256": sha(path),
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
+        "slot_evidence": slots, **stream_hashes(stage, __file__, "calls"),
         "scope": "Selected unresolved ClassNetCache rows in fields.parquet. No deduplication or kill credit.",
     }
 

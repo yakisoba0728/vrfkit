@@ -17,8 +17,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_streams
+from domain_report import stream_hashes
 from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
@@ -232,16 +232,10 @@ def write(export, stage, with_effects):
         counts["releases"] += pickup["release"] is not None
         counts["landings"] += pickup["landing"] is not None
 
-    hashes = {}
-    for name, rows in (("windows", windows), ("zones", zones), ("pickups", pickups)):
-        dest = stage / f"{name}.ndjson"
-        with dest.open("w", encoding="utf-8", newline="\n") as file:
-            for record in rows:
-                write_line(file, record)
-        hashes[name + "_sha256"] = sha(dest)
+    write_streams(stage, windows=windows, zones=zones, pickups=pickups)
     return {"schema_version": 1, "replay_build": build, "counts": counts, "effects": effects,
-            "effect_receipt_sha256": effect_receipt, "rejection_reasons": reasons, **hashes,
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "effect_receipt_sha256": effect_receipt, "rejection_reasons": reasons,
+            **stream_hashes(stage, __file__, "windows", "zones", "pickups")}
 
 
 def extract(export: Path, out: Path, *, with_effects=False):

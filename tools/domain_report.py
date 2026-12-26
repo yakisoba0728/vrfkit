@@ -43,6 +43,16 @@ def source_files(script):
     return tuple(sorted(found))
 
 
+def stream_hashes(stage, script, *streams, **aliases):
+    """Preserve older flat receipts, using the same source digest for each alias."""
+    outputs = (f"{name}.ndjson" for name in streams)
+    hashes = report_hashes(stage, source_files(script), outputs=outputs)
+    sources = hashes["source_sha256"]
+    return {"source_sha256": sources,
+            **{f"{name}_sha256": hashes["output_sha256"][f"{name}.ndjson"] for name in streams},
+            **{f"{key}_sha256": sources[filename] for key, filename in aliases.items()}}
+
+
 def closed_counts(counts, names):
     """`counts` in the order of `names`, or ValueError for a counter the summary would never print."""
     if stray := sorted(set(counts) - set(names)):

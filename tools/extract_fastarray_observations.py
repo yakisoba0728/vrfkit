@@ -19,8 +19,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 from wire_bits import (VALUE_COLUMNS, Bits as _Bits, InputError, WireError, fastarray_header, field_pairs,
                        iter_selected, raw_hex, remember_checkpoint, same_coordinates, text_mask)
 
@@ -215,9 +215,8 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
                            for route, (group, name) in ROUTES.items()},
                 "counts": dict(counts), "rejection_reasons": dict(reasons),
-                "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
-                "extractor_sha256": sha(Path(__file__)), "observations_sha256": sha(output),
-                "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
+                **stream_hashes(stage, __file__, "observations", extractor=Path(__file__).name,
+                                wire_bits="wire_bits.py"),
                 "scope": "Numeric FastArray boundaries; no field names, gameplay meanings, casts, or player attribution."}
     return staged_output(export_dir, out_dir, ("manifest.json", *(f"{s}.parquet" for s in STREAMS)),
                          write, prefix=".fastarray-")

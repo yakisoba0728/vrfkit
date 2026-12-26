@@ -15,8 +15,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 from export_scan import is_u32
 from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
@@ -324,8 +324,7 @@ def write(export, stage):
         "counts": dict(counts), "tags": tags, "timed_button_code_state": buttons,
         "associations": associations, "slot_observations": slots,
         "rejection_reasons": reasons, "association_errors": state_errors,
-        "actions_sha256": sha(out), "release_batches_sha256": sha(batches), "release_counts": dict(releases),
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in source_files(__file__)},
+        "release_counts": dict(releases), **stream_hashes(stage, __file__, "actions", "release_batches"),
         "scope": "Main-stream captures and preceding state observations. No completed-action counts.",
     }
 

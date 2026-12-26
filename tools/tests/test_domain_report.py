@@ -1,4 +1,5 @@
 import ast
+from hashlib import sha256
 import io
 import json
 import sys
@@ -9,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 import support  # Adds tools/ to sys.path when running this module alone.
+import atomic_io
 import domain_report
 from domain_report import Report, closed_counts, source_files
 
@@ -60,6 +62,43 @@ class SourceFileTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_flat_hashes_bind_explicit_outputs_and_aliases_to_the_source_closure(self):
+        with TemporaryDirectory() as folder:
+            stage = Path(folder)
+            atomic_io.write_streams(stage, empty=(), samples=iter([{"count": 1}]), ignored=[1])
+            script = domain_report.__file__
+            actual = domain_report.stream_hashes(stage, script, "samples", "empty", extractor="domain_report.py")
+            expected = {name: sha256((TOOLS / name).read_bytes()).hexdigest() for name in source_files(script)}
+            self.assertEqual(actual, {
+                "source_sha256": expected, "extractor_sha256": expected["domain_report.py"],
+                "empty_sha256": sha256(b"").hexdigest(), "samples_sha256": sha256(b'{"count":1}\n').hexdigest(),
+            })
+            with self.assertRaises(KeyError):
+                domain_report.stream_hashes(stage, script, unrelated="extract_armor.py")
+            with self.assertRaises(FileNotFoundError):
+                domain_report.stream_hashes(stage, script, "missing")
+
+    def test_an_interrupted_collection_cannot_leave_a_report_or_open_streams(self):
+        with TemporaryDirectory() as folder:
+            dest = Path(folder) / "out"
+            handles = []
+
+            def broken():
+                yield {"count": 2}
+                raise OSError("upstream")
+
+            def capture(handle, row):
+                handles.append(handle)
+
+            def write(stage):
+                atomic_io.write_streams(stage, a=[1], b=broken(), c=[3])
+
+            with mock.patch.object(atomic_io, "write_line", capture), self.assertRaisesRegex(OSError, "upstream"):
+                atomic_io.staged_output(Path(folder) / "export", dest, (), write, prefix=".test-")
+            self.assertEqual(len(handles), 2)
+            self.assertTrue(all(handle.closed for handle in handles))
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
     def test_a_counter_no_summary_would_print_is_an_error(self):
         self.assertEqual(list(closed_counts(Counter(b=2, a=1), ("a", "b", "idle")).items()),
                          [("a", 1), ("b", 2), ("idle", 0)])

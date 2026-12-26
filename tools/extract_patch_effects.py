@@ -19,7 +19,8 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+                       staged_output, write_line)
 from domain_report import source_files
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
@@ -238,7 +239,7 @@ def write(export, stage):
         "artifacts_sha256": {name: sha(stage / name) for name in (
             "effects/receipt.json", "ground/receipt.json", "patches.ndjson",
             "observations.ndjson", "rejections.ndjson")},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
+        "tools_sha256": source_hashes(source_files(__file__)),
         "scope": ("Main-stream causer references with preceding cell and actor state. "
                   f"Last movement at or before the packet, age 0 to {patches.AGE_MS} ms. "
                   "XY containment only. No inferred hits, damage totals or player credit."),

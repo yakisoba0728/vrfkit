@@ -12,12 +12,12 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
 import json
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+                       staged_output, write_streams)
 from domain_report import source_files
 from effect_links import witness
 import extract_gameplay_effects as effects
@@ -354,18 +354,16 @@ def write(export, stage, *, with_effects=False):
         effect_counts = dict.fromkeys(("histories", "holds_with_observations", "holds_with_multiple",
                                        "same_end", "histories_without_start"), 0)
         holds = _interaction_effects(holds, stage / "effects", effect_counts)
-    for name, records in (("users", users), ("holds", holds), ("rejections", rejections)):
-        dest = stage / f"{name}.ndjson"
-        with dest.open("w", encoding="utf-8", newline="\n") as out:
-            for record in records:
-                write_line(out, record)
-        hashes[dest.name] = sha(dest)
+    reports = dict(users=users, holds=holds, rejections=rejections)
+    write_streams(stage, **reports)
+    for name in reports:
+        hashes[f"{name}.ndjson"] = sha(stage / f"{name}.ndjson")
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "effect_counts": effect_counts,
         "rejection_reasons": dict(reasons), "input_association_errors": dict(association_errors),
         "artifacts_sha256": hashes,
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in source_files(__file__)},
+        "source_sha256": source_hashes(source_files(__file__)),
         "scope": "Main-stream holds. Same-time inputs and point writes do not establish credit.",
     }
 

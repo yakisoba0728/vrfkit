@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
+from atomic_io import sha256_file
 import extract_fastarray_observations as fast
 from wire_fixtures import packed
 
@@ -431,8 +432,8 @@ class FastArrayTests(TempDirTestCase):
         self.assertEqual(receipt["counts"]["structural_exact"], 1)
         self.assertEqual(receipt["counts"]["rejected"], 0)
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
-        self.assertEqual(receipt["observations_sha256"], fast.sha(out / "observations.ndjson"))
-        self.assertEqual(receipt["wire_bits_sha256"], fast.sha(Path(fast.__file__).with_name("wire_bits.py")))
+        self.assertEqual(receipt["observations_sha256"], sha256_file(out / "observations.ndjson"))
+        self.assertEqual(receipt["wire_bits_sha256"], sha256_file(Path(fast.__file__).with_name("wire_bits.py")))
         record = json.loads((out / "observations.ndjson").read_text(encoding="utf-8"))
         self.assertEqual(record["physical_row_ordinal"], 1)
         self.assertEqual((record["route"], record["population"]), ("cnc_h1", "fields"))

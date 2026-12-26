@@ -15,7 +15,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+                       staged_output, write_line, write_streams)
 from domain_report import source_files
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
@@ -243,13 +244,9 @@ def write(export, stage):
                   invalid_state_writes=sum(evidence.invalid.values()))
     counts["rejected"] = (upstream["counts"]["rejected"] + clicks["recovery"]["rejected"]
                           + counts["invalid_state_writes"])
-    artifacts = ["effects/receipt.json", "state.ndjson"]
-    for name, data in (("contexts", groups), ("casts", index.casts), ("map_points", index.points),
-                       ("map_windows", clicks["recovery"]["windows"])):
-        artifacts.append(name + ".ndjson")
-        with (stage / artifacts[-1]).open("w", encoding="utf-8", newline="\n") as out:
-            for record in data:
-                write_line(out, record)
+    reports = dict(contexts=groups, casts=index.casts, map_points=index.points, map_windows=clicks["recovery"]["windows"])
+    write_streams(stage, **reports)
+    artifacts = ["effects/receipt.json", "state.ndjson", *(f"{name}.ndjson" for name in reports)]
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "word_checks": word_summary(groups),
@@ -257,7 +254,7 @@ def write(export, stage):
         "point_statuses": Counter(p["status"] for p in index.points),
         "statistics_counts": result["counts"], "state_rejections": dict(evidence.invalid),
         "artifacts_sha256": {name: sha(stage / name) for name in artifacts},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
+        "tools_sha256": source_hashes(source_files(__file__)),
         "scope": (f"Same source and round, unique quantized effect location within {SPAWN_MS} ms of spawn, "
                   f"preceding item owner and slot. Map points require exact XY and Z + 65 within {CLICK_MS} ms. "
                   "Order counts observed casts only. The context word never selects the match."),

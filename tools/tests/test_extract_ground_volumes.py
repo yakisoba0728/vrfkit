@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, malformed_manifests, read_parquet, replace_column_value, run_cli
+from atomic_io import sha256_file
 import extract_ground_volumes as gv
 from check_checksum_types import chain_checksum
 from wire_fixtures import BitWriter, write_checkpoint_declarations
@@ -670,9 +671,9 @@ class CliTests(TempDirTestCase):
         self.assertEqual((counts["rows_unresolved_cnc_payload"], counts["rows_rep_layout_tail"],
                           counts["rows_bare_patch_volume"], counts["rows_declared_class"]), (1, 0, 1, 0))
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
-        self.assertEqual(receipt["items_sha256"], gv.sha(out / "items.ndjson"))
+        self.assertEqual(receipt["items_sha256"], sha256_file(out / "items.ndjson"))
         self.assertEqual(gv.checkpoint_groups.__module__, "wire_bits")
-        self.assertEqual(receipt["wire_bits_sha256"], gv.sha(Path(gv.__file__).with_name("wire_bits.py")))
+        self.assertEqual(receipt["wire_bits_sha256"], sha256_file(Path(gv.__file__).with_name("wire_bits.py")))
         self.assertEqual(receipt["declarations"]["cnc_declared_slots"], 2)
         item = json.loads((out / "items.ndjson").read_text(encoding="utf-8"))
         self.assertEqual(item["physical_row_ordinal"], 1)

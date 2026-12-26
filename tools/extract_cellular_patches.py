@@ -9,7 +9,8 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import (load_manifest, report_hashes, run_report_cli, sha256_file as sha,
+                       staged_output, write_line)
 from domain_report import source_files
 from cellular_activity import Activity
 import cellular_footsteps as steps
@@ -144,8 +145,7 @@ def write(export, stage):
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "node_states": dict(states), "rejection_reasons": dict(errors), "effect_rejection_reasons": nested,
         "effect_receipt_sha256": source,
-        "output_sha256": {k + ".ndjson": sha(stage / (k + ".ndjson")) for k in OUTPUTS},
-        "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
+        **report_hashes(stage, SOURCES),
         "scope": ("Explicit main-stream patch references. A pulse may correspond to multiple footsteps. "
                   "A prior effect write and nearby grid nodes alone do not establish active slow or player credit."),
     }

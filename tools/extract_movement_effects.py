@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
@@ -177,8 +177,7 @@ def write(export, stage):
                 kinds[obs["event"]["kind"]] += 1
                 emitters[obs["event"]["emitter_kind"]] += 1
     return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "kinds": kinds,
-            "emitters": emitters, "rejection_reasons": reasons, "effects_sha256": sha(out),
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "emitters": emitters, "rejection_reasons": reasons, **stream_hashes(stage, __file__, "effects")}
 
 
 def extract(export: Path, out: Path):

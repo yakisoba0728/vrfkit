@@ -622,16 +622,28 @@ def ndjson_files(stage: Path, names):
         ) for name in names}
 
 
-def report_hashes(stage: Path, sources) -> dict:
+def write_streams(stage: Path, **streams) -> None:
+    """Write one complete NDJSON stream per named collection."""
+    with ndjson_files(stage, streams) as files:
+        for name, rows in streams.items():
+            for row in rows:
+                write_line(files[name], row)
+
+
+def source_hashes(sources) -> dict:
+    return {name: sha256_file(Path(__file__).with_name(name)) for name in sources}
+
+
+def report_hashes(stage: Path, sources, *, outputs=None) -> dict:
     """Hash this report's closed streams and the declared Python sources.
 
     Nested reports have their own receipts and are hashed separately by
     their caller.
     """
-    return {
-        "output_sha256": {p.name: sha256_file(p) for p in stage.iterdir() if p.match("*.ndjson")},
-        "source_sha256": {name: sha256_file(Path(__file__).with_name(name)) for name in sources},
-    }
+    if outputs is None:
+        outputs = (p.name for p in stage.iterdir() if p.match("*.ndjson"))
+    return {"output_sha256": {name: sha256_file(stage / name) for name in outputs},
+            "source_sha256": source_hashes(sources)}
 
 
 def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,

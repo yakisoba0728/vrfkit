@@ -11,8 +11,8 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 from export_scan import is_u32
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
@@ -334,14 +334,10 @@ def _write(export, stage, pending):
         "schema_version": 1, "replay_build": build, "counts": dict(counts), "routes": routes,
         "attribute_bindings": bindings,
         "rejection_reasons": dict(reasons),
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
-        "extractor_sha256": sha(Path(__file__)),
-        "decoder_sha256": sha(Path(__file__).with_name("gameplay_effects.py")),
-        "schema_reader_sha256": sha(Path(__file__).with_name("replication_schema.py")),
-        "checksum_reader_sha256": sha(Path(__file__).with_name("check_checksum_types.py")),
-        "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
-        "windows_sha256": sha(stage / "windows.ndjson"),
-        "histories_sha256": sha(stage / "histories.ndjson"),
+        **stream_hashes(stage, __file__, "windows", "histories", extractor=Path(__file__).name,
+                        wire_bits="wire_bits.py",
+                        decoder="gameplay_effects.py", schema_reader="replication_schema.py",
+                        checksum_reader="check_checksum_types.py"),
         "scope": ("FastArray observations and main-stream item histories. Only an explicit deletion "
                   "closes an observed item. No cast counts, player credit or inferred expiry."),
     }

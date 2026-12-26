@@ -12,8 +12,8 @@ from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
@@ -175,8 +175,7 @@ def write(export, stage):
                     counts["observed_compatibilities"] += item["added_compatibility"] is not None
                     counts["unreported_compatibilities"] += item["added_compatibility"] is None
     return {"schema_version": 1, "replay_build": build, "populations": totals,
-            "rejection_reasons": reasons, "modifiers_sha256": sha(out),
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "rejection_reasons": reasons, **stream_hashes(stage, __file__, "modifiers")}
 
 
 def extract(export: Path, out: Path):
