@@ -297,10 +297,7 @@ def _outputs(args):
         if out is None:
             continue
         target = require_regular_output(out)
-        protected = inputs + targets
-        refuse_input_path(target, protected)
-        if any(path.resolve() in target.parents for path in protected):
-            raise ValueError(f"output lies under a reserved file: {out}")
+        refuse_input_path(target, inputs + targets)
         if any(target in path.parents for path in targets):
             raise ValueError("one output cannot contain the other")
         targets.append(target)

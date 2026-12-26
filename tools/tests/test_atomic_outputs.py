@@ -976,6 +976,27 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertIn("FAILED: bad row", err)
         self.assertFalse(out.exists())
 
+    def test_derived_views_cannot_create_or_nest_under_absent_export_tables(self):
+        for name in ("checkpoint_fields.parquet", "checkpoint_guid_entries.parquet", "manifest.json"):
+            for nested in (False, True):
+                for kind in ("json", "parquet"):
+                    with self.subTest(name=name, nested=nested, kind=kind):
+                        export = self.tmp()
+                        reserved = export / name
+                        target = reserved / "derived" if nested else reserved
+                        build = mock.Mock(return_value={} if kind == "json" else ([], {}, []))
+
+                        def cli(argv):
+                            if kind == "json":
+                                return atomic_io.run_json_cli("", build, lambda d, o: [], argv)
+                            return atomic_io.parquet_cli("", build, pa_schema(), "rows", argv, source=Path(__file__))
+
+                        code, _, error = run_cli(cli, "--export", export, "--out", target)
+                        self.assertEqual(code, 1)
+                        self.assertIn("FAILED", error)
+                        self.assertFalse(reserved.exists())
+                        build.assert_not_called()
+
     def test_shared_clis_refuse_mixed_case_export_inputs(self):
         export = self.tmp()
         for name in ("Fields.PARQUET", "actors.Parquet", "MANIFEST.JSON"):

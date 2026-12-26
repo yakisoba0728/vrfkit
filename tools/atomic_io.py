@@ -113,14 +113,15 @@ def export_inputs(export: Path) -> list[Path]:
 
 
 def protected_tables(export: Path):
-    """Reserve the manifest and every existing table, including derived tables."""
-    yield export / "manifest.json"
+    """Reserve every export input, including absent checkpoints, plus existing derived tables."""
+    inputs = export_inputs(export)
+    yield from inputs
     # glob() silently omits tables on listing errors, disabling alias checks.
     if not is_dir(export):
         return
     for path in export.iterdir():
         name = path.name.lower()
-        if name.endswith(".parquet") or (name == "manifest.json" and name != path.name):
+        if path not in inputs and (name.endswith(".parquet") or name == "manifest.json"):
             yield path
 
 
@@ -224,10 +225,12 @@ def _same_entry(left: Path, right: Path) -> bool:
 
 
 def refuse_input_path(out: Path, protected) -> None:
-    """Protect input and implementation files, including case-only aliases."""
+    """Protect input files, including case aliases and absent files that could become directories."""
     target = _resolve(out)
+    parents = set(target.parents)
     if ((target.suffix.lower() == ".py" and _same_entry(target.parent, _resolve(Path(__file__)).parent)
-         and is_file(target)) or any(_same_entry(target, path) for path in map(_resolve, protected))):
+         and is_file(target)) or any(path in parents or _same_entry(target, path)
+                                    for path in map(_resolve, protected))):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 

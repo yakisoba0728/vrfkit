@@ -19,8 +19,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import (JsonRows, atomic_write_json, console, export_inputs, protected_tables,
-                       refuse_input_path)
+from atomic_io import JsonRows, atomic_write_json, console, protected_tables, refuse_input_path
 from export_scan import is_u32
 from wire_bits import (column_records, movement_key, read_parquet, require_projection, rows_at,
                        selected_batches, text_mask)
@@ -182,9 +181,7 @@ def main(argv=None):
     parser.add_argument("--effects", action="store_true")
     args = parser.parse_args(argv)
     try:
-        # export_inputs covers tables this export lacks; protected_tables the derived ones.
-        refuse_input_path(args.out, [Path(__file__), *export_inputs(args.export),
-                                     *protected_tables(args.export)])
+        refuse_input_path(args.out, [Path(__file__), *protected_tables(args.export)])
         result = _build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects, stream=True)
         atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:

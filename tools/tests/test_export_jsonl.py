@@ -325,6 +325,15 @@ class ExportJsonlTests(TempDirTestCase):
             self.assertEqual(error.exception.code, 2)
         self.assertFalse(output.exists())
 
+    def test_absent_export_tables_cannot_be_created_as_jsonl_or_directories(self):
+        for nested in (True, False):
+            with self.subTest(nested=nested):
+                _, export, _ = self.fixture()
+                reserved = export / "checkpoint_fields.parquet"
+                with self.assertRaisesRegex(ValueError, "protected input"):
+                    export_jsonl.export_jsonl(export, reserved / "data" if nested else reserved)
+                self.assertFalse(reserved.exists())
+
     def test_export_tables_manifest_and_original_replay_paths_are_protected(self):
         root, export, output = self.fixture()
         other_table = export / "movement.parquet"

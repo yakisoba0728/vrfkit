@@ -285,6 +285,15 @@ class ReconnectedCarrierTests(TempDirTestCase):
                     self.assertEqual(source.read_bytes(), before)
                     build.assert_not_called()
 
+    def test_an_optional_input_cannot_be_created_as_a_directory(self):
+        root = self.export()
+        missing = root / "checkpoint_fields.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", missing / "derived.parquet",
+                               prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED", err)
+        self.assertFalse(missing.exists())
+
     def test_existing_analysis_and_hard_link_outputs_can_be_replaced(self):
         for hard_link in (False, True):
             with self.subTest(hard_link=hard_link):
