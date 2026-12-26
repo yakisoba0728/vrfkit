@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from export_scan import character_asset as _asset
 from wire_bits import WireError
 
 
@@ -25,10 +26,6 @@ class Binding:
     command: Command
     actor: str
     builds: frozenset[str]
-
-
-def _asset(asset):
-    return "/Game/Characters/" + asset + "." + asset.rsplit("/", 1)[1] + "_C"
 
 
 def _bind(command, actor, builds):

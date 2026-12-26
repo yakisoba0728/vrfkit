@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from damage_calls import check_column
 from effect_links import actor_ref, witness
+from export_scan import character_asset
 from health_calls import HEAL, DECAY
 from hold_interactions import SPAWN, TIME, transform_time
 from inventory_slots import BUILDS
@@ -20,11 +21,11 @@ BODY = ("PlayerState", SPAWN)
 
 
 def _path(agent, asset):
-    return f"/Game/Characters/{agent}/S0/Ability_{asset}.{asset.rsplit('/', 1)[-1]}_C"
+    return character_asset(f"{agent}/S0/Ability_{asset}")
 
 
 def _hero(agent):
-    return f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C"
+    return character_asset(f"{agent}/{agent}_PC")
 
 
 def _profiles():

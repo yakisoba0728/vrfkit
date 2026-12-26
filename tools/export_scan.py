@@ -299,6 +299,11 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
         yield path, fields
 
 
+def character_asset(package: str) -> str:
+    """Expand an exact character package whose class repeats its case-sensitive leaf."""
+    return f"/Game/Characters/{package}.{package.rsplit('/', 1)[-1]}_C"
+
+
 def is_u32(value) -> bool:
     """An unsigned 32-bit integer. Booleans and floats can compare equal."""
     return type(value) is int and 0 <= value < 1 << 32

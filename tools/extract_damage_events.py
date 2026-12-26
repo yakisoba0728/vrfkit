@@ -39,7 +39,7 @@ import pyarrow.compute as pc
 from damage_calls import CNC, read_value
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
-from export_scan import is_u32
+from export_scan import character_asset, is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (VALUE_COLUMNS, InputError, actor_class_names, character_deaths, check_typed_column,
                        finite_vector_text, iter_selected, load_net_guids, require_field_keys,
@@ -81,34 +81,20 @@ GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_s
 #: not list. Chosen from the class names, not the wire: every class here was
 #: seen as `EquippableUsed` or `DamageCauser` in a 13.01-13.11 export.
 ABILITY_NAMES = {
-    "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C":
-        "Guided Salvo",
-    "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion.GameObject_Cashew_E_Explosion_C":
-        "Guided Salvo",
-    "/Game/Characters/Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade."
-    "GameObject_Cashew_Q_ShellShockGrenade_C": "Special Delivery",
-    "/Game/Characters/Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike.Ability_Cashew_X_Airstrike_C":
-        "Armageddon",
-    "/Game/Characters/Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production."
-    "Gun_Sprinter_X_HeavyLightningGun_Production_C": "Overdrive",
-    "/Game/Characters/Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex."
-    "Ability_Grenadier_Q_BasicSemtex_C": "FRAG/ment",
-    "/Game/Characters/Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production."
-    "Ability_Wushu_X_Dagger_Production_C": "Blade Storm",
-    "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C":
-        "Paint Shells",
-    "/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary."
-    "Projectile_Clay_4_Projectile_Secondary_C": "Paint Shells",
-    "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C":
-        "Showstopper",
-    "/Game/Characters/Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti.Ability_Hunter_X_LaserMulti_C":
-        "Hunter's Fury",
-    "/Game/Characters/Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion."
-    "GameObject_Hunter_4_ExplosiveBolt_Explosion_C": "Shock Bolt",
-    "/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
-    "Ability_Phoenix_4_Molotov_Production_C": "Hot Hands",
-    "/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
-    "Ability_Aggrobot_C_ExplodeyPatch_C": "Mosh Pit",
+    character_asset("Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike"): "Guided Salvo",
+    character_asset("Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion"): "Guided Salvo",
+    character_asset("Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade"): "Special Delivery",
+    character_asset("Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike"): "Armageddon",
+    character_asset("Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production"): "Overdrive",
+    character_asset("Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex"): "FRAG/ment",
+    character_asset("Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production"): "Blade Storm",
+    character_asset("Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade"): "Paint Shells",
+    character_asset("Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary"): "Paint Shells",
+    character_asset("Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher"): "Showstopper",
+    character_asset("Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti"): "Hunter's Fury",
+    character_asset("Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion"): "Shock Bolt",
+    character_asset("Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production"): "Hot Hands",
+    character_asset("AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch"): "Mosh Pit",
 }
 #: A `DamageCauser` class standing in for a missing `EquippableUsed` is an
 #: agent ability object; a pawn, controller or kill volume is not a weapon.

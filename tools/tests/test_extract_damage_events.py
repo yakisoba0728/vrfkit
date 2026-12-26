@@ -320,6 +320,17 @@ class AppendedColumnsTests(DamageFixture):
         self.assertEqual(set(damage.ABILITY_NAMES) & set(EQUIPPABLE_BY_PATH), set())
         self.assertTrue(all(damage.ABILITY_CAUSER_MARK in path for path in damage.ABILITY_NAMES))
 
+    def test_ability_classes_keep_unusual_spelling_and_package_subdirectories(self):
+        self.assertEqual(len(damage.ABILITY_NAMES), 14)
+        for path, name in (
+            ("/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
+             "Ability_Aggrobot_C_ExplodeyPatch_C", "Mosh Pit"),
+            ("/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
+             "Ability_Phoenix_4_Molotov_Production_C", "Hot Hands"),
+        ):
+            self.assertEqual(damage.ABILITY_NAMES[path], name)
+            self.assertNotIn(path.lower(), damage.ABILITY_NAMES)
+
     def test_an_untyped_damage_causer_is_counted_not_silently_ignored(self):
         rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
         rows += [(100, WALL, f"{POINT}.DamageCauser", None, None, None, None)]
