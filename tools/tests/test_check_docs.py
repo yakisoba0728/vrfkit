@@ -931,7 +931,7 @@ class MeasuredCountTests(unittest.TestCase):
 
     def test_live_correction_count_is_pinned(self):
         # Pinned on purpose: a verified typing change must change it visibly.
-        self.assertEqual(guard.measured_counts()["corrections"], 346)
+        self.assertEqual(guard.measured_counts()["corrections"], 347)
 
     def test_decimal_and_malformed_comma_are_not_suffix_matched(self):
         for text, live in (("12.5 corrections", 5), ("1,,2 corrections", 2), ("-12 corrections", 12)):
