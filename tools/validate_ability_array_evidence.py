@@ -22,7 +22,9 @@ import pyarrow.compute as pc
 from atomic_io import console, load_manifest
 from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
-from wire_bits import iter_selected, text_mask
+from wire_bits import (VALUE_COLUMNS, array_window, iter_selected, require_field_keys,
+                       require_text_columns, require_u32_keys, same_number, text_mask,
+                       valid_window, vector_text)
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
 PATH = ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache",
@@ -68,9 +70,13 @@ CANONICAL = {(route == PATH, name): handle for route, members in ROUTES.items()
              for handle, (name, _, _) in members.items()}
 
 
+class _MemberBits(Bits):
+    REQUIRE_MINIMAL = True
+
+
 def member_value(handle: int, data: bytes, width: int, path_point: bool):
     """`(column, value)` of one member window, read independently."""
-    bits = Bits(data, width)
+    bits = _MemberBits(data, width)
     if path_point:
         result = ("value_f64", bits.ieee(32)) if handle == 1 else ("value_str", tuple(bits.ieee(64) for _ in range(3)))
     elif handle in (3, 4):
@@ -96,54 +102,22 @@ def member_value(handle: int, data: bytes, width: int, path_point: bool):
 
 
 def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
-    bits = Bits(row["raw_bits"], row["bit_count"])
-    capacity = bits.int_packed()
-    if capacity > 4096:
-        raise ValueError(f"array capacity {capacity} exceeds decoder limit")
-    observations = Counter()
-    children = {}
+    raw, count = row["raw_bits"], row["bit_count"]
+    if not valid_window(raw, count):
+        raise ValueError("invalid raw_bits or bit_count")
+    (_, seen, leaves), trailer = array_window(raw, count, spec, canonical=True)
     path_point = row["field_name"].startswith("MulticastSetPath.")
-    seen = 0
-    while True:
-        encoded_index = bits.int_packed()
-        if encoded_index == 0:
-            break
-        if encoded_index - 1 >= capacity:
-            raise ValueError(f"array index {encoded_index - 1} >= capacity {capacity}")
-        seen += 1
-        if seen > 4096:
-            raise ValueError("too many array elements")
-        fields = 0
-        while True:
-            encoded_handle = bits.int_packed()
-            if encoded_handle == 0:
-                break
-            handle = encoded_handle - 1
-            width = bits.int_packed()
-            if handle not in spec:
-                raise ValueError(f"unknown member handle {handle}")
-            name, allowed, _checksum = spec[handle]
-            if width not in allowed:
-                raise ValueError(f"{name} width {width}, expected {allowed}")
-            if width > bits.remaining():
-                raise ValueError(f"{name} extends past parent")
-            raw = bits.bits(width).to_bytes((width + 7) // 8, "little")
-            child_name = f"{row['field_name']}[{encoded_index - 1}].{name}"
-            if child_name in children:
-                raise ValueError(f"duplicate child {child_name}")
-            column, value = member_value(CANONICAL[path_point, name], raw, width, path_point)
-            children[child_name] = (handle, width, raw, column, value)
-            observations[(handle, width)] += 1
-            fields += 1
-            if fields > 128:
-                raise ValueError("too many member fields")
-    # An ActiveBlinds delta may update some members, or none plus one zero
-    # trailer byte; a path point needs all three members and no trailer.
-    if not path_point and seen == 0 and bits.remaining() == 8:
-        if bits.int_packed() != 0:
-            raise ValueError("nonzero empty-array trailer")
-    if bits.remaining():
-        raise ValueError(f"{bits.remaining()} unconsumed bits")
+    if trailer and (path_point or seen):
+        raise ValueError("only an empty ActiveBlinds delta admits a zero trailer")
+    observations, children = Counter(), {}
+    for index, handle, width, data in leaves:
+        name, allowed, _ = spec[handle]
+        if width not in allowed:
+            raise ValueError(f"{name} width {width}, expected {allowed}")
+        child_name = f"{row['field_name']}[{index}].{name}"
+        column, value = member_value(CANONICAL[path_point, name], data, width, path_point)
+        children[child_name] = (handle, width, data, column, value)
+        observations[(handle, width)] += 1
     if path_point and len(children) != seen * 3:
         raise ValueError(f"{len(children)} members for {seen} elements")
     return seen, observations, children
@@ -192,31 +166,36 @@ def declared_specs(export: Path) -> tuple[dict, dict]:
 def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
     if len(expected) != len(emitted):
         raise ValueError(f"{parent['field_name']}: {len(emitted)} emitted children, expected {len(expected)}")
+    if any(parent.get(key) is not None for key in VALUE_COLUMNS):
+        raise ValueError("unexpected typed value on raw array parent")
+    require_field_keys(0, parent)
+    require_u32_keys(0, parent, "array parent", "channel_index", "handle")
     scope = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
     path_point = parent["field_name"].startswith("MulticastSetPath.")
     for (name, (handle, width, raw, column, value)), child in zip(expected.items(), emitted):
         if child["field_name"] != name:
             raise ValueError(f"child path {child['field_name']} != {name}")
-        if any(child[key] != parent[key] for key in scope):
+        if any(child[key] != parent[key] or type(child[key]) is not type(parent[key]) for key in scope):
             raise ValueError(f"{name}: child context differs from parent")
-        if child["handle"] != (parent["handle"] if path_point else handle):
+        if type(child["handle"]) is not int or child["handle"] != (parent["handle"] if path_point else handle):
             raise ValueError(f"{name}: wrong exported handle {child['handle']}")
         if child["compatible_checksum"] is not None:
             raise ValueError(f"{name}: nested child has a top-level checksum")
-        if child["bit_count"] != width or child["raw_bits"] != raw:
+        if not valid_window(child["raw_bits"], child["bit_count"], width) or child["raw_bits"] != raw:
             raise ValueError(f"{name}: child raw window differs from parent")
         if value is None or child[column] is None:
             raise ValueError(f"{name}: null typed value")
         if column == "value_str" and isinstance(value, tuple):
             text = child[column]
-            if not (text.startswith("(") and text.endswith(")")):
+            actual = vector_text(text)
+            if actual is None:
                 raise ValueError(f"{name}: malformed vector {text!r}")
-            actual = tuple(float(part) for part in text[1:-1].split(","))
-            if actual != value:
+            if not all(map(same_number, actual, value)):
                 raise ValueError(f"{name}: vector {actual} != {value}")
-        elif child[column] != value:
+        elif (type(child[column]) is not type(value) or child[column] != value
+              or isinstance(value, float) and not same_number(child[column], value)):
             raise ValueError(f"{name}: value {child[column]!r} != {value!r}")
-        if any(child[key] is not None for key in ("value_i64", "value_f64", "value_bool", "value_str") if key != column):
+        if any(child[key] is not None for key in VALUE_COLUMNS if key != column):
             raise ValueError(f"{name}: multiple typed columns")
 
 
@@ -225,7 +204,7 @@ def relevant_rows(export: Path, compare_typed: bool):
     if compare_typed:
         columns += [
             "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "handle", "value_i64", "value_f64", "value_bool", "value_str",
+            "handle", *VALUE_COLUMNS,
         ]
     parents = [key[1] for key in ROUTES]
     parent_names = pa.array(parents)
@@ -238,6 +217,7 @@ def relevant_rows(export: Path, compare_typed: bool):
         return mask
 
     def select(batch):
+        require_text_columns(batch.schema, "field_name", "group_path")
         return text_mask(batch, "field_name", selected_names)
 
     for _, row in iter_selected(export / "fields.parquet", columns, select):
@@ -253,6 +233,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
     typed = Counter({key[1]: 0 for key in ROUTES})
     pending = {key[1]: [] for key in ROUTES}
     specs, problems = declared_specs(export)
+    routes = {key[:2]: key for key in ROUTES}
     seen = set()
     for row in relevant_rows(export, compare_typed):
         if compare_typed:
@@ -264,10 +245,16 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
             if child_route:
                 pending[child_route].append(row)
                 continue
-        key = (row["group_path"], row["field_name"], row["compatible_checksum"])
-        if key not in ROUTES:
+        key = routes.get((row["group_path"], row["field_name"]))
+        if key is None:
             continue
         seen.add(key)
+        checksum = row["compatible_checksum"]
+        if type(checksum) is not int or checksum != key[2]:
+            failed = True
+            console(f"{export}: {key[1]} invalid compatible_checksum")
+            pending[key[1]].clear()
+            continue
         if key not in specs:
             pending[key[1]].clear()
             continue
