@@ -7,7 +7,7 @@ pools, death, or player credit.
 """
 from __future__ import annotations
 
-import collections, functools, itertools, math, re, struct
+import collections, itertools, math, struct
 from contextlib import closing, nullcontext
 from operator import itemgetter
 from pathlib import Path
@@ -18,9 +18,9 @@ import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as sha
 from domain_report import source_files
-from export_scan import declaration_members, grouped_declarations
-from wire_bits import (InputError, exact_ref, iter_selected, load_net_guids, parse_array,
-                       raw_hex, text_mask, valid_window)
+from export_scan import declaration_members, grouped_declarations, is_u32
+from wire_bits import (InputError, exact_ref, indexed_member, iter_selected, load_net_guids, parse_array,
+                       raw_hex, require_text_columns, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -49,7 +49,7 @@ SHIFTED_DAMAGE_BUILDS = (
     "++Ares-Core+release-china-13.11",
 )
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
-_coordinate = itemgetter(*COORDINATE_COLUMNS)
+coordinate_key = itemgetter(*COORDINATE_COLUMNS)
 _VALUES = ("bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str")
 FIELDS = [*COORDINATE_COLUMNS, "field_name", "compatible_checksum", *_VALUES]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
@@ -154,6 +154,7 @@ def selected_rows(path, columns, *, as_tuple=False):
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
 
     def wanted(batch):
+        require_text_columns(batch.schema, "field_name")
         return text_mask(batch, "field_name", pc.match_substring_regex, pattern)
 
     # These are wide projections. Checkpoint groups rarely contain a match.
@@ -187,7 +188,7 @@ def declarations(manifest, routes=ROUTES):
         # reset 5->8 at 12.01); exact name and checksum identify it.
         crc = ROUTES[route][1]
         matches = [(h, entry) for h, entry in outer.items() if entry == (route, crc)]
-        if len(matches) > 1:
+        if matches and sum(n == route or c == crc for n, c in outer.values()) != 1:
             raise InputError("duplicate outer declaration for route: " + route)
         handle, outer_entry = matches[0] if matches else (None, None)
         path = "/Script/ShooterGame.DamageableComponent:" + route
@@ -211,10 +212,21 @@ def declarations(manifest, routes=ROUTES):
     return result
 
 
-@functools.lru_cache(maxsize=None)
-def _child_pattern(expected_parent):
-    """Compiled once per route, not once per coordinate group."""
-    return re.compile("^" + re.escape(expected_parent) + r"\[(\d+)\]\.([A-Za-z0-9_]+)$")
+def section_child(name, parent):
+    """A canonical flattened index and member, or None for any other name."""
+    if name.startswith(parent + "["):
+        try:
+            return indexed_member(name, parent)
+        except InputError:
+            pass
+    return None
+
+
+def valid_coordinates(key, checksum):
+    time, packet, channel, actor, obj, _, handle = key
+    return (is_u32(time) and is_u32(packet) and is_u32(channel) and is_u32(actor)
+            and (obj is None or is_u32(obj)) and is_u32(handle)
+            and (checksum is None or is_u32(checksum)))
 
 
 def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=False):
@@ -228,7 +240,6 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     fields = declared[route]["_fields"]
     exact_outer = (declared_outer is not None
                    and (declared_outer["name"], declared_outer["compatible_checksum"]) == (route, crc))
-    child_rx = _child_pattern(expected_parent)
     name_to_handle = {v: h for h, v in members.items()}
     by = collections.defaultdict(list)
     children = {}
@@ -247,24 +258,28 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
             name = r.get("field_name") or ""
             checksum = r.get("compatible_checksum")
             try:
-                coordinate = _coordinate(r)
+                coordinate = coordinate_key(r)
             except KeyError:
                 coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
+        if not valid_coordinates(coordinate, checksum):
+            errors.append({"source_row": ordinal, "error": "invalid section coordinate or checksum"})
         if coordinate != key:
             errors.append({"source_row": ordinal, "error": "row coordinate differs from group"})
         if coordinate[-2] != OUTER_GROUP or coordinate[-1] != handle:
             errors.append({"source_row": ordinal, "error": "foreign route scope"})
         if not exact_outer:
             errors.append({"source_row": ordinal, "error": "observed route has no exact outer declaration"})
-        child = child_rx.match(name)
+        child = section_child(name, expected_parent)
         if child:
-            children[name] = child.groups()
+            children[name] = child
+        elif name.startswith(expected_parent + "["):
+            errors.append({"source_row": ordinal, "error": "invalid section child name"})
         if fields is None:
             errors.append({"source_row": ordinal, "error": "observed route has no scoped parameter declaration"})
         else:
             top_name = name[len(prefix):] if name.startswith(prefix) else None
             if child:
-                child_name = child.group(2)
+                child_name = child[1]
                 member_handle = name_to_handle.get(child_name)
                 if member_handle is None:
                     errors.append({"source_row": ordinal, "error": "unknown section child name"})
@@ -312,7 +327,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         bits, payload, *typed = _values(parent[0][1])
         if any(value is not None for value in typed):
             raise IntegrityError("array parent has typed value")
-        capacity, elements, leaves = parse_array(payload, bits, set(members))
+        capacity, elements, leaves = parse_array(payload, bits, set(members), canonical=True)
         emitted = {}
         order = []
         for name, (index, member) in children.items():
@@ -320,7 +335,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                 raise InputError("duplicate emitted child")
             if member not in name_to_handle:
                 raise InputError("unknown section child name")
-            identity = int(index), name_to_handle[member]
+            identity = index, name_to_handle[member]
             emitted[identity] = by[name][0]
             order.append(identity)
         parsed = {(i,h):(w,b) for i,h,w,b in leaves}

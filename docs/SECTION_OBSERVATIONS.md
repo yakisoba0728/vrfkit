@@ -52,12 +52,10 @@ healing credit. Checkpoint rows stay separate state evidence, never appended
 to main observations or counted as actions.
 
 Every tool hashes its input tables before and after reading and fails if one
-changed. `provenance.implementation_sha256` hashes each file in the tool's
-fixed source list once. All three lists include the command itself,
-`wire_bits.py` and `atomic_io.py`. Healing and timeline also include
-`extract_section_observations.py`, and healing includes `player_identity.py`.
-The shared declaration reader in `export_scan.py` falls outside these lists.
-Keep the repository revision with the report to identify that dependency.
+changed. `provenance.implementation_sha256` covers the command and every
+local Python module it imports, directly or indirectly. This includes
+`export_scan.py` for declarations and `domain_lifetimes.py` for the shared
+actor history in the healing and timeline reports.
 The section reader stops before publication if an f32 or packed reference
 disagrees with its typed value, an array parent has a typed value, or a raw
 window to be preserved contains non-binary data. A boolean mismatch makes
@@ -78,7 +76,10 @@ physical ordinal. Check `section_state.eligible_for_state_comparison`,
 Parentless RPCs, orphan children, non-health sections and unresolved section
 references are distinguished, and `RespawnNumber`, `VictimRespawnNumber` and
 `LifeChangeEventIndex` stay raw tokens. Counts include every route and zero
-bucket. Both the sections and timeline commands print counts of invalid
+bucket. Array windows require minimal packed integers and zero padding.
+Child indexes use canonical ASCII decimal. Malformed coordinates, conflicting
+outer declarations and child names cannot authorize a state comparison.
+Both the sections and timeline commands print counts of invalid
 arrays and groups with schema errors. Each entry in `counts.invalid_reasons`
 counts a group once per distinct reason, so these counts can overlap.
 Timeline output keeps these counts under `provenance.raw_observation_counts`
@@ -101,6 +102,9 @@ that typing fails with `untyped reference`: re-export it.
 `counts.source_edge_status` tallies every edge status with zeros, because an
 `invalid` edge keeps its amount validated. Recipient membership covers every
 pawn a manifest player's `SpawnedCharacter` named (`tools/player_identity.py`).
+Missing lifecycle clocks leave the source unresolved. A selected owner or
+instigator reference without a clock cannot be placed in that history and
+stops publication.
 
 ## Timeline
 
@@ -110,14 +114,18 @@ index, identity, values and its observed same-reference predecessor with the
 numerical difference. `scalar_relation` is the extractor's amount comparison;
 `route_arithmetic` tests f32(previous + DeltaLife) for damage and healing and
 f32(previous - DeltaLife) for overheal decay, and resets have no incoming
-edge. Mismatches and missing predecessors stay visible.
+edge. Mismatches and missing predecessors stay visible. A null
+`ChangedComponent` reference has no predecessor. Disjoint groups break
+continuity through their final physical row, including when another
+section of the same component appears between those rows.
 
 Two ordering policies decide `continuity.eligible` (time order) and
 `packet_view.eligible` (packet order); `continuity.game_life` and
 `component_life` are always `unproved`. Both need matching active actor and
 channel open records (dormancy is not destruction); ties, regressed clocks,
 actor/object and scope changes, resets, malformed observations and missing or
-changed opaque tokens censor a link. Packet order also orders distinct
+changed opaque tokens censor a link. A change of actor class on wake also
+breaks continuity. A token must contain a complete, nonempty bit window. Packet order also orders distinct
 packets within one millisecond, but same-packet observations stay tied, and
 checkpoint packet IDs are a separate counter never spliced in
 (`provenance.population` is `main_only`).

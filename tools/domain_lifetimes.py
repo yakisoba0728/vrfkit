@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import bisect
 from collections import defaultdict
+from contextlib import closing
 from operator import itemgetter
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from wire_bits import read_selected, text_mask
+from wire_bits import iter_selected, read_selected, require_text_columns, require_u32_keys, text_mask
 
 END_OF_PACKET = float("inf")
 ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
@@ -47,6 +48,53 @@ class Dormancy:
             self._open.discard(actor)
             self._asleep.discard(actor)
         return False
+
+
+def actor_rows(path, *, batch_size=65536):
+    """Actor boundaries in file order, leaving missing clocks for the caller."""
+    columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
+    events = pa.array(["open", "close", "dormant"])
+
+    def selected(batch):
+        require_text_columns(batch.schema, "event", "class_path")
+        return text_mask(batch, "event", pc.is_in, events)
+
+    with closing(iter_selected(path, columns, selected, batch_size=batch_size)) as rows:
+        for ordinal, row in rows:
+            require_u32_keys(ordinal, row, "actors", "channel_index", "actor_net_guid")
+            for key in ("time_ms", "packet_id"):
+                if row[key] is not None:
+                    require_u32_keys(ordinal, row, "actors", key)
+            row["_ordinal"] = ordinal
+            yield ordinal, row
+
+
+def replay_openings(rows):
+    """Active open after each boundary, up to the first ambiguous transition.
+
+    An actor can move channels on wake. A channel can instead acquire a
+    different actor. Neither permits the same actor to change class on wake.
+    """
+    states, active, dormant = [None], None, False
+    for i, row in enumerate(rows):
+        same_actor = active is not None and row.get("actor_net_guid") == active.get("actor_net_guid")
+        same_pair = same_actor and row["channel_index"] == active["channel_index"]
+        if row["event"] == "open":
+            if active and (not dormant or same_actor and row.get("class_path") != active.get("class_path")):
+                return states, i, "reopen_without_close"
+            if not same_pair:
+                active = row
+            dormant = False
+        elif row["event"] == "close":
+            if active is None:
+                return states, i, "close_without_open"
+            if not same_pair:
+                return states, i, "close_identity_mismatch"
+            active, dormant = None, False
+        elif row["event"] == "dormant" and active is not None:
+            dormant = True
+        states.append(active)
+    return states, None, None
 
 
 def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False):

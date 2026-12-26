@@ -5,18 +5,18 @@ The MulticastNotifyHeal amount and sections come from the section parser
 heal-name gates, the heal source and recipient corroboration and the summaries."""
 
 from __future__ import annotations
-import bisect, collections, json, re
+import bisect, collections, json
 from contextlib import closing
-from operator import itemgetter
 import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_section_observations as sections
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from domain_lifetimes import actor_rows, replay_openings
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
-from wire_bits import InputError, iter_selected, load_net_guids, text_mask
+from wire_bits import InputError, iter_selected, load_net_guids, require_text_columns, require_u32_keys, text_mask
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 ROUTE = "MulticastNotifyHeal"
@@ -37,9 +37,8 @@ DECL = {
 TOP = {f"{ROUTE}.{n}": (h, c) for h, (n, c) in DECL.items() if h in (0, 1, 7, 8, 9)}
 #: The optional top-level references, by their declared handle.
 OPTIONAL = {name: handle for name, (handle, _) in TOP.items() if handle >= 7}
-RX = re.compile(
-    r"^MulticastNotifyHeal\.LifeChangeBySection\[(\d+)\]\.(ChangedComponent|LifeResult|DeltaLife|bAliveAfterChange)$"
-)
+PARENT = ROUTE + ".LifeChangeBySection"
+MEMBERS = {DECL[h][0] for h in range(2, 6)}
 FIELD_COLS = sections.FIELDS
 CHECKPOINT_FIELD_COLS = sections.CP_FIELDS
 #: Every status `edge()` can return, so the per-edge tally prints zeros too.
@@ -71,6 +70,7 @@ SOURCES = [TOOLS / name for name in source_files(__file__)]
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
+        require_text_columns(batch.schema, "field_name")
         heal = text_mask(batch, "field_name", pc.starts_with, ROUTE + ".")
         if not include_references:
             return heal
@@ -99,7 +99,7 @@ def declarations(manifest):
     outer = list(declaration_members(fields, partial=True))
     matches = [h for h, name, crc in outer if (name, crc) == OUTER[1:]]
     near = [h for h, name, crc in outer if name == OUTER[1] or crc == OUTER[2]]
-    if near and len(matches) != 1:
+    if near and (len(near) != 1 or not matches or sum(h == matches[0] for h, _, _ in outer) != 1):
         raise InputError("outer heal declaration differs")
     if not groups[PARAM_GROUP] and not matches and not near:
         return None, None
@@ -121,15 +121,21 @@ def declarations(manifest):
     return got, outer_handle
 
 
+def _child(name):
+    child = sections.section_child(name or "", PARENT)
+    return child is not None and child[1] in MEMBERS
+
+
 def validate_row_schema(r, outer_handle):
     name = r["field_name"]
-    if r["group_path"] != OUTER_GROUP or r["handle"] != outer_handle:
+    if (r["group_path"] != OUTER_GROUP or r["handle"] != outer_handle
+            or not sections.valid_coordinates(sections.coordinate_key(r), r["compatible_checksum"])):
         raise InputError("foreign heal row scope")
     if name in TOP and r["compatible_checksum"] != TOP[name][1]:
         raise InputError("heal parameter checksum differs")
-    if RX.match(name or "") and r["compatible_checksum"] is not None:
+    if _child(name) and r["compatible_checksum"] is not None:
         raise InputError("flattened child unexpectedly has checksum")
-    if name not in TOP and not RX.match(name or ""):
+    if name not in TOP and not _child(name):
         raise InputError("unknown heal parameter row")
 
 
@@ -167,34 +173,12 @@ class _Lifecycle(list):
                 error = "ambiguous_actor_lifecycle"
             else:
                 error = None
-            states, replay_at, replay_error, active, dormant = [None], None, None, None, False
-            if error is None:
-                for i, boundary in enumerate(self):
-                    if boundary["event"] == "open":
-                        if active is not None:
-                            if not dormant:
-                                replay_at, replay_error = i, "actor_reopened_without_unique_active_instance"
-                                break
-                            if boundary["channel_index"] != active["channel_index"]:
-                                active = boundary
-                            dormant = False
-                        else:
-                            active = boundary
-                            dormant = False
-                    elif boundary["event"] == "close":
-                        if active is None:
-                            replay_at, replay_error = i, "actor_close_without_open"
-                            break
-                        if (boundary["channel_index"] != active["channel_index"]
-                                or boundary.get("actor_net_guid") != active.get("actor_net_guid")):
-                            replay_at, replay_error = i, "actor_close_identity_mismatch"
-                            break
-                        active = None
-                        dormant = False
-                    elif boundary["event"] == "dormant":
-                        if active is not None:
-                            dormant = True
-                    states.append(active)
+            states, replay_at, reason = replay_openings(self if error is None else ())
+            replay_error = {
+                "reopen_without_close": "actor_reopened_without_unique_active_instance",
+                "close_without_open": "actor_close_without_open",
+                "close_identity_mismatch": "actor_close_identity_mismatch",
+            }.get(reason)
             self._built = (len(self), error, clocks, states, replay_at, replay_error)
         return self._built
 
@@ -301,7 +285,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     # The section parser keeps a declared extra parameter raw; here it is a changed schema.
     reported = {e["source_row"] for e in group["schema_errors"]}
     group["schema_errors"] += [{"source_row": o, "error": "unknown heal parameter row"} for o, r in items
-                               if o not in reported and r["field_name"] not in TOP and not RX.match(r["field_name"] or "")]
+                               if o not in reported and r["field_name"] not in TOP and not _child(r["field_name"])]
     by = collections.defaultdict(list)
     for ordinal, r in items:
         by[r["field_name"]].append((ordinal, r))
@@ -444,15 +428,8 @@ def extract(export, *, array=list):
     players = bodies.subjects
     paths = load_net_guids(export, "path")
     actors = collections.defaultdict(_Lifecycle)
-    events = pa.array(["open", "close", "dormant"])
-    with closing(iter_selected(
-        export / "actors.parquet",
-        ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: text_mask(b, "event", pc.is_in, events),
-        batch_size=16384,
-    )) as lifecycle_rows:
-        for o, r in lifecycle_rows:
-            r["_ordinal"] = o
+    with closing(actor_rows(export / "actors.parquet", batch_size=16384)) as lifecycle_rows:
+        for _, r in lifecycle_rows:
             actors[r["actor_net_guid"]].append(r)
     refs = collections.defaultdict(list)
     groups = collections.defaultdict(list)
@@ -460,10 +437,10 @@ def extract(export, *, array=list):
     segments = collections.Counter()
     last_key = None
     last_selected_ordinal = None
-    coordinate = itemgetter(*sections.COORDINATE_COLUMNS)
     for o, r in iter_selected_fields(export / "fields.parquet", True):
         n = r["field_name"] or ""
         if n in ("Owner", "Instigator"):
+            require_u32_keys(o, r, "fields", "actor_net_guid", "channel_index", "time_ms", "packet_id")
             refs[r["actor_net_guid"]].append((o, r))
         if n.startswith("MulticastNotifyHeal."):
             if outer_handle is None:
@@ -476,7 +453,7 @@ def extract(export, *, array=list):
             ):
                 raise IntegrityError("observed optional heal row lacks its declaration")
             selected += 1
-            k = coordinate(r)
+            k = sections.coordinate_key(r)
             groups[k].append((o, r))
             if (
                 k != last_key

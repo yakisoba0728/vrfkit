@@ -170,6 +170,58 @@ class TimelineTests(TempDirTestCase):
         self.assertIn("raw_observation_ambiguous", nodes[1]["continuity"]["reasons"])
         self.assertIn("prior_raw_observation_ambiguous", nodes[2]["continuity"]["reasons"])
 
+    def test_disjoint_valid_array_censors_edges_crossing_its_final_member(self):
+        gap = observation(1, 1, ref=88)
+        gap["ambiguity_reasons"] = ["disjoint_physical_segments"]
+        gap["source_rows"].append({"physical_row_ordinal": 3})
+        nodes = run([gap, observation(2, 2), observation(4, 4), observation(5, 5)])["nodes"]
+        for view in ("continuity", "packet_view"):
+            self.assertIn("persistent_barrier_epoch", nodes[2][view]["reasons"])
+            self.assertTrue(nodes[3][view]["eligible"])
+
+    def test_a_null_reference_names_no_shared_component(self):
+        node = run([observation(1, 1, ref=0), observation(2, 2, ref=0)])["nodes"][-1]
+        self.assertIsNone(node["previous_node_id"])
+        self.assertIsNone(node["observed_before_after_difference"])
+        for view in ("continuity", "packet_view"):
+            self.assertFalse(node[view]["eligible"])
+
+    def test_missing_clock_in_a_preserved_group_is_a_barrier(self):
+        for key in ("time_ms", "packet_id"):
+            gap = observation(2, 2)
+            gap["identity"][key] = None
+            gap["schema_errors"] = ["invalid coordinate"]
+            with self.subTest(key=key):
+                doc = run([observation(1, 1), gap, observation(3, 3)])
+                self.assertEqual(doc["counts"]["barriers"], 1)
+                self.assertFalse(doc["nodes"][-1]["continuity"]["eligible"])
+
+    def test_incomplete_or_aliased_tokens_cannot_prove_identity(self):
+        for change in ({"bit_count": 32.}, {"bit_count": 33}, {"raw_bits_hex": "zzzzzzzz"},
+                       {"bit_count": 0, "raw_bits_hex": ""}, {"bit_count": 1, "raw_bits_hex": "fc"}):
+            tokens = token(5)
+            tokens["VictimRespawnNumber"][0].update(change)
+            nodes = run([observation(i, i, tokens=tokens) for i in (1, 2)])["nodes"]
+            with self.subTest(change=change):
+                self.assertIsNone(nodes[1]["raw_token_comparisons"][0]["raw_equal"])
+                self.assertIn("opaque_token_gap", nodes[1]["packet_view"]["reasons"])
+
+    def test_actor_scan_cannot_match_an_equal_float_to_an_integer_key(self):
+        path = self.tmp() / "actors.parquet"
+        source = dict(event(0, 10)[1], class_path="Test")
+        for name in ("actor_net_guid", "channel_index", "packet_id", "time_ms"):
+            pq.write_table(pa.Table.from_pylist([dict(source, **{name: float(source[name])})]), path)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                list(tool.actor_rows(path))
+
+    def test_wake_with_conflicting_class_cannot_continue_a_section(self):
+        actors = [event(0, 0), event(1, 2, "dormant"), event(2, 4)]
+        actors[0][1]["class_path"] = "A"
+        actors[2][1]["class_path"] = "B"
+        node = run([observation(1, 1), observation(2, 5)], actors)["nodes"][-1]
+        self.assertFalse(node["continuity"]["eligible"])
+        self.assertFalse(node["packet_view"]["eligible"])
+
     def test_all_same_time_nodes_and_next_predecessor_are_marked(self):
         nodes = run([observation(1, 1), observation(2, 1, 20.0), observation(3, 2)])["nodes"]
         self.assertTrue(nodes[0]["same_time_tie"])
@@ -324,7 +376,7 @@ class TimelineTests(TempDirTestCase):
         failure = ValueError("filter failed")
         with retained_parquet_readers() as readers:
             # When: the filter raises while the input is being scanned.
-            with mock.patch.object(tool, "text_mask", side_effect=failure):
+            with mock.patch("domain_lifetimes.text_mask", side_effect=failure):
                 with self.assertRaises(ValueError) as raised:
                     list(tool.actor_rows(path))
             # Then: the same exception survives, without a retained open input.

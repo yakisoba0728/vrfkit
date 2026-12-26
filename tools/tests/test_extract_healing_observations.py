@@ -405,6 +405,47 @@ class Tests(TempDirTestCase):
         self.assertEqual(document["observations"], [])
         self.assertEqual(document["counts"]["amount_validated"], 0)
 
+    def test_an_exact_outer_entry_does_not_override_conflicting_declarations(self):
+        for change in ({"handle": 37, "name": "Other"}, {"handle": 37, "compatible_checksum": 11},
+                       {"name": "Other", "compatible_checksum": 7}):
+            data = manifest()
+            outer = data["net_field_export_groups"][0]["fields"]
+            outer.append(dict(outer[0], **change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "outer"):
+                tool.declarations(data)
+
+    def test_checkpoint_coordinates_and_child_names_follow_the_same_rules(self):
+        for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid",
+                    "object_net_guid", "handle", "compatible_checksum"):
+            parent = fixture()[0]
+            with self.subTest(key=key), self.assertRaises(tool.InputError):
+                tool.validate_row_schema(dict(parent, **{key: float(parent[key])}), 6)
+        for index in ("00", "\u0660", "8192"):
+            child = fixture()[1]
+            child["field_name"] = child["field_name"].replace("[0]", "[" + index + "]")
+            with self.subTest(index=index), self.assertRaises(tool.InputError):
+                tool.validate_row_schema(child, 6)
+
+    def test_a_missing_owner_clock_cannot_supply_a_manifest_source(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
+                 "channel_index": 9, "class_path": cls}
+        for key in ("time_ms", "packet_id"):
+            owner = row("Owner", None, *ref(50), time_ms=900, packet_id=1, channel_index=9,
+                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            owner[key] = None
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                tool.extract(self.make([owner, *fixture()], [actor]))
+
+    def test_a_wake_cannot_change_a_causers_class(self):
+        cls = "/Game/Test.Original_C"
+        opened = dict(actor_net_guid=70, time_ms=10, packet_id=1, channel_index=9, event="open", class_path=cls)
+        actors = [opened, dict(opened, event="dormant", time_ms=11, packet_id=2),
+                  dict(opened, time_ms=12, packet_id=3, class_path="/Game/Test.Different_C")]
+        source = tool.extract(self.make(actors=actors))["observations"][0]["source_corroboration"]
+        self.assertEqual(source["status"], "actor_reopened_without_unique_active_instance")
+        self.assertIsNone(source["actor"])
+
     def test_a_changed_outer_heal_checksum_is_not_an_absent_declaration(self):
         p = self.make(rows=[])
         data = manifest()

@@ -8,16 +8,14 @@ import bisect
 import collections
 import math
 import struct
-from contextlib import closing
 from pathlib import Path
-
-import pyarrow as pa
-import pyarrow.compute as pc
 
 import extract_section_observations
 from atomic_io import run_json_cli, sha256_file as sha
 from domain_report import source_files
-from wire_bits import iter_selected, text_mask
+from domain_lifetimes import actor_rows, replay_openings
+from export_scan import is_u32
+from wire_bits import valid_window
 
 RESET = "MulticastSectionLifeChange"
 SIGNS = {"MulticastNotifyDamage_Base": 1, "MulticastNotifyDamage_Point": 1,
@@ -42,51 +40,11 @@ class _History(list):
         self._states_cache = self._clock_cache = self._packet_cache = None
 
 
-def _opened(row, ordinal):
-    return {**row, "physical_row_ordinal": ordinal}
-
-
-def _replay(history):
-    """(states, error_at, error): states[i] is the open record after i rows;
-    error is the first lifetime defect and error_at its row index (or None).
-
-    A dormant close releases the channel without ending the actor. A wake-up
-    open after dormancy continues the same lifetime: on the same channel the
-    original open record stays, and on another channel the new open becomes
-    the active record. A different actor after dormancy starts a new channel
-    occupancy. A second open without a dormant in between is still a defect."""
-    states, active, dormant = [None], None, False
-    for i, (ordinal, row) in enumerate(history):
-        if row["event"] == "open":
-            if active is not None:
-                if not dormant:
-                    return states, i, "reopen_without_close"
-                if (row["actor_net_guid"] != active["actor_net_guid"]
-                        or row["channel_index"] != active["channel_index"]):
-                    active = _opened(row, ordinal)
-                dormant = False
-            else:
-                active = _opened(row, ordinal)
-                dormant = False
-        elif row["event"] == "close":
-            if active is None:
-                return states, i, "close_without_open"
-            if (active["actor_net_guid"] != row["actor_net_guid"]
-                    or active["channel_index"] != row["channel_index"]):
-                return states, i, "close_identity_mismatch"
-            active = None
-            dormant = False
-        elif row["event"] == "dormant":
-            if active is not None:
-                dormant = True
-        states.append(active)
-    return states, None, None
-
-
 def _states(history):
     cached = history._states_cache
     if cached is None or cached[0] != len(history):
-        cached = history._states_cache = (len(history), _replay(history))
+        rows = ({**row, "physical_row_ordinal": ordinal} for ordinal, row in history)
+        cached = history._states_cache = (len(history), replay_openings(rows))
     return cached[1]
 
 
@@ -192,19 +150,29 @@ def _lifetime(actors, channels, ident, active=active_at):
             "channel_status": c_status, "actor_open": actor, "channel_open": actor if matched else channel}
 
 
+def _token(rows):
+    if len(rows) != 1:
+        return None
+    width, text = rows[0].get("bit_count"), rows[0].get("raw_bits_hex")
+    if not is_u32(width) or not width or not isinstance(text, str) or len(text) != 2 * ((width + 7) // 8):
+        return None
+    try:
+        raw = bytes.fromhex(text)
+    except ValueError:
+        return None
+    if valid_window(raw, width) and not (width % 8 and raw[-1] >> (width % 8)):
+        return width, raw
+    return None
+
+
 def _token_comparison(prior, current, previous_route, current_route):
     """Compare identical raw roles only; never assign a shared respawn domain."""
     result = []
     same_domain = previous_route == current_route
     for role in sorted(set(prior) | set(current)):
         left, right = prior.get(role, []), current.get(role, [])
-        known = (same_domain and len(left) == len(right) == 1
-                 and left[0].get("raw_bits_hex") is not None
-                 and left[0].get("bit_count") is not None
-                 and right[0].get("raw_bits_hex") is not None
-                 and right[0].get("bit_count") is not None)
-        equal = ((left[0]["bit_count"], left[0]["raw_bits_hex"]) ==
-                 (right[0]["bit_count"], right[0]["raw_bits_hex"])) if known else None
+        a, b = _token(left), _token(right)
+        equal = a == b if same_domain and a is not None and b is not None else None
         result.append({"role": role, "previous_route": previous_route, "current_route": current_route,
                        "previous": left, "current": right, "raw_equal": equal,
                        "same_route_domain": same_domain})
@@ -329,8 +297,13 @@ def _build(traces, source, array):
         scope = actor_id, object_id
         clock = ident["time_ms"], ident["packet_id"]
         object_changed = actor_id in last_objects and last_objects[actor_id] != object_id
-        clock_regressed = actor_id in last_clocks and any(
-            now < before for now, before in zip(clock, last_clocks[actor_id]))
+        previous_clock = last_clocks.get(actor_id)
+        if not all(map(is_u32, clock)):
+            if not obs.get("schema_errors"):
+                raise ValueError("invalid section clock")
+            clock = None  # The raw observation survives as a schema barrier.
+        clock_regressed = clock is not None and previous_clock is not None and (
+            clock[0] < previous_clock[0] or clock[1] < previous_clock[1])
         if object_changed or clock_regressed:
             actor_epochs[actor_id] += 1
         last_objects[actor_id], last_clocks[actor_id] = object_id, clock
@@ -356,6 +329,8 @@ def _build(traces, source, array):
                            if r != "scalar_delta_relation_mismatch"]
         if reset or raw_ambiguities:
             scope_epochs[scope] += 1
+        if "disjoint_physical_segments" in raw_ambiguities:
+            barrier_ends[scope] = max(barrier_ends.get(scope, -1), max(ordinals))
         relation = state.get("relation")
         if isinstance(relation, dict) and relation.get("matches") is False:
             warnings.append({"kind": "scalar_relation_mismatch", "origin": origin, "relation": relation})
@@ -365,7 +340,7 @@ def _build(traces, source, array):
         packet_life = _lifetime(actors, channels, ident, active_at_packet)
         for section in state["sections"]:
             key = (*scope, section["changed_component_ref"])
-            prior = previous.get(key)
+            prior = previous.get(key) if key[2] else None  # A null GUID identifies no component.
             reasons = []
             packets = time_groups[(*key, ident["time_ms"])]
             tied = len(packets) > 1
@@ -437,20 +412,10 @@ def _build(traces, source, array):
             "strict_counts_retained": {**counts, **strict_counts}, "packet_counts": packet_counts}
 
 
-def actor_rows(path):
-    """(physical row ordinal, row) for each open/close/dormant row of actors.parquet."""
-    columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
-    events = pa.array(["open", "close", "dormant"])
-    with closing(iter_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, events))) as selected:
-        for ordinal, row in selected:
-            row["_ordinal"] = ordinal
-            yield ordinal, row
-
-
 def extract(export, *, array=list):
     before = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
-    traces = _traces(list(actor_rows(export / "actors.parquet")))
+    traces = _traces(actor_rows(export / "actors.parquet"))
     timeline = _build(traces, raw.pop("observations"), array)
     after = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
