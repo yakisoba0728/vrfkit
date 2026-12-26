@@ -31,8 +31,7 @@ import combat_stream as stream
 import damage_calls as damage
 from domain_report import Report, source_files
 from extract_kill_observations import GROUP as KILL_GROUP
-from extract_section_observations import FIELDS
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 OUTPUTS = ("history", "damage", "reports", "kill_updates", "death_events", "deaths", "comparisons", "scores")

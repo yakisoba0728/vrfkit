@@ -14,10 +14,9 @@ from blind_assets import CAUSERS, DECOY, GUIDE, HAWK, ITEMS
 from blind_manager import UNOBSERVED
 from combat_reports import _typed
 from effect_links import REFERENCES, actor_ref, witness
-from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, text_mask
 
 SOURCES = {**CAUSERS, HAWK: GUIDE}
 CLASSES = SOURCES | ITEMS

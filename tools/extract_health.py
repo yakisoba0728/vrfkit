@@ -18,11 +18,10 @@ import combat_stream as stream
 from continuous_effects import split_calls
 from damage_arrays import LIFE
 import damage_calls as damage
-from extract_section_observations import FIELDS
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import PendingTuples, WireError, iter_selected, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
 SOURCES = source_files(__file__)

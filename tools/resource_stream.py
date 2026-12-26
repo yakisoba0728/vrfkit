@@ -11,11 +11,11 @@ from ability_resources import COMPONENTS, Decoder
 from combat_actors import COUNTERS, SCORES
 from domain_report import CHECKPOINTS
 from effect_links import REFERENCES
-from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import InputError, WireError, checkpoint_labels, iter_selected, read_parquet, text_mask
+from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, checkpoint_labels, iter_selected,
+                       read_parquet, text_mask)
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
 PROBE = ("group_path", "actor_net_guid", "object_net_guid", "field_name", "handle")

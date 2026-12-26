@@ -18,11 +18,10 @@ from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report, source_files
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
-from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import Actors, snapshot_evidence
 from recovered_rpcs import Schema
 import rpc_signatures as sig
-from wire_bits import (WireError, iter_selected, load_net_guids, require_text_columns,
+from wire_bits import (CP_FIELDS, FIELDS, WireError, iter_selected, load_net_guids, require_text_columns,
                        same_coordinates, text_mask)
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")

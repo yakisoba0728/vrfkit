@@ -17,11 +17,10 @@ from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
 from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
 from domain_report import CHECKPOINTS, Report, source_files
-from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from movement_evidence import Actors, snapshot_evidence
 from replication_schema import main_declarations
-from wire_bits import checkpoint_coordinate, iter_selected, load_net_guids, read_parquet, text_mask
+from wire_bits import FIELDS, checkpoint_coordinate, iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 OUTPUTS = ("registrations", "snapshots", "allocations", "ticks")

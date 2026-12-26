@@ -6,11 +6,10 @@ from types import SimpleNamespace
 import pyarrow.compute as pc
 
 from effect_links import witness
-from extract_section_observations import CP_FIELDS
 from inventory_slots import INVENTORY, LEGACY, SHIFTED
 from movement_evidence import snapshot_evidence
 from resource_respawns import BodySignals, LIFE
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import CP_FIELDS, WireError, iter_selected, text_mask
 
 
 def _matches(roster, actor, path, t):

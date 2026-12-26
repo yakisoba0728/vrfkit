@@ -38,9 +38,9 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
 from export_scan import declaration_groups, declaration_members
-from wire_bits import (VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
-                       iter_selected, load_net_guids, raw_hex, read_parquet, require_text_columns,
-                       require_u32_keys, same_coordinates, text_mask)
+from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups,
+                       column_records, fastarray_header, iter_selected, load_net_guids, raw_hex, read_parquet,
+                       require_text_columns, require_u32_keys, same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -78,9 +78,6 @@ ACCEPTED_BUILDS = {
                                           "china-13.11"),
     ("declared_class", "checkpoint_fields"): frozenset(),
 }
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path", "handle", "field_name",
-           "compatible_checksum", "bit_count", "raw_bits"]
 #: Larger arrays reject before any element is read (measured maximum: 8).
 MAX_ARRAY_COUNT = 4096
 

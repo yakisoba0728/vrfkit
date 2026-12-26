@@ -16,7 +16,6 @@ from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report, source_files
 from continuous_effects import Decoder
 from effect_links import witness
-from extract_continuous_effects import COLUMNS
 from extract_gameplay_effects import INPUTS as GAS_INPUTS
 import force_damage as damage
 import force_modules as force
@@ -25,7 +24,7 @@ from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations, snapshot_index
 from rope_evidence import Evidence
-from wire_bits import WireError, character_deaths, iter_selected, load_net_guids, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError, character_deaths, iter_selected, load_net_guids, text_mask
 
 INPUTS = (*GAS_INPUTS, "events.parquet", "movement.parquet")
 STREAMS = ("observations", "handles", "ropes", "damage", "rope_evidence")

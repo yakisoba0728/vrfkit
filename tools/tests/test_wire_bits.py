@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, retained_parquet_readers
-from wire_fixtures import BitWriter, array, pack_bits, packed
+from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, array, field_row, pack_bits, packed
 import wire_bits as wire
 
 
@@ -516,6 +516,21 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def test_main_and_checkpoint_field_projections_preserve_tuple_positions(self):
+        path = self.tmp() / "fields.parquet"
+        row = field_row(time_ms=17, packet_id=8, channel_index=4, actor_net_guid=26,
+                        object_net_guid=28, group_path="group", handle=7, field_name="test",
+                        compatible_checksum=42, bit_count=8, raw_bits=b"\x03", value_i64=3)
+        for schema, scope, columns in (
+                (FIELD_SCHEMA, {}, wire.FIELDS),
+                (CHECKPOINT_FIELD_SCHEMA, {"checkpoint_index": 0, "checkpoint_id": "first"}, wire.CP_FIELDS)):
+            expected = {**scope, **row}
+            table = pa.Table.from_pylist([expected], schema=schema)
+            pq.write_table(table.select(schema.names[::-1]), path)
+            rows = wire.iter_selected(path, columns, lambda b: b.column("handle").is_valid(), as_tuple=True)
+            self.assertEqual(list(rows), [(0, tuple(expected.values()))])
+        self.assertEqual(wire.RAW_FIELDS + list(wire.VALUE_COLUMNS), FIELD_SCHEMA.names)
+
     def test_shared_filters_keep_overlap_nulls_and_original_ordinals(self):
         path = self.tmp() / "rows.parquet"
         table = pa.table({"a": [False, None, True, None, True, False],

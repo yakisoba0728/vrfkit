@@ -15,12 +15,11 @@ from extract_combat import Combat, INPUTS as INPUTS
 from extract_kill_ledger import validate_event_payload
 from extract_round_participants import PARENT, Participants, selection
 import extract_rounds
-from extract_section_observations import FIELDS
 import life_stream
 import tactical_signals as wire
 import team_history
 import team_state
-from wire_bits import PendingTuples, WireError, require_field_clock, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, require_field_clock, text_mask
 
 OBJECTIVES = {"spikePlanted": (4, "EReplayEventGroup::SpikePlanted"),
               "spikeDefused": (5, "EReplayEventGroup::SpikeDefused"),

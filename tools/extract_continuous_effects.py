@@ -17,11 +17,10 @@ import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text_mask
+from wire_bits import (FIELDS as COLUMNS, WireError, column_records, iter_selected, load_net_guids, raw_hex,
+                       read_parquet, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
-COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
-           "value_i64", "value_f64", "value_bool", "value_str"]
 STREAMS = ("commands", "links", "writes", "reloads", "beam")
 OUTPUTS = tuple(f"{name}.ndjson" for name in STREAMS)
 COUNTS = ("parameter_rows", "calls", "decoded", "rejected", "plays", "client_plays", "stops", "explicit_stop_type",

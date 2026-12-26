@@ -14,10 +14,9 @@ import pyarrow.compute as pc
 import cellular_footsteps as steps
 import cellular_grid as grid
 import continuous_effects as effects
-from wire_bits import WireError, iter_selected, packed_guid, require_text_columns, require_u32_keys, text_mask
+from wire_bits import (FIELDS as COLUMNS, WireError, iter_selected, packed_guid, require_text_columns,
+                       require_u32_keys, text_mask)
 
-COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
-           "value_bool", "value_i64", "value_f64", "value_str"]
 
 
 def checkpoints(export):

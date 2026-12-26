@@ -11,10 +11,9 @@ from combat_reports import _typed
 from continuous_values import scalar
 from effect_links import witness
 from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
-from extract_section_observations import FIELDS
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"

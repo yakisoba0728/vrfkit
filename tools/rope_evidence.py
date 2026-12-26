@@ -17,12 +17,11 @@ from atomic_io import write_line
 import continuous_effects as fx
 from continuous_tracks import KEY
 from effect_links import witness
-from extract_continuous_effects import COLUMNS
 import extract_gameplay_effects as gas
 import extract_input_actions as actions
 from force_modules import ROPE, ZIPLINE
 import hold_interactions as users
-from wire_bits import WireError, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError, text_mask
 
 PATHS = {
     ROPE: ("FXC_Ascender_OnRope_C", "Default__Debuff_RopeAscender_C"),

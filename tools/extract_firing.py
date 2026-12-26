@@ -19,14 +19,13 @@ import combat_actors as actors
 import combat_stream as stream
 import damage_calls as damage
 import extract_input_actions as inputs
-from extract_section_observations import FIELDS
 import firing_context as context
 from firing_geometry import Trajectories
 from firing_motion import Motion
 from input_releases import annotate
 import location_effects as location
 import reload_evidence as gear
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "movement.parquet")
 SOURCES = source_files(__file__)

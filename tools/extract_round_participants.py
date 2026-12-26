@@ -15,13 +15,12 @@ import pyarrow.compute as pc
 from ability_bindings import Rounds, event_rows
 from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 from domain_report import CHECKPOINTS, closed_counts, source_files
-from extract_section_observations import CP_FIELDS, FIELDS
 from inventory_slots import reference
 from movement_evidence import Actors, checkpoint_registries
 from player_identity import manifest_subjects
 from replication_schema import main_declarations, read_declarations, snapshot_index
 from team_state import GAME
-from wire_bits import (InputError, WireError, check_typed_column, iter_selected, parse_array,
+from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, check_typed_column, iter_selected, parse_array,
                        require_field_clock, require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "events.parquet")

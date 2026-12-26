@@ -19,8 +19,8 @@ import pyarrow.parquet as pq
 from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as sha
 from domain_report import source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
-from wire_bits import (InputError, declaration_index, exact_ref, indexed_member, iter_selected, load_net_guids, parse_array,
-                       raw_hex, require_text_columns, text_mask, valid_window)
+from wire_bits import (COORDINATE_COLUMNS, CP_FIELDS, FIELDS, InputError, declaration_index, exact_ref, indexed_member,
+                       iter_selected, load_net_guids, parse_array, raw_hex, require_text_columns, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -49,14 +49,11 @@ SHIFTED_DAMAGE_BUILDS = (
     "++Ares-Core+release-13.11",
     "++Ares-Core+release-china-13.11",
 )
-COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 coordinate_key = itemgetter(*COORDINATE_COLUMNS)
-_VALUES = ("bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str")
-FIELDS = [*COORDINATE_COLUMNS, "field_name", "compatible_checksum", *_VALUES]
-CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
 # Tuple projections keep coordinates together and the typed window at the end.
 _NAME = FIELDS.index("field_name")
 _CHECKSUM = FIELDS.index("compatible_checksum")
+_VALUES = FIELDS[_CHECKSUM + 1:]
 _PACKET = FIELDS.index("packet_id")
 HEALTH_SECTION_PATH = "HealthDamageSection"
 INPUT_NAMES = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet", "net_guids.parquet")

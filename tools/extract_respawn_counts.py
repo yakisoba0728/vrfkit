@@ -18,7 +18,6 @@ from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 import combat_stream
 from continuous_values import scalar
 from domain_report import CHECKPOINTS, Report, source_files
-from extract_section_observations import CP_FIELDS
 from inventory_slots import BUILDS, LEGACY
 from life_calls import RESET
 from life_history import FIRST, TIME, Index
@@ -26,7 +25,7 @@ import life_snapshots
 from life_stream import Stream
 from movement_evidence import snapshot_evidence
 from resource_respawns import BodySignals, DIRECT
-from wire_bits import (PendingRows, WireError, check_typed_column, iter_selected,
+from wire_bits import (CP_FIELDS, PendingRows, WireError, check_typed_column, iter_selected,
                        require_field_clock, require_u32_keys, text_mask)
 
 INPUTS = (*combat_stream.INPUTS, *CHECKPOINTS)
