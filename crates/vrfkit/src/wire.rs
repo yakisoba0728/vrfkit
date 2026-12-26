@@ -16,11 +16,12 @@ use vrf_bitio::BitReader;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
-pub(crate) use declarations::{INPUT_RPC, STOP_RPC, input_rows};
+pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, asset, parameter, property};
 
 pub use vrf_decode::continuous_effects::{EffectSource, EffectStop, Error as StopError};
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
+pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::replicated::{
     AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, RewardWrite,
     SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
@@ -48,11 +49,12 @@ pub enum Route {
     TrackedRewards,
     InputCapture,
     EffectStop,
+    MeleeImpact,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -69,6 +71,7 @@ impl Route {
         Self::TrackedRewards,
         Self::InputCapture,
         Self::EffectStop,
+        Self::MeleeImpact,
     ];
 }
 
@@ -97,6 +100,9 @@ pub enum Value {
     /// One main-stream EffectManager stop. The parameter rows carry the
     /// manager (object NetGUID) and the target (actor NetGUID).
     EffectStop(EffectStop),
+    /// One melee hit result and the optional backstab parameter. The
+    /// source actor is the weapon. The hit actor may be null.
+    MeleeImpact(Box<MeleeImpact>),
 }
 
 impl Value {
@@ -111,6 +117,7 @@ impl Value {
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
             Self::InputCapture(_) => (1, 2),
+            Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
             Self::EffectStop(stop) => (
                 1,
                 4 + usize::from(stop.stop_effect_type.is_some())
@@ -141,6 +148,8 @@ pub enum Error {
     Input(#[from] InputError),
     #[error(transparent)]
     EffectStop(#[from] StopError),
+    #[error(transparent)]
+    Melee(#[from] MeleeError),
 }
 
 /// A packet-local range and its exact decode or refusal.
@@ -190,6 +199,7 @@ impl Counts {
 pub(crate) enum Call<'a> {
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
+    Melee(BitReader<'a>),
 }
 
 impl<'a> Call<'a> {
@@ -197,6 +207,7 @@ impl<'a> Call<'a> {
         match name {
             INPUT_RPC => Some(Self::Input(payload.clone())),
             STOP_RPC => Some(Self::Stop(payload.clone())),
+            MELEE_RPC => Some(Self::Melee(payload.clone())),
             _ => None,
         }
     }
@@ -243,9 +254,13 @@ impl Capture {
             }
             Err(Error::Unmeasured) => totals.unmeasured += 1,
             Err(Error::Declaration) => totals.declaration_refusals += 1,
-            Err(Error::Array(_) | Error::Input(_) | Error::EffectStop(_) | Error::Asset) => {
-                totals.wire_errors += 1
-            }
+            Err(
+                Error::Array(_)
+                | Error::Input(_)
+                | Error::EffectStop(_)
+                | Error::Melee(_)
+                | Error::Asset,
+            ) => totals.wire_errors += 1,
         }
         let fields = self.start..self.start + source.len();
         self.start = fields.end;
@@ -295,6 +310,10 @@ impl Capture {
             Call::Input(bits) => (
                 Route::InputCapture,
                 plan.and_then(|p| p.input(cache, rows, parameters, bits)),
+            ),
+            Call::Melee(bits) => (
+                Route::MeleeImpact,
+                plan.and_then(|p| p.melee(cache, rows, parameters, bits)),
             ),
             Call::Stop(bits) => (
                 Route::EffectStop,

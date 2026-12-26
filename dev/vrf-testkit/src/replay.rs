@@ -32,6 +32,62 @@ pub fn effect_stop(first: bool, indexed: bool, code: Option<u64>, clock: Option<
     bits
 }
 
+/// A synthetic melee trace along X, with an independently selectable set
+/// of presence flags. Angular components and positions are integral.
+pub fn melee_hit(flags: u8, bone: Option<&str>) -> BitWriter {
+    let mut bits = BitWriter::new();
+    let start = flags & 2 != 0;
+    let x = if start { 300 } else { 360 };
+    let point = |bits: &mut BitWriter, x| {
+        bits.serialized_int(74, 128)
+            .bits(x, 10)
+            .bits(1017, 10)
+            .bits(9, 10);
+    };
+    bits.u8(flags).f32(if start { 0.0 } else { 0.5 });
+    point(&mut bits, x);
+    bits.u16(1).u16(32768).u16(32768);
+    if flags & 4 == 0 {
+        point(&mut bits, x + 30);
+    }
+    if flags & 8 == 0 {
+        bits.u16(32768).u16(65535).u16(32768);
+    }
+    point(&mut bits, 300);
+    point(&mut bits, 420);
+    if flags & 64 == 0 {
+        bits.f32(2.25);
+    }
+    if flags & 16 == 0 {
+        bits.i32(3);
+    }
+    bits.int_packed(301)
+        .int_packed(500)
+        .int_packed(0)
+        .i32(-1)
+        .int_packed(502);
+    if let Some(name) = bone {
+        bits.bit(false).fstring(name).i32(0);
+    } else {
+        bits.bit(true).int_packed(0);
+    }
+    bits.u8(2);
+    bits
+}
+
+/// A complete melee RPC containing one result and an optional backstab flag.
+pub fn melee_rpc(hit: &[bool], backstab: Option<bool>) -> BitWriter {
+    let mut rpc = vec![false];
+    rpc.int_packed(1)
+        .int_packed(hit.len() as u32)
+        .extend_bits(hit);
+    if let Some(flag) = backstab {
+        rpc.int_packed(2).int_packed(1).bit(flag);
+    }
+    rpc.int_packed(0);
+    rpc
+}
+
 /// One DemoFrame under `header_payload`'s flags: no exports or streaming
 /// levels, the ExternalData blobs `(numBits, netGuid)` -- each followed by
 /// `ceil(numBits / 8)` payload bytes -- a GameSpecificFrameData block of

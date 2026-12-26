@@ -1,7 +1,7 @@
 //! Group and member signatures for the opt-in companion values. Always
 //! consult this pass's live cache, including for explicitly empty arrays.
 
-use super::{AssetId, EffectStop, Error, InputError, Route, StopError, Value};
+use super::{AssetId, EffectStop, Error, InputError, MeleeError, Route, StopError, Value};
 use crate::FieldRecord;
 use vrf_decode::continuous_effects::StopLayout;
 use vrf_decode::input_event::Layout as InputLayout;
@@ -17,6 +17,11 @@ const INPUT_FIELDS: &[Signature] = &[
     ("PlayerID", 2_396_673_102),
     ("InputEventData", 2_690_731_358),
 ];
+
+pub(crate) const MELEE_RPC: &str = "MulticastHitImpact";
+const MELEE: &str = "/Script/ShooterGame.MeleeAttackStateComponent_ClassNetCache";
+const MELEE_PARAMS: &str = "/Script/ShooterGame.MeleeAttackStateComponent:MulticastHitImpact";
+const MELEE_FIELDS: &[Signature] = &[("HitResult", 39_301_996), ("bWasBackstab", 1_816_745_053)];
 
 pub(crate) const STOP_RPC: &str = "MulticastStopContinuousEffect";
 const MANAGER: &str = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache";
@@ -189,6 +194,19 @@ fn call_group<'a>(
         .ok_or(Error::Declaration)
 }
 
+fn argument(
+    first: &FieldRecord,
+    row: &FieldRecord,
+    handle: u32,
+    function: &str,
+    (name, crc): Signature,
+) -> bool {
+    same_source(first, row)
+        && row.handle == handle
+        && row.field_name.as_deref().and_then(|s| s.split_once('.')) == Some((function, name))
+        && row.compatible_checksum == Some(crc)
+}
+
 fn payload(row: &FieldRecord) -> Result<(&[u8], u32), Error> {
     let raw = row.raw_bits.as_deref().ok_or(decode::Error::Window)?;
     Ok((raw, row.bit_count))
@@ -298,6 +316,68 @@ impl Plan {
         Ok(Value::InputCapture(input))
     }
 
+    pub fn melee(
+        self,
+        cache: &NetGuidCache,
+        rows: &[FieldRecord],
+        parameters: Option<&str>,
+        payload: vrf_bitio::BitReader<'_>,
+    ) -> Result<Value, Error> {
+        if !self.characters {
+            return Err(Error::Unmeasured);
+        }
+        let group = call_group(
+            cache,
+            parameters,
+            MELEE,
+            1,
+            (MELEE_RPC, 1_443_370_584),
+            MELEE_PARAMS,
+        )?;
+        let bits = payload.bits_remaining();
+        let impact = vrf_decode::melee::decode_rpc(payload)?;
+        let first = rows.first().ok_or(MeleeError::Framing)?;
+        let optional = impact.was_backstab.is_some();
+        let members = &MELEE_FIELDS[..1 + usize::from(optional)];
+        require(
+            first.actor_net_guid & 1 == 0
+                && source_component(cache, first, MELEE, |name| {
+                    matches!(
+                        name.strip_prefix("MeleeAttackState"),
+                        Some("_Alt" | "1" | "2" | "3" | "4" | "5")
+                    )
+                })
+                && declares(group, 0, members)
+                && rows.len() == members.len()
+                && rows
+                    .iter()
+                    .zip(members)
+                    .all(|(row, &sig)| argument(first, row, 1, MELEE_RPC, sig)),
+        )?;
+        // Clear prefix, one-byte handle, two-byte width, optional bool
+        // header and payload, then a one-byte zero handle.
+        if bits != 33 + u64::from(first.bit_count) + 17 * u64::from(optional)
+            || !first.value.is_none()
+            || first.raw_bits.as_deref().map(<[u8]>::len)
+                != Some(first.bit_count.div_ceil(8) as usize)
+            || rows.get(1).is_some_and(|r| {
+                r.bit_count != 1
+                    || r.value_bool() != impact.was_backstab
+                    || r.raw_bits.as_deref() != Some(&[1][..])
+            })
+        {
+            return Err(MeleeError::Framing.into());
+        }
+        let hit = &impact.hit;
+        require(
+            physical_material(cache, hit.physical_material_net_guid)
+                && (hit.component_net_guid == 0
+                    || cache.get_outer_guid(hit.component_net_guid).map(|g| g.0)
+                        == Some(hit.actor_net_guid)),
+        )?;
+        Ok(Value::MeleeImpact(Box::new(impact)))
+    }
+
     pub fn stop(
         self,
         cache: &NetGuidCache,
@@ -315,17 +395,9 @@ impl Plan {
         )?;
         let stop = self.stop.decode_rpc(payload)?;
         let first = rows.first().ok_or(StopError::Framing)?;
-        let actor = first.actor_net_guid;
-        let manager = first.object_net_guid.ok_or(Error::Declaration)?;
-        require(
-            actor != 0
-                && manager != 0
-                && manager != actor
-                && (actor ^ manager) & 1 == 0
-                && first.group_path.as_ref() == MANAGER
-                && cache.get_path_by_guid(manager) == Some("EffectManager")
-                && cache.get_outer_guid(manager).map(|g| g.0) == Some(actor),
-        )?;
+        require(source_component(cache, first, MANAGER, |name| {
+            name == "EffectManager"
+        }))?;
         check_stop_members(group, self.stop.source_first(), first, rows, stop)?;
         Ok(Value::EffectStop(stop))
     }
@@ -392,6 +464,44 @@ impl Plan {
     }
 }
 
+/// A component reference belongs to the declaring actor in this pass.
+fn source_component(
+    cache: &NetGuidCache,
+    row: &FieldRecord,
+    group: &str,
+    name: impl FnOnce(&str) -> bool,
+) -> bool {
+    let actor = row.actor_net_guid;
+    let Some(component) = row.object_net_guid else {
+        return false;
+    };
+    actor != 0
+        && component != 0
+        && component != actor
+        && (actor ^ component) & 1 == 0
+        && row.group_path.as_ref() == group
+        && cache.get_path_by_guid(component).is_some_and(name)
+        && cache.get_outer_guid(component).map(|g| g.0) == Some(actor)
+}
+
+fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {
+    let Some(package) = cache.get_outer_path(guid) else {
+        return false;
+    };
+    let Some((path, name)) = package.rsplit_once('/') else {
+        return false;
+    };
+    cache.get_path_by_guid(guid) == Some(name)
+        && match path {
+            "/Game/Environment/PhysicalMaterials" => name.starts_with("M_"),
+            "/Engine/EngineMaterials" => {
+                matches!(name, "DefaultPhysicalMaterial" | "PhysMat_Rubber")
+            }
+            "/Game/Materials" => name == "SoundBlocker_Pys_Mat",
+            _ => false,
+        }
+}
+
 fn check_stop_members(
     group: &NetFieldExportGroup,
     source_first: bool,
@@ -404,14 +514,7 @@ fn check_stop_members(
     let mut iter = rows.iter();
     let mut member = |slot, sig: Signature, bits| {
         let row = iter.next().ok_or(StopError::Framing)?;
-        require(
-            same_source(first, row)
-                && row.handle == 2
-                && row.field_name.as_deref().and_then(|s| s.split_once('.'))
-                    == Some((STOP_RPC, sig.0))
-                && row.compatible_checksum == Some(sig.1)
-                && declares(group, slot, &[sig]),
-        )?;
+        require(argument(first, row, 2, STOP_RPC, sig) && declares(group, slot, &[sig]))?;
         if row.bit_count != bits {
             return Err(StopError::Framing.into());
         }
@@ -503,14 +606,11 @@ pub(crate) fn input_rows(
         player.actor_net_guid != 0
             && player.actor_net_guid & 1 == 0
             && player.object_net_guid.is_none()
-            && same_source(player, data)
-            && rows.iter().zip(INPUT_FIELDS).all(|(row, &(name, crc))| {
-                row.group_path.as_ref() == CONTROLLER
-                    && row.handle == 0
-                    && row.field_name.as_deref().and_then(|s| s.split_once('.'))
-                        == Some((INPUT_RPC, name))
-                    && row.compatible_checksum == Some(crc)
-            }),
+            && player.group_path.as_ref() == CONTROLLER
+            && rows
+                .iter()
+                .zip(INPUT_FIELDS)
+                .all(|(row, &sig)| argument(player, row, 0, INPUT_RPC, sig)),
     )?;
     if player.bit_count != 32
         || player.value_i64() != Some(i64::from(id))

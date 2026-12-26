@@ -800,6 +800,8 @@ impl ReplicationSink for ExportSink<'_> {
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
+mod melee_tests;
+#[cfg(test)]
 mod stop_tests;
 
 #[cfg(test)]

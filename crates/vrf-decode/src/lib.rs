@@ -37,6 +37,7 @@
 //! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
+//! | `melee` | Complete melee impact calls and individual HitResult windows |
 //! | `reset_pose` | Opt-in reader for character reset transforms |
 //! | `replicated` | Strict inventory, reward, asset, voice and force-module array decoders |
 //! | `temporary_death` | Opt-in reader for temporary-death section changes |
@@ -81,6 +82,7 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+pub mod melee;
 
 pub mod replicated;
 pub mod reset_pose;

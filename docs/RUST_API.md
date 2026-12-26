@@ -395,14 +395,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `TrackedRewards` | New capacity and sparse writes to the nine reward words, name, localized text history, instances, grant strategy and source. |
 | `InputCapture` | A main-stream controller call with a signed player ID and a typed `InputEvent`. The two consecutive parameter rows belong to this single RPC. |
 | `EffectStop` | One main-stream continuous-effect stop with its ID, source, local and transient flags, optional numeric stop code and optional movement clock. |
+| `MeleeImpact` | One main-stream hit result with trace, impact, references, bone name and optional backstab flag. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
 current packet's `fields` slice and restart with each callback. A single
 parameter observation covers just its parameter, even if another part of
-that RPC requires a raw fallback. `InputCapture` and `EffectStop` check a
-complete call and cover its parameters or the refused call's retained
-rows. Check the enclosing read's quality counters too.
+that RPC requires a raw fallback. `InputCapture`, `EffectStop` and
+`MeleeImpact` check a complete call and cover its parameters or the
+refused call's retained rows. Check the enclosing read's quality counters too.
 
 `Counts::iter()` covers every supported route, including zeros. Each
 `observed` is either `decoded`, `unmeasured` on this branch, a declaration
@@ -438,6 +439,27 @@ to six parameter windows. `consumed_bits` sums those windows. The
 standalone `vrf_decode::continuous_effects::StopLayout` checks the whole
 RPC, including its clear prefix, parameter order and exact terminator.
 Its caller must verify the declarations and manager identity.
+
+For `MeleeImpact`, the source row identifies the weapon and its melee
+attack component. The hit result has separate NetGUIDs for the physical
+material, hit actor and hit component. Zero is a null reference. A hit can
+carry an actor with no component, or a bone name without an actor. The
+reader checks the source component's outer, the material package and
+every nonzero hit component's outer in the live GUID cache.
+
+The trace fraction locates the hit along `trace_start` to `trace_end`.
+Positions retain whole replay units. Divide each signed normal component
+by 32767 for its fixed-point value. An omitted impact point, impact normal,
+penetration depth, item or backstab flag stays `None`. The only transmitted
+backstab value observed was true. A hit alone establishes neither damage
+nor a kill. One call counts as one element with one or two parameter
+windows. The layout was observed on 26 of the 29 measured builds. It is
+disabled on 12.10, 12.11 and 13.00, and in checkpoints.
+
+For a standalone `HitResult` field use `vrf_decode::melee::decode` on
+`raw_bits` and `bit_count`. Use `vrf_decode::melee::decode_rpc` on the complete
+bounded RPC to preserve the backstab argument. Both require the caller to
+check the exact melee declarations, branch and references.
 
 For `TrackedRewards`, resize the list first and apply each write at its
 zero-based index. An omitted member retains its prior value, which may be
