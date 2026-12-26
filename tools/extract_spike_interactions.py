@@ -17,7 +17,8 @@ and kept (a plant keeps its own fields and a null start). A replicated site
 value that differs from the destination name is counted, not used to name the
 site or treated as a failure. Site A is never assumed for a plant call the
 exporter cut short (a bare `BombPlantedRPC` row, counted) or whose `PlantSite`
-could not be read: the site is then null unless a replicated value names it.
+could not be read. The same rule applies if candidates for an ambiguous bomb
+join wrote a site. Only a readable, attributable value can then name it.
 
 **Defuse attempts** come from `TimedBomb_C` property writes, replayed in packet
 order per bomb lifetime (a dormant wake continues it): `BombDefuseState` 1 opens an attempt, 0 closes it as
@@ -26,7 +27,7 @@ with no closing write ends at the bomb actor's close as `bomb_closed` (the
 spike exploded mid-defuse) and is `open_at_end` only when the actor never closes.
 A stop followed by a restart in one frame can leave the state unchanged.
 Split only when the same component and defuser identify one open attempt
-and its bomb writes progress afterwards, without another state write.
+and its bomb writes usable progress afterwards, without another state write.
 `CurrentDefuser` names the defuser (it follows the state write in the same
 packet). A completion's packet also writes the final `DefuseProgress` and
 section 2 after the state (24 of 24 completions), so both belong to the attempt;
@@ -247,6 +248,7 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
                 guid = row["actor_net_guid"]
                 index = lifetime_index(events.get(guid, ()), (time_ms, packet, ordinal))
                 row["lifetime"] = guid, index
+                row["value"] = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
                 writes.append((ordinal, row))
         if first_call < len(calls):
             _restart(calls[first_call:], writes, bombs, defuses, counts)
@@ -431,12 +433,17 @@ def _restart(calls, writes, bombs, defuses, counts):
     if (bomb["open"]["start_time_ms"] >= time
             or any(row["lifetime"] != key for _, row in writes)
             or {row["field_name"] for _, row in writes} - {"TimeRemainingToExplode", "DefuseProgress"}
-            or not any(row["field_name"] == "DefuseProgress" for _, row in writes)):
+            or not any(row["field_name"] == "DefuseProgress" and row["value"] is not None for _, row in writes)):
         return
     _close_defuse(bomb["open"], bomb, time, stop["packet_id"], "cancelled")
     bomb["open"] = _new_defuse(time, start["packet_id"], bomb, who)
     defuses.append(bomb["open"])
     counts["defuse restarts recovered from paired RPCs"] += 1
+
+
+def _in_packet(observation, packet):
+    """Use the adjacent defuser or completion only in its own packet."""
+    return observation[1] if observation and observation[0] == packet else None
 
 
 def _bomb_row(row, bombs, defuses, planted_at_site, counts):
@@ -446,28 +453,27 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
         bomb = {"guid": actor[0], "open": None, "section": None, "remaining": None,
                 "last_defuser": None, "completed": None}
         bombs[actor] = bomb
-    value = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
-    if value is None:
-        if name == "CurrentDefuser":
-            bomb["last_defuser"] = None
-        if name == "PlantedAtSite":
-            planted_at_site.setdefault(actor, []).append(None)
-        return
-    attempt = bomb["open"]
-    completed = bomb["completed"]
-    if attempt is None and completed is not None and completed[0] == packet:
-        attempt = completed[1]
-    if name == "BombDefuseState":
-        _defuse_state(bomb, value, row, defuses, counts)
-        bomb["last_defuser"] = None  # a single write cannot identify two starts
+    value = row["value"]
+    attempt = bomb["open"] or _in_packet(bomb["completed"], packet)
+    if name == "PlantedAtSite":
+        planted_at_site.setdefault(actor, []).append(value)
+    elif name == "TimeRemainingToExplode":
+        bomb["remaining"] = value
     elif name == "CurrentDefuser":
-        _defuser(bomb, value, packet, counts)
+        _defuser(bomb, attempt, value, packet, counts)
+    elif name == "BombDefuseState":
+        if value is not None:
+            _defuse_state(bomb, value, row, defuses, counts)
+        bomb["last_defuser"] = None
     elif name == "CurrentDefuseSection":
-        bomb["section"] = value
+        bomb["section"] = value  # An unreadable write also supersedes the previous snapshot.
         if attempt is not None:
-            attempt["sections_written"].append(value)
-            if attempt["outcome"] is not None:  # written after the completion
+            if value is not None:
+                attempt["sections_written"].append(value)
+            if attempt["outcome"] is not None:
                 attempt["section_at_end"] = value
+    elif value is None:
+        return
     elif name == "DefuseProgress":
         if attempt is not None:
             attempt["progress_writes"] += 1
@@ -475,21 +481,11 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
                 attempt["progress_first"] = attempt["progress_max"] = value
             attempt["progress_last"] = value
             attempt["progress_max"] = max(attempt["progress_max"], value)
-    elif name == "TimeRemainingToExplode":
-        bomb["remaining"] = value
     elif name == "BombHasBeenDefused":
         if attempt is not None:
             attempt["bomb_has_been_defused"] = bool(value)
         else:
             counts["BombHasBeenDefused outside an attempt"] += 1
-    else:  # PlantedAtSite
-        planted_at_site.setdefault(actor, []).append(value)
-
-
-def _packet_defuser(bomb, packet):
-    """The defuser the bomb named in this very packet, or None."""
-    last = bomb["last_defuser"]
-    return last[1] if last and last[0] == packet else None
 
 
 def _defuse_state(bomb, value, row, defuses, counts):
@@ -501,14 +497,14 @@ def _defuse_state(bomb, value, row, defuses, counts):
         if attempt is not None:
             counts["defuse starts that superseded an open attempt"] += 1
             _close_defuse(attempt, bomb, time_ms, packet, "superseded")
-        bomb["open"] = _new_defuse(time_ms, packet, bomb, _packet_defuser(bomb, packet))
+        bomb["open"] = _new_defuse(time_ms, packet, bomb, _in_packet(bomb["last_defuser"], packet))
         defuses.append(bomb["open"])
     elif value not in (0, 2):
         counts["defuse states of another value"] += 1
     elif attempt is None:
         counts[f"defuse state {value} without an open attempt"] += 1
         if value == 2:  # a completion with no start keeps its own fields
-            orphan = _new_defuse(None, None, bomb, _packet_defuser(bomb, packet))
+            orphan = _new_defuse(None, None, bomb, _in_packet(bomb["last_defuser"], packet))
             _close_defuse(orphan, bomb, time_ms, packet, "completed")
             defuses.append(orphan)
             bomb["completed"] = (packet, orphan)
@@ -519,32 +515,25 @@ def _defuse_state(bomb, value, row, defuses, counts):
             bomb["completed"] = (packet, attempt)
 
 
-def _defuser(bomb, value, packet, counts):
+def _defuser(bomb, attempt, value, packet, counts):
     """Apply one `CurrentDefuser` write; 0 names nobody."""
-    if not value:
-        bomb["last_defuser"] = None
+    bomb["last_defuser"] = (packet, value) if value else None
+    if not value or attempt is None:
         return
-    bomb["last_defuser"] = (packet, value)
-    attempt, completed = bomb["open"], bomb["completed"]
-    if attempt is None:
-        if completed is None or completed[0] != packet:
-            return
-        attempt = completed[1]
-    elif attempt["defuser_net_guid"] is None:
-        counts["defusers written after the start"] += 1
     if attempt["defuser_net_guid"] is None:
+        counts["defusers written after the start"] += attempt is bomb["open"]
         attempt["defuser_net_guid"] = value
+        bomb["last_defuser"] = None  # Already consumed, including by a same-packet completion.
     elif attempt["defuser_net_guid"] != value:
         counts["defusers that changed within an attempt"] += 1
 
 
 def _blank_plant():
-    return {"start_time_ms": None, "start_packet_id": None, "end_time_ms": None,
-            "end_packet_id": None, "duration_ms": None, "outcome": None, "planter_net_guid": None,
-            "start_site_param": None, "end_site_param": None, "bomb_planter_net_guid": None,
-            "plant_x": None, "plant_y": None, "plant_z": None, "plant_site_param": None,
-            "site": None, "site_index": None, "destination_net_guid": None,
-            "destination_path": None, "bomb_net_guid": None, "planted_at_site_property": None}
+    return dict.fromkeys((
+        "start_time_ms", "start_packet_id", "end_time_ms", "end_packet_id", "duration_ms", "outcome",
+        "planter_net_guid", "start_site_param", "end_site_param", "bomb_planter_net_guid", "plant_x",
+        "plant_y", "plant_z", "plant_site_param", "site", "site_index", "destination_net_guid",
+        "destination_path", "bomb_net_guid", "planted_at_site_property"))
 
 
 def _close_plant(plant, outcome, call):
@@ -601,23 +590,18 @@ def _pair_plants(calls, counts) -> list:
     return plants
 
 
-def _site_index(prop_values: list, param, unreadable: bool, counts) -> int | None:
-    """The site number from the replicated `PlantedAtSite` writes and the
-    `PlantSite` parameter. Neither sent is the omitted default A; a disagreement,
-    two property values or a source that was sent but not read (`unreadable`
-    parameter, or a property without a value) is None."""
-    usable = [v for v in prop_values if v is not None]
-    if len(usable) > 1:
-        counts["plant site sources disagree"] += 1
-    replicated = [v for v in (usable[0] if len(usable) == 1 else None, param) if v is not None]
-    if len(set(replicated)) > 1:
+def _site_index(plant, prop_values, unreadable, counts):
+    """A usable property or RPC value names the site. Never default past a lost write."""
+    param = plant["plant_site_param"]
+    usable = [value for value in prop_values if value is not None]
+    if len(usable) == 1:
+        plant["planted_at_site_property"] = usable[0]
+    if len(usable) > 1 or (usable and param is not None and usable[0] != param):
         counts["plant site sources disagree"] += 1
         return None
-    if len(usable) > 1:
-        return None
-    if replicated:
-        return replicated[0]
-    if unreadable or len(usable) != len(prop_values):
+    if param is not None or usable:
+        return param if param is not None else usable[0]
+    if unreadable or prop_values:
         return None
     counts["plant sites from default A"] += 1
     return 0
@@ -657,12 +641,12 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
         prop_values = []
         if len(spawned) == 1 and times[plant["end_time_ms"]] == 1:
             prop_values = planted_at_site.get(spawned[0], [])
-            usable = [v for v in prop_values if v is not None]
             plant["bomb_net_guid"] = spawned[0][0]
-            plant["planted_at_site_property"] = usable[0] if len(usable) == 1 else None
         else:
             counts["plants without a bomb actor"] += 1
-        plant["site_index"] = _site_index(prop_values, plant["plant_site_param"], unreadable, counts)
+            # An explicit write on an unassignable candidate is not an omitted enum.
+            unreadable |= any(actor in planted_at_site for actor in spawned)
+        plant["site_index"] = _site_index(plant, prop_values, unreadable, counts)
         plant["site"] = SITE_LETTERS.get(plant["site_index"])
         if letter is not None and plant["site"] is not None and letter != plant["site"]:
             counts["BombDestination name disagrees with plant_site"] += 1

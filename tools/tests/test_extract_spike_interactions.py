@@ -362,6 +362,25 @@ class PlantTests(SpikeFixture):
         c = document["counts"]
         self.assertEqual((c["bomb RPC unrecognised calls"], c["bomb RPC unrecognised members"]), (1, 1))
 
+    def test_an_ambiguous_bomb_property_is_not_evidence_for_the_omitted_default(self):
+        for param in (None, 2):
+            with self.subTest(param=param):
+                document = self.build(planted(6000, 31, A["pawn"], site=param),
+                                      bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=1),
+                                      spawns={BOMB_1: 6000, BOMB_2: 6000})
+                plant, = document["plant_attempts"]
+                self.assertIsNone(plant["bomb_net_guid"])
+                self.assertIsNone(plant["planted_at_site_property"])
+                self.assertEqual(plant["site_index"], param)
+                self.assertEqual(document["counts"]["plant sites from default A"], 0)
+                self.assertEqual(document["counts"]["plants without a bomb actor"], 1)
+
+    def test_an_explicit_bomb_site_cannot_turn_into_two_default_sites(self):
+        document = self.build(planted(6000, 30, A["pawn"]), planted(6000, 31, B["pawn"]),
+                              bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=2))
+        self.assertEqual([plant["site_index"] for plant in document["plant_attempts"]], [None, None])
+        self.assertEqual(document["counts"]["plant sites from default A"], 0)
+
     def test_a_bomb_actor_is_linked_only_when_exactly_one_spawned_at_the_plant_time(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
                               spawns={BOMB_1: 6000, BOMB_2: 6000})
@@ -398,6 +417,52 @@ class PlantTests(SpikeFixture):
 
 
 class DefuseTests(SpikeFixture):
+    def test_unreadable_progress_cannot_prove_a_same_frame_restart(self):
+        for value in (float("nan"), float("inf"), None):
+            with self.subTest(value=value):
+                doc = self.build(
+                    defuse_state(6000, 50, 1, defuser=A["pawn"]),
+                    rpc(6400, 53, "BombDefuseStopRPC", bit_count=0),
+                    ref(6400, 54, "BombDefuseStartRPC.Defuser", A["pawn"]),
+                    bomb(6400, 55, BOMB_1, "DefuseProgress", value_f64=value),
+                    defuse_state(6900, 56, 2))
+                self.assertEqual(doc["counts"]["defuse restarts recovered from paired RPCs"], 0)
+                self.assertEqual([a["duration_ms"] for a in doc["defuse_attempts"]], [900])
+                counter = ("TimedBomb rows without a usable value" if value is None
+                           else "TimedBomb rows with a non-finite value")
+                self.assertEqual(doc["counts"][counter], 1)
+
+    def test_unreadable_section_and_timer_writes_invalidate_the_earlier_snapshot(self):
+        document = self.build(
+            bomb(6000, 48, BOMB_1, "CurrentDefuseSection", value_i64=1),
+            bomb(6000, 49, BOMB_1, "TimeRemainingToExplode", value_f64=18.0),
+            defuse_state(6100, 50, 1, defuser=A["pawn"]),
+            bomb(6200, 51, BOMB_1, "CurrentDefuseSection", bit_count=0, raw_bits=b""),
+            bomb(6300, 52, BOMB_1, "TimeRemainingToExplode", value_f64=float("nan")),
+            defuse_state(6400, 53, 0), defuse_state(6500, 54, 1),
+            bomb(6600, 55, BOMB_1, "TimeRemainingToExplode", value_f64=13.0),
+            defuse_state(6700, 56, 2))
+        first, second = document["defuse_attempts"]
+        self.assertEqual([first["section_at_start"], first["time_remaining_at_start"]], [1, 18.0])
+        self.assertEqual([first["section_at_end"], first["time_remaining_at_end"]], [None, None])
+        self.assertEqual([second["section_at_start"], second["time_remaining_at_start"]], [None, None])
+        self.assertEqual(second["time_remaining_at_end"], 13.0)
+
+    def test_an_unreadable_post_completion_section_does_not_preserve_the_half(self):
+        doc = self.build(defuse_state(6000, 50, 1),
+                         bomb(6500, 51, BOMB_1, "CurrentDefuseSection", value_i64=1),
+                         defuse_state(6700, 52, 2),
+                         bomb(6700, 52, BOMB_1, "CurrentDefuseSection", bit_count=0, raw_bits=b""))
+        attempt, = doc["defuse_attempts"]
+        self.assertEqual(attempt["sections_written"], [1])
+        self.assertIsNone(attempt["section_at_end"])
+
+    def test_an_attributed_reference_cannot_also_name_the_next_start(self):
+        for state in (1, 2):
+            with self.subTest(state=state):
+                doc = self.build(defuse_state(6000, 50, state, defuser=A["pawn"]), defuse_state(6000, 50, 1))
+                self.assertEqual([row["subject"] for row in doc["defuse_attempts"]], ["subject-a", None])
+
     def test_a_cancelled_attempt_keeps_its_duration_progress_and_time_remaining(self):
         document = self.build(
             bomb(5900, 49, BOMB_1, "TimeRemainingToExplode", value_f64=40.0, bit_count=64),

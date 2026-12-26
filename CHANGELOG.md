@@ -141,7 +141,9 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 - Scope spike attempts to the round, component and bomb lifetime. Count
   repeated switch events, respect defuser clears and require a shared
-  defuser for checkpoint credit. Refuse conflicting typed and raw scalar
+  defuser for checkpoint credit. Clear unreadable defuse snapshots, require
+  usable progress for a restart and keep ambiguous bomb sites unknown.
+  Refuse conflicting typed and raw scalar
   evidence in the spike interaction and gunfight reports.
 - Reject invalid checkpoint declaration keys and non-text names in the
   shared readers. A member with an out-of-range handle or a different

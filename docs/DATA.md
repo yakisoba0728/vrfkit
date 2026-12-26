@@ -1427,7 +1427,12 @@ effect are unique at that time. The defuse state, defuser, timer and
 checkpoint history belong to one bomb lifetime. Waking from dormancy
 continues that history. A fresh open starts a new one even if the GUID
 has appeared before. A checkpoint number requires a unique overlapping
-attempt and a confirmed matching defuser.
+attempt and a confirmed matching defuser. One `CurrentDefuser` write can
+identify only one attempt. A same-frame stop and start require a usable
+progress write on that bomb before they can split an attempt. Unreadable
+timer or section updates clear the corresponding snapshot. If more than
+one bomb or plant could own a site write, an omitted RPC site remains
+unknown in the interactions report.
 
 In 1,073 exports every one of the 3,490 `spikeDefused` events had a single
 completion write. `BombDefuseState` 2 followed its event by 7 to 9 ms.
