@@ -130,9 +130,9 @@ use a stack buffer for the callback, with a sized `String` for longer keys.
 
 Code: `NetGuidCache::index_group` in `crates/vrf-schema/src/cache.rs`.
 
-A new group registers only itself; a changed identity or a reused index still
-rebuilds. Merging fields under the same canonical path and index leaves those
-lookup keys intact.
+A new group registers only itself. Moving an existing group to another
+index updates the index in place. Changing the path spelling or replacing a
+group rebuilds the lookups, subject to a per-cache limit.
 Rebuilding every group on every add cost a checkpoint of n groups n(n+1)/2
 registrations: 3.6-4.5 million per export where 14-17 thousand are needed.
 `export --checkpoints` on three 84-89 MB 13.05/13.06 replays, 7 alternating
@@ -172,9 +172,9 @@ counters; the channel peak is `MAX_ACTIVE_CHANNELS`'s doc).
 
 Code: the module doc of `crates/vrf-net/src/pipeline/mod.rs`.
 
-The reader allocates nothing per packet, bunch or content block; the channel
-table grows once per distinct channel index (232 on the reference replay),
-never per bunch.
+The reader borrows ordinary packets, bunches and content blocks. Each partial
+assembly owns a buffer. The channel table grows once per distinct channel
+index (232 on the reference replay).
 
 ### Packet processing is interleaved
 

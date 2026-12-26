@@ -289,7 +289,8 @@ vrfkit export replay.vrf --out out/replay --checkpoints
 tables and `manifest.json`). Anything else in it -- the replay itself, a
 subdirectory, another tool's output, `desktop.ini` -- makes `export` exit 1
 before decoding and name what it found, because publishing replaces the whole
-directory.
+directory. A symlink to an existing directory stays in place and the
+export replaces its target. A dangling link fails before decoding.
 
 `--checkpoints` reads the Checkpoint chunks too and **additionally** writes
 `checkpoint_fields`, `checkpoint_actors`, `checkpoint_net_guids`,
@@ -748,8 +749,10 @@ Every loss and fallback counter for the run, including the checkpoint pass when
 
 Beside `quality`, `dropped_field_exports`, `replaced_export_groups` and
 `renamed_field_exports` count net-field exports the cache could not place and
-declarations that replaced a group or renamed what later rows mean; all are
-expected to be 0.
+declarations that replaced a group or renamed what later rows mean in the main
+stream. `quality.checkpoints` reports the snapshot totals separately as
+`checkpoint_dropped_field_exports`, `checkpoint_replaced_export_groups` and
+`checkpoint_renamed_field_exports`. All six counts should be zero.
 
 `content_blocks_lost` is `content_block_framing_failures +
 malformed_content_blocks + transform_failures + field_stream_failures +
@@ -863,6 +866,8 @@ and accepts only the measured packed zero velocity.
 | `check_decode_errors_corpus.py` | Overlay type errors, struct blob failures, array/leaf/truncated-RPC/movement failures, unwalked CNC brute-force payloads and native component failures (the zero-required counters of `verify_build_corpus.py`), plus every network loss counter of that audit in the main pass and, with `--checkpoints`, in the checkpoint pass (malformed packets, bunch headers, framing, partial reassembly, reopens, unopened channels, resource limits, unread exports), and envelope/header counter consistency. Preserved RPC payloads, main-pass `RPC suffix bits` and `Checkpoint loss` skipped bits are legitimately nonzero: printed here, never gated. Fails when a work counter behind a gate never moves; gates lacking observed work print as unbacked. Top level; `--recursive` for subdirectories, `--checkpoints` to also decode Checkpoint chunks |
 | `corpus_scan.py` | Not a check: the `.vrf` discovery `validate_corpus.py` and `check_decode_errors_corpus.py` share, so the two cannot glob a directory differently without saying so (non-recursive by default) |
 | `summary_counters.py` | Not a check: the export summary's counter lines as one table (each pattern anchored on the whole line; a Python test reads every line back out of `summary.rs`) plus the helpers that run vrfkit and resolve, skip or pin a baseline's input; read by `check_export_baseline.py`, `check_decode_errors_corpus.py` and `verify_build_corpus.py` |
+| `domain_lifetimes.py` | Tracks actor lifetimes across dormancy and channel changes. A wake continues an existing lifetime. |
+| `domain_report.py` | Builds extractor receipts from transitive local imports and checks that summaries include every recorded counter. |
 | `export_scan.py` | Not a check: the export discovery that names the staging and backup directories an interrupted `vrfkit export` leaves ([section 2](#if-an-export-is-interrupted)), so no tool counts one as an export |
 | `check_component_remaps.py` | Whether each component remap still matches, from an export alone (so it works on a build with no baseline, the case a renamed component would slip through). Exits 1 on a broken pair or an unparsable Rust table entry, 2 when there is no `fields.parquet`; re-derive a pair with `extract_component_classes` ([below](#reading-the-installed-game)) |
 | `check_checksum_types.py` | Whether each overlay type hashes to the replay's own `compatible_checksum`: recomputes Unreal's checksum from the C++ type vrfkit decodes and sorts every typed identity into match / mismatch / untestable (enums, object references of an unknown class and members whose parent checksum is unknown are untestable, never a match), and checks every `checksum_table.rs` checksum under the names that carry it. Needs only manifests (`--export`, or `--corpus`). A mismatch kept on purpose is listed with reason and evidence in `tools/fixtures/checksum_types_expected.json` by exact shape; exit 1 on an unlisted mismatch or a listed item that applies but covers nothing (STALE), 2 on a malformed list. `--corpus` also lists directories left without a manifest. Method and limits: [CHECKSUM_TYPES.md](CHECKSUM_TYPES.md) |
@@ -942,8 +947,9 @@ prints as `?`.
 The summary goes to stderr with every counter, zeros included (among them
 `indexed_files_dropped`) and each container's id, size and modification time
 (`ucas_modified_unix` in JSON); an unreadable size or time is `?` (`null` in
-JSON). Exit 0 means every package was read to its last compressed byte and every
-self-check held (each rebuilt script path hashes to the stored index, each
+JSON). `containers_failed` counts unreadable non-global containers. Exit 0
+means the extractor read the blocks needed for the selected package headers
+and every self-check held (each rebuilt script path hashes to the stored index, each
 package name to its chunk id); 1 means something could not be read or a check
 failed (readable rows are still written); 2 is a usage or setup error. The
 legacy `.pak` files have encrypted indexes and are not read; the summary lists
@@ -1385,7 +1391,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 4188 Python tests.
+1287 Rust tests (Windows), 1286 Rust tests (non-Windows), and 4259 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

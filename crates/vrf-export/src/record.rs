@@ -181,7 +181,7 @@ impl FieldRecord {
 
 /// A single movement sample ready for export: one decoded move, nothing
 /// merged. Every field is set; a variant-0 move carries no velocity and gets
-/// 0.0 (none in the 157,457,629 measured, `vrf_movement` crate docs).
+/// 0.0. Use `move_type == 0` to distinguish that case.
 #[derive(Debug, Clone, Copy)]
 pub struct MovementRecord {
     /// Replay time in milliseconds when the packet was read.

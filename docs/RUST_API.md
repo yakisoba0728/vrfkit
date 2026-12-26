@@ -474,8 +474,8 @@ cache; they do not impose a fixed total memory bound.
 Checkpoint GUID declarations also have a separate fixed 256 MiB cumulative
 resolved-path byte budget, including repeated/indexed paths. Excess is reported
 as a typed `SchemaError::ResourceLimit` before the refused entry's callback or
-cache insertion. It resets per checkpoint and does not change the two fields
-of `SchemaLimits`; see [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-guid-path-expansion).
+cache insertion. It resets per checkpoint independently of `SchemaLimits`.
+See [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-guid-path-expansion).
 
 ### Failure ordering and migration
 
@@ -614,6 +614,15 @@ These `vrf_decode` items had no caller in the workspace and were removed:
 | `structs::decode_team_economy` | `structs::decode_team_economy_declared` with the group's declared names |
 | `cnc::AbilitiesActivation`, `cnc::decode_abilities_and_buffs_inner` | `fastarray` or `gameplay_effects::decode` |
 | `cnc::brute_force_function_count`, `cnc::BruteForceResult`, `cnc::MAX_BRUTE_FORCE_BITS` | nothing; with a known count, `cnc::decode_cnc_payload` or `cnc::decode_cnc_reader` |
+
+Other removals include the unused little-endian helpers
+`vrf_transform::helpers::{read_u32, read_u64, write_u32, write_u64}` and the
+unconstructed `NetError` variants `MalformedPacket`, `PartialSequence` and
+`PayloadOverrun`. Use the standard integer byte conversions and remove dead
+match arms. Register declarations through `NetGuidCache` so its limits and
+lookup tables stay in sync. `NetGuidCache::get_group_by_index_mut` and
+`NetFieldExportGroup::merge_from` are gone. `SchemaLimits::with_max_lookup_rebuilds`
+sets the per-cache rebuild budget, which defaults to 256.
 
 When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
 existing buckets. If the 4,096-bucket cap leaves room for only some new

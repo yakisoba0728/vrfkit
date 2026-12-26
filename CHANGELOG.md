@@ -78,6 +78,12 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 Source-breaking for some callers; existing `ReplayReader` calls still compile. See
 [Additions after 0.9.0](docs/RUST_API.md#additions-after-090).
 
+- Limit schema lookup rebuilds and keep canonical paths ahead of aliases.
+  `SchemaLimits::with_max_lookup_rebuilds` sets the budget. Register groups
+  via the cache. The unused mutable group lookup and direct group merge,
+  transform integer helpers, three unused network error variants and unused
+  overlay entry points have been removed. The [migration guide](docs/RUST_API.md#additions-after-090)
+  lists the names and replacements.
 - `vrf_decode::FieldType` gains `UniqueNetIdRepl` and
   `StationaryRepMovement { location }`, and `DecodeError` gains
   `UnsupportedStationaryMovement`: an exhaustive `match` needs new arms.
