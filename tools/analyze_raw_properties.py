@@ -453,68 +453,45 @@ def summary_document(
     }
 
 
-def _build_lines(build: str, d: dict, replays: int, widths: list) -> list[str]:
-    return [
-        f"=== release-{build} aggregate ===",
-        f"replays: {replays}",
-        f"field rows: {d['field_rows']}",
-        f"replicated-property rows: {d['replicated_property_rows']}",
-        f"raw-only property rows: {d['raw_only_property_rows']} "
-        f"({_percent(d['raw_only_property_rows'], d['replicated_property_rows'])})",
-        f"named raw-only / unnamed rows: {d['named_raw_only_rows']} / {d['unnamed_rows']}",
-        f"unnamed rows preserving raw_bits: {d['unnamed_raw_rows']} "
-        f"({_percent(d['unnamed_raw_rows'], d['unnamed_rows'])})",
-        f"unnamed typed / missing raw_bits: {d['unnamed_typed_rows']} / {d['unnamed_missing_raw_rows']}",
-        f"unnamed raw_bits with wrong byte length: {d['unnamed_wrong_raw_length_rows']}",
-        "unnamed rows with compatible checksum / sentinel handle: "
-        f"{d['unnamed_checksum_rows']} / {d['unnamed_sentinel_handle_rows']}",
-        "unnamed zero / nonzero payload rows: "
-        f"{d['unnamed_zero_payload_rows']} / {d['unnamed_nonzero_payload_rows']}",
-        "unnamed byte-aligned / non-byte-aligned rows: "
-        f"{d['unnamed_byte_aligned_rows']} / {d['unnamed_non_byte_aligned_rows']}",
-        "top unnamed widths (bits:rows): "
-        + (", ".join(f"{bits}:{count}" for bits, count in widths) or "none"),
-        "",
-    ]
+def _build_text(build: str, data: dict, replays: int, widths: list) -> str:
+    return """=== release-{build} aggregate ===
+replays: {replays}
+field rows: {field_rows}
+replicated-property rows: {replicated_property_rows}
+raw-only property rows: {raw_only_property_rows} ({raw_percent})
+named raw-only / unnamed rows: {named_raw_only_rows} / {unnamed_rows}
+unnamed rows preserving raw_bits: {unnamed_raw_rows} ({preserved_percent})
+unnamed typed / missing raw_bits: {unnamed_typed_rows} / {unnamed_missing_raw_rows}
+unnamed raw_bits with wrong byte length: {unnamed_wrong_raw_length_rows}
+unnamed rows with compatible checksum / sentinel handle: {unnamed_checksum_rows} / {unnamed_sentinel_handle_rows}
+unnamed zero / nonzero payload rows: {unnamed_zero_payload_rows} / {unnamed_nonzero_payload_rows}
+unnamed byte-aligned / non-byte-aligned rows: {unnamed_byte_aligned_rows} / {unnamed_non_byte_aligned_rows}
+top unnamed widths (bits:rows): {widths}
+""".format(build=build, replays=replays, **data,
+           raw_percent=_percent(data["raw_only_property_rows"], data["replicated_property_rows"]),
+           preserved_percent=_percent(data["unnamed_raw_rows"], data["unnamed_rows"]),
+           widths=", ".join(f"{bits}:{count}" for bits, count in widths) or "none")
 
 
-def _recurrence_lines(recurrence: dict) -> list[str]:
-    layouts = recurrence["top_anonymous_layouts"]
-    return [
-        "=== Anonymous structural recurrence ===",
-        f"field signatures: {recurrence['field_signatures']}",
-        f"rows in repeated signatures: {recurrence['rows_in_repeated_signatures']}",
-        "signatures seen in multiple replays / builds: "
-        f"{recurrence['signatures_seen_in_multiple_replays']} / "
-        f"{recurrence['signatures_seen_in_multiple_builds']}",
-        "repeated signatures with constant / varying payload: "
-        f"{recurrence['repeated_constant_payload_signatures']} / "
-        f"{recurrence['varying_payload_signatures']}",
-        "property updates containing unnamed rows: "
-        f"{recurrence['property_updates_with_unnamed_rows']}",
-        f"distinct unnamed layouts: {recurrence['distinct_unnamed_layouts']}",
-        f"updates in repeated layouts: {recurrence['updates_in_repeated_layouts']}",
-        "layouts seen in multiple replays / builds: "
-        f"{recurrence['layouts_seen_in_multiple_replays']} / "
-        f"{recurrence['layouts_seen_in_multiple_builds']}",
-        "per-build structural reuse:",
-        *(
-            f"  release-{build}: {item['field_signatures']} signatures; "
-            f"{item['rows_using_cross_build_signature']}/"
-            f"{item['signature_rows']} rows use a cross-build signature; "
-            f"{item['layouts']} layouts; "
-            f"{item['updates_using_cross_build_layout']}/"
-            f"{item['layout_updates']} updates use a cross-build layout"
-            for build, item in recurrence["per_build"].items()
-        ),
-        "top anonymous layouts (rank:updates,fields,replays,builds):",
-        *(
-            f"  {layout['rank']}:{layout['updates']},{layout['fields_per_update']},"
-            f"{layout['replays']},{layout['builds']}"
-            for layout in layouts
-        ),
-        *([] if layouts else ["  none"]),
-    ]
+def _recurrence_text(data: dict) -> str:
+    reuse = ("\n  release-{build}: {field_signatures} signatures; "
+             "{rows_using_cross_build_signature}/{signature_rows} rows use a cross-build signature; "
+             "{layouts} layouts; {updates_using_cross_build_layout}/{layout_updates} updates use a cross-build layout")
+    layout = "  {rank}:{updates},{fields_per_update},{replays},{builds}"
+    return """=== Anonymous structural recurrence ===
+field signatures: {field_signatures}
+rows in repeated signatures: {rows_in_repeated_signatures}
+signatures seen in multiple replays / builds: {signatures_seen_in_multiple_replays} / {signatures_seen_in_multiple_builds}
+repeated signatures with constant / varying payload: {repeated_constant_payload_signatures} / {varying_payload_signatures}
+property updates containing unnamed rows: {property_updates_with_unnamed_rows}
+distinct unnamed layouts: {distinct_unnamed_layouts}
+updates in repeated layouts: {updates_in_repeated_layouts}
+layouts seen in multiple replays / builds: {layouts_seen_in_multiple_replays} / {layouts_seen_in_multiple_builds}
+per-build structural reuse:{reuse}
+top anonymous layouts (rank:updates,fields,replays,builds):
+{layouts}""".format(
+        **data, reuse="".join(reuse.format(build=build, **row) for build, row in data["per_build"].items()),
+        layouts="\n".join(layout.format_map(row) for row in data["top_anonymous_layouts"]) or "  none")
 
 
 def render_report(
@@ -526,27 +503,18 @@ def render_report(
 ) -> str:
     """Render aggregate-only output; structural keys never leave this function."""
     document = summary_document(inventory, eligible_by_build, selected_by_build, excluded, recursive)
-    lines = [
-        "=== Raw replicated-property inventory (identifier-redacted) ===",
-        (
-            f"corpus scope: {sum(eligible_by_build.values())} eligible replay(s); "
-            f"{excluded} replay(s) excluded by non-recursive discovery"
-            if not recursive
-            else f"corpus scope: {sum(eligible_by_build.values())} eligible replay(s); recursive"
-        ),
-    ]
-    for build in sorted(eligible_by_build):
-        lines.append(
-            f"release-{build}: {eligible_by_build[build]} eligible, "
-            f"{selected_by_build[build]} analyzed"
-        )
+    scope = "recursive" if recursive else f"{excluded} replay(s) excluded by non-recursive discovery"
+    lines = ["=== Raw replicated-property inventory (identifier-redacted) ===",
+             f"corpus scope: {document['scope']['eligible_replays']} eligible replay(s); {scope}"]
+    for build, data in document["builds"].items():
+        lines.append(f"release-{build}: {data['eligible_replays']} eligible, {data['analyzed_replays']} analyzed")
 
     lines.append("")
     for build in sorted(selected_by_build):
         # The widths rank by count, ties in the inventory's insertion order.
-        lines += _build_lines(build, document["builds"][build], inventory.build_replays[build],
-                              inventory.unnamed_widths[build].most_common(12))
-    lines += _recurrence_lines(document["structural_recurrence"])
+        lines.append(_build_text(build, document["builds"][build], inventory.build_replays[build],
+                                 inventory.unnamed_widths[build].most_common(12)))
+    lines.append(_recurrence_text(document["structural_recurrence"]))
     lines += [
         "",
         "integrity: FAIL -- unnamed property payload preservation "
@@ -644,10 +612,7 @@ def main(argv: list[str] | None = None) -> int:
     selected = _select_replays(args, candidates, builds)
 
     if unreadable:
-        print(
-            f"ERROR: {unreadable} replay header(s) unreadable; identifiers redacted",
-            file=sys.stderr,
-        )
+        print(f"ERROR: {unreadable} replay header(s) unreadable; identifiers redacted", file=sys.stderr)
         return 1
     if not selected:
         print("ERROR: no replay matched the selected builds", file=sys.stderr)
@@ -664,20 +629,11 @@ def main(argv: list[str] | None = None) -> int:
         # or field metadata, so none escapes as a traceback. The type and a
         # run-local ordinal keep the failure visible, and the exit is 1.
         except Exception as error:
-            print(
-                f"ERROR: replay-{ordinal:04d}: {type(error).__name__}; "
-                "source identifier redacted",
-                file=sys.stderr,
-            )
+            print(f"ERROR: replay-{ordinal:04d}: {type(error).__name__}; source identifier redacted", file=sys.stderr)
             return 1
 
-    report_args = dict(
-        inventory=inventory,
-        eligible_by_build=eligible,
-        selected_by_build=Counter(item.build for item in selected),
-        excluded=scan.excluded,
-        recursive=scan.recursive,
-    )
+    report_args = dict(inventory=inventory, eligible_by_build=eligible, excluded=scan.excluded,
+                       selected_by_build=Counter(item.build for item in selected), recursive=scan.recursive)
     if args.format == "json":
         print(json.dumps(summary_document(**report_args), indent=2, sort_keys=True))
     else:
