@@ -79,8 +79,15 @@ fn decode_rpc<const RAW: bool>(
     result.error_count = u32::from(reader.read_bit()?);
 
     let mut array_ordinal = 0;
-    while !reader.at_end() {
+    loop {
+        if reader.at_end() {
+            // A property ending on the RPC boundary is still missing its
+            // zero handle. Keep the decoded prefix and retain the raw RPC.
+            result.error_count += 1;
+            break;
+        }
         let Some((handle, payload_bits)) = reader.read_packed_field_header()? else {
+            result.error_count += u32::from(!reader.at_end());
             break;
         };
 
@@ -102,12 +109,6 @@ fn decode_rpc<const RAW: bool>(
             outcome => outcome?,
         }
         array_ordinal += 1;
-    }
-
-    // A 0 handle before the end leaves the rest unread. A drift can make the
-    // very first read return 0, which uncounted is exactly an empty RPC.
-    if !reader.at_end() {
-        result.error_count += 1;
     }
 
     Ok(result)

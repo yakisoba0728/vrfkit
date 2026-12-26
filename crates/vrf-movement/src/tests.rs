@@ -1236,3 +1236,24 @@ fn unknown_handles_are_skipped_by_their_length_at_both_levels() {
     assert_eq!(result.skipped_property_bits, 26);
     assert_eq!(result.fast_forward_flags, 0);
 }
+
+#[test]
+fn a_nonempty_rpc_must_end_with_its_own_zero_handle() {
+    let stream = real_stream(&[build_move(true, 42, 1.0, 2.0, 3.0)]);
+    let mut rpc = build_rpc_payload(8, &stream);
+    assert_eq!(decode(&rpc).0.error_count, 0);
+    rpc.truncate(rpc.len() - 8);
+    let (result, moves) = decode(&rpc);
+    assert_eq!(moves.len(), 1);
+    assert_eq!(result.component_complete, 1);
+    assert_eq!(result.error_count, 1, "the RPC itself is incomplete");
+
+    // The fast-forward property also needs a terminator. Zero payload
+    // bits remain the separately supported empty RPC.
+    let mut only_flag = BitWriter::new();
+    only_flag.bit(false).int_packed(1).int_packed(1).bit(true);
+    let flags = decode(&only_flag).0;
+    assert_eq!((flags.fast_forward_flags, flags.error_count), (1, 1));
+    assert_eq!(decode(&[false]).0.error_count, 1);
+    assert_eq!(decode(&[]).0.error_count, 0);
+}
