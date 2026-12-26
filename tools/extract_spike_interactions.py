@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import bisect
 import math
-import re
 from collections import Counter, defaultdict
 from itertools import groupby
 from operator import itemgetter
@@ -66,11 +65,10 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
-from export_scan import read_round_starts
+from export_scan import bomb_destinations, read_round_starts
 from player_identity import load_player_bodies, pending_bodies
 from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
-                       optional_scalar, read_selected, require_field_keys, string_codes, text_mask,
-                       unique_names)
+                       optional_scalar, require_field_keys, string_codes)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -78,7 +76,6 @@ DESTINATION_SUFFIX = "BombDestination_C_ClassNetCache"
 TIMED_BOMB_SUFFIX = "TimedBomb.TimedBomb_C"
 SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
 UNRESOLVED = "__vrfkit_unresolved"
-SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 RPC_PREFIXES = ("BombPlant", "BombDefuse")
 PLANT_START, PLANT_CANCEL, PLANTED = "BombPlantStartRPC", "BombPlantCancelRPC", "BombPlantedRPC"
@@ -193,13 +190,7 @@ def _vector(row, counts):
 
 def _site_letters(export: Path, counts) -> dict:
     """{destination net GUID: (letter, path)} of every `BombDestination_<letter>` in net_guids."""
-    table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                          lambda b: text_mask(b, "path", pc.starts_with, "BombDestination_"),
-                          u32_keys=("net_guid",))
-    names, conflicts = unique_names(zip(table["net_guid"], table["path"], strict=True))
-    counts["BombDestination GUIDs named two paths"] = len(conflicts)
-    out = {guid: (match[1] if (match := SITE_NAME.match(path)) else None, path)
-           for guid, path in names.items() if path}
+    out = bomb_destinations(export, counts, "BombDestination GUIDs named two paths")
     letters = Counter(letter for letter, _ in out.values() if letter)
     counts["site letters named by more than one destination"] = sum(n > 1 for n in letters.values())
     return out

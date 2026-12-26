@@ -662,6 +662,14 @@ class BombColumnsTests(ExportTestCase):
         rows, _, _ = rounds.build(self.export)
         self.assertEqual(rows[0]["defuser_guid"], 770)
 
+    def test_an_empty_name_table_still_requires_text_for_the_selected_column(self):
+        for table, key, text, read in (("net_guids", "net_guid", "path", rounds._site_actors),
+                                       ("actors", "actor_net_guid", "class_path", rounds._ceremony_classes)):
+            pq.write_table(pa.table({key: pa.array([], pa.uint32()), text: pa.array([], pa.binary())}),
+                           self.export / (table + ".parquet"))
+            with self.subTest(table=table), self.assertRaisesRegex(ValueError, f"string column for {text}"):
+                read(self.export, {})
+
     def test_a_named_value_after_a_null_is_kept_not_ignored(self):
         pq.write_table(pa.table({
             "net_guid": pa.array([7, 7], pa.uint32()),

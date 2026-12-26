@@ -31,7 +31,6 @@ RPC is counted separately. `ceremony` is the class of the actor
 from __future__ import annotations
 
 import bisect
-import re
 from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
@@ -40,11 +39,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
-from export_scan import is_i64, is_u32
+from atomic_io import parquet_cli
+from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named
 from wire_bits import (InputError, column_rows, finite_vector_text, indexed_member, iter_selected,
-                       read_selected, require_projection, require_text_columns, require_u32_keys,
-                       text_mask, unique_names)
+                       require_projection, require_text_columns, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -80,7 +78,6 @@ _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLA
                    PLANT_START, PLANT_START + ".Planter", PLANT_START + ".PlantSite",
                    DEFUSE_START, DEFUSE_STOP,
                    *PHASE_RPCS.values()])
-_SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "value_i64", "value_str")
 
 SCHEMA = pa.schema([
@@ -133,33 +130,9 @@ def _mask(batch):
     return text_mask(batch, "field_name", selected)
 
 
-def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str):
-    """{actor/net GUID: the one value of `column`} over the rows `mask` keeps in
-    `file`, or {} when the export has no such table (a hand-made fixture). A
-    GUID named two ways maps to None and is counted under `key`."""
-    path = export / f"{file}.parquet"
-    if not path_exists(path):
-        return {}
-    guid = "net_guid" if file == "net_guids" else "actor_net_guid"
-    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,))
-    out, conflicts = unique_names(zip(rows[guid], rows[column], strict=True))
-    if conflicts:
-        counts[key] += len(conflicts)
-    return out
-
-
 def _site_actors(export: Path, counts: Counter) -> dict:
-    """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
-    names = _named(export, "net_guids", "path",
-                   lambda batch: text_mask(batch, "path", pc.starts_with, "BombDestination_"),
-                   counts, "BombDestination GUIDs named two sites")
-    out = {}
-    for guid, path in names.items():
-        if path:
-            match = _SITE_NAME.match(path)
-            if match:
-                out[guid] = ord(match.group(1)) - ord("A")
-    return out
+    sites = bomb_destinations(export, counts, "BombDestination GUIDs named two sites", optional=True)
+    return {guid: ord(letter) - ord("A") for guid, (letter, _) in sites.items() if letter}
 
 
 def _ceremony_classes(export: Path, counts: Counter) -> dict:

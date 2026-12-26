@@ -22,7 +22,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
-from atomic_io import is_dir, is_file
+from atomic_io import is_dir, is_file, path_exists
 
 #: Capture the optional region and the numeric version separately for release ordering.
 RELEASE_LABEL = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})"
@@ -355,6 +355,35 @@ def read_round_starts(export: Path):
     starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
     rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
+
+
+def named_guids(export, file, column, mask, counts, key, *, optional=True):
+    """Keep a unique selected name per GUID. Hand-built exports can omit some tables."""
+    from wire_bits import read_selected, unique_names
+
+    path = export / f"{file}.parquet"
+    if optional and not path_exists(path):
+        return {}
+    guid = "net_guid" if file == "net_guids" else "actor_net_guid"
+    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,), text_columns=(column,))
+    names, conflicts = unique_names(zip(rows[guid], rows[column], strict=True))
+    if conflicts:
+        counts[key] += len(conflicts)
+    return names
+
+
+_SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
+
+
+def bomb_destinations(export, counts, key, *, optional=False):
+    """A destination's path and diagnostic letter. The letter does not identify the planted site."""
+    import pyarrow.compute as pc
+    from wire_bits import text_mask
+
+    names = named_guids(export, "net_guids", "path", lambda b: text_mask(b, "path", pc.starts_with, "BombDestination_"),
+                        counts, key, optional=optional)
+    return {guid: (match[1] if (match := _SITE_NAME.match(path)) else None, path)
+            for guid, path in names.items() if path}
 
 
 def grouped_declarations(manifest):

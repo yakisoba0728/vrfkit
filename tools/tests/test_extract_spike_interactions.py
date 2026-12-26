@@ -180,6 +180,12 @@ class PlantTests(SpikeFixture):
         self.assertIsNone(plant["site_index"])
         self.assertEqual(document["counts"]["plant site sources disagree"], 1)
 
+    def test_an_empty_destination_registry_cannot_skip_path_type_validation(self):
+        pq.write_table(pa.table({"net_guid": pa.array([], pa.uint32()), "path": pa.array([], pa.binary())}),
+                       self.export / "net_guids.parquet")
+        with self.assertRaisesRegex(ValueError, "string column for path"):
+            spike._site_letters(self.export, {})
+
     def test_ambiguous_destination_paths_cannot_name_an_actor(self):
         self.write([*self.base_rows(), effect(6000, 30), *planted(6000, 31, A["pawn"])])
         pq.write_table(pa.table({"net_guid": [SITE_A] * 3,
