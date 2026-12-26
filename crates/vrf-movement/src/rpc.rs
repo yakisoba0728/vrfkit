@@ -347,7 +347,7 @@ fn decode_component_data_stream<const RAW: bool>(
 /// Native byte array: a signed 32-bit byte count, exactly that many payload
 /// bytes and one unused-bit-count byte. Returns the logical payload, without
 /// the high unused bits: empty only for a zero byte count.
-#[inline]
+#[inline(always)]
 fn read_envelope<'a>(
     reader: &mut BitReader<'a>,
     result: &mut RpcDecodeResult,
@@ -387,7 +387,7 @@ fn read_envelope<'a>(
 /// header and an optional discrepancy header, with nothing left over.
 #[inline]
 fn read_component_footer(
-    mut components: BitReader<'_>,
+    components: BitReader<'_>,
     result: &mut RpcDecodeResult,
 ) -> Result<(), MovementError> {
     // Exact empty input and discrepancy components occupy the last 32 bits.
@@ -404,6 +404,15 @@ fn read_component_footer(
             return Ok(());
         }
     }
+    read_variable_footer(components, result)
+}
+
+// Keep the variable-length and diagnostic paths out of the per-move fast path.
+#[inline(never)]
+fn read_variable_footer(
+    mut components: BitReader<'_>,
+    result: &mut RpcDecodeResult,
+) -> Result<(), MovementError> {
     let end_bit = components.read_u16()?;
     let minimum = components.position() + 8;
     if u64::from(end_bit) < minimum || u64::from(end_bit) > components.len_bits() {
