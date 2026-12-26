@@ -29,6 +29,14 @@ the string budget measures logical UTF-8 lengths. Hash maps, temporary
 incoming groups, allocator overhead and spare vector capacity need additional
 memory. The limits are independent of total resident memory.
 
+A custom cache budget of `usize::MAX` still requires an exact logical count.
+An addition past that value returns `SchemaError::ResourceLimit` with the
+requested size reported as `usize::MAX`. A group merge credits every displaced
+name before charging its replacements. The cache also checks that a single
+group's vector can fit within `isize::MAX` bytes, including on 32-bit hosts.
+This check runs before a declaration allocates slots. A caller passing an
+already constructed `NetFieldExportGroup` owns that allocation.
+
 ## Packet and export limits
 
 A partial assembly can hold 256 KiB of payload. All assemblies together can

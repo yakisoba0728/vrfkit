@@ -27,7 +27,9 @@ pub enum SchemaError {
 
     /// A declaration would exceed a schema resource budget. This is a policy
     /// refusal, not a claim about the game's format; the resource names the
-    /// configured cache limit or the checkpoint path-expansion limit.
+    /// configured cache limit, host vector limit or checkpoint path-expansion limit.
+    /// A request too large for the counter is reported as `usize::MAX` and
+    /// remains a refusal even when the configured limit is that large.
     #[error("schema {resource} require {requested}, configured limit is {limit}")]
     ResourceLimit {
         resource: &'static str,
@@ -102,3 +104,19 @@ pub enum SchemaError {
 }
 
 pub type Result<T> = core::result::Result<T, SchemaError>;
+
+/// Check the exact charge. Saturation is only for the reported size.
+pub(crate) fn check_limit(
+    resource: &'static str,
+    requested: Option<usize>,
+    limit: usize,
+) -> Result<usize> {
+    match requested {
+        Some(n) if n <= limit => Ok(n),
+        _ => Err(SchemaError::ResourceLimit {
+            resource,
+            requested: requested.unwrap_or(usize::MAX),
+            limit,
+        }),
+    }
+}

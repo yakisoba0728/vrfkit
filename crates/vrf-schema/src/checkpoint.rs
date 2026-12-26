@@ -59,7 +59,7 @@ use std::sync::Arc;
 use vrf_bitio::{BitError, BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::cache::NetGuidCache;
-use crate::error::{Result, SchemaError};
+use crate::error::{Result, SchemaError, check_limit};
 use crate::export::NetFieldExport;
 use crate::guid::NetworkGuid;
 use crate::path::find_replay_path_key;
@@ -366,15 +366,11 @@ impl GuidPaths {
 
         // A short index can expand to a long literal, and sharing only the
         // cache copy would still amplify detached summary rows.
-        let requested = self.resolved_bytes.saturating_add(path.len());
-        if requested > self.max_bytes {
-            return Err(SchemaError::ResourceLimit {
-                resource: "checkpoint resolved GUID path bytes",
-                requested,
-                limit: self.max_bytes,
-            });
-        }
-        self.resolved_bytes = requested;
+        self.resolved_bytes = check_limit(
+            "checkpoint resolved GUID path bytes",
+            self.resolved_bytes.checked_add(path.len()),
+            self.max_bytes,
+        )?;
         if name_index.is_none() && self.mode == CheckpointPathMode::LiteralPathTable {
             self.literals.push(Arc::clone(&path));
         }

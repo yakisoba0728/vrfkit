@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, hash_map::Entry};
 use std::sync::Arc;
 
-use crate::error::{Result, SchemaError};
+use crate::error::{Result, SchemaError, check_limit};
 use crate::export::{NetFieldExport, NetFieldExportGroup};
 use crate::guid::{NetGuidEntry, NetworkGuid};
 use crate::hash::FxHashMap;
@@ -100,22 +100,20 @@ struct GuidEntry {
 
 // Include the group's own path and every key it could own. Charging a
 // shared key to each claimant keeps the budget valid across index rebuilds.
-fn group_path_bytes(path: &str) -> usize {
+fn group_path_bytes(path: &str) -> Option<usize> {
     let leaf = group_leaf(path).map_or(0, str::len);
-    let mut bytes = path.len().saturating_add(leaf);
-    for_each_replay_path_key(path, |key| bytes = bytes.saturating_add(key.len()));
+    let mut bytes = path.len().checked_add(leaf);
+    for_each_replay_path_key(path, |key| {
+        bytes = bytes.and_then(|n| n.checked_add(key.len()));
+    });
     bytes
 }
 
-fn check_string_bytes(group: usize, guid: usize, limit: usize) -> Result<()> {
-    if group.checked_add(guid).is_some_and(|total| total <= limit) {
-        return Ok(());
-    }
-    Err(SchemaError::ResourceLimit {
-        resource: "retained schema string bytes",
-        requested: group.saturating_add(guid),
-        limit,
-    })
+// Missing bytes signal overflow, even with the largest configurable limit.
+// Return just the account being updated, after checking the combined charge.
+fn checked_strings(bytes: Option<usize>, other: usize, limit: usize) -> Result<usize> {
+    let total = bytes.and_then(|n| n.checked_add(other));
+    Ok(check_limit("retained schema string bytes", total, limit)? - other)
 }
 
 fn group_leaf(path: &str) -> Option<&str> {
@@ -429,77 +427,43 @@ impl NetGuidCache {
         }
 
         let existing = existing_by_path.or(existing_by_index);
-        let group_count = self
-            .groups
-            .len()
-            .saturating_add(usize::from(existing.is_none()));
-        if group_count > self.limits.max_groups {
-            return Err(SchemaError::ResourceLimit {
-                resource: "export groups",
-                requested: group_count,
-                limit: self.limits.max_groups,
-            });
-        }
-
+        check_limit(
+            "export groups",
+            self.groups
+                .len()
+                .checked_add(usize::from(existing.is_none())),
+            self.limits.max_groups,
+        )?;
         let old_slots = existing.map_or(0, |idx| self.groups[idx].fields.len());
         let kept_slots = if existing_by_path.is_some() {
             old_slots.max(slots)
         } else {
             slots
         };
-        let field_slots = self
-            .field_slots
-            .saturating_sub(old_slots)
-            .checked_add(kept_slots);
-        let overflow = || SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: field_slots.unwrap_or(usize::MAX),
-            limit: self.limits.max_field_slots,
-        };
-        let field_slots = field_slots.ok_or_else(overflow)?;
-        if field_slots > self.limits.max_field_slots {
-            return Err(overflow());
-        }
+        let field_slots = check_limit(
+            "field slots",
+            (self.field_slots - old_slots).checked_add(kept_slots),
+            self.limits.max_field_slots,
+        )?;
+        // Even a caller raising the aggregate limit cannot grow a single
+        // vector beyond the largest byte range addressable by Vec.
+        check_limit(
+            "slots in one export group",
+            Some(kept_slots),
+            isize::MAX as usize / size_of::<Option<NetFieldExport>>(),
+        )?;
         let retires_keys = match existing_by_path {
             Some(idx) => self.groups[idx].path != path,
             None => existing_by_index.is_some(),
         };
-        if retires_keys && self.lookup_rebuilds >= self.limits.max_lookup_rebuilds {
-            return Err(SchemaError::ResourceLimit {
-                resource: "group lookup rebuilds",
-                requested: self.lookup_rebuilds.saturating_add(1),
-                limit: self.limits.max_lookup_rebuilds,
-            });
+        if retires_keys {
+            check_limit(
+                "group lookup rebuilds",
+                self.lookup_rebuilds.checked_add(1),
+                self.limits.max_lookup_rebuilds,
+            )?;
         }
-        // Account for exactly the slots that survive the merge. A fresh
-        // declaration has no incoming fields and never scans retained slots.
-        let mut group_bytes = self.group_bytes;
-        if let Some(idx) = existing {
-            let old = &self.groups[idx];
-            group_bytes -= group_path_bytes(&old.path);
-            if existing_by_path.is_none() {
-                for f in old.populated_fields() {
-                    group_bytes -= f.name.len();
-                }
-            }
-        }
-        group_bytes = group_bytes.saturating_add(group_path_bytes(path));
-        for (slot, f) in fields.iter().enumerate() {
-            if let Some(f) = f {
-                if let Some(old) = existing_by_path
-                    .and_then(|i| self.groups[i].fields.get(slot))
-                    .and_then(Option::as_ref)
-                {
-                    group_bytes -= old.name.len();
-                }
-                group_bytes = group_bytes.saturating_add(f.name.len());
-            }
-        }
-        check_string_bytes(
-            group_bytes,
-            self.guid_bytes,
-            self.limits.max_retained_string_bytes,
-        )?;
+        let group_bytes = self.merged_bytes(path, fields, existing_by_path, existing_by_index)?;
         Ok(GroupAdmission {
             group_bytes,
             existing_by_path,
@@ -507,6 +471,40 @@ impl NetGuidCache {
             field_slots,
             retires_keys,
         })
+    }
+
+    // Refund every displaced name before applying the new charge. Growing
+    // one slot can be offset by a later shrink in the same declaration.
+    fn merged_bytes(
+        &self,
+        path: &str,
+        fields: &[Option<NetFieldExport>],
+        by_path: Option<usize>,
+        by_index: Option<usize>,
+    ) -> Result<usize> {
+        let mut kept = self.group_bytes;
+        if let Some(idx) = by_path.or(by_index) {
+            let old = &self.groups[idx];
+            kept -= group_path_bytes(&old.path).expect("admitted path charge fits");
+            if by_path.is_none() {
+                for field in old.populated_fields() {
+                    kept -= field.name.len();
+                }
+            }
+        }
+        let mut added = group_path_bytes(path);
+        for (slot, field) in fields.iter().enumerate() {
+            let Some(field) = field else { continue };
+            if let Some(Some(old)) = by_path.and_then(|i| self.groups[i].fields.get(slot)) {
+                kept -= old.name.len();
+            }
+            added = added.and_then(|n| n.checked_add(field.name.len()));
+        }
+        checked_strings(
+            added.and_then(|n| kept.checked_add(n)),
+            self.guid_bytes,
+            self.limits.max_retained_string_bytes,
+        )
     }
 
     fn register_group(&mut self, group: NetFieldExportGroup, admission: GroupAdmission) -> usize {
@@ -701,31 +699,31 @@ impl NetGuidCache {
         let outer = outer.filter(|g| g.is_valid());
         let count = self.guids.len();
         let limit = self.limits.max_retained_string_bytes;
+        let charge = |kept: usize| {
+            checked_strings(
+                kept.checked_add(path.as_ref().len()),
+                self.group_bytes,
+                limit,
+            )
+        };
         match self.guids.entry(net_guid) {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
                 if existing.path.as_ref() == path.as_ref() && existing.outer == outer {
                     return Ok(());
                 }
-                let bytes =
-                    (self.guid_bytes - existing.path.len()).saturating_add(path.as_ref().len());
-                check_string_bytes(self.group_bytes, bytes, limit)?;
-                self.guid_bytes = bytes;
+                self.guid_bytes = charge(self.guid_bytes - existing.path.len())?;
                 existing.path = path.into();
                 existing.outer = outer;
                 self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
             }
             Entry::Vacant(entry) => {
-                if count >= self.limits.max_guids {
-                    return Err(SchemaError::ResourceLimit {
-                        resource: "NetGUID entries",
-                        requested: count.saturating_add(1),
-                        limit: self.limits.max_guids,
-                    });
-                }
-                let bytes = self.guid_bytes.saturating_add(path.as_ref().len());
-                check_string_bytes(self.group_bytes, bytes, limit)?;
-                self.guid_bytes = bytes;
+                check_limit(
+                    "NetGUID entries",
+                    count.checked_add(1),
+                    self.limits.max_guids,
+                )?;
+                self.guid_bytes = charge(self.guid_bytes)?;
                 entry.insert(GuidEntry {
                     path: path.into(),
                     outer,
@@ -822,14 +820,12 @@ impl NetGuidCache {
         if old == Some(&field) {
             return Ok(true);
         }
-        let bytes =
-            (self.group_bytes - old.map_or(0, |f| f.name.len())).saturating_add(field.name.len());
-        check_string_bytes(
-            bytes,
+        let kept = self.group_bytes - old.map_or(0, |f| f.name.len());
+        self.group_bytes = checked_strings(
+            kept.checked_add(field.name.len()),
             self.guid_bytes,
             self.limits.max_retained_string_bytes,
         )?;
-        self.group_bytes = bytes;
         self.field_generation = self.field_generation.wrapping_add(1);
         self.renamed_field_exports += u64::from(old.is_some_and(|old| old.name != field.name));
         *slot = Some(field);
@@ -941,6 +937,94 @@ mod tests {
             cache.guid_insert_generation(),
             cache.guid_mutate_generation(),
         )
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn one_group_cannot_exceed_the_host_vector_limit() {
+        let limits = SchemaLimits::default().with_max_field_slots(usize::MAX);
+        let mut cache = NetGuidCache::with_limits(limits);
+        cache.declare_export_group("A".into(), 1, 2).unwrap();
+        let generation = cache.schema_generation();
+        for (path, index) in [("B", 2), ("A", 1)] {
+            assert_eq!(
+                cache.declare_export_group(path.into(), index, u32::MAX - 2),
+                Err(SchemaError::ResourceLimit {
+                    resource: "slots in one export group",
+                    requested: usize::MAX - 2,
+                    limit: isize::MAX as usize / size_of::<Option<NetFieldExport>>(),
+                })
+            );
+            assert_eq!(cache.group_count(), 1);
+            assert_eq!(cache.field_slot_count(), 2);
+            assert_eq!(cache.schema_generation(), generation);
+        }
+    }
+
+    #[test]
+    fn logical_byte_overflow_cannot_look_like_an_exact_fit() {
+        let limits = SchemaLimits::default().with_max_retained_string_bytes(usize::MAX);
+        let mut cache = NetGuidCache::with_limits(limits);
+        // Indexed paths can share an allocation and still pay for every use.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let path: Arc<str> = "a".repeat(1 << 20).into();
+            for guid in 1..4096 {
+                cache.register_guid(guid, path.clone(), None).unwrap();
+            }
+            cache
+                .set_net_guid_path(4096, &path[..path.len() - 2], None)
+                .unwrap();
+        }
+        // Model the same logical charge without allocating exabytes.
+        #[cfg(target_pointer_width = "64")]
+        {
+            cache.guid_bytes = usize::MAX - 1;
+        }
+        cache.set_net_guid_path(4097, "x", None).unwrap();
+        let before = gens(&cache);
+        let error = SchemaError::ResourceLimit {
+            resource: "retained schema string bytes",
+            requested: usize::MAX,
+            limit: usize::MAX,
+        };
+        for (guid, path) in [(4098, "z"), (4097, "yx")] {
+            assert_eq!(
+                cache.set_net_guid_path(guid, path, None),
+                Err(error.clone())
+            );
+            assert_eq!(cache.retained_string_bytes(), usize::MAX);
+            assert_eq!(cache.get_path_by_guid(4097), Some("x"));
+            assert_eq!(cache.get_path_by_guid(4098), None);
+            assert_eq!(gens(&cache), before);
+        }
+        cache.set_net_guid_path(4097, "", None).unwrap();
+        assert_eq!(cache.retained_string_bytes(), usize::MAX - 1);
+        cache.set_net_guid_path(4098, "z", None).unwrap();
+    }
+
+    #[test]
+    fn field_charges_apply_every_refund_before_checking_the_total() {
+        let limits = SchemaLimits::default().with_max_retained_string_bytes(usize::MAX);
+        let mut cache = NetGuidCache::with_limits(limits);
+        cache.declare_export_group("A".into(), 1, 3).unwrap();
+        cache.set_field_on_group(1, field(1, "abc")).unwrap();
+        // Model a full charge. The new slot grows before the later slot shrinks.
+        cache.group_bytes = usize::MAX;
+        let mut group = NetFieldExportGroup::new("A".into(), 1, 3);
+        group.set_field(field(0, "a"));
+        group.set_field(field(1, "bc"));
+        cache.add_export_group(group).unwrap();
+        assert_eq!(cache.retained_string_bytes(), usize::MAX);
+
+        let generation = cache.field_generation;
+        assert!(matches!(
+            cache.set_field_on_group(1, field(2, "x")),
+            Err(SchemaError::ResourceLimit { .. })
+        ));
+        assert_eq!(cache.field_generation, generation);
+        assert!(cache.groups()[0].fields[2].is_none());
+        assert_eq!(cache.retained_string_bytes(), usize::MAX);
     }
 
     #[test]
