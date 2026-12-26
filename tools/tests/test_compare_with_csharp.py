@@ -388,6 +388,19 @@ class CliTests(TempDirTestCase):
                 self.assertIn("FAILED:", stderr)
                 self.assertEqual(report.read_bytes(), b"prior")
 
+    def test_escaped_event_names_survive_the_reference_prefilter(self):
+        root, cs, vk = self.movement_exports()
+        events = cs / "events.ndjson"
+        events.write_bytes(
+            b'{"type":"\\u0072pc_received","function_name":"Alias"}\n'
+            b'{"type":"export_group_receiv\\u0065d","export_group_path":"G","payload":{"P":3}}\n'
+            b'unrelated \\\\u0072pc_received broken\n')
+        self.assertEqual([r["function_name"] for r in guard.iter_ndjson(events, "rpc_received")], ["Alias"])
+        reference = guard._Reference(events)
+        self.assertEqual(reference.records, 1)
+        self.assertEqual(reference.rpcs, {"Alias": 1})
+        self.assertEqual(reference.pairs, {("G", "P")})
+
     def test_one_pass_keeps_counts_order_and_skips_unrelated_lines(self):
         root, cs, vk = self.movement_exports()
         events = cs / "events.ndjson"

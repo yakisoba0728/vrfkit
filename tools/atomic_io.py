@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -881,17 +882,32 @@ def load_manifest(export: Path) -> dict:
     return manifest
 
 
+_JSON_ESCAPE = re.compile(r"\\\\|\\u([0-9a-fA-F]{4})")
+
+
+def _unescape_marker(match):
+    # A doubled slash escapes the slash itself, so "\\u0061" is not "a".
+    return chr(int(match[1], 16)) if match[1] else match[0]
+
+
 def iter_json_objects(path: Path, contains: str | tuple[str, ...] = ""):
     """Read strict UTF-8 NDJSON, skipping unrelated lines before parsing.
 
     The C# reference may start with a UTF-8 BOM. Any of the supplied
-    substrings passes the prefilter. The caller checks the event type.
+    substrings passes the prefilter, including Unicode-escaped spellings.
+    The caller checks the event type.
     """
     decode = json.JSONDecoder(**_strict_options()).decode
     word, alternatives = (contains, ()) if isinstance(contains, str) else ("", contains)
     with path.open(encoding="utf-8-sig") as source:
         for i, line in enumerate(source, 1):
-            if word not in line or (alternatives and not any(map(line.__contains__, alternatives))) or not line.strip():
+            if word not in line or (alternatives and not any(map(line.__contains__, alternatives))):
+                if "\\u" not in line:
+                    continue
+                probe = _JSON_ESCAPE.sub(_unescape_marker, line)
+                if word not in probe or (alternatives and not any(map(probe.__contains__, alternatives))):
+                    continue
+            if not line.strip():
                 continue
             try:
                 obj = decode(line)

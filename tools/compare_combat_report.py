@@ -25,16 +25,18 @@ import collections
 import math
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from atomic_io import console, is_file, iter_json_objects, load_manifest
-from wire_bits import iter_selected, text_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from atomic_io import console, is_file, iter_json_objects, load_manifest, path_lexists  # noqa: E402
+from export_scan import is_u32  # noqa: E402
+from wire_bits import MAX_ELEMENTS, iter_selected, text_mask  # noqa: E402
 from bundle_payloads import (  # noqa: E402
-    combat_report_leaf_name as _combat_report_leaf_name, declared_names as _declared_names,
+    COMBAT_REPORT_GROUP, combat_report_leaf_name, declared_names,
 )
 
 #: The C# reference parser's export of replay 02d4d478.
@@ -58,9 +60,13 @@ INTERESTING = {
     "Rounds[].Reports[].Interactions[].ReceivedInteractions[].Regions[].Hits",
     "Rounds[].Reports[].Interactions[].ReceivedInteractions[].Regions[].Damage",
 }
+LEAF_NAMES = {path.rsplit(".", 1)[1] for path in INTERESTING}
 
 
 def flatten(prefix, node, out):
+    if (isinstance(node, (list, dict)) and prefix.rpartition(".")[2] in LEAF_NAMES
+            and shape(prefix) in INTERESTING):
+        raise ValueError("expected a scalar CombatReport leaf")
     if isinstance(node, list):
         for i, item in enumerate(node):
             flatten(f"{prefix}[{i}]", item, out)
@@ -73,12 +79,18 @@ def flatten(prefix, node, out):
         out[prefix] = node
 
 
+@lru_cache(maxsize=4096)
 def shape(path):
     out, i = [], 0
     while i < len(path):
         if path[i] == "[":
+            end = path.index("]", i)
+            index = path[i + 1:end]
+            if (not index.isascii() or not index.isdecimal() or index != str(int(index))
+                    or int(index) >= MAX_ELEMENTS):
+                raise ValueError("invalid CombatReport array index")
             out.append("[]")
-            i = path.index("]", i) + 1
+            i = end + 1
         else:
             out.append(path[i])
             i += 1
@@ -90,9 +102,11 @@ def shape(path):
 FLOAT_PLACES = 3
 
 
-def norm(v):
+def norm(v, leaf):
     """Normalise so 1/True and 35.0/35 compare equal across JSON and Parquet."""
     if isinstance(v, bool):
+        if not leaf.endswith(".DidKill"):
+            raise ValueError("unexpected boolean CombatReport value")
         return int(v)
     if isinstance(v, float):
         if not math.isfinite(v):
@@ -105,7 +119,11 @@ def norm(v):
 
 def load_cs(path):
     cs = collections.defaultdict(collections.Counter)
-    for obj in iter_json_objects(path, "CombatReportComponent"):
+    for obj in iter_json_objects(path, COMBAT_REPORT_GROUP):
+        if obj.get("type", "export_group_received") != "export_group_received":
+            continue
+        if "export_group_path" in obj and COMBAT_REPORT_GROUP not in obj["export_group_path"]:
+            continue
         payload = obj.get("payload")
         if payload is None:
             continue
@@ -119,20 +137,21 @@ def load_cs(path):
         for p, v in leaves.items():
             s = shape(p)
             if s in INTERESTING and v is not None:
-                cs[s][norm(v)] += 1
+                cs[s][norm(v, s)] += 1
     return cs
 
 
 def load_ours(parquet=DEFAULT_OURS):
     manifest_path = Path(parquet).with_name("manifest.json")
-    manifest = load_manifest(manifest_path.parent) if is_file(manifest_path) else {}
-    declared_names = _declared_names(manifest)
+    manifest = (load_manifest(manifest_path.parent) if is_file(manifest_path)
+                or path_lexists(manifest_path) else {})
+    declarations = declared_names(manifest)
     columns = ["group_path", "field_name", "handle",
                "value_i64", "value_f64", "value_bool", "value_str"]
 
     def mask(batch):
         group = text_mask(batch, "group_path",
-                          pc.match_substring, "CombatReportComponent")
+                          pc.match_substring, COMBAT_REPORT_GROUP)
         name = text_mask(batch, "field_name",
                          pc.starts_with, "Rounds")
         return pc.and_(group, name)
@@ -141,13 +160,19 @@ def load_ours(parquet=DEFAULT_OURS):
     ours = collections.defaultdict(collections.Counter)
     for _ordinal, (g, n, handle, *values) in iter_selected(
             parquet, columns, mask, as_tuple=True, require_columns=True):
-        s = shape(_combat_report_leaf_name(g, n, handle, declared_names))
+        if not is_u32(handle):
+            raise ValueError("invalid CombatReport handle")
+        s = shape(combat_report_leaf_name(g, n, handle, declarations))
         if s not in INTERESTING:
             continue
-        for v in values:
+        value = None
+        for v, kind in zip(values, (int, float, bool, str), strict=True):
             if v is not None:
-                ours[s][norm(v)] += 1
-                break
+                if value is not None or type(v) is not kind:
+                    raise ValueError("invalid CombatReport value projection")
+                value = v
+        if value is not None:
+            ours[s][norm(value, s)] += 1
     return ours
 
 

@@ -1625,6 +1625,13 @@ one: a damage record only vrfkit emits, because the reference skips its block
 an expected difference (exit 0), and any other difference, or that one ceasing
 to occur exactly as listed (`STALE`), exits 1.
 
+Both comparators check the selected value columns and reject ambiguous
+projections. Combat report array indices must be canonical decimal integers
+below 4,096. RPC packet, actor and channel coordinates must be unsigned
+32-bit integers in the Parquet export. A missing coordinate on the reference
+side leaves an unmatched record. Conflicting spellings of the damage flag
+in one reference payload are an input error.
+
 ### What each check catches -- this is the point
 
 | Check | Watches | Misses | Cost |

@@ -44,7 +44,8 @@ from atomic_io import console, iter_json_objects, load_manifest  # noqa: E402
 from compare_combat_report import (  # noqa: E402
     REFERENCE_DIR, missing_input, parse_args, verdict)
 from bundle_payloads import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa: E402
-from wire_bits import iter_selected, text_mask  # noqa: E402
+from export_scan import is_u32  # noqa: E402
+from wire_bits import check_typed_column, iter_selected, text_mask  # noqa: E402
 
 #: The export's rpc_received lines for `RPCS_TO_CHECK` (the whole events.ndjson
 #: works too); its manifest.json must stay beside it, for the replay's SHA-256.
@@ -101,6 +102,8 @@ def norm(v, vtype):
         return REGIONAL_DAMAGE_MAP.get(v, v)
     if type(v) not in (int, float, bool) or (type(v) is float and not math.isfinite(v)):
         raise ValueError(f"invalid {vtype} RPC value")
+    if type(v) is bool and vtype != "bool":
+        raise ValueError(f"boolean supplied for {vtype} RPC value")
     if vtype in ("int", "enum_byte"):
         if int(v) != v:
             raise ValueError("fractional RPC integer")
@@ -170,8 +173,8 @@ def record_key(packet_id, actor_net_guid, object_net_guid, channel, function):
     subobject: the C# export reports the actor GUID as its object and vrfkit
     leaves `object_net_guid` null, so both are read as the actor."""
     for value in (packet_id, actor_net_guid, object_net_guid, channel):
-        if value is not None and type(value) is not int:
-            raise ValueError("expected integer RPC coordinates")
+        if value is not None and not is_u32(value):
+            raise ValueError("expected unsigned 32-bit RPC coordinates")
     if object_net_guid is None:
         object_net_guid = actor_net_guid
     return (packet_id, actor_net_guid, object_net_guid, channel, function)
@@ -196,8 +199,11 @@ def load_cs_records(path):
         params = {}
         for pname, vtype in RPCS_TO_CHECK[func]:
             val = payload.get(pname)
-            if val is None:
-                val = payload.get(CS_FIELD_ALIASES.get(pname))
+            alias = payload.get(CS_FIELD_ALIASES.get(pname))
+            if alias is not None:
+                if val is not None and norm(val, vtype) != norm(alias, vtype):
+                    raise ValueError(f"conflicting RPC aliases for {pname}")
+                val = alias
             if val is not None:
                 params[pname] = norm(val, vtype)
         key = record_key(rec.get("packet_id"), rec.get("actor_net_guid"),
@@ -230,6 +236,11 @@ def load_rust_records(path):
         vtype = vtypes[func][param]
         key = record_key(row["packet_id"], row["actor_net_guid"],
                          row["object_net_guid"], row["channel_index"], func)
+        # A partial reference key can only count as a difference. Never
+        # let a malformed export supply an equally incomplete key.
+        if None in key:
+            raise ValueError("missing RPC coordinate in fields.parquet")
+        check_typed_column(row, RUST_VALUE_COLUMN[vtype], "invalid RPC value projection")
         if key != current_key or param in current:
             current_key, current = key, {}
             records.append((key, current))
@@ -326,8 +337,8 @@ def print_records(label, differing):
     shown = sorted(differing.items(), key=lambda item: (repr(item[0][0]), repr(sorted(item[0][1]))))
     for (key, values), n in shown[:SHOW_RECORDS]:
         packet, actor, obj, channel, func = key
-        print(f"  packet {packet} actor {actor} object {obj} channel {channel} "
-              f"{func} {dict(sorted(values))}" + (f" x{n}" if n > 1 else ""))
+        console(f"  packet {packet} actor {actor} object {obj} channel {channel} "
+                f"{func} {dict(sorted(values))}" + (f" x{n}" if n > 1 else ""))
     if len(differing) > SHOW_RECORDS:
         print(f"  ... {len(differing) - SHOW_RECORDS} more")
 
@@ -388,7 +399,7 @@ def _print_samples(cs: dict, rust: dict, rpcs: dict):
         cs_sample = list(cs.get(key, collections.Counter()).most_common(5))
         rust_sample = list(rust.get(key, collections.Counter()).most_common(5))
         print(f"\n{func_name}.{pname0}:")
-        print(f"  C#:   {cs_sample}")
+        console(f"  C#:   {cs_sample}")
         print(f"  Rust: {rust_sample}")
 
 
