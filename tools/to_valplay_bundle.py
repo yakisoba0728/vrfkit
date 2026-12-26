@@ -2779,16 +2779,25 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
             )
 
 
+def _input_generation(export_dir: Path) -> dict:
+    """Detect in-place changes and same-sized replacements between table reads."""
+    files = {}
+    for name in ("manifest.json", "fields.parquet", "actors.parquet",
+                 "net_guids.parquet", "events.parquet", "movement.parquet"):
+        path = export_dir / name
+        if not is_file(path):
+            raise FileNotFoundError(f"{name} not found in {export_dir}")
+        info = path.stat()
+        files[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return files
+
+
 def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
     """Transactionally convert one export without modifying either old tree."""
     export_dir, output_dir = _validate_separate_trees(export_dir, output_dir)
     # `vrfkit export` writes all six in one transaction: an export missing one
     # is regenerated, never converted with stand-ins.
-    for name in ("manifest.json", "fields.parquet", "actors.parquet",
-                 "net_guids.parquet", "events.parquet", "movement.parquet"):
-        if not (export_dir / name).is_file():
-            raise FileNotFoundError(f"{name} not found in {export_dir}")
-
+    before = _input_generation(export_dir)
     manifest = load_manifest(export_dir)
     source_key = _source_key(export_dir, manifest)
     _check_destination(output_dir, source_key)
@@ -2802,6 +2811,8 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
             raise ValueError("temporary bundle directory collides with output")
         staging.mkdir()
         result = _convert_into(export_dir, staging, manifest, source_key, verbose=verbose)
+        if _input_generation(export_dir) != before:
+            raise ValueError("input changed during bundle conversion")
         _publish_bundle(transaction, output_dir, source_key)
     finally:
         # Remove only our own staging tree. A failed rollback or a late

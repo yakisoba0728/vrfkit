@@ -671,6 +671,28 @@ class TransactionalConversionTests(TempDirTestCase):
                     bundle.convert(export, output)
                 self.assertEqual(self.snapshot(output), before)
 
+    def test_replacing_an_input_during_conversion_cannot_mix_two_exports(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        convert = bundle._convert_into
+        for name in ("manifest.json", "actors.parquet", "net_guids.parquet",
+                     "events.parquet", "fields.parquet", "movement.parquet"):
+            def replace(*args, **kwargs):
+                result = convert(*args, **kwargs)
+                # Same bytes, size, row count and mtime, distinct file identity.
+                shutil.copy2(export / name, root / "replacement")
+                os.replace(root / "replacement", export / name)
+                return result
+
+            with (self.subTest(name=name), mock.patch.object(bundle, "_convert_into", side_effect=replace),
+                  self.assertRaisesRegex(ValueError, "input changed")):
+                bundle.convert(export, output)
+            self.assertEqual(self.snapshot(output), before)
+            self.assertFalse(list(root.glob(".bundle.*")))
+
     def test_file_added_during_conversion_rolls_back_the_entire_bundle(self):
         root = self.tmp()
         export = write_export(root / "export")

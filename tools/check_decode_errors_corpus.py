@@ -202,7 +202,8 @@ def _export_one(
     except OSError as exc:
         return None, f"could not create temporary directory: {exc}"
     try:
-        code, text = sc.vrfkit(exe, "export", replay, out, with_checkpoints, timeout=600)
+        # The CLI stages beside --out. Keep both paths under the private root.
+        code, text = sc.vrfkit(exe, "export", replay, out / "export", with_checkpoints, timeout=600)
         return read_counters(text, code, require_checkpoints=with_checkpoints, redact=redact)
     except subprocess.TimeoutExpired:
         return None, "timeout"

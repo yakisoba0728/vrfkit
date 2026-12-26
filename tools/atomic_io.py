@@ -15,6 +15,7 @@ import tempfile
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
+from unicodedata import normalize
 
 
 PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
@@ -175,26 +176,34 @@ def _check_parent_creation(path: Path) -> None:
 
 def require_regular_output(path: Path) -> Path:
     """Return a new or regular file entry, without following a final link."""
+    # Some Windows device aliases have no ordinary directory entry to stat.
+    if os.name == "nt" and (os.path.isreserved(path) if hasattr(os.path, "isreserved")
+                            else path.is_reserved()):
+        raise ValueError(f"output must be a regular file: {path}")
     _check_parent_creation(path)
     path = output_entry(path)
-    if is_link(path) or (path_exists(path) and not is_file(path)):
+    info = _lstat(path)
+    if info is not None and not stat.S_ISREG(info.st_mode):
         raise ValueError(f"output must be a regular file: {path}")
     return path
 
 
+def _same_entry(left: Path, right: Path) -> bool:
+    """Compare resolved names on case- or normalization-insensitive volumes.
+
+    Replacing a different hard link by name leaves the input intact. Only
+    ask the file system about plausible aliases, including parent spellings.
+    """
+    return left == right or (
+        normalize("NFC", str(left)).casefold() == normalize("NFC", str(right)).casefold()
+        and path_exists(left) and path_exists(right) and os.path.samefile(left, right))
+
+
 def refuse_input_path(out: Path, protected) -> None:
-    """Refuse an output that resolves to a protected path, which catches a
-    symlink to an input (the atomic writers write through one). A hard link
-    needs no check: they replace the name, not the shared file. A path that
-    differs only by case is refused when it is the same file."""
+    """Protect input and implementation files, including case-only aliases."""
     target = _resolve(out)
-    spelled = str(target).casefold()
-    if ((target.suffix.lower() == ".py" and target.parent == _resolve(Path(__file__)).parent
-         and is_file(target)) or any(
-             # A case-insensitive file system resolves one file under either spelling.
-             target == path or (str(path).casefold() == spelled and path_exists(target)
-                                and path_exists(path) and os.path.samefile(target, path))
-             for path in map(_resolve, protected))):
+    if ((target.suffix.lower() == ".py" and _same_entry(target.parent, _resolve(Path(__file__)).parent)
+         and is_file(target)) or any(_same_entry(target, path) for path in map(_resolve, protected))):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -684,11 +693,10 @@ def atomic_write_file(path: Path, write) -> None:
     handle -- `atomic_write_text` for writers such as pq.write_table.
 
     An existing file keeps its permission bits; a new one gets the umask's.
-    A symlink is written through (the link stays), if it stays in the directory."""
-    _check_parent_creation(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    parent = _resolve(path.parent)
-    target = require_descendant(path, parent)
+    Refuse links and special files, including device nodes and pipes."""
+    target = require_regular_output(path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
     # A short name, since the destination's may be at the limit. Not mkstemp, which is 0600.
     temporary = parent / f".vrfkit-{os.urandom(8).hex()}.tmp"
     handle = temporary.open("xb")
@@ -701,6 +709,8 @@ def atomic_write_file(path: Path, write) -> None:
             write(handle)
             handle.flush()
             os.fsync(handle.fileno())
+        # A slow writer may have given another process time to change the entry.
+        require_regular_output(target)
         os.replace(temporary, target)
     except BaseException:
         try:
@@ -758,7 +768,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
     state between renames, and a process that is killed cannot roll back.
     """
     out, other = require_regular_output(out), require_regular_output(other)
-    if out.is_relative_to(other) or other.is_relative_to(out):
+    if out.is_relative_to(other) or other.is_relative_to(out) or _same_entry(out, other):
         raise ValueError("paired outputs must be separate files")
     out.parent.mkdir(parents=True, exist_ok=True)
     other.parent.mkdir(parents=True, exist_ok=True)
@@ -768,27 +778,34 @@ def staged_pair(out: Path, other: Path, *, label="output"):
         # The stage names record whether each rename took effect, even if a
         # signal arrives between the system call and its return to Python.
         for source, target in ((staged, out), (other_stage, other)):
+            require_regular_output(target)
             source.stat()
             if os.name == "posix":
                 with suppress(FileNotFoundError):  # A new file keeps the umask's mode.
                     source.chmod(target.stat().st_mode & 0o777)
         backup = first.with_suffix(".previous")
         had_output = path_exists(out)
-        discard = had_output
+        # Keep a recovery copy by default, including during rollback itself.
+        discard = False
+        own_backup = had_output
         try:
             if had_output:
                 try:
                     _backup_output(out, backup)
                 except FileExistsError:
-                    discard = False
+                    own_backup = False
                     raise
             os.replace(staged, out)
+            # Only now may a previously absent case-only alias resolve.
+            if _same_entry(out, other):
+                raise ValueError("paired outputs must be separate files")
+            require_regular_output(other)
             os.replace(other_stage, other)
         except BaseException:
-            # Stays False if the rollback itself is interrupted.
-            discard, keep = False, discard
-            discard = _roll_back(out, backup, staged, other_stage, had_output, label) and keep
+            discard = _roll_back(out, backup, staged, other_stage, had_output, label) and own_backup
             raise
+        else:
+            discard = had_output
         finally:
             if discard:
                 try:

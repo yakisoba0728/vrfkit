@@ -1223,7 +1223,10 @@ including the export path when replay identifiers are absent. Choose a new
 or empty directory, or one containing exactly the three generated files
 with matching converter, schema version and `adapter.source_key`. The adapter
 stages the bundle before replacement and reports where to recover the prior
-bundle if restoration fails.
+bundle if restoration fails. It compares the identity, size and modification
+and change timestamps of all six source files before and after conversion.
+A change cancels publication. Keep the source export stable throughout
+conversion, since a metadata comparison cannot detect every concurrent write.
 
 On `02d4d478`, medians of three runs:
 `vrfkit export` 0.84 s, `to_valplay_bundle.py` 6.02 s, valplay's

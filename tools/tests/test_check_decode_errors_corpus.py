@@ -695,6 +695,22 @@ class MainWiringTests(TempDirTestCase):
         self.assertNotIn(secret, output)
         self.assertNotIn("session-identifier", output)
 
+    def test_a_timed_out_export_removes_its_staging_sibling_too(self):
+        roots = []
+
+        def timeout_export(_exe, _verb, _replay, out, checkpoints, *, timeout):
+            self.assertEqual(out.name, "export")
+            self.assertFalse(out.exists())
+            roots.append(out.parent)
+            (out.parent / "unfinished-staging").mkdir()
+            raise subprocess.TimeoutExpired("export", timeout)
+
+        with mock.patch.object(guard.sc, "vrfkit", side_effect=timeout_export):
+            result = guard._export_one(self.root / "exe", self.root / "one.vrf")
+        self.assertEqual(result, (None, "timeout"))
+        self.assertEqual(len(roots), 1)
+        self.assertFalse(roots[0].exists())
+
     def test_a_mkdtemp_oserror_is_a_per_replay_error_and_redacts_its_path(self):
         secret = "/private/player/session-identifier.vrf"
         with mock.patch.object(guard.tempfile, "mkdtemp",
