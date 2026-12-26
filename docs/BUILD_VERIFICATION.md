@@ -310,6 +310,16 @@ or player identities, and is written even when the strict gate exits nonzero.
 The source, runner and evidence digests hash working-tree bytes, so they depend
 on line endings: compare sources with Git, not by digest alone.
 
+For new runs, `--executor process` lets multiple Python interpreters compare
+typed evidence and checkpoint GUIDs concurrently. The default
+`--executor thread` shares an interpreter. Both modes use `--jobs` for the number of
+concurrent replays and run the same checks. Each replay uses one parsed
+manifest for the branch, quality counters and reconciliation with the export
+summary. Replacing that file during verification fails the replay. A scored
+oracle line has to give a positive denominator and match the rate derived
+from its block counts at six decimal places. The strict gate still requires
+every scored block to pass, even if a lower rate would round to 100 percent.
+
 ## 13.11
 
 See the [upstream comparison](archive/UPSTREAM_AUDIT_2026_12.md) for the transform

@@ -12,17 +12,19 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 
-from atomic_io import InvalidOutputError, atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
+from atomic_io import (InvalidOutputError, atomic_write_text, file_stamp, is_dir, is_link,
+                       load_manifest, path_exists, sha256_file, strict_json_loads)
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
@@ -129,8 +131,6 @@ def validation_counts(text, returncode):
     passed, total = map(int, matches["rate"].group(2, 3))
     if total == 0 or passed != total:
         raise ValueError(f"oracle passed {passed}/{total}")
-    if float(matches["rate"][1]) != 100:
-        raise ValueError("oracle rate disagrees with its block counts")
     return matches["branch"][1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
 
 
@@ -140,7 +140,7 @@ class ExportMismatch(ValueError):
         super().__init__("; ".join([*errors, baseline.format_guid_crosscheck(counts)]))
 
 
-def check_export(text, directory):
+def check_export(text, directory, *, manifest=None):
     printed = summary_counters.read(text, summary_counters.WHERE)
     missing = [key for key, value in printed.items() if value is None]
     if missing:
@@ -149,7 +149,7 @@ def check_export(text, directory):
         raise ValueError(mismatch)
     tables = baseline.parquet_shape(
         directory, baseline.PARQUET_FILES + baseline.CHECKPOINT_PARQUET_FILES)
-    errors, guid_counts = baseline.export_errors(directory, printed, True)
+    errors, guid_counts = baseline.export_errors(directory, printed, True, manifest=manifest)
     errors = baseline.cross_checks(printed, tables) + errors
     if errors:
         raise ExportMismatch(errors, guid_counts)
@@ -200,16 +200,16 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         (directory / "export.log").write_text(text, encoding="utf-8")
         if code:
             raise ValueError(f"export exit {code}")
-        manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict):
-            raise ValueError("manifest must be a JSON object")
+        manifest_path = export / "manifest.json"
+        before = file_stamp(manifest_path)
+        manifest = load_manifest(export)
         if manifest["replay_build"] != branch:
             raise ValueError("validate/export branches disagree")
         counts, failures = manifest_counts(manifest)
         result["counts"].update(counts)
         result["failures"].extend(failures)
         try:
-            result["tables"], guid_counts = check_export(text, export)
+            result["tables"], guid_counts = check_export(text, export, manifest=manifest)
         except ExportMismatch as exc:
             result["counts"].update({f"guid_crosscheck_{key}": value for key, value in exc.counts.items()})
             raise
@@ -230,6 +230,8 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
             result["failures"].append("typed/raw comparison failed")
         if not result["counts"]["typed_values_compared"]:
             result["failures"].append("no observed evidence values to compare")
+        if before != file_stamp(manifest_path):
+            result["failures"].append("manifest changed during verification")
         if sha256_file(replay) != digest:
             result["failures"].append("input changed during verification")
     except Exception as exc:
@@ -336,10 +338,15 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--executor", choices=("thread", "process"), default="thread",
+                        help="spawn separate Python processes for concurrent per-replay checks "
+                             "(process uses more memory, default: thread)")
     parser.add_argument("--strict-guid-case", action="store_true",
                         help="also fail corroborated indexed FName case aliases")
     args = parser.parse_args(argv)
-    if args.parser_commit and not re.fullmatch("[0-9a-fA-F]{40}", args.parser_commit):
+    if args.executor == "process" and sys.platform == "win32" and args.jobs > 61:
+        parser.error("process mode supports at most 61 workers on Windows")
+    if args.parser_commit is not None and not re.fullmatch("[0-9a-fA-F]{40}", args.parser_commit):
         parser.error("--parser-commit must be a full Git commit hash")
     if args.jobs < 1 or not args.exe.is_file() or any(not p.is_dir() for p in args.corpus):
         parser.error("positive jobs, an executable and existing corpus directories are required")
@@ -349,6 +356,8 @@ def main(argv=None):
         return _verify(args, parser)
     except (OSError, InvalidOutputError):
         parser.error("cannot read verification inputs or write audit files")
+    except BrokenExecutor:
+        parser.error("a verification worker could not start")
 
 
 def _verify(args, parser):
@@ -391,32 +400,7 @@ def _verify(args, parser):
                   "duplicates": len(files)-len(unique),
                   "corpus_sha256": hashlib.sha256("\n".join(sorted(unique)).encode()).hexdigest()}
     rows = []
-    progress = ProgressThrottle()
-    progress_path = args.work_dir / "progress.json"
-    stale = False
-    try:
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
-                                 specifications, args.strict_guid_case)
-                     for entry in sorted(unique.items())]
-            try:
-                for task in as_completed(tasks):
-                    row = task.result()
-                    rows.append(row)
-                    if len(rows) % 10 == 0 or len(rows) == len(unique):
-                        print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
-                    if progress.due(len(rows)):
-                        stale = not _write_progress(progress_path, rows)
-                        progress.wrote(len(rows))
-            except BaseException:
-                # Leaving the pool would otherwise run every queued replay first.
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-    finally:
-        # Throttled writes can leave the file behind the last completed
-        # replay; a finished or aborted sweep must never leave it stale.
-        if rows and (stale or progress.written != len(rows)):
-            _write_progress(progress_path, rows)
+    _audit_all(args, unique, specifications, rows)
     changed = sha256_file(args.exe) != exe_hash
     rows.sort(key=lambda row: row["sha256"])
     builds = summarize(rows)
@@ -433,6 +417,47 @@ def _verify(args, parser):
         parser.error("report path changed during verification")
     atomic_write_text(args.output, json.dumps(report, indent=2) + "\n")
     return int(changed or bool(report["failures"]) or bool(build_errors))
+
+
+def _audit_pool(args):
+    if args.executor == "process":
+        # A fresh interpreter on every platform. Forking after Arrow and
+        # the hashing pool have started native threads can deadlock.
+        return ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn"))
+    return ThreadPoolExecutor(max_workers=args.jobs)
+
+
+def _audit_all(args, unique, specifications, rows):
+    progress = ProgressThrottle()
+    progress_path = args.work_dir / "progress.json"
+    stale = False
+    try:
+        exe = args.exe.resolve()
+        with _audit_pool(args) as pool:
+            tasks = {pool.submit(audit_one, entry, exe, args.work_dir, specifications,
+                                 args.strict_guid_case): entry[0] for entry in sorted(unique.items())}
+            try:
+                for task in as_completed(tasks):
+                    try:
+                        row = task.result()
+                    except BrokenExecutor:
+                        row = {"sha256": tasks[task], "branch": None, "counts": {},
+                               "failures": ["verification worker stopped unexpectedly"]}
+                    rows.append(row)
+                    if len(rows) % 10 == 0 or len(rows) == len(unique):
+                        print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
+                    if progress.due(len(rows)):
+                        stale = not _write_progress(progress_path, rows)
+                        progress.wrote(len(rows))
+            except BaseException:
+                # Leaving the pool would otherwise run every queued replay first.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    finally:
+        # Throttled writes can leave the file behind the last completed
+        # replay; a finished or aborted sweep must never leave it stale.
+        if rows and (stale or progress.written != len(rows)):
+            _write_progress(progress_path, rows)
 
 
 if __name__ == "__main__":

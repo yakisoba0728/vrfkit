@@ -24,6 +24,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 
 import corpus_scan
@@ -57,10 +58,18 @@ def parse_oracle_output(output: str):
         return None, "the oracle did not print Branch"
     if matches["rate"] is None:
         return None, "the oracle did not print ORACLE PASS RATE"
-    if not 0.0 <= float(matches["rate"].group(1)) <= 100.0:
+    rate, passed, total = matches["rate"].groups()
+    if Decimal(rate) > 100:
         return None, "the oracle printed an out-of-range ORACLE PASS RATE"
-    if any(token and int(token) > sc.U64_MAX for token in matches["rate"].group(2, 3)):
-        return None, "the oracle printed out-of-range ORACLE PASS RATE counters"
+    if passed is not None:
+        passed, total = int(passed), int(total)
+        if not 0 < total <= sc.U64_MAX or passed > total:
+            return None, "the oracle printed out-of-range ORACLE PASS RATE counters"
+        # Match oracle.rs: subtract the failure fraction before rounding the
+        # percentage, then compare printed decimals without float coercion.
+        expected = (1 - float(total - passed) / float(total)) * 100
+        if Decimal(rate) != Decimal(f"{expected:.6f}"):
+            return None, "ORACLE PASS RATE disagrees with its block counts"
     for key, match in matches.items():
         if key not in ("branch", "rate") and match and int(match[1]) > sc.U64_MAX:
             matches[key] = None

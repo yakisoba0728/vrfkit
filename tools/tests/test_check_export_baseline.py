@@ -386,6 +386,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
             "net_guid 9: checkpoint '/Game/A.A_C', main '/Game/Other.Other_C')",
             "checkpoint GUID cross-check: 1 net_guids.parquet rows repeat a net_guid, "
             "so the join is ambiguous",
+            "checkpoint GUID cross-check: 1 row(s) with a null main GUID or path",
         ])
 
     def assert_rejected(self, counts, errors, **expected):
@@ -534,6 +535,50 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                                            column, pa.array(values, type=to_type))
                 pq.write_table(source, out / f"{table}.parquet")
                 self.assert_unreadable(out)
+
+    def test_null_main_identity_cannot_pass_as_an_unjoined_guid(self):
+        for record in ((None, None, None), (123, None, None)):
+            with self.subTest(record=record):
+                out = self.tmp()
+                write_guid_tables(out, encode_guid_entries(), extra=[record])
+                counts, errors = guard.checkpoint_guid_crosscheck(out)
+                self.assertEqual(counts["indexed_joined"], 5)
+                self.assertIn("null main GUID or path", " ".join(errors))
+
+    def test_late_bad_entry_never_exposes_partial_comparisons(self):
+        rows = encode_guid_entries()
+        rows[-1]["outer_net_guid"] = None
+        counts, errors = self.crosscheck(rows)
+        self.assertTrue(errors)
+        self.assertEqual({k: v for k, v in counts.items() if v}, {"malformed_entries": 1})
+
+    def test_guid_entries_are_converted_to_python_once(self):
+        with patch.object(guard, "_entry_rows", wraps=guard._entry_rows) as rows:
+            counts, errors = self.crosscheck(encode_guid_entries())
+        self.assertFalse(errors)
+        self.assertEqual(counts["indexed_joined"], 5)
+        self.assertEqual(rows.call_count, 1)
+
+    def test_unjoined_guids_and_checkpoint_coordinates_must_be_u32(self):
+        out = self.tmp()
+        for table, key in (
+            ("net_guids", "net_guid"), ("net_guids", "outer_net_guid"),
+            ("checkpoint_guid_entries", "checkpoint_index"), ("checkpoint_guid_entries", "net_guid"),
+            ("checkpoint_guid_entries", "outer_net_guid"),
+        ):
+            for bad in (-1, 1 << 32):
+                with self.subTest(table=table, key=key, bad=bad):
+                    write_guid_tables(out, encode_guid_entries())
+                    path = out / f"{table}.parquet"
+                    data = read_parquet(path)
+                    values = data[key].to_pylist()
+                    if key == "checkpoint_index":
+                        values = [bad if v == (1 if bad > 0 else 0) else v for v in values]
+                    else:
+                        values[-1] = bad
+                    column = pa.array(values, pa.int64())
+                    pq.write_table(data.set_column(data.schema.get_field_index(key), key, column), path)
+                    self.assert_unreadable(out)
 
     def test_null_required_entry_fields_are_malformed_not_raised(self):
         for column in ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
@@ -717,6 +762,21 @@ class ManifestCheckTests(TempDirTestCase):
                 changed[summary_key] += 1
                 self.assertIn(f"manifest {summary_key}=",
                               self.errors(manifest_quality(), changed))
+
+    def test_one_manifest_snapshot_controls_main_and_checkpoint_checks(self):
+        out = self.tmp()
+        quality = manifest_quality()
+        quality["checkpoints"].update(checkpoint_actor_rows_dropped=1)
+        replacement = manifest_quality()
+        counters = dict(AGREEING_COUNTERS, cp_literal_paths=1, cp_indexed_paths=0,
+                        cp_resolved_path_indices=0, cp_guid_entries=1)
+        (out / "manifest.json").write_text("{}", encoding="utf-8")
+        with patch.object(Path, "read_text", side_effect=[json.dumps({"quality": quality}),
+                                                         json.dumps({"quality": replacement})]) as read, \
+                patch.object(guard, "checkpoint_guid_crosscheck", return_value=({}, [])):
+            errors, _ = guard.export_errors(out, counters, True)
+        self.assertIn("checkpoint_actor_rows_dropped=1", " ".join(errors))
+        self.assertEqual(read.call_count, 1)
 
     def test_native_envelopes_are_read_independently_in_both_passes(self):
         text = ("Movement err: Component envelopes: 9 validated / 99 payload bytes / 4 unused bits\n"

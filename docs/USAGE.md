@@ -137,8 +137,12 @@ name of any table of the export.
 requires both releases, judges exceptions for the target and exits 2 when that
 release has too few replays to judge. With
 `verify_build_corpus.py`, pass `--parser-commit` only when the executable's
-build commit is known. The per-build `guid_case` breakdown separates exact and
-alias-assisted passes, affected files and unmeasured files. Use
+build commit is known. The default `--executor thread` uses a shared Python
+interpreter. `--executor process` runs each audit worker in a separate
+interpreter, which can speed up the typed and GUID comparisons at the cost
+of memory. `--jobs` limits concurrent replays in either mode. The per-build
+`guid_case` breakdown separates exact and alias-assisted passes, affected files
+and unmeasured files. Use
 `check_checksum_types.py --require-complete` to reject orphan checkpoint fields
 or a sample with no testable identities; a lone checkpoint declaration table is
 always an error.

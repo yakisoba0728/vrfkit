@@ -122,6 +122,12 @@ def protected_tables(export: Path):
             yield path
 
 
+def file_stamp(path: Path) -> tuple[int, int, int, int, int]:
+    """Detect ordinary edits and same-sized replacements between reads."""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def sha256_file(path: Path) -> str:
     """Stream a file's SHA-256."""
     with path.open("rb") as stream:

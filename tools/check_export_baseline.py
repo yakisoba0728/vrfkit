@@ -37,9 +37,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, path_exists, sha256_file,
-                       strict_json_loads)
-from wire_bits import column_rows, read_parquet, require_projection
+from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, load_manifest, path_exists,
+                       sha256_file)
+from wire_bits import column_rows, read_parquet, require_projection, uint32_column
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
@@ -137,10 +137,11 @@ def unpinnable(current: dict) -> list[str]:
             if current["counters"][key] is None]
 
 
-def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> list[str]:
+def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None, *, manifest=None) -> list[str]:
     """Checkpoint actor rows must be written, never silently dropped."""
     try:
-        manifest = strict_json_loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        if manifest is None:
+            manifest = load_manifest(out_dir)
         checkpoints = manifest["quality"]["checkpoints"]
         dropped = checkpoints["checkpoint_actor_rows_dropped"]
         mode = checkpoints["checkpoint_path_resolution_mode"]
@@ -196,20 +197,24 @@ MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
 
 
 def _main_guids(path):
-    rows, duplicates = {}, 0
+    rows, duplicates, missing = {}, 0, 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         require_projection(source, MAIN_GUID_COLUMNS)
         _check_guid_schema(source.schema_arrow, MAIN_GUID_COLUMNS)
         for batch in source.iter_batches(columns=list(MAIN_GUID_COLUMNS), use_threads=False):
+            for key in ("net_guid", "outer_net_guid"):
+                uint32_column(batch[key], key, "net_guids")
             for guid, name, outer in column_rows(batch):
+                if guid is None or name is None:
+                    missing += 1
                 if guid in rows:
                     duplicates += 1
                 rows[guid] = (name, outer)
-    return rows, duplicates
+    return rows, duplicates, missing
 
 
 def _entry_rows(entries):
-    # Keep the sorted table in Arrow across the validation and comparison passes.
+    # Bound the Python columns independently of the number of checkpoints.
     for batch in entries.to_batches(max_chunksize=65536):
         yield from column_rows(batch)
 
@@ -295,17 +300,21 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
         entries = read_parquet(out_dir / "checkpoint_guid_entries.parquet",
                                columns=list(GUID_ENTRY_COLUMNS))
         _check_guid_schema(entries.schema, GUID_ENTRY_COLUMNS)
+        for key in ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid"):
+            uint32_column(entries[key], key, "checkpoint_guid_entries")
         entries = entries.sort_by([("checkpoint_index", "ascending"), ("ordinal", "ascending")])
-        main_rows, duplicates = _main_guids(out_dir / "net_guids.parquet")
-        return _compare_guids(entries, main_rows, duplicates)
+        main_rows, duplicates, missing = _main_guids(out_dir / "net_guids.parquet")
+        counts, errors = _compare_guids(entries, main_rows, duplicates)
+        if missing:
+            errors.append(f"checkpoint GUID cross-check: {missing} row(s) with a null main GUID or path")
+        return counts, errors
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
         return counts, [f"checkpoint GUID cross-check cannot read its tables: {exc}"]
 
 
-def _compare_guids(entries, main_rows, duplicates):
-    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
-    counts["main_duplicate_guids"] = duplicates
+def _valid_entries(entries, counts):
+    """Validate the entire record, withholding rows once any error occurs."""
     previous = None
     for row in _entry_rows(entries):
         checkpoint, ordinal, guid, outer, is_literal, literal, index = row
@@ -318,12 +327,13 @@ def _compare_guids(entries, main_rows, duplicates):
         if ordinal != expected:
             counts["ordinal_errors"] += 1
         previous = (checkpoint, ordinal)
-    if counts["malformed_entries"] or counts["ordinal_errors"]:
-        return counts, [
-            f"checkpoint_guid_entries.parquet is not a complete raw record "
-            f"({counts['malformed_entries']} malformed entries, "
-            f"{counts['ordinal_errors']} ordinal errors); paths were not compared"]
+        if not counts["malformed_entries"] and not counts["ordinal_errors"]:
+            yield row
 
+
+def _compare_guids(entries, main_rows, duplicates):
+    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
+    counts["main_duplicate_guids"] = duplicates
     # The first example of each difference, for the error message.
     first: dict[str, str] = {}
 
@@ -334,7 +344,7 @@ def _compare_guids(entries, main_rows, duplicates):
 
     literals: list[tuple[str, int, int]] = []
     current = None
-    for row in _entry_rows(entries):
+    for row in _valid_entries(entries, counts):
         checkpoint, _, guid, outer, is_literal, literal, index = row
         if checkpoint != current:
             current, literals = checkpoint, []
@@ -364,6 +374,16 @@ def _compare_guids(entries, main_rows, duplicates):
         counts[f"{kind}_{verdict}"] += 1
         if verdict != "outer_equal":
             note(f"{kind}_{verdict}", row, f"checkpoint outer {outer}, main outer {main_outer}")
+
+    if counts["malformed_entries"] or counts["ordinal_errors"]:
+        # A late structural error invalidates every earlier comparison.
+        for key in GUID_CROSSCHECK_KEYS:
+            if key.startswith(("literal_", "indexed_")):
+                counts[key] = 0
+        return counts, [
+            f"checkpoint_guid_entries.parquet is not a complete raw record "
+            f"({counts['malformed_entries']} malformed entries, "
+            f"{counts['ordinal_errors']} ordinal errors); paths were not compared"]
 
     errors = []
     if counts["indexed_joined"] == 0:
@@ -410,12 +430,11 @@ MANIFEST_CHECKS = (
 )
 
 
-def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[str]:
+def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool, *, manifest=None) -> list[str]:
     """Each MANIFEST_CHECKS count must be a nonnegative integer equal to the
     summary's; `what` names it in every message."""
     try:
-        quality = strict_json_loads(
-            (out_dir / "manifest.json").read_text(encoding="utf-8"))["quality"]
+        quality = (load_manifest(out_dir) if manifest is None else manifest)["quality"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"manifest omits its quality data: {exc}"]
     errors = []
@@ -443,15 +462,23 @@ def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[st
     return errors
 
 
-def export_errors(out_dir: Path, counters: dict, checkpoints: bool) -> tuple[list[str], dict]:
+def export_errors(out_dir: Path, counters: dict, checkpoints: bool, *, manifest=None) -> tuple[list[str], dict]:
     """`(errors, GUID cross-check counts)` of every check an export must pass
     besides its baseline and the row identities; the counts are empty without
     `checkpoints`."""
-    errors = manifest_errors(out_dir, counters, checkpoints)
+    try:
+        if manifest is None:
+            manifest = load_manifest(out_dir)
+    except (OSError, ValueError) as exc:
+        errors = [f"manifest omits its quality data: {exc}"]
+    else:
+        errors = manifest_errors(out_dir, counters, checkpoints, manifest=manifest)
+        if checkpoints:
+            errors += checkpoint_manifest_errors(out_dir, counters, manifest=manifest)
     if not checkpoints:
         return errors, {}
     guid_counts, guid_errors = checkpoint_guid_crosscheck(out_dir)
-    return errors + checkpoint_manifest_errors(out_dir, counters) + guid_errors, guid_counts
+    return errors + guid_errors, guid_counts
 
 
 def parquet_shape(out_dir: Path, names, sha: bool = False) -> dict:

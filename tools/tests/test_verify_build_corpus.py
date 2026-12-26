@@ -322,6 +322,7 @@ class ValidationTests(unittest.TestCase):
     def test_malformed_branch_or_pass_line_cannot_certify_a_build(self):
         for old, new in (("11.06", "11.06suffix"), ("Branch: ", "Branch:\n"),
                          ("100.000000", "1.2.3"), ("100.000000", "101"), ("100.000000", "99"),
+                         ("100.000000", "99.999999999999999999"),
                          ("RATE: ", "RATE:\n"), ("passed)", "passed) trailing")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 audit.validation_counts(self.TEXT.replace(old, new), 0)
@@ -398,6 +399,28 @@ class AuditExecutionTests(TempDirTestCase):
         self.assertEqual(result["failures"], [])
         self.assertEqual(result["counts"]["typed_values_compared"], 4)
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ["validate", "export"])
+
+    def test_export_reconciliation_uses_the_same_manifest_as_the_build_gate(self):
+        with patch.object(audit, "check_export", return_value=({}, self.guid_counts)) as checked, \
+                patch.object(audit.subprocess, "run", side_effect=self.process), \
+                patch.object(audit.evidence, "validate", return_value=self.evidence):
+            result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
+        self.assertFalse(result["failures"])
+        self.assertEqual(checked.call_args.kwargs.get("manifest"), self.data)
+
+    def test_a_manifest_swapped_after_the_build_gate_fails_the_replay(self):
+        def swapped(*args, **kwargs):
+            path = self.work / self.digest / "export" / "manifest.json"
+            replacement = path.with_suffix(".swap")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            return {}, self.guid_counts
+
+        with patch.object(audit, "check_export", side_effect=swapped), \
+                patch.object(audit.subprocess, "run", side_effect=self.process), \
+                patch.object(audit.evidence, "validate", return_value=self.evidence):
+            result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
+        self.assertIn("manifest changed during verification", result["failures"])
 
     def test_strict_case_keeps_the_evidence_and_fails_on_aliases(self):
         self.guid_counts.update(indexed_case_alias=1, indexed_path_equal=4)
@@ -588,7 +611,7 @@ class CheckExportTests(unittest.TestCase):
             try:
                 return audit.check_export(text, directory)
             finally:
-                checks.assert_called_once_with(directory, printed, True)
+                checks.assert_called_once_with(directory, printed, True, manifest=None)
 
     def test_passing_checks_return_the_crosscheck_counts_with_the_tables(self):
         counts = guid_counts(indexed_joined=7, indexed_path_equal=7)
@@ -670,6 +693,46 @@ class AuditCommandTests(TempDirTestCase):
         self.assertIsNone(report["provenance"]["parser_commit"])
         self.assertIn("checkout_commit", report["provenance"])
         self.assertEqual(report["build_errors"], [])
+
+    def test_explicit_empty_parser_commit_is_not_a_valid_provenance_value(self):
+        with patch.object(audit, "audit_one", return_value={"sha256": "test", "branch": None,
+                                                        "failures": [], "counts": {}}) as worker, \
+                redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit) as stopped:
+            audit.main([*self.args, "--parser-commit", ""])
+        self.assertEqual(stopped.exception.code, 2)
+        worker.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_spawned_worker_returns_a_private_per_replay_error(self):
+        # A real spawned Python worker runs against the non-executable fixture.
+        code = audit.main([*self.args, "--executor", "process", "--jobs", "1"])
+        self.assertEqual(code, 1)
+        data = self.output.read_text(encoding="utf-8")
+        message, = json.loads(data)["failures"]
+        self.assertNotIn(str(self.exe), data)
+        self.assertNotIn("a.vrf", data)
+        self.assertIn("see private error.txt", message["errors"][0])
+        self.assertTrue((self.root / "work" / message["sha256"] / "error.txt").is_file())
+
+    def test_worker_pool_failure_is_reported_by_digest_without_private_details(self):
+        from concurrent.futures import BrokenExecutor
+
+        with patch.object(audit, "audit_one", side_effect=BrokenExecutor("private-path")):
+            code = audit.main(self.args)
+        report = self.output.read_text(encoding="utf-8")
+        self.assertEqual(code, 1)
+        self.assertNotIn("private-path", report)
+        self.assertEqual(json.loads(report)["failures"][0]["errors"],
+                         ["verification worker stopped unexpectedly"])
+
+    def test_process_mode_has_explicit_windows_limits_before_creating_work(self):
+        with patch.object(audit.sys, "platform", "win32"), redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit) as stopped:
+            audit.main([*self.args, "--executor", "process", "--jobs", "62"])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / "work").exists())
 
     def test_a_source_copy_without_git_still_writes_the_report(self):
         with patch.object(audit, "checkout_commit", return_value=None):
