@@ -66,6 +66,7 @@ class EngagementTests(TempDirTestCase):
         self.assertEqual(item["opening_enemy_kill_rows"], item["first_enemy_damage_rows"])
         self.assertEqual(item["clutch_award"]["player_state_net_guid"], 30)
         self.assertEqual(item["penalty_updates"][0]["players"], [90])
+        self.assertEqual(item["players_at_buy_end"][0]["team"]["team_state_net_guid"], 120)
         self.assertEqual(item["last_player_gap"], "lineup")
         self.assertIsNone(item["last_player_windows"])
         counts = receipt["counts"]

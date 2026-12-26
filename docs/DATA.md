@@ -1321,7 +1321,9 @@ streams. The two commands share the following definitions.
   entry and ends at a change to that condition or post-round. Deaths in
   the same millisecond are applied together. A reset and a later ordered
   resurrection of the same body in that millisecond can restore a player.
-  Missing lineups, conflicting teams or bodies, unpaired life changes and temporary
+  Conflicting team bytes, changed assignments or changed roster membership
+  invalidate the lineup, including changes reversed before the next death.
+  Missing lineups, conflicting bodies, unpaired life changes and temporary
   deaths make the interval analysis unavailable for the whole round.
   These are observed body counts. They do not establish connectivity,
   ability to act or a game's official clutch result.

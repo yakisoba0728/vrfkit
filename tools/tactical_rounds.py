@@ -25,6 +25,7 @@ def side(teams, state, row, i):
     entry = teams.player(state, row, i) if state else None
     if entry and (team := entry["team"]):
         return {"name": team["name"], "role": team["role"], "code_row_ordinal": entry["code_row_ordinal"],
+                "team_state_net_guid": team["team_state_net_guid"],
                 "assignment_row_ordinal": entry["assignment_row_ordinal"],
                 "membership_row_ordinal": entry["membership_row_ordinal"],
                 "role_row_ordinal": team["rows"]["TeamRole"]}
@@ -115,6 +116,27 @@ def trades(kills, life, counts):
     return results
 
 
+def _team_changes(teams, players, start, end):
+    """Check team bytes, assignments and every observed in-round roster delta."""
+    expected = defaultdict(Counter)
+    for player in players:
+        state, team = player["player_state_net_guid"], player["team"]
+        actor = team.get("team_state_net_guid")
+        if actor is not None:
+            expected[actor][state] += 1
+        for name, value in (("241", SIDES.index(team["name"])), ("AssignedTeamState", actor)):
+            if any(start <= r["time_ms"] <= end and r["value"] != value
+                   for r in teams.fields.get((state, name), ())):
+                return True
+    for actor, members in expected.items():
+        for patch in teams.members.get(actor, ()):
+            if start <= patch["time_ms"] <= end:
+                slots = patch["value"]
+                if len(slots) != patch["length"] or Counter(who for who, _ in slots.values() if who) != members:
+                    return True
+    return False
+
+
 def life_gaps(match, item, players):
     """Look for changes which would invalidate the starting body population."""
     start, end = item["buy_end_ms"], item["post_round_ms"]
@@ -124,14 +146,10 @@ def life_gaps(match, item, players):
     sides = set()
     for player in players:
         link = player["body"]
-        if not link or not player["team"]:
+        if not link or not player["team"] or player["team"]["name"] not in SIDES:
             return "lineup"
         sides.add(player["team"]["name"])
         state, pawn = player["player_state_net_guid"], link["character_net_guid"]
-        code = SIDES.index(player["team"]["name"])
-        if any(start <= r["time_ms"] <= end and r["value"] != code
-               for r in match.teams.fields.get((state, "241"), ())):
-            return "team_change"
         for actor, field, expected in ((state, SPAWN, pawn), (pawn, "PlayerState", state)):
             if any(start <= time <= end and value != expected
                    for _, time, _, value in roster.history.get((actor, field), ())):
@@ -141,7 +159,7 @@ def life_gaps(match, item, players):
                 return "body_change"
     if sides != set(SIDES):
         return "lineup"
-    return None
+    return "team_change" if _team_changes(match.teams, players, start, end) else None
 
 
 def _timeline(kills, life):

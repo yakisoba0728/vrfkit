@@ -241,6 +241,39 @@ class PressureTests(unittest.TestCase):
         change["time_ms"] += 1
         self.assertIsNone(rounds.life_gaps(match, ITEM, lineup()))
 
+    def test_a_roster_or_assignment_change_cannot_hide_behind_an_unchanged_team_byte(self):
+        players = lineup()
+        for row in players:
+            row["team"]["team_state_net_guid"] = 120 if row["team"]["name"] == "Red" else 124
+        roster = SimpleNamespace(history={}, actors=SimpleNamespace(closes={}))
+        changes = []
+        assignments = []
+        teams = SimpleNamespace(fields={(1, "AssignedTeamState"): assignments}, members={120: changes})
+        match = SimpleNamespace(roster=roster, teams=teams)
+        assignments.append({"time_ms": 2100, "value": 120})
+        members = {0: (3, 1), 1: (2, 2), 2: (1, 3), 3: (0, 4)}
+        changes.append({"time_ms": 2400, "length": 4, "value": members})
+        self.assertIsNone(rounds.life_gaps(match, ITEM, players))
+        for new_team in (0, 124):
+            assignments[0]["value"] = new_team
+            with self.subTest(assignment=new_team):
+                self.assertEqual(rounds.life_gaps(match, ITEM, players), "team_change")
+        assignments.clear()
+        for replacement in (0, 2, 4, 8):
+            members[2] = (replacement, 5)
+            with self.subTest(member=replacement):
+                self.assertEqual(rounds.life_gaps(match, ITEM, players), "team_change")
+        del members[2]
+        self.assertEqual(rounds.life_gaps(match, ITEM, players), "team_change")
+        changes[0]["time_ms"] = 11001
+        self.assertIsNone(rounds.life_gaps(match, ITEM, players))
+
+    def test_lineup_with_an_unknown_team_label_cannot_establish_a_side(self):
+        players = lineup()
+        players[0]["team"]["name"] = "Unknown"
+        match = SimpleNamespace(roster=SimpleNamespace(), teams=SimpleNamespace(fields={}))
+        self.assertEqual(rounds.life_gaps(match, ITEM, players), "lineup")
+
     def test_lineup_requires_two_teams_and_stable_reciprocal_bodies(self):
         roster = SimpleNamespace(history={}, actors=SimpleNamespace(closes={}))
         match = SimpleNamespace(roster=roster, teams=SimpleNamespace(fields={}))
