@@ -8,7 +8,6 @@ use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 use bit_reader::{BitReader, BitReader2};
 use huffman::{BASE_PREFIX, HuffRange, HuffReader};
 use pointer::{Pointer, PointerDest};
-use tans::TansDecoder;
 
 // Charge every compressed entropy block before dispatch. Recursive arrays,
 // multi-arrays and RLE can all lead back to decode_bytes.
@@ -476,29 +475,13 @@ impl Core<'_> {
         let fluff = bits.read_fluff(num_symbols);
 
         let mut code_len = [0; 512];
-        let mut br2 = BitReader2 {
-            bitpos: ((bits.bitpos - 24) & 7) as u32,
-            p_end: bits.p_end,
-            p: bits.p - ((24 - bits.bitpos + 7) >> 3) as u32,
-        };
-
-        self.decode_golomb_rice_lengths(&mut code_len[..num_symbols as usize + fluff], &mut br2)
-            .at(self)?;
-        self.decode_golomb_rice_bits(
-            &mut code_len[..num_symbols as usize],
+        self.read_rice_table(
+            bits,
+            &mut code_len,
+            num_symbols as usize,
+            fluff,
             forced_bits as usize,
-            &mut br2,
-        )
-        .at(self)?;
-
-        // Reset the bits decoder.
-        bits.bitpos = 24;
-        bits.p = br2.p;
-        bits.bits = 0;
-        bits.refill(self).at(self)?;
-        bits.bits <<= br2.bitpos;
-        bits.bitpos += br2.bitpos as i32;
-
+        )?;
         let mut running_sum = 0x1e;
         for len in code_len[..num_symbols as usize].iter_mut() {
             let mut v = *len as i32;
@@ -525,6 +508,29 @@ impl Core<'_> {
         }
 
         Ok(num_symbols)
+    }
+
+    // Both entropy formats encode a Rice table followed by MSB-first
+    // data. Preserve the partial byte when switching readers.
+    fn read_rice_table<const SRC: u8>(
+        &mut self,
+        bits: &mut BitReader<SRC>,
+        data: &mut [u8],
+        symbols: usize,
+        fluff: usize,
+        extra: usize,
+    ) -> Res<()> {
+        let mut rice = BitReader2 {
+            bitpos: ((bits.bitpos - 24) & 7) as u32,
+            p_end: bits.p_end,
+            p: bits.p - ((24 - bits.bitpos + 7) >> 3) as u32,
+        };
+        let values = data.get_mut(..symbols + fluff).msg_of(&"Rice table")?;
+        self.decode_golomb_rice_lengths(values, &mut rice)?;
+        self.decode_golomb_rice_bits(&mut values[..symbols], extra, &mut rice)?;
+        *bits = BitReader::new(self, rice.p, rice.p_end)?;
+        bits.read_bits_no_refill_zero(rice.bitpos as i32);
+        Ok(())
     }
 
     pub fn decode_golomb_rice_lengths<const SRC: u8>(
@@ -1163,84 +1169,6 @@ impl Core<'_> {
 
         Ok(())
     }
-
-    fn decode_tans<const SRC: u8, const DST: u8>(
-        &mut self,
-        mut src: Pointer<SRC>,
-        src_size: usize,
-        dst: Pointer<DST>,
-        dst_size: usize,
-    ) -> Res<usize> {
-        self.assert_le(8, src_size)?;
-        self.assert_le(5, dst_size)?;
-
-        let mut src_end = src + src_size;
-
-        let mut br = BitReader::<SRC>::new(self, src, src_end)?;
-
-        self.assert(!br.read_bit_no_refill(), "reserved bit")?;
-
-        let l_bits = br.read_bits_no_refill(2) + 8;
-
-        let mut decoder = TansDecoder::default();
-        let tans_data = decoder.decode_table(self, &mut br, l_bits).at(self)?;
-
-        src = br.p - (24 - br.bitpos) / 8;
-
-        self.assert_lt(src, src_end)?;
-
-        decoder.dst = dst;
-        decoder.dst_end = dst + dst_size - 5;
-
-        decoder.lut = decoder.init_lut(&tans_data, l_bits);
-
-        // Read out the initial state
-        let l_mask = (1 << l_bits) - 1;
-        let mut bits_f = self.get_le_bytes(src, 4).at(self)?;
-        src += 4;
-        src_end -= 4;
-        let mut bits_b = self.get_be_bytes(src_end, 4).at(self)?;
-        let mut bitpos_f = 32;
-        let mut bitpos_b = 32;
-
-        // Read first two.
-        decoder.state[0] = bits_f & l_mask;
-        decoder.state[1] = bits_b & l_mask;
-        bits_f >>= l_bits;
-        bitpos_f -= l_bits;
-        bits_b >>= l_bits;
-        bitpos_b -= l_bits;
-
-        // Read next two.
-        decoder.state[2] = bits_f & l_mask;
-        decoder.state[3] = bits_b & l_mask;
-        bits_f >>= l_bits;
-        bitpos_f -= l_bits;
-        bits_b >>= l_bits;
-        bitpos_b -= l_bits;
-
-        // Refill more bits
-        bits_f |= self.get_le_bytes(src, 4).at(self)? << bitpos_f;
-        src += (31 - bitpos_f) >> 3;
-        bitpos_f |= 24;
-
-        // Read final state variable
-        decoder.state[4] = bits_f & l_mask;
-        bits_f >>= l_bits;
-        bitpos_f -= l_bits;
-
-        decoder.bits_f = bits_f;
-        decoder.ptr_f = src - (bitpos_f >> 3);
-        decoder.bitpos_f = (bitpos_f & 7) as _;
-
-        decoder.bits_b = bits_b;
-        decoder.ptr_b = src_end + (bitpos_b >> 3);
-        decoder.bitpos_b = (bitpos_b & 7) as _;
-
-        decoder.decode(self).at(self)?;
-
-        Ok(src_size)
-    }
 }
 
 impl ErrorContext for Core<'_> {
@@ -1596,3 +1524,6 @@ mod packed_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stream_tests;

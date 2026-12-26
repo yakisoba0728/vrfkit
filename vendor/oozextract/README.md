@@ -15,6 +15,9 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   RLE command widths, interval counts, scaled offsets and byte windows
   are checked before use. Final SIMD words still pad reads and clip
   writes at the edge of a buffer.
+- The tANS reader validates weights before building its transition
+  table. Its two lanes consume only the bytes needed by the five
+  states, including streams at the very end of an archive.
 - Mermaid reads near and far offsets with checked iterators, shares one
   length decoder across the three long commands, and checks extended
   distance and count words before use. Both segments must consume their
