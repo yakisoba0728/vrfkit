@@ -882,10 +882,10 @@ def iter_json_objects(path: Path, contains: str | tuple[str, ...] = ""):
     substrings passes the prefilter. The caller checks the event type.
     """
     decode = json.JSONDecoder(**_strict_options()).decode
-    words = (contains,) if isinstance(contains, str) else contains
+    word, alternatives = (contains, ()) if isinstance(contains, str) else ("", contains)
     with path.open(encoding="utf-8-sig") as source:
         for i, line in enumerate(source, 1):
-            if not any(map(line.__contains__, words)) or not line.strip():
+            if word not in line or (alternatives and not any(map(line.__contains__, alternatives))) or not line.strip():
                 continue
             try:
                 obj = decode(line)
