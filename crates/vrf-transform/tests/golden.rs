@@ -151,3 +151,57 @@ fn extracted_tables_are_intact() {
     assert_eq!(builds.len(), 8, "{builds:?}");
     assert_eq!(pairs, expected);
 }
+
+/// A block often begins mid-byte. Its neighbors and old contents of the
+/// reusable output buffer must have no effect on the decoded window.
+#[test]
+fn every_vector_survives_unaligned_input_and_dirty_output() {
+    for (branch, bits, seed, input, expected) in vectors() {
+        let version = TransformVersion::require(branch).unwrap();
+        let input = from_hex(input);
+        let expected = from_hex(expected);
+        for offset in 0..8 {
+            let mut bytes = vec![0xff; (offset + bits).div_ceil(8) + 1];
+            for i in 0..bits {
+                if input[i / 8] & (1 << (i % 8)) == 0 {
+                    let dst = offset + i;
+                    bytes[dst / 8] &= !(1 << (dst % 8));
+                }
+            }
+            let mut reader = BitReader::new(&bytes);
+            reader.skip_bits(offset as u64).unwrap();
+            let mut out = vec![0xff; expected.len() + 2];
+            version
+                .decode_from(&mut reader, bits, seed, &mut out)
+                .unwrap();
+            assert_eq!(&out[..expected.len()], expected, "{branch}/{bits}/{offset}");
+            assert_eq!(&out[expected.len()..], &[0xff; 2]);
+            assert_eq!(reader.position(), (offset + bits) as u64);
+            assert!(reader.read_bit().unwrap());
+        }
+    }
+}
+
+#[test]
+fn short_windows_and_destinations_preserve_both_cursor_and_output() {
+    let mut out = [0xa5; 9];
+    let mut reader = BitReader::new(&[0xff; 9]);
+    reader.skip_bits(7).unwrap();
+    let version = TransformVersion::V1301;
+    assert!(version.decode_from(&mut reader, 66, 0, &mut out).is_err());
+    assert_eq!(reader.position(), 7);
+    assert!(
+        version
+            .decode_from(&mut reader, 65, 0, &mut out[..8])
+            .is_err()
+    );
+    assert_eq!(reader.position(), 7);
+    assert_eq!(out, [0xa5; 9]);
+    assert!(
+        version
+            .decode_from(&mut reader, usize::MAX, 0, &mut out)
+            .is_err()
+    );
+    assert_eq!(reader.position(), 7);
+    assert_eq!(out, [0xa5; 9]);
+}
