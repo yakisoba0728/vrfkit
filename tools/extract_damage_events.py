@@ -35,13 +35,14 @@ from pathlib import Path
 
 import pyarrow as pa
 
+from damage_calls import CNC, read_value
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
 from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
-                       dictionary_column_to_pylist, finite_vector_text, iter_selected, load_net_guids,
-                       read_parquet, require_field_clock, string_flags)
+                       column_values, finite_vector_text, iter_selected, load_net_guids, read_parquet,
+                       require_field_keys, require_u32_keys, string_flags, uint32_column, unique_names)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -67,8 +68,9 @@ EXTRA_SCALARS = {
 }
 NORMAL = ("DamageImpactNormal", "impact_normal")
 _VECTOR_PREFIXES = {**VECTORS, NORMAL[0]: NORMAL[1]}
+_SCALAR_COLUMNS = SCALARS | EXTRA_SCALARS
 _PARAMETER_COLUMNS = {
-    **{name: source for name, (_, source) in (SCALARS | EXTRA_SCALARS).items()},
+    **{name: source for name, (_, source) in _SCALAR_COLUMNS.items()},
     **dict.fromkeys(_VECTOR_PREFIXES, "value_str"),
     "DamageCauser": "value_i64",
 }
@@ -142,12 +144,11 @@ COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
 def actor_classes(export: Path, counts: Counter) -> dict:
     """actor GUID -> class path from actors.parquet; a GUID opened as two classes maps to None."""
     table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
-    classes = {}
-    for guid, path in zip(dictionary_column_to_pylist(table.column("actor_net_guid")),
-                          dictionary_column_to_pylist(table.column("class_path"))):
-        if path and classes.setdefault(guid, path) not in (path, None):
-            counts["actor GUIDs with two classes"] += 1
-            classes[guid] = None
+    guids = uint32_column(table["actor_net_guid"], "actor_net_guid", "actors")
+    if guids.null_count:
+        raise InputError("actors.parquet has a null actor_net_guid")
+    classes, conflicts = unique_names(zip(column_values(guids), column_values(table["class_path"]), strict=True))
+    counts["actor GUIDs with two classes"] += len(conflicts)
     return classes
 
 
@@ -180,7 +181,7 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
 
 
 _DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-                   "field_name", *VALUE_COLUMNS]
+                   "field_name", "group_path", "raw_bits", "bit_count", *VALUE_COLUMNS]
 
 
 def _damage_field(name):
@@ -200,19 +201,37 @@ def invocations(export: Path, counts: Counter):
         yield from _group_damage(rows, counts)
 
 
+def _check_parameter(ordinal, row, parameter, source):
+    # A legacy export can omit raw bits and unused projections. The selected
+    # parameter must still have its own typed column, even if its value is null.
+    typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
+    reason = f"fields row {ordinal} has invalid {parameter}"
+    check_typed_column(typed, source, reason)
+    value = row[source]
+    if value is None:
+        return
+    if row.get("raw_bits") is not None:
+        read_value(typed, parameter)
+    elif source == "value_i64":
+        if parameter == "RespawnNumber":
+            valid = -(1 << 31) <= value < (1 << 31)
+        elif parameter == "RegionalDamage":
+            valid = 0 <= value < 256
+        else:
+            valid = is_u32(value)
+        if not valid:
+            raise InputError(reason)
+
+
 def _group_damage(rows, counts):
     key, current, first, previous = None, None, None, None
     for ordinal, row in rows:
         function, _, parameter = row["field_name"].partition(".")
-        if function not in FUNCTIONS:
+        if function not in FUNCTIONS or not parameter or row["group_path"] != CNC:
             counts["unrecognised damage function rows"] += 1
             continue
-        require_field_clock(ordinal, row)
-        for name in ("actor_net_guid", "channel_index", "object_net_guid"):
-            if name == "object_net_guid" and row[name] is None:
-                continue
-            if not is_u32(row[name]):
-                raise InputError(f"fields row {ordinal} has invalid {name}")
+        require_field_keys(ordinal, row)
+        require_u32_keys(ordinal, row, "fields", "channel_index")
         row_key = (row["time_ms"], row["packet_id"], row["channel_index"], row["actor_net_guid"],
                    row["object_net_guid"], function)
         if row_key != key or ordinal != previous + 1 or parameter in current:
@@ -222,12 +241,8 @@ def _group_damage(rows, counts):
                 yield first, current
             key, current, first = row_key, {}, row
         previous = ordinal
-        source = _PARAMETER_COLUMNS.get(parameter)
-        if source is not None:
-            # A legacy export may omit unused projections. Reading a required
-            # value in build still raises if its column is absent.
-            typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
-            check_typed_column(typed, source, f"fields row {ordinal} has invalid {parameter}")
+        if source := _PARAMETER_COLUMNS.get(parameter):
+            _check_parameter(ordinal, row, parameter, source)
         current[parameter] = row
     if current is not None:
         yield first, current
@@ -254,7 +269,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         out.update(time_ms=first["time_ms"], packet_id=first["packet_id"],
                    function=function.rsplit("_", 1)[1], victim_actor_net_guid=victim,
                    victim_class_path=classes.get(victim), victim_subject=bodies.get(victim))
-        for parameter, (column, value_column) in SCALARS.items():
+        for parameter, (column, value_column) in _SCALAR_COLUMNS.items():
             row = parameters.get(parameter)
             if row is None:
                 continue
@@ -268,13 +283,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["non-finite scalar values"] += 1
                 value = None
             out[column] = value
-        for parameter, (column, value_column) in EXTRA_SCALARS.items():
-            row = parameters.get(parameter)
-            if row is None:
-                continue
-            if row[value_column] is None:
-                counts["untyped parameter rows"] += 1
-            out[column] = row[value_column]
         for parameter, prefix in _VECTOR_PREFIXES.items():
             if parameter not in parameters:
                 continue

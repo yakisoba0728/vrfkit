@@ -382,6 +382,39 @@ class MalformedDamageParameterTests(DamageFixture):
             self.assertTrue(readers)
             self.assertTrue(all(reader.closed for reader in readers))
 
+    def test_damage_actor_registry_does_not_coerce_guid_or_class(self):
+        for actor, path in ((float(WALL), VANDAL), (WALL, b"gun"), (None, VANDAL), (-1, VANDAL)):
+            with self.subTest(actor=actor, path=path):
+                write_rows(self.export / "actors.parquet", [dict(actor_net_guid=actor, class_path=path)])
+                self.assert_refused(damage_param(value_f64=30.0))
+
+    def test_damage_references_and_enums_need_their_exported_ranges(self):
+        for name in ("DamageCauser", "DamagerPlayerState", "EquippableUsed", "DamageType",
+                     "KillCreditPlayerState", "RegionalDamage"):
+            for value in (-1, 256 if name == "RegionalDamage" else 2**32):
+                with self.subTest(name=name, value=value):
+                    self.assert_refused(damage_param(name, value_i64=value))
+
+    def test_raw_parameter_must_agree_with_any_published_projection(self):
+        for name, width, projection in (("DamageDealt", 32, {"value_f64": 12.0}),
+                                        ("DamageTaken", 32, {"value_f64": -0.0}),
+                                        ("RespawnNumber", 32, {"value_i64": 1}),
+                                        ("RegionalDamage", 8, {"value_i64": 3}),
+                                        ("DamageCauser", 8, {"value_i64": GUN}),
+                                        ("bIsWallPenetration", 1, {"value_bool": True}),
+                                        ("DamageImpactNormal", 48, {"value_str": "(1,2,3)"})):
+            with self.subTest(name=name):
+                self.assert_refused(damage_param(name, bit_count=width, raw_bits=bytes((width + 7) // 8),
+                                                 **projection))
+
+    def test_only_parameter_rows_on_the_damageable_route_create_hit_records(self):
+        malformed = [damage_param(field_name=POINT), damage_param(field_name=POINT + "."),
+                     damage_param(value_f64=30.0, group_path="/Game/Other")]
+        write_rows(self.fields, [*malformed, damage_param(value_f64=20.0)])
+        rows, counts, _ = damage.build(self.export)
+        self.assertEqual([row["damage_dealt"] for row in rows], [20.0])
+        self.assertEqual(counts["unrecognised damage function rows"], len(malformed))
+
     def test_wrong_typed_value_columns_are_refused(self):
         for name, values in (
             ("KillCreditPlayerState", dict(value_i64=63.5)),
