@@ -19,9 +19,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-
 sys.path.insert(0, str(Path(__file__).parent))
-import to_valplay_bundle as bundle  # noqa: E402
+import bundle_shots as bundle  # noqa: E402
 
 
 class Case(NamedTuple):

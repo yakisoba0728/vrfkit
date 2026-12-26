@@ -43,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from atomic_io import console, iter_json_objects, load_manifest  # noqa: E402
 from compare_combat_report import (  # noqa: E402
     REFERENCE_DIR, missing_input, parse_args, verdict)
-from to_valplay_bundle import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa: E402
+from bundle_payloads import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa: E402
 from wire_bits import iter_selected, text_mask  # noqa: E402
 
 #: The export's rpc_received lines for `RPCS_TO_CHECK` (the whole events.ndjson

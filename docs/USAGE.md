@@ -1252,8 +1252,11 @@ actor identities, related commands and panel state.
 | Script | What it does |
 |---|---|
 | `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Checks packet order from the sort keys, then processes complete packets in windows. Shuffled inputs use one window so later rows can still join earlier groups. Keeps `raw_bits` for untyped rows and fields that need wire blobs even when typed, including `RoundInfos`, shot effect arrays and selected damage parameters. |
+| `bundle_packets.py` | Groups fields and RPCs into complete packet windows and writes events in stable packet and time order. |
+| `bundle_payloads.py` | Reconstructs property trees, array elements, combat report leaves and RPC calls for the adapter and comparators. |
+| `bundle_shots.py` | Reads the shot effect arrays, resolves the weapon and fire mode, and checks geometry. |
 | `equippable_table.py` | Weapon class path -> display name and category, maintained in the repository (`CompactPistol_C` stays "Compact Pistol", though the 13.06 game calls it "Bandit") |
-| `arrow_json.py` | Internal JSON number formatting shared by the bundle and JSONL writers. Float32 values are grouped by their bit patterns so positive and negative zero remain distinct. |
+| `arrow_json.py` | Internal JSON number formatting shared by the bundle and JSONL writers. Movement angle and velocity lookups require an exact match for every float32 bit pattern in the batch. Other values use bit-pattern dictionaries that distinguish signed zero. |
 | `export_jsonl.py` | Streams a selected main/checkpoint Parquet table to atomic, schema-described JSONL: exact integers, raw bytes as hex, explicit nulls, projected columns, bounded row batches. See [JSONL](JSONL.md) |
 
 #### What the bundle manifest carries
@@ -1437,7 +1440,7 @@ bit reader, replicated-array and FastArray-header parsers and the
 Arrow-filtered Parquet row reader (row-group pruning, column projection,
 `read_selected`, `read_net_guids`) shared by the section, healing, kill,
 ground-volume and FastArray extractors; `validate_type_evidence.py` and
-`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` supplies
+`bundle_shots.py` subclass its `Bits`. `player_identity.py` supplies
 roster and pawn lookups to multiple extractors. It combines final manifest
 pawns with nonzero typed `SpawnedCharacter` writes on Bomb or Swiftplay
 PlayerStates in main

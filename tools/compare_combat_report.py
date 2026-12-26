@@ -33,8 +33,8 @@ from atomic_io import console, is_file, iter_json_objects, load_manifest
 from wire_bits import iter_selected, text_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from to_valplay_bundle import (  # noqa: E402
-    _combat_report_leaf_name, _declared_names,
+from bundle_payloads import (  # noqa: E402
+    combat_report_leaf_name as _combat_report_leaf_name, declared_names as _declared_names,
 )
 
 #: The C# reference parser's export of replay 02d4d478.
