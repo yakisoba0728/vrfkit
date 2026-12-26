@@ -10,6 +10,16 @@ declared length, the literals and the parsed entries agree and no key repeats
 from __future__ import annotations
 
 import re
+from pathlib import Path
+
+from atomic_io import strict_json_loads
+
+REPO = Path(__file__).resolve().parents[1]
+DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
+TABLE_RS = DECODE_SRC / "table.rs"
+SCOPED_RS = DECODE_SRC / "scoped_types.rs"
+CHECKSUM_RS = DECODE_SRC / "checksum_table.rs"
+OVERLAY_RS = DECODE_SRC / "overlay.rs"
 
 #: A Rust string literal's body. `\\.` also takes a backslash-newline
 #: continuation, which `unescape` then removes.
@@ -46,6 +56,25 @@ _ENGINE_PATTERN = re.compile(
 
 class ParseError(ValueError):
     """A Rust table did not parse completely: fail rather than check fewer."""
+
+
+def expected_records(path, keys, *, error=ValueError):
+    """Read a guard's reasoned exceptions. Only the checksum can be non-text."""
+    try:
+        data = strict_json_loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise error(f"{path}: {exc}") from exc
+    items = data.get("expected") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise error(f"{path}: no `expected` list")
+    for i, row in enumerate(items):
+        where = f"{path}: item {i}"
+        if not isinstance(row, dict) or row.keys() != keys:
+            raise error(f"{where} must have exactly the keys {sorted(keys)}")
+        for key, value in row.items():
+            if key != "checksum" and (not isinstance(value, str) or not value.strip()):
+                raise error(f"{where} has no {key}")
+    return items
 
 
 def unescape(raw: str) -> str:
