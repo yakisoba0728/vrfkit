@@ -103,7 +103,10 @@ never joins to `actors.parquet` -- join through the pawn's `Controller` or
 must carry a typed `value_i64` equal to its raw window, so an export older than
 that typing fails with `untyped reference`: re-export it.
 `counts.source_edge_status` tallies every edge status with zeros, because an
-`invalid` edge keeps its amount validated. Recipient membership covers every
+`invalid` reference window can accompany a validated amount. A reference with
+a mismatched scope, name or checksum remains raw and cannot establish a
+source or subject. A schema error also excludes that group from amount sums.
+Recipient membership covers every
 pawn a manifest player's `SpawnedCharacter` named (`tools/player_identity.py`).
 Missing or regressing lifecycle clocks leave the source unresolved. A wake
 may change channel only after a dormancy record matching the active actor

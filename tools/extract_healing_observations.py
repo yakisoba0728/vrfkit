@@ -16,10 +16,10 @@ import extract_section_observations as sections
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from domain_lifetimes import actor_rows, lifecycle_clocks, replay_openings
 from domain_report import TOOLS, source_files
-from export_scan import declaration_members, grouped_declarations
+from export_scan import declaration_members, grouped_declarations, is_u32
 from player_identity import load_player_bodies
 from wire_bits import (InputError, declaration_index, iter_selected, load_net_guids,
-                       require_text_columns, require_u32_keys, text_mask)
+                       require_u32_keys, text_mask)
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 _clock = itemgetter("time_ms", "packet_id")
@@ -70,7 +70,6 @@ SOURCES = [TOOLS / name for name in source_files(__file__)]
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
-        require_text_columns(batch.schema, "field_name")
         heal = text_mask(batch, "field_name", pc.starts_with, ROUTE + ".")
         if not include_references:
             return heal
@@ -80,7 +79,7 @@ def iter_selected_fields(path, include_references, columns=FIELD_COLS):
             pc.is_null(batch.column("object_net_guid")),
         )
         return pc.or_(heal, refs)
-    return iter_selected(path, columns, mask, batch_size=16384,
+    return iter_selected(path, columns, mask, batch_size=16384, text_columns=("field_name",),
                          probe_columns=None if include_references else ["field_name"])
 
 
@@ -130,12 +129,13 @@ def validate_row_schema(r, outer_handle, declared=None):
         raise InputError("foreign heal row scope")
     if name in OPTIONAL and declared is not None and OPTIONAL[name] not in declared:
         raise InputError("observed optional heal row lacks its declaration")
-    if name in TOP and r["compatible_checksum"] != TOP[name][1]:
-        raise InputError("heal parameter checksum differs")
-    if _child(name) and r["compatible_checksum"] is not None:
-        raise InputError("flattened child unexpectedly has checksum")
-    if name not in TOP and not _child(name):
+    if name in TOP:
+        if r["compatible_checksum"] != TOP[name][1]:
+            raise InputError("heal parameter checksum differs")
+    elif not _child(name):
         raise InputError("unknown heal parameter row")
+    elif r["compatible_checksum"] is not None:
+        raise InputError("flattened child unexpectedly has checksum")
 
 
 class _Lifecycle(list):
@@ -177,6 +177,8 @@ class _Lifecycle(list):
 def active_instance(rows, guid, event):
     if event[0] is None or event[1] is None:
         return None, "missing_lifecycle_clock"
+    if not is_u32(guid):
+        return None, "ambiguous_actor_lifecycle"
     seq = rows.get(guid)
     if not seq:
         return None, "no_prior_actor_open"
@@ -210,11 +212,13 @@ def _evidence(rows, guid, event):
     return seq.upto(event)
 
 
-def edge(name, by):
+def edge(name, by, errors=()):
     items = by.get(name, ())
     result = dict(status="absent", value=None, source_rows=[ordinal for ordinal, _ in items])
     if len(items) > 1:
         result["status"] = "duplicate"
+    elif items and items[0][0] in errors:
+        result.update(status="invalid", error=errors[items[0][0]])
     elif items:
         try:
             value = typed_ref(items[0][1])
@@ -305,13 +309,13 @@ def _references(source, instance, event, rows, players, evidence):
                         "conflicting_manifest_characters" if candidates else "no_manifest_character_reference")
 
 
-def _source(by, actors, event, refs, players, evidence):
-    causer = edge(ROUTE + ".HealCauser", by)
+def _source(by, actors, event, refs, players, evidence, errors):
+    causer = edge(ROUTE + ".HealCauser", by, errors)
     source = {
         "status": causer["status"],
         "causer": causer,
-        "event_instigator": edge(ROUTE + ".EventInstigator", by),
-        "event_instigator_pawn": edge(ROUTE + ".EventInstigatorPawn", by),
+        "event_instigator": edge(ROUTE + ".EventInstigator", by, errors),
+        "event_instigator_pawn": edge(ROUTE + ".EventInstigatorPawn", by, errors),
         "actor": None,
         "owner": {"status": "not_evaluated"},
         "instigator": {"status": "not_evaluated"},
@@ -342,12 +346,16 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                       *, evidence=_reference_row):
     group = sections.parse_group(ROUTE, key, items, guid_paths, segments, declared)
     # The section parser keeps a declared extra parameter raw; here it is a changed schema.
-    reported = {e["source_row"] for e in group["schema_errors"]}
-    group["schema_errors"] += [{"source_row": o, "error": "unknown heal parameter row"} for o, r in items
-                               if o not in reported and r["field_name"] not in TOP and not _child(r["field_name"])]
+    reported = {e["source_row"]: e["error"] for e in group["schema_errors"]}
     by = collections.defaultdict(list)
     for ordinal, r in items:
         by[r["field_name"]].append((ordinal, r))
+        if ordinal not in reported:
+            try:
+                validate_row_schema(r, key[-1], declared[ROUTE]["_fields"])
+            except InputError as error:
+                reported[ordinal] = str(error)
+                group["schema_errors"].append({"source_row": ordinal, "error": str(error)})
     amount = amount_of(group)
     reasons = set(group["ambiguity_reasons"]) - {"array_validation_failed",
                                                  "scalar_delta_relation_mismatch"}
@@ -355,11 +363,12 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
         reasons.add("amount_invalid")
     if group["schema_errors"]:
         reasons.add("foreign_or_invalid_schema")
-    event = key[:2]
-    source = _source(by, actors, event, refs, players, evidence)
+    event = key[:2] if is_u32(key[0]) and is_u32(key[1]) else (None, None)
+    source = _source(by, actors, event, refs, players, evidence, reported)
     instance, status = active_instance(actors, key[3], event)
+    known = is_u32(key[3]) and key[3] in players
     recipient = dict(actor_net_guid=key[3], lifecycle_status=status,
-                     static_manifest_character=key[3] in players, subject=players.get(key[3]))
+                     static_manifest_character=known, subject=players[key[3]] if known else None)
     if instance:
         recipient.update(_actor(instance))
     return {

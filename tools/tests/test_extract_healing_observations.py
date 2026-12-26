@@ -716,6 +716,63 @@ class Tests(TempDirTestCase):
                 self.assertEqual(tool.main(["--export", str(p), "--out", str(out)]), 1)
                 self.assertEqual(out.read_text(encoding="utf-8"), "old")
 
+    def test_a_schema_error_cannot_corroborate_a_heal_source_or_manifest_subject(self):
+        cases = (("HealCauser", "causer"), ("EventInstigator", "event_instigator"),
+                 ("EventInstigatorPawn", "event_instigator_pawn"))
+        for field, edge in cases:
+            for declared_elsewhere in (False, True):
+                with self.subTest(edge=edge, shadow=declared_elsewhere):
+                    rows = fixture()
+                    target = next(r for r in rows if r["field_name"] == tool.ROUTE + "." + field)
+                    target["compatible_checksum"] = 17
+                    folder = self.make(rows)
+                    if declared_elsewhere:
+                        data = manifest()
+                        data["net_field_export_groups"][1]["fields"].append(
+                            {"handle": 12, "name": field, "compatible_checksum": 17})
+                        (folder / "manifest.json").write_bytes(json.dumps(data).encode())
+                    doc = tool.extract(folder)
+                    observation, = doc["observations"]
+                    source = observation["source_corroboration"]
+                    self.assertEqual((source[edge]["status"], source[edge]["value"]), ("invalid", None))
+                    self.assertEqual(doc["counts"]["source_edge_status"][edge]["invalid"], 1)
+                    self.assertTrue(observation["schema_errors"])
+                    if edge == "event_instigator_pawn":
+                        self.assertIsNone(source[edge]["static_manifest_subject"])
+                    if edge == "causer":
+                        self.assertEqual(source["status"], "invalid")
+
+    def test_actor_and_clock_numeric_aliases_do_not_supply_a_recipient(self):
+        actor = dict(actor_net_guid=40, channel_index=3, event="open", time_ms=10,
+                     packet_id=1, class_path="/Game/Characters/X.X_C")
+        for key in ("actor_net_guid", "time_ms", "packet_id"):
+            folder = self.make(actors=[actor])
+            path = folder / "fields.parquet"
+            table = pa.Table.from_pylist(fixture(), schema=SCHEMA)
+            wrong = table.column(key).cast(pa.float64())
+            pq.write_table(table.set_column(table.schema.get_field_index(key), key, wrong), path)
+            with self.subTest(key=key):
+                obs, = tool.extract(folder)["observations"]
+                recipient = obs["recipient_corroboration"]
+                self.assertNotEqual(recipient["lifecycle_status"], "active")
+                if key == "actor_net_guid":
+                    self.assertIsNone(recipient["subject"])
+                    self.assertFalse(recipient["static_manifest_character"])
+
+    def test_empty_section_fields_still_require_text_route_names(self):
+        for name in ("fields", "checkpoint_fields"):
+            folder = self.make(rows=[])
+            path = folder / (name + ".parquet")
+            schema = SCHEMA if name == "fields" else CHECKPOINT_SCHEMA
+            table = pa.Table.from_pylist([], schema=schema)
+            index = schema.get_field_index("field_name")
+            pq.write_table(table.set_column(index, "field_name", pa.array([], type=pa.binary())), path)
+            for reader in (tool, tool.sections):
+                with self.subTest(name=name, reader=reader.__name__), self.assertRaisesRegex(
+                        tool.InputError, "field_name"):
+                    reader.extract(folder)
+
+
     def test_an_invalid_edge_is_counted_not_just_labelled(self):
         # A malformed reference window keeps the amount, marks the edge
         # invalid, and reaches the counts.

@@ -20,7 +20,7 @@ from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as s
 from domain_report import source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
 from wire_bits import (COORDINATE_COLUMNS, CP_FIELDS, FIELDS, InputError, declaration_index, exact_ref, indexed_member,
-                       iter_selected, load_net_guids, parse_array, raw_hex, require_text_columns, text_mask, valid_window)
+                       iter_selected, load_net_guids, parse_array, raw_hex, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -152,13 +152,12 @@ def selected_rows(path, columns, *, as_tuple=False):
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
 
     def wanted(batch):
-        require_text_columns(batch.schema, "field_name")
         return text_mask(batch, "field_name", pc.match_substring_regex, pattern)
 
     # These are wide projections. Checkpoint groups rarely contain a match.
     probe = ["field_name"] if "checkpoint_index" in columns else None
     return iter_selected(path, columns, wanted, probe_columns=probe,
-                         batch_size=16384, as_tuple=as_tuple)
+                         batch_size=16384, as_tuple=as_tuple, text_columns=("field_name",))
 
 
 def array_layout(route, replay_build):
