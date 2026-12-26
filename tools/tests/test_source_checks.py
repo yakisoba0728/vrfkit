@@ -76,6 +76,19 @@ class SourceScannerTests(unittest.TestCase):
         self.assertEqual(unencoded_text_io("opener = path.open\nopener('r')"), ([2], 1))
         self.assertEqual(unencoded_text_io("opener = path.read_text\nopener()"), ([2], 1))
 
+    def test_managed_children_and_literal_options_share_the_decoding_policy(self):
+        for prefix in ("from summary_counters import managed_process as launch\nlaunch",
+                       "import summary_counters as sc\nsc.managed_process",
+                       "import subprocess as sp\nsp.Popen"):
+            for options, expected in (
+                ("text=True", ([2], 1)),
+                ("**{'text': True}", ([2], 1)),
+                ("text=True, **{'encoding': 'utf-8', 'errors': 'strict'}", ([], 1)),
+                ("**{'text': False}", ([], 0)),
+            ):
+                with self.subTest(prefix=prefix, options=options):
+                    self.assertEqual(undecided_subprocess_text(f"{prefix}(c, {options})"), expected)
+
     def test_shell_and_subprocess_aliases_also_decode_text(self):
         for method in ("getoutput", "getstatusoutput"):
             source = f"import subprocess as sp\nsp.{method}(c)"

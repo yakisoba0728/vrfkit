@@ -12,6 +12,7 @@ from pathlib import Path
 
 #: The subprocess functions that decode a child's output in text mode.
 SUBPROCESS_CALLS = {f"subprocess.{name}" for name in ("run", "check_output", "Popen", "call", "check_call")}
+SUBPROCESS_CALLS.add("summary_counters.managed_process")
 TEXT_STREAMS = {"io.TextIOWrapper", "subprocess.getoutput", "subprocess.getstatusoutput", "os.popen"}
 #: Fully qualified readers that hold a file open until the caller closes them.
 READERS = {
@@ -36,7 +37,7 @@ HANDLE_OPENERS = {
 # Even a static alias has to spell the imported name somewhere in this file.
 _SCAN_TOKEN = re.compile(r"\b(?:" + "|".join(sorted(
     HANDLE_OPENERS | {"read_text", "write_text", "subprocess", "TextIOWrapper", "popen"}
-    | {name.rpartition(".")[2] for name in READERS}
+    | {name.rpartition(".")[2] for name in READERS | SUBPROCESS_CALLS}
 )) + r")\b", re.ASCII)
 
 
@@ -147,6 +148,17 @@ def _eager_calls(node: ast.AST):
         yield from _eager_calls(child)
 
 
+def _options(node):
+    """Explicit child options, including literal keyword unpacking."""
+    for keyword in node.keywords:
+        if keyword.arg:
+            yield keyword.arg, keyword.value
+        elif isinstance(keyword.value, ast.Dict):
+            for key, value in zip(keyword.value.keys, keyword.value.values):
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    yield key.value, value
+
+
 def _uses_text(keywords: dict[str, ast.expr]) -> bool:
     """Text mode can be implicit in encoding/errors, or a non-literal flag."""
     return any(
@@ -246,7 +258,7 @@ def _scan(source: str, filename: str) -> dict:
                 flagged_text.append(node.lineno)
 
         if target in TEXT_STREAMS or target in SUBPROCESS_CALLS:
-            keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
+            keywords = dict(_options(node))
             if target in TEXT_STREAMS or _uses_text(keywords):
                 checked_subprocess += 1
                 if any(name not in keywords or _unspecified(keywords[name]) for name in ("encoding", "errors")):
