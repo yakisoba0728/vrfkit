@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from phase_clocks import Decoder, Timeline
 from wire_fixtures import field_row

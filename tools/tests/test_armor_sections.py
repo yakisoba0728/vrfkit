@@ -2,7 +2,7 @@
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import armor_sections as sections
 from test_armor_wire import (BASIC, BUILD, DECL, HEAVY, NATIVE, PLASMA, PREFIX, REGISTRY,
                              SLOTS, decoder, opening, source)

@@ -3,7 +3,7 @@ import copy
 import struct
 import unittest
 
-import support  # Adds the tools directory to the import path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from check_checksum_types import compatible_checksum
 import armor_wire as wire
 from movement_evidence import Actors

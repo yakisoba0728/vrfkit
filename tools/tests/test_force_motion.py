@@ -4,7 +4,7 @@ import unittest
 
 import pyarrow as pa
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from force_motion import ForceMotion
 
 

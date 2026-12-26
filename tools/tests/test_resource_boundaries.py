@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from form_fixtures import ITEM, Scene, owner, write
 from resource_boundaries import annotate
 from test_resource_history import saved

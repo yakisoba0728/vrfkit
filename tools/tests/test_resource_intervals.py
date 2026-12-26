@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from resource_history import History
 from resource_intervals import Amounts, cooldowns

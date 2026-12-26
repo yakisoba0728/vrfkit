@@ -5,7 +5,7 @@ from collections import Counter
 from types import SimpleNamespace
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from extract_engagements import Match, _clutch, _objective, _openings
 from wire_bits import WireError
 import tactical_rounds as rounds

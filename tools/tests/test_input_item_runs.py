@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from input_item_runs import runs
 from wire_bits import WireError
 

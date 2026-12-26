@@ -4,7 +4,7 @@ from __future__ import annotations
 from functools import partial
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import blind_fixtures as blind
 import test_ability_resources as resource
 import test_ability_updates as cast

@@ -10,7 +10,7 @@ import weakref
 
 import pyarrow as pa
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from atomic_io import sha256_file
 import movement_wire as mw
 import movement_pipe_fixtures as f

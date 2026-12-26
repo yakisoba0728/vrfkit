@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from cellular_activity import Activity
 from cellular_fixtures import OPEN, OPEN_PC, P
 from movement_evidence import Actors

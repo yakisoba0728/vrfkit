@@ -6,7 +6,7 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from wire_fixtures import BitWriter, field_row, packed
 import smoke_fields as wire

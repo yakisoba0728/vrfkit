@@ -5,7 +5,7 @@ import contextlib
 import io
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import connection_children
 from connection_children import verify
 import test_connection_windows as windows

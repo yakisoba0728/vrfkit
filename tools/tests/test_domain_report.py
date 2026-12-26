@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-import support  # Adds tools/ to sys.path when running this module alone.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import atomic_io
 import domain_report
 from domain_report import Report, closed_counts, source_files

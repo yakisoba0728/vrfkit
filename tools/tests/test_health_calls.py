@@ -5,7 +5,7 @@ import copy
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import health_calls as wire
 from movement_evidence import Actors
 from wire_bits import WireError

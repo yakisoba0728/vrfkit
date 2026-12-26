@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from life_fixtures import BASE, CNC, EARLY, LATE, PREFIX, edit
 from temporary_fixtures import DIRECT, OLD, POINT, fixture, make, vector
 import temporary_deaths as temp

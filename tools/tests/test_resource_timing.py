@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from resource_timing import Spending
 from test_resource_history import sample
 from test_resource_intervals import clock

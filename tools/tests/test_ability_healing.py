@@ -4,7 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_healing import Healing, HEALING
 from health_calls import HEAL
 from wire_bits import WireError

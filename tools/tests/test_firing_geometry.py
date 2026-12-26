@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import firing_geometry as geometry
 
 X, Y = (1., 0., 0.), (0., -1., 0.)

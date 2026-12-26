@@ -2,7 +2,7 @@
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import patch_components as pc
 from patch_effects import Patch
 from wire_bits import WireError

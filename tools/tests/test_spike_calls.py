@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import spike_calls as wire
 from movement_evidence import Actors
 from wire_bits import WireError

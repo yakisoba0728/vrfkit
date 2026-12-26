@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import life_links as links
 from life_calls import RAISE
 from life_history import Index

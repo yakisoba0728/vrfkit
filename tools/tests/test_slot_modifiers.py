@@ -1,6 +1,5 @@
 """Synthetic inventory layouts with independently generated nested declarations."""
 import json
-import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq

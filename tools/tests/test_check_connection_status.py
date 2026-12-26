@@ -11,7 +11,7 @@ from support import TempDirTestCase, read_parquet, run_cli
 import check_connection_status as checker
 from test_connection_events import event, ROUND_GROUP, SWITCH_GROUP
 from test_connection_history import owned
-from test_connection_scope import (ARRAY, BASE, BUILD, ONE, OWNER, PLAYER, PLAYERS, TWO,
+from test_connection_scope import (ARRAY, BUILD, ONE, OWNER, PLAYER, PLAYERS, TWO,
                                    actors, identities, parent, row, schema)
 from test_connection_windows import entry
 from wire_bits import WireError

@@ -5,7 +5,7 @@ import struct
 import unittest
 from types import SimpleNamespace
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_bindings import Loadout, Rounds
 from movement_evidence import Actors
 from wire_bits import WireError

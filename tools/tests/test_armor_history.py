@@ -2,7 +2,7 @@
 from collections import defaultdict
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from armor_history import History
 from test_armor_sections import POINT, RESET
 from test_armor_wire import HEAVY, PLASMA

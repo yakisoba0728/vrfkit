@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from connection_history import History, Track
 from test_connection_scope import OWNER, PLAYER, TWO, context, identities, parent, row
 from test_connection_windows import entry

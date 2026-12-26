@@ -3,7 +3,7 @@ import math
 import struct
 import unittest
 
-import support  # puts tools/ on sys.path
+import support  # noqa: F401  (puts tools/ on sys.path)
 import kill_state
 
 

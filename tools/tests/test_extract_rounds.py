@@ -136,7 +136,7 @@ class ExtractRoundsTests(ExportTestCase):
         fields_path, events_path = self.export / "fields.parquet", self.export / "events.parquet"
         ft, et = read_parquet(fields_path), read_parquet(events_path)
         ftimes, fvalues = ft["time_ms"].to_pylist(), ft["value_i64"].to_pylist()
-        etimes, ewords = et["time1"].to_pylist(), et["word0"].to_pylist()
+        etimes = et["time1"].to_pylist()
         cases = (
             (fields_path, ft, "time_ms", [float(t) for t in ftimes]),
             (fields_path, ft, "time_ms", [1000.5, 1000.5, *ftimes[2:]]),

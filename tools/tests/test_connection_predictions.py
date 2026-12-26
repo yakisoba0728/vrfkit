@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from collections import Counter
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from connection_history import History
 from connection_predictions import compare
 from test_connection_history import available, owned, read, ref

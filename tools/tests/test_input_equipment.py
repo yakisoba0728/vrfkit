@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from input_equipment import Equipment
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors

@@ -4,7 +4,7 @@ import copy
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from wire_bits import WireError
 from wire_fixtures import field_row, packed, rpc_key_aliases
 from movement_evidence import Actors

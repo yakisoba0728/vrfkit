@@ -5,7 +5,7 @@ import math
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from phase_samples import Samples
 from test_phase_clocks import GAME, phase_fixture

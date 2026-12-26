@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import tactical_fixtures as f
 from combat_actors import Roster
 from movement_evidence import Actors

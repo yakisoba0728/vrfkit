@@ -2,7 +2,7 @@
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import cellular_grid as cg
 import cellular_neighbors as neighbors
 from cellular_fixtures import BUILD, DECL, P, T, actor, grid

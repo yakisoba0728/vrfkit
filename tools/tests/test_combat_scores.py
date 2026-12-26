@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from test_combat_kills import damage
 import combat_scores as scores
 

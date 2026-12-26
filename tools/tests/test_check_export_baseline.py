@@ -282,10 +282,10 @@ def encode_guid_entries(rule="zero_based", declarations=DECLARATIONS):
     checkpoint instead of one per checkpoint.
     """
     rows, current, earlier_literals = [], None, 0
+    table, literal_slots = [], []
     for checkpoint, guid, outer, target in declarations:
         if checkpoint != current:
-            if current is not None:
-                earlier_literals += len(literal_slots)
+            earlier_literals += len(literal_slots)
             current, table, literal_slots = checkpoint, [], []
         row = {"checkpoint_index": checkpoint, "checkpoint_id": "cp",
                "ordinal": len(table), "net_guid": guid, "outer_net_guid": outer,

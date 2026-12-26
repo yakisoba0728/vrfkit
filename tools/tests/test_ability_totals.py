@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_totals import Contribution, Prefix
 from wire_bits import WireError
 

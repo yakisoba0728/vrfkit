@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import patch_geometry as geo
 from wire_bits import WireError
 

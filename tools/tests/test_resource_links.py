@@ -5,7 +5,7 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_bindings import Loadout, Rounds
 from combat_actors import Roster
 from movement_evidence import Actors

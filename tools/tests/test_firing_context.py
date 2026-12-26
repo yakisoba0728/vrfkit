@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import test_combat_actors as a
 import firing_context as evidence
 

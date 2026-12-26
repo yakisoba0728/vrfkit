@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 import pyarrow as pa
 
-import support  # import tools from a stand-alone discovery run
+import support  # noqa: F401  (puts tools/ on sys.path)
 import arrow_json
 
 

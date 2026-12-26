@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import combat_actors
 from movement_evidence import Actors
 import test_combat_actors as roster

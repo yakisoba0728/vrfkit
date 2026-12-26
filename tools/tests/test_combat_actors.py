@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from effect_links import witness
 from movement_evidence import Actors
 from test_check_unique_ids import ONE, TWO, account, projection

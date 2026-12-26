@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import connection_scope as scope
 from movement_evidence import Actors
 from replication_schema import Declarations

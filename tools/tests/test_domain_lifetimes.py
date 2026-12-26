@@ -1,6 +1,6 @@
 import unittest
 
-import support  # Adds tools/ to sys.path when running this module alone.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from domain_lifetimes import Dormancy
 
 

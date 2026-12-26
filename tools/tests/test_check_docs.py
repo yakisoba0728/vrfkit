@@ -460,7 +460,6 @@ class TableSizeTests(unittest.TestCase):
 
     def test_both_comma_and_plain_forms_are_accepted(self):
         table = guard.read(guard.REPO / "crates" / "vrf-decode" / "src" / "table.rs")
-        import re
         n = re.search(r"OVERLAY_TABLE: \[OverlayEntry; (\d+)\]", table).group(1)
         h = re.search(r"OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\]",
                       table).group(1)

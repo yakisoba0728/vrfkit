@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import aim_history
 from aim_history import Snapshots, allocations, records
 from aim_targets import Decoder, grouped

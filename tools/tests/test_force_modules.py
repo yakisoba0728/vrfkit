@@ -6,7 +6,7 @@ import copy
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from check_checksum_types import chain_checksum, compatible_checksum
 from movement_evidence import Actors
 from replication_schema import Declarations

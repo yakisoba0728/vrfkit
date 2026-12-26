@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import blind_bursts as bursts
 from blind_assets import DECOY, GUIDE
 from blind_cue_fixtures import command, roster

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import support  # puts tools/ on sys.path
+import support  # noqa: F401  (puts tools/ on sys.path)
 import check_effect_decoder as checker
 
 

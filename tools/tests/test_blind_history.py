@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import blind_fixtures as f
 from blind_history import History, comparison
 from wire_bits import WireError

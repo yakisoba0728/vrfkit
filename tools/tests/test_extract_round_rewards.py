@@ -3,7 +3,6 @@ checked against the player's Money at each round end."""
 from __future__ import annotations
 
 import json
-import struct
 
 import pyarrow as pa
 import pyarrow.parquet as pq

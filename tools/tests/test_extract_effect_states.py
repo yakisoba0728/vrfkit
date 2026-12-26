@@ -134,10 +134,10 @@ class ToolTests(TempDirTestCase):
                 self.assertEqual(w["raw_bits_hex"], rows[j]["raw_bits"].hex())
 
     def test_checkpoint_id_does_not_override_the_index_or_borrow_a_layout(self):
-        for change in (False, True, "slots"):
+        for corruption in (False, True, "slots"):
             src = normal(self.tmp(), history())
-            checkpoints(src, corrupt=change)
-            corrupt = bool(change)
+            checkpoints(src, corrupt=corruption)
+            corrupt = bool(corruption)
             out, counts = self.run_tool(src, cp=True, code=int(corrupt))
             self.assertEqual(counts["checkpoint_rows"], 2 * len(snap.group([snap.item()])))
             self.assertEqual(counts["snapshots"], 3)
