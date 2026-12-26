@@ -13,14 +13,12 @@ from heapq import merge
 from itertools import islice
 import json
 from operator import itemgetter
-from pathlib import Path
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (load_manifest, ndjson_reader, run_report_cli,
-                       staged_output, write_line)
+from atomic_io import load_manifest, ndjson_reader, report_tool, write_line
 from domain_report import artifact_hashes
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
@@ -240,10 +238,6 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-effects-")
-
-
 def report_failures(receipt):
     if receipt["join_rejections"]:
         print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)
@@ -252,9 +246,9 @@ def report_failures(receipt):
     return receipt["counts"]["rejected"]
 
 
-def main():
-    return run_report_cli(__doc__, extract, "patch-effects", summaries=("counts",),
-                          error_detail=True, failure=report_failures)
+extract, main = report_tool(
+    __doc__, "patch-effects", INPUTS, write, prefix=".patch-effects-",
+    summaries=("counts",), error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

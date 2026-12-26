@@ -9,13 +9,11 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import closing
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (load_manifest, run_report_cli,
-                       staged_output, write_line, write_streams)
+from atomic_io import load_manifest, report_tool, write_line, write_streams
 from domain_report import artifact_hashes
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
@@ -251,15 +249,10 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".cast-effects-")
-
-
-def main():
-    return run_report_cli(
-        __doc__, extract, "cast-effects",
-        summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
-        error_detail=True, failure=lambda r: r["counts"]["rejected"])
+extract, main = report_tool(
+    __doc__, "cast-effects", INPUTS, write, prefix=".cast-effects-",
+    summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
+    error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

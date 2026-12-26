@@ -7,8 +7,7 @@ that a target was known at release. Missing links and ties stay visible.
 from __future__ import annotations
 
 from ability_resources import AMOUNT, TARGETING
-from atomic_io import (ndjson_files, ndjson_reader, run_report_cli, sha256_file as sha,
-                       staged_output, strict_json_loads)
+from atomic_io import ndjson_files, ndjson_reader, report_tool, sha256_file as sha, strict_json_loads
 from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_resources as resources
@@ -162,13 +161,8 @@ def write(export, stage, saved):
                           resource_receipt_sha256=sha(root / "receipt.json"))
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (resources.CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".smoke-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "smoke", argv, checkpoints=True)
+extract, main = report_tool(
+    __doc__, "smoke", INPUTS, write, prefix=".smoke-", checkpoints=resources.CHECKPOINTS)
 
 
 if __name__ == "__main__":

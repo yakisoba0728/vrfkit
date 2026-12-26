@@ -11,7 +11,7 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
 from domain_report import Report, source_files
 import continuous_effects as wire
 from continuous_tracks import Commands
@@ -114,12 +114,8 @@ def write(export, stage):
                           rejection_keys=("rejected", "rejected_writes"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".continuous-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "continuous effects", argv, error_detail=True)
+extract, main = report_tool(
+    __doc__, "continuous effects", INPUTS, write, prefix=".continuous-", error_detail=True)
 
 
 if __name__ == "__main__":

@@ -9,13 +9,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 import json
-from pathlib import Path
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, report_hashes, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, report_hashes, report_tool, sha256_file as sha, write_line
 from domain_report import source_files
 from effect_links import witness
 import extract_ground_volumes as ground
@@ -191,19 +190,15 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-geometry-")
-
-
 def report_failures(receipt):
     if receipt["counts"]["rejected"]:
         print(json.dumps([receipt["rejection_reasons"], receipt["ground_rejection_reasons"]]), file=sys.stderr)
     return receipt["counts"]["rejected"]
 
 
-def main():
-    return run_report_cli(__doc__, extract, "patch-geometry", summaries=("counts",),
-                          error_detail=True, failure=report_failures)
+extract, main = report_tool(
+    __doc__, "patch-geometry", INPUTS, write, prefix=".patch-geometry-",
+    summaries=("counts",), error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

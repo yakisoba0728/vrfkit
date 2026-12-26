@@ -14,6 +14,7 @@ import stat
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from unicodedata import normalize
@@ -754,6 +755,28 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
             raise ValueError("output directory already exists")
         os.rename(stage, out_dir)
         return receipt
+
+
+def _stage_report(write, inputs, prefix, export, out):
+    return staged_output(export, out, inputs, partial(write, export), prefix=prefix)
+
+
+def _stage_snapshots(write, inputs, prefix, checkpoints, export, out, *, with_checkpoints=False):
+    files = inputs + checkpoints if with_checkpoints else inputs
+    return staged_output(export, out, files, lambda stage: write(export, stage, with_checkpoints), prefix=prefix)
+
+
+def report_tool(description, label, inputs, write, *, prefix, checkpoints=(), **cli):
+    """Bind a report's writer to its Python extract(export, out) and CLI main(argv).
+
+    Declaring checkpoint tables adds the option to both entry points and passes
+    the flag to the writer. Keep extract picklable for process-based callers.
+    """
+    if checkpoints:
+        extract = partial(_stage_snapshots, write, inputs, prefix, checkpoints)
+    else:
+        extract = partial(_stage_report, write, inputs, prefix)
+    return extract, partial(run_report_cli, description, extract, label, checkpoints=bool(checkpoints), **cli)
 
 
 def atomic_write_file(path: Path, write) -> None:

@@ -6,12 +6,11 @@ a hit, and empirical estimates never replace a recorded duration.
 """
 from __future__ import annotations
 
-import sys
 
 from ability_bindings import Rounds, event_rows
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from atomic_io import ndjson_files, report_tool, strict_json_loads
 from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 from blind_assets import CONFIGS
 import blind_bursts
@@ -182,14 +181,8 @@ def write(export, stage, saved):
                           phase_tolerance_ms=blind_casts.LAG, statistic_window_ms=blind_casts.WINDOW)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".blinds-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "blind", argv, checkpoints=True)
+extract, main = report_tool(__doc__, "blind", INPUTS, write, prefix=".blinds-", checkpoints=CHECKPOINTS)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

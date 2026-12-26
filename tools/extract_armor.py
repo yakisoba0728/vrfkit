@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
-from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
 from domain_report import Report, source_files
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
@@ -214,12 +214,7 @@ def write(export, stage):
                           rejection_keys=("rejected", "rejected_damage"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".armor-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "armor", argv, error_detail=True)
+extract, main = report_tool(__doc__, "armor", INPUTS, write, prefix=".armor-", error_detail=True)
 
 
 if __name__ == "__main__":

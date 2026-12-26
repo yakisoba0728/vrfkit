@@ -8,14 +8,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
-from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from atomic_io import ndjson_files, report_tool, strict_json_loads
 from domain_report import CHECKPOINTS, Report, source_files
 from inventory_slots import BUILDS
 from movement_evidence import Actors, snapshot_evidence
@@ -128,14 +127,8 @@ def write(export, stage, with_checkpoints):
     return report.receipt(stage, SOURCES, build, with_checkpoints=with_checkpoints)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".aim-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "aim-target", argv, checkpoints=True)
+extract, main = report_tool(__doc__, "aim-target", INPUTS, write, prefix=".aim-", checkpoints=CHECKPOINTS)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -7,10 +7,8 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing
-from pathlib import Path
 
-from atomic_io import (load_manifest, report_hashes, run_report_cli, sha256_file as sha,
-                       staged_output, write_line)
+from atomic_io import load_manifest, report_hashes, report_tool, sha256_file as sha, write_line
 from domain_report import source_files
 from cellular_activity import Activity
 import cellular_footsteps as steps
@@ -151,15 +149,10 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".cellular-")
-
-
-def main(argv=None):
-    return run_report_cli(
-        __doc__, extract, "cellular-patches", argv,
-        summaries=("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"),
-        error_detail=True, failure=lambda r: r["counts"]["rejected"] or r["counts"]["effect_rejections"])
+extract, main = report_tool(
+    __doc__, "cellular-patches", INPUTS, write, prefix=".cellular-",
+    summaries=("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"),
+    error_detail=True, failure=lambda r: r["counts"]["rejected"] or r["counts"]["effect_rejections"])
 
 
 if __name__ == "__main__":

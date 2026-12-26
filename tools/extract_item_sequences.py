@@ -12,7 +12,7 @@ from contextlib import closing
 import pyarrow.compute as pc
 
 from ability_bindings import event_rows
-from atomic_io import report_hashes, run_report_cli, staged_output, strict_json_loads, write_line
+from atomic_io import report_hashes, report_tool, strict_json_loads, write_line
 from domain_report import source_files
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
@@ -85,13 +85,10 @@ def write(export, stage):
     }
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".item-sequences-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "items", argv, summaries=("counts",), failure=lambda _: 0,
-                          error_message="Could not verify the input sequences or their inventory and event evidence.")
+extract, main = report_tool(
+    __doc__, "items", INPUTS, write, prefix=".item-sequences-",
+    summaries=("counts",), failure=lambda _: 0,
+    error_message="Could not verify the input sequences or their inventory and event evidence.")
 
 
 if __name__ == "__main__":

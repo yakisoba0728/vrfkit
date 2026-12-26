@@ -6,10 +6,9 @@ Rejected evidence is reported and makes this command exit nonzero.
 """
 from __future__ import annotations
 
-import sys
 
 from ability_bindings import event_rows
-from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from atomic_io import ndjson_files, report_tool, strict_json_loads
 from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 import combat_stream
 from inventory_slots import BUILDS
@@ -146,14 +145,8 @@ def write(export, stage, saved):
                           temporary_death_window_ms=life_events.TEMP_DEATH_WINDOW_MS)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".lives-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "life", argv, checkpoints=True)
+extract, main = report_tool(__doc__, "life", INPUTS, write, prefix=".lives-", checkpoints=CHECKPOINTS)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

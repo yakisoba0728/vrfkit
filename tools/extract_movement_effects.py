@@ -9,11 +9,10 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
@@ -180,16 +179,11 @@ def write(export, stage):
             "emitters": emitters, "rejection_reasons": reasons, **stream_hashes(stage, __file__, "effects")}
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".movement-effects-")
-
-
-def main(argv=None):
-    return run_report_cli(
-        __doc__, extract, "movement effects", argv,
-        summaries=("counts", "kinds", "emitters", "rejection_reasons"),
-        error_detail=True, failure=lambda r: any(
-            r["counts"][key] for key in ("rejected", "input_errors", "invalid_equipment")))
+extract, main = report_tool(
+    __doc__, "movement effects", INPUTS, write, prefix=".movement-effects-",
+    summaries=("counts", "kinds", "emitters", "rejection_reasons"), error_detail=True,
+    failure=lambda r: any(
+        r["counts"][key] for key in ("rejected", "input_errors", "invalid_equipment")))
 
 
 if __name__ == "__main__":

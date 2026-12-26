@@ -14,7 +14,7 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
+from atomic_io import load_manifest, ndjson_files, report_tool
 import combat_stream
 from continuous_values import scalar
 from domain_report import CHECKPOINTS, Report, source_files
@@ -188,12 +188,7 @@ def write(export, stage):
     return report.receipt(stage, source_files(__file__), roster.build)
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".respawn-counts-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "respawn count", argv)
+extract, main = report_tool(__doc__, "respawn count", INPUTS, write, prefix=".respawn-counts-")
 
 
 if __name__ == "__main__":

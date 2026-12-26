@@ -10,12 +10,11 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 from export_scan import is_u32
 from level_evidence import LevelEvidence, level_identity
@@ -273,13 +272,9 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".recovered-rpcs-")
-
-
-def main():
-    return run_report_cli(__doc__, extract, "recovered-rpcs",
-                          summaries=("counts", "functions", "rejection_reasons"), error_detail=True)
+extract, main = report_tool(
+    __doc__, "recovered-rpcs", INPUTS, write, prefix=".recovered-rpcs-",
+    summaries=("counts", "functions", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

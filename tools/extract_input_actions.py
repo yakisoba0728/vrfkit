@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, namedtuple
 from contextlib import closing
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 from export_scan import is_u32
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
@@ -330,15 +329,10 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".input-actions-")
-
-
-def main():
-    return run_report_cli(
-        __doc__, extract, "input-actions",
-        summaries=("counts", "tags", "release_counts", "rejection_reasons", "association_errors"),
-        error_detail=True, failure=lambda r: r["rejection_reasons"] or r["association_errors"])
+extract, main = report_tool(
+    __doc__, "input-actions", INPUTS, write, prefix=".input-actions-",
+    summaries=("counts", "tags", "release_counts", "rejection_reasons", "association_errors"),
+    error_detail=True, failure=lambda r: r["rejection_reasons"] or r["association_errors"])
 
 
 if __name__ == "__main__":

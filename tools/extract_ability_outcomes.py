@@ -13,7 +13,7 @@ from ability_bindings import Rounds, event_rows
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import Casts, first_heal
-from atomic_io import ndjson_files, ndjson_reader, run_report_cli, sha256_file as sha, staged_output
+from atomic_io import ndjson_files, ndjson_reader, report_tool, sha256_file as sha
 from domain_report import Report, source_files
 import combat_stream
 import extract_health as health
@@ -130,13 +130,9 @@ def write(export, stage):
                           heal_results=report.results, health_receipt_sha256=sha(stage / "health" / "receipt.json"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".ability-outcomes-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "ability", argv,
-                          summaries=("counts", "rejection_reasons", "heal_bindings", "heal_results"))
+extract, main = report_tool(
+    __doc__, "ability", INPUTS, write, prefix=".ability-outcomes-",
+    summaries=("counts", "rejection_reasons", "heal_bindings", "heal_results"))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ability_bindings import Rounds, event_rows
-from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_hashes, report_tool, write_line
 from domain_report import CHECKPOINTS, closed_counts, source_files
 from inventory_slots import reference
 from movement_evidence import Actors, checkpoint_registries
@@ -215,14 +215,8 @@ def write(export, stage, saved):
             **report_hashes(stage, source_files(__file__))}
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints),
-                         prefix=".participants-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "round participants", argv, checkpoints=True)
+extract, main = report_tool(
+    __doc__, "round participants", INPUTS, write, prefix=".participants-", checkpoints=CHECKPOINTS)
 
 
 if __name__ == "__main__":

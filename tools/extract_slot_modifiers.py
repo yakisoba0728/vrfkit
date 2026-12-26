@@ -10,9 +10,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-from pathlib import Path
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
@@ -177,13 +176,9 @@ def write(export, stage):
             "rejection_reasons": reasons, **stream_hashes(stage, __file__, "modifiers")}
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".slot-modifiers-")
-
-
-def main():
-    return run_report_cli(__doc__, extract, "slot-modifiers",
-                          summaries=("populations", "rejection_reasons"), error_detail=True)
+extract, main = report_tool(
+    __doc__, "slot-modifiers", INPUTS, write, prefix=".slot-modifiers-",
+    summaries=("populations", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

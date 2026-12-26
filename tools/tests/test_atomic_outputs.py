@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import pickle
 import runpy
 import stat
 from pathlib import Path
@@ -997,7 +998,43 @@ def pa_schema():
     return pa.schema([pa.field("n", pa.int64())])
 
 
+def _report_fixture(export, stage, checkpoints=None):
+    return {"counts": {"source": export.name, "stage": stage.name, "snapshots": checkpoints},
+            "rejection_reasons": {}}
+
+
 class ReportTests(TempDirTestCase):
+    def test_report_entry_points_bind_the_checkpoint_option_and_receipt_inputs_together(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        (source / "main").write_bytes(b"observations")
+        extract, main = atomic_io.report_tool("Test", "test", ("main",), _report_fixture,
+                                              prefix=".test-", checkpoints=("saved",))
+        receipt = pickle.loads(pickle.dumps(extract))(export=source, out=root / "plain")
+        self.assertEqual(receipt["counts"], {"source": "source", "stage": "stage", "snapshots": False})
+        self.assertEqual(list(receipt["input_sha256_before"]), ["main"])
+        args = ["--export-dir", source, "--out-dir", root / "more", "--with-checkpoints"]
+        self.assertEqual(run_cli(main, *args)[0], 1)
+        self.assertFalse((root / "more").exists())
+        (source / "saved").write_bytes(b"snapshot")
+        code, out, err = run_cli(main, *args)
+        self.assertEqual((code, err), (0, ""))
+        doc = json.loads((root / "more" / "receipt.json").read_bytes())
+        self.assertEqual(json.loads(out.splitlines()[0]), doc["counts"])
+        self.assertIs(doc["counts"]["snapshots"], True)
+        self.assertEqual(set(doc["input_sha256_after"]), {"main", "saved"})
+
+    def test_report_without_checkpoint_support_does_not_forward_or_accept_the_flag(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        extract, _ = atomic_io.report_tool("Test", "test", (), _report_fixture, prefix=".test-")
+        receipt = pickle.loads(pickle.dumps(extract))(source, root / "out")
+        self.assertIsNone(receipt["counts"]["snapshots"])
+        with self.assertRaises(TypeError):
+            extract(source, root / "more", with_checkpoints=True)
+
     def test_nonfinite_receipt_aborts_publication_and_removes_the_stage(self):
         root = self.tmp()
         source = root / "source"

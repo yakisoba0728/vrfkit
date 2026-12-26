@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from atomic_io import report_hashes, run_report_cli, staged_output, strict_json_loads, write_line
+from atomic_io import report_hashes, report_tool, strict_json_loads, write_line
 from domain_report import source_files
 from check_connection_status import main_history
 from connection_changes import changes
@@ -80,13 +80,10 @@ def write(export, stage):
     }
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".connection-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "connections", argv, summaries=("counts",), failure=lambda _: 0,
-                          error_message="Could not verify the connection changes and their supporting fields.")
+extract, main = report_tool(
+    __doc__, "connections", INPUTS, write, prefix=".connection-",
+    summaries=("counts",), failure=lambda _: 0,
+    error_message="Could not verify the connection changes and their supporting fields.")
 
 
 if __name__ == "__main__":

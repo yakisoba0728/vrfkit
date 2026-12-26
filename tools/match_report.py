@@ -12,7 +12,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from atomic_io import run_report_cli, sha256_file, staged_output
+from atomic_io import report_tool, sha256_file
 import extract_engagements as engagements
 from match_context import INPUTS, Match
 from tactical_rounds import SIDES
@@ -247,12 +247,7 @@ def write(export, stage):
     return receipt
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".match-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "match", argv)
+extract, main = report_tool(__doc__, "match", INPUTS, write, prefix=".match-")
 
 
 if __name__ == "__main__":

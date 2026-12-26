@@ -232,15 +232,15 @@ class ReportTests(TempDirTestCase):
         self.assertFalse(dest.exists())
         root = self.tmp()
         source, dest = export(root, []), root / "out"
-        original = app.write
+        original = app.report_hashes
 
-        def change(src, stage):
-            data = original(src, stage)
-            with (src / "fields.parquet").open("ab") as output:
+        def change(stage, sources):
+            data = original(stage, sources)
+            with (source / "fields.parquet").open("ab") as output:
                 output.write(b"changed")
             return data
 
-        with patch.object(app, "write", change):
+        with patch.object(app, "report_hashes", change):
             self.assertRaisesRegex(ValueError, "input changed", app.extract, source, dest)
         self.assertFalse(dest.exists())
         self.assertFalse(list(root.glob(".cellular-*")))

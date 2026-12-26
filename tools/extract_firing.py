@@ -13,7 +13,7 @@ from itertools import groupby
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
+from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import Report, source_files
 import combat_actors as actors
 import combat_stream as stream
@@ -227,12 +227,7 @@ def write(export, stage):
     return data.receipt(stage, SOURCES, roster.build, rejection_keys=("rejected", "input_state_errors"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".firing-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "firing", argv)
+extract, main = report_tool(__doc__, "firing", INPUTS, write, prefix=".firing-")
 
 
 if __name__ == "__main__":

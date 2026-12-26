@@ -12,7 +12,7 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
 from domain_report import Report, source_files
 from continuous_effects import Decoder
 from effect_links import witness
@@ -135,12 +135,7 @@ def write(export, stage):
         "rejected", "rejected_damage", "rejected_rope_witnesses", "input_errors"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".force-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "force modules", argv, error_detail=True)
+extract, main = report_tool(__doc__, "force modules", INPUTS, write, prefix=".force-", error_detail=True)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from atomic_io import ndjson_files, report_tool, strict_json_loads
 from domain_report import Report, source_files
 import charge_fields as charge
 import combat_stream
@@ -217,14 +217,9 @@ def write(export, stage, with_checkpoints):
                           link_bases=states.bases, decoded_functions=states.functions)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".effects-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "effect state", argv, checkpoints=True,
-                          checkpoint_help="also read the checkpoint state tables")
+extract, main = report_tool(
+    __doc__, "effect state", INPUTS, write, prefix=".effects-", checkpoints=CHECKPOINTS,
+    checkpoint_help="also read the checkpoint state tables")
 
 
 if __name__ == "__main__":
