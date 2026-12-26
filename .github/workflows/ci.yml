@@ -204,8 +204,7 @@ jobs:
           python-version: '3.12'
       - name: public-fixture verification dependencies
         run: python -m pip install -r requirements.txt
-      # Same guard as the Windows job, so the (non-Windows) suite counts the docs
-      # quote are measured on the platform they describe.
+      # Measure the Linux counts, including the CLI tests using /dev/full.
       - name: workspace tests and measured documentation
         run: python -W error tools/check_docs.py
       - name: corpus baselines on the public fixtures

@@ -767,6 +767,25 @@ class PlatformTestCountTests(unittest.TestCase):
         "USAGE.md": "387 passing (Windows)\n386 passing (non-Windows)\n120 passing",
     }
 
+    def test_linux_devices_add_cases_beyond_other_unix_suites(self):
+        text = ("387 Rust tests (Windows)\n398 Rust tests (Linux)\n"
+                "396 Rust tests (other Unix)\n120 Python tests")
+        self.assertEqual(guard.contradicting_test_counts({"a": text}), [])
+        for name, platform, rust in (("win32", "Windows", 387), ("linux", "Linux", 398),
+                                     ("darwin", "other Unix", 396), ("freebsd14", "other Unix", 396)):
+            with self.subTest(name=name):
+                self.assertEqual(guard.suite_platform(name), platform)
+                self.assertEqual(guard.stale_test_counts(
+                    text, {str(rust), "120"}, platform=platform), [])
+                self.assertEqual(guard.unquoted_test_counts(
+                    {"a": text}, {"rust": rust, "tools": 120}, platform=platform), [])
+
+    def test_non_windows_claim_still_applies_to_each_unix_suite(self):
+        text = "386 Rust tests (non-Windows)\n388 Rust tests (Linux)\n120 Python tests"
+        self.assertTrue(guard.contradicting_test_counts({"a": text}))
+        self.assertEqual(guard.stale_test_counts(text, {"388", "120"}, platform="Linux"), [(1, "386")])
+        self.assertEqual(guard.stale_test_counts(text, {"386", "120"}, platform="other Unix"), [])
+
     def test_each_platform_checks_its_own_live_suite_counts(self):
         for platform, rust in (("Windows", 387), ("non-Windows", 386)):
             with self.subTest(platform=platform):

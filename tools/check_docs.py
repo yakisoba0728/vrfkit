@@ -490,6 +490,13 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
 TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)_*\b")
 
 
+def suite_platform(name: str) -> str:
+    """Two CLI tests use Linux's /dev/full in addition to the Unix tests."""
+    if name == "win32":
+        return "Windows"
+    return "Linux" if name.startswith("linux") else "other Unix"
+
+
 def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
     """Suite counts, optionally scoped by a following platform qualifier.
     Unqualified claims apply on every platform."""
@@ -498,8 +505,9 @@ def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int,
         if "tests" not in line and "passing" not in line:
             continue
         for match in TEST_COUNT_RE.finditer(line):
-            scope = re.match(r"\s+\((Windows|non-Windows)\)", line[match.end():])
-            if platform is None or scope is None or scope.group(1) == platform:
+            scope = re.match(r"\s+\((Windows|Linux|other Unix|non-Windows)\)", line[match.end():])
+            if (platform is None or scope is None or scope.group(1) == platform
+                    or scope.group(1) == "non-Windows" and platform != "Windows"):
                 claims.append((i, match.group(1), match.group(2) or ""))
     return claims
 
@@ -534,7 +542,7 @@ def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
     there are exactly two suites, so a third distinct value is a
     contradiction. Blind to a count wrong the same way everywhere.
     """
-    for platform in ("Windows", "non-Windows"):
+    for platform in ("Windows", "Linux", "other Unix"):
         seen = [
             (name, i, quoted)
             for name, text in docs.items()
@@ -1269,7 +1277,7 @@ def check_docs(fast: bool) -> int:
 
     if not fast:
         rust, tools_n, run_problems = measure_tests()
-        platform = "Windows" if sys.platform == "win32" else "non-Windows"
+        platform = suite_platform(sys.platform)
         run_problems += unquoted_test_counts(
             docs, {"rust": rust, "tools": tools_n}, platform=platform)
         by_suite = {suite: {str(c), f"{c:,}"}

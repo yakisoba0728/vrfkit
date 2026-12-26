@@ -70,10 +70,10 @@ checked doc; `--check-mojibake` is accepted and does nothing extra.
 The tests use real links when permitted. If link creation is unavailable, they
 simulate symlink detection or check replacement against an existing file.
 Enable Developer Mode for native symlink coverage. `--fast` skips the suites.
-Suite-size claims distinguish `(Windows)` and `(non-Windows)`
-(one publication test exercises a Windows-only filesystem refusal); an
-unqualified claim applies everywhere, and a local count is not a Windows runtime
-check.
+Suite-size claims distinguish `(Windows)`, `(Linux)` and `(other Unix)`.
+Two CLI tests exercise `/dev/full` on Linux. Permission, link and publication
+tests also vary by platform. An unqualified count applies everywhere. Run the
+full check on each target to verify its count.
 
 `VRFKIT_INTEROP_DIR` is a private root: the Rust test writes its `interop`
 child, which is passed exactly to Python. The script refuses to search the
@@ -118,7 +118,7 @@ only after explaining each changed line. Those need a corpus; see
   and logs are kept 14 days (failures included), replays and Parquet are never
   uploaded.
 - **`linux-rust`** (Ubuntu 24.04, Rust 1.86): all-feature workspace tests,
-  core-only CLI tests, `check_docs.py` in full (the non-Windows counts), and the
+  core-only CLI tests, `check_docs.py` in full (the Linux counts), and the
   same three pinned public fixtures, corpus baselines, main and checkpoint
   export audit and typed/raw evidence comparison. Aggregate reports are kept
   14 days; the `vrfkit-source` artifact keeps a tracked source snapshot, its
