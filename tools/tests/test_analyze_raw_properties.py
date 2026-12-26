@@ -201,6 +201,33 @@ class AnalyzeExportTests(TempDirTestCase):
                     raw_inventory.analyze_export(root, inventory, 1)
                 self.assertEqual(inventory.field_rows["13.04"], 0)
 
+    def test_unnamed_update_keys_and_bit_lengths_must_be_exact_unsigned_integers(self):
+        base = row(packet=1, group="/G", handle=1, name=None, bits=1, raw=b"\1")
+        columns = ("packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+                   "handle", "compatible_checksum", "bit_count")
+        for name in columns:
+            for typ, value in ((pa.float64(), 1.0), (pa.float64(), 1.5), (pa.bool_(), True),
+                               (pa.int64(), -1), (pa.int64(), 1 << 32)):
+                root = self.tmp()
+                schema = SCHEMA.set(SCHEMA.get_field_index(name), pa.field(name, typ))
+                self._write_export(root, [dict(base, **{name: value})], schema=schema)
+                with self.subTest(column=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    raw_inventory.analyze_export(root, raw_inventory.Inventory(), 1)
+
+    def test_unnamed_payload_variation_compares_only_meaningful_bits(self):
+        for second, varied in ((b"\xf8", False), (b"\xf9", True)):
+            rows = [row(packet=i, group="/G", handle=9, name=None, bits=3, raw=value)
+                    for i, value in enumerate((b"\0", second))]
+            root = self.tmp()
+            self._write_export(root, rows)
+            inventory = raw_inventory.Inventory()
+            build = raw_inventory.analyze_export(root, inventory, 1)
+            with self.subTest(varied=varied):
+                self.assertEqual(inventory.unnamed_zero_rows[build], 2 - varied)
+                signature, = inventory.signatures.values()
+                self.assertEqual(signature.payload_varied, varied)
+                self.assertEqual(inventory.integrity_failures, 0)
+
     def test_missing_raw_bits_is_a_visible_integrity_failure(self):
         rows = [
             row(packet=1, group="/private/group", handle=1, name=None, bits=0, raw=None)
@@ -446,6 +473,20 @@ class BuildTests(unittest.TestCase):
         text = "Replay version: 5.3.2\nBranch: ++Ares-Core+release-13.04"
         self.assertEqual(raw_inventory.parse_build(text), "13.04")
 
+    def test_only_one_complete_branch_may_select_a_build(self):
+        for text in ("Branch: prerelease-13.01", "Branch: release-13.01x", "Branch: release-13.01.1",
+                     "Name: release-13.01", "Branch: release-13.01\nBranch: release-13.01",
+                     "Branch: release-\u0661\u0663.01", "Branch: release-13.01\nBranch: unknown"):
+            with self.subTest(text=text):
+                self.assertIsNone(raw_inventory.parse_build(text))
+        self.assertEqual(raw_inventory.parse_build("  Branch:   ++Ares-Core+release-china-13.11\r\n"),
+                         "china-13.11")
+        self.assertEqual(raw_inventory.parse_build("release-9.10"), "9.10")
+
+    def test_non_ascii_digits_cannot_select_a_private_label(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            raw_inventory.parse_args(["vrfkit", "corpus", "--build", "\u0661\u0663.01"])
+
     def test_parse_build_requires_release_label(self):
         self.assertIsNone(raw_inventory.parse_build("Replay version: 5.3.2"))
 
@@ -464,6 +505,15 @@ class BuildTests(unittest.TestCase):
             raw_inventory.parse_args(["--help"])
         text = " ".join(printed.getvalue().split())
         self.assertIn(f"(default: the newest {raw_inventory.DEFAULT_BUILD_COUNT} builds found)", text)
+
+    def test_invalid_sampling_limits_cannot_change_the_selected_population(self):
+        inputs = [raw_inventory.ReplayCandidate(Path("replay.vrf"), "13.04", 8)]
+        for limit in (False, True, -1, 0, 1.0):
+            with self.subTest(limit=limit):
+                with self.assertRaises(ValueError):
+                    raw_inventory.stratified_sample(inputs, limit)
+                with self.assertRaises(ValueError):
+                    raw_inventory.newest_builds(["13.04", "13.05"], limit)
 
     def test_the_default_builds_are_the_newest_by_number(self):
         """Compared as text, 9.10 would outrank 13.06 and 13.2 would outrank 13.10."""
@@ -548,7 +598,7 @@ class MainTests(TempDirTestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="Branch: release-13.04", stderr="")
 
         with mock.patch.object(raw_inventory.subprocess, "run", side_effect=vrfkit):
-            return run_cli(raw_inventory.main, script, corpus, "--format", "json")
+            return run_cli(raw_inventory.main, script, corpus, "--format", "json", *flags)
 
     def test_the_exit_code_is_the_payload_integrity_verdict(self):
         for raw, expected in ((b"\x05", 0), (b"\x05\x06", 1), (None, 1)):
@@ -558,6 +608,17 @@ class MainTests(TempDirTestCase):
                 self.assertIn(f'"passed": {str(not expected).lower()}', out)
                 self.assertIn(f'"payload_preservation_violations": {expected}', out)
 
+    def test_every_explicitly_selected_build_needs_an_input(self):
+        code, output, error = self.run_main(b"\5", "13.04", "--build", "13.04", "--build", "13.05")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("13.05", error)
+        self.assertNotIn(".vrf", error)
+
+    def test_a_header_embedded_in_the_manifest_is_not_a_build(self):
+        code, output, error = self.run_main(b"\5", exported="13.04\nBranch: release-13.04")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("ValueError", error)
+
     def test_a_build_that_changed_between_inspect_and_export_fails(self):
         code, out, err = self.run_main(b"\x05", exported="13.05")
         self.assertEqual((code, out), (1, ""))
@@ -565,6 +626,25 @@ class MainTests(TempDirTestCase):
 
 
 class CorpusDiscoveryTests(TempDirTestCase):
+    def test_inaccessible_cli_inputs_do_not_leak_paths_before_discovery(self):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        for target in (script, corpus):
+            original = Path.stat
+
+            def inaccessible(path, **options):
+                if path == target:
+                    raise PermissionError("private/input/path")
+                return original(path, **options)
+
+            with self.subTest(target=target), mock.patch.object(Path, "stat", inaccessible):
+                code, out, err = run_cli(raw_inventory.main, script, corpus)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out, "")
+                self.assertTrue(err)
+                self.assertNotIn("private/input/path", err)
+
     def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
         script = self.tmp() / "vrfkit.exe"
         script.write_bytes(b"")

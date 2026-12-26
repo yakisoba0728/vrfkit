@@ -24,6 +24,9 @@ from pathlib import Path
 
 from atomic_io import is_dir, is_file
 
+#: Capture the optional region and the numeric version separately for release ordering.
+RELEASE_LABEL = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})"
+
 #: `publish.rs`'s infix, and its kinds in the order of STAGING and PREVIOUS.
 GENERATED_INFIX = ".vrfkit-"
 GENERATED_KINDS = ("staging", "previous")

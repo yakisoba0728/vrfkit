@@ -10,7 +10,7 @@ from pathlib import Path
 import overlay_mirror as mirror
 from atomic_io import is_dir, is_file, load_manifest
 from check_component_remaps import PATHS_RS, checked_remaps, table_source
-from export_scan import (child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
+from export_scan import (RELEASE_LABEL, child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
                          read_checkpoint_declarations, unfinished_exports, unique_exports)
 from overlay_mirror import CHECKSUM_RS, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
 
@@ -22,7 +22,7 @@ KINDS = ("table", "handle", "scoped", "checksum", "route", "remap", "alias")
 #: field-missing.
 GROUP_ONLY = ("remap", "alias")
 
-_RELEASE = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})\Z"
+_RELEASE = RELEASE_LABEL + r"\Z"
 BUILD_RE = re.compile(r"(?:^|\+)release-" + _RELEASE)
 COMPARE_RELEASE = re.compile(_RELEASE)
 #: The lineages a run may judge; `global` is every unprefixed `release-MM.mm`.
