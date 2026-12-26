@@ -59,6 +59,18 @@ ROUND_RESULTS_BREAK = dict(
 
 
 class InvariantTests(unittest.TestCase):
+    def test_passing_check_count_does_not_depend_on_reading_the_source(self):
+        failed = guard.invariants(dict(HEALTHY, rounds_objective=0, players=0, damage_dealt=0.0))
+        self.assertEqual([s.split()[0] for s in failed], ["R1", "R2", "R3", "R4", "R5"])
+        with mock.patch("inspect.getsource", side_effect=OSError("source unavailable")):
+            self.assertEqual(guard.invariant_count(), len(failed))
+
+    def test_a_replay_map_cannot_name_an_empty_build_or_nul_path(self):
+        for key, path in (("", "test.vrf"), (" ", "test.vrf"), ("x\0", "test.vrf"), ("x", "y\0.vrf")):
+            with self.subTest(key=key, path=path), self.assertRaisesRegex(ValueError, "replays"):
+                guard._replay_map({"replays": {key: path}}, Path("baseline.json"))
+
+
     def test_a_healthy_run_violates_nothing(self):
         self.assertEqual(guard.invariants(HEALTHY), [])
 

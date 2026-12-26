@@ -31,7 +31,6 @@ import argparse
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -63,7 +62,8 @@ COMPUTE_METRICS = valplay_path("pipeline", "metrics", "compute_metrics.py")
 def _replay_map(document: dict, baseline: Path) -> dict:
     replays = document.get("replays")
     if (not isinstance(replays, dict) or not replays
-            or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
+            or not all(isinstance(k, str) and k.strip() and "\0" not in k
+                       and isinstance(v, str) and "\0" not in v for k, v in replays.items())):
         raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
     return replays
 
@@ -181,15 +181,10 @@ def extract(m: dict) -> dict:
         "team_score": _counts(m, "objective", "team_score"),
         "plants": _at(m, "objective_detail", "plant_count"),
         "defuses": _at(m, "objective_detail", "defuse_count"),
-        "players": len(players),
-        "combat_players": len(combat),
-        "kills": _sum(combat, "kills"),
-        "deaths": _sum(combat, "deaths"),
-        "assists": _sum(combat, "assists"),
-        "headshots": _sum(combat, "headshots"),
+        "players": len(players), "combat_players": len(combat),
+        **{key: _sum(combat, key) for key in ("kills", "deaths", "assists", "headshots")},
         "damage_dealt": _damage_total(combat),
-        "first_bloods": _sum(tac, "first_bloods"),
-        "trade_kills": _sum(tac, "trade_kills"),
+        **{key: _sum(tac, key) for key in ("first_bloods", "trade_kills")},
         "kast_rounds": _sum(kast, "kast_rounds"),
         "ultimate_casts": _at(m, "ultimate", "total_casts"),
         "distinct_weapons": _at(m, "weapons", "distinct_weapons"),
@@ -201,45 +196,32 @@ def extract(m: dict) -> dict:
     }
 
 
+# A failure predicate and its diagnostic stay together. R1 and R2 caught
+# the 13.02 RoundResults shift (objective 0 vs RPC 21), while R3 could not.
+_FAILURES = (
+    (lambda v: v["rounds_objective"] <= 0,
+     "R1 objective.round_count is {rounds_objective}: the BombGameState round results produced nothing. "
+     "This is the exact shape of the 13.02 RoundResults handle shift."),
+    (lambda v: v["rounds_rpc"] != v["rounds_objective"],
+     "R2 round count disagrees between its two independent sources: ClientRoundStart RPCs say {rounds_rpc}, "
+     "BombGameState RoundResults say {rounds_objective}."),
+    (lambda v: v["score_total"] != v["rounds_objective"],
+     "R3 team_score sums to {score_total} but there are {rounds_objective} rounds: "
+     "every round has exactly one winner, so these cannot differ."),
+    (lambda v: v["players"] <= 0, "R4 no players were identified at all."),
+    (lambda v: v["kills"] > 0 and v["damage_dealt"] <= 0,
+     "R5 {kills} kills but zero damage: the combat report stopped decoding while the kill timeline kept working."),
+)
+
+
 def invariants(v: dict) -> list[str]:
-    """Checks that need no baseline, one message per check that fails. R1 and
-    R2 catch the 13.02 RoundResults shift (objective 0 vs rpc 21); R3, a
-    round with no recorded winner, cannot."""
-    bad = []
-    if v["rounds_objective"] <= 0:
-        bad.append(
-            f"R1 objective.round_count is {v['rounds_objective']}: the "
-            f"BombGameState round results produced nothing. This is the exact "
-            f"shape of the 13.02 RoundResults handle shift."
-        )
-    if v["rounds_rpc"] != v["rounds_objective"]:
-        bad.append(
-            f"R2 round count disagrees between its two independent sources: "
-            f"ClientRoundStart RPCs say {v['rounds_rpc']}, BombGameState "
-            f"RoundResults say {v['rounds_objective']}."
-        )
-    score_total = sum(v["team_score"].values())
-    if score_total != v["rounds_objective"]:
-        bad.append(
-            f"R3 team_score sums to {score_total} but there are "
-            f"{v['rounds_objective']} rounds: every round has exactly one "
-            f"winner, so these cannot differ."
-        )
-    if v["players"] <= 0:
-        bad.append("R4 no players were identified at all.")
-    if v["kills"] > 0 and v["damage_dealt"] <= 0:
-        bad.append(
-            f"R5 {v['kills']} kills but zero damage: the combat report "
-            f"stopped decoding while the kill timeline kept working."
-        )
-    return bad
+    """Check the current measurements even when updating a baseline."""
+    values = dict(v, score_total=sum(v["team_score"].values()))
+    return [message.format_map(values) for fails, message in _FAILURES if fails(values)]
 
 
 def invariant_count() -> int:
-    """How many checks `invariants()` runs: the distinct `R<n>` labels in its
-    source, so the pass message cannot state a stale literal."""
-    import inspect
-    return len(set(re.findall(r"\bR\d+\b", inspect.getsource(invariants))))
+    return len(_FAILURES)
 
 
 def run_one(build: str, replay: Path, exe: Path) -> tuple[str, dict | None, str]:
@@ -306,8 +288,7 @@ def _preflight(args) -> tuple[dict, dict, dict] | None:
         console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n{VALPLAY_HINT}", file=sys.stderr)
         return None
 
-    builds = {k: v for k, v in replays.items()
-              if args.only is None or k in args.only}
+    builds = {k: v for k, v in replays.items() if args.only is None or k in args.only}
     if not builds:
         console(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
         return None
@@ -335,8 +316,7 @@ def _preflight(args) -> tuple[dict, dict, dict] | None:
 
 def _run_builds(builds: dict, exe: Path, jobs: int) -> tuple[dict, list]:
     """`({build: extracted metrics}, ["build: error"])`, printed as each finishes."""
-    print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
-          f"{jobs}-wide")
+    print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), {jobs}-wide")
     started = time.time()
     results, failures = {}, []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -366,8 +346,7 @@ def _update(args, replays: dict, stored: dict, results: dict) -> int:
         "replays": replays,
         "metrics": metrics,
     }
-    atomic_write_text(
-        args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
+    atomic_write_text(args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
     kept = sorted(set(metrics) - set(results))
     console(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
             + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
@@ -395,8 +374,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--only", action="append", default=None,
                     help="limit to these builds (repeatable)")
-    ap.add_argument("--update", action="store_true",
-                    help="rewrite the baseline from this run")
+    ap.add_argument("--update", action="store_true", help="rewrite the baseline from this run")
     args = ap.parse_args()
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
@@ -420,12 +398,10 @@ def main() -> int:
         for msg in broken:
             console(f"    {msg}", file=sys.stderr)
         if args.update:
-            console("  baseline NOT updated -- refusing to pin a broken run.",
-                    file=sys.stderr)
+            console("  baseline NOT updated -- refusing to pin a broken run.", file=sys.stderr)
         return 1
     if failures:
-        print(f"\nFAILED: {len(failures)} build(s) did not complete the pipeline",
-              file=sys.stderr)
+        print(f"\nFAILED: {len(failures)} build(s) did not complete the pipeline", file=sys.stderr)
         for msg in failures:
             console(f"    {msg}", file=sys.stderr)
         return 1
