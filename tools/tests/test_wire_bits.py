@@ -244,7 +244,7 @@ class SerializeIntTests(unittest.TestCase):
         self.assertEqual(bits.remaining(), 1, "value 3 + mask 4 >= 5 stops after two bits")
 
     def test_every_value_below_the_maximum_round_trips(self):
-        for value_max in (2, 3, 5, 8, 100):
+        for value_max in (1, 2, 3, 5, 8, 100):
             for value in range(value_max):
                 with self.subTest(max=value_max, value=value):
                     writer, mask = BitWriter(), 1
@@ -258,8 +258,13 @@ class SerializeIntTests(unittest.TestCase):
                     raw = raw or b""
                     self.assertEqual(wire.Bits(raw, count).serialize_int(value_max), value)
 
-    def test_a_maximum_below_two_is_refused(self):
-        for value_max in (1, 0, -3):
+    def test_max_one_is_zero_and_leaves_the_next_bit_unread(self):
+        reader = bits_of((1, 1))
+        self.assertEqual(reader.serialize_int(1), 0)
+        self.assertEqual(reader.read(1), 1)
+
+    def test_a_nonpositive_maximum_is_refused(self):
+        for value_max in (0, -3):
             with self.subTest(value_max=value_max), self.assertRaises(wire.WireError) as raised:
                 bits_of((0, 8)).serialize_int(value_max)
             self.assertEqual(str(raised.exception), "serialize_int_max")
@@ -335,15 +340,38 @@ class ParseArrayTests(unittest.TestCase):
         with self.assertRaisesRegex(wire.InputError, "duplicate or exceeds bound"):
             wire.parse_array(*twice)
 
-    def test_a_repeated_handle_and_a_zero_width_leaf_are_refused(self):
+    def test_a_repeated_handle_is_refused(self):
         dup = BitWriter().packed(1).packed(1)
         for _ in range(2):
             dup.packed(1).packed(8).write(0, 8)
         with self.assertRaisesRegex(wire.InputError, "duplicate array handle 0"):
             wire.parse_array(*dup.packed(0).packed(0).to_bytes())
+    def test_a_zero_width_leaf_preserves_presence_and_the_next_field(self):
         zero = BitWriter().packed(1).packed(1).packed(1).packed(0)
-        with self.assertRaisesRegex(wire.InputError, "invalid leaf width"):
-            wire.parse_array(*zero.to_bytes())
+        with self.assertRaises(wire.WireError):
+            wire.parse_array(*zero.to_bytes())  # still requires both terminators
+        for canonical in (False, True):
+            self.assertEqual(wire.parse_array(bytes([2, 2, 2, 0, 0, 0]), 48, canonical=canonical),
+                             (1, 1, [(0, 0, 0, b"")]))
+        together = zero.packed(2).packed(3).write(5, 3).packed(0).packed(0)
+        self.assertEqual(wire.parse_array(*together.to_bytes(), allowed={0, 1}),
+                         (1, 1, [(0, 0, 0, b""), (0, 1, 3, bytes([5]))]))
+        with self.assertRaisesRegex(wire.InputError, "unexpected nested handle 0"):
+            wire.parse_array(*together.to_bytes(), allowed={1})
+
+    def test_only_a_single_zero_byte_can_be_an_optional_array_trailer(self):
+        for extra in (0, 1, 2):
+            writer = BitWriter().packed(0).packed(0)
+            for _ in range(extra):
+                writer.packed(0)
+            if extra <= 1:
+                self.assertEqual(wire.array_window(*writer.to_bytes()), ((0, 0, []), bool(extra)))
+            else:
+                with self.assertRaisesRegex(wire.InputError, "residual root bits"):
+                    wire.array_window(*writer.to_bytes())
+            if extra:
+                with self.assertRaisesRegex(wire.InputError, "residual root bits"):
+                    wire.parse_array(*writer.to_bytes())
 
     def test_a_truncated_leaf_is_a_wire_error(self):
         short = BitWriter().packed(1).packed(1).packed(1).packed(16).write(0, 8)

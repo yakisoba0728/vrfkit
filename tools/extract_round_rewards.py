@@ -4,7 +4,7 @@
 `OwnerExclusivePlayerInfo.TrackedRewards` is the per-player list of economy
 rewards of the current round. Its `Rewards` member is nine 32-bit windows the
 overlay leaves raw; this view reads them from the parent array window
-(`wire_bits.parse_array`), so it does not depend on the child rows the export
+(`wire_bits.array_window`), so it does not depend on the child rows the export
 splits out (11.06 emits none). Each window is read as a little-endian int32.
 Index 1 is credits; what the other indices mean is in docs/DATA.md.
 
@@ -39,7 +39,7 @@ from atomic_io import load_manifest, parquet_cli
 from export_scan import declaration_groups
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
-from wire_bits import PROPERTY_SUFFIX, InputError, iter_selected, parse_array, property_names, text_mask
+from wire_bits import PROPERTY_SUFFIX, InputError, array_window, iter_selected, property_names, text_mask
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
@@ -106,22 +106,9 @@ COUNT_KEYS = (
 )
 
 
-def array_window(raw: bytes, bit_count: int):
-    """parse_array, plus the optional zero IntPacked after the index
-    terminator that the Rust walker accepts when exactly 8 bits remain."""
-    try:
-        return parse_array(raw, bit_count), False
-    except InputError as exc:
-        if str(exc) != "array has residual root bits" or bit_count < 16:
-            raise
-    value = int.from_bytes(raw, "little")
-    if value >> (bit_count - 8):
-        raise InputError("array has residual root bits")
-    width = bit_count - 8
-    return parse_array((value & ((1 << width) - 1)).to_bytes((width + 7) // 8, "little"), width), True
-
-
 def leaf_int(payload: bytes, width: int, signed: bool) -> int:
+    if signed and not width:
+        raise InputError("signed integer has no sign bit")
     value = int.from_bytes(payload, "little") & ((1 << width) - 1)
     return value - (1 << width) if signed and value >> (width - 1) else value
 

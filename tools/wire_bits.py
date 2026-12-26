@@ -301,7 +301,7 @@ class Bits:
     def serialize_int(self, value_max: int) -> int:
         """Unreal FBitReader::SerializeInt: bits LSB first while
         value + mask < value_max, so the width depends on the bits read."""
-        if value_max < 2:
+        if value_max < 1:
             raise WireError("serialize_int_max")
         # Before the highest set bit of value_max, even an all-ones
         # prefix plus the next mask is strictly below value_max.
@@ -353,8 +353,20 @@ def fastarray_header(bits: Bits, *, max_items: int | None = None):
 
 def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     """A replicated array window as (capacity, elements, [(index, handle,
-    width, payload)]). Every bit must be consumed. Canonical mode also
-    requires minimal packed integers and zero high padding bits."""
+    width, payload)]). A zero-width field still records presence as b"".
+    Member readers decide whether that width is meaningful. Require both
+    terminators and full consumption, even when the Rust diagnostic walker
+    can salvage an unterminated prefix. Canonical mode also requires
+    minimal packed integers and zero high padding bits."""
+    return _array_window(raw, bit_count, allowed, canonical, False)[0]
+
+
+def array_window(raw, bit_count, allowed=None, *, canonical=False):
+    """Return (parsed array, had_trailer) for routes permitting a spare zero byte."""
+    return _array_window(raw, bit_count, allowed, canonical, True)
+
+
+def _array_window(raw, bit_count, allowed, canonical, allow_trailer):
     try:
         bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
     except WireError as exc:
@@ -370,9 +382,10 @@ def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     while True:
         encoded = bits.packed()
         if encoded == 0:
-            if bits.remaining():
+            trailer = allow_trailer and bits.remaining() == 8
+            if (trailer and bits.read(8)) or bits.remaining():
                 raise InputError("array has residual root bits")
-            return capacity, len(indices), leaves
+            return (capacity, len(indices), leaves), trailer
         index = encoded - 1
         if index >= capacity or len(indices) >= MAX_ELEMENTS or index in indices:
             raise InputError("array index is duplicate or exceeds bound")
@@ -388,8 +401,6 @@ def parse_array(raw, bit_count, allowed=None, *, canonical=False):
             if allowed is not None and handle not in allowed:
                 raise InputError(f"unexpected nested handle {handle}")
             width = bits.packed()
-            if width <= 0:
-                raise InputError("invalid leaf width")
             leaves.append((index, handle, width, bits.take_bytes(width)))
 
 

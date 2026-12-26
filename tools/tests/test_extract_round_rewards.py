@@ -308,6 +308,11 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual((counts["windows with a zero trailer"], counts["lives ended by rename"],
                           counts["lives open at the end"]), (1, 1, 1))
 
+    def test_zero_width_is_not_a_signed_reward_counter(self):
+        with self.assertRaises(rr.InputError):
+            rr.leaf_int(b"", 0, signed=True)
+        self.assertEqual(rr.leaf_int(b"", 0, signed=False), 0)
+
     def test_a_trailer_that_is_not_zero_is_refused(self):
         raw, bits = array(0, [])
         self.assertEqual(rr.array_window(raw, bits), ((0, 0, []), False))
