@@ -635,6 +635,15 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | K / D / A | `BasicCombatStatsComponent.Aggregate*` | ✅ Int32 cumulative counters |
 | ACS (combat score) | `PlayerScoreComponent.Score / rounds` | ✅ Int32 cumulative score |
 
+For `extract_economy.py`, a child-only `RoundInfos` window needs a unique,
+canonical index and member. When the raw array is present too, it must
+decode exactly and agree with every child. An unreadable raw-only update
+is counted and skipped. `RoundInfos actors without a player` counts a
+distinct actor once if any of its elements lacks a unique current owner.
+Purchase fields may arrive in separate packets. Their component and
+repeated values must agree, as must non-null registry paths for an item.
+Missing packet IDs cannot establish an overtime reset.
+
 ## Purchase and inventory observations
 
 | Data | Source | Status |
