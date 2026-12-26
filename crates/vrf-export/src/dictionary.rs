@@ -21,9 +21,10 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-use arrow_array::DictionaryArray;
-use arrow_array::builder::{PrimitiveBuilder, StringBuilder};
+use arrow_array::builder::StringBuilder;
 use arrow_array::types::Int32Type;
+use arrow_array::{DictionaryArray, Int32Array};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 
 use crate::ExportError;
 use crate::schema::offset_overflow;
@@ -84,7 +85,8 @@ type FxMap<K> = HashMap<K, i32, BuildHasherDefault<FxHasher>>;
 
 /// The dictionary under construction: its values, and each one's key by text.
 struct Dictionary<'a> {
-    keys: PrimitiveBuilder<Int32Type>,
+    keys: Vec<i32>,
+    has_nulls: bool,
     values: StringBuilder,
     by_text: FxMap<&'a str>,
 }
@@ -93,7 +95,8 @@ impl<'a> Dictionary<'a> {
     fn new(rows: usize, distinct: usize, bytes_per_value: usize) -> Self {
         let expected = distinct.min(rows);
         Self {
-            keys: PrimitiveBuilder::with_capacity(rows),
+            keys: Vec::with_capacity(rows),
+            has_nulls: false,
             values: StringBuilder::with_capacity(
                 expected,
                 expected.saturating_mul(bytes_per_value),
@@ -121,15 +124,32 @@ impl<'a> Dictionary<'a> {
         }
     }
 
+    #[inline]
+    fn push_null(&mut self) {
+        self.has_nulls = true;
+        self.keys.push(-1);
+    }
+
     fn finish(self) -> DictionaryArray<Int32Type> {
         let Self {
             mut keys,
+            has_nulls,
             mut values,
             by_text,
         } = self;
         // The text index is no longer needed once every row has its key.
         drop(by_text);
-        DictionaryArray::try_new(keys.finish(), Arc::new(values.finish()))
+        // A negative key cannot name a dictionary item. Pack the validity
+        // bitmap only when required, restoring Arrow's zero at null keys.
+        let nulls = has_nulls.then(|| {
+            NullBuffer::new(BooleanBuffer::collect_bool(keys.len(), |i| {
+                let key = keys[i];
+                keys[i] = key.max(0);
+                key >= 0
+            }))
+        });
+        let keys = Int32Array::new(keys.into(), nulls);
+        DictionaryArray::try_new(keys, Arc::new(values.finish()))
             .expect("every key was issued by the dictionary it indexes")
     }
 }
@@ -145,9 +165,9 @@ pub(crate) fn dict_strs<'a>(
         match value {
             Some(text) => {
                 let key = dictionary.key_of(text)?;
-                dictionary.keys.append_value(key);
+                dictionary.keys.push(key);
             }
-            None => dictionary.keys.append_null(),
+            None => dictionary.push_null(),
         }
     }
     Ok(dictionary.finish())
@@ -178,7 +198,7 @@ pub(crate) fn dict_interned_opt<'a>(
     let mut cache = [(0usize, 0i32); SLOTS];
     for value in values {
         let Some(name) = value else {
-            dictionary.keys.append_null();
+            dictionary.push_null();
             continue;
         };
         let address = Arc::as_ptr(name).cast::<u8>() as usize;
@@ -187,7 +207,7 @@ pub(crate) fn dict_interned_opt<'a>(
         if entry.0 != address {
             *entry = (address, dictionary.key_of(name)?);
         }
-        dictionary.keys.append_value(entry.1);
+        dictionary.keys.push(entry.1);
     }
     Ok(dictionary.finish())
 }
@@ -216,9 +236,29 @@ mod tests {
 
     fn assert_same(actual: &DictionaryArray<Int32Type>, expected: &DictionaryArray<Int32Type>) {
         assert_eq!(actual.keys(), expected.keys());
+        // Array equality ignores the backing values of null slots.
+        assert_eq!(actual.keys().values(), expected.keys().values());
         assert_eq!(actual.values().to_data(), expected.values().to_data());
         assert_eq!(actual.nulls(), expected.nulls());
         assert_eq!(actual.data_type(), expected.data_type());
+    }
+
+    #[test]
+    fn validity_at_word_boundaries_matches_arrow_builder() {
+        for len in [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129] {
+            for pattern in [
+                [None; 3],
+                [Some(""), None, Some("b")],
+                [None, Some(""), None],
+                [Some("a"), Some("b"), Some("")],
+            ] {
+                let texts: Vec<_> = pattern.into_iter().cycle().take(len).collect();
+                assert_same(
+                    &dict_strs(texts.iter().copied(), 1, 1).unwrap(),
+                    &reference(&texts, 1, 1),
+                );
+            }
+        }
     }
 
     #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
