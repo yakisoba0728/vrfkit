@@ -10,7 +10,7 @@ from __future__ import annotations
 from ability_bindings import Rounds, event_rows
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import ndjson_files, report_tool, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 from blind_assets import CONFIGS
 import blind_bursts
@@ -157,7 +157,7 @@ class Report(StreamReport):
         people = Participants(roster, team_state.Decoder(roster.build, roster.declared, roster.registry, roster.actors))
         entries, valid = self._main(export, Stream(roster, people=people))
         if saved:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             snapshots = blind_populations.checkpoints(export, manifest)
             for write in snapshots.writes:
                 self.counts["snapshot_rows"] += len(write["windows"])

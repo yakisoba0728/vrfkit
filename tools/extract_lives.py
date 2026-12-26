@@ -8,7 +8,7 @@ from __future__ import annotations
 
 
 from ability_bindings import event_rows
-from atomic_io import ndjson_files, report_tool, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 import combat_stream
 from inventory_slots import BUILDS
@@ -124,7 +124,7 @@ class Report(StreamReport):
             self.counts["follow_ups"] += episode["follow_up_ms"] is not None
             self.emit("episodes", episode)
         if saved:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             for row in life_snapshots.read(export, manifest, roster, index):
                 if link := row["main"]:
                     self.counts["snapshot_reset_matches"] += link["reset_agrees"] is True

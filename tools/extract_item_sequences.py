@@ -12,7 +12,7 @@ from contextlib import closing
 import pyarrow.compute as pc
 
 from ability_bindings import event_rows
-from atomic_io import report_hashes, report_tool, strict_json_loads, write_line
+from atomic_io import load_manifest, report_hashes, report_tool, write_line
 from domain_report import source_files
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
@@ -54,7 +54,7 @@ def _writes(export, build, *, collect=()):
 
 
 def write(export, stage):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in actions.BUILDS:
         raise WireError("item_build")

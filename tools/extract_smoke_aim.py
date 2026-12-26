@@ -7,7 +7,7 @@ that a target was known at release. Missing links and ties stay visible.
 from __future__ import annotations
 
 from ability_resources import AMOUNT, TARGETING
-from atomic_io import ndjson_files, ndjson_reader, report_tool, sha256_file as sha, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, ndjson_reader, report_tool, sha256_file as sha, strict_json_loads
 from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_resources as resources
@@ -118,7 +118,7 @@ class Report(StreamReport):
                     self.counts["snapshot_steps"] += row["checkpoint_index"] is not None
                     self.counts["reversal_values"] += bool(row["coordinate"] and row["coordinate"]["direct_error"])
 
-        manifest = strict_json_loads((export / "manifest.json").read_bytes())
+        manifest = load_manifest(export)
         edges = Edges.read(export, manifest, pawns, collected=inputs)
         self.counts["controller_calls"] = edges.calls
         for reason, n in edges.rejected.items():

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from atomic_io import ndjson_files, report_tool, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import Report, source_files
 import charge_fields as charge
 import combat_stream
@@ -151,7 +151,7 @@ class States(Report):
             else:
                 self._history(kind, *rows[0])
         if with_checkpoints:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             for reader, rows in stream.checkpoints(export, manifest):
                 self._group("snapshots", rows, reader)
 

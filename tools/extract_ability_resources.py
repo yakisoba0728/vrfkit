@@ -12,7 +12,7 @@ from ability_bindings import Rounds, event_rows
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
@@ -169,7 +169,7 @@ class Report(StreamReport):
             self.counts["cooldown_gains"] += _gain(span["end_amounts"])
             self.counts["shifted_cooldown_gains"] += _gain(span["shifted_amounts"])
         if saved:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             for snapshots, missing in resource_stream.snapshots(export, manifest, history):
                 for row in annotate(snapshots, context, history, limits):
                     self.counts["boundary_snapshots"] += "boundary" in row

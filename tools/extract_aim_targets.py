@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 
 from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
-from atomic_io import ndjson_files, report_tool, strict_json_loads
+from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import CHECKPOINTS, Report, source_files
 from inventory_slots import BUILDS
 from movement_evidence import Actors, snapshot_evidence
@@ -67,7 +67,7 @@ def _saved(export, manifest):
 
 
 def write(export, stage, with_checkpoints):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in BUILDS:
         raise ValueError("unvalidated build")

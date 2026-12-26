@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from atomic_io import report_hashes, report_tool, strict_json_loads, write_line
+from atomic_io import load_manifest, report_hashes, report_tool, write_line
 from domain_report import source_files
 from check_connection_status import main_history
 from connection_changes import changes
@@ -46,7 +46,7 @@ class Conflicts:
 
 
 def write(export, stage):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build, players = manifest["replay_build"], roster(manifest["players"])
     declared = {None: Declarations(members=main_declarations(manifest))}
     _, history, inputs = main_history(export, build, players, declared)

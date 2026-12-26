@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pyarrow.compute as pc
 
-from atomic_io import strict_json_loads
+from atomic_io import load_manifest
 from combat_actors import Roster
 import damage_calls as damage
 from effect_links import witness
@@ -17,7 +17,7 @@ INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parque
 
 def roster(export, manifest=None):
     if manifest is None:
-        manifest = strict_json_loads((export / "manifest.json").read_bytes())
+        manifest = load_manifest(export)
     return Roster(manifest["replay_build"], main_declarations(manifest),
                   load_net_guids(export, "path", "outer_net_guid"), Actors.read(export, include_static=True))
 

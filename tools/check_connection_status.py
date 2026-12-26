@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import strict_json_loads
+from atomic_io import load_manifest
 import connection_events
 from connection_history import History, counters
 from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
@@ -116,7 +116,7 @@ def main_history(export, build, players, declared):
 
 
 def check(export):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build, players = manifest["replay_build"], roster(manifest["players"])
     labels = {}
     declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM), labels=labels)

@@ -35,6 +35,30 @@ import summary_counters as sc
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
 
+    def test_report_manifests_are_utf8_even_when_json_autodetects_another_encoding(self):
+        import extract_connection_changes as changes
+        import test_check_connection_status as connections
+        import test_extract_aim_targets as aim
+        import test_extract_item_sequences as items
+        import test_extract_lives as lives
+
+        connection = connections.CheckTests.fixture(self)
+        cases = ((connections.checker, connection), (changes, connection),
+                 (aim.tool, aim.fixture(self.tmp())), (items.app, items.fixture(self.tmp(), items.stream())),
+                 (lives.tool, lives.fixture(self.tmp())))
+        for module, export in cases:
+            path = export / "manifest.json"
+            text = path.read_text(encoding="utf-8")
+            for encoding in ("utf-16", "utf-32-be", "utf-8-sig"):
+                with self.subTest(tool=module.__name__, encoding=encoding):
+                    path.write_bytes(text.encode(encoding))
+                    out = self.tmp() / "report"
+                    options = () if module is connections.checker else ("--out-dir", out)
+                    code, stdout, stderr = run_cli(module.main, "--export-dir", export, *options)
+                    self.assertEqual((code, stdout, out.exists()), (1, "", False))
+                    self.assertTrue(stderr)
+            path.write_text(text, encoding="utf-8")
+
     def test_interrupting_one_file_removes_the_partial_copy(self):
         root = self.tmp()
         target = root / "result"
