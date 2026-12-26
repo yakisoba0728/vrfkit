@@ -7,23 +7,20 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from atomic_io import load_manifest
 import combat_stream
 from domain_report import closed_counts
 from extract_combat import Combat, INPUTS as INPUTS
-from extract_kill_ledger import validate_event_payload
+from extract_kill_ledger import event_candidate, event_issue
 from extract_round_participants import PARENT, Participants, selection
 import extract_rounds
 import life_stream
 import tactical_signals as wire
 import team_history
 import team_state
-from wire_bits import FIELDS, PendingTuples, WireError, require_field_clock, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
-OBJECTIVES = {"spikePlanted": (4, "EReplayEventGroup::SpikePlanted"),
-              "spikeDefused": (5, "EReplayEventGroup::SpikeDefused"),
-              "spikeExploded": (6, "EReplayEventGroup::SpikeExploded")}
 COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "team_writes", "life_calls",
           "participant_updates", "phases", "end_round_calls", "match_point_lists", "notification_calls",
           "controlled_notifications", "alarm_calls", "sighting_lists", "sightings", "score_bindings",
@@ -124,7 +121,7 @@ class Match:
         self.combat = _Combat(roster, self._reject)
         routes = _routes(roster, lives, self.teams)
         pending = PendingTuples(_mask(roster, lives, routes), FIELDS, limit_bytes=buffer_bytes)
-        self.combat.read(export, pending)
+        self.combat.read(export, pending, events=events)
         self.combat.ledger()
         with closing(pending.dict_rows(export / "fields.parquet")) as rows:
             self._read_fields(rows, lives, routes)
@@ -151,12 +148,11 @@ class Match:
         expected = Counter((name, r[column]) for r in self.rounds
                            for name, column in extract_rounds.SPIKE_COLUMNS.items() if r[column] is not None)
         self.objectives = {}
-        names = {label for _, label in OBJECTIVES.values()}
         for i, row in enumerate(events):
-            group = row["group"]
-            if group not in OBJECTIVES and row["payload_name"] not in names:
+            group = event_candidate(row, *extract_rounds.SPIKE_COLUMNS)
+            if group is None:
                 continue
-            if group not in OBJECTIVES or validate_event_payload(row, 0, *OBJECTIVES[group]):
+            if event_issue(row, group):
                 raise WireError("objective_event")
             key = group, row["time1"]
             if key in self.objectives:

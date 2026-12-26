@@ -22,16 +22,14 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, column_records, iter_selected, load_net_guids,
-                       read_parquet, remember_checkpoint, require_projection, require_text_columns,
+from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, event_rows, iter_selected, load_net_guids,
+                       remember_checkpoint, require_projection, require_text_columns,
                        rows_at, text_mask)
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
 COLUMNS = [*PROBE, *COORDS, "object_net_guid", "raw_bits", "bit_count",
            "value_i64", "value_bool", "value_str", "value_f64"]
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 REFERENCES = {"Owner", "UniqueId", "Subject", "SpawnedCharacter"}
 
 
@@ -117,10 +115,8 @@ def check(export):
     labels = {}
     declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM), labels=labels)
     scope, history, counts = main_history(export, build, players, declared)
-    events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = connection_events.summarize(list(column_records(events)), tuple(players), history.first_full_ms,
+    evidence = connection_events.summarize(list(event_rows(export)), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
-    del events
     saved = counters(True)
     seen = set()
     actors = _actors(export, True, labels)

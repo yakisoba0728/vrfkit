@@ -632,6 +632,13 @@ nullable overlay is populated atomically only when arity, tag, name and a
 `(killer, killed)`; for `roundStarted`, `word0` is the round number. On any
 layout mismatch the overlay stays null and `raw_payload` keeps the original.
 
+For payload-validated analytics, a matching group, public enum name or
+integer tag selects an event for inspection. All three must agree with
+the bytes before a join. The combat report keeps a conflicting death in
+`death_events.ndjson` with its physical ordinal and a rejection status.
+The kill ledger keeps it unmatched. A conflicting round or spike event
+prevents publication of a complete tactical report.
+
 ### `partials.parquet`
 
 One row per rejected partial fragment or abandoned accumulator, with its exact

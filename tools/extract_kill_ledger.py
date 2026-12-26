@@ -17,7 +17,7 @@ from atomic_io import count_lines, run_json_cli, sha256_file as file_sha
 from domain_lifetimes import Dormancy
 from domain_report import source_files
 from export_scan import is_u32
-from wire_bits import (InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet,
+from wire_bits import (InputError, column_records, event_rows, exact_ref, iter_selected, raw_hex, read_parquet,
                        require_u32_keys, text_mask, valid_window)
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
@@ -26,6 +26,18 @@ MAX_REPLICATION_LAG_MS = 50
 SOURCE_NAMES = source_files(__file__)
 DEATH_NAME = 'EReplayEventGroup::CharacterDeath'
 ROUND_NAME = 'EReplayEventGroup::RoundStart'
+# Payload words, tag and exact public enum spelling (adapter_contract.rs).
+EVENT_LAYOUTS = {
+    "roundStarted": (1, 2, ROUND_NAME),
+    "switchTeams": (1, 3, "EReplayEventGroup::SwitchTeams"),
+    "spikePlanted": (0, 4, "EReplayEventGroup::SpikePlanted"),
+    "spikeDefused": (0, 5, "EReplayEventGroup::SpikeDefused"),
+    "spikeExploded": (0, 6, "EReplayEventGroup::SpikeExploded"),
+    "characterDeath": (2, 8, DEATH_NAME),
+    "characterUltimateUsed": (1, 11, "EReplayEventGroup::CharacterUltimateUsed"),
+}
+_BY_NAME = {name: group for group, (_, _, name) in EVENT_LAYOUTS.items()}
+_BY_TAG = {tag: group for group, (_, tag, _) in EVENT_LAYOUTS.items()}
 IDENTITY_STATUSES = (
     'resolved', 'absent_reference', 'null_reference', 'lifecycle_time_regression',
     'event_time_lifecycle_boundary', 'no_prior_actor_open', 'ambiguous_actor_lifecycle',
@@ -166,6 +178,24 @@ class ActorIdentityIndex:
         return rows, uncertain
 
 
+def event_candidate(row, *groups):
+    """Retain a damaged label for diagnostics. A candidate still needs full validation."""
+    group, name, tag = row.get("group"), row.get("payload_name"), row.get("payload_tag")
+    if isinstance(group, str) and group in groups:
+        return group
+    if isinstance(name, str) and (expected := _BY_NAME.get(name)) in groups:
+        return expected
+    if type(tag) is int and (expected := _BY_TAG.get(tag)) in groups:
+        return expected
+    return None
+
+
+def event_issue(row, group, mismatch="payload_group"):
+    if row.get("group") != group:
+        return mismatch
+    return validate_event_payload(row, *EVENT_LAYOUTS[group])
+
+
 def validate_event_payload(row, word_count, expected_tag, expected_name):
     """Check the whole measured event payload, independently of its columns."""
     raw = row['raw_payload']
@@ -212,7 +242,7 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
 
 
 def validate_death_payload(row):
-    return validate_event_payload(row, 2, 8, DEATH_NAME)
+    return validate_event_payload(row, *EVENT_LAYOUTS["characterDeath"])
 
 
 def resolve_round(rounds, timestamp):
@@ -285,13 +315,13 @@ def _event(row, **metadata):
 def _events(events, identity, counts):
     rounds, deaths = [], []
     for i, row in enumerate(events):
-        if row["group"] == "roundStarted" or row["payload_name"] == ROUND_NAME:
-            issue = validate_event_payload(row, 1, 2, ROUND_NAME) if row["group"] == "roundStarted" else "payload_group"
+        if event_candidate(row, "roundStarted"):
+            issue = event_issue(row, "roundStarted")
             rounds.append(_event(row, event_row_ordinal=i, payload_issue=issue))
     for i, row in enumerate(events):
-        if row["group"] != "characterDeath" and row["payload_name"] != DEATH_NAME:
+        if not event_candidate(row, "characterDeath"):
             continue
-        issue = validate_death_payload(row) if row["group"] == "characterDeath" else "payload_group"
+        issue = event_issue(row, "characterDeath")
         sides = []
         for side, guid in (("killer", row["word0"]), ("victim", row["word1"])):
             result = (identity.resolve(guid, row["time1"]) if issue is None else
@@ -322,9 +352,7 @@ def extract(export):
     del actor_rows
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
-    event_rows = list(column_records(read_parquet(export / 'events.parquet', use_threads=False)))
-    rounds, deaths = _events(event_rows, identity, identity_counts)
-    del event_rows
+    rounds, deaths = _events(list(event_rows(export, all_columns=True)), identity, identity_counts)
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]
     complete = [observations['observations'][i] for i in complete_indices]

@@ -681,6 +681,15 @@ corpus) out of its purchase evidence.
 | Multikill level | `MulticastNotifyKilledEnemy.MultikillLevel` | ✅ single/double/triple/quad |
 | Kill timeline | `events.characterDeath` time_ms | ✅ |
 
+Across all 1,073 exports on 29 builds, the payload reader checked
+216,973 event chunks against their group, tag, enum, word count and
+clock. Every row agreed. The totals were 147,945 character deaths,
+31,016 ultimate uses, 19,998 round starts, 1,243 team switches,
+12,146 plants, 3,490 defuses and 1,135 explosions. A character-death
+event alone does not establish a player kill. The
+[event layout](USAGE.md#eventsparquet) and a matched fatal player-body
+call provide separate evidence.
+
 Deaths count every `bDied`. A player can die again after a revival.
 Use [the life report](LIVES.md#identify-a-resurrection) to compare
 the current body, the reset and resurrection calls, the combat report

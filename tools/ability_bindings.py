@@ -7,19 +7,10 @@ from collections import defaultdict
 from combat_reports import _typed
 from effect_links import witness
 from export_scan import is_u32
-from extract_kill_ledger import validate_event_payload
+from extract_kill_ledger import event_candidate, event_issue
 from inventory_slots import INVENTORY, MULTI, InventoryState
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError, column_records, read_parquet
-
-ROUND_NAME = "EReplayEventGroup::RoundStart"
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
-
-
-def event_rows(export):
-    """Read the full event evidence in physical order for round and body joins."""
-    return column_records(read_parquet(export / "events.parquet", columns=EVENTS))
+from wire_bits import WireError
 
 
 class Rounds:
@@ -28,10 +19,9 @@ class Rounds:
     def __init__(self, events):
         self.starts = []
         for i, row in enumerate(events):
-            if row["group"] != "roundStarted" and row.get("payload_name") != ROUND_NAME:
+            if not event_candidate(row, "roundStarted"):
                 continue
-            if (row["group"] != "roundStarted" or validate_event_payload(row, 1, 2, ROUND_NAME)
-                    or row["word0"] != len(self.starts)
+            if (event_issue(row, "roundStarted") or row["word0"] != len(self.starts)
                     or self.starts and row["time1"] <= self.starts[-1]["time_ms"]):
                 raise WireError("ability_round")
             self.starts.append({"event_row_ordinal": i, "time_ms": row["time1"], "round": row["word0"]})

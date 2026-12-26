@@ -139,6 +139,11 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
+- Retain conflicting death-event labels for diagnosis. Require the
+  measured group, name, tag and complete payload before using a death,
+  ultimate or objective in verified tactical evidence.
+- Refuse ambiguous Parquet columns and filters that do not give one
+  Boolean per input row, including probes used to skip row groups.
 - Protect replay filenames and headers across shared file writers. Keep
   absent checkpoint paths available for the exporter. Read UTF-8 manifest
   objects consistently across the main stream and checkpoints.

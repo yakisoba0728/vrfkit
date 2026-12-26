@@ -1163,6 +1163,16 @@ class ParquetHelperTests(TempDirTestCase):
         with self.subTest("row iterator"), self.assertRaisesRegex(KeyError, "v"):
             list(wire.iter_selected(path, ["t", "v"], mask, require_columns=True))
 
+    def test_empty_event_projection_still_needs_text_labels(self):
+        root = self.tmp()
+        names = ("group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+                 "payload_seconds", "raw_payload")
+        for key in ("group", "payload_name"):
+            table = pa.table({name: pa.array([], pa.int32() if name == key else pa.null()) for name in names})
+            pq.write_table(table, root / "events.parquet")
+            with self.subTest(key=key), self.assertRaisesRegex(wire.InputError, key):
+                list(wire.event_rows(root))
+
     def test_no_column_or_presence_flag_can_overwrite_a_selected_value(self):
         table = pa.table({"v": [12], "second": [99]})
         with self.subTest("selected rows"), self.assertRaisesRegex(KeyError, "ambiguous"):

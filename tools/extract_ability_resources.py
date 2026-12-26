@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sys
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
@@ -16,7 +16,7 @@ from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
-from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate
 from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from phase_samples import ELAPSED, WORLD
@@ -28,7 +28,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import PendingRows, WireError
+from wire_bits import PendingRows, WireError, event_rows
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -146,7 +146,7 @@ class Report(StreamReport):
         for start in context.rounds.starts:
             self.emit("rounds", start)
         for i, event in enumerate(events):
-            if event["group"] == "characterDeath" or event["payload_name"] == DEATH_NAME:
+            if event_candidate(event, "characterDeath"):
                 self.emit("deaths", context.death(i, event))
         resources, signals = resource_stream.Resources(roster), Signals(roster)
         fields = PendingRows(resources.mask)

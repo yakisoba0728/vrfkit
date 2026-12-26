@@ -72,6 +72,13 @@ class StartTests(unittest.TestCase):
         self.assertEqual(r.at(2001), {"round": 1, "event_row_ordinal": 2, "time_ms": 2000})
         self.assertIsNone(r.at(2000))  # same timestamp, no cross-table ordering
 
+    def test_a_round_tag_alone_still_identifies_a_damaged_event(self):
+        broken = dict(event(2000, 1), group="other", payload_name=None)
+        with self.assertRaisesRegex(WireError, "ability_round"):
+            Rounds([event(), broken])
+        for alias in (2.0, True, None):
+            self.assertEqual(len(Rounds([event(), dict(broken, payload_tag=alias)]).starts), 1)
+
     def test_damaged_payloads_unordered_and_skipped_numbers(self):
         rows = [[], [event(), event(2000, 2)], [event(), event(1000, 1)], [event(), event(2000, 0)],
                 [event(2000), event(1000, 1)], [event(1000, 1)]]

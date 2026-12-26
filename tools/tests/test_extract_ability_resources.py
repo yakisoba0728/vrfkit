@@ -368,7 +368,7 @@ class Extract(TempDirTestCase):
 
     def test_unused_death_name_or_bad_payload_still_reaches_validation(self):
         rows = sequence()
-        for damaged in (dict(group="other"), dict(payload_tag=1)):
+        for damaged in (dict(group="other"), dict(payload_tag=1), dict(group="other", payload_name="other")):
             root = self.tmp()
             src = fixture(root, rows, events=[views.inv.event(125), death(2092, who=20, **damaged)])
             doc = tool.extract(src, root / "out")

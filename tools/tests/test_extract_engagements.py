@@ -196,6 +196,17 @@ class EngagementTests(TempDirTestCase):
         self.assertEqual(receipt["counts"]["rejected"], 2)
         self.assertEqual(receipt["participant_counts"]["missing_round_numbers"], 1)
 
+    def test_unlabeled_objective_tag_blocks_a_complete_tactical_view(self):
+        timeline = source.events()
+        timeline.append(dict(timeline[1], group="other", payload_name=None))
+        src = source.fixture(self.tmp(), timeline=timeline)
+        for module in (tool, match_report):
+            out = src.parent / module.__name__
+            with self.subTest(reader=module.__name__):
+                code, stdout, stderr = run_cli(module.main, "--export-dir", src, "--out-dir", out)
+                self.assertEqual((code, stdout, out.exists()), (1, "", False))
+                self.assertIn("failed", stderr)
+
     def test_changed_objective_payload_cannot_publish_or_echo_input(self):
         timeline = source.events()
         timeline[1]["raw_payload"] = b"private"

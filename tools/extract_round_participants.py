@@ -12,7 +12,7 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from atomic_io import load_manifest, ndjson_files, report_hashes, report_tool, write_line
 from domain_report import CHECKPOINTS, closed_counts, source_files
 from inventory_slots import reference
@@ -20,8 +20,8 @@ from movement_evidence import Actors, checkpoint_registries
 from player_identity import manifest_subjects
 from replication_schema import main_declarations, read_declarations, snapshot_index
 from team_state import GAME
-from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, check_typed_column, iter_selected, parse_array,
-                       require_field_clock, require_u32_keys, text_mask)
+from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, check_typed_column, event_rows,
+                       iter_selected, parse_array, require_field_clock, require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "events.parquet")
 COUNTS = ("updates", "round_events", "round_numbers", "missing_round_numbers", "penalty_lists",

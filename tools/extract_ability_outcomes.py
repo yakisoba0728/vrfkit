@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import Casts, first_heal
@@ -19,7 +19,7 @@ import combat_stream
 import extract_health as health
 import health_calls
 from phase_clocks import Timeline
-from wire_bits import WireError
+from wire_bits import WireError, event_rows
 
 PENDING_LIMIT = 16 << 20
 INPUTS = (*health.INPUTS, "events.parquet")

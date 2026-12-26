@@ -207,6 +207,20 @@ class PayloadTests(unittest.TestCase):
         return dict(raw_payload=raw,payload_size=len(raw),word0=100,word1=200,
                     payload_tag=8,payload_name=DEATH_NAME,payload_seconds=0.5,time1=500)
 
+    def test_all_event_identities_match_the_rust_pinned_adapter_contract(self):
+        import to_valplay_bundle as adapter
+
+        for index, expected in enumerate((adapter._SERVER_TIMELINE_WORD_COUNTS,
+                                          adapter._SERVER_TIMELINE_PAYLOAD_TAGS,
+                                          adapter._SERVER_TIMELINE_PAYLOAD_NAMES)):
+            self.assertEqual({key: spec[index] for key, spec in tool.EVENT_LAYOUTS.items()}, expected)
+        for group, (_, tag, name) in tool.EVENT_LAYOUTS.items():
+            for row in (dict(group=group), dict(payload_name=name), dict(payload_tag=tag)):
+                with self.subTest(group=group, row=row):
+                    self.assertEqual(tool.event_candidate(row, *tool.EVENT_LAYOUTS), group)
+                    self.assertIsNone(tool.event_candidate(row, *(tool.EVENT_LAYOUTS.keys() - {group})))
+            self.assertIsNone(tool.event_candidate(dict(payload_tag=float(tag)), group))
+
     def test_complete_narrow_and_wide_payload(self):
         self.assertIsNone(validate_death_payload(self.event()))
         self.assertIsNone(validate_death_payload(self.event(True)))
@@ -360,6 +374,19 @@ class IntegrationTests(TempDirTestCase):
                 self.assertEqual(result[stream][0]["event_row_ordinal"], i)
                 self.assertEqual(result[stream][0]["payload_issue"], "payload_group")
                 self.assertEqual(result[stream][0]["raw_payload_hex"], rows[i]["raw_payload"].hex())
+
+    def test_tag_only_witnesses_cannot_disappear_from_the_ledger(self):
+        export = make_export(self.tmp() / "export")
+        path = export / "events.parquet"
+        table = read_parquet(path)
+        rows = [dict(row, group="other", payload_name=None) for row in table.to_pylist()]
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        result = tool.extract(export)
+        self.assertEqual(result["counts"]["matched_pairs"], 0)
+        for ordinal, key in enumerate(("round_start_events", "death_events")):
+            with self.subTest(key=key):
+                self.assertEqual([(r["event_row_ordinal"], r["payload_issue"]) for r in result[key]],
+                                 [(ordinal, "payload_group")])
 
     def test_missing_raw_event_is_retained_unjoined(self):
         t = self.tmp()

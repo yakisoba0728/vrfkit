@@ -30,8 +30,9 @@ from combat_scores import Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
 from domain_report import Report, source_files
+from extract_kill_ledger import event_candidate
 from extract_kill_observations import GROUP as KILL_GROUP
-from wire_bits import FIELDS, WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, event_rows, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 OUTPUTS = ("history", "damage", "reports", "kill_updates", "death_events", "deaths", "comparisons", "scores")
@@ -43,8 +44,6 @@ COUNTS = (
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
     "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
 )
-EVENTS = ["group", "raw_payload", "word0", "word1", "time1", "payload_name", "payload_seconds",
-          "payload_size", "payload_tag"]
 
 
 def _source(export, *collect):
@@ -143,7 +142,7 @@ class Combat(Report):
             self.counts["complete_elements" if row["members_complete"] else "partial_elements"] += 1
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
-    def read(self, export, *collect):
+    def read(self, export, *collect, events=None):
         with closing(_source(export, *collect)) as selected:
             for key, block in groupby(selected, key=itemgetter(0)):
                 source = map(itemgetter(1), block)
@@ -161,9 +160,9 @@ class Combat(Report):
                         self._kill(rows)
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
-        for i, row in iter_selected(export / "events.parquet", EVENTS,
-                                    lambda b: text_mask(b, "group", pc.equal, "characterDeath")):
-            self.emit("death_events", self.events.add(i, row))
+        for i, row in enumerate(event_rows(export) if events is None else events):
+            if event_candidate(row, "characterDeath"):
+                self.emit("death_events", self.events.add(i, row))
 
     def ledger(self):
         """Link damage to kill, assist, event and scoreboard witnesses in physical order."""

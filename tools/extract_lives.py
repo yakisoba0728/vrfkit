@@ -6,8 +6,6 @@ Rejected evidence is reported and makes this command exit nonzero.
 """
 from __future__ import annotations
 
-
-from ability_bindings import event_rows
 from atomic_io import load_manifest, ndjson_files, report_tool
 from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 import combat_stream
@@ -23,7 +21,7 @@ import life_snapshots
 from life_stream import Stream
 from resource_respawns import BodySignals
 from temporary_deaths import OLD
-from wire_bits import PendingRows
+from wire_bits import PendingRows, event_rows
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 SOURCES = source_files(__file__)

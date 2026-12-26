@@ -765,6 +765,15 @@ def load_net_guids(export, *columns):
     return out
 
 
+def event_rows(export, *, all_columns=False):
+    """Full payload evidence for group validation in physical event order."""
+    columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+               "payload_seconds", "raw_payload"]
+    table = read_parquet(export / "events.parquet", columns=None if all_columns else columns)
+    require_text_columns(table.schema, "group", "payload_name")
+    return column_records(table)
+
+
 def character_deaths(export):
     """Yield physical ordinal, clock and victim for each characterDeath event.
 

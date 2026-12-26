@@ -7,7 +7,7 @@ a hit, and empirical estimates never replace a recorded duration.
 from __future__ import annotations
 
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from ability_stream import Stream
 from ability_views import Casts
 from atomic_io import load_manifest, ndjson_files, report_tool
@@ -29,7 +29,7 @@ from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import PendingRows, PendingTuples, WireError
+from wire_bits import PendingRows, PendingTuples, WireError, event_rows
 
 PENDING_LIMIT = 16 << 20  # Per selection, with independent rereads on overflow.
 

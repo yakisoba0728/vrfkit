@@ -11,7 +11,6 @@ from contextlib import closing
 
 import pyarrow.compute as pc
 
-from ability_bindings import event_rows
 from atomic_io import load_manifest, report_hashes, report_tool, write_line
 from domain_report import source_files
 import extract_input_actions as actions
@@ -20,7 +19,7 @@ from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids
+from wire_bits import WireError, event_rows, iter_selected, load_net_guids
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 SOURCES = source_files(__file__)
