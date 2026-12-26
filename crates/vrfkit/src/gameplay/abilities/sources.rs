@@ -114,14 +114,14 @@ pub(super) fn additional(kind: EvidenceKind, class: &str) -> bool {
     selected && !kind.relevant(class)
 }
 
-fn controlled(
+pub(super) fn controlled(
     actors: &Actors,
     prior: &Prior<'_>,
+    id: u32,
     at: RecordProvenance,
     expected: &str,
 ) -> Option<(Body, Possession)> {
-    let id = at.actor_net_guid;
-    let pawn = actors.get(id)?;
+    let pawn = actors.get(id).filter(|a| a.active(at))?;
     let (body, instigator) = prior.reference(id, EvidenceKind::Instigator, at)?;
     let (state, player) = prior.reference(id, EvidenceKind::PlayerState, at)?;
     if state == 0 || actors.get(body)?.class.as_ref() != expected {
@@ -168,7 +168,9 @@ impl History {
                 prior.insert(e)
             }
             if let Some(expected) = original(&pawn.class) {
-                if let Some((body, proof)) = controlled(actors, &prior, at, expected) {
+                if let Some((body, proof)) =
+                    controlled(actors, &prior, at.actor_net_guid, at, expected)
+                {
                     update.body = Some(body);
                     update.possession = Some(proof);
                     self.coverage.controlled_updates += 1;

@@ -630,10 +630,16 @@ use vrfkit::gameplay::abilities::contexts::{self, Reason, View};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (h, _) = contexts::read_path("match.vrf")?;
     for g in h.groups() {
-        if let Ok(link) = g.result(View::All) {
+        if let Ok(link) = g.direct.result(View::All) {
             let cast = &h.abilities().casts()[link.cast];
             println!("{} changes, first frame {}, observed earlier {}",
                      g.changes.len(), cast.first, link.observed_before());
+        }
+        if let Some(owner) = g.controlled_owner() {
+            for report in [&owner.source, &owner.form] {
+                println!("reporter {}, {:?}", report.reporter_net_guid,
+                         report.result(View::All).map(|link| link.cast));
+            }
         }
     }
     println!("{} conflicting groups",
@@ -655,20 +661,32 @@ first cast observation can precede or follow the opening by up to 20 seconds.
 | `View::Final` | Last frame of each cast. A single matching position supplies the location check used by `extract_cast_effects.py`. |
 | `View::All` | Every frame. An overwritten position can explain a previously unmatched opening or supply a competing cast. |
 
-Inspect `g.candidates(view)` even when a comparison fails. Every position
+Inspect `g.direct.candidates(view)` even when a comparison fails. Every position
 keeps the frame and field ordinal of each matching write, including
 explicit rewrites. Several matching positions can agree on a single cast.
 The reader checks them all and leaves the position ambiguous. The coverage
 counters separate these groups from single-position matches.
 
 The actor interval must cover every change by time. The opening, cast and
-changes must agree on the round. The last preceding item owner must be the
-source. The named slot must contain the item exactly once at the first
+changes must agree on the round. For `g.direct` the last preceding item
+owner must be the source. The named slot must contain the item exactly once at the first
 change. `Link::observed_before` additionally checks the causer's packet
 interval and whether the cast and a matching location in this view had
 already been observed. A carried row can predate its first appearance on
 the cast. Both views are retrospective comparisons. They establish
 neither the cause of the effect nor player credit.
+
+Sometimes the item owner is a controlled form. `g.controlled_owner()`
+requires an earlier instigator naming the source, a common PlayerState
+with a reciprocal body reference, three matching controller references
+and one occurrence of the item in the form's inventory. This evidence can
+exist even when no location matches. `owner.source` checks casts reported
+by the original body against the form's item. `owner.form` checks the
+form's own casts. Each cast must name the observed slot and retain the
+same reciprocal body on every frame. A form's reports must also retain
+its controller. A shared point can match both reporters, each with its
+own cast index. The coverage counters include their intersection.
+`g.direct` and `h.unresolved` always use the original ownership check.
 
 ## Target registrations
 

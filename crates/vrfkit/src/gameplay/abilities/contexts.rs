@@ -6,9 +6,9 @@
 //! use vrfkit::gameplay::abilities::contexts::{self, View};
 //! let (history, _) = contexts::read_path("match.vrf")?;
 //! for group in history.groups() {
-//!     if let Ok(link) = group.result(View::All) {
+//!     if let Ok(link) = group.direct.result(View::All) {
 //!         println!("cast {}, {} matching positions, observed earlier {}",
-//!             link.cast, group.candidates(View::All).count(), link.observed_before());
+//!             link.cast, group.direct.candidates(View::All).count(), link.observed_before());
 //!     }
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -16,7 +16,7 @@
 
 mod compare;
 
-use super::{RecordProvenance, Slot, health};
+use super::{Possession, RecordProvenance, Slot, health, sources};
 use crate::gameplay::effects;
 use crate::wire::{Route, Value};
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
@@ -107,7 +107,7 @@ pub struct Candidate {
 }
 
 /// A single cast supported by every matching position. Inspect the entire
-/// [`Group::candidates`] list for multiple positions within that cast.
+/// [`Comparison::candidates`] list for multiple positions within that cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
@@ -144,6 +144,24 @@ pub enum Reason {
     RoundDisagreement,
     OwnerUnverified,
     InventoryUnverified,
+    PossessionDisagreement,
+}
+
+/// At the first change a controlled form owned the item. The form names
+/// the source as its instigator, shares that body's PlayerState and
+/// controller, and has exactly one occurrence of the item in its slots.
+/// Check the two reporters independently. Both can match one spawn.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Controlled {
+    pub body: health::Body,
+    pub possession: Possession,
+    pub owner_row_ordinal: u64,
+    pub inventory: Slot,
+    /// Positions reported by the original body, using the form's item.
+    pub source: Comparison,
+    /// Positions reported by the controlled form, using its own item.
+    pub form: Comparison,
 }
 
 #[derive(Debug, PartialEq)]
@@ -152,20 +170,41 @@ pub struct Group {
     pub key: Key,
     pub changes: Vec<Change>,
     pub opening: Option<Opening>,
+    /// The source must own the item and report the cast itself.
+    pub direct: Comparison,
+    controlled: Option<Box<Controlled>>,
+}
+
+impl Group {
+    /// Independent owner evidence, even when no cast position matches.
+    #[must_use]
+    pub fn controlled_owner(&self) -> Option<&Controlled> {
+        self.controlled.as_deref()
+    }
+}
+
+/// One reporter's evidence. The cast indices in every comparison use
+/// the same [`super::History::casts`] array.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Comparison {
+    pub reporter_net_guid: u32,
+    opened_ms: Option<u32>,
     positions: Arc<[Candidate]>,
     final_positions: Result<Link, Reason>,
     all_positions: Result<Link, Reason>,
 }
 
-impl Group {
+impl Comparison {
     /// All matching positions, even if another test failed. Ordered by
     /// cast and then by effect-location index. The causer must open within
     /// 20 seconds of the first cast observation, in either direction.
     pub fn candidates(&self, view: View) -> impl Iterator<Item = &Candidate> {
-        compare::candidates(&self.positions, self.opening, view)
+        compare::candidates(&self.positions, self.opened_ms, view)
     }
 
-    /// A link requires one distinct cast, even with several matching positions.
+    /// One distinct cast must satisfy the actor, round, owner and slot
+    /// checks. Several matching positions may agree on this cast.
     ///
     /// # Errors
     ///
@@ -178,14 +217,19 @@ impl Group {
     }
 }
 
-/// Resolved groups, counting each distinct [`Key`] once per view.
+/// Counts per view. The first three refer only to direct links.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Counts {
     pub unique_position: u64,
     pub repeated_position: u64,
-    /// Subset satisfying [`Link::observed_before`].
+    /// Subset of the direct links satisfying [`Link::observed_before`].
     pub previously_observed: u64,
+    /// Through a controlled owner, counting each reporter separately.
+    pub reported_by_source: u64,
+    pub reported_by_form: u64,
+    /// Intersection of the two controlled counts.
+    pub reported_by_both: u64,
 }
 
 /// Change counts include repeat writes. The remaining counts refer to groups.
@@ -194,6 +238,8 @@ pub struct Counts {
 pub struct Coverage {
     pub excluded_changes: u64,
     pub candidate_changes: u64,
+    /// Groups with a [`Group::controlled_owner`], including unmatched locations.
+    pub controlled_owners: u64,
     pub final_positions: Counts,
     pub all_positions: Counts,
 }
@@ -225,12 +271,12 @@ impl History {
         &self.effects
     }
 
-    /// Count unresolved groups for a given reason, including zero.
+    /// Count unresolved direct comparisons for a given reason, including zero.
     #[must_use]
     pub fn unresolved(&self, view: View, reason: Reason) -> usize {
         self.groups
             .iter()
-            .filter(|g| g.result(view) == Err(reason))
+            .filter(|g| g.direct.result(view) == Err(reason))
             .count()
     }
 }
@@ -249,7 +295,7 @@ pub enum Error {
 #[derive(Default)]
 struct Evidence {
     spawns: BTreeMap<u32, [Option<f32>; 3]>,
-    owners: BTreeMap<u32, Vec<health::Evidence>>,
+    owners: Vec<health::Evidence>,
     indices: BTreeMap<Key, usize>,
     changes: Vec<(Key, Vec<Change>)>,
     coverage: Coverage,
@@ -283,10 +329,14 @@ impl Evidence {
             }
         }
         for (i, row) in batch.fields.iter().enumerate() {
-            if let Some(e) = health.supporting(row, batch.schema, offset + i as u64, |kind, _| {
-                kind == health::EvidenceKind::Owner
-            }) {
-                self.owners.entry(row.actor_net_guid).or_default().push(e);
+            if let Some(e) =
+                health.supporting(row, batch.schema, offset + i as u64, |kind, class| {
+                    kind == health::EvidenceKind::Owner
+                        || kind == health::EvidenceKind::Instigator
+                            && sources::original(class).is_some()
+                })
+            {
+                self.owners.push(e);
             }
         }
         for obs in batch.wire_values.ok_or(Error::Incomplete)? {

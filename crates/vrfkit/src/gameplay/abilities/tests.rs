@@ -245,6 +245,10 @@ impl Fixture {
     }
 
     fn add(&mut self, bits: BitWriter) -> u64 {
+        self.add_on(2, 4, bits)
+    }
+
+    fn add_on(&mut self, actor: u32, component: u32, bits: BitWriter) -> u64 {
         let mut records = RecordBuffers::default();
         let mut state = ChannelState::default();
         let mut stats = ExportStats::default();
@@ -252,7 +256,7 @@ impl Fixture {
         sink.set_array_routes(ArrayRoutePlan::for_branch(
             &self.summary.metadata.header.replay_version.branch,
         ));
-        sink.test_block(2, 4, window::GROUP);
+        sink.test_block(actor, component, window::GROUP);
         sink.time_ms = 1000;
         let raw = pack(&bits);
         sink.on_field(

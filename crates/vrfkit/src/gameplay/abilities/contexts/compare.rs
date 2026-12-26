@@ -3,8 +3,8 @@
 
 use super::super::{FVector, History as Casts, Update, loadout::Loadout};
 use super::{
-    Candidate, Change, Counts, Evidence, Group, History, Key, Link, Observation, Opening, Reason,
-    View, effects, health,
+    Candidate, Change, Comparison, Controlled, Counts, Evidence, Group, History, Key, Link,
+    Observation, Opening, Reason, View, effects, health, sources,
 };
 use crate::gameplay::actors::Actors;
 use std::{collections::BTreeMap, sync::Arc};
@@ -80,20 +80,37 @@ fn positions(casts: &Casts) -> Positions {
 
 pub(super) fn candidates(
     points: &[Candidate],
-    opening: Option<Opening>,
+    opened_ms: Option<u32>,
     view: View,
 ) -> impl Iterator<Item = &Candidate> {
     points.iter().filter(move |p| {
         (view == View::All || p.retained)
-            && opening.is_some_and(|o| p.first_cast_ms.abs_diff(o.time_ms) <= WINDOW_MS)
+            && opened_ms.is_some_and(|ms| p.first_cast_ms.abs_diff(ms) <= WINDOW_MS)
     })
 }
 
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    key: Key,
+    changes: &'a [Change],
+    opening: Option<Opening>,
+}
+
+#[derive(Clone, Copy)]
+struct Form<'a> {
+    body: health::Body,
+    possession: &'a super::Possession,
+    owner_row_ordinal: u64,
+    inventory: super::Slot,
+}
+
 struct Index<'a> {
+    lookup: Positions,
     casts: &'a Casts,
     actors: &'a Actors,
     loadout: &'a Loadout,
     data: &'a Evidence,
+    prior: health::Prior<'a>,
 }
 
 impl Index<'_> {
@@ -129,25 +146,133 @@ impl Index<'_> {
         }
     }
 
-    fn owner(&self, key: Key, first: &Change) -> Option<u64> {
-        let owners = self.data.owners.get(&key.associated_net_guid)?;
-        let end = owners.partition_point(|e| e.row_ordinal < first.row_ordinal);
-        let e = owners[..end].last()?;
-        (e.source.packet_id <= first.source.packet_id
-            && e.source.time_ms <= first.source.time_ms
-            && e.value == Some(health::EvidenceValue::Reference(key.source_net_guid)))
-        .then_some(e.row_ordinal)
+    fn owner(&self, key: Key, first: &Change) -> Option<(u32, u64)> {
+        self.prior.reference(
+            key.associated_net_guid,
+            health::EvidenceKind::Owner,
+            first.source,
+        )
+    }
+
+    fn controlled(&self, context: Context<'_>) -> Option<Controlled> {
+        let key = context.key;
+        let first = &context.changes[0];
+        let (id, owner_row_ordinal) = self.owner(key, first)?;
+        let at = first.source;
+        if [
+            key.source_net_guid,
+            key.causer_net_guid,
+            key.associated_net_guid,
+        ]
+        .contains(&id)
+            || !self.actors.get(key.associated_net_guid)?.active(at)
+        {
+            return None;
+        }
+        let expected = sources::original(&self.actors.get(id)?.class)?;
+        let (body, possession) = sources::controlled(self.actors, &self.prior, id, at, expected)?;
+        if body.character_net_guid != key.source_net_guid {
+            return None;
+        }
+        let inventory =
+            self.loadout
+                .find(id, key.associated_net_guid, None, first.row_ordinal, at)?;
+        let proof = Some(Form {
+            body,
+            possession: &possession,
+            owner_row_ordinal,
+            inventory,
+        });
+        Some(Controlled {
+            source: self.compare(context, key.source_net_guid, proof),
+            form: self.compare(context, id, proof),
+            body,
+            possession,
+            owner_row_ordinal,
+            inventory,
+        })
+    }
+
+    fn compare(&self, context: Context<'_>, reporter: u32, form: Option<Form<'_>>) -> Comparison {
+        let positions = context
+            .opening
+            .and_then(|o| point(o.position))
+            .and_then(|p| self.lookup.get(&(reporter, p)))
+            .cloned()
+            .unwrap_or_default();
+        let link = |view| self.link(context, &positions, view, form);
+        Comparison {
+            reporter_net_guid: reporter,
+            opened_ms: context.opening.map(|o| o.time_ms),
+            final_positions: link(View::Final),
+            all_positions: link(View::All),
+            positions,
+        }
+    }
+
+    fn ownership(
+        &self,
+        key: Key,
+        first: &Change,
+        cast: usize,
+        form: Option<Form<'_>>,
+    ) -> Result<(u64, super::Slot), Reason> {
+        let slot = self.casts.frames[self.casts.casts[cast].last]
+            .values
+            .slot
+            .value;
+        if let Some(proof) = form {
+            if proof.inventory.slot != slot {
+                return Err(Reason::InventoryUnverified);
+            }
+            // Confirm the same reciprocal body at every frame. The form's
+            // own reports must also preserve its controller.
+            for frame in self.casts.cast_frames(cast) {
+                let update = &self.casts.updates[frame.update];
+                let same_body = frame.source.is_some_and(|b| {
+                    b.character_net_guid == key.source_net_guid
+                        && b.player_state_net_guid == proof.body.player_state_net_guid
+                });
+                let same_owner = update.source.actor_net_guid == key.source_net_guid
+                    || update.possession.as_ref().is_some_and(|p| {
+                        p.pawn_net_guid == proof.possession.pawn_net_guid
+                            && p.shared_owner.controller_net_guid
+                                == proof.possession.shared_owner.controller_net_guid
+                    });
+                if !same_body || !same_owner {
+                    return Err(Reason::PossessionDisagreement);
+                }
+            }
+            return Ok((proof.owner_row_ordinal, proof.inventory));
+        }
+        let (_, owner) = self
+            .owner(key, first)
+            .filter(|&(id, _)| id == key.source_net_guid)
+            .ok_or(Reason::OwnerUnverified)?;
+        self.loadout
+            .find(
+                key.source_net_guid,
+                key.associated_net_guid,
+                Some(slot),
+                first.row_ordinal,
+                first.source,
+            )
+            .map(|inventory| (owner, inventory))
+            .ok_or(Reason::InventoryUnverified)
     }
 
     fn link(
         &self,
-        key: Key,
-        changes: &[Change],
-        opening: Option<Opening>,
+        context: Context<'_>,
         points: &[Candidate],
         view: View,
-        counts: &mut Counts,
+        form: Option<Form<'_>>,
     ) -> Result<Link, Reason> {
+        let Context {
+            key,
+            changes,
+            opening,
+        } = context;
         let open = opening.ok_or(Reason::UnresolvedActor)?;
         if self.actors.get(key.source_net_guid).is_none()
             || self.actors.get(key.associated_net_guid).is_none()
@@ -164,17 +289,15 @@ impl Index<'_> {
         }) {
             return Err(Reason::OutsideActorInterval);
         }
-        let mut matches = candidates(points, opening, view);
+        let mut matches = candidates(points, Some(open.time_ms), view);
         let point = matches.next().ok_or(Reason::UnmatchedLocation)?;
         let first = &changes[0];
         let cast = point.cast;
         let mut location_preceding = self.observed(point, view, first);
-        let mut repeated = false;
         for other in matches {
             if other.cast != cast {
                 return Err(Reason::MultipleCasts);
             }
-            repeated = true;
             location_preceding |= self.observed(other, view, first);
         }
         let frame = &self.casts.frames[self.casts.casts[cast].last];
@@ -186,29 +309,33 @@ impl Index<'_> {
         {
             return Err(Reason::RoundDisagreement);
         }
-        let owner_row_ordinal = self.owner(key, first).ok_or(Reason::OwnerUnverified)?;
-        let inventory = self
-            .loadout
-            .find(
-                key.source_net_guid,
-                key.associated_net_guid,
-                Some(frame.values.slot.value),
-                first.row_ordinal,
-                first.source,
-            )
-            .ok_or(Reason::InventoryUnverified)?;
-        let link = Link {
+        let (owner_row_ordinal, inventory) = self.ownership(key, first, cast, form)?;
+        Ok(Link {
             cast,
             owner_row_ordinal,
             inventory,
             active_by_packet: changes.iter().all(|c| actor.active(c.source)),
             cast_preceding: precedes(self.first(cast), first),
             location_preceding,
-        };
-        counts.unique_position += u64::from(!repeated);
-        counts.repeated_position += u64::from(repeated);
-        counts.previously_observed += u64::from(link.observed_before());
-        Ok(link)
+        })
+    }
+}
+
+impl Counts {
+    fn observe(&mut self, g: &Group, view: View) {
+        if let Ok(link) = g.direct.result(view) {
+            let repeated = g.direct.candidates(view).nth(1).is_some();
+            self.unique_position += u64::from(!repeated);
+            self.repeated_position += u64::from(repeated);
+            self.previously_observed += u64::from(link.observed_before());
+        }
+        if let Some(controlled) = g.controlled_owner() {
+            let source = controlled.source.result(view).is_ok();
+            let form = controlled.form.result(view).is_ok();
+            self.reported_by_source += u64::from(source);
+            self.reported_by_form += u64::from(form);
+            self.reported_by_both += u64::from(source && form);
+        }
     }
 }
 
@@ -223,31 +350,51 @@ impl Evidence {
         let changes = std::mem::take(&mut self.changes);
         let mut groups = Vec::with_capacity(changes.len());
         let mut coverage = self.coverage;
-        let lookup = positions(&abilities);
-        let index = Index {
+        // Visit keys in first-change order. References from a later group
+        // cannot supply a missing owner, controller or reciprocal body.
+        let mut writes = abilities
+            .health
+            .evidence()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    health::EvidenceKind::PlayerState | health::EvidenceKind::SpawnedCharacter
+                )
+            })
+            .chain(&self.owners)
+            .collect::<Vec<_>>();
+        writes.sort_unstable_by_key(|e| e.row_ordinal);
+        let mut writes = writes.into_iter().peekable();
+        let mut index = Index {
+            lookup: positions(&abilities),
             casts: &abilities,
             actors: &actors,
             loadout: &loadout,
             data: &self,
+            prior: health::Prior::new(&actors),
         };
         for (key, records) in changes {
+            while let Some(e) = writes.next_if(|e| e.row_ordinal < records[0].row_ordinal) {
+                index.prior.insert(e);
+            }
             let opening = index.opening(key.causer_net_guid);
-            let positions = opening
-                .and_then(|o| point(o.position))
-                .and_then(|p| lookup.get(&(key.source_net_guid, p)))
-                .cloned()
-                .unwrap_or_default();
-            let link = |view, counts: &mut Counts| {
-                index.link(key, &records, opening, &positions, view, counts)
+            let context = Context {
+                key,
+                changes: &records,
+                opening,
             };
-            groups.push(Group {
-                final_positions: link(View::Final, &mut coverage.final_positions),
-                all_positions: link(View::All, &mut coverage.all_positions),
+            let group = Group {
+                controlled: index.controlled(context).map(Box::new),
+                direct: index.compare(context, key.source_net_guid, None),
                 key,
                 changes: records,
                 opening,
-                positions,
-            });
+            };
+            coverage.controlled_owners += u64::from(group.controlled.is_some());
+            coverage.final_positions.observe(&group, View::Final);
+            coverage.all_positions.observe(&group, View::All);
+            groups.push(group);
         }
         History {
             abilities,
