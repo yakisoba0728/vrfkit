@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -50,6 +51,45 @@ def lifecycle(event, channel, packet, path="/A"):
 
 def moment(packet):
     return dict(packet_id=packet, time_ms=packet)
+
+
+class PointQueries(TempDirTestCase):
+    def write(self, rows):
+        root = self.tmp()
+        table = pa.Table.from_pylist([
+            dict.fromkeys(Movement.FLOATS, 1.25)
+            | dict(zip(Movement.INTS, row, strict=True)) for row in rows])
+        pq.write_table(table, root / "movement.parquet", row_group_size=2)
+        return root
+
+    def test_point_brackets_preserve_ordinals_across_batches_and_ignore_other_actors(self):
+        root = self.write([(4, 1, 1, 1), (2, 5, 88, 55), (4, 6, 100, 2),
+                           (2, 9, 113, 56), (4, 10, 115, 3), (2, 11, 117, 57)])
+        row = {"packet_id": 7, "time_ms": 100}
+        all_rows = Movement.read(root)
+        with mock.patch.object(Movement, "BATCH_SIZE", 2):
+            sample = Movement.read(root, queries=iter([(2, 100), (2, 100)]))
+        self.assertNotIn(4, sample.data["character_net_guid"])
+        self.assertEqual(sample.bracket(2, row), all_rows.bracket(2, row))
+        self.assertEqual([s["physical_row_ordinal"] for s in sample.bracket(2, row)], [1, 3])
+        self.assertIsNone(Movement.read(root, queries=[]).bracket(2, row))
+
+    def test_duplicate_outside_window_and_unordered_packets_do_not_invent_a_bracket(self):
+        for rows in ([(2, 5, 15, 1), (2, 5, 100, 55), (2, 9, 113, 56)],
+                     [(2, 5, 100, 55), (2, 9, 113, 56), (2, 9, 160, 57)],
+                     [(2, 5, 100, 55), (2, 9, 113, 56), (2, 6, 180, 57)]):
+            with self.subTest(rows=rows):
+                root = self.write(rows)
+                row = {"packet_id": 7, "time_ms": 100}
+                self.assertIsNone(Movement.read(root).bracket(2, row))
+                self.assertIsNone(Movement.read(root, queries=[(2, 100)]).bracket(2, row))
+
+    def test_bad_unselected_coordinates_still_fail(self):
+        for t in (None, -1, 2**32):
+            with self.subTest(t=t):
+                root = self.write([(4, 1, 1, t), (2, 5, 100, 55), (2, 9, 113, 56)])
+                with self.assertRaisesRegex(ValueError, "timestamp"):
+                    Movement.read(root, queries=[(2, 100)])
 
 
 class DormantActors(unittest.TestCase):

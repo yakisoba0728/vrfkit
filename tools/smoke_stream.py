@@ -118,7 +118,7 @@ class Samples(Movement):
         start = bisect_left(self.times, target)
         indices = [i for i in range(start, end) if self.times[i] >> np.uint64(32) == a
                    and (shifted or self.keys[i] < (a << 32) + row["packet_id"])]
-        candidates = [int(self.order[i]) for i in indices]
+        candidates = [self._ordinal(self.order[i]) for i in indices]
         if len(indices) != 1:
             return candidates, None, None
         i = indices[0]

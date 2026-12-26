@@ -7,9 +7,10 @@ import math
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from domain_lifetimes import Dormancy
-from wire_bits import InputError, column_records, iter_selected, movement_key, read_parquet
+from wire_bits import InputError, column_records, iter_selected, movement_key, read_parquet, require_projection
 
 
 class Actors:
@@ -124,6 +125,32 @@ def sorted_index(keys):
     return order, keys[order]
 
 
+BRACKET_MS = 25
+
+
+def _point_positions(characters, times, targets):
+    """Keep the 25-ms bracket window and two neighbors on each side.
+
+    Pick neighbors per batch too, even for a target in an adjacent batch.
+    The earlier packet may be arbitrarily far back, and a second neighbor
+    can turn a seemingly unique packet into a tie.
+    """
+    keep = np.zeros(len(times), dtype=bool)
+    for actor, queries in targets.items():
+        positions = np.flatnonzero(characters == actor)
+        if not positions.size:
+            continue
+        stamps = times[positions]
+        # Outside the batch, just the closest query on either side suffices.
+        lo, hi = queries.searchsorted([int(stamps[0]) - BRACKET_MS, int(stamps[-1]) + BRACKET_MS + 1])
+        points = queries[max(0, lo - 1):hi + 1]
+        starts = stamps.searchsorted(points - BRACKET_MS)
+        ends = stamps.searchsorted(points + BRACKET_MS, side="right")
+        for start, end in zip(starts, ends):
+            keep[positions[max(0, start - 2):end + 2]] = True
+    return np.flatnonzero(keep)
+
+
 class Movement:
     """Read the character's adjacent packets, preserving physical ordinals.
 
@@ -131,10 +158,12 @@ class Movement:
     and matching only the nearest millisecond can pick the wrong sample.
     """
 
+    BATCH_SIZE = 65536
     INTS = ("character_net_guid", "packet_id", "time_ms", "timestamp")
     FLOATS = ("pos_x", "pos_y", "pos_z", "vel_x", "vel_y", "vel_z", "yaw")
 
     def __init__(self, table):
+        self._ordinals = None
         self.data = {k: movement_key(table, k).to_numpy() for k in self.INTS}
         self.data.update((k, table[k].to_numpy()) for k in self.FLOATS)
         self.order, self.keys = sorted_index(self._actor_keys("packet_id"))
@@ -147,14 +176,52 @@ class Movement:
         return keys
 
     @classmethod
-    def read(cls, export):
-        return cls(read_parquet(export / "movement.parquet", columns=list(cls.INTS + cls.FLOATS)))
+    def read(cls, export, *, queries=None):
+        """Optionally index only neighborhoods of (character, time_ms) points.
+
+        Supply every time to be queried, including shifted controls. Check
+        every coordinate even on skipped rows. Unordered files need the full
+        stable packet sort and the subclass's original clock checks.
+        """
+        path = export / "movement.parquet"
+        columns = list(cls.INTS + cls.FLOATS)
+        if queries is None:
+            return cls(read_parquet(path, columns=columns))
+        points = {}
+        for actor, time in queries:
+            points.setdefault(actor, set()).add(time)
+        targets = {a: np.array(sorted(ts), dtype=np.int64) for a, ts in points.items()}
+        batches, ordinals = [], []
+        offset = last_packet = last_time = 0
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            require_projection(source, columns)
+            for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
+                if not len(batch):
+                    continue
+                actors, packets, times, _ = (movement_key(batch, k).to_numpy() for k in cls.INTS)
+                if (packets[0] < last_packet or times[0] < last_time
+                        or np.any(packets[1:] < packets[:-1]) or np.any(times[1:] < times[:-1])):
+                    return cls(source.read(columns=columns, use_threads=False))
+                last_packet, last_time = packets[-1], times[-1]
+                positions = _point_positions(actors, times, targets)
+                if positions.size or not batches:
+                    batches.append(batch.take(positions))
+                    ordinals.append(offset + positions)
+                offset += len(batch)
+            if not batches:
+                return cls(source.read(columns=columns, use_threads=False))
+        result = cls(pa.Table.from_batches(batches))
+        result._ordinals = np.concatenate(ordinals)
+        return result
+
+    def _ordinal(self, i):
+        return int(i if self._ordinals is None else self._ordinals[i])
 
     def _sample(self, index):
         i = int(self.order[index])
         if not all(math.isfinite(self.data[k][i]) for k in self.FLOATS):
             return None
-        return {"physical_row_ordinal": i, **{k: column[i].item() for k, column in self.data.items()}}
+        return {"physical_row_ordinal": self._ordinal(i), **{k: column[i].item() for k, column in self.data.items()}}
 
     def bracket(self, actor, row):
         key = (actor << 32) | row["packet_id"]
@@ -168,7 +235,7 @@ class Movement:
                 or before["physical_row_ordinal"] >= after["physical_row_ordinal"]
                 or after["timestamp"] != before["timestamp"] + 1
                 or not before["time_ms"] <= row["time_ms"] <= after["time_ms"]
-                or after["time_ms"] - before["time_ms"] > 25):
+                or after["time_ms"] - before["time_ms"] > BRACKET_MS):
             return None
         return before, after
 

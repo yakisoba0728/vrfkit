@@ -129,7 +129,9 @@ def write(export, stage):
                 for i, _, row, item in records:
                     write_line(output, activity.effect(i, row, item, actors))
                     counts["causers"] += 1
-    activity.compare(Movement.read(export) if activity.steps else None)
+    points = ((row["event"]["recipient_net_guid"], row["time_ms"])
+              for rows in activity.steps.values() for row in rows)
+    activity.compare(Movement.read(export, queries=points) if activity.steps else None)
     for kind, records in reports.items():
         with (stage / (kind + ".ndjson")).open("w", encoding="utf-8", newline="\n") as output:
             for r in records:

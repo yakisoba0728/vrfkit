@@ -150,7 +150,9 @@ class Report:
         with _load(root, "casts") as source, _load(root, "placements") as placements:
             casts = CastLinks(source, placements, machines.releases)
         if machines.releases:
-            aim = Aim(machines, flights, casts, smoke_stream.Samples.read(export))
+            points = ((r["character_net_guid"], r["time_ms"] + delta)
+                      for r in machines.releases if r["character_net_guid"] for delta in (0, SHIFT))
+            aim = Aim(machines, flights, casts, smoke_stream.Samples.read(export, queries=points))
             for row in flights.launches(machines.releases):
                 release = dict(row, **casts.compare(row))
                 self._compare(release, aim.compare(release))
