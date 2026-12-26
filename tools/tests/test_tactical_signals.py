@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import unittest
 
-import support
+import support  # Puts tools/ on sys.path.
 import tactical_fixtures as f
 from combat_actors import Roster
 from movement_evidence import Actors
@@ -30,6 +30,7 @@ class SignalTests(unittest.TestCase):
         for name, kind, expected in (("NewRoundNumber", "int32", 4009389030),
                                      ("PlayerScoreComponent", "UPlayerScoreComponent*", 2775027286),
                                      ("Score", "int32", 2734335126),
+                                     ("bUltimateActive", "bool", 451234599),
                                      ("CallingCharacter", "AShooterCharacter*", 2073560626),
                                      ("KillerCharacter", "AShooterCharacter*", 2200017198),
                                      ("KilledCharacter", "AShooterCharacter*", 2683740638),

@@ -16,12 +16,14 @@ from atomic_io import report_tool, sha256_file
 import extract_engagements as engagements
 from match_context import INPUTS, Match
 from tactical_rounds import SIDES
+from tactical_signals import ACTIVE
+import tactical_ultimates as ultimates
 
 METRICS = ("live_enemy_kills", "live_deaths", "opening_kills", "opening_deaths", "opening_team_wins",
            "first_contacts", "first_contacts_received", "first_damager_openings", "opening_trades",
            "traded_opening_deaths", "trades", "traded_deaths", "confirmed_assists", "blind_assists",
            "smoke_assists", "post_plant_kills", "wall_penetration_kills", "last_player_windows",
-           "clutch_awards", "penalized_rounds")
+           "clutch_awards", "penalized_rounds", *ultimates.METRICS)
 SCORES = {"AggregateKills": "kills", "AggregateDeaths": "deaths", "AggregateAssists": "assists"}
 DIAGNOSTICS = ("players", "player_rounds", "unknown_player_team", "players_without_score",
                "unknown_kill_counter", "unknown_death_counter", "unknown_assist_counter",
@@ -51,6 +53,7 @@ ROUND_FIELDS = {
     "opening_team": pa.string(), "opening_team_won": pa.bool_(), "live_enemy_kills": pa.int64(),
     "live_deaths": pa.int64(), "trades": pa.int64(), "last_player_gap": pa.string(),
     "ceremony": pa.string(), "unlinked_live_death": pa.bool_(),
+    **dict.fromkeys(ultimates.ROUND_METRICS, pa.int64()),
 }
 ROUNDS = pa.schema([*ROUND_FIELDS.items(), ("clutch_player", pa.uint32()), ("transition_type", pa.int32()),
                     ("teams_on_match_point", pa.list_(pa.int32())), ("penalized_players", pa.list_(pa.uint32()))])
@@ -210,6 +213,10 @@ def summarize(data):
         diagnostics["unknown_round_winner"] += row["winning_team"] not in SIDES
         diagnostics["unknown_attacking_team"] += row["attacker_team"] not in SIDES
         by_round[row["round_number"]] = _player_rounds(item, row, states, diagnostics)
+    for signal in data.rows["signals"]:
+        if signal["name"] == ACTIVE:
+            for key in ultimates.metrics(signal):
+                by_round[signal["round_number"]][signal["actor_net_guid"]][key] += 1
     for contact in data.rows["contacts"]:
         n = contact["round_number"]
         if n is not None:

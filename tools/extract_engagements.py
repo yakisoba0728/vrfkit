@@ -17,12 +17,13 @@ from engagement_evidence import COUNTS as DAMAGE_COUNTS, Evidence
 from extract_rounds import SPIKE_COLUMNS
 from match_context import INPUTS, Match
 import tactical_rounds as tactics
-from tactical_signals import ALARM, END, KILL, PHASE
+from tactical_signals import ACTIVE, ALARM, END, KILL, PHASE
+import tactical_ultimates as ultimates
 
-OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "rejections")
+OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "ultimate_events", "rejections")
 GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
         "life_sequence", "unlinked_death", "no_live_damage")
-COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
+COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
           "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "played_surrenders",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
           "opening_kills", "tied_opening_kills", "comparable_openings", "first_pair_openings",
@@ -144,6 +145,8 @@ class Analysis:
         def number(time):
             return bisect_right(boundaries, time) - 1
 
+        self.ultimates = ultimates.Ultimates(match, number, self.counts)
+        self.rows["ultimate_events"] = self.ultimates.events
         self.by_round = defaultdict(list)
         self.phases = defaultdict(list)
         self.chosen = defaultdict(list)
@@ -179,7 +182,9 @@ class Analysis:
                     self.phases[signal["value"], t].append(signal)
                 if name == "ChosenCeremonyForRound" and signal["value"]:
                     self.chosen[number(t)].append(signal)
-                if name in (KILL, ALARM):
+                if name == ACTIVE:
+                    signal = self.ultimates.flags[i]
+                elif name in (KILL, ALARM):
                     signal = dict(signal, damage_row_ordinal=evidence.links[name].get(i))
                 self.rows["signals"].append(signal)
         self.rows["signals"].sort(key=itemgetter("first_row_ordinal"))
@@ -224,7 +229,8 @@ class Analysis:
                           and r["time_ms"] == item["reset_ms"]])
         counts["unlinked_transitions"] -= before is not None
         events = {column: match.objectives.get((name, item[column])) for name, column in SPIKE_COLUMNS.items()}
-        return {**item, **openings, **pressure, "start_event_ordinal": match.starts[n]["event_row_ordinal"],
+        return {**item, **openings, **pressure, **self.ultimates.rounds[n],
+                "start_event_ordinal": match.starts[n]["event_row_ordinal"],
                 "objective_event_ordinals": events, "post_plant_outcome": _objective(item, counts),
                 "transition_to_round": before, "penalty_updates": match.penalties[n],
                 "buy_end_row_ordinal": phase["first_row_ordinal"] if phase else None,
@@ -238,8 +244,9 @@ def write(stage, data, script):
     match = data.match
     write_streams(stage, **data.rows)
     return {"schema_version": 1, "replay_build": match.roster.build, "trade_window_ms": tactics.TRADE_MS,
-            "counts": data.counts, "rejection_reasons": match.reasons, "source_counts": match.counts,
-            "participant_counts": match.participant_counts, **report_hashes(stage, source_files(script))}
+            "ultimate_window_ms": ultimates.WINDOW_MS, "counts": data.counts, "rejection_reasons": match.reasons,
+            "source_counts": match.counts, "participant_counts": match.participant_counts,
+            **report_hashes(stage, source_files(script))}
 
 
 def extract(export, out):

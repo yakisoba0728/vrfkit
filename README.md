@@ -235,8 +235,9 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   position, planter, defuser) and `extract_damage_events.py` (weapon source,
   damage type, kill credit).
 - **Tactical analysis on main**. [Run `match_report.py`](docs/USAGE.md#tactical-engagements-and-match-reports)
-  for played rounds, player and team totals, opening kills, trades, assists
-  and retakes. It includes the `extract_engagements.py` evidence files.
+  for played rounds, player and team totals, opening kills, trades, assists,
+  retakes and [ultimate activity](docs/DATA.md#ultimate-activity).
+  It includes the `extract_engagements.py` evidence files.
   `extract_round_participants.py` checks penalty lists and
   [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
   compares character and inventory counters against reset calls.

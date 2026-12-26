@@ -34,7 +34,7 @@ GROUPS = {
                    2: ("TeamsOnMatchPoint", 3749552011), 3: ("TeamsOnMatchPoint", 3383395063)},
     SCRIPT + PHASE: {0: ("NewPhase", 3954716686)},
     SCORE: {2: ("Score", 2734335126)},
-    PS: {37: ("PlayerScoreComponent", 2775027286)},
+    PS: {37: ("PlayerScoreComponent", 2775027286), 200: ("bUltimateActive", 451234599)},
     CLUTCH: {14: ("bShouldDisplayCeremony", 2636440541), 15: ("ClutchPlayer", 829915424)},
 }
 CLASSES = {2: GAME, 20: PC, 30: PS, 80: PC, 90: PS, 110: FORM, 180: CLUTCH}
@@ -96,6 +96,11 @@ def score(n):
 
 def component():
     return row("PlayerScoreComponent", 2775027286, packed(32), h=37, group=PS, who=30, value_i64=32)
+
+
+def active(value=True):
+    return row("bUltimateActive", 451234599, bytes([value]), h=200, group=PS, who=30,
+               width=1, value_bool=value)
 
 
 def clutch(player=30):

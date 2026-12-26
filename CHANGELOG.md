@@ -178,6 +178,8 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   at plant. `match_report.py` includes those files and writes JSON and
   three Parquet tables for match, team, round and player review. Compare
   opening trades and outnumbered retakes using the reported denominators.
+  Both tools compare `characterUltimateUsed` events with `bUltimateActive`
+  writes and distinguish an initial true flag from an observed rise.
 - Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
   with independent round event and optional checkpoint comparisons.
 - Add `extract_respawn_counts.py` to compare checkpoint character and

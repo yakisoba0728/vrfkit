@@ -684,7 +684,7 @@ corpus) out of its purchase evidence.
 Across all 1,073 exports on 29 builds, the payload reader checked
 216,973 event chunks against their group, tag, enum, word count and
 clock. Every row agreed. The totals were 147,945 character deaths,
-31,016 ultimate uses, 19,998 round starts, 1,243 team switches,
+31,016 ultimate events, 19,998 round starts, 1,243 team switches,
 12,146 plants, 3,490 defuses and 1,135 explosions. A character-death
 event alone does not establish a player kill. The
 [event layout](USAGE.md#eventsparquet) and a matched fatal player-body
@@ -1357,6 +1357,36 @@ streams. The two commands share the following definitions.
   from that actor, together in one packet at the choice time. Of 1,313
   choices, 1,214 have that evidence. Among the rest, 84 lack the flag in
   the tick and 15 lack both writes. Neither case borrows a prior winner.
+
+#### Ultimate activity
+
+The 1,073 exports contain 31,016 `characterUltimateUsed` events. Each
+`ultimate_events.ndjson` row preserves the event ordinal, time and
+`word0`. The event count in `extract_rounds.py` (`ultimates_used`)
+and the player flag in `extract_player_profiles.py` (`activations`)
+measure different populations. The latter counts runs of true values in
+the readable `bUltimateActive` writes, including an initial true.
+
+The tactical readers checked 40,940 one-bit writes on PlayerState actors
+in 1,058 exports. The `bool` checksum is `451234599`. The observed handles
+are 212 on 11.06 through 11.10, 197 on 11.11 through 12.05, and 200 on
+the remaining builds with writes. None occurred in the 12.10, 12.11 or
+13.00 samples. Of 20,629 true runs, 9,323 begin a PlayerState history
+and 11,306 follow a false write. The report retains the previous value
+and row even across a round boundary.
+
+For a live run start, compare the body at the write with the event's
+`word0`. The body requires reciprocal earlier `SpawnedCharacter` and
+`PlayerState` links. Both clocks must fall in the same live round and
+differ by at most 100 ms, including either endpoint. This is a matching
+window for review. It gives no cast duration or official use count.
+Keep all candidate ordinals. A link requires one candidate in both
+directions. A missing body, no event or a tie leaves the link null.
+`live_ultimate_true_runs` counts observed starts, `live_ultimate_rises`
+the subset with a previous false, and `live_ultimate_matches` the subset
+with unique event links. The two subsets can overlap.
+
+#### Additional round and combat evidence
 
 Across 1,073 exports and 29 builds, 147,945 `SoundTheAlarm` calls identified
 a calling character. The 119,381 transmitted arrays contained 134,847

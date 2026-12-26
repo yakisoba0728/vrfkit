@@ -22,11 +22,12 @@ import team_state
 from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
 COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "switch_events", "ultimate_events",
-          "team_writes", "life_calls",
+          "team_writes", "life_calls", "ultimate_writes",
           "participant_updates", "phases", "end_round_calls", "match_point_lists", "notification_calls",
           "controlled_notifications", "alarm_calls", "sighting_lists", "sightings", "score_bindings",
           "score_writes", "ceremony_writes", "clutch_player_writes", "clutch_flags", "rejected")
 OBSERVATIONS = {
+    wire.ACTIVE: "ultimate_writes",
     wire.PHASE: "phases", wire.END: "end_round_calls", wire.KILL: "notification_calls",
     wire.ALARM: "alarm_calls", "Score": "score_writes", "PlayerScoreComponent": "score_bindings",
     "ChosenCeremonyForRound": "ceremony_writes", "ClutchPlayer": "clutch_player_writes",
