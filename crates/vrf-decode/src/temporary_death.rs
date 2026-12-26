@@ -21,19 +21,8 @@ pub enum Route {
     Point,
 }
 
-/// One changed section, in wire order. Look up its name in the registry.
-/// The first two entries can swap places when there are three.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Change {
-    /// `ChangedComponent` references a section, not the victim.
-    pub component_net_guid: u32,
-    /// `LifeResult` can be 100 after a negative delta.
-    pub life_result: f32,
-    /// `DeltaLife` is the signed value in the array.
-    pub delta_life: f32,
-    /// `bAliveAfterChange`, required to be true on these routes.
-    pub alive_after_change: bool,
-}
+/// A section in a temporary-death broadcast. The victim remains flagged alive.
+pub use crate::life_changes::Change;
 
 /// Reject the entire window on failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -69,11 +58,6 @@ fn layout(build: &str, route: Route) -> Result<(u8, bool), Error> {
     }
 }
 
-// Every header, including the width of a packed reference, has one group.
-fn expect(r: &mut BitReader<'_>, expected: u8) -> Result<(), Error> {
-    wire::expect_small(r, expected, Error::Layout)
-}
-
 fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
     let width = match r.read_u8()? {
         32 => 16,
@@ -85,16 +69,6 @@ fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
         return Err(Error::Value);
     }
     Ok(guid)
-}
-
-fn number(r: &mut BitReader<'_>, handle: u8) -> Result<f32, Error> {
-    expect(r, handle + 1)?;
-    expect(r, 32)?;
-    let value = r.read_f32()?;
-    if !value.is_finite() {
-        return Err(Error::Value);
-    }
-    Ok(value)
 }
 
 /// Read one *present* temporary-death array. Supply the full replay branch
@@ -111,14 +85,19 @@ pub fn decode(raw: &[u8], bit_count: u32, build: &str, route: Route) -> Result<V
         Error::Layout,
         Error::Window,
         |r, changes, last| {
-            expect(r, parent + 2)?;
-            let component_net_guid = reference(r)?;
-            let life_result = number(r, parent + 2)?;
-            let delta_life = number(r, parent + 3)?;
-            expect(r, parent + 5)?;
-            expect(r, 1)?;
-            let alive_after_change = r.read_bit()?;
-            expect(r, 0)?;
+            let change = crate::life_changes::read_change(
+                r,
+                parent,
+                reference,
+                Error::Layout,
+                Error::Value,
+            )?;
+            let Change {
+                component_net_guid,
+                life_result,
+                delta_life,
+                alive_after_change,
+            } = change;
             if life_result < 0.
                 || delta_life > 0.
                 || !alive_after_change
@@ -129,12 +108,7 @@ pub fn decode(raw: &[u8], bit_count: u32, build: &str, route: Route) -> Result<V
             {
                 return Err(Error::Value);
             }
-            Ok(Change {
-                component_net_guid,
-                life_result,
-                delta_life,
-                alive_after_change,
-            })
+            Ok(change)
         },
     )
 }

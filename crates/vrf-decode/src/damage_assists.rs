@@ -60,7 +60,7 @@ pub enum Error {
     Value,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fields {
     Player,
     Instance,
@@ -68,30 +68,76 @@ enum Fields {
     Tagged,
 }
 
-fn layout(branch: &str, route: Route) -> Result<(u8, Fields), Error> {
-    let version = branch
-        .strip_prefix("++Ares-Core+release-")
-        .ok_or(Error::Scope)?;
-    if route == Route::Base && matches!(version, "11.09" | "12.05" | "13.08" | "13.09") {
-        return Err(Error::Scope);
+/// The assist list's position and member layout on a measured branch.
+/// Both notification functions have a reserved slot even on branches
+/// where one has never transmitted a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    point_handle: u8,
+    fields: Fields,
+    base: bool,
+}
+
+impl Layout {
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        let version = wire::measured_version(branch)?;
+        let (point_handle, fields) = match version {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" => {
+                (33, Fields::Player)
+            }
+            "12.01" | "12.02" | "12.03" => (33, Fields::Instance),
+            "12.04" | "12.05" | "12.06" | "12.07" => (33, Fields::Class),
+            "12.08" | "12.09" => (33, Fields::Tagged),
+            "13.01" | "13.02" | "13.04" | "13.05" | "13.06" | "13.08" | "13.09" => {
+                (34, Fields::Tagged)
+            }
+            "13.10" | "13.11" | "china-13.11" => (35, Fields::Tagged),
+            _ => return None,
+        };
+        Some(Self {
+            point_handle,
+            fields,
+            base: !matches!(version, "11.09" | "12.05" | "13.08" | "13.09"),
+        })
     }
-    let (point_handle, fields) = match version {
-        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" => (33, Fields::Player),
-        "12.01" | "12.02" | "12.03" => (33, Fields::Instance),
-        "12.04" | "12.05" | "12.06" | "12.07" => (33, Fields::Class),
-        "12.08" | "12.09" => (33, Fields::Tagged),
-        "13.01" | "13.02" | "13.04" | "13.05" | "13.06" | "13.08" | "13.09" => (34, Fields::Tagged),
-        "13.10" | "13.11" | "china-13.11" => (35, Fields::Tagged),
-        _ => return Err(Error::Scope),
-    };
-    Ok((
-        if route == Route::Base {
-            point_handle - 8
-        } else {
-            point_handle
-        },
-        fields,
-    ))
+
+    /// Zero-based slot of the array in this function's parameter group.
+    #[must_use]
+    pub const fn parent(self, route: Route) -> u8 {
+        match route {
+            Route::Base => self.point_handle - 8,
+            Route::Point => self.point_handle,
+        }
+    }
+
+    /// Number of declared member slots following the array. The two
+    /// three-member forms have different equippable reference roles.
+    #[must_use]
+    pub const fn member_count(self) -> u8 {
+        match self.fields {
+            Fields::Player => 2,
+            Fields::Instance | Fields::Class => 3,
+            Fields::Tagged => 4,
+        }
+    }
+
+    /// Decode one original parameter. An unobserved build and function
+    /// combination is refused even when the array's shape would fit.
+    pub fn decode(self, raw: &[u8], bit_count: u32, route: Route) -> Result<Vec<Assist>, Error> {
+        if route == Route::Base && !self.base {
+            return Err(Error::Scope);
+        }
+        let parent = self.parent(route);
+        wire::small_array(
+            raw,
+            bit_count,
+            1..=4,
+            Error::Layout,
+            Error::Window,
+            |r, seen, _| read_assist(r, parent, self.fields, seen),
+        )
+    }
 }
 
 // Every count, index, handle, width and terminator here occupies exactly
@@ -173,13 +219,7 @@ pub fn decode(
     branch: &str,
     route: Route,
 ) -> Result<Vec<Assist>, Error> {
-    let (parent, fields) = layout(branch, route)?;
-    wire::small_array(
-        raw,
-        bit_count,
-        1..=4,
-        Error::Layout,
-        Error::Window,
-        |r, seen, _| read_assist(r, parent, fields, seen),
-    )
+    Layout::for_branch(branch)
+        .ok_or(Error::Scope)?
+        .decode(raw, bit_count, route)
 }

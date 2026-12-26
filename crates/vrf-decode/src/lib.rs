@@ -83,6 +83,7 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+pub mod life_changes;
 pub mod melee;
 pub mod notifications;
 

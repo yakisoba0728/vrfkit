@@ -13,6 +13,35 @@ pub mod replay;
 mod test_dir;
 pub use test_dir::TestDir;
 
+/// One complete section entry in a life-change array. Both the parent
+/// handle and item index are zero based. The caller frames the array.
+pub fn life_change(
+    w: &mut BitWriter,
+    h: u32,
+    index: u32,
+    component: u32,
+    life: f32,
+    delta: f32,
+    alive: bool,
+) {
+    let mut guid = BitWriter::new();
+    guid.int_packed(component);
+    w.int_packed(index + 1)
+        .int_packed(h + 2)
+        .int_packed(guid.len() as u32)
+        .extend_bits(&guid)
+        .int_packed(h + 3)
+        .int_packed(32)
+        .f32(life)
+        .int_packed(h + 4)
+        .int_packed(32)
+        .f32(delta)
+        .int_packed(h + 5)
+        .int_packed(1)
+        .bit(alive)
+        .int_packed(0);
+}
+
 /// A bit string under construction, least significant bit first: the order
 /// `BitReader` reads. The encoders are [`BitWrite`] methods.
 pub type BitWriter = Vec<bool>;
