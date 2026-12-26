@@ -19,11 +19,10 @@ from domain_report import Report, source_files
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
 from extract_section_observations import CP_FIELDS, FIELDS
-from movement_evidence import Actors, checkpoint_registries
+from movement_evidence import Actors, snapshot_evidence
 from recovered_rpcs import Schema
-from replication_schema import read_declarations
 import rpc_signatures as sig
-from wire_bits import (WireError, iter_selected, load_net_guids, remember_checkpoint, require_text_columns,
+from wire_bits import (WireError, iter_selected, load_net_guids, require_text_columns,
                        same_coordinates, text_mask)
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")
@@ -76,11 +75,7 @@ def _source(export, checkpoint):
 
 
 def _readers(export, manifest, snapshots):
-    labels = {}
-    if not all(remember_checkpoint(labels, row) for _, row in snapshots):
-        raise ValueError("invalid armor checkpoint")
-    guids, actors = checkpoint_registries(export, labels, labels=labels)
-    declared = read_declarations(export, manifest, wire.PATHS | sections.PATHS, labels=labels)
+    declared, guids, actors = snapshot_evidence(export, manifest, wire.PATHS | sections.PATHS, snapshots)
     guids[None] = load_net_guids(export, "path", "outer_net_guid")
     actors[None] = Actors.read(export)
     main_slots = defaultdict(set)

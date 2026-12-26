@@ -19,7 +19,7 @@ from extract_section_observations import CP_FIELDS, FIELDS
 from inventory_slots import reference
 from movement_evidence import Actors, checkpoint_registries
 from player_identity import manifest_subjects
-from replication_schema import main_declarations, read_declarations
+from replication_schema import main_declarations, read_declarations, snapshot_index
 from team_state import GAME
 from wire_bits import (InputError, WireError, check_typed_column, iter_selected, parse_array,
                        require_field_clock, require_u32_keys, text_mask)
@@ -191,9 +191,11 @@ def write(export, stage, saved):
     manifest = load_manifest(export)
     build, starts = manifest["replay_build"], Rounds(event_rows(export)).starts
     actors = {None: Actors.read(export)}
+    labels = {}
     if saved:
-        declared = {i: scope.members for i, scope in read_declarations(export, manifest, GAME).items()}
-        _, snapshots = checkpoint_registries(export, set(declared) - {None})
+        scopes = read_declarations(export, manifest, GAME, labels=labels)
+        declared = {i: scope.members for i, scope in scopes.items()}
+        _, snapshots = checkpoint_registries(export, set(declared) - {None}, labels=labels)
         actors.update(snapshots)
     else:
         declared = {None: main_declarations(manifest, paths=GAME)}
@@ -206,6 +208,8 @@ def write(export, stage, saved):
                                  probe_columns=probe, require_columns=True)
             with closing(rows):
                 for i, row in rows:
+                    if snapshot:
+                        snapshot_index(row, labels)
                     write_line(files["updates"], data.observe(i, row, snapshot=snapshot))
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
             "counts": data.finish(), "rejection_reasons": data.reasons,

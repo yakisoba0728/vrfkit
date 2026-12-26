@@ -19,9 +19,9 @@ from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_l
 from domain_report import CHECKPOINTS, Report, source_files
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
-from movement_evidence import Actors, checkpoint_registries
-from replication_schema import main_declarations, read_declarations
-from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask
+from movement_evidence import Actors, snapshot_evidence
+from replication_schema import main_declarations
+from wire_bits import checkpoint_coordinate, iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 OUTPUTS = ("registrations", "snapshots", "allocations", "ticks")
@@ -59,10 +59,10 @@ def _saved(export, manifest):
     # checkpoint ID does not merge two checkpoint indices.
     refs = read_parquet(export / "checkpoint_net_guids.parquet", columns=["checkpoint_index"],
                         filters=[("path", "in", sorted(TARGET_NAMES))])
-    scopes = set(by_index) | set(refs["checkpoint_index"].to_pylist())
-    declared = read_declarations(export, manifest, COMPONENTS)
-    registries, actors = checkpoint_registries(export, scopes)
-    for i in sorted(scopes):
+    rows = (pair for groups in by_index.values() for group in groups for pair in group)
+    indices = checkpoint_coordinate(refs, "checkpoint_index").to_pylist()
+    declared, registries, actors = snapshot_evidence(export, manifest, COMPONENTS, rows, extra_indices=indices)
+    for i in sorted(registries):
         schema = declared[i].members if i in declared else {}
         decoder = Decoder(manifest["replay_build"], schema, registries[i], actors[i], i)
         yield from records(decoder, by_index[i])

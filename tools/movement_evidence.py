@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 
 from domain_lifetimes import Dormancy
 from export_scan import is_u32
+from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
                        read_parquet, require_checkpoint_keys, require_projection, require_u32_keys,
                        rows_at, selected_batches, uint32_column)
@@ -133,6 +134,20 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     for ordinal, row in selected("actors", cols):
         actors[row["checkpoint_index"]].add(ordinal, row)
     return guids, actors
+
+
+def snapshot_evidence(export, manifest, paths, rows, *, labels=None, extra_indices=(), include_static=False):
+    """Join selected field rows to their own declarations, NetGUIDs and actor openings.
+
+    Track labels across every table accessed by this reader. Keep the set of
+    registries to read independent of any additional scopes in declarations.
+    """
+    labels = {} if labels is None else labels
+    indices = {snapshot_index(row, labels) for _, row in rows}
+    indices.update(extra_indices)
+    declared = read_declarations(export, manifest, paths, labels=labels)
+    guids, actors = checkpoint_registries(export, indices, labels=labels, include_static=include_static)
+    return declared, guids, actors
 
 
 def _stable_order(keys):

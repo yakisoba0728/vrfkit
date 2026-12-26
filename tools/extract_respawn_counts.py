@@ -24,8 +24,7 @@ from life_calls import RESET
 from life_history import FIRST, TIME, Index
 import life_snapshots
 from life_stream import Stream
-from movement_evidence import checkpoint_registries
-from replication_schema import read_declarations
+from movement_evidence import snapshot_evidence
 from resource_respawns import BodySignals, DIRECT
 from wire_bits import (PendingRows, WireError, check_typed_column, iter_selected,
                        require_field_clock, require_u32_keys, text_mask)
@@ -134,7 +133,8 @@ def _compare(item, roster, index, inventory, counts):
 
 def _snapshots(export, manifest, roster, index, report):
     inventory = defaultdict(list)
-    for row in life_snapshots.read(export, manifest, roster, index):
+    labels = {}
+    for row in life_snapshots.read(export, manifest, roster, index, labels=labels):
         i = row["physical_row_ordinal"]
         if row["status"] != "decoded":
             _reject(report, "checkpoint_inventory", i, row["status"])
@@ -153,8 +153,7 @@ def _snapshots(export, manifest, roster, index, report):
         require_u32_keys(i, row, "checkpoint_fields", "checkpoint_index", "actor_net_guid", "channel_index",
                          "handle", "compatible_checksum")
         keys[row["checkpoint_index"], row["actor_net_guid"]] += 1
-    declarations = read_declarations(export, manifest, DIRECT)
-    _, actors = checkpoint_registries(export, {scope for scope, _ in keys})
+    declarations, _, actors = snapshot_evidence(export, manifest, DIRECT, selected, labels=labels)
     seen = set()
     counts = report.counts
     for i, row in selected:

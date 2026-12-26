@@ -10,9 +10,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import repeat
 
+import pyarrow.parquet as pq
+
 from export_scan import declaration_groups, declaration_members
-from wire_bits import (checkpoint_groups, column_rows, column_values, read_parquet,
-                       InputError, require_text_columns, uint32_column)
+from wire_bits import (InputError, checkpoint_groups, checkpoint_labels, column_rows, column_values,
+                       read_parquet, remember_checkpoint, require_projection, require_text_columns,
+                       uint32_column)
 
 
 @dataclass
@@ -73,15 +76,34 @@ def read_declarations(export, manifest, paths, *, labels=None):
     return {scope: declarations for scope, declarations in scopes.items() if scope not in conflicts}
 
 
-def registries(export, checkpoint):
+def snapshot_index(row, labels):
+    """Return a checked field key, sharing labels with declarations and registries."""
+    if not remember_checkpoint(labels, row):
+        raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
+    return row["checkpoint_index"]
+
+
+def population_table(export, name, columns, checkpoint, labels):
+    """Read a registry table with an optional snapshot ID in reduced exports."""
+    if not checkpoint:
+        return read_parquet(export / f"{name}.parquet", columns=list(columns))
+    keys = ["checkpoint_index", *columns]
+    with pq.ParquetFile(export / f"checkpoint_{name}.parquet", pre_buffer=False) as source:
+        require_projection(source, keys)
+        table = source.read(columns=[*keys, "checkpoint_id"], use_threads=False)
+    checkpoint_labels(table, labels)
+    return table.select(keys)
+
+
+def registries(export, checkpoint, *, labels=None):
     """Final NetGUID paths and unique open classes per stream or snapshot.
     A missing or ambiguous class never manufactures an actor association."""
     prefix = "checkpoint_" if checkpoint else ""
-    keys = ["checkpoint_index"] if checkpoint else []
+    labels = {} if labels is None else labels
 
     def rows(name, *columns):
-        table = read_parquet(export / f"{prefix}{name}.parquet", columns=[*keys, *columns])
-        for column in (*keys, *columns):
+        table = population_table(export, name, columns, checkpoint, labels)
+        for column in columns:
             if column in ("path", "class_path", "event"):
                 require_text_columns(table.schema, column)
             elif uint32_column(table[column], column, prefix + name).null_count and column != "outer_net_guid":

@@ -24,7 +24,7 @@ import force_modules as force
 from force_motion import ForceMotion
 from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
-from replication_schema import main_declarations, read_declarations
+from replication_schema import main_declarations, read_declarations, snapshot_index
 from rope_evidence import Evidence
 from wire_bits import WireError, character_deaths, iter_selected, load_net_guids, text_mask
 
@@ -49,14 +49,15 @@ def _source(export, stream):
     return iter_selected(export / (stream + ".parquet"), columns, mask, probe_columns=["group_path"])
 
 
-def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons):
+def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons, labels):
     for stream in ("fields", "checkpoint_fields"):
         source = _source(export, stream)
         with closing(source):
             checkpoint = stream == "checkpoint_fields"
             if checkpoint:
                 source = list(source)
-                guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
+                scopes = {snapshot_index(row, labels) for _, row in source}
+                guids, actors = checkpoint_registries(export, scopes, labels=labels)
             for rows in force.grouped(source):
                 index, first = rows[0]
                 scope = first.get("checkpoint_index")
@@ -113,7 +114,8 @@ def write(export, stage):
     build = manifest["replay_build"]
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history, evidence = History(), Evidence()
-    declared = read_declarations(export, manifest, force.PATHS)
+    labels = {}
+    declared = read_declarations(export, manifest, force.PATHS, labels=labels)
     guids = load_net_guids(export, "path", "outer_net_guid")
     actors = Actors.read(export)
     main = main_declarations(manifest)
@@ -123,7 +125,7 @@ def write(export, stage):
 
     with output("observations") as file:
         _read(export, build, declared, {None: guids}, {None: actors}, history, ForceMotion.read(export),
-              file, counts, reasons)
+              file, counts, reasons, labels)
     with output("damage") as file:
         matches = damage.read(export, history.points.values(), build, main, guids, actors, file, counts, reasons)
     with output("handles") as file:

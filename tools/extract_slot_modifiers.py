@@ -17,7 +17,7 @@ from domain_report import source_files
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
-from replication_schema import read_declarations
+from replication_schema import read_declarations, snapshot_index
 from wire_bits import Bits, WireError, field_pairs, iter_selected, raw_hex, require_u32_keys
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
@@ -133,10 +133,13 @@ def _packet(rows, stream, build, declarations):
 _mask = field_pairs(MODIFIER_FIELDS | {(INVENTORY, "ItemSlots")})
 
 
-def observations(export, stream, build, declarations):
+def observations(export, stream, build, declarations, *, labels=None):
+    labels = {} if labels is None else labels
+
     def packet(pair):
         row = pair[1]
-        return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
+        scope = snapshot_index(row, labels) if stream == "checkpoint_fields" else None
+        return scope, row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
@@ -148,14 +151,15 @@ def observations(export, stream, build, declarations):
 def write(export, stage):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    declared = read_declarations(export, manifest, {INVENTORY, MODIFIER})
+    labels = {}
+    declared = read_declarations(export, manifest, {INVENTORY, MODIFIER}, labels=labels)
     totals = {}
     reasons = Counter()
     out = stage / "modifiers.ndjson"
     with out.open("w", encoding="utf-8", newline="\n") as handle:
         for stream in ("fields", "checkpoint_fields"):
             counts = totals[stream] = Counter(dict.fromkeys(COUNTERS, 0))
-            for record in observations(export, stream, build, declared):
+            for record in observations(export, stream, build, declared, labels=labels):
                 counts["windows"] += 1
                 write_line(handle, record)
                 if record["elements"] is None:

@@ -16,7 +16,7 @@ from domain_report import source_files
 from export_scan import is_u32
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
-from replication_schema import read_declarations, registries
+from replication_schema import read_declarations, registries, snapshot_index
 from wire_bits import VALUE_COLUMNS, InputError, PendingTuples, WireError, field_pairs, iter_selected, raw_hex
 
 BARE = "AbilitiesAndBuffsComponent"
@@ -76,10 +76,10 @@ COUNTERS = (
 )
 
 
-def schemas(export, manifest):
+def schemas(export, manifest, *, labels=None):
     """Keep each checkpoint separate. The main manifest lacks slot counts,
     so use the common measured CNC count only if the snapshots agree."""
-    declared = read_declarations(export, manifest, {COMPONENT, CNC, ATTRIBUTES})
+    declared = read_declarations(export, manifest, {COMPONENT, CNC, ATTRIBUTES}, labels=labels)
     slots = {d.slots[CNC] for i, d in declared.items() if i is not None and CNC in d.slots}
     main_count = CNC_SLOTS if slots == {CNC_SLOTS} else None
     effects = {
@@ -285,7 +285,8 @@ def write(export, stage):
 def _write(export, stage, pending):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    declared, attributes = schemas(export, manifest)
+    labels = {}
+    declared, attributes = schemas(export, manifest, labels=labels)
     observed = defaultdict(set)
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     routes = {s: {r: Counter(dict.fromkeys(METRICS, 0)) for r in ROUTES.values()} for s in STREAMS}
@@ -294,13 +295,14 @@ def _write(export, stage, pending):
             (stage / "histories.ndjson").open("w", encoding="utf-8", newline="\n") as output:
         histories = Histories(counts, output)
         for stream in STREAMS:
-            guids, actors = registries(export, stream == "checkpoint_fields")
+            checkpoint = stream == "checkpoint_fields"
+            guids, actors = registries(export, checkpoint, labels=labels)
             selection = None if pending is None else pending.get(stream)
             rows = (selected_rows(export, stream) if selection is None
                     else selection.dict_rows(export / f"{stream}.parquet"))
             with closing(rows):
                 for ordinal, row in rows:
-                    i = row.get("checkpoint_index")
+                    i = snapshot_index(row, labels) if checkpoint else None
                     record = observation(row, ordinal, stream, build, declared.get(i), guids[i], actors[i])
                     write_line(windows, record)
                     _tally(counts, record)
