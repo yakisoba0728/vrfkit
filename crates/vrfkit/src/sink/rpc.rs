@@ -14,7 +14,7 @@ use vrf_decode::{
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, apply_overlay_resolved, decode_effect_blob_json,
     validate_effect_blob_reader,
 };
-use vrf_schema::NetGuidCache;
+use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 use vrf_export::FieldValue;
 
@@ -186,12 +186,6 @@ impl ParamRoute {
             || self.spotted_characters
     }
 
-    /// Whether the map-click identity matched, for the memo's tests.
-    #[cfg(test)]
-    pub(super) fn targeting_for_test(self) -> bool {
-        self.targeting
-    }
-
     pub(super) fn classify(
         function: &str,
         param_name: Option<&str>,
@@ -218,6 +212,78 @@ impl ParamRoute {
                 && param_name == Some("SpottedCharactersOnDeath")
                 && param_checksum == Some(3_592_556_648),
         }
+    }
+}
+
+/// What every parameter of one RPC call shares.
+struct RpcCall<'a> {
+    /// The handle the call's rows carry.
+    handle: u32,
+    function: &'a Arc<str>,
+    /// The declared parameter group, else the block's group: the path the field
+    /// names, the overlay and the error report key on.
+    group: Arc<str>,
+    /// Whether `group` is the parameter group, not the block's stand-in.
+    grouped: bool,
+}
+
+/// One step of the `FunctionParameters` grammar.
+enum ParamStep<'r> {
+    Param {
+        handle: u32,
+        bit_count: u32,
+        payload: BitReader<'r>,
+    },
+    /// The stream's end, the alignment bit or the zero handle, with the bits
+    /// left after that terminator.
+    End { suffix_bits: u64 },
+    /// An unreadable header, or a payload declared longer than what remains.
+    Truncated,
+}
+
+fn next_param<'r>(reader: &mut BitReader<'r>) -> ParamStep<'r> {
+    if reader.at_end() {
+        return ParamStep::End { suffix_bits: 0 };
+    }
+    if reader.bits_remaining() == 1 {
+        let _ = reader.read_bit();
+        return ParamStep::End { suffix_bits: 0 };
+    }
+    let Ok(header) = reader.read_packed_field_header() else {
+        return ParamStep::Truncated;
+    };
+    let Some((handle, bit_count)) = header else {
+        let suffix_bits = reader.bits_remaining();
+        return ParamStep::End { suffix_bits };
+    };
+    // Fails when more bits are declared than remain.
+    match reader.sub_reader(u64::from(bit_count)) {
+        Ok(payload) => ParamStep::Param {
+            handle,
+            bit_count,
+            payload,
+        },
+        Err(_) => ParamStep::Truncated,
+    }
+}
+
+/// One parameter's identity, from one schema walk.
+struct ResolvedParam {
+    info: ParamInfo,
+    /// The declared `compatible_checksum`, the overlay's last resort.
+    checksum: Option<u32>,
+    /// Whether the replay declares the name, rather than `_h{N}` standing in.
+    named: bool,
+}
+
+impl ResolvedParam {
+    /// The declared name, not the qualified text, keys the overlay: the
+    /// synthesized `{func}._h{N}` is no wire-declared name, and passed as one it
+    /// would trip `resolve_in_group`'s conflict guard against its own
+    /// placeholder, refusing the handle fallback that guard exists to allow.
+    fn name(&self, function: &str) -> Option<&str> {
+        self.named
+            .then(|| &self.info.qualified[function.len() + 1..])
     }
 }
 
@@ -252,24 +318,6 @@ impl ExportStats {
 }
 
 impl ExportSink<'_> {
-    /// Test adapter for [`Self::try_parse_rpc_params_retaining`]. Accept a
-    /// borrowed function name and report whether the walk produced a
-    /// parameter without requiring the test to handle the raw fallback.
-    #[cfg(test)]
-    pub(super) fn try_parse_rpc_params(
-        &mut self,
-        rpc_handle: u32,
-        reader: BitReader<'_>,
-        function_name: Option<&str>,
-    ) -> bool {
-        self.try_parse_rpc_params_retaining(
-            rpc_handle,
-            reader,
-            function_name.map(Arc::from).as_ref(),
-        )
-        .is_ok()
-    }
-
     /// Walk an RPC as a RepLayout parameter stream. Name parameters from the
     /// group [`Self::compute_rpc_param_group_path`] finds, using `{func}._h{N}`
     /// for parameters without a declared name.
@@ -305,7 +353,7 @@ impl ExportSink<'_> {
             return Err(whole_reader);
         };
 
-        let param_group_path = self.find_rpc_param_group_path(rpc_handle, func_name);
+        let param_group = self.find_rpc_param_group_path(rpc_handle, func_name);
         let mut rpc_reader = whole_reader.clone();
 
         if rpc_reader.read_bit().is_err() {
@@ -313,266 +361,47 @@ impl ExportSink<'_> {
         }
         self.stats.rpc_param_walks += 1;
 
+        let call = RpcCall {
+            handle: rpc_handle,
+            function: func_name,
+            grouped: param_group.is_some(),
+            group: param_group.unwrap_or_else(|| Arc::clone(&self.current_group_path)),
+        };
         let mut emitted_any = false;
-        // Set only on a malformed header or payload below, never on the
-        // normal exits (end of stream, alignment bit, zero-handle terminator).
+        // Set only on a malformed header or payload, never on the normal exits
+        // (end of stream, alignment bit, zero-handle terminator).
         let mut truncated = false;
         let mut unexplained_suffix = false;
-        let param_group_path_ref = param_group_path.as_deref();
 
         loop {
-            if rpc_reader.at_end() {
-                break;
-            }
-
-            if rpc_reader.bits_remaining() == 1 {
-                let _ = rpc_reader.read_bit();
-                break;
-            }
-
-            let Ok(header) = rpc_reader.read_packed_field_header() else {
-                truncated = true;
-                break;
-            };
-            let Some((param_handle, payload_bits)) = header else {
-                // "No more parameters": one trailing alignment bit is grammar,
-                // anything more is a suffix this walk cannot explain, counted
-                // (not rejected; see `ExportStats::rpc_suffix_bits_dropped`).
-                let leftover = rpc_reader.bits_remaining();
-                if leftover > 1 {
-                    self.stats.rpc_suffix_bits_dropped =
-                        self.stats.rpc_suffix_bits_dropped.saturating_add(leftover);
-                    unexplained_suffix = true;
+            match next_param(&mut rpc_reader) {
+                ParamStep::Param {
+                    handle,
+                    bit_count,
+                    payload,
+                } => {
+                    self.emit_rpc_param(&call, handle, bit_count, payload);
+                    emitted_any = true;
                 }
-                break;
-            };
-
-            // Fails when more bits are declared than remain.
-            let Ok(sub) = rpc_reader.sub_reader(u64::from(payload_bits)) else {
-                truncated = true;
-                break;
-            };
-
-            // One schema walk for the name and the overlay's last-resort checksum.
-            // "Function.Param", or "Function._h{N}" unnamed: a dot, because group
-            // paths already use ':' and downstream splits on the first '.'.
-            // `param_name`, not the qualified text, keys the overlay: the
-            // synthesized `{func}._h{N}` is no wire-declared name, and passed as
-            // one it would trip `resolve_in_group`'s conflict guard against its
-            // own placeholder, refusing the handle fallback that guard exists
-            // to allow.
-            let ChannelState {
-                field_names, names, ..
-            } = &mut *self.channel_state;
-            let grouped = param_group_path.is_some();
-            let entry_path = param_group_path
-                .as_ref()
-                .unwrap_or(&self.current_group_path);
-            let entry = field_names.group(self.cache, entry_path);
-            let param_export = grouped
-                .then(|| {
-                    entry
-                        .group_index()
-                        .and_then(|i| self.cache.groups().get(i))
-                        .and_then(|g| g.get_field(param_handle))
-                })
-                .flatten();
-            let param_name: Option<&str> = param_export.map(|f| f.name.as_str());
-            let param_checksum: Option<u32> = param_export.map(|f| f.compatible_checksum);
-            let ParamInfo {
-                qualified: full_field_name,
-                route,
-                overlay: resolution,
-            } = entry.param(
-                names,
-                param_handle,
-                func_name,
-                param_name,
-                param_checksum,
-                grouped,
-            );
-
-            // No child rows need these bits. A typed overlay takes priority
-            // over the effect pass, so keep that case on the full path.
-            let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            if !self.retain_rows
-                && !route.has_children()
-                && (route.effect.is_none() || !resolution.is_typed())
-            {
-                self.stats.check_plain_field(
-                    resolution,
-                    overlay_group,
-                    param_name,
-                    sub.clone(),
-                    payload_bits,
-                );
-                // copy_raw_bits supplies no payload for a zero-bit field.
-                if let Some(kind) = route.effect.filter(|_| payload_bits != 0) {
-                    self.stats.record_effect(
-                        self.channel_state.effects.validate(kind, sub),
-                        overlay_group,
-                        &full_field_name,
-                        payload_bits,
-                    );
+                ParamStep::End { suffix_bits } => {
+                    // "No more parameters": one trailing alignment bit is
+                    // grammar, anything more is a suffix this walk cannot
+                    // explain, counted (not rejected; see
+                    // `ExportStats::rpc_suffix_bits_dropped`).
+                    if suffix_bits > 1 {
+                        self.stats.rpc_suffix_bits_dropped = self
+                            .stats
+                            .rpc_suffix_bits_dropped
+                            .saturating_add(suffix_bits);
+                        unexplained_suffix = true;
+                    }
+                    break;
                 }
-                emitted_any = true;
-                continue;
-            }
-            let raw_bits = copy_raw_bits(sub, payload_bits);
-            let (value_i64, value_f64, value_bool, mut value_str) = apply_overlay_resolved(
-                resolution,
-                overlay_group,
-                param_name,
-                raw_bits.as_deref(),
-                payload_bits,
-                &mut self.stats.overlay,
-            )
-            .map(|result| result.into_columns())
-            .unwrap_or_default();
-
-            // Additive pass: an EffectContainer array the overlay left untyped
-            // becomes a JSON `value_str`, `raw_bits` kept. A declared type that
-            // decoded outranks this name-driven decode. The match is on the
-            // parameter name: a `_h{N}` handle does not identify the element type.
-            if value_i64.is_none()
-                && value_f64.is_none()
-                && value_bool.is_none()
-                && value_str.is_none()
-            {
-                if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
-                    // `payload_bits`, not `raw.len() * 8`: the padding is not data.
-                    value_str = self.stats.record_effect(
-                        self.channel_state.effects.decode(kind, raw, payload_bits),
-                        overlay_group,
-                        &full_field_name,
-                        payload_bits,
-                    );
+                ParamStep::Truncated => {
+                    truncated = true;
+                    break;
                 }
             }
-
-            let targeting_world_location_array = route.targeting
-                && param_group_path_ref
-                    .and_then(|path| self.cache.get_group_by_path(path))
-                    .and_then(|group| group.get_field(1))
-                    .is_some_and(|field| {
-                        field.name == "WorldLocation" && field.compatible_checksum == 3965480401
-                    });
-            let projectile_path_array = route.projectile_path
-                && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
-                && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
-
-            // The alarm array's two members must be declared as measured: the
-            // character reference (handle 1) and its position (handle 2). The
-            // function is declared on BombGameState and inherited by Swiftplay's
-            // game state under the same parameter group.
-            let spotted_characters_array = route.spotted_characters
-                && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
-                && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
-                    || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
-                && param_group_path_ref
-                    .and_then(|path| self.cache.get_group_by_path(path))
-                    .is_some_and(|group| {
-                        let declared = |handle, prefix: &str, checksum| {
-                            group.get_field(handle).is_some_and(|field| {
-                                field.name.starts_with(prefix)
-                                    && field.compatible_checksum == checksum
-                            })
-                        };
-                        declared(1, "SpottedCharacter_", 2_283_422_916)
-                            && declared(2, "CharacterPosition_", 18_986_202)
-                    });
-
-            // Additive pass: the life-change arrays, outside the value gate on
-            // purpose. That gate ranks decodes of the same bits; this pass only
-            // adds rows, so typing the parent one day must not stop the children.
-            if let (Some(schema), Some(raw)) = (
-                route
-                    .life_change
-                    .and_then(|kind| kind.schema(self.release_1310_layouts())),
-                raw_bits.as_deref(),
-            ) {
-                self.emit_life_change_array(
-                    schema,
-                    &full_field_name,
-                    rpc_handle,
-                    raw,
-                    payload_bits,
-                );
-            }
-
-            // The multi-click RPC's flat array of 192-bit world locations. Every
-            // identity is the replay's declaration, so a lookalike stays raw.
-            if let (true, Some(raw)) = (targeting_world_location_array, raw_bits.as_deref()) {
-                self.stats.targeting_world_locations_decoded += self.emit_exact_array_leaves(
-                    &full_field_name,
-                    rpc_handle,
-                    (raw, payload_bits),
-                    &[None, Some("WorldLocation")],
-                    &[(1, &[192], ".WorldLocation", FieldType::VectorDouble)],
-                );
-            }
-
-            // The projectile path's element handles come from the PathPoint
-            // descriptor (the replay's handles 1-3 are unrelated siblings), so
-            // the route is scoped to the observed parent identity.
-            if let (true, Some(raw)) = (projectile_path_array, raw_bits.as_deref()) {
-                if super::blobs::strict_nested_array_preflight(raw, payload_bits, &[1, 2, 3]) {
-                    self.stats.route_children_projectile_path += self.emit_exact_array_leaves(
-                        &full_field_name,
-                        rpc_handle,
-                        (raw, payload_bits),
-                        &[
-                            None,
-                            Some("ElapsedSeconds"),
-                            Some("Location"),
-                            Some("Velocity"),
-                        ],
-                        &[
-                            (1, &[32], ".ElapsedSeconds", FieldType::Float),
-                            (2, &[192], ".Location", FieldType::VectorDouble),
-                            (3, &[192], ".Velocity", FieldType::VectorDouble),
-                        ],
-                    );
-                } else {
-                    self.stats.array.errors += 1;
-                }
-            }
-
-            // One struct per spotted character: an object reference (8, 16 or
-            // 24 bits as IntPacked) and its position (3 x f64). All or nothing,
-            // like the projectile path.
-            if let (true, Some(raw)) = (spotted_characters_array, raw_bits.as_deref()) {
-                if super::blobs::strict_nested_array_preflight(raw, payload_bits, &[1, 2]) {
-                    self.stats.route_children_spotted_characters += self.emit_exact_array_leaves(
-                        &full_field_name,
-                        rpc_handle,
-                        (raw, payload_bits),
-                        &[None, Some("SpottedCharacter"), Some("CharacterPosition")],
-                        &[
-                            (
-                                1,
-                                &[8, 16, 24],
-                                ".SpottedCharacter",
-                                FieldType::ObjectNetGuid,
-                            ),
-                            (2, &[192], ".CharacterPosition", FieldType::VectorDouble),
-                        ],
-                    );
-                } else {
-                    self.stats.array.errors += 1;
-                }
-            }
-
-            self.push_field(|_| FieldValues {
-                handle: rpc_handle,
-                field_name: Some(full_field_name),
-                compatible_checksum: param_checksum,
-                bit_count: payload_bits,
-                raw_bits,
-                value: FieldValue::from_columns((value_i64, value_f64, value_bool, value_str)),
-            });
-
-            emitted_any = true;
         }
 
         if truncated {
@@ -597,6 +426,227 @@ impl ExportSink<'_> {
         }
 
         Ok(())
+    }
+
+    /// One parameter: its array's child rows first, then its own row. A
+    /// stats-only walk with nothing to expand counts the same and pushes no row.
+    fn emit_rpc_param(
+        &mut self,
+        call: &RpcCall<'_>,
+        handle: u32,
+        bit_count: u32,
+        payload: BitReader<'_>,
+    ) {
+        let param = self.resolve_rpc_param(call, handle);
+        let route = param.info.route;
+        // No child rows need these bits. A typed overlay takes priority over
+        // the effect pass, so keep that case on the full path.
+        if !self.retain_rows
+            && !route.has_children()
+            && (route.effect.is_none() || !param.info.overlay.is_typed())
+        {
+            self.check_rpc_param(call, &param, bit_count, payload);
+            return;
+        }
+        let raw_bits = copy_raw_bits(payload, bit_count);
+        let value = self.decode_rpc_param(call, &param, raw_bits.as_deref(), bit_count);
+        if let Some(raw) = raw_bits.as_deref() {
+            self.emit_rpc_param_children(call, route, &param.info.qualified, raw, bit_count);
+        }
+        let ResolvedParam { info, checksum, .. } = param;
+        self.push_field(|_| FieldValues {
+            handle: call.handle,
+            field_name: Some(info.qualified),
+            compatible_checksum: checksum,
+            bit_count,
+            raw_bits,
+            value,
+        });
+    }
+
+    /// The parameter at `handle` of `call`, named "Function.Param", or
+    /// "Function._h{N}" unnamed: a dot, because group paths already use ':' and
+    /// downstream splits on the first '.'.
+    fn resolve_rpc_param(&mut self, call: &RpcCall<'_>, handle: u32) -> ResolvedParam {
+        let ChannelState {
+            field_names, names, ..
+        } = &mut *self.channel_state;
+        let entry = field_names.group(self.cache, &call.group);
+        let export = call
+            .grouped
+            .then(|| {
+                entry
+                    .group_index()
+                    .and_then(|i| self.cache.groups().get(i))
+                    .and_then(|g| g.get_field(handle))
+            })
+            .flatten();
+        let name = export.map(|f| f.name.as_str());
+        let checksum = export.map(|f| f.compatible_checksum);
+        let info = entry.param(names, handle, call.function, name, checksum, call.grouped);
+        ResolvedParam {
+            info,
+            checksum,
+            named: name.is_some(),
+        }
+    }
+
+    /// The stats-only walk of a parameter nothing else consumes: the same
+    /// counters, with no copy and no row.
+    fn check_rpc_param(
+        &mut self,
+        call: &RpcCall<'_>,
+        param: &ResolvedParam,
+        bit_count: u32,
+        payload: BitReader<'_>,
+    ) {
+        self.stats.check_plain_field(
+            param.info.overlay,
+            &call.group,
+            param.name(call.function),
+            payload.clone(),
+            bit_count,
+        );
+        // copy_raw_bits supplies no payload for a zero-bit field.
+        if let Some(kind) = param.info.route.effect.filter(|_| bit_count != 0) {
+            self.stats.record_effect(
+                self.channel_state.effects.validate(kind, payload),
+                &call.group,
+                &param.info.qualified,
+                bit_count,
+            );
+        }
+    }
+
+    /// The parameter row's typed value: the overlay's, else the JSON of an
+    /// `EffectContainer` array.
+    fn decode_rpc_param(
+        &mut self,
+        call: &RpcCall<'_>,
+        param: &ResolvedParam,
+        raw_bits: Option<&[u8]>,
+        bit_count: u32,
+    ) -> FieldValue {
+        let (value_i64, value_f64, value_bool, mut value_str) = apply_overlay_resolved(
+            param.info.overlay,
+            &call.group,
+            param.name(call.function),
+            raw_bits,
+            bit_count,
+            &mut self.stats.overlay,
+        )
+        .map(|result| result.into_columns())
+        .unwrap_or_default();
+
+        // Additive pass: an EffectContainer array the overlay left untyped
+        // becomes a JSON `value_str`, `raw_bits` kept. A declared type that
+        // decoded outranks this name-driven decode. The match is on the
+        // parameter name: a `_h{N}` handle does not identify the element type.
+        if value_i64.is_none() && value_f64.is_none() && value_bool.is_none() && value_str.is_none()
+        {
+            if let (Some(kind), Some(raw)) = (param.info.route.effect, raw_bits) {
+                // `bit_count`, not `raw.len() * 8`: the padding is not data.
+                value_str = self.stats.record_effect(
+                    self.channel_state.effects.decode(kind, raw, bit_count),
+                    &call.group,
+                    &param.info.qualified,
+                    bit_count,
+                );
+            }
+        }
+        FieldValue::from_columns((value_i64, value_f64, value_bool, value_str))
+    }
+
+    /// The rows a routed array parameter adds ahead of its own. Each needs its
+    /// measured identity (`route`) plus the live declarations and block group
+    /// read here; anything else stays a raw parent.
+    fn emit_rpc_param_children(
+        &mut self,
+        call: &RpcCall<'_>,
+        route: ParamRoute,
+        prefix: &str,
+        raw: &[u8],
+        bit_count: u32,
+    ) {
+        // The life-change arrays, outside the value gate on purpose. That gate
+        // ranks decodes of the same bits; this pass only adds rows, so typing
+        // the parent one day must not stop the children.
+        let release_1310 = self.release_1310_layouts();
+        if let Some(schema) = route.life_change.and_then(|kind| kind.schema(release_1310)) {
+            self.emit_life_change_array(schema, prefix, call.handle, raw, bit_count);
+        }
+
+        // The multi-click RPC's flat array of 192-bit world locations. Every
+        // identity is the replay's declaration, so a lookalike stays raw.
+        if route.targeting && self.declares_map_click_member(call) {
+            self.stats.targeting_world_locations_decoded += self.emit_exact_array_leaves(
+                prefix,
+                call.handle,
+                (raw, bit_count),
+                MAP_CLICK_MEMBERS,
+            );
+        }
+
+        // The projectile path's element handles come from the PathPoint
+        // descriptor (the replay's handles 1-3 are unrelated siblings), so
+        // the route is scoped to the observed parent identity.
+        let projectile_path_array = route.projectile_path
+            && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
+            && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
+        if projectile_path_array {
+            self.stats.route_children_projectile_path += self.emit_strict_array_leaves(
+                prefix,
+                call.handle,
+                (raw, bit_count),
+                PROJECTILE_PATH_MEMBERS,
+            );
+        }
+
+        // The function is declared on BombGameState and inherited by
+        // Swiftplay's game state under the same parameter group.
+        let spotted_characters_array = route.spotted_characters
+            && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
+            && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
+                || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
+            && self.declares_spotted_members(call);
+        if spotted_characters_array {
+            self.stats.route_children_spotted_characters += self.emit_strict_array_leaves(
+                prefix,
+                call.handle,
+                (raw, bit_count),
+                SPOTTED_CHARACTER_MEMBERS,
+            );
+        }
+    }
+
+    /// The live declaration of `call`'s parameter group.
+    fn declared_group(&self, call: &RpcCall<'_>) -> Option<&NetFieldExportGroup> {
+        call.grouped
+            .then(|| self.cache.get_group_by_path(&call.group))
+            .flatten()
+    }
+
+    /// Whether the group declares the map click's one member as measured.
+    fn declares_map_click_member(&self, call: &RpcCall<'_>) -> bool {
+        self.declared_group(call)
+            .and_then(|group| group.get_field(1))
+            .is_some_and(|field| {
+                field.name == "WorldLocation" && field.compatible_checksum == 3965480401
+            })
+    }
+
+    /// Whether the group declares the alarm array's two members as measured:
+    /// the character reference (handle 1) and its position (handle 2).
+    fn declares_spotted_members(&self, call: &RpcCall<'_>) -> bool {
+        self.declared_group(call).is_some_and(|group| {
+            let declared = |handle, prefix: &str, checksum| {
+                group.get_field(handle).is_some_and(|field| {
+                    field.name.starts_with(prefix) && field.compatible_checksum == checksum
+                })
+            };
+            declared(1, "SpottedCharacter_", 2_283_422_916)
+                && declared(2, "CharacterPosition_", 18_986_202)
+        })
     }
 
     /// Emit one row per member of a life-change array element; additive, the
@@ -636,6 +686,24 @@ impl ExportSink<'_> {
         })
     }
 
+    /// [`Self::emit_exact_array_leaves`] behind a strict preflight on the
+    /// members' handles: a refused window counts one `array.errors` and pushes
+    /// nothing.
+    fn emit_strict_array_leaves(
+        &mut self,
+        prefix: &str,
+        rpc_handle: u32,
+        (raw, bit_count): (&[u8], u32),
+        members: &[ExactMember<'_>],
+    ) -> u64 {
+        let handles: SmallVec<[u32; 4]> = members.iter().map(|member| member.0).collect();
+        if !super::blobs::strict_nested_array_preflight(raw, bit_count, &handles) {
+            self.stats.array.errors += 1;
+            return 0;
+        }
+        self.emit_exact_array_leaves(prefix, rpc_handle, (raw, bit_count), members)
+    }
+
     /// Emit an RPC struct array's leaves when every element holds exactly
     /// `members` (handle, widths, path suffix, type), else none: a walker
     /// diagnostic, a short element (the walker calls a missing member clean), an
@@ -647,15 +715,21 @@ impl ExportSink<'_> {
         prefix: &str,
         rpc_handle: u32,
         (raw, bit_count): (&[u8], u32),
-        declared: &[Option<&str>],
         members: &[ExactMember<'_>],
     ) -> u64 {
+        // The walker's labels, indexed by handle.
+        let mut declared: SmallVec<[Option<&str>; 4]> = SmallVec::new();
+        for &(handle, _, suffix, _) in members {
+            let index = handle as usize;
+            declared.resize(declared.len().max(index + 1), None);
+            declared[index] = suffix.strip_prefix('.');
+        }
         self.with_array_decoders(|sink, arrays| {
             let mut isolated = ArrayDecodeStats::default();
             let flattened =
                 arrays
                     .outer
-                    .decode_unique(raw, bit_count, None, declared, &mut isolated);
+                    .decode_unique(raw, bit_count, None, &declared, &mut isolated);
             let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
                 return 0;
             };
@@ -740,7 +814,29 @@ impl ExportSink<'_> {
 }
 
 /// Handle, admitted bit widths, path suffix and type for one RPC array member.
+/// The suffix is `.` plus the name the walker labels the handle with.
 type ExactMember<'a> = (u32, &'a [u32], &'a str, FieldType);
+
+/// The multi-click RPC's one member: a 192-bit world location.
+const MAP_CLICK_MEMBERS: &[ExactMember<'static>] =
+    &[(1, &[192], ".WorldLocation", FieldType::VectorDouble)];
+/// One projectile path point.
+const PROJECTILE_PATH_MEMBERS: &[ExactMember<'static>] = &[
+    (1, &[32], ".ElapsedSeconds", FieldType::Float),
+    (2, &[192], ".Location", FieldType::VectorDouble),
+    (3, &[192], ".Velocity", FieldType::VectorDouble),
+];
+/// One spotted character: an object reference (8, 16 or 24 bits as IntPacked)
+/// and its position (3 x f64).
+const SPOTTED_CHARACTER_MEMBERS: &[ExactMember<'static>] = &[
+    (
+        1,
+        &[8, 16, 24],
+        ".SpottedCharacter",
+        FieldType::ObjectNetGuid,
+    ),
+    (2, &[192], ".CharacterPosition", FieldType::VectorDouble),
+];
 
 /// Validate the entire array before emitting any children. A stats-only
 /// walk needs the same decisions but can discard all values as it goes.
@@ -897,13 +993,20 @@ mod tests {
     use vrf_testkit::{BitWrite, BitWriter};
 
     use super::{
-        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, copy_raw_bits,
+        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, ParamRoute, copy_raw_bits,
         effect_error_kind, life_change_kind_for_param,
     };
     use vrf_decode::{
         LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
         LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     };
+
+    impl ParamRoute {
+        /// Whether the map-click identity matched, for the memo's tests.
+        pub(in crate::sink) fn targeting_for_test(self) -> bool {
+            self.targeting
+        }
+    }
 
     #[test]
     fn rpc_parameter_groups_prefer_the_class_then_a_unique_suffix() {

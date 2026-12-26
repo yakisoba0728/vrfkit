@@ -93,7 +93,8 @@ fn check_values<V: EffectValue>(
     let count = read_array_count(reader, MAX_ARRAY_COUNT)?;
     let mut non_finite = None;
     walk_elements(reader, handles, count, |index, element| {
-        // A later structural error has priority over a non-finite value.
+        // An error later in this walk has priority over a non-finite value;
+        // the residual-bits check comes after the walk, so it does not.
         if element.value.is_some_and(|value| !finite(value)) {
             non_finite.get_or_insert(index);
             out = None;

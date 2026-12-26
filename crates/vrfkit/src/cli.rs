@@ -1,5 +1,7 @@
 //! Argument parsing -- hand-rolled, no external dependencies.
 
+use std::io::{self, Write};
+
 use crate::error::CliError;
 use crate::inspect;
 use crate::oracle;
@@ -62,11 +64,11 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
     if SUBCOMMANDS.contains(&subcommand) {
         match info_request(subcommand, &args[2..]) {
             Some(InfoRequest::Help) => {
-                println!("{USAGE}");
+                writeln!(io::stdout(), "{USAGE}")?;
                 return Ok(0);
             }
             Some(InfoRequest::Version) => {
-                print_version();
+                print_version()?;
                 return Ok(0);
             }
             None => {}
@@ -93,11 +95,11 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         }
         "export" => export(args).map(|()| 0),
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            writeln!(io::stdout(), "{USAGE}")?;
             Ok(0)
         }
         "--version" | "-V" => {
-            print_version();
+            print_version()?;
             Ok(0)
         }
         other => Err(CliError::Usage(format!(
@@ -118,8 +120,8 @@ fn valued_options(subcommand: &str) -> &'static [&'static str] {
     }
 }
 
-fn print_version() {
-    println!("vrfkit {}", env!("CARGO_PKG_VERSION"));
+fn print_version() -> io::Result<()> {
+    writeln!(io::stdout(), "vrfkit {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// What a help or version flag after a subcommand asks for.

@@ -62,6 +62,15 @@ fn bomb_game_state_1309() -> Vec<Option<&'static str>> {
     d
 }
 
+/// `BombGameState_C` from 12.06 to 13.01: TeamEconomy members at 56..=58.
+fn bomb_game_state_economy() -> Vec<Option<&'static str>> {
+    let mut d = vec![None; 59];
+    d[56] = Some("241");
+    d[57] = Some("LoadoutValue");
+    d[58] = Some("AverageLoadoutValue");
+    d
+}
+
 /// `OwnerExclusivePlayerInfo`, identical on both builds measured.
 fn owner_exclusive_player_info() -> Vec<Option<&'static str>> {
     let mut d = vec![None; 45];
@@ -233,7 +242,8 @@ fn a_zero_bit_blob_is_an_error_for_every_decoder() {
     assert!(eof(err.clone()), "RoundResults: {err:?}");
     let err = decode_round_infos(&mut reader(&[]), &owner_exclusive_player_info()).unwrap_err();
     assert!(eof(err.clone()), "RoundInfos: {err:?}");
-    let err = decode_team_economy(&mut reader(&[])).unwrap_err();
+    let err =
+        decode_team_economy_declared(&mut reader(&[]), &bomb_game_state_economy()).unwrap_err();
     assert!(eof(err.clone()), "TeamEconomy: {err:?}");
 }
 
@@ -264,7 +274,7 @@ fn team_economy_rows_decode_to_the_pinned_values() {
             .collect();
         let data = hex(digits);
         assert_eq!(
-            decode_team_economy(&mut reader(&data)).unwrap(),
+            decode_team_economy_declared(&mut reader(&data), &bomb_game_state_economy()).unwrap(),
             want,
             "{digits}"
         );
@@ -314,13 +324,21 @@ fn round_infos_rows_decode_to_the_pinned_values() {
 /// imported on purpose: a changed cap must fail the boundary tests.
 const MAX_FIELDS_PER_ELEMENT: u32 = 8;
 
+/// A declaration naming `n` consecutive handles from 40 `RoundNumber`, so one
+/// element can carry `n` fields without repeating a handle.
+fn round_number_at_n_handles(n: u32) -> Vec<Option<&'static str>> {
+    let mut d = vec![None; 40];
+    d.resize(40 + n as usize, Some("RoundNumber"));
+    d
+}
+
 /// A `RoundInfos` blob whose single, correctly terminated element carries `n`
-/// 32-bit zero `RoundNumber` fields (handle 40).
+/// 32-bit zero fields at handles 40, 41, ...
 fn round_infos_with_n_fields(n: u32) -> (Vec<u8>, u64) {
     let mut bits = BitWriter::new();
     bits.int_packed(1).int_packed(1); // one element, index 0
-    for _ in 0..n {
-        bits.int_packed(41).int_packed(32).u32(0);
+    for handle in 40..40 + n {
+        bits.int_packed(handle + 1).int_packed(32).u32(0);
     }
     bits.int_packed(0).int_packed(0); // field and element terminators
     let (data, bit_len) = bits.finish();
@@ -332,7 +350,8 @@ fn round_infos_with_n_fields(n: u32) -> (Vec<u8>, u64) {
 fn round_infos_accepts_max_fields_per_element() {
     let (bytes, bits) = round_infos_with_n_fields(MAX_FIELDS_PER_ELEMENT);
     let mut r = BitReader::with_bit_len(&bytes, bits).unwrap();
-    let results = decode_round_infos(&mut r, &owner_exclusive_player_info()).unwrap();
+    let declared = round_number_at_n_handles(MAX_FIELDS_PER_ELEMENT);
+    let results = decode_round_infos(&mut r, &declared).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].round_number, Some(0));
 }
@@ -342,7 +361,8 @@ fn round_infos_accepts_max_fields_per_element() {
 fn round_infos_rejects_one_more_than_max_fields() {
     let (bytes, bits) = round_infos_with_n_fields(MAX_FIELDS_PER_ELEMENT + 1);
     let mut r = BitReader::with_bit_len(&bytes, bits).unwrap();
-    let err = decode_round_infos(&mut r, &owner_exclusive_player_info()).unwrap_err();
+    let declared = round_number_at_n_handles(MAX_FIELDS_PER_ELEMENT + 1);
+    let err = decode_round_infos(&mut r, &declared).unwrap_err();
     assert!(
         matches!(
             err,
@@ -401,6 +421,88 @@ fn framing_failures_reach_the_caller_as_their_own_variant() {
         let err = decode_round_infos(&mut r, &owner_exclusive_player_info()).unwrap_err();
         assert_eq!(format!("{err:?}"), expected);
     }
+}
+
+// -- Repeated elements and members ----------------------------------------
+
+/// One `RoundInfos` element with index `index` whose members are the given
+/// handles, each a 32-bit zero.
+fn round_info_element(bits: &mut BitWriter, index: u32, handles: &[u32]) {
+    bits.int_packed(index + 1);
+    for &handle in handles {
+        bits.int_packed(handle + 1).int_packed(32).u32(0);
+    }
+    bits.int_packed(0);
+}
+
+/// Decode a two-element `RoundInfos` blob with these `(index, handles)`.
+fn decode_two_round_infos(
+    elements: [(u32, &[u32]); 2],
+) -> std::result::Result<Vec<PlayerRoundInfo>, StructBlobError> {
+    let mut bits = BitWriter::new();
+    bits.int_packed(2);
+    for (index, handles) in elements {
+        round_info_element(&mut bits, index, handles);
+    }
+    bits.int_packed(0);
+    let (data, bit_len) = bits.finish();
+    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
+    decode_round_infos(&mut r, &owner_exclusive_player_info())
+}
+
+/// An index sent twice would export two rows for one round.
+#[test]
+fn a_repeated_element_index_is_an_error() {
+    let err = decode_two_round_infos([(1, &[40]), (1, &[40])])
+        .expect_err("a repeated index must not decode as two rows");
+    assert_eq!(
+        format!("{err:?}"),
+        "DuplicateIndex { index: 1, context: \"RoundInfos\" }"
+    );
+}
+
+/// Indices need not ascend: only a repeat is refused.
+#[test]
+fn descending_element_indices_are_accepted() {
+    let rows = decode_two_round_infos([(1, &[40]), (0, &[40])]).unwrap();
+    assert_eq!(rows.iter().map(|r| r.index).collect::<Vec<_>>(), [1, 0]);
+}
+
+/// A member sent twice would let the second value overwrite the first.
+#[test]
+fn a_repeated_member_handle_is_an_error() {
+    let err = decode_two_round_infos([(0, &[40, 41, 40]), (1, &[40])])
+        .expect_err("a repeated member must not overwrite the earlier value");
+    assert_eq!(
+        format!("{err:?}"),
+        "DuplicateMember { name: \"RoundNumber\", handle: 40, context: \"RoundInfos\" }"
+    );
+}
+
+/// The same handle in a later element is a new element's member, not a repeat.
+#[test]
+fn a_member_repeats_across_elements_without_error() {
+    let rows = decode_two_round_infos([(0, &[40, 41]), (1, &[40, 41])]).unwrap();
+    assert_eq!(rows.len(), 2);
+}
+
+/// `EliminatedTeams` is one name at two handles, so repeats are keyed on the
+/// handle: both may arrive in one element.
+#[test]
+fn both_eliminated_teams_handles_may_arrive_together() {
+    let mut bits = BitWriter::new();
+    bits.int_packed(1).int_packed(1);
+    bits.int_packed(97).int_packed(8).u8(0); // handle 96
+    bits.int_packed(98).int_packed(8).u8(0); // handle 97
+    bits.int_packed(0).int_packed(0);
+    let (data, bit_len) = bits.finish();
+    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
+    assert_eq!(
+        decode_round_results(&mut r, &bomb_game_state_1301())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 // -- Unknown enum values --------------------------------------------------

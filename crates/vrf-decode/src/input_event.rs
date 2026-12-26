@@ -75,20 +75,9 @@ fn slot_selection(word: u32, index_bits: u8) -> Result<(u8, u8), Error> {
     Ok((slot, index))
 }
 
-/// Decode exactly one `InputEventData` row, including the one-byte IntPacked
-/// bit length, byte-alignment padding and final byte. Supply the full
-/// `replay_build` string (for example `++Ares-Core+release-13.11`).
-/// Unknown builds and unmeasured nonzero item selections fail closed.
-pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Error> {
-    let version = branch
-        .strip_prefix("++Ares-Core+release-")
-        .ok_or(Error::Unsupported)?;
-    let index_bits = match version {
-        "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" => 3,
-        "13.10" | "13.11" => 2,
-        "12.10" | "12.11" | "13.00" | "13.08" | "13.09" | "china-13.11" => 0,
-        _ => return Err(Error::Unsupported),
-    };
+/// Split one row into its body bytes, the body's bit length and the trailer.
+/// Every envelope rule is checked here, before any tag is read.
+fn envelope(raw: &[u8], bit_count: u32) -> Result<(&[u8], u32, u8), Error> {
     if !(3..=8).contains(&raw.len()) || bit_count != 8 * raw.len() as u32 {
         return Err(Error::Framing);
     }
@@ -104,27 +93,58 @@ pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Er
     if n.div_ceil(8) as usize != payload.len() {
         return Err(Error::Framing);
     }
+    Ok((payload, n, trailer))
+}
+
+/// The tag 0 body: button, code and movement clock.
+fn timed_button(body: &mut BitReader<'_>) -> Result<InputEvent, Error> {
+    let pressed = body.read_bit()?;
+    let code = body.read_bits(4)? as u8;
+    if code == 15 {
+        return Err(Error::Unsupported);
+    }
+    let movement_time_seconds = body.read_f32()?;
+    if !movement_time_seconds.is_finite()
+        || (movement_time_seconds < 0.0 && movement_time_seconds != -1.0)
+    {
+        return Err(Error::Time);
+    }
+    Ok(InputEvent::TimedButton {
+        pressed,
+        code,
+        movement_time_seconds,
+    })
+}
+
+/// An equippable NetGUID that ends the `n`-bit body exactly.
+fn item_reference(body: &mut BitReader<'_>, n: u32) -> Result<u32, Error> {
+    // The very next bit is the IntPacked continuation bit.
+    let item_net_guid = read_minimal_packed(body)?.ok_or(Error::Reference)?;
+    if !body.at_end() || item_net_guid & 1 != 0 || (n == 12 && item_net_guid != 0) {
+        return Err(Error::Reference);
+    }
+    Ok(item_net_guid)
+}
+
+/// Decode exactly one `InputEventData` row, including the one-byte IntPacked
+/// bit length, byte-alignment padding and final byte. Supply the full
+/// `replay_build` string (for example `++Ares-Core+release-13.11`).
+/// Unknown builds and unmeasured nonzero item selections fail closed.
+pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Error> {
+    let version = branch
+        .strip_prefix("++Ares-Core+release-")
+        .ok_or(Error::Unsupported)?;
+    let index_bits = match version {
+        "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" => 3,
+        "13.10" | "13.11" => 2,
+        "12.10" | "12.11" | "13.00" | "13.08" | "13.09" | "china-13.11" => 0,
+        _ => return Err(Error::Unsupported),
+    };
+    let (payload, n, trailer) = envelope(raw, bit_count)?;
     let mut body = BitReader::with_bit_len(payload, n.into())?;
     let tag = body.read_bits(4)?;
     let event = match (tag, n) {
-        (0, 41) => {
-            let pressed = body.read_bit()?;
-            let code = body.read_bits(4)? as u8;
-            if code == 15 {
-                return Err(Error::Unsupported);
-            }
-            let movement_time_seconds = body.read_f32()?;
-            if !movement_time_seconds.is_finite()
-                || (movement_time_seconds < 0.0 && movement_time_seconds != -1.0)
-            {
-                return Err(Error::Time);
-            }
-            InputEvent::TimedButton {
-                pressed,
-                code,
-                movement_time_seconds,
-            }
-        }
+        (0, 41) => timed_button(&mut body)?,
         (1, 15) => {
             let pressed = body.read_bit()?;
             let (slot, item_index) = slot_selection(body.read_bits(10)? as u32, index_bits)?;
@@ -141,22 +161,16 @@ pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Er
             }
             InputEvent::Jump { pressed }
         }
-        (4, 12 | 20 | 28) | (8, 20 | 28) => {
-            if tag == 8 && matches!(version, "12.10" | "12.11" | "13.00") {
+        (4, 12 | 20 | 28) => InputEvent::Equip {
+            item_net_guid: item_reference(&mut body, n)?,
+            trailer: trailer == 1,
+        },
+        (8, 20 | 28) => {
+            if matches!(version, "12.10" | "12.11" | "13.00") {
                 return Err(Error::Unsupported);
             }
-            // The very next bit is the IntPacked continuation bit.
-            let item_net_guid = read_minimal_packed(&mut body)?.ok_or(Error::Reference)?;
-            if !body.at_end() || item_net_guid & 1 != 0 || (n == 12 && item_net_guid != 0) {
-                return Err(Error::Reference);
-            }
-            if tag == 4 {
-                InputEvent::Equip {
-                    item_net_guid,
-                    trailer: trailer == 1,
-                }
-            } else {
-                InputEvent::Relinquish { item_net_guid }
+            InputEvent::Relinquish {
+                item_net_guid: item_reference(&mut body, n)?,
             }
         }
         (10, 13) => {

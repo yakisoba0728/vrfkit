@@ -55,11 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kill_events(batch.fields),
                     round_info_events(batch.fields),
                 );
+                // An element resent without its victim is an update, not a kill.
+                let victims = kills.items.iter().filter(|kill| kill.victim.is_some());
+                let victims = victims.count();
                 for (key, found, refused) in [
                     ("record_damage_events", damage.items.len(), damage.refused),
                     ("record_round_results", results.items.len(), results.refused),
                     ("record_team_economy", economy.items.len(), economy.refused),
-                    ("record_kills", kills.items.len(), kills.refused),
+                    ("record_kills", victims, kills.refused),
                     ("record_round_infos", infos.items.len(), infos.refused),
                 ] {
                     *counts.get_mut(key).expect("declared counter") += found as u64;

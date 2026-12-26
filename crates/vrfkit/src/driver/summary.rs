@@ -79,7 +79,30 @@ pub(super) fn print(
     checkpoints: Option<&CheckpointStats>,
     manifest_path: &Path,
 ) {
-    let overlay = &totals.sink.overlay;
+    print_stream_counts(totals, net_stats);
+    print_net_health(net_stats);
+    print_rows_and_movement(totals);
+    print_array_routes(totals);
+    print_rpcs_and_events(totals);
+    eprintln!("  Elapsed:          {:.2?}", totals.elapsed);
+
+    if let Some(cp) = checkpoints {
+        print_checkpoints(cp);
+    }
+
+    print_file_sizes(
+        out_path,
+        checkpoints.is_some(),
+        manifest_path,
+        totals.stale_checkpoint_note.as_deref(),
+    );
+    print_overlay(&totals.sink.overlay, totals.sink.effect_blobs_decoded);
+    print_decode_errors(error_report);
+}
+
+/// The report's head: what the stream held, as the reader and the sink counted
+/// it.
+fn print_stream_counts(totals: &RunTotals, net_stats: &NetStats) {
     eprintln!();
     eprintln!("=== Export complete ===");
     eprintln!("  Chunks:           {}", totals.chunks_processed);
@@ -118,6 +141,10 @@ pub(super) fn print(
         totals.sink.actor_closes,
         totals.sink.content_blocks
     );
+}
+
+/// Everything the replication reader could not read or had to drop.
+fn print_net_health(net_stats: &NetStats) {
     eprintln!("  Bunches:          {}", net_stats.bunches);
     eprintln!("  Malformed pkts:   {}", net_stats.malformed_packets);
     eprintln!("  Partial bunches:  {}", report::partial_bunches(net_stats));
@@ -179,6 +206,11 @@ pub(super) fn print(
         net_stats.diagnostics.len(),
         net_stats.diagnostics_dropped
     );
+}
+
+/// Rows written, event payloads left unread, and the struct and movement
+/// decoders.
+fn print_rows_and_movement(totals: &RunTotals) {
     eprintln!(
         "  ReplayData unread: {} bytes",
         totals.replay_data_trailing_bytes
@@ -221,6 +253,10 @@ pub(super) fn print(
         totals.sink.movement_component_input_headers,
         totals.sink.movement_component_discrepancy_headers
     );
+}
+
+/// The array walker and its routes, with each route's tolerances and refusals.
+fn print_array_routes(totals: &RunTotals) {
     // Non-zero errors or truncations: bits abandoned mid-element, leaves lost.
     eprintln!(
         "  Array decode:     {} elements / {} fields / {} errors / {} truncations",
@@ -304,6 +340,10 @@ pub(super) fn print(
         "  AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
         totals.sink.attachment_data_assets_declaration_refusals
     );
+}
+
+/// RPC parameter walks, Event payloads and the class-net-cache brute force.
+fn print_rpcs_and_events(totals: &RunTotals) {
     eprintln!("  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
     eprintln!("  RPC param walks:  {}", totals.sink.rpc_param_walks);
     eprintln!(
@@ -335,20 +375,6 @@ pub(super) fn print(
         "  RepLayout tails:  {} decoded / {} preserved",
         totals.sink.rep_layout_cnc_tails_decoded, totals.sink.rep_layout_cnc_tails_preserved
     );
-    eprintln!("  Elapsed:          {:.2?}", totals.elapsed);
-
-    if let Some(cp) = checkpoints {
-        print_checkpoints(cp);
-    }
-
-    print_file_sizes(
-        out_path,
-        checkpoints.is_some(),
-        manifest_path,
-        totals.stale_checkpoint_note.as_deref(),
-    );
-    print_overlay(overlay, totals.sink.effect_blobs_decoded);
-    print_decode_errors(error_report);
 }
 
 fn print_checkpoints(cp: &CheckpointStats) {

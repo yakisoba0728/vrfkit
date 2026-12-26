@@ -2,11 +2,16 @@
 //!
 //! # Design: no skipping
 //!
-//! Every field and RPC is emitted, even when its group path or field name does
-//! not resolve: then `group_path = "<unknown:{guid}>"` and `field_name = None`.
-//! A block an unresolved ClassNetCache function table leaves unsplittable is
-//! emitted whole as one marked preservation row, never as fabricated fields, so
-//! the Parquet output stays a **lossless** representation of the stream.
+//! Every walked field and RPC is emitted, even when its group path or field name
+//! does not resolve: then `group_path = "<unknown:{guid}>"` and
+//! `field_name = None`. A block an unresolved ClassNetCache function table leaves
+//! unsplittable is emitted whole as one marked preservation row, never as
+//! fabricated fields.
+//!
+//! The output is not unconditionally lossless. A block whose walk fails part way
+//! (`ReadError`, `AbandonedTail`) keeps the rows emitted before the failure and
+//! gets no raw row for the rest, and framing failures drop bits too. Read the
+//! stream-failure and framing counters.
 //!
 //! Validation performs the same walks and counts the same rows. Where no
 //! other pass consumes a field, it checks the original bits in place and
@@ -98,18 +103,13 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
-    /// Record one stream failure, up to the cap.
-    pub fn push_stream_failure(&mut self, line: String) {
+    /// Record one stream failure, up to the cap. `line` is built only while the
+    /// list has room: a stream that fails every block would otherwise format
+    /// and drop one line per block.
+    pub fn push_stream_failure(&mut self, line: impl FnOnce() -> String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
-            self.stream_failures.push(line);
+            self.stream_failures.push(line());
         }
-    }
-
-    /// Whether [`Self::push_stream_failure`] would keep another line, so a caller
-    /// can skip formatting one that would be dropped.
-    #[must_use]
-    pub fn has_stream_failure_room(&self) -> bool {
-        self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS
     }
 
     #[must_use]
@@ -122,8 +122,10 @@ impl ChannelState {
         self.failures = Some(FailureAggregate::new(retain_payloads));
     }
 
-    /// Take the failure aggregate out, leaving it empty: the checkpoint pass
-    /// drains each chunk's channel state into the caller's totals.
+    /// Take the failure aggregate out, which turns aggregation off: later
+    /// failures are not recorded and `wants_stream_failure_details` reads false.
+    /// The checkpoint pass drains each chunk's channel state into the caller's
+    /// totals, and both callers are finished with the state by then.
     #[must_use]
     pub fn take_failure_aggregate(&mut self) -> FailureAggregate {
         self.failures.take().unwrap_or_default()
@@ -299,8 +301,9 @@ pub struct ExportStats {
     pub targeting_world_locations_decoded: u64,
 
     /// Child rows each measured array route emitted ([`Self::route_children`]):
-    /// a route whose layout moved refuses every leaf while the others keep the
-    /// array totals up.
+    /// a route that refuses its array falls to zero here while the others keep
+    /// the array totals up. A leaf that fits no rule is still emitted, untyped,
+    /// and counted, except on the routes that require exact members.
     pub route_children_player_information: u64,
     pub route_children_tracked_rewards: u64,
     pub route_children_selected_v2: u64,
@@ -507,9 +510,9 @@ impl ExportStats {
                     self.movement_rpc_errors = self
                         .movement_rpc_errors
                         .saturating_add(u64::from(error_count));
-                    self.movement_first_error.get_or_insert(format!(
-                        "{error_count} movement decode error(s) in one RPC batch"
-                    ));
+                    self.movement_first_error.get_or_insert_with(|| {
+                        format!("{error_count} movement decode error(s) in one RPC batch")
+                    });
                 }
             }
             Err(e) => {
@@ -775,12 +778,6 @@ impl<'a> ExportSink<'a> {
         }
     }
 
-    /// Admit the structured-array routes measured for `branch` ([`measured_routes`]).
-    #[cfg(test)]
-    pub(super) fn enable_measured_array_routes(&mut self, branch: &str) {
-        self.set_array_routes(ArrayRoutePlan::for_branch(branch));
-    }
-
     /// Admit a replay's routes and layout, resolved once by
     /// [`ArrayRoutePlan::for_branch`] rather than per packet.
     pub(crate) fn set_array_routes(&mut self, plan: ArrayRoutePlan) {
@@ -909,15 +906,41 @@ impl GuidPathSink for ExportSink<'_> {
     }
 }
 
-/// Builders shared by the sink's test modules.
+/// Builders and adapters shared by the sink's test modules.
 #[cfg(test)]
 mod test_fixtures {
+    use std::sync::Arc;
+
+    use vrf_bitio::BitReader;
     use vrf_net::content::ContentBlockHeader;
     use vrf_net::pipeline::ActorChannelState;
     use vrf_net::types::NetworkGuid;
     use vrf_schema::NetGuidCache;
 
-    use super::{ChannelState, ExportSink, ExportStats, RecordBuffers};
+    use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+
+    impl ExportSink<'_> {
+        /// Admit the structured-array routes measured for `branch`.
+        pub(in crate::sink) fn enable_measured_array_routes(&mut self, branch: &str) {
+            self.set_array_routes(ArrayRoutePlan::for_branch(branch));
+        }
+
+        /// [`Self::try_parse_rpc_params_retaining`] with a borrowed function
+        /// name, reporting whether the walk produced a parameter.
+        pub(in crate::sink) fn try_parse_rpc_params(
+            &mut self,
+            rpc_handle: u32,
+            reader: BitReader<'_>,
+            function_name: Option<&str>,
+        ) -> bool {
+            self.try_parse_rpc_params_retaining(
+                rpc_handle,
+                reader,
+                function_name.map(Arc::from).as_ref(),
+            )
+            .is_ok()
+        }
+    }
 
     /// What a sink borrows, owned by one test.
     #[derive(Default)]

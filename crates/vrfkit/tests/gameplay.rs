@@ -663,20 +663,39 @@ fn a_repeated_member_or_a_changed_key_starts_a_new_damage_event() {
     let mut rows = damage_point(DAMAGE_AT);
     rows.extend(damage_point(DAMAGE_AT));
     assert_eq!(damage_events(&rows).items.len(), 2);
-    // The same members on another channel are another event even without a
+    // The other members under one changed key are another event even without a
     // repeat.
-    let other_channel = Where {
-        channel: 100,
-        ..DAMAGE_AT
-    };
-    let rows: Vec<_> = damage_point(DAMAGE_AT)
-        .into_iter()
-        .take(3)
-        .chain(damage_point(other_channel).into_iter().skip(3).take(3))
-        .collect();
-    let found = damage_events(&rows);
-    assert_eq!(found.items.len(), 2);
-    assert_eq!(found.items[1].source.channel_index, 100);
+    let (mut packet, mut channel, mut actor, mut object) =
+        (DAMAGE_AT, DAMAGE_AT, DAMAGE_AT, DAMAGE_AT);
+    packet.packet += 1;
+    channel.channel += 1;
+    actor.actor += 2;
+    object.object = None;
+    for (key, other) in [
+        ("packet", packet),
+        ("channel", channel),
+        ("actor", actor),
+        ("object", object),
+    ] {
+        let rows: Vec<_> = damage_point(DAMAGE_AT)
+            .into_iter()
+            .take(3)
+            .chain(damage_point(other).into_iter().skip(3).take(3))
+            .collect();
+        let found = damage_events(&rows);
+        assert_eq!(found.items.len(), 2, "{key}");
+        let source = found.items[1].source;
+        assert_eq!(
+            (
+                source.packet_id,
+                source.channel_index,
+                source.actor_net_guid,
+                source.object_net_guid
+            ),
+            (other.packet, other.channel, other.actor, other.object),
+            "{key}"
+        );
+    }
     assert_eq!(damage_events(&[]).items.len(), 0);
 }
 
@@ -811,6 +830,7 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
     assert_eq!(found.items[1].round_number, Some(1));
     assert_eq!(found.items[1].result.as_deref(), Some("defuse"));
     let economy: Vec<_> = [
+        ("TeamEconomy[0].Index", 0),
         ("TeamEconomy[0].LoadoutValue", 4_000),
         ("TeamEconomy[0].AverageLoadoutValue", 800),
     ]
@@ -936,6 +956,7 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
         ("TeamEconomy[0].Index", 0),
         ("TeamEconomy[0].LoadoutValue", 4_000),
         ("TeamEconomy[0].AverageLoadoutValue", 800),
+        ("TeamEconomy[1].Index", 1),
         ("TeamEconomy[1].ReplicationId", 7),
         ("TeamEconomy[1].LoadoutValue", 0),
     ]
@@ -949,7 +970,8 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     assert_eq!(found.items[0].replication_id, None);
     // Zero on the wire is a value; an unsent member is not.
     assert_eq!(found.items[1].loadout_value, Some(0));
-    assert_eq!(found.items[1].index, None);
+    assert_eq!(found.items[1].average_loadout_value, None);
+    assert_eq!(found.items[1].index, Some(1));
     assert_eq!(found.items[1].element, 1);
 
     let owner = Where {
@@ -1141,5 +1163,109 @@ fn sparse_life_change_indices_sort_and_skip_future_only_members() {
         assert_eq!(change.life_result, Some(life));
         assert_eq!(change.delta_life, Some(delta));
         assert_eq!(change.alive_after_change, Some(true));
+    }
+}
+
+/// A replay whose one actor receives `MulticastNotifyDamage_Point` with the
+/// parameter walk `rpc`, typed by the declarations the sink reads them with.
+fn damage_replay(rpc: &[bool]) -> Vec<u8> {
+    const ACTOR: u32 = 3;
+    const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
+    const FUNCTION: &str = "MulticastNotifyDamage_Point";
+    let mut plain = BitWriter::new();
+    plain
+        .serialized_int(0, 2)
+        .int_packed(rpc.len() as u32)
+        .extend_bits(rpc);
+    let mut opened = BitWriter::new();
+    opened
+        .int_packed(ACTOR)
+        .extend_bits(&actor_block(&plain, ACTOR));
+    let packet = reliable_packet(2, &opened, true, None);
+    let mut frames = frame(1.25, &[], 0, &[&packet]);
+    let mut exports = BitWriter::new();
+    exports.int_packed(5).bytes(
+        &[
+            declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
+            declare_export_group(8, &format!("{CLASS}:{FUNCTION}"), 3),
+            export_field(7, 0, FUNCTION),
+            export_field(8, 0, "DamageTaken"),
+            export_field(8, 1, "DamageDealt"),
+        ]
+        .concat(),
+    );
+    let mut guid = BitWriter::new();
+    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
+    exports
+        .int_packed(1)
+        .i32((guid.len() / 8) as i32)
+        .extend_bits(&guid);
+    // Over `frame`'s two empty export counts.
+    frames.splice(8..10, pack(&exports));
+    let mut data = replay_preamble();
+    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    data
+}
+
+/// The two named parameters of the call above, declared in the frame that
+/// carries it. `rpc` is padded to the 119 bits that make its block two words.
+fn damage_rpc(tail: impl FnOnce(&mut BitWriter)) -> BitWriter {
+    let mut rpc = BitWriter::new();
+    rpc.bit(false) // property checksum
+        .int_packed(1) // handle 0: DamageTaken
+        .int_packed(32)
+        .f32(30.0);
+    tail(&mut rpc);
+    rpc.repeat(false, 119 - rpc.len());
+    rpc
+}
+
+#[test]
+fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
+    // A parameter longer than what is left, and bits after the terminator:
+    // the sink keeps the parameters it read and adds the whole call as a raw
+    // row. Without it, `DamageDealt` would read as not sent.
+    let truncated = damage_rpc(|rpc| {
+        rpc.int_packed(2).int_packed(10_000);
+    });
+    let suffixed = damage_rpc(|rpc| {
+        rpc.int_packed(0);
+    });
+    // The complete walk of the same call, for contrast.
+    let whole = damage_rpc(|rpc| {
+        rpc.int_packed(2)
+            .int_packed(32)
+            .f32(25.0)
+            .int_packed(3)
+            .int_packed(6);
+    });
+    for (rpc, refused) in [(truncated, 1), (suffixed, 1), (whole, 0)] {
+        let data = damage_replay(&rpc);
+        let (mut items, mut counted, mut raw_rows) = (Vec::new(), 0, 0);
+        let summary = ReplayReader::new()
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    let found = damage_events(batch.fields);
+                    items.extend(found.items);
+                    counted += found.refused;
+                    raw_rows += batch
+                        .fields
+                        .iter()
+                        .filter(|field| {
+                            field.field_name.as_deref() == Some("MulticastNotifyDamage_Point")
+                        })
+                        .count();
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+        let unexplained = summary.decode_counters["truncated_rpcs"] > 0
+            || summary.decode_counters["rpc_suffix_bits_dropped"] > 0;
+        assert_eq!((raw_rows, unexplained), (refused as usize, refused == 1));
+        assert_eq!((items.len(), counted), (1 - refused as usize, refused));
+        if let Some(event) = items.first() {
+            assert_eq!(event.damage_taken, Some(30.0));
+            assert_eq!(event.damage_dealt, Some(25.0));
+        }
     }
 }

@@ -330,20 +330,6 @@ impl ExportSink<'_> {
         failed
     }
 
-    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor,
-    /// classifying it from the current group.
-    #[cfg(test)]
-    fn record_player_identity(
-        &mut self,
-        field_name: Option<&str>,
-        subject: Option<&str>,
-        character: Option<i64>,
-    ) {
-        let player =
-            super::blobs::classify_field_route(&self.current_group_path, field_name, None).player;
-        self.record_player_field(player, subject, character);
-    }
-
     /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
     /// `player` is the cached [`FieldRoute::player`]: through `canonical_group`,
     /// as Swiftplay replicates these fields under
@@ -713,21 +699,18 @@ impl ReplicationSink for ExportSink<'_> {
     /// failure also goes to the bounded
     /// [`FailureAggregate`](super::failure_stats::FailureAggregate).
     fn on_stream_failure(&mut self, failure: StreamFailure) {
-        // The line is only kept while the list has room; a stream that fails
-        // every block would otherwise format and drop one per block.
-        if self.channel_state.has_stream_failure_room() {
-            let line = format!(
-                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={}",
+        let group = &self.current_group_path;
+        self.channel_state.push_stream_failure(|| {
+            format!(
+                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={group}",
                 failure.kind,
                 failure.actor_net_guid.0,
                 failure.bit_count,
                 failure.function_count,
                 failure.consumed_bits,
                 failure.remaining_bits,
-                self.current_group_path,
-            );
-            self.channel_state.push_stream_failure(line);
-        }
+            )
+        });
         if let Some(failures) = self.channel_state.failures.as_mut() {
             failures.note_failure(&failure, Arc::clone(&self.current_group_path));
         }
@@ -742,6 +725,24 @@ mod tests {
     };
     use crate::sink::{ExportStats, RecordBuffers};
     use vrf_testkit::{BitWrite, pack, unpack};
+
+    impl ExportSink<'_> {
+        /// Capture one `PlayerIdentity` field of the current actor, classifying
+        /// it from the current group.
+        fn record_player_identity(
+            &mut self,
+            field_name: Option<&str>,
+            subject: Option<&str>,
+            character: Option<i64>,
+        ) {
+            let route = crate::sink::blobs::classify_field_route(
+                &self.current_group_path,
+                field_name,
+                None,
+            );
+            self.record_player_field(route.player, subject, character);
+        }
+    }
 
     /// The subobject GUID a block records for its fields: `None` for an actor
     /// block whatever the header says, `Some(0)` for a subobject whose GUID is

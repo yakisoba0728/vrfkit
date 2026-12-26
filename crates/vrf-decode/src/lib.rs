@@ -47,7 +47,7 @@
 //!
 //! | Feature | Brings in |
 //! |---------|-----------|
-//! | `overlay` | `OverlayTable`, `apply_overlay_with_handle`, `OVERLAY_TABLE` and the checksum and scoped tables |
+//! | `overlay` | `OverlayTable`, `resolve_overlay`, `apply_overlay_resolved`, `OVERLAY_TABLE` and the checksum and scoped tables |
 //! | `array` | RepLayout arrays via `decode_struct_array` and schemas such as `COMBAT_ROUNDS_SCHEMA` |
 //! | `structs` | Named struct blob decoders in `structs` |
 //! | `effect` | `EffectContainer` array decoders in `effect` |
@@ -135,10 +135,9 @@ pub use effect::{
 pub use overlay::{
     DecodeErrorKind, GroupHashState, MAX_OVERLAY_ERROR_BUCKETS, OverlayEntry, OverlayErrorReport,
     OverlayErrorRow, OverlayHandleEntry, OverlayResolution, OverlayResult, OverlayStats,
-    OverlayTable, apply_overlay, apply_overlay_resolved, apply_overlay_with_checksum,
-    apply_overlay_with_handle, canonical_group, group_hash_state, lookup_checksum,
-    resolve_field_type, resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed,
-    resolve_overlay, validate_overlay_resolved,
+    OverlayTable, apply_overlay_resolved, canonical_group, group_hash_state, lookup_checksum,
+    resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed, resolve_overlay,
+    validate_overlay_resolved,
 };
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};

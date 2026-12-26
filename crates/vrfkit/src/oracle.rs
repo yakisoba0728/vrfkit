@@ -111,43 +111,71 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
     eprintln!("branch: {branch}");
     eprintln!("validating RepLayout grammar on framed ReplayData content blocks...");
 
-    let mut pass = Pass::new(&replay)?;
+    let walk = walk_replay_data(input, &replay)?;
+    let elapsed = start.elapsed();
+    let stats = walk.pass.reader.stats();
+
+    print_block_counts(branch, stats);
+    print_stream_counts(&walk, stats);
+    println!();
+    let verdict = verdict_from_stats(stats, walk.trailing_bytes);
+    print_pass_rate(stats);
+    print_failures(walk.pass.channels.stream_failures(), stats, diagnostics);
+
+    println!();
+    println!("  Elapsed: {:.2?}", elapsed);
+    // The exit code in words, so a terminal and `$?` cannot disagree.
+    println!("  VERDICT: {}", verdict_line(verdict));
+
+    Ok(verdict)
+}
+
+/// The finished ReplayData walk, and what it passed over.
+struct Walk<'a> {
+    pass: Pass<'a>,
+    /// Counted, not merely skipped: see [`checkpoint_scope_note`].
+    checkpoint_chunks: u64,
+    /// Decompressed ReplayData bytes no reader consumed.
+    trailing_bytes: u64,
+    unknown_chunks: u64,
+}
+
+/// Walk every ReplayData chunk, counting only, then close the stream.
+fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a>, CliError> {
+    let mut pass = Pass::new(replay)?;
     // Counted as every pass does, never printed.
     let mut sink = ExportStats::default();
-    // Counted, not merely skipped: see `checkpoint_scope_note`.
     let mut checkpoint_chunks: u64 = 0;
-    let mut replay_data_trailing_bytes = 0u64;
-    let unknown_chunks = input.for_each_chunk(&replay, &mut |chunk| {
+    let mut trailing_bytes = 0u64;
+    let unknown_chunks = input.for_each_chunk(replay, &mut |chunk| {
         match chunk {
             Chunk::Checkpoint(_) => checkpoint_chunks += 1,
             Chunk::ReplayData(frames, unread) => {
-                replay_data_trailing_bytes += unread as u64;
+                trailing_bytes += unread as u64;
                 pass.walk_for_stats(frames, &mut sink)?;
             }
             Chunk::Event(_) => {}
         }
         Ok(())
     })?;
-
     pass.reader.finish();
-    let stats = pass.reader.stats();
-    let elapsed = start.elapsed();
+    Ok(Walk {
+        pass,
+        checkpoint_chunks,
+        trailing_bytes,
+        unknown_chunks,
+    })
+}
 
-    let total_content = stats.content_blocks;
-    let rep_layout = stats.rep_layout_blocks;
-    let class_net = stats.class_net_cache_blocks;
-    let malformed = stats.malformed_content_blocks;
-    let deleted = stats.deleted_blocks;
-    let rpc_payloads_lost = report::count_or_unknown(stats.rpc_payloads_lost());
-    let failed = stats.lost_content_blocks();
-
+/// The report's opening block: content blocks and why any were lost.
+fn print_block_counts(branch: &str, stats: &NetStats) {
     println!();
     println!("=== Validation Oracle ===");
     println!("  Branch:               {branch}");
-    println!("  Total content blocks: {total_content}");
-    println!("    RepLayout:          {rep_layout}");
-    println!("    ClassNetCache:      {class_net}");
-    println!("    Deleted:            {deleted}");
+    println!("  Total content blocks: {}", stats.content_blocks);
+    println!("    RepLayout:          {}", stats.rep_layout_blocks);
+    println!("    ClassNetCache:      {}", stats.class_net_cache_blocks);
+    println!("    Deleted:            {}", stats.deleted_blocks);
     println!("    Malformed packets:  {}", stats.malformed_packets);
     println!("    Partial bunches:    {}", report::partial_bunches(stats));
     println!("    Partial causes:     {}", report::partial_causes(stats));
@@ -164,18 +192,25 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
         "    Package map exports: {} ({} with RepLayout export)",
         stats.package_map_exports, stats.rep_layout_export_bunches
     );
-    println!("    Malformed framing:  {malformed}");
+    println!("    Malformed framing:  {}", stats.malformed_content_blocks);
     println!(
         "    Content framing fails: {}",
         stats.content_block_framing_failures
     );
     println!("    Transform failed:   {}", stats.transform_failures);
     println!("    Field stream failed:{}", stats.field_stream_failures);
-    println!("    RPC payload lost:   {rpc_payloads_lost}");
+    println!(
+        "    RPC payload lost:   {}",
+        report::count_or_unknown(stats.rpc_payloads_lost())
+    );
     println!(
         "    RPC unresolved/raw:{}",
         stats.unresolved_rpc_payloads_preserved
     );
+}
+
+/// What the walk emitted, left unread and did not cover.
+fn print_stream_counts(walk: &Walk<'_>, stats: &NetStats) {
     println!("  Fields emitted:       {}", stats.fields);
     println!("  RPCs emitted:         {}", stats.rpcs);
     println!("  Skipped bits:         {}", stats.skipped_bits);
@@ -187,45 +222,47 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
         "  State resource limits: {} channel / {} partial reassembly",
         stats.channel_state_limit_failures, stats.partial_resource_limit_failures
     );
-    println!(
-        "  ReplayData unread:    {} bytes",
-        replay_data_trailing_bytes
-    );
-    println!("  ReplayData frames:    {}", pass.frames);
-    println!("  Unknown chunks:       {unknown_chunks}");
+    println!("  ReplayData unread:    {} bytes", walk.trailing_bytes);
+    println!("  ReplayData frames:    {}", walk.pass.frames);
+    println!("  Unknown chunks:       {}", walk.unknown_chunks);
     println!(
         "  Frame skips:          {}",
-        report::frame_skips(&pass.frame_skips)
+        report::frame_skips(&walk.pass.frame_skips)
     );
     println!(
         "  Frame times:          {} non-finite",
-        pass.non_finite_frame_times
+        walk.pass.non_finite_frame_times
     );
     println!("  Packets:              {}", stats.packets);
     println!("  Bunches:              {}", stats.bunches);
     println!("  Actor opens:          {}", stats.actor_opens);
     println!("  Actor closes:         {}", stats.actor_closes);
-    if let Some(note) = checkpoint_scope_note(checkpoint_chunks) {
+    if let Some(note) = checkpoint_scope_note(walk.checkpoint_chunks) {
         println!("  NOT COVERED:          {note}");
     }
     if let Some(note) = partial_reassembly_scope_note(stats.partial_errors) {
         println!("  NOT COVERED:          {note}");
     }
-    println!();
+}
 
-    // The rate is over classified blocks (RepLayout + ClassNetCache).
-    let total_with_content = rep_layout + class_net;
-    let verdict = verdict_from_stats(stats, replay_data_trailing_bytes);
+/// The rate over classified blocks (RepLayout + ClassNetCache).
+fn print_pass_rate(stats: &NetStats) {
+    let total_with_content = stats.rep_layout_blocks + stats.class_net_cache_blocks;
     if total_with_content == 0 {
         println!("  No content blocks found - cannot validate.");
     } else {
-        println!("{}", pass_rate_line(total_with_content, failed));
+        println!(
+            "{}",
+            pass_rate_line(total_with_content, stats.lost_content_blocks())
+        );
     }
+}
 
-    // The counters above say how many payload-stage failures; these say which.
-    // Both headers print at zero: a section that appears only when non-empty
-    // cannot tell "nothing failed" from "this report stopped running".
-    let stream_failures = pass.channels.stream_failures();
+/// Which payload-stage failures the counters above count: the retained stream
+/// failure lines, then the diagnostic events. Both headers print at zero: a
+/// section that appears only when non-empty cannot tell "nothing failed" from
+/// "this report stopped running".
+fn print_failures(stream_failures: &[String], stats: &NetStats, diagnostics: bool) {
     println!();
     println!("=== Stream failures ({} shown) ===", stream_failures.len());
     for line in stream_failures {
@@ -260,13 +297,6 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
         println!();
         println!("  (use --diagnostics to see full event dumps)");
     }
-
-    println!();
-    println!("  Elapsed: {:.2?}", elapsed);
-    // The exit code in words, so a terminal and `$?` cannot disagree.
-    println!("  VERDICT: {}", verdict_line(verdict));
-
-    Ok(verdict)
 }
 
 /// The `NOT COVERED` line for the Checkpoint chunks this oracle skips, stated
@@ -325,7 +355,9 @@ fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
 }
 
 /// Print a breakdown of where skipped bits come from, zeros included, so a
-/// category that stops being recorded stays visible. `SkipReason` is
+/// category that stops being recorded stays visible. It tallies the retained
+/// events only: those dropped at the log's cap, counted in the header above,
+/// are in no row. `SkipReason` is
 /// `#[non_exhaustive]`: a reason this match has no case for is tallied as
 /// `Unclassified`, never dropped from the breakdown.
 fn print_skip_breakdown(events: &[DiagnosticEvent]) {

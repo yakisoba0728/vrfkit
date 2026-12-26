@@ -19,7 +19,7 @@ use vrf_schema::NetGuidCache;
 
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
-use crate::error::CliError;
+use crate::error::{CliError, io_at};
 use crate::json::{Object, Optional, verbatim};
 use crate::sink::{ExportStats, PlayerIdentity};
 
@@ -67,8 +67,7 @@ pub fn write_manifest(
         // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
         // 1601), raw: the wire records no timezone.
         .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy; the header's validated
-        // network_version (19) is not emitted.
+        // The info section's unvalidated copy.
         .add("info_network_version", info.network_version)
         // The header's own, validated copies (19 and 32): the unvalidated
         // `info_network_version` above is the one that differs between builds.
@@ -171,7 +170,7 @@ pub fn write_manifest(
     doc.finish();
     text.push('\n');
 
-    fs::write(path, text)?;
+    fs::write(path, text).map_err(|error| io_at(path, error))?;
     Ok(())
 }
 
@@ -200,8 +199,9 @@ fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
 
 fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     let run = quality.run;
-    // First: the verdict on whether anything is missing from the tables, from
-    // the function `validate` prints. Everything after it is evidence.
+    // First: the verdict on whether anything is missing from the main pass's
+    // tables, from the function `validate` prints. The snapshot pass's own
+    // failures are only in `checkpoints.net`. Everything after it is evidence.
     out.add("content_blocks_lost", quality.net.lost_content_blocks())
         .add("chunks_processed", run.chunks_processed)
         .add("unknown_chunks", run.unknown_chunks)
@@ -289,6 +289,12 @@ fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     .add("checkpoint_partial_bits", cp.partial_bits)
     .add("checkpoint_actor_rows_dropped", cp.actor_rows_dropped)
     .add("checkpoint_movement_rows_dropped", cp.movement_rows_dropped)
+    .add("checkpoint_dropped_field_exports", cp.dropped_field_exports)
+    .add(
+        "checkpoint_replaced_export_groups",
+        cp.replaced_export_groups,
+    )
+    .add("checkpoint_renamed_field_exports", cp.renamed_field_exports)
     .object("net", |net| write_net(net, &cp.net))
     .object("sink", |sink| write_sink(sink, &cp.sink));
 }
@@ -357,6 +363,34 @@ mod tests {
         let mut text = String::new();
         write_player(&mut text, guid, id);
         text
+    }
+
+    /// The path says which export could not be finished.
+    #[test]
+    fn a_manifest_that_cannot_be_written_names_its_path() {
+        let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        let directory = vrf_testkit::TestDir::temp();
+        let path = directory.path().join("absent").join("manifest.json");
+        let error = write_manifest(
+            &path,
+            "match.vrf",
+            0,
+            &preamble,
+            &NetGuidCache::default(),
+            &[],
+            &ManifestQuality {
+                run: &RunTotals::default(),
+                net: &NetStats::default(),
+                error_report: &OverlayErrorReport::default(),
+                checkpoints: None,
+            },
+        )
+        .expect_err("the directory does not exist");
+        assert!(matches!(error, CliError::Io(_)), "{error:?}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]
@@ -463,6 +497,9 @@ mod tests {
             partial_bits: next("checkpoint_partial_bits"),
             actor_rows_dropped: next("checkpoint_actor_rows_dropped"),
             movement_rows_dropped: next("checkpoint_movement_rows_dropped"),
+            dropped_field_exports: next("checkpoint_dropped_field_exports"),
+            replaced_export_groups: next("checkpoint_replaced_export_groups"),
+            renamed_field_exports: next("checkpoint_renamed_field_exports"),
             sink: ExportStats::default(),
             net: NetStats::default(),
         };

@@ -45,8 +45,12 @@ use super::{ChannelState, ExportSink};
 /// declares their layouts under the class (native, or the `/Game/` Blueprint
 /// class the replay declares), and the AbilitySystem `_ClassNetCache` group is
 /// declared with an incomplete function table, so its RPC stream stays
-/// unresolved and is brute-forced at fc=34; every remapped component's RPC rows
-/// stay bare.
+/// unresolved and is brute-forced at fc=34. The table never binds those
+/// components' RPC blocks, but `resolve_cnc_for_instance_name` can, by name
+/// alone: where a replay declares the native
+/// `AttachedDamageSectionComponent_ClassNetCache`, `AttachedDamageSection` binds
+/// to it, and handles 0 and 1, which only the Blueprint class declares, stay
+/// unnamed. The armour tools read both shapes.
 ///
 /// The pairs are read from the shipped game by `tools/extract_component_classes`
 /// (docs/DATA.md, "Reading component classes out of the game", has the
@@ -130,12 +134,12 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("AresAttributeSet_2", "/Script/ShooterGame.AresAttributeSet", GroupKind::RepLayout),
 ];
 
-/// Everything a block's resolution reads that is not cache state. All six
-/// header fields stay in the key though each branch ignores some, and the
-/// channel's archetype joins them: it is the one thing the resolution reads from
-/// `ChannelState`, so keying on it is what lets an actor open or close leave the
-/// memo standing. Dropping a field the resolution does read is silent byte
-/// movement, while an over-precise key costs entries.
+/// Everything a block's resolution reads that is not cache state. The channel,
+/// the actor and four header fields stay in the key though each branch ignores
+/// some, and the channel's archetype joins them: it is the one thing the
+/// resolution reads from `ChannelState`, so keying on it is what lets an actor
+/// open or close leave the memo standing. Dropping a field the resolution does
+/// read is silent byte movement, while an over-precise key costs entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlockKey {
     channel_index: u32,

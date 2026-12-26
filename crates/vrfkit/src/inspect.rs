@@ -3,6 +3,7 @@
 //! document carrying every header and info field the container parses.
 
 use std::fmt::Write;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use vrf_container::{ChunkType, Preamble};
@@ -56,12 +57,12 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     // The preamble and each chunk header are read from the file; no payload is.
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let file_size = input.len();
+    let mut out = io::stdout();
     if json {
         let counts = count_chunks(input)?;
-        print!(
-            "{}",
-            inspect_json(&preamble, file_size, &counts, redact_identifiers)
-        );
+        let text = inspect_json(&preamble, file_size, &counts, redact_identifiers);
+        out.write_all(text.as_bytes())?;
+        out.flush()?;
         return Ok(());
     }
 
@@ -69,58 +70,71 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     let header = &preamble.header;
     let ver = &header.replay_version;
 
-    println!("=== Replay Info ===");
-    println!("  File size:        {} bytes", input.len());
-    println!("  Duration:         {} ms", info.length_in_ms);
-    println!("  Compressed:       {}", info.compressed);
-    println!("  Encrypted:        {}", info.encrypted);
-    println!(
+    writeln!(out, "=== Replay Info ===")?;
+    writeln!(out, "  File size:        {} bytes", input.len())?;
+    writeln!(out, "  Duration:         {} ms", info.length_in_ms)?;
+    writeln!(out, "  Compressed:       {}", info.compressed)?;
+    writeln!(out, "  Encrypted:        {}", info.encrypted)?;
+    writeln!(
+        out,
         "  Friendly name:    {}",
         friendly_name(&info.friendly_name, redact_identifiers)
-    );
+    )?;
 
-    println!();
-    println!("=== Header ===");
-    println!(
+    writeln!(out)?;
+    writeln!(out, "=== Header ===")?;
+    writeln!(
+        out,
         "  Replay version:   {}.{}.{} (changelist {})",
         ver.major, ver.minor, ver.patch, ver.changelist
-    );
-    println!("  Branch:           {}", ver.branch);
-    println!("  Network version:  {}", header.network_version);
-    println!(
+    )?;
+    writeln!(out, "  Branch:           {}", ver.branch)?;
+    writeln!(out, "  Network version:  {}", header.network_version)?;
+    writeln!(
+        out,
         "  Engine net proto: {}",
         header.engine_network_protocol_version
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  Game net proto:   {}",
         header.game_network_protocol_version
-    );
-    println!("  Flags:            0x{:04X}", header.flags);
-    println!(
+    )?;
+    writeln!(out, "  Flags:            0x{:04X}", header.flags)?;
+    writeln!(
+        out,
         "    HasStreamingFixes:      {}",
         header.flags & vrf_frame::FLAG_HAS_STREAMING_FIXES != 0
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "    GameSpecificFrameData:  {}",
         header.flags & vrf_frame::FLAG_GAME_SPECIFIC_FRAME_DATA != 0
-    );
-    println!("  Platform:         {}", header.platform);
-    println!("  Levels:           {}", header.level_names_and_times.len());
+    )?;
+    writeln!(out, "  Platform:         {}", header.platform)?;
+    writeln!(
+        out,
+        "  Levels:           {}",
+        header.level_names_and_times.len()
+    )?;
 
-    println!();
-    println!("=== Chunks ===");
+    writeln!(out)?;
+    writeln!(out, "=== Chunks ===")?;
     let counts = count_chunks(input)?;
     let (replay_data_count, total_replay_data_bytes) =
         (counts.replay_data, counts.replay_data_bytes);
     let (checkpoint_count, event_count) = (counts.checkpoint, counts.event);
     let (unknown_count, header_count) = (counts.unknown, counts.header);
 
-    println!("  ReplayData:   {replay_data_count:>6} chunks ({total_replay_data_bytes} bytes)");
-    println!("  Checkpoint:   {checkpoint_count:>6} chunks");
-    println!("  Event:        {event_count:>6} chunks");
+    writeln!(
+        out,
+        "  ReplayData:   {replay_data_count:>6} chunks ({total_replay_data_bytes} bytes)"
+    )?;
+    writeln!(out, "  Checkpoint:   {checkpoint_count:>6} chunks")?;
+    writeln!(out, "  Event:        {event_count:>6} chunks")?;
     // Zero included, so a `ChunkType::from_raw` regression cannot hide.
-    println!("  Unknown:      {unknown_count:>6} chunks");
-    println!("  Header (extra):{header_count:>5} chunks");
+    writeln!(out, "  Unknown:      {unknown_count:>6} chunks")?;
+    writeln!(out, "  Header (extra):{header_count:>5} chunks")?;
 
     Ok(())
 }
