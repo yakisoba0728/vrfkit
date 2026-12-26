@@ -73,6 +73,7 @@ pub struct CheckpointSummary {
     pub packets: u32,
     pub frames: u32,
     pub field_rows: u64,
+    /// Decoded moves, including prefixes and rows intentionally omitted by the caller.
     pub movement_rows: u64,
     pub actor_rows: u64,
     pub partial_rows: u64,
@@ -102,6 +103,7 @@ pub struct CheckpointTotals {
     pub packets: u64,
     pub frames: u64,
     pub field_rows: u64,
+    /// Decoded moves, including prefixes and rows intentionally omitted by the caller.
     pub movement_rows: u64,
     pub actor_rows: u64,
     pub partial_rows: u64,
@@ -322,21 +324,18 @@ pub(crate) fn decode_checkpoint<'a, 'p>(
             // Use the same table parser with its no-op observer. No declaration
             // strings, checkpoint blocks or packet records leave this pass.
             pass.channels.enable_failure_aggregate(include_payloads);
-            pass.channels.discarded_movement_rows = Some(0);
             let tables = read_checkpoint_tables(plain, &mut pass.cache)
                 .map_err(|error| metadata.schema_error(error))?;
             let fields = stats.fields_emitted;
             let actors = stats.actor_opens + stats.actor_closes;
-            pass.walk_for_stats(&plain[tables.frame_offset..], stats)
+            let movement = pass
+                .walk_for_stats(&plain[tables.frame_offset..], stats)
                 .map_err(|error| metadata.frame_error(error))?;
             pass.reader.finish();
             let rows = CheckpointRows {
                 fields: stats.fields_emitted - fields,
                 actors: stats.actor_opens + stats.actor_closes - actors,
-                movement: pass
-                    .channels
-                    .discarded_movement_rows
-                    .expect("count enabled above"),
+                movement,
                 ..CheckpointRows::default()
             };
             (tables, rows)
@@ -420,7 +419,7 @@ fn decode_records(
             partial.checkpoint_id = Some(metadata.identity.checkpoint_id.clone());
         }
         rows.fields += buffers.fields.len() as u64;
-        rows.movement += buffers.movement.len() as u64;
+        rows.movement += buffers.movement_count();
         rows.actors += buffers.actors.len() as u64;
         rows.partials += buffers.partials.len() as u64;
         rows.blocks += buffers.checkpoint_blocks.len() as u64;

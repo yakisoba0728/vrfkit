@@ -157,6 +157,7 @@ impl Batch {
             wire_values: Some(&self.values),
             actors: &[],
             partials: &[],
+            movement_count: 0,
             movement: &[],
             movement_provenance: &[],
             movement_wire: None,

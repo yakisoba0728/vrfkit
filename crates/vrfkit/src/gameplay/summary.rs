@@ -280,7 +280,9 @@ pub fn read_path(
     let mut builder = MatchBuilder::default();
     let replay = crate::ReplayReader.read_path_with_options(
         path,
-        crate::ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES),
+        crate::ReadOptions::default()
+            .with_wire_routes(MatchBuilder::WIRE_ROUTES)
+            .with_movement_rows(false),
         |event| builder.observe(&event),
     )?;
     let game = builder

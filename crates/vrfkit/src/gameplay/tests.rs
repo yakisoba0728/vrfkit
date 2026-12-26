@@ -40,6 +40,7 @@ pub(super) fn batch<'a>(
     ReplayRecords {
         fields: &[],
         actors: &[],
+        movement_count: movement.len() as u64,
         movement,
         movement_provenance: provenance,
         movement_wire: None,

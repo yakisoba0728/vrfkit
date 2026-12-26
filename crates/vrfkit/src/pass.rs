@@ -115,17 +115,23 @@ impl<'a> Pass<'a> {
     }
 
     /// Diagnostics consume every decode and counter without retaining rows.
+    /// Return the number of decoded movements for the checkpoint totals.
     pub fn walk_for_stats(
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-    ) -> Result<(), CliError> {
+    ) -> Result<u64, CliError> {
         debug_assert!(self.block_scope.is_none());
         debug_assert_eq!(
             self.buffers.movement_capture,
             crate::sink::MovementCapture::Rows
         );
-        self.walk_inner(frames, stats, SinkMode::Counts, |_| Ok(()))
+        let mut movement = 0;
+        self.walk_inner(frames, stats, SinkMode::Counts, |buffers| {
+            movement += buffers.movement_count();
+            Ok(())
+        })?;
+        Ok(movement)
     }
 
     fn walk_inner(

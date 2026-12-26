@@ -99,8 +99,6 @@ pub struct ChannelState {
     stream_failures: Vec<String>,
     /// Opt-in for `diag`; `None` elsewhere, so export pays no sampling cost.
     failures: Option<FailureAggregate>,
-    /// Only checkpoint diagnostics report the number of discarded moves.
-    pub(crate) discarded_movement_rows: Option<u64>,
     /// PlayerState actor NetGUID -> [`PlayerIdentity`], filled by `on_field`.
     players: FxHashMap<u32, PlayerIdentity>,
 }
@@ -642,14 +640,15 @@ mod stats_tests {
     }
 }
 
-/// Readers always retain source context, including when they ask for wire
-/// values. The CLI allocates neither companion buffer.
+/// Every retained Reader row has its source context. Export and counts
+/// modes allocate neither companion buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MovementCapture {
     #[default]
     Rows,
     Provenance,
     Wire,
+    Counts,
 }
 
 /// The record buffers a sink fills for one packet, lent so their capacity
@@ -661,6 +660,8 @@ pub struct RecordBuffers {
     pub fields: Vec<FieldRecord>,
     pub wire: Option<Box<crate::wire::Capture>>,
     pub movement: Vec<MovementRecord>,
+    /// Decoded without materializing rows in diagnostics and counts mode.
+    pub omitted_movement: u64,
     /// Companion rows are collected only for consumers that request them.
     pub movement_provenance: Vec<MovementProvenance>,
     pub movement_wire: Vec<vrf_movement::MovementWire>,
@@ -671,6 +672,10 @@ pub struct RecordBuffers {
 }
 
 impl RecordBuffers {
+    pub fn movement_count(&self) -> u64 {
+        self.omitted_movement + self.movement.len() as u64
+    }
+
     pub fn set_wire_capture(&mut self, routes: crate::wire::Routes, branch: &str) {
         self.wire = (routes != crate::wire::Routes::NONE)
             .then(|| Box::new(crate::wire::Capture::new(branch, routes)));
@@ -761,6 +766,7 @@ impl<'a> ExportSink<'a> {
             wire.clear_packet();
         }
         records.movement.clear();
+        records.omitted_movement = 0;
         records.movement_provenance.clear();
         records.movement_wire.clear();
         records.actors.clear();

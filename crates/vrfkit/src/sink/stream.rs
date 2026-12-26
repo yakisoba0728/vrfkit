@@ -347,11 +347,11 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let report = if !self.mode.retain_rows() {
+        let report = if !self.mode.retain_rows()
+            || self.records.movement_capture == MovementCapture::Counts
+        {
             let report = RpcDecodeReport::decode(&mut rpc_reader, |_, _| {});
-            if let Some(count) = &mut self.channel_state.discarded_movement_rows {
-                *count += u64::from(report.counts.total_moves);
-            }
+            self.records.omitted_movement += u64::from(report.counts.total_moves);
             report
         } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
@@ -1801,6 +1801,7 @@ mod tests {
             MovementCapture::Rows,
             MovementCapture::Provenance,
             MovementCapture::Wire,
+            MovementCapture::Counts,
         ] {
             for cut in [true, false] {
                 let mut bits = prefix.clone();
@@ -1819,7 +1820,11 @@ mod tests {
                     bits.len() as u32,
                     BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
                 );
-                assert_eq!(sink.records.movement.len(), 1);
+                assert_eq!(
+                    sink.records.movement.len(),
+                    usize::from(capture != MovementCapture::Counts)
+                );
+                assert_eq!(sink.records.movement_count(), 1);
                 assert_eq!(
                     sink.records.fields[0].raw_bits.as_deref(),
                     Some(packed.as_slice())
@@ -1839,9 +1844,13 @@ mod tests {
     #[test]
     fn stats_only_movement_counts_partial_and_complete_rpcs_without_materializing_rows() {
         let mut totals = Vec::new();
-        for (retain, count) in [(true, false), (false, true), (false, false)] {
+        for (retain, capture) in [
+            (true, MovementCapture::Rows),
+            (false, MovementCapture::Rows),
+            (true, MovementCapture::Counts),
+        ] {
             let mut rig = movement_test_rig();
-            rig.state.discarded_movement_rows = count.then_some(0);
+            rig.records.movement_capture = capture;
             let mut sink = rig.sink();
             sink.set_retain_rows(retain);
             sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
@@ -1864,16 +1873,18 @@ mod tests {
             assert_eq!(sink.stats.movement_component_complete, 2);
             assert_eq!(sink.stats.movement_component_errors, 1);
             if retain {
-                assert_eq!(sink.records.movement.len(), 5);
                 assert_eq!(sink.records.fields.len(), 3);
                 assert!(sink.records.fields[2].raw_bits.is_some());
             } else {
-                assert_eq!(
-                    sink.channel_state.discarded_movement_rows,
-                    count.then_some(5)
-                );
-                assert_eq!(sink.records.movement.capacity(), 0);
                 assert_eq!(sink.records.fields.capacity(), 0);
+            }
+            assert_eq!(sink.records.movement_count(), 5);
+            if !retain || capture == MovementCapture::Counts {
+                assert_eq!(sink.records.movement.capacity(), 0);
+                assert_eq!(sink.records.movement_provenance.capacity(), 0);
+                assert_eq!(sink.records.movement_wire.capacity(), 0);
+            } else {
+                assert_eq!(sink.records.movement.len(), 5);
             }
             totals.push(sink.stats.counters());
         }

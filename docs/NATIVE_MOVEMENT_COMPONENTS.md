@@ -137,6 +137,12 @@ in that case. The sink adds the prefix counts and one loss for the hard
 error. Earlier soft errors, skipped properties and component attempts remain
 visible in both main and checkpoint counters.
 
+The Reader can count moves without retaining samples. Set
+`ReadOptions::with_movement_rows(false)` and inspect each packet's
+`movement_count`. RPC validation, error handling, failed raw fields and
+the pass totals remain the same. See [movement source identities](RUST_API.md#movement-source-identities)
+for the interaction with optional wire fields.
+
 A 29-build scan of 1,073 main streams observed 243,883,381 nonempty RPCs.
 All had their own zero handle with no trailing bits, one updates array, and
 no orphaned or null-character components. Of 2,044,491,863 complete component

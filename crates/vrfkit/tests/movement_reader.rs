@@ -420,3 +420,73 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
         );
     }
 }
+
+#[test]
+fn count_only_preserves_every_prefix_field_and_checkpoint_total() {
+    for input in [&[][..], &[true][..]] {
+        let bytes = with_snapshots(replay(input));
+        let mut reference = None;
+        let base = ReadOptions::default().with_checkpoints(true);
+        for (options, retained, wire) in [
+            (base, true, false),
+            (base.with_movement_rows(false), false, false),
+            (
+                base.with_movement_wire(true).with_movement_rows(false),
+                false,
+                false,
+            ),
+            (
+                base.with_movement_rows(false).with_movement_wire(true),
+                true,
+                true,
+            ),
+            (
+                base.with_movement_rows(false).with_movement_rows(true),
+                true,
+                false,
+            ),
+        ] {
+            let mut batches = Vec::new();
+            let mut moves = [0; 3];
+            let mut snapshots = Vec::new();
+            let summary = ReplayReader
+                .read_with_options(&bytes, options, |event| {
+                    let (scope, batch) = match event {
+                        ReplayEvent::Records(batch) => (0, batch),
+                        ReplayEvent::Checkpoint(CheckpointEvent::Records {
+                            checkpoint,
+                            records,
+                            ..
+                        }) => (1 + checkpoint.identity.checkpoint_index as usize, records),
+                        ReplayEvent::Checkpoint(CheckpointEvent::Summary(snapshot)) => {
+                            assert_eq!(snapshot.movement_rows, 4);
+                            snapshots.push(format!("{snapshot:?}"));
+                            return Ok::<_, Infallible>(());
+                        }
+                        _ => return Ok(()),
+                    };
+                    moves[scope] += batch.movement_count;
+                    let n = if retained {
+                        batch.movement_count as usize
+                    } else {
+                        0
+                    };
+                    assert_eq!(batch.movement.len(), n);
+                    assert_eq!(batch.movement_provenance.len(), n);
+                    check_move_wire(batch, wire);
+                    batches.push((scope, batch.movement_count, format!("{:?}", batch.fields)));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(moves, [4, 4, 4]);
+            assert_eq!(summary.movement_rows, 4);
+            assert_eq!(summary.checkpoints.movement_rows, 8);
+            let observation = (batches, snapshots, format!("{summary:?}"));
+            if let Some(expected) = &reference {
+                assert_eq!(&observation, expected);
+            } else {
+                reference = Some(observation);
+            }
+        }
+    }
+}

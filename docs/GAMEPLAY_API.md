@@ -47,8 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For an existing Reader pass, make a fresh `MatchBuilder::default()`. Use
 `ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES)` to
 include reward history. `gameplay::read_path` requests this set, currently
-just `Route::TrackedRewards`. To collect all other wire observations and
-their counts in the same pass, use `with_wire_values(true)` instead. Feed
+just `Route::TrackedRewards`. It counts movement without retaining sample
+rows. To collect all other wire observations and their counts in the same
+pass, use `with_wire_values(true)` with a Reader and match builder. Feed
 every callback to `builder.observe(&event)`, including metadata. After the
 Reader returns `Ok(replay)`, call `builder.finish(&replay)`. It verifies the
 branch and the physical counts of actors, fields and native Events. Use the

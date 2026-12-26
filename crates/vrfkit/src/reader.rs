@@ -53,6 +53,9 @@ pub struct ReadOptions {
     pub checkpoints: bool,
     /// Include the extra per-move fields in [`ReplayRecords::movement_wire`].
     pub movement_wire: bool,
+    /// Omit movement rows while preserving counts and field evidence.
+    /// An explicit `movement_wire` request takes precedence.
+    pub omit_movement_rows: bool,
     /// Identities selected for declaration-checked [`crate::wire`] values and counters.
     pub wire_routes: crate::wire::Routes,
 }
@@ -77,6 +80,22 @@ impl ReadOptions {
     #[must_use]
     pub const fn with_movement_wire(mut self, enabled: bool) -> Self {
         self.movement_wire = enabled;
+        if enabled {
+            self.omit_movement_rows = false;
+        }
+        self
+    }
+
+    /// Retain decoded movement rows and provenance (the default), or count
+    /// them without materializing them. Disabling rows also disables movement
+    /// wire values. Requesting [`Self::with_movement_wire`] later enables both.
+    /// Failed RPCs retain their raw payload in either mode.
+    #[must_use]
+    pub const fn with_movement_rows(mut self, enabled: bool) -> Self {
+        self.omit_movement_rows = !enabled;
+        if !enabled {
+            self.movement_wire = false;
+        }
         self
     }
 
@@ -104,6 +123,8 @@ impl ReadOptions {
     fn movement_capture(self) -> MovementCapture {
         if self.movement_wire {
             MovementCapture::Wire
+        } else if self.omit_movement_rows {
+            MovementCapture::Counts
         } else {
             MovementCapture::Provenance
         }
@@ -125,9 +146,13 @@ pub struct ReplayRecords<'a> {
     /// Packet-local source ranges and typed results. When enabled,
     /// a packet with no matching fields carries an empty slice.
     pub wire_values: Option<&'a [crate::wire::Observation]>,
+    /// Number of moves decoded in this callback, including any emitted
+    /// prefix before an error. Includes moves counted without retaining rows.
+    pub movement_count: u64,
+    /// Empty when [`ReadOptions::with_movement_rows`] disables row capture.
     pub movement: &'a [MovementRecord],
     /// One source context for each movement row, in exactly the same order.
-    /// Captured by every Reader call; ordinary CLI Parquet output is unchanged.
+    /// Empty when movement rows are disabled. CLI Parquet output is unchanged.
     /// Like the rows, these identities remain provisional until success.
     pub movement_provenance: &'a [MovementProvenance],
     /// Exactly one entry per [`Self::movement`] row, in the same order,
@@ -148,6 +173,7 @@ impl<'a> ReplayRecords<'a> {
                 .as_ref()
                 .map_or(crate::wire::Routes::NONE, |w| w.counts.routes),
             wire_values: buffers.wire.as_ref().map(|wire| wire.rows.as_slice()),
+            movement_count: buffers.movement_count(),
             movement: &buffers.movement,
             movement_provenance: &buffers.movement_provenance,
             movement_wire: (buffers.movement_capture == MovementCapture::Wire)
@@ -161,7 +187,7 @@ impl<'a> ReplayRecords<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
-            && self.movement.is_empty()
+            && self.movement_count == 0
             && self.actors.is_empty()
             && self.partials.is_empty()
     }
@@ -211,6 +237,7 @@ pub struct ReplaySummary {
     pub event_chunks: u64,
     pub event_trailing_bytes: u64,
     pub field_rows: u64,
+    /// Decoded moves, including prefixes and rows intentionally omitted by the caller.
     pub movement_rows: u64,
     pub actor_rows: u64,
     pub partial_rows: u64,
@@ -505,7 +532,7 @@ impl RowCounts {
         if !batch.is_empty() {
             consumer(ReplayEvent::Records(batch))?;
             self.fields += batch.fields.len() as u64;
-            self.movement += batch.movement.len() as u64;
+            self.movement += batch.movement_count;
             self.actors += batch.actors.len() as u64;
             self.partials += batch.partials.len() as u64;
         }

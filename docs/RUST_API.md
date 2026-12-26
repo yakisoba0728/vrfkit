@@ -275,9 +275,10 @@ Inspect the separate evidence:
   to 32 frequent identities; `stream_failures` retains up to 32 descriptions.
 - `frame_skips`, trailing-byte counts, unknown chunks and non-finite frame
   times identify material that was not fully interpreted.
-- Row counts measure emitted data, not gameplay-semantic coverage. Raw field
-  windows remain additive to typed values. Successfully decoded movement does
-  not necessarily retain a duplicate raw RPC, as in the existing export.
+- Row counts describe the decode. In particular, `movement_rows` includes
+  moves counted without materializing them. Successfully decoded movement may
+  omit a duplicate raw RPC, as in the existing export. Raw field windows
+  remain available alongside typed field values.
 
 The shared CLI implementation is also callable through `run_cli`, which
 preserves command-line output and exit codes. Use `ReplayReader` for a
@@ -518,9 +519,22 @@ member declarations before invoking them.
 Each `ReplayEvent::Records` batch supplies `movement_provenance` in the same
 order and with the same length as `movement`. It identifies the actual initial
 and completing packets, actor/object/channel, content block, RPC callback,
-sparse update index, property occurrences and move ordinal. Every Reader call
-captures this companion slice; consumers can borrow it or clone selected rows.
+sparse update index, property occurrences and move ordinal. The default Reader
+captures this companion slice. Consumers can borrow it or clone selected rows.
 The CLI's existing Parquet schema and collection path remain unchanged.
+
+When you only need fields, actor changes or gameplay evidence, pass
+`ReadOptions::default().with_movement_rows(false)`. The decoder still
+checks the complete RPC. The packet's `movement_count` includes every
+decoded move up to a failure. The `movement` and `movement_provenance`
+slices stay empty and `movement_wire` is `None`. A failed RPC retains the
+same raw payload in `fields`. The main and checkpoint `movement_rows`
+totals include these moves. With row capture enabled, `movement_count`
+equals `movement.len() as u64`.
+
+Disabling rows also turns off wire capture for movement. A subsequent
+`with_movement_wire(true)` enables both. This is independent of
+`with_wire_routes`, which controls companion values for field rows.
 
 With [`ReadOptions::with_movement_wire(true)`](MOVEMENT_PROVENANCE.md#optional-move-fields),
 `movement_wire` adds one `MovementWire` per move in main and enabled
