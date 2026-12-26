@@ -306,9 +306,10 @@ pub struct ExportStats {
     /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
-    /// Measured leaf handles refused by a name, checksum, width or overlay
-    /// guard. Count each failed rule selection, including on a strict route
-    /// that also counts the entire refused walk as a decode error.
+    /// Member and container declarations refused by a name, checksum,
+    /// width or overlay guard. Count a failed life-change signature once,
+    /// otherwise each failed rule selection. Strict routes also count
+    /// the rejected walk as one decode error when its framing was clean.
     pub array_leaf_refusals: u64,
 
     /// Typed world-location children emitted from the guarded map-click array.

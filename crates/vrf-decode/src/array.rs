@@ -47,6 +47,26 @@ pub const MAX_TOTAL_LEAVES: usize = 65_536;
 /// this walk and counts one truncation. Framing and error counting continue.
 pub const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
 
+/// A field window before a checked walk decides whether to descend.
+/// All handles address the enclosing declaration group. The schema's path
+/// labels can differ from the wire names (for example, Blueprint suffixes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArrayMember {
+    /// Zero at the outer array.
+    pub depth: u32,
+    pub handle: u32,
+    pub bit_count: u32,
+    pub is_array: bool,
+    pub schema_name: Option<&'static str>,
+}
+
+enum Policy<'a> {
+    Exact,
+    Standard,
+    Checked(&'a mut dyn FnMut(ArrayMember) -> bool),
+}
+
 /// A single flattened field emitted from array decoding.
 #[derive(Debug, Clone, Default)]
 pub struct FlattenedField {
@@ -192,7 +212,7 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
     ) -> &[FlattenedField] {
-        self.walk::<false>(data, bit_count, schema, declared, stats, true)
+        self.walk::<false>(data, bit_count, schema, declared, stats, Policy::Standard)
             .0
     }
 
@@ -204,7 +224,7 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
     ) -> &[FlattenedField] {
-        self.walk::<false>(data, bit_count, None, declared, stats, false)
+        self.walk::<false>(data, bit_count, None, declared, stats, Policy::Exact)
             .0
     }
 
@@ -224,9 +244,54 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
     ) -> Option<&[FlattenedField]> {
-        let (fields, duplicate) =
-            self.walk::<true>(data, bit_count, schema, declared, stats, schema.is_some());
-        (!duplicate).then_some(fields)
+        let policy = if schema.is_some() {
+            Policy::Standard
+        } else {
+            Policy::Exact
+        };
+        let (fields, refused) = self.walk::<true>(data, bit_count, schema, declared, stats, policy);
+        (!refused).then_some(fields)
+    }
+
+    /// Validate every field against its live declarations *before* descending
+    /// or labelling it. `accept` receives both leaves and containers, including
+    /// zero-bit windows. Rejecting a member skips its whole window and withholds
+    /// the entire result. Keep the original parent on any refusal.
+    ///
+    /// Unlike the salvage walkers, this also requires exact zero-padded
+    /// storage, nonempty root and nested windows, minimal IntPacked
+    /// headers and explicit terminators. Only an unchanged nonempty array can have an extra zero
+    /// byte after the index terminator. `None` covers a declaration refusal,
+    /// a repeated key or a framing error. The first two can have clean framing.
+    /// Counters accumulate as on [`Self::decode_unique`].
+    pub fn decode_checked(
+        &mut self,
+        data: &[u8],
+        bit_count: u32,
+        schema: &ArrayFieldSchema,
+        declared: &[Option<&str>],
+        stats: &mut ArrayDecodeStats,
+        mut accept: impl FnMut(ArrayMember) -> bool,
+    ) -> Option<&[FlattenedField]> {
+        if !crate::wire::is_zero_padded(data, bit_count) {
+            stats.errors += 1;
+            return None;
+        }
+        if bit_count == 0 {
+            stats.implicit_terminations += 1;
+            return None;
+        }
+        let mut walk = ArrayDecodeStats::default();
+        let (fields, refused) = self.walk::<true>(
+            data,
+            bit_count,
+            Some(schema),
+            declared,
+            &mut walk,
+            Policy::Checked(&mut accept),
+        );
+        stats.merge_from(&walk);
+        (!refused && walk.is_clean()).then_some(fields)
     }
 
     fn walk<const UNIQUE: bool>(
@@ -236,15 +301,15 @@ impl StructArrayDecoder {
         schema: Option<&ArrayFieldSchema>,
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
-        trailer: bool,
+        policy: Policy<'_>,
     ) -> (&[FlattenedField], bool) {
         if bit_count == 0 {
             return (&[], false);
         }
         self.path.clear();
         let mut sink = StructSink::<UNIQUE> {
-            duplicate: false,
-            trailer,
+            refused: false,
+            policy,
             declared,
             schema,
             depth: 0,
@@ -254,11 +319,9 @@ impl StructArrayDecoder {
             path_bytes_left: Some(MAX_TOTAL_PATH_BYTES),
         };
         walk_root(data, bit_count, &mut sink, stats);
-        let StructSink {
-            used, duplicate, ..
-        } = sink;
+        let StructSink { used, refused, .. } = sink;
         self.dirty_end = self.dirty_end.max(used);
-        (&self.fields[..used], duplicate)
+        (&self.fields[..used], refused)
     }
 
     /// Release outliers before retaining this decoder between packets.
@@ -340,8 +403,11 @@ fn object_refs<const UNIQUE: bool>(
 trait Sink {
     const CHECK_DUPLICATES: bool;
     fn record_duplicate(&mut self);
+    fn canonical(&self) -> bool {
+        false
+    }
     /// Whether an index terminator may carry the optional trailer.
-    fn trailer(&self) -> bool;
+    fn trailer(&self, count: u32, elements: u32) -> bool;
     /// The rest of the stream after a limit hit: kept or skipped.
     fn keep_tail(&mut self, reader: &mut BitReader<'_>, stats: &mut ArrayDecodeStats);
     /// One element, around `walk_fields`; returns whether it closed.
@@ -364,10 +430,34 @@ fn walk_root(data: &[u8], bit_count: u32, sink: &mut impl Sink, stats: &mut Arra
     stats.unconsumed_root_bits += reader.bits_remaining();
 }
 
+// A checked walk never accepts an overlong key or width, including in
+// either terminator at the per-level limit. Salvage keeps its old grammar.
+fn key(reader: &mut BitReader<'_>, canonical: bool) -> Result<u32, ()> {
+    if canonical {
+        crate::wire::read_minimal_packed(reader)
+            .ok()
+            .flatten()
+            .ok_or(())
+    } else {
+        reader.read_int_packed().map_err(|_| ())
+    }
+}
+
+fn header(reader: &mut BitReader<'_>, canonical: bool) -> Result<Option<(u32, u32)>, ()> {
+    if !canonical {
+        return reader.read_packed_field_header().map_err(|_| ());
+    }
+    let Some(handle) = key(reader, true)?.checked_sub(1) else {
+        return Ok(None);
+    };
+    Ok(Some((handle, key(reader, true)?)))
+}
+
 /// Abandoning an array level consumes its remaining bits so the caller's
 /// residual tally never counts the same stop twice.
 fn walk_array<S: Sink>(reader: &mut BitReader<'_>, sink: &mut S, stats: &mut ArrayDecodeStats) {
-    let Ok(element_count) = reader.read_int_packed() else {
+    let canonical = sink.canonical();
+    let Ok(element_count) = key(reader, canonical) else {
         stats.errors += 1;
         reader.skip_remaining();
         return;
@@ -386,9 +476,9 @@ fn walk_array<S: Sink>(reader: &mut BitReader<'_>, sink: &mut S, stats: &mut Arr
         }
         // At the limit only the index terminator is still read.
         let encoded_index = if elements_seen < MAX_ELEMENTS {
-            reader.read_int_packed()
+            key(reader, canonical)
         } else {
-            match take_zero_int_packed(reader) {
+            match take_zero_int_packed(reader, canonical) {
                 Ok(true) => Ok(0),
                 Ok(false) => {
                     stats.truncations += 1;
@@ -404,7 +494,7 @@ fn walk_array<S: Sink>(reader: &mut BitReader<'_>, sink: &mut S, stats: &mut Arr
             return;
         };
         if encoded_index == 0 {
-            if sink.trailer() {
+            if sink.trailer(element_count, elements_seen) {
                 consume_optional_trailing_int_packed(reader, stats);
             }
             return;
@@ -449,7 +539,7 @@ fn walk_fields<S: Sink>(
             return false;
         }
         if field_idx == MAX_FIELDS_PER_ELEMENT {
-            match take_zero_int_packed(reader) {
+            match take_zero_int_packed(reader, sink.canonical()) {
                 Ok(true) => return true,
                 Ok(false) => {
                     stats.truncations += 1;
@@ -459,7 +549,7 @@ fn walk_fields<S: Sink>(
             }
             return false;
         }
-        let (handle, payload_bits) = match reader.read_packed_field_header() {
+        let (handle, payload_bits) = match header(reader, sink.canonical()) {
             Ok(Some(header)) => header,
             Ok(None) => return true,
             Err(_) => {
@@ -495,7 +585,7 @@ fn walk_fields<S: Sink>(
 /// trailers in the 1,018-replay audit corpus are zero, in
 /// `AbilityCastsThisRound`'s depth-2 `AffectedTargetsArray`.
 fn consume_optional_trailing_int_packed(reader: &mut BitReader<'_>, stats: &mut ArrayDecodeStats) {
-    if reader.bits_remaining() == 8 && take_zero_int_packed(reader).is_err() {
+    if reader.bits_remaining() == 8 && take_zero_int_packed(reader, false).is_err() {
         stats.errors += 1;
         reader.skip_remaining();
     }
@@ -503,9 +593,9 @@ fn consume_optional_trailing_int_packed(reader: &mut BitReader<'_>, stats: &mut 
 
 /// Consume the next IntPacked only if it is `0`: `Ok(true)` when it was, and
 /// `Ok(false)` or `Err` with the reader untouched.
-fn take_zero_int_packed(reader: &mut BitReader<'_>) -> vrf_bitio::Result<bool> {
+fn take_zero_int_packed(reader: &mut BitReader<'_>, canonical: bool) -> Result<bool, ()> {
     let mut probe = reader.clone();
-    let zero = probe.read_int_packed()? == 0;
+    let zero = key(&mut probe, canonical)? == 0;
     if zero {
         *reader = probe;
     }
@@ -514,9 +604,9 @@ fn take_zero_int_packed(reader: &mut BitReader<'_>) -> vrf_bitio::Result<bool> {
 
 /// The struct walker: one leaf per field, recursing into the schema's nested
 /// arrays, with the path built in one reused buffer.
-struct StructSink<'a, 'd, const UNIQUE: bool> {
-    duplicate: bool,
-    trailer: bool,
+struct StructSink<'a, 'd, 'v, const UNIQUE: bool> {
+    refused: bool,
+    policy: Policy<'v>,
     /// Names the REPLAY declares for this group's handles, indexed by handle.
     declared: &'a [Option<&'d str>],
     schema: Option<&'a ArrayFieldSchema>,
@@ -529,7 +619,7 @@ struct StructSink<'a, 'd, const UNIQUE: bool> {
     path_bytes_left: Option<usize>,
 }
 
-impl<const UNIQUE: bool> StructSink<'_, '_, UNIQUE> {
+impl<const UNIQUE: bool> StructSink<'_, '_, '_, UNIQUE> {
     /// Push `sub`'s bits as one leaf at `.<label>`.
     fn emit(
         &mut self,
@@ -568,15 +658,23 @@ impl<const UNIQUE: bool> StructSink<'_, '_, UNIQUE> {
     }
 }
 
-impl<const UNIQUE: bool> Sink for StructSink<'_, '_, UNIQUE> {
+impl<const UNIQUE: bool> Sink for StructSink<'_, '_, '_, UNIQUE> {
     const CHECK_DUPLICATES: bool = UNIQUE;
 
     fn record_duplicate(&mut self) {
-        self.duplicate = true;
+        self.refused = true;
     }
 
-    fn trailer(&self) -> bool {
-        self.trailer
+    fn canonical(&self) -> bool {
+        matches!(self.policy, Policy::Checked(_))
+    }
+
+    fn trailer(&self, count: u32, elements: u32) -> bool {
+        match self.policy {
+            Policy::Exact => false,
+            Policy::Standard => true,
+            Policy::Checked(_) => count != 0 && elements == 0,
+        }
     }
 
     /// Everything left, as one `._raw` leaf.
@@ -607,6 +705,21 @@ impl<const UNIQUE: bool> Sink for StructSink<'_, '_, UNIQUE> {
     fn field(&mut self, handle: u32, mut sub: BitReader<'_>, stats: &mut ArrayDecodeStats) {
         let schema = self.schema;
         let nested = schema.and_then(|s| s.sub_array(handle));
+        if let Policy::Checked(accept) = &mut self.policy {
+            if !accept(ArrayMember {
+                depth: self.depth,
+                handle,
+                bit_count: sub.bits_remaining() as u32,
+                is_array: nested.is_some(),
+                schema_name: schema.and_then(|s| s.field_name(handle)),
+            }) {
+                self.refused = true;
+                return;
+            }
+            if nested.is_some() && sub.at_end() {
+                stats.implicit_terminations += 1;
+            }
+        }
         // An empty container has no array to walk; an empty leaf still exists.
         if nested.is_some() && sub.at_end() {
             return;
@@ -649,7 +762,7 @@ impl<const UNIQUE: bool> Sink for ObjectSink<UNIQUE> {
         self.duplicate = true;
     }
 
-    fn trailer(&self) -> bool {
+    fn trailer(&self, _: u32, _: u32) -> bool {
         true
     }
 
@@ -754,6 +867,93 @@ mod tests {
         bits.int_packed(0); // end outer element
         bits.int_packed(0); // outer array terminator
         bits.finish()
+    }
+
+    #[test]
+    fn checked_walk_asks_before_descent_and_reuses_only_this_walks_rows() {
+        let inner = one_element_with_handles(&[(8, 5)]);
+        let (data, bits) = nested(&inner, 0);
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        for refusal in [None, Some(4), Some(8), None] {
+            let mut visited = Vec::new();
+            let rows = decoder.decode_checked(&data, bits, &OUTER, &[], &mut stats, |member| {
+                visited.push((
+                    member.depth,
+                    member.handle,
+                    member.schema_name,
+                    member.is_array,
+                    member.bit_count,
+                ));
+                Some(member.handle) != refusal
+            });
+            assert_eq!(visited[0], (0, 4, Some("Reports"), true, inner.bit_len()));
+            if refusal == Some(4) {
+                assert_eq!(visited.len(), 1);
+            } else {
+                assert_eq!(visited[1], (1, 8, None, false, 5));
+            }
+            if refusal.is_some() {
+                assert!(rows.is_none());
+            } else {
+                assert_eq!(rows.unwrap()[0].path, "[0].Reports[0]._h8");
+            }
+        }
+        assert_eq!(stats.elements_decoded, 7);
+        assert_eq!(stats.fields_emitted, 2);
+        assert!(stats.is_clean());
+    }
+
+    #[test]
+    fn checked_walk_requires_zero_padding_and_only_a_no_change_trailer() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let mut check = |data: &[u8], n| {
+            decoder
+                .decode_checked(data, n, &OUTER, &[], &mut stats, |_| true)
+                .is_some()
+        };
+        assert!(!check(&[], 0));
+        assert!(!check(&[0, 0, 0], 16));
+        assert!(!check(&[0, 0, 0], 24));
+        assert!(check(&[2, 0, 0], 24));
+        let mut one = one_element_with_handles(&[(3, 1)]);
+        let (mut data, n) = one.finish();
+        assert!(check(&data, n));
+        *data.last_mut().unwrap() |= 0x80;
+        assert!(!check(&data, n));
+        let (data, n) = one.int_packed(0).finish();
+        assert!(!check(&data, n));
+        let (data, n) = nested(&one, 0);
+        assert!(!check(&data, n));
+        let (data, n) = nested(&BitWriter::new(), 0);
+        assert!(!check(&data, n));
+        assert_eq!(stats.unconsumed_nested_bits, 8);
+        assert_eq!(stats.unconsumed_root_bits, 16);
+        assert_eq!(stats.implicit_terminations, 2);
+        assert_eq!(stats.errors, 2);
+    }
+
+    #[test]
+    fn checked_walk_rejects_nonminimal_headers_and_duplicate_keys() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let mut refuses = |raw: &[u8]| {
+            decoder
+                .decode_checked(raw, raw.len() as u32 * 8, &OUTER, &[], &mut stats, |_| true)
+                .is_none()
+        };
+        let original = [2, 2, 8, 16, 0xff, 0, 0];
+        for index in [0, 1, 2, 3, 5, 6] {
+            let mut bytes = original.to_vec();
+            bytes[index] |= 1;
+            bytes.insert(index + 1, 0);
+            assert!(refuses(&bytes), "index {index}");
+        }
+        assert!(refuses(&[2, 2, 8, 0, 8, 0, 0, 0]));
+        assert!(refuses(&[2, 2, 0, 2, 0, 0]));
+        assert!(!refuses(&original));
+        assert_eq!(stats.errors, 6);
     }
 
     #[test]

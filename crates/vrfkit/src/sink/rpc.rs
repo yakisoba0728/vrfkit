@@ -155,6 +155,46 @@ impl LifeChangeKind {
     }
 }
 
+/// Check the actual RPC declaration group, the parent slot and all four
+/// member slots. Damage Base and Point have the same labels at the same
+/// offsets, but distinct property checksums.
+fn declares_life_change(
+    group: &NetFieldExportGroup,
+    schema: &ArrayFieldSchema,
+    parent: u32,
+) -> bool {
+    const POINT: [u32; 5] = [314962236, 1435614478, 3234979, 3709621854, 3155865075];
+    const BASE: [u32; 5] = [771135212, 1477578271, 1537455328, 4098809706, 3883502598];
+    const SECTION: [u32; 5] = [785272984, 1916404200, 2548634715, 1295195562, 68895389];
+    const HEAL: [u32; 5] = [163390906, 432306714, 1180204994, 3211876783, 2136162893];
+    const DOWN: [u32; 5] = [1586954979, 2985638132, 2384793873, 1890135745, 592661714];
+    let checksums = match group.path.as_str() {
+        "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Point" => POINT,
+        "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base" => BASE,
+        "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange" => SECTION,
+        "/Script/ShooterGame.DamageableComponent:MulticastNotifyHeal"
+        | "/Script/ShooterGame.DamageableComponent:MulticastNotifyOverhealDecay" => HEAL,
+        "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point" => {
+            DOWN
+        }
+        _ => return false,
+    };
+    schema.field_names.len() == 4
+        && schema.field_names[0].0.checked_sub(1) == Some(parent)
+        && group
+            .get_field(parent)
+            .is_some_and(|field| field.compatible_checksum == checksums[0])
+        && schema
+            .field_names
+            .iter()
+            .zip(&checksums[1..])
+            .all(|(&(handle, name), &crc)| {
+                group
+                    .get_field(handle)
+                    .is_some_and(|field| field.name == name && field.compatible_checksum == crc)
+            })
+}
+
 /// Every additive pass's verdict on one RPC parameter, a pure function of the
 /// function, the parameter's name, handle and declared checksum and the
 /// parameter group, so the memo computes it once per parameter. Checks that read
@@ -448,7 +488,14 @@ impl ExportSink<'_> {
         let raw_bits = copy_raw_bits(payload, bit_count);
         let value = self.decode_rpc_param(call, &param, raw_bits.as_deref(), bit_count);
         if let Some(raw) = raw_bits.as_deref() {
-            self.emit_rpc_param_children(call, route, &param.info.qualified, raw, bit_count);
+            self.emit_rpc_param_children(
+                call,
+                handle,
+                route,
+                &param.info.qualified,
+                raw,
+                bit_count,
+            );
         }
         let ResolvedParam { info, checksum, .. } = param;
         self.push_field(|_| FieldValues {
@@ -560,6 +607,7 @@ impl ExportSink<'_> {
     fn emit_rpc_param_children(
         &mut self,
         call: &RpcCall<'_>,
+        param_handle: u32,
         route: ParamRoute,
         prefix: &str,
         raw: &[u8],
@@ -570,7 +618,15 @@ impl ExportSink<'_> {
         // the parent one day must not stop the children.
         let release_1310 = self.release_1310_layouts();
         if let Some(schema) = route.life_change.and_then(|kind| kind.schema(release_1310)) {
-            self.emit_life_change_array(schema, prefix, call.handle, raw, bit_count);
+            if self
+                .declared_group(call)
+                .is_some_and(|group| declares_life_change(group, schema, param_handle))
+            {
+                self.emit_life_change_array(schema, prefix, call.handle, raw, bit_count);
+            } else {
+                self.stats.array_leaf_refusals += 1;
+                self.stats.array_leaf_decode_errors += 1;
+            }
         }
 
         // The multi-click RPC's flat array of 192-bit world locations. Every
@@ -670,7 +726,11 @@ impl ExportSink<'_> {
             let flattened =
                 arrays
                     .outer
-                    .decode_unique(raw, bit_count, Some(schema), &[], &mut walk);
+                    .decode_checked(raw, bit_count, schema, &[], &mut walk, |member| {
+                        let known = member.schema_name.is_some();
+                        sink.stats.array_leaf_refusals += u64::from(!known);
+                        known
+                    });
             let Some(flattened) = sink.stats.accept_array(&walk, flattened) else {
                 return;
             };
@@ -1190,6 +1250,67 @@ mod tests {
         assert_eq!(copy_raw_bits(reader(), u32::MAX), None);
     }
 
+    #[test]
+    fn life_change_cannot_relabel_a_shifted_or_retyped_declaration() {
+        use crate::sink::test_fixtures::{Rig, rpc_parameter};
+        let function = "MulticastNotifyDamage_Point";
+        let mut array = BitWriter::new();
+        array.int_packed(1).int_packed(1);
+        array.int_packed(12).int_packed(16).int_packed(4628);
+        array.int_packed(13).int_packed(32).f32(0.0);
+        array.int_packed(14).int_packed(32).f32(-1.0);
+        array.int_packed(15).int_packed(1).bit(false);
+        array.int_packed(0).int_packed(0);
+        for (branch, crc, count) in [
+            ("13.09", 3_709_621_854, 1),
+            ("13.10", 42, 1),
+            ("13.10", 3_709_621_854, 5),
+        ] {
+            for retain in [true, false] {
+                let mut rig = Rig::default();
+                rig.declare_group(
+                    7,
+                    format!("/Script/ShooterGame.DamageableComponent:{function}"),
+                    15,
+                    [
+                        (10, "LifeChangeEvents", 314_962_236),
+                        (11, "ChangedComponent", 1_435_614_478),
+                        (12, "LifeResult", 3_234_979),
+                        (13, "DeltaLife", crc),
+                        (14, "bAliveAfterChange", 3_155_865_075),
+                    ],
+                );
+                let (raw, width) = rpc_parameter(10, &array);
+                let mut sink = rig.sink();
+                sink.retain_rows = retain;
+                sink.enable_measured_array_routes(&format!("++Ares-Core+release-{branch}"));
+                sink.set_current_group_path(Arc::from(
+                    "/Script/ShooterGame.DamageableComponent_ClassNetCache",
+                ));
+                assert!(sink.try_parse_rpc_params(
+                    8,
+                    vrf_bitio::BitReader::with_bit_len(&raw, width.into()).unwrap(),
+                    Some(function)
+                ));
+                let refused = u64::from(count == 1);
+                assert_eq!(sink.stats.fields_emitted, count);
+                assert_eq!(sink.stats.array_leaf_refusals, refused);
+                assert_eq!(sink.stats.array_leaf_decode_errors, refused);
+                if retain {
+                    assert_eq!(
+                        rig.records.fields.last().unwrap().raw_bits.as_deref(),
+                        Some(array.finish().0.as_slice())
+                    );
+                    if count == 5 {
+                        assert_eq!(rig.records.fields[2].value_f64(), Some(-1.0));
+                    }
+                } else {
+                    assert!(rig.records.fields.is_empty());
+                }
+            }
+        }
+    }
+
     fn temporary_death_array(float_width: u32) -> BitWriter {
         let mut bits = BitWriter::new();
         bits.int_packed(1).int_packed(1);
@@ -1226,7 +1347,13 @@ mod tests {
             7,
             format!("/Script/ShooterGame.ShooterGameState:{function}"),
             17,
-            [(12, param, 0)],
+            [
+                (12, param, 1_586_954_979),
+                (13, "ChangedComponent", 2_985_638_132),
+                (14, "LifeResult", 2_384_793_873),
+                (15, "DeltaLife", 1_890_135_745),
+                (16, "bAliveAfterChange", 592_661_714),
+            ],
         );
         let (raw, width) = rpc_parameter(12, array);
         let stats = {

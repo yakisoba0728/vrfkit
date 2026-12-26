@@ -2637,7 +2637,7 @@ fn combat_report_hud_config_is_an_object_net_guid() {
     let bits = one_leaf(4, &reports);
     let (records, stats) = export_array(
         (group, "Rounds", 0),
-        &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
         &bits,
         None,
     );
@@ -2655,7 +2655,7 @@ fn combat_report_hud_config_is_an_object_net_guid() {
             "Rounds",
             0,
         ),
-        &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
         &bits,
         None,
     );
@@ -2692,10 +2692,10 @@ fn combat_report_13_10_hits_at_a_legacy_damage_handle_is_not_a_float() {
     let (records, stats) = export_array(
         (OTHER_COMBAT, "Rounds", 0),
         &[
-            (4, "Reports", 0),
-            (10, "Interactions", 0),
-            (26, "DealtInteractions", 0),
-            (45, "RegionalDamageInteractions", 0),
+            (4, "Reports", 385_022_507),
+            (10, "Interactions", 1_722_537_436),
+            (26, "DealtIteractions", 2_666_639_944),
+            (45, "RegionalDamageInteractions", 1_079_137_736),
             (47, "Hits", 0),
         ],
         &bits,
@@ -2764,7 +2764,7 @@ fn combat_report_fallback_leaves_a_raw_overlay_entry_alone() {
             "Rounds",
             0,
         ),
-        &[(45, "RegionalDamageInteractions", 0)],
+        &[(45, "RegionalDamageInteractions", 1_079_137_736)],
         &one_leaf(45, &unpack(&[2u8])),
         Some(MEASURED_BUILD),
     );
@@ -2786,7 +2786,12 @@ fn malformed_nested_arrays_keep_only_the_raw_parent() {
         inner.truncate(inner.len() - 16); // Remove both terminators.
         inner.int_packed(leaf + 2);
         let outer = one_leaf(nested, &inner);
-        let (rows, stats) = export_array((group, name, 0), &[], &outer, None);
+        let slots = [
+            (4, "Reports", 385_022_507),
+            (13, "Effects_16_X", 4_212_215_710),
+            (14, "Statistic_2_X", 1_046_360_960),
+        ];
+        let (rows, stats) = export_array((group, name, 0), &slots, &outer, None);
         assert_eq!(stats.array.errors, 1, "{name}");
         assert_eq!(stats.array.fields_emitted, 1, "attempted leaf");
         assert_eq!(stats.fields_emitted, 1, "only the parent of {name}");
@@ -3384,4 +3389,43 @@ fn declared_names_preserves_sparse_slots_beyond_inline_storage() {
     let unknown = declared_names(None);
     assert!(unknown.is_empty());
     assert_eq!(declared_at(&unknown, 0), None);
+}
+
+#[test]
+fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
+    let mut empty = Vec::new();
+    empty.int_packed(0).int_packed(0);
+    let reports = one_leaf(6, &packed(700));
+    for inner in [&empty, &reports] {
+        for declaration in [
+            None,
+            Some((4, "Other", 385_022_507)),
+            Some((4, "Reports", 7)),
+        ] {
+            let mut slots = vec![(6, "HUDConfig", 0)];
+            slots.extend(declaration);
+            let bits = one_leaf(4, inner);
+            let (records, stats) = export_array(
+                (OTHER_COMBAT, "Rounds", 0),
+                &slots,
+                &bits,
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(stats.array_leaf_refusals, 1, "{declaration:?}");
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+            assert_eq!(records.fields.len(), 1);
+            assert_eq!(
+                records.fields[0].raw_bits.as_deref(),
+                Some(pack(&bits).as_slice())
+            );
+        }
+    }
+    let (records, stats) = export_array(
+        (OTHER_COMBAT, "Rounds", 0),
+        &[(4, "Reports", 385_022_507)],
+        &one_leaf(4, &[]),
+        Some(MEASURED_BUILD),
+    );
+    assert_eq!(stats.array.implicit_terminations, 1);
+    assert_eq!(records.fields.len(), 1);
 }
