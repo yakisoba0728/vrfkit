@@ -73,6 +73,40 @@ class ForceTests(TempDirTestCase):
         with self.assertRaises(WireError):
             force._decode(list(enumerate(fields)), *args)
 
+    def test_force_center_needs_three_finite_coordinates(self):
+        actors, rows = forces()
+        scene = Scene(actors, [])
+        scene.rows[None, 300, "PlayerLevitatePositions"].append({"packet_id": 63})
+        fields = [row for row in rows if row["field_name"].startswith(APPLY)]
+        fields[3]["raw_bits"] = struct.pack("<ddd", 1., -200., 480.)
+        guids = {guid: (path, outer) for guid, path, outer in REGISTRY}
+
+        def apply(center):
+            zone = {"zone_net_guid": 300, "open": {"packet_id": 61, "position": center}}
+            return force._apply([list(enumerate(fields))], zone, Declarations(DECLARED), guids, scene)
+
+        self.assertEqual(apply([1, -200, 480])["SourceLocation"], (1., -200., 480.))
+        for center in ([], [1, -200], [1, -200, 480, 0], [True, -200, 480], ["1", -200, 480], None):
+            with self.subTest(center=center), self.assertRaisesRegex(WireError, "force_center"):
+                apply(center)
+
+    def test_force_remove_cannot_precede_its_apply_packet(self):
+        actors, rows = forces()
+        for row in rows:
+            if row["field_name"].startswith(REMOVE):
+                row["packet_id"] = 61
+        code, rec, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+        self.assertEqual((code, rec["counts"]["force_removals"]), (1, 0))
+        self.assertEqual(rec["rejection_reasons"], {"force_remove_order": 2})
+        self.assertIsNone(out["zones"][0]["players"][0]["force"]["removed_at_ms"])
+
+    def test_force_death_without_a_clock_is_not_a_nearby_observation(self):
+        code, rec, out = self.read(*forces(), declarations=DECLARED, bindings=REGISTRY,
+                                   deaths=((None, 20), (1799, 20)))
+        self.assertEqual((code, rec["counts"]["force_deaths_within_50"]), (0, 1))
+        observation = out["zones"][0]["players"][0]["force"]
+        self.assertEqual((observation["death_row_ordinals"], observation["death_offsets_ms"]), ([2], [-11]))
+
     def test_death_link_rejects_a_fractional_clock(self):
         root = self.tmp()
         src = base.export(root, *forces(), declarations=DECLARED, bindings=REGISTRY, deaths=((1799.5, 20),))

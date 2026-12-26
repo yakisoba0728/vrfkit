@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, iter_selected,
+from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, finite_vectors, iter_selected,
                        require_vector_double, same_coordinates, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
@@ -130,7 +130,7 @@ def _apply(rows, zone, declared, guids, scene):
     # The spawn is rounded to tenths. This point is the zone center, not
     # the start or floor of the affected character.
     center = zone["open"]["position"]
-    if any(x is None or not math.isfinite(x) or abs(x - y) > .06 for x, y in zip(center, data["SourceLocation"])):
+    if not finite_vectors(center) or any(abs(x - y) > .06 for x, y in zip(center, data["SourceLocation"])):
         raise WireError("force_center")
     return data
 
@@ -166,7 +166,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
             removes[_handle(call)].append(call)
     deaths = defaultdict(list)
     for ordinal, time_ms, victim in character_deaths(export):
-        deaths[victim].append((ordinal, time_ms))
+        if time_ms is not None:
+            deaths[victim].append((ordinal, time_ms))
 
     for (actor, time), entries in targets.items():
         candidates = applies.get((actor, time))
@@ -206,7 +207,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
             ending, = endings
             gone = _decode(ending, REMOVE, declared, guids, scene)
             at = ending[0][1]["time_ms"]
-            if ending[0][0] <= call[-1][0] or at < time:
+            if (ending[0][0] <= call[-1][0] or at < time
+                    or ending[0][1]["packet_id"] < call[-1][1]["packet_id"]):
                 raise WireError("force_remove_order")
         except WireError as error:
             _record(windows, endings, {}, str(error))

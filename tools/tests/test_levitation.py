@@ -557,6 +557,18 @@ class ReaderTests(TempDirTestCase):
             self.assertIsNone(result["zones"][0]["cast"])
             self.assertGreater(rec["counts"]["rejected"], 0)
 
+    def test_actor_join_keys_are_checked_in_each_population(self):
+        from support import replace_column_value
+
+        for table in ("actors", "checkpoint_actors"):
+            for key, value in (("actor_net_guid", 300.), ("time_ms", 250.), ("channel_index", True),
+                               ("packet_id", 1 << 32), ("event", b"open"), ("class_path", b"Proxy")):
+                with self.subTest(table=table, key=key):
+                    src = export(self.tmp(), *source(), snapshots=(pool(),))
+                    replace_column_value(src / f"{table}.parquet", key, value)
+                    with self.assertRaisesRegex(ValueError, key):
+                        list(tool._events(src, table != "actors", {}))
+
     def test_movement_integers_require_exact_uint32(self):
         for change in ({"packet_id": 58.5}, {"packet_id": -1},
                        {"time_ms": 250.0}, {"character_net_guid": 20.0}):

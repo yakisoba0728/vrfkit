@@ -108,7 +108,8 @@ The nine ordered parameters include the zone as `Source`, the same
 and duration 4.0 s. `SourceLocation` matches the zone spawn within 0.06
 units per axis. None matches another zone at that tolerance. For each,
 one later `NetMulticastRemoveForceModule` gives the same handle number
-and type on that component. The observed span is 859 to 4,014 ms.
+and type on that component. Both packet and time must be at or after
+application. The observed span is 859 to 4,014 ms.
 
 The same 70 characters have a same-tick
 `Default__Buff_Paprika_X_BigLevitate_C` item with source = caster,
@@ -120,7 +121,8 @@ matching that triple. They are separate observations.
 All 70 lift histories have an explicit deletion. Forty-two share the
 removal tick. For the rest, deletion minus force removal ranges from
 -22 to +8 ms. In 39 cases a `characterDeath` for that character occurs
-8 to 30 ms before removal. No such event was within 50 ms of the
+8 to 30 ms before removal. A death without a timestamp cannot supply
+an offset. No such event was within 50 ms of the
 two-second shifted control. These comparisons do not establish a removal
 cause. Never substitute requested duration for a missing end.
 

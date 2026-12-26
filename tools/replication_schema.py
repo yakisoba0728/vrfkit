@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (InputError, checkpoint_groups, checkpoint_labels, column_rows, column_values,
-                       read_parquet, remember_checkpoint, require_projection, require_text_columns,
+                       remember_checkpoint, require_projection, require_text_columns,
                        uint32_column)
 
 
@@ -85,29 +85,30 @@ def snapshot_index(row, labels):
 
 def population_table(export, name, columns, checkpoint, labels):
     """Read a registry table with an optional snapshot ID in reduced exports."""
-    if not checkpoint:
-        return read_parquet(export / f"{name}.parquet", columns=list(columns))
-    keys = ["checkpoint_index", *columns]
-    with pq.ParquetFile(export / f"checkpoint_{name}.parquet", pre_buffer=False) as source:
+    keys = ["checkpoint_index", *columns] if checkpoint else list(columns)
+    name = f"checkpoint_{name}" if checkpoint else name
+    with pq.ParquetFile(export / f"{name}.parquet", pre_buffer=False) as source:
         require_projection(source, keys)
-        table = source.read(columns=[*keys, "checkpoint_id"], use_threads=False)
-    checkpoint_labels(table, labels)
-    return table.select(keys)
+        table = source.read(columns=[*keys, "checkpoint_id"] if checkpoint else keys, use_threads=False)
+    if checkpoint:
+        checkpoint_labels(table, labels)
+        table = table.select(keys)
+    for column in columns:
+        if column in ("path", "class_path", "event"):
+            require_text_columns(table.schema, column)
+        elif column in ("actor_net_guid", "net_guid", "outer_net_guid", "time_ms", "packet_id", "channel_index"):
+            if uint32_column(table[column], column, name).null_count and column != "outer_net_guid":
+                raise InputError(f"null {column} in {name}")
+    return table
 
 
 def registries(export, checkpoint, *, labels=None):
     """Final NetGUID paths and unique open classes per stream or snapshot.
     A missing or ambiguous class never manufactures an actor association."""
-    prefix = "checkpoint_" if checkpoint else ""
     labels = {} if labels is None else labels
 
     def rows(name, *columns):
         table = population_table(export, name, columns, checkpoint, labels)
-        for column in columns:
-            if column in ("path", "class_path", "event"):
-                require_text_columns(table.schema, column)
-            elif uint32_column(table[column], column, prefix + name).null_count and column != "outer_net_guid":
-                raise InputError(f"null {column} in {prefix}{name}")
         if checkpoint:
             return column_rows(table)
         return zip(repeat(None, len(table)), *(column_values(c) for c in table.columns), strict=True)
