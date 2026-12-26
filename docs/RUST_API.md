@@ -393,12 +393,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `PredictedForceModules` | An explicitly empty array or one module with source, module, character, duration, replicated timestamp, respawn number and context actor. |
 | `ForceCleanup` | Unique handle numbers and three-bit module codes in wire order. |
 | `TrackedRewards` | New capacity and sparse writes to the nine reward words, name, localized text history, instances, grant strategy and source. |
+| `InputCapture` | A main-stream controller call with a signed player ID and a typed `InputEvent`. The two consecutive parameter rows belong to this single RPC. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
-current packet's `fields` slice and restart with each callback. A parameter
-observation covers just its parameter, even if another part of that RPC
-requires a raw fallback. Check the enclosing read's quality counters too.
+current packet's `fields` slice and restart with each callback. A single
+parameter observation covers just its parameter, even if another part of
+that RPC requires a raw fallback. `InputCapture` checks the complete call
+and covers both parameters or the refused call's retained rows. Check the
+enclosing read's quality counters too.
 
 `Counts::iter()` covers every supported route, including zeros. Each
 `observed` is either `decoded`, `unmeasured` on this branch, a declaration
@@ -407,6 +410,18 @@ Successful `consumed_bits` counts the full windows including framing,
 `elements` counts explicit writes, and `leaves` counts their members.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
+
+For `InputCapture`, the exact RPC includes a clear prefix, canonical
+headers for `PlayerID` then `InputEventData` and a final zero handle.
+Each decoded call contributes one element, two leaves and the combined
+bit count of its two parameter windows. The outer RPC header bits do
+not belong to either window. A checkpoint or an unsupported input
+branch yields no decoded controller input. The standalone
+`vrf_decode::input_event::Layout::for_branch` gives a reusable decoder
+for `decode_rpc` and the single-parameter `decode`. See
+[Input events](INPUT_EVENTS.md) for the six variants and their limits.
+A controller ID is independent of a NetGUID. The equip trailer remains
+a separate flag. No input alone proves a completed action.
 
 For `TrackedRewards`, resize the list first and apply each write at its
 zero-based index. An omitted member retains its prior value, which may be

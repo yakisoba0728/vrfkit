@@ -822,7 +822,7 @@ impl ExportSink<'_> {
     /// [`Self::compute_rpc_param_group_path`], memoised on the block group's
     /// [`FieldNameMemo`](super::field_names::FieldNameMemo) entry under the RPC's
     /// handle and checked against its function name, so a hit hashes nothing.
-    fn find_rpc_param_group_path(
+    pub(super) fn find_rpc_param_group_path(
         &mut self,
         rpc_handle: u32,
         function_name: &Arc<str>,

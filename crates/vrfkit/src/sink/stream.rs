@@ -229,6 +229,16 @@ impl FieldSink for ExportSink<'_> {
             ..
         } = self.resolve_field_info(handle);
 
+        let input = field_name
+            .as_ref()
+            .filter(|name| self.records.wire.is_some() && name.as_ref() == crate::wire::INPUT_RPC)
+            .map(|name| {
+                (
+                    self.records.fields.len(),
+                    self.find_rpc_param_group_path(handle, name),
+                    reader.clone(),
+                )
+            });
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
             let failed = if checksum == Some(1_292_596_038) && self.movement_params_valid() {
@@ -272,6 +282,18 @@ impl FieldSink for ExportSink<'_> {
                 field_name,
                 ..FieldValues::default()
             });
+        }
+        if let (Some((start, group, payload)), Some(wire), None) =
+            (input, &mut self.records.wire, &self.schema_error)
+        {
+            wire.input(
+                self.cache,
+                &self.records.fields,
+                start,
+                group.as_deref(),
+                payload,
+                self.checkpoint_block_scope.is_some(),
+            );
         }
         self.stats.rpcs_emitted += 1;
     }
@@ -773,6 +795,9 @@ impl ReplicationSink for ExportSink<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod input_tests;
 
 #[cfg(test)]
 mod tests {

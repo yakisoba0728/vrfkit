@@ -1,10 +1,21 @@
 //! Group and member signatures for the opt-in companion values. Always
 //! consult this pass's live cache, including for explicitly empty arrays.
 
-use super::{AssetId, Error, Route, Value};
+use super::{AssetId, Error, InputError, Route, Value};
 use crate::FieldRecord;
+use vrf_decode::input_event::Layout as InputLayout;
 use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
+const CONTROLLER: &str =
+    "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache";
+const INPUT_PARAMS: &str =
+    "/Script/ShooterGame.ReplayPlayerController:ClientReplayReceiveInputEventProcessingCapture";
+const INPUT_FIELDS: &[Signature] = &[
+    ("PlayerID", 2_396_673_102),
+    ("InputEventData", 2_690_731_358),
+];
 
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
@@ -61,6 +72,7 @@ const SWITCH: &[Signature] = &[
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     modifiers: ModifierLayout,
+    input: Option<InputLayout>,
     rewards: u32,
     skin: u32,
     characters: bool,
@@ -78,6 +90,7 @@ impl Plan {
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
             modifiers,
+            input: InputLayout::for_branch(branch),
             rewards: match version {
                 "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
                 | "12.02" | "12.03" => 21,
@@ -228,6 +241,56 @@ impl Plan {
         }
     }
 
+    /// Verify the live function and parameter group and the exact raw
+    /// call. The exported handle alone identifies only the function.
+    pub fn input(
+        self,
+        cache: &NetGuidCache,
+        rows: &[FieldRecord],
+        parameters: Option<&str>,
+        payload: vrf_bitio::BitReader<'_>,
+    ) -> Result<Value, Error> {
+        let layout = self.input.ok_or(Error::Unmeasured)?;
+        require(
+            parameters == Some(INPUT_PARAMS)
+                && cache.get_group_by_path(CONTROLLER).is_some_and(|group| {
+                    group.path == CONTROLLER && declares(group, 0, &[(INPUT_RPC, 1_158_893_449)])
+                })
+                && cache.get_group_by_path(INPUT_PARAMS).is_some_and(|group| {
+                    group.path == INPUT_PARAMS && declares(group, 0, INPUT_FIELDS)
+                }),
+        )?;
+        let bits = payload.bits_remaining();
+        let input = layout.decode_rpc(payload)?;
+        let [player, data] = rows else {
+            return Err(InputError::Framing.into());
+        };
+        require(
+            player.actor_net_guid != 0
+                && player.actor_net_guid & 1 == 0
+                && player.object_net_guid.is_none()
+                && same_source(player, data)
+                && rows.iter().zip(INPUT_FIELDS).all(|(row, &(name, crc))| {
+                    row.group_path.as_ref() == CONTROLLER
+                        && row.handle == 0
+                        && row.field_name.as_deref().and_then(|s| s.split_once('.'))
+                            == Some((INPUT_RPC, name))
+                        && row.compatible_checksum == Some(crc)
+                }),
+        )?;
+        if player.bit_count != 32
+            || player.value_i64() != Some(i64::from(input.player_id))
+            || player.raw_bits.as_deref() != Some(input.player_id.to_le_bytes().as_slice())
+            || !data.value.is_none()
+            // Prefix, two one-byte handle/width pairs, ID and terminator.
+            || bits != 1 + 32 + 32 + 8 + u64::from(data.bit_count)
+            || data.raw_bits.as_deref().map(<[u8]>::len) != Some((data.bit_count / 8) as usize)
+        {
+            return Err(InputError::Framing.into());
+        }
+        Ok(Value::InputCapture(input))
+    }
+
     pub fn rpc(
         self,
         cache: &NetGuidCache,
@@ -326,6 +389,15 @@ const ASSETS: &[Asset] = &[
     },
 ];
 
+fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
+    r.group_path == first.group_path
+        && r.actor_net_guid == first.actor_net_guid
+        && r.object_net_guid == first.object_net_guid
+        && r.channel_index == first.channel_index
+        && r.packet_id == first.packet_id
+        && r.time_ms == first.time_ms
+}
+
 pub(super) fn asset(fields: &[FieldRecord]) -> Option<(&'static Asset, &[FieldRecord])> {
     let first = fields.first()?;
     if !matches!(first.field_name.as_deref(), Some("A" | "B" | "C" | "D")) {
@@ -337,15 +409,7 @@ pub(super) fn asset(fields: &[FieldRecord]) -> Option<(&'static Asset, &[FieldRe
     let count = fields
         .iter()
         .zip(&spec.checksums[position..])
-        .take_while(|(r, c)| {
-            r.compatible_checksum == Some(**c)
-                && r.group_path == first.group_path
-                && r.actor_net_guid == first.actor_net_guid
-                && r.object_net_guid == first.object_net_guid
-                && r.channel_index == first.channel_index
-                && r.packet_id == first.packet_id
-                && r.time_ms == first.time_ms
-        })
+        .take_while(|(r, c)| r.compatible_checksum == Some(**c) && same_source(first, r))
         .count();
     Some((spec, &fields[..count]))
 }

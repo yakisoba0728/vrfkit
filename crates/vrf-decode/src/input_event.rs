@@ -6,7 +6,7 @@
 //! ownership change can have two identical records. Keep the original row.
 //! `PlayerID` is a separate parameter, never an actor NetGUID.
 
-use crate::wire::{is_zero_padded, read_minimal_packed};
+use crate::wire::{is_zero_padded, read_minimal_packed, short_field_width};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -131,60 +131,118 @@ fn item_reference(body: &mut BitReader<'_>, n: u32) -> Result<u32, Error> {
 /// `replay_build` string (for example `++Ares-Core+release-13.11`).
 /// Unknown builds and unmeasured nonzero item selections fail closed.
 pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Error> {
-    let version = branch
-        .strip_prefix("++Ares-Core+release-")
-        .ok_or(Error::Unsupported)?;
-    let index_bits = match version {
-        "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" => 3,
-        "13.10" | "13.11" => 2,
-        "12.10" | "12.11" | "13.00" | "13.08" | "13.09" | "china-13.11" => 0,
-        _ => return Err(Error::Unsupported),
-    };
-    let (payload, n, trailer) = envelope(raw, bit_count)?;
-    let mut body = BitReader::with_bit_len(payload, n.into())?;
-    let tag = body.read_bits(4)?;
-    let event = match (tag, n) {
-        (0, 41) => timed_button(&mut body)?,
-        (1, 15) => {
-            let pressed = body.read_bit()?;
-            let (slot, item_index) = slot_selection(body.read_bits(10)? as u32, index_bits)?;
-            InputEvent::SlotButton {
-                pressed,
-                slot,
-                item_index,
-            }
-        }
-        (3, 6) => {
-            let pressed = body.read_bit()?;
-            if body.read_bit()? {
-                return Err(Error::Unsupported);
-            }
-            InputEvent::Jump { pressed }
-        }
-        (4, 12 | 20 | 28) => InputEvent::Equip {
-            item_net_guid: item_reference(&mut body, n)?,
-            trailer: trailer == 1,
-        },
-        (8, 20 | 28) => {
-            if matches!(version, "12.10" | "12.11" | "13.00") {
-                return Err(Error::Unsupported);
-            }
-            InputEvent::Relinquish {
-                item_net_guid: item_reference(&mut body, n)?,
-            }
-        }
-        (10, 13) => {
-            let code = body.read_u8()?;
-            let pressed = body.read_bit()?;
-            if !matches!((code, pressed), (1 | 254, _) | (255, false)) {
-                return Err(Error::Unsupported);
-            }
-            InputEvent::Interaction { code, pressed }
-        }
-        _ => return Err(Error::Unsupported),
-    };
-    if !body.at_end() || !is_zero_padded(payload, n) || trailer > u8::from(tag == 4) {
-        return Err(Error::Framing);
+    Layout::for_branch(branch)
+        .ok_or(Error::Unsupported)?
+        .decode(raw, bit_count)
+}
+
+/// A controller call with its two verified parameters. The ID is signed
+/// and scoped to the replay. Resolving it to a body is a separate operation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct InputCapture {
+    pub player_id: i32,
+    pub event: InputEvent,
+}
+
+/// The input layout measured for a single replay branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    index_bits: u8,
+    relinquish: bool,
+}
+
+impl Layout {
+    /// `None` on branches without controller capture evidence.
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        let version = branch.strip_prefix("++Ares-Core+release-")?;
+        let index_bits = match version {
+            "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" => 3,
+            "13.10" | "13.11" => 2,
+            "12.10" | "12.11" | "13.00" | "13.08" | "13.09" | "china-13.11" => 0,
+            _ => return None,
+        };
+        Some(Self {
+            index_bits,
+            relinquish: !matches!(version, "12.10" | "12.11" | "13.00"),
+        })
     }
-    Ok(event)
+
+    /// Decode the complete payload of one controller capture. The caller
+    /// must check its declaration and supply exactly the RPC bit window.
+    /// Require the clear prefix, both one-group parameter headers in order,
+    /// a 32-bit PlayerID and the final zero handle with no suffix.
+    pub fn decode_rpc(self, mut r: BitReader<'_>) -> Result<InputCapture, Error> {
+        if r.read_bit()? || short_field_width(&mut r, 0) != Some(32) {
+            return Err(Error::Framing);
+        }
+        let player_id = r.read_i32()?;
+        let bits = short_field_width(&mut r, 1).ok_or(Error::Framing)?;
+        if bits % 8 != 0 || !(24..=64).contains(&bits) {
+            return Err(Error::Framing);
+        }
+        let mut bytes = [0; 8];
+        let raw = &mut bytes[..(bits / 8) as usize];
+        r.copy_bits_to(raw, u64::from(bits))?;
+        if r.read_u8()? != 0 || !r.at_end() {
+            return Err(Error::Framing);
+        }
+        Ok(InputCapture {
+            player_id,
+            event: self.decode(raw, bits)?,
+        })
+    }
+
+    /// Decode the `InputEventData` parameter alone, as in [`decode`].
+    pub fn decode(self, raw: &[u8], bit_count: u32) -> Result<InputEvent, Error> {
+        let (payload, n, trailer) = envelope(raw, bit_count)?;
+        let mut body = BitReader::with_bit_len(payload, n.into())?;
+        let tag = body.read_bits(4)?;
+        let event = match (tag, n) {
+            (0, 41) => timed_button(&mut body)?,
+            (1, 15) => {
+                let pressed = body.read_bit()?;
+                let (slot, item_index) =
+                    slot_selection(body.read_bits(10)? as u32, self.index_bits)?;
+                InputEvent::SlotButton {
+                    pressed,
+                    slot,
+                    item_index,
+                }
+            }
+            (3, 6) => {
+                let pressed = body.read_bit()?;
+                if body.read_bit()? {
+                    return Err(Error::Unsupported);
+                }
+                InputEvent::Jump { pressed }
+            }
+            (4, 12 | 20 | 28) => InputEvent::Equip {
+                item_net_guid: item_reference(&mut body, n)?,
+                trailer: trailer == 1,
+            },
+            (8, 20 | 28) => {
+                if !self.relinquish {
+                    return Err(Error::Unsupported);
+                }
+                InputEvent::Relinquish {
+                    item_net_guid: item_reference(&mut body, n)?,
+                }
+            }
+            (10, 13) => {
+                let code = body.read_u8()?;
+                let pressed = body.read_bit()?;
+                if !matches!((code, pressed), (1 | 254, _) | (255, false)) {
+                    return Err(Error::Unsupported);
+                }
+                InputEvent::Interaction { code, pressed }
+            }
+            _ => return Err(Error::Unsupported),
+        };
+        if !body.at_end() || !is_zero_padded(payload, n) || trailer > u8::from(tag == 4) {
+            return Err(Error::Framing);
+        }
+        Ok(event)
+    }
 }

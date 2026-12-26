@@ -15,8 +15,10 @@ use std::ops::Range;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
+pub(crate) use declarations::INPUT_RPC;
 use declarations::{Plan, asset, parameter, property};
 
+pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::replicated::{
     AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, RewardWrite,
     SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
@@ -42,11 +44,12 @@ pub enum Route {
     CharmLevel,
     Chroma,
     TrackedRewards,
+    InputCapture,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -61,6 +64,7 @@ impl Route {
         Self::CharmLevel,
         Self::Chroma,
         Self::TrackedRewards,
+        Self::InputCapture,
     ];
 }
 
@@ -83,6 +87,9 @@ pub enum Value {
     Asset(AssetId),
     /// A sparse delta. Each Rewards word retains its four original bytes.
     TrackedRewards(TrackedRewards),
+    /// One main-stream controller RPC. The two parameter rows are the
+    /// PlayerID and InputEventData of that call, in wire order.
+    InputCapture(InputCapture),
 }
 
 impl Value {
@@ -96,6 +103,7 @@ impl Value {
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
+            Self::InputCapture(_) => (1, 2),
             Self::TrackedRewards(delta) => {
                 let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();
                 return (delta.writes.len() as u64, leaves);
@@ -117,6 +125,8 @@ pub enum Error {
     Asset,
     #[error(transparent)]
     Array(#[from] ArrayError),
+    #[error(transparent)]
+    Input(#[from] InputError),
 }
 
 /// A packet-local range and its exact decode or refusal.
@@ -139,9 +149,9 @@ pub struct RouteCounts {
     pub declaration_refusals: u64,
     pub wire_errors: u64,
     pub consumed_bits: u64,
-    /// Explicit writes, including one per four-word asset.
+    /// Explicit writes, including one per four-word asset or input call.
     pub elements: u64,
-    /// Individual member windows, including four per asset.
+    /// Individual member windows, including four per asset and two per input.
     pub leaves: u64,
 }
 
@@ -202,7 +212,7 @@ impl Capture {
             }
             Err(Error::Unmeasured) => totals.unmeasured += 1,
             Err(Error::Declaration) => totals.declaration_refusals += 1,
-            Err(Error::Array(_) | Error::Asset) => totals.wire_errors += 1,
+            Err(Error::Array(_) | Error::Input(_) | Error::Asset) => totals.wire_errors += 1,
         }
         let fields = self.start..self.start + source.len();
         self.start = fields.end;
@@ -232,6 +242,27 @@ impl Capture {
                 self.start += 1;
             }
         }
+    }
+
+    /// Finalize the entire call at its own boundary. Pairing adjacent rows
+    /// without the original RPC would let two incomplete calls form a pair.
+    pub fn input(
+        &mut self,
+        cache: &NetGuidCache,
+        fields: &[FieldRecord],
+        start: usize,
+        parameters: Option<&str>,
+        payload: vrf_bitio::BitReader<'_>,
+        checkpoint: bool,
+    ) {
+        let (earlier, rows) = fields.split_at(start);
+        self.block(cache, earlier);
+        let value = self
+            .plan
+            .filter(|_| !checkpoint)
+            .ok_or(Error::Unmeasured)
+            .and_then(|p| p.input(cache, rows, parameters, payload));
+        self.record(rows, Route::InputCapture, value);
     }
 
     /// The exported row carries the function handle. Check the parameter's
