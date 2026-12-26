@@ -460,12 +460,18 @@ Replicated properties and RPC parameters.
 | `actor_net_guid` | u32 | Actor NetGUID |
 | `object_net_guid` | u32? | Subobject NetGUID |
 | `group_path` | str | Export group path; expanded RPC parameters retain the enclosing `_ClassNetCache` group |
-| `handle` | u32 | Property handle, or enclosing function handle for expanded RPC parameters/children |
+| `handle` | u32 | Property handle, enclosing function handle for expanded RPC parameters/children, or 0 for synthesized struct members and `MultiContents` items |
 | `field_name` | str? | Name the replay declares for that handle |
 | `compatible_checksum` | u32? | The replay's own checksum for that handle -- see below |
-| `bit_count` | u32 | Payload size in bits |
+| `bit_count` | u32 | Payload size in bits, or 0 for synthesized rows with no separate payload |
 | `raw_bits` | bytes? | Raw payload |
 | `value_i64` / `value_f64` / `value_bool` / `value_str` | | Only when the type is known; at most one per row |
+
+Children synthesized from `RoundResults`, `TeamEconomy`, `RoundInfos` and
+`MultiContents` carry a decoded value and an indexed name. They share the
+parent's payload. These rows use `handle = 0`, `bit_count = 0` and null
+`raw_bits` and `compatible_checksum`. Use the parent row for the wire data.
+A zero handle alone can also identify a real property.
 
 Qualified map cursor/click vectors use `(x,y,z)` in `value_str`; multi-click
 vectors appear as additive indexed children immediately before their raw
