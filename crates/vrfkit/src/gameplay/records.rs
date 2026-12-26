@@ -54,8 +54,13 @@ pub struct Projection<T> {
     pub items: Vec<T>,
     /// Frames or elements that named a member this module reads with another
     /// value type, or belonged to an RPC invocation the reader could not walk
-    /// whole, and were dropped whole.
+    /// whole, and were dropped whole. Zero says nothing about unmatched rows
+    /// or about whether this branch expanded the array.
     pub refused: u64,
+    /// Matched top-level array parents without any indexed element rows.
+    /// This includes genuinely empty changes as well as unexpanded arrays.
+    /// Always zero for non-array projections and when the parent never matched.
+    pub parents_without_elements: u64,
 }
 
 impl<T> Default for Projection<T> {
@@ -63,6 +68,7 @@ impl<T> Default for Projection<T> {
         Self {
             items: Vec::new(),
             refused: 0,
+            parents_without_elements: 0,
         }
     }
 }
@@ -220,6 +226,9 @@ fn array_events<T>(
             let (index, member) = split_index(rest)?;
             Some((index, member, field))
         }));
+        if members.is_empty() && frame.rows.iter().any(|(rest, _)| rest.is_empty()) {
+            out.parents_without_elements += 1;
+        }
         members.sort_by_key(|row| row.0);
         for rows in members.chunk_by(|a, b| a.0 == b.0) {
             let (index, _, first) = rows[0];
@@ -579,7 +588,8 @@ pub struct KillEvent {
 }
 
 /// The `KillData` elements in `fields`. Empty on 12.10, 12.11 and 13.00,
-/// where the reader has no `KillData` route and keeps the array raw.
+/// where the reader has no `KillData` route. Check branch coverage even if
+/// both counters are zero: those captures may lack named parent rows too.
 #[must_use]
 pub fn kill_events(fields: &[FieldRecord]) -> Projection<KillEvent> {
     array_events(fields, KILL_DATA_GROUP, "KillData", kill_event)
@@ -634,8 +644,9 @@ fn kill_event(
 
 /// One `OwnerExclusivePlayerInfo.RoundInfos[i]` element: a player's money and
 /// loadout value at the edges of a round, as the owner's own update sent them.
-/// The two start values are filled on 11.06-12.03 only: later builds send 0 on
-/// every row, which reads here as `Some(0)`.
+/// The two start values were populated on 11.06-12.03. From 12.04 through
+/// 13.11 every observed row sent zero. This projection preserves that wire
+/// value as `Some(0)`. It cannot establish the starting balance on those builds.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RoundInfoEvent {

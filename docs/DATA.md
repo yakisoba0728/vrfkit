@@ -610,10 +610,10 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | Data | Source | Status |
 |---|---|---|
 | Current credits | `fields` `MoneyManagementComponent.Money` | ✅ Int32 |
-| Start-of-round credits | `StartOfRoundMoney` | ✅ |
+| Start-of-round credits | `MoneyManagementComponent.StartOfRoundMoney` | ✅ Use the latest component write. `OwnerExclusivePlayerInfo.RoundInfos[*].StartOfRoundMoney` was populated on 11.06–12.03 and always zero on 12.04–13.11. |
 | Total granted | `TotalMoneyGranted` | ✅ |
 | Team loadout value | `BaseTeamState.LoadoutValue` / `AverageLoadoutValue` | ✅ |
-| Per-round balance change | `StartOfRoundMoney` − `EndOfRoundMoney` (OwnerExclusivePlayerInfo) | ◐ net balance change; grants, rewards, refunds and purchases must be separated before calling it spend |
+| Per-round balance change | Compare `MoneyManagementComponent.Money` across the round, excluding the `switchTeams` reset | ◐ Grant, reward, refund and purchase writes must be distinguished to measure spend. `RoundInfos.EndOfRoundMoney` can include the reset. |
 | K / D / A | `BasicCombatStatsComponent.Aggregate*` | ✅ Int32 cumulative counters |
 | ACS (combat score) | `PlayerScoreComponent.Score / rounds` | ✅ Int32 cumulative score |
 

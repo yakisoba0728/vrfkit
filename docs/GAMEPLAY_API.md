@@ -252,7 +252,10 @@ carries a member this module reads with the wrong value type is refused whole
 and counted in `refused`: a partly read record would pass as a complete one. So
 is a damage call the reader could not walk whole, which it follows with a raw
 row named after the function alone (same packet, channel, actor, subobject and
-handle). `refused` counts only rows that matched. A reference stays a bare
+handle). `refused` counts only rows that matched. For array projections,
+`parents_without_elements` counts matched parent frames with no indexed
+children. That can mean an empty update or an unexpanded array. Both counters
+can be zero if the parent name is absent or the group changed. A reference stays a bare
 `ActorReference`; none is resolved to a player, no event is joined to another
 and no credit is assigned. `RecordProvenance` names the first row each record
 came from (`time_ms`, packet, channel, actor and the subobject GUID).
@@ -270,10 +273,12 @@ Some values need care:
   `SpawnedCharacter`.
 - `RoundInfoEvent.start_of_round_money` and `start_of_round_loadout_value` are
   filled on 11.06-12.03 only. From 12.04 to 13.11 the wire sends 0 on every row
-  (one replay per build: 1,915 of 2,050 money rows non-zero before, 0 of 2,716
-  after), so `Some(0)` there is not a balance.
+  (5,582 of 5,990 money rows nonzero before the change and 0 of 183,055
+  after, across 1,073 replays). Treat `Some(0)` on later builds as a
+  placeholder. Use the money component for starting credits.
 - `kill_events` is empty on 12.10, 12.11 and 13.00, with `refused` at zero: the
-  reader has no `KillData` route on those builds and keeps the array raw.
+  reader has no `KillData` route on those builds, and the sampled exports
+  had no named parent rows either.
 - An empty `DamageEvent.life_changes` or `KillEvent.assisting_players` can also
   mean the nested array did not decode. Check the array walk counters.
 
@@ -297,8 +302,8 @@ println!("{damage} damage, {kills} kills, {refused} refused");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The `gameplay_events` example prints the five counts and the refusal total,
-zeros included. The Python extractors remain the richer readers
+The `gameplay_events` example prints the five counts, refusal total and
+parent frames without elements, zeros included. The Python extractors remain the richer readers
 (`extract_damage_events.py`, `extract_rounds.py`, `extract_economy.py`); these
 projections are a typed Rust view of the same rows, not a replacement.
 

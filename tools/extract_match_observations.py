@@ -7,6 +7,10 @@ decreases are economic events, except those between `switchTeams` and the
 next `roundStarted` (no buy phase is open): the team-switch credit reset,
 published as `money_decreases_in_team_switch_window`, never as purchases.
 
+RoundInfos start money was populated through 12.03. From 12.04 through
+13.11 every start was zero. Suppress all-zero starts and count them. Keep
+explicit zeros when another start in the export is nonzero.
+
 An equip interval ends at the next inventory write or at the inventory actor's
 close, whichever comes first, and `end_boundary` names which. A `weapon_guid`
 of 0 is the wire's empty hand (a null reference), not a weapon.
@@ -63,6 +67,8 @@ EVIDENCE_RULES = {
     "ammo_shot_join": ("a decrease carries a global EffectID observation and a count "
                        "of its weapon's gun-scoped RPCs within +/-300ms; neither is a "
                        "shot count"),
+    "round_start_money": ("RoundInfos.StartOfRoundMoney is published only if at least "
+                          "one unambiguous start in this export was nonzero"),
     "defuse_completion": "events.spikeDefused is authoritative; progress is never completion",
     "purchase": "PurchasedItemComponent rows are snapshots; Money decreases are separate events",
     "money_team_switch": ("a Money decrease at or after switchTeams and before the "
@@ -574,7 +580,7 @@ def _defuse_progress(samples_by_bomb: dict, ambiguous: Counter) -> list:
     return transitions
 
 
-def _round_balances(streams: _Streams, ambiguous: Counter) -> list:
+def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
     """RoundInfos money, joined to the player state owned by the same controller."""
     info_timelines = {info: _timeline(samples, ambiguous, "owner_info")
                       for info, samples in streams.owner_info_controllers.items()}
@@ -607,7 +613,10 @@ def _round_balances(streams: _Streams, ambiguous: Counter) -> list:
                 "value_kind": value_kind,
                 "money": value,
             })
-    return balances
+    starts = [row for row in balances if row["value_kind"] == "StartOfRoundMoney"]
+    if starts and not any(row["money"] for row in starts):
+        return [row for row in balances if row["value_kind"] != "StartOfRoundMoney"], len(starts)
+    return balances, 0
 
 
 def _team_loadouts(team_samples: dict, ambiguous: Counter) -> list:
@@ -781,7 +790,7 @@ def build(export_dir: Path) -> dict:
     ]
     reload_increases = _magazine_increases(reload_intervals, increases)
     progress_transitions = _defuse_progress(streams.defuse_progress, ambiguous)
-    round_balances = _round_balances(streams, ambiguous)
+    round_balances, suppressed = _round_balances(streams, ambiguous)
     team_loadouts = _team_loadouts(streams.team_samples, ambiguous)
     money_decreases, switch_window_decreases = _money_decreases(
         streams.money, outer_of, switch_windows, ambiguous)
@@ -800,6 +809,7 @@ def build(export_dir: Path) -> dict:
             for time_ms in defuse_events
         ],
         "round_balances": _stable_rows(round_balances),
+        "suppressed_zero_round_starts": suppressed,
         "team_loadouts": _stable_rows(team_loadouts),
         "money_decreases": _stable_rows(money_decreases),
         "money_decreases_in_team_switch_window": _stable_rows(switch_window_decreases),
@@ -835,6 +845,7 @@ def summary(result, out):
                  "round_balances", "team_loadouts", "money_decreases",
                  "money_decreases_in_team_switch_window", "transaction_snapshots"):
         yield f"  {name}: {len(result[name])}"
+    yield f"  suppressed zero round starts: {result['suppressed_zero_round_starts']}"
     yield f"  equip interval ends: {json.dumps(result['equip_end_boundary_counts'])}"
     for key, value in result["ambiguous_same_packet_counts"].items():
         yield f"  ambiguous same-packet {key}: {value}"

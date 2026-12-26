@@ -483,8 +483,9 @@ fn supported_malformed_event_can_stop_consumer_without_changing_raw_reader() {
 
 // ---- Typed projections of decoded records ----------------------------------
 //
-// The rows below copy the shape of a real 13.11 export (names, widths and
-// value columns as `fields.parquet` holds them); the numbers are those rows'.
+// Synthetic values exercise observed column shapes. A populated RoundInfos
+// start balance models builds through 12.03. From 12.04 through 13.11 both
+// start members were zero, including on exports with nonzero end balances.
 
 const DAMAGE: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
 const BOMB_STATE: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
@@ -942,6 +943,75 @@ fn an_unrelated_row_of_the_same_group_ends_the_frame() {
     assert_eq!(found.items[0].damage_dealt, None);
     assert_eq!(found.items[1].damage_taken, None);
     assert_eq!(found.items[1].damage_dealt, Some(25.0));
+}
+
+#[test]
+fn array_coverage_distinguishes_a_parent_only_frame_from_a_refusal_or_no_match() {
+    let at = DAMAGE_AT;
+    let missing = kill_events(&[int_row(at, "Other", "KillData[0].Victim", 9)]);
+    assert_eq!((missing.refused, missing.parents_without_elements), (0, 0));
+    let parent = row(at, KILLS, "KillData", 8, FieldValue::None);
+    let mut rows = vec![parent.clone()];
+    let raw = kill_events(&rows);
+    assert_eq!(
+        (raw.items.len(), raw.refused, raw.parents_without_elements),
+        (0, 0, 1)
+    );
+    rows.push(text_row(at, KILLS, "KillData[0].Victim", "wrong type"));
+    let wrong = kill_events(&rows);
+    assert_eq!(
+        (
+            wrong.items.len(),
+            wrong.refused,
+            wrong.parents_without_elements
+        ),
+        (0, 1, 0)
+    );
+    let children_first = kill_events(&[int_row(at, KILLS, "KillData[0].Victim", 7), parent]);
+    assert_eq!(children_first.parents_without_elements, 0);
+    assert_eq!(children_first.items.len(), 1);
+}
+
+#[test]
+fn a_finisher_only_update_is_not_a_second_victim_observation() {
+    let at = DAMAGE_AT;
+    let rows = [
+        int_row(at, KILLS, "KillData[0].Victim", 77),
+        row(
+            Where {
+                packet: at.packet + 1,
+                ..at
+            },
+            KILLS,
+            "KillData[0].bDidKillTriggerFinisher",
+            1,
+            FieldValue::Bool(true),
+        ),
+    ];
+    let found = kill_events(&rows);
+    assert_eq!(found.items.len(), 2);
+    assert_eq!(found.items[0].source.actor_net_guid, at.actor);
+    assert_eq!(found.items[0].victim.unwrap().net_guid, 77);
+    assert_eq!(found.items[1].triggered_finisher, Some(true));
+    assert_eq!(
+        found
+            .items
+            .iter()
+            .filter(|kill| kill.victim.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_zero_start_is_a_wire_value_distinct_from_an_absent_member() {
+    let rows = [
+        int_row(DAMAGE_AT, OWNER_INFO, "RoundInfos[0].StartOfRoundMoney", 0),
+        int_row(DAMAGE_AT, OWNER_INFO, "RoundInfos[1].EndOfRoundMoney", 800),
+    ];
+    let found = round_info_events(&rows);
+    assert_eq!(found.items[0].start_of_round_money, Some(0));
+    assert_eq!(found.items[1].start_of_round_money, None);
 }
 
 #[test]

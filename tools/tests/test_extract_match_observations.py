@@ -479,6 +479,35 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(balance["owner_controller_guid"], 42)
         self.assertEqual(balance["player_state_guid"], 600)
 
+    def test_all_zero_starts_are_counted_without_publishing_a_balance(self):
+        root = self.tmp()
+        write_export(root)
+        path = root / "fields.parquet"
+        fields = read_parquet(path)
+        values = fields["value_i64"].to_pylist()
+        values[fields["field_name"].to_pylist().index("RoundInfos[3].StartOfRoundMoney")] = 0
+        pq.write_table(fields.set_column(fields.schema.get_field_index("value_i64"),
+                                         "value_i64", pa.array(values)), path)
+        result = observations.build(root)
+        self.assertEqual([r["money"] for r in result["round_balances"]], [900, 1000])
+        self.assertEqual(result["suppressed_zero_round_starts"], 1)
+        self.assertEqual(result["attribution_coverage"]["round_balance_player"]["total"], 2)
+        self.assertIn("  suppressed zero round starts: 1", list(observations.summary(result, path)))
+
+    def test_zero_start_is_evidence_in_a_populated_export_and_zero_ends_always_are(self):
+        root = self.tmp()
+        write_export(root)
+        info = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+        append_field_rows(root, [
+            (93, 1, 601, 0, info, "RoundInfos[5].StartOfRoundMoney", 0, None),
+            (94, 2, 601, 0, info, "RoundInfos[5].EndOfRoundMoney", 0, None),
+        ])
+        result = observations.build(root)
+        self.assertEqual([(r["value_kind"], r["money"]) for r in result["round_balances"][-2:]],
+                         [("StartOfRoundMoney", 0), ("EndOfRoundMoney", 0)])
+        self.assertEqual(result["suppressed_zero_round_starts"], 0)
+        self.assertIn("  suppressed zero round starts: 0", list(observations.summary(result, root)))
+
     def test_a_cleared_owner_ends_the_round_balance_join(self):
         """Owner 43 is cleared to 0 on both links (a disconnect), then a
         balance is written: no controller holds it, so no player joins."""
