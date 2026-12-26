@@ -387,6 +387,17 @@ class ParseArrayTests(unittest.TestCase):
 
 
 class LeafDecoderTests(unittest.TestCase):
+    def test_signed_effect_ids_need_the_entire_64_bit_window(self):
+        for ident in (-(1 << 63), -1, 0, 1, (1 << 63) - 1):
+            row = dict(value_i64=ident, value_bool=None, value_str=None, value_f64=None,
+                       raw_bits=struct.pack("<q", ident), bit_count=64)
+            self.assertEqual(wire.optional_scalar(row, "i64"), (ident, False))
+            self.assertEqual(wire.optional_scalar(dict(row, value_i64=None), "i64"), (ident, True))
+            for edit in (dict(value_i64=ident + 1), dict(bit_count=63), dict(bit_count=64.),
+                         dict(value_i64=True), dict(value_str=""), dict(raw_bits=None, value_i64=1 << 63)):
+                with self.subTest(ident=ident, edit=edit), self.assertRaises(wire.InputError):
+                    wire.optional_scalar(dict(row, **edit), "i64")
+
     def test_cached_reference_never_licenses_an_equal_value_of_a_different_type(self):
         for guid in (0, 1, 128, 0xffffffff):
             data = packed(guid)

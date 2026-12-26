@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import tempfile
 from unittest import mock
 import unittest
@@ -147,6 +148,97 @@ class MatchObservationTests(TempDirTestCase):
             (10, 1, 0, 300, "MoneyManagementComponent", "CurrentState", 401, None),
         ])
         self.assertEqual(observations.build(root), expected)
+
+    def test_identical_writes_after_a_close_begin_a_new_inventory_interval(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (6, 1, 701, 700, "AresInventory", "CurrentEquippable", 200, None),
+            (6, 2, 701, 700, "AresInventory", "CurrentEquippable", 200, None),
+            (6, 3, 701, 700, "AresInventory", "CurrentEquippable", 200, None),
+        ])
+        pq.write_table(pa.table({"time_ms": [6, 6], "packet_id": [1, 2],
+                                 "actor_net_guid": [701, 701], "event": ["close", "open"]}),
+                       root / "actors.parquet")
+        intervals = observations.build(root)["equip_intervals"]
+        self.assertEqual([(r["from_ms"], r["to_ms"], r["end_boundary"]) for r in intervals
+                          if r["source_field"] == "CurrentEquippable"],
+                         [(5, 6, "actor_close"), (6, None, "end_of_stream")])
+
+    def test_same_state_reobserved_at_round_reset_restores_only_left_censored_evidence(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (15, 2, 0, 300, "EquippableStateMachineComponent", "CurrentState", 400, None),
+            (17, 3, 0, 300, "EquippableStateMachineComponent", "CurrentState", 400, None),
+        ])
+        pq.write_table(pa.table({"group": ["roundStarted"], "time1": [15]}), root / "events.parquet")
+        intervals = observations.build(root)["reload_intervals"]
+        self.assertEqual([(r["from_ms"], r["to_ms"], r["start_boundary"], r["duration_ms"])
+                          for r in intervals],
+                         [(12, 15, "first_observation", None), (15, 25, "after_round_reset", None)])
+
+    def test_component_suffixes_and_foreign_array_paths_do_not_produce_evidence(self):
+        root = self.tmp()
+        write_export(root)
+        before = observations.build(root)
+        append_field_rows(root, [
+            (15, 5, 0, 100, "NotAmmoComponent", "AuthResourceAmount", 25, None),
+            (101, 5, 0, 500, "/Other/MoneyManagementComponent", "Money", 1, None),
+            (105, 5, 701, 700, "/Other/AresInventory", "CurrentEquippable", 20, None),
+            (111, 5, 601, 0, "Other", "RoundInfos[3].EndOfRoundMoney", 1, None),
+            (112, 6, 901, 0, "Other", "TeamEconomy[0].LoadoutValue", 3, None),
+        ])
+        self.assertEqual(observations.build(root), before)
+
+    def test_purchase_and_inventory_writes_require_a_component(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (140, 1, 910, None, "PurchasedItemComponent", "PurchasingPlayerState", 600, None),
+            (141, 2, 910, None, "PurchasedItemComponent", "Purchaseable", 200, None),
+            (142, 3, 701, 0, "AresInventory", "CurrentEquippable", 200, None),
+        ])
+        report = observations.build(root)
+        self.assertEqual(report["missing_component_guid"], 3)
+        self.assertEqual(len(report["transaction_snapshots"]), 1)
+        self.assertEqual(len(report["equip_intervals"]), 2)
+
+    def test_published_purchase_state_is_a_snapshot(self):
+        states = list(observations._purchase_transitions([
+            (1, 1, 1, "PurchasingPlayerState", 6), (1, 1, 2, "Purchaseable", 1),
+            (2, 2, 3, "Purchaseable", 2), (3, 3, 4, "PurchasingPlayerState", 0),
+        ], Counter()))
+        self.assertEqual([(s["PurchasingPlayerState"], s["Purchaseable"]) for _, _, s in states],
+                         [(6, 1), (6, 2)])
+
+    def test_incompatible_actor_or_nested_owner_and_malformed_scalars_fail_closed(self):
+        root = self.tmp()
+        for row in (
+            (16, 2, 999, 100, "AmmoComponent", "AuthResourceAmount", 12, None),
+            (16, 2, 601, 999, "OwnerExclusivePlayerInfo", "Owner", 42, None),
+            (16, 2, 0, 500, "MoneyManagementComponent", "Money", None, 5.0),
+            (16, 2, 0, 500, "MoneyManagementComponent", "Money", 2**31, None),
+            (16, 2, 601, 0, "OwnerExclusivePlayerInfo", "RoundInfos[-1].EndOfRoundMoney", 1, None),
+            (16, 2, 601, 0, "OwnerExclusivePlayerInfo", "RoundInfos[4096].EndOfRoundMoney", 1, None),
+        ):
+            with self.subTest(row=row):
+                write_export(root)
+                append_field_rows(root, [row])
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
+    def test_present_raw_payloads_and_other_projections_must_agree(self):
+        root = self.tmp()
+        write_export(root)
+        path = root / "fields.parquet"
+        table = read_parquet(path)
+        for value, raw, bits in ((True, None, None), (None, b"abcd", 32), (None, bytes(4), 31)):
+            with self.subTest(value=value, bits=bits):
+                fields = table
+                for column, x in (("value_bool", value), ("raw_bits", raw), ("bit_count", bits)):
+                    fields = fields.append_column(column, pa.array([x] + [None] * (table.num_rows - 1)))
+                pq.write_table(fields, path)
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
 
     def test_weapon_scoped_rpcs_are_counted_per_ammo_decrease(self):
         """Magazine 100's weapon is its outer 200, a dynamic actor with no

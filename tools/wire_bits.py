@@ -404,8 +404,9 @@ class ExactBits(Bits):
 
 
 _SCALAR_COLUMN = {"float": "value_f64", "bool": "value_bool", "int": "value_i64",
-                  "ref": "value_i64", "enum": "value_i64"}
-_SCALAR_BOUNDS = {"ref": (0, 1 << 32), "int": (-(1 << 31), 1 << 31), "enum": (0, 256)}
+                  "ref": "value_i64", "enum": "value_i64", "i64": "value_i64"}
+_SCALAR_BOUNDS = {"ref": (0, 1 << 32), "int": (-(1 << 31), 1 << 31), "enum": (0, 256),
+                  "i64": (-(1 << 63), 1 << 63)}
 _SCALAR_PROJECTIONS = {kind: (column, _VALUE_TYPES[column], *(k for k in VALUE_COLUMNS if k != column))
                        for kind, column in _SCALAR_COLUMN.items()}
 _packed_reference = lru_cache(maxsize=4096)(packed_guid)
@@ -444,6 +445,8 @@ def optional_scalar(row, kind, *, allow_double=False):
                     return None, False
         elif kind == "int" and width == 32:
             value, = struct.unpack("<i", raw)
+        elif kind == "i64" and width == 64:
+            value, = struct.unpack("<q", raw)
         elif kind == "enum" and 0 < width <= 8:
             value = raw[0] & ((1 << width) - 1)
         elif kind == "bool" and width == 1:
