@@ -251,6 +251,29 @@ impl OutputTransaction {
             })
     }
 
+    /// Before moving anything, inherit prior permissions and choose the
+    /// backup path. Recheck the destination after the potentially long run.
+    fn prepare_prior(&self) -> io::Result<Option<PathBuf>> {
+        let destination = &self.destination;
+        match fs::symlink_metadata(destination) {
+            Ok(info) if info.is_dir() => {
+                #[cfg(unix)]
+                fs::set_permissions(&self.staging, info.permissions())
+                    .map_err(|error| io_at(&self.staging, error))?;
+                unique_sibling(destination, PREVIOUS).map(Some)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "publish: {} is no longer a directory",
+                    destination.display()
+                ),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_at(destination, error)),
+        }
+    }
+
     fn commit(
         &self,
         warnings: &mut dyn Write,
@@ -259,25 +282,7 @@ impl OutputTransaction {
     ) -> io::Result<()> {
         let destination = &self.destination;
         let parent = usable_parent(destination);
-        let prior = match fs::symlink_metadata(destination) {
-            Ok(info) if info.is_dir() => {
-                #[cfg(unix)]
-                fs::set_permissions(&self.staging, info.permissions())
-                    .map_err(|error| io_at(&self.staging, error))?;
-                Some(unique_sibling(destination, PREVIOUS)?)
-            }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "publish: {} is no longer a directory",
-                        destination.display()
-                    ),
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_at(destination, error)),
-        };
+        let prior = self.prepare_prior()?;
         // All files were synced through their original handles. Persist their
         // names, then the sibling itself, before touching the old output.
         sync(&self.staging)?;
@@ -334,32 +339,40 @@ impl OutputTransaction {
             ));
         }
 
-        // A visible rename is not a durable one. Refuse to discard the only
-        // other complete copy until this directory entry has been synced.
+        self.finish_publication(prior.as_deref(), warnings, sync)
+    }
+
+    /// Keep the previous complete copy until the rename is durable. Only
+    /// cleanup failures after that point are non-fatal.
+    fn finish_publication(
+        &self,
+        prior: Option<&Path>,
+        warnings: &mut dyn Write,
+        sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parent = usable_parent(&self.destination);
         sync(parent).map_err(|error| {
-            let kept = prior.as_ref().map_or_else(String::new, |backup| {
+            let kept = prior.map_or_else(String::new, |backup| {
                 format!("; prior output kept at {}", backup.display())
             });
             io::Error::new(
                 error.kind(),
                 format!(
                     "published {} but could not sync its parent: {error}{kept}",
-                    destination.display()
+                    self.destination.display()
                 ),
             )
         })?;
         if let Some(backup) = prior {
-            if let Some(message) = discard_prior_output(&backup) {
+            let problem = discard_prior_output(backup).or_else(|| {
+                sync(parent)
+                    .err()
+                    .map(|error| format!("backup removal could not be synced: {error}"))
+            });
+            if let Some(problem) = problem {
                 warning(
                     warnings,
-                    &format!("warning: export published, but {message}"),
-                );
-            } else if let Err(error) = sync(parent) {
-                warning(
-                    warnings,
-                    &format!(
-                        "warning: export published, but backup removal could not be synced: {error}"
-                    ),
+                    &format!("warning: export published, but {problem}"),
                 );
             }
         }
