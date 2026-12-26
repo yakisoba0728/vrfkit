@@ -11,7 +11,7 @@ from ability_bindings import Rounds, event_rows
 from atomic_io import load_manifest
 import combat_stream
 from domain_report import closed_counts
-from extract_combat import Combat, INPUTS
+from extract_combat import Combat, INPUTS as INPUTS
 from extract_kill_ledger import validate_event_payload
 from extract_round_participants import PARENT, Participants, selection
 import extract_rounds

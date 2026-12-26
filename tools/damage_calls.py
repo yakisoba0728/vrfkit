@@ -12,7 +12,7 @@ from continuous_effects import PREFIX, class_package, split_calls
 import continuous_values as payload
 import damage_arrays as arrays
 from extract_section_observations import array_layout
-from force_damage import (BASE, CALLS, CHECKS, CNC, DIRECT, KEYS, LATE, MIDDLE, POINT, POSITIONS,
+from force_damage import (BASE, CALLS, CHECKS, CNC, DIRECT as DIRECT, KEYS, LATE, MIDDLE, POINT, POSITIONS,
                           check_column, read_scalar)
 from inventory_slots import BUILDS
 from wire_bits import ExactBits, WireError, same_coordinates

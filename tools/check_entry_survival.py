@@ -93,9 +93,10 @@ from atomic_io import atomic_write_text, console, export_inputs, load_manifest, 
 from overlay_mirror import expected_records
 from entry_catalog import (CHECKSUM_RS, COMPARE_RELEASE, Catalog, Entry, EntryParseError, GROUP_ONLY, InputError,
                            KINDS, LoadStats, OVERLAY_RS, Overlay, PATHS_RS, REGIONS, REPO, ROUTES_RS, Replay,
-                           SCOPED_RS, Sources, TABLE_RS, build_region, build_version, discover, load_catalog,
-                           load_export, normalize_type, parse_compare, parse_group_aliases, parse_overlay_table,
-                           parse_routes, release, short)
+                           SCOPED_RS, Sources, TABLE_RS, build_region as build_region, build_version, discover,
+                           load_catalog, load_export, normalize_type, parse_compare,
+                           parse_group_aliases as parse_group_aliases, parse_overlay_table as parse_overlay_table,
+                           parse_routes as parse_routes, release, short)
 
 EXPECTED_JSON = REPO / "tools" / "fixtures" / "entry_survival_expected.json"
 

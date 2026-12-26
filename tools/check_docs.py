@@ -65,10 +65,13 @@ from atomic_io import console, path_exists, strict_json_loads, walk_directories
 from package_release import workspace_version
 import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
-from doc_claims import (BUILD_METHOD, INTEGER_CLAIM, MEASURED_CLAIM, TEST_COUNT_RE, check_build_verification,
-                        check_transform_evidence, contradicting_test_counts, count_digits, measured_digits, number,
-                        quotes_number, registry_versions, stale_table_size_claims, stale_test_counts,
-                        suite_platform, test_count_claims, unquoted_test_counts, vector_cases)
+from doc_claims import (BUILD_METHOD as BUILD_METHOD, INTEGER_CLAIM as INTEGER_CLAIM, MEASURED_CLAIM,
+                        TEST_COUNT_RE as TEST_COUNT_RE, check_build_verification, check_transform_evidence,
+                        contradicting_test_counts, count_digits as count_digits, measured_digits,
+                        number as number, quotes_number, registry_versions as registry_versions,
+                        stale_table_size_claims, stale_test_counts, suite_platform,
+                        test_count_claims as test_count_claims, unquoted_test_counts,
+                        vector_cases as vector_cases)
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -175,13 +178,13 @@ def local_links(text: str) -> list[tuple[int, str]]:
 
     block: list[str] = []
     start = 0
-    for number, line in unfenced_lines(text):
+    for line_number, line in unfenced_lines(text):
         line = CODE_SPAN_RE.sub(" ", line)
-        if block and (not line.strip() or number != start + len(block)):
+        if block and (not line.strip() or line_number != start + len(block)):
             scan(start, block)
             block = []
         if not block:
-            start = number
+            start = line_number
         block.append(line)
         # Link text may wrap: keep collecting while a "[" is still open.
         if sum(part.count("[") - part.count("]") for part in block) <= 0:

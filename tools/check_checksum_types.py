@@ -50,11 +50,14 @@ import overlay_mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
                        strict_json_loads)
 import export_scan
-from checksum_model import (ALTERNATIVE_TYPES, CLASS_NET_CACHE, CPP_TYPES, Checker, ENUM_CAPABLE,
-                            HARDCODED_FNAMES, Hit, MAX_STATIC_INDEX, NOT_REPRODUCED, PARENT_CHAINS,
-                            QUANTIZE_SPELLINGS, SERIALIZED_INT_SPELLINGS, Seeds, SiblingSeeds, UNTYPED_VARIANTS,
-                            VERDICTS, canonical_type, chain_checksum, class_candidates, compatible_checksum,
-                            deviation, hashable_name, implied_parent, object_spellings, parse_field_type,
+from checksum_model import (ALTERNATIVE_TYPES as ALTERNATIVE_TYPES, CLASS_NET_CACHE, CPP_TYPES, Checker,
+                            ENUM_CAPABLE as ENUM_CAPABLE, HARDCODED_FNAMES, Hit,
+                            MAX_STATIC_INDEX as MAX_STATIC_INDEX, NOT_REPRODUCED as NOT_REPRODUCED,
+                            PARENT_CHAINS as PARENT_CHAINS, QUANTIZE_SPELLINGS as QUANTIZE_SPELLINGS,
+                            SERIALIZED_INT_SPELLINGS as SERIALIZED_INT_SPELLINGS, Seeds, SiblingSeeds,
+                            UNTYPED_VARIANTS, VERDICTS, canonical_type, chain_checksum as chain_checksum,
+                            class_candidates, compatible_checksum as compatible_checksum, deviation as deviation,
+                            hashable_name, implied_parent as implied_parent, object_spellings, parse_field_type,
                             spec_for, spelling_universe)
 from overlay_mirror import CHECKSUM_RS, DECODE_SRC, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
 

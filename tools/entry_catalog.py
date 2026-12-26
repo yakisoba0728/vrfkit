@@ -9,7 +9,7 @@ from pathlib import Path
 
 import overlay_mirror as mirror
 from atomic_io import is_dir, is_file, load_manifest
-from check_component_remaps import PATHS_RS, checked_remaps, table_source
+from check_component_remaps import PATHS_RS as PATHS_RS, checked_remaps, table_source
 from export_scan import (RELEASE_LABEL, child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
                          read_checkpoint_declarations, unfinished_exports, unique_exports)
 from overlay_mirror import CHECKSUM_RS, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
@@ -107,11 +107,11 @@ def parse_routes(routes: str) -> list[Entry]:
         group, name = unescape(group), unescape(name)
         if not group or not name:
             raise EntryParseError("empty measured route group or name")
-        for field, value in (("route", variant), ("counter", counter), ("label", label),
+        for key, value in (("route", variant), ("counter", counter), ("label", label),
                              ("checksum", crc)):
-            if (field, value) in seen:
-                raise EntryParseError(f"duplicate measured {field}: {value!r}")
-            seen.add((field, value))
+            if (key, value) in seen:
+                raise EntryParseError(f"duplicate measured {key}: {value!r}")
+            seen.add((key, value))
         entries.append(Entry("route", group, name, crc))
         cursor = match.end()
     mirror.check_count("measured_routes!", int(declared), body.count("=>"), len(entries))

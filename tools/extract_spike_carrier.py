@@ -42,7 +42,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
                        refuse_input_path, run_file_cli)
-from domain_lifetimes import ACTOR_COLUMNS, actor_boundaries, lifetime_index
+from domain_lifetimes import ACTOR_COLUMNS as ACTOR_COLUMNS, actor_boundaries, lifetime_index
 from export_scan import is_u32
 from player_identity import EARLIER_PROVENANCE, player_bodies
 from wire_bits import column_values, iter_selected, require_projection, require_text_columns, text_mask

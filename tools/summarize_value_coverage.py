@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
