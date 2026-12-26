@@ -351,10 +351,13 @@ mod tests {
             CheckpointFieldsTable::retained_bytes(&field(a.clone())),
             4 + 5 + 5 + 1
         );
-        let mut main = field(a.clone()).field;
-        main.value = crate::FieldValue::Str("text".into());
-        assert_eq!(crate::FieldsTable::retained_bytes(&main), 5 + 5 + 1 + 4);
-        assert_eq!(crate::FieldsTable::MAX_BUFFERED_BYTES, 32 * 1024 * 1024);
+        #[cfg(feature = "fields")]
+        {
+            let mut main = field(a.clone()).field;
+            main.value = crate::FieldValue::Str("text".into());
+            assert_eq!(crate::FieldsTable::retained_bytes(&main), 5 + 5 + 1 + 4);
+            assert_eq!(crate::FieldsTable::MAX_BUFFERED_BYTES, 32 * 1024 * 1024);
+        }
         let batch =
             CheckpointFieldsTable::build_batch(&[field(a.clone()), field(b.clone())]).unwrap();
         assert_eq!(u32s(&batch, "checkpoint_index"), &[3, 4]);
@@ -392,10 +395,13 @@ mod tests {
             CheckpointActorsTable::retained_bytes(&actor(a.clone())),
             4 + 5
         );
-        let mut main = actor(a.clone()).actor;
-        main.archetype_path = main.class_path.clone();
-        assert_eq!(crate::ActorsTable::retained_bytes(&main), 5 + 5);
-        assert_eq!(crate::ActorsTable::MAX_BUFFERED_BYTES, 8 * 1024 * 1024);
+        #[cfg(feature = "actors")]
+        {
+            let mut main = actor(a.clone()).actor;
+            main.archetype_path = main.class_path.clone();
+            assert_eq!(crate::ActorsTable::retained_bytes(&main), 5 + 5);
+            assert_eq!(crate::ActorsTable::MAX_BUFFERED_BYTES, 8 * 1024 * 1024);
+        }
         let actors =
             CheckpointActorsTable::build_batch(&[actor(a.clone()), actor(b.clone())]).unwrap();
         assert_eq!(u32s(&actors, "checkpoint_index"), &[3, 4]);
