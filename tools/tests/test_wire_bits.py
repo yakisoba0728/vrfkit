@@ -1163,6 +1163,66 @@ class ParquetHelperTests(TempDirTestCase):
         with self.subTest("row iterator"), self.assertRaisesRegex(KeyError, "v"):
             list(wire.iter_selected(path, ["t", "v"], mask, require_columns=True))
 
+    def test_no_column_or_presence_flag_can_overwrite_a_selected_value(self):
+        table = pa.table({"v": [12], "second": [99]})
+        with self.subTest("selected rows"), self.assertRaisesRegex(KeyError, "ambiguous"):
+            list(wire.rows_at(table.rename_columns(["v", "v"]), pa.array([0]), 0))
+        path = self.tmp() / "flags.parquet"
+        pq.write_table(table, path)
+        use = lambda batch: wire.pc.is_valid(batch["v"])
+        presence = ("v", ["second"])
+        with self.subTest("primary"), self.assertRaisesRegex(ValueError, "presence"):
+            list(wire.iter_selected(path, ["v"], use, presence=presence))
+        with self.subTest("secondary"), self.assertRaisesRegex(ValueError, "presence"):
+            wire.PendingTuples(use, ["v"], limit_bytes=512, presence=presence)
+
+    def test_optional_projections_do_not_collapse_duplicate_input_names(self):
+        path = self.tmp() / "ambiguous.parquet"
+        for count in (0, 1):
+            table = pa.Table.from_arrays([pa.array([value][:count], pa.uint32()) for value in (1, 10, 20)],
+                                         names=["v", "actor", "actor"])
+            pq.write_table(table, path)
+            mask = lambda batch: wire.pc.equal(batch.column("v"), 1)
+            for columns in (None, ["v", "actor"], ["v", "actor", "missing"]):
+                with self.subTest(count=count, columns=columns), self.assertRaisesRegex(KeyError, "ambiguous.*actor"):
+                    list(wire.iter_selected(path, columns, mask))
+            self.assertEqual(list(wire.iter_selected(path, ["v", "missing"], mask)), [(0, {"v": 1})][:count])
+
+    def test_primary_and_probe_filters_cannot_drop_the_end_of_a_batch(self):
+        path = self.tmp() / "filter.parquet"
+        pq.write_table(pa.table({"i": [1, 2, 3]}), path)
+        for malformed in (pa.array([False]), pa.array([False] * 4), pa.array([1, 2, 3])):
+            for probe in (None, ["i"]):
+                with self.subTest(probe=probe, result=malformed), \
+                        self.assertRaisesRegex(ValueError, "one boolean per input row"):
+                    list(wire.iter_selected(path, ["i"], lambda _: malformed, probe_columns=probe))
+        with self.assertRaisesRegex(ValueError, "one boolean per input row"):
+            wire.read_selected(path, ["i"], lambda _: pa.array([False]))
+
+    def test_full_table_reads_cannot_turn_duplicate_columns_into_one_value(self):
+        path = self.tmp() / "duplicate.parquet"
+        for count in (0, 1):
+            table = pa.Table.from_arrays([pa.array([value][:count], pa.uint32()) for value in (1, 10, 20)],
+                                         names=["v", "actor", "actor"])
+            pq.write_table(table, path)
+            self.assertEqual(wire.read_parquet(path, columns=["v"]).to_pydict(), {"v": [1][:count]})
+            for columns in (None, ["v", "actor"], ["actor"]):
+                with self.subTest(count=count, columns=columns), self.assertRaisesRegex(KeyError, "ambiguous.*actor"):
+                    wire.read_parquet(path, columns=columns)
+
+    def test_record_labels_must_be_unambiguous_even_without_rows(self):
+        table = pa.table({"a": [1], "b": [2]})
+        for count in (0, 1):
+            rows = table.slice(0, count)
+            with self.subTest(count=count), self.assertRaisesRegex(KeyError, "ambiguous"):
+                list(wire.column_records(rows, ["a", "a"]))
+            with self.assertRaisesRegex(KeyError, "ambiguous"):
+                list(wire.column_records(rows.rename_columns(["a", "a"])))
+            with self.assertRaisesRegex(ValueError, "labels"):
+                list(wire.column_records(rows, ["a"]))
+            self.assertEqual(list(wire.column_records(rows, ["first", "second"])),
+                             [{"first": 1, "second": 2}][:count])
+
     def test_read_parquet_does_not_use_threads_unless_asked(self):
         path = self.window_file(self.tmp())
         seen = []

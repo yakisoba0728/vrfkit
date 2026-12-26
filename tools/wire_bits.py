@@ -50,7 +50,11 @@ def read_parquet(path, **options):
     if options.keys() <= {"columns", "use_threads"} and (
             columns is None or isinstance(columns, list) and len(set(columns)) == len(columns)):
         with pq.ParquetFile(path, pre_buffer=False) as source:
-            if columns is None or set(columns).issubset(source.schema_arrow.names):
+            names = source.schema_arrow.names
+            if columns is None or set(columns).issubset(names):
+                # ParquetFile returns every column with a matching name.
+                if len(set(names)) != len(names):
+                    require_projection(source, names if columns is None else columns)
                 return source.read(**options)
     with pa.OSFile(str(path), "rb") as source:
         return pq.read_table(source, pre_buffer=False, **options)
@@ -962,8 +966,11 @@ def column_rows(table):
 
 def column_records(table, names=None):
     """Like table.to_pylist(), yielding one record at a time after projection."""
-    if names is None:
-        names = table.column_names
+    names = table.column_names if names is None else tuple(names)
+    if len(names) != table.num_columns:
+        raise ValueError("record labels must match the projection width")
+    if len(set(names)) != len(names):
+        raise KeyError("ambiguous record labels")
     for row in column_rows(table):
         yield dict(zip(names, row, strict=True))
 
@@ -1261,9 +1268,8 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
 
 
 def _numbered_rows(hits, positions, ordinal, names=None):
-    for at, row in zip(positions.to_numpy().tolist(), column_rows(hits), strict=True):
-        if names is not None:
-            row = dict(zip(names, row, strict=True))
+    rows = column_rows(hits) if names is None else column_records(hits, names)
+    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
         yield ordinal + at, row
 
 
@@ -1277,7 +1283,7 @@ class _PendingSelection:
     def _select(self, batch):
         if self._error is None:
             try:
-                return self._mask(batch)
+                return _checked_mask(batch, self._mask(batch))
             except (KeyError, pa.ArrowException) as exc:
                 self._error = exc.with_traceback(None)
         return pa.repeat(False, batch.num_rows)
@@ -1308,6 +1314,14 @@ def _compact_batch(batch):
     return pa.RecordBatch.from_arrays(columns, names=batch.schema.names) if changed else batch
 
 
+def _presence_columns(columns, presence):
+    if presence is None:
+        return columns
+    if columns is None or presence[0] in columns:
+        raise ValueError("presence requires explicit columns and a distinct label")
+    return [*columns, *presence[1]]
+
+
 def _with_presence(batch, columns, presence, *, allow_missing=False):
     """Project selected columns plus a bit for any populated optional input."""
     label, optional = presence
@@ -1335,7 +1349,7 @@ class PendingTuples(_PendingSelection):
         super().__init__(mask)
         self.columns = tuple(columns)
         self.presence = presence
-        self.read_columns = self.columns if presence is None else (*self.columns, *presence[1])
+        self.read_columns = tuple(_presence_columns(self.columns, presence))
         if not self.columns:
             raise ValueError("columns required")
         self._remaining = limit_bytes
@@ -1389,21 +1403,22 @@ class PendingTuples(_PendingSelection):
             raise self._error
 
 
-def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, presence):
-    def checked(mask):
-        if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
-                or len(mask) != batch.num_rows):
-            raise ValueError("expected one boolean per input row")
-        return mask
+def _checked_mask(batch, mask):
+    if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
+            or len(mask) != batch.num_rows):
+        raise ValueError("expected one boolean per input row")
+    return mask
 
-    masks, sparse = [checked(primary)], []
+
+def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, presence):
+    masks, sparse = [primary], []
     for pending in collect:
         if isinstance(pending, PendingTuples):
             if not pending.overflow:
-                pending._append(batch, ordinal, checked(pending._select(batch)))
+                pending._append(batch, ordinal, pending._select(batch))
         else:
             sparse.append(pending)
-            masks.append(checked(pending._select(batch)))
+            masks.append(pending._select(batch))
     if not sparse:
         positions = pc.indices_nonzero(primary)
         if presence is not None and len(positions):
@@ -1457,14 +1472,17 @@ def iter_text_matches(path, columns, /, *, optional=(), **labels):
                          require_columns=projection, text_columns=tuple(labels))
 
 
-def require_projection(source, columns):
-    """Check required columns even if a Parquet reader yields no batches."""
+def require_projection(source, columns, *, optional=False):
+    """Check projected names even if the reader yields no batches. Optional names may be absent."""
     schema = source.schema_arrow
-    required = set(columns)
-    missing = required.difference(schema.names)
-    if missing:
+    names = schema.names
+    if optional and len(set(names)) == len(names):
+        return
+    required = set(names if columns is None else columns)
+    missing = required.difference(names)
+    if missing and not optional:
         raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
-    ambiguous = [name for name in required if schema.get_field_index(name) < 0]
+    ambiguous = [name for name in required - missing if schema.get_field_index(name) < 0]
     if ambiguous:
         raise KeyError(f"ambiguous Parquet columns: {', '.join(sorted(ambiguous))}")
 
@@ -1504,15 +1522,15 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
-    if presence is not None and columns is None:
-        raise ValueError("presence requires explicit columns")
+    read_columns = _presence_columns(columns, presence)
     if collect and (window is not None or probe_columns is not None):
         raise ValueError("collect requires a full scan")
     if (as_tuple or presence) and any(not isinstance(p, PendingTuples) for p in collect):
         raise ValueError("tuple and presence projections require PendingTuples collectors")
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        if require_columns and columns is not None:
-            require_projection(source, columns if require_columns is True else require_columns)
+        require_projection(source, columns, optional=require_columns is not True)
+        if require_columns and require_columns is not True and columns is not None:
+            require_projection(source, require_columns)
         missing = ()
         if fill_missing:
             if columns is None or not set(fill_missing) <= set(columns):
@@ -1524,10 +1542,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
-        read_columns = columns
-        if presence is not None:
-            read_columns = [*columns, *presence[1]]
-            if as_tuple:
+            if presence is not None:
                 order.append(presence[0])
         primary_columns = columns if presence is not None else None
         if collect and read_columns is not None:
@@ -1573,7 +1588,7 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
                 ordinal += meta.num_rows
                 continue
             if probe_columns is not None:
-                if not any(pc.any(mask(probe)).as_py() for probe in source.iter_batches(
+                if not any(pc.any(_checked_mask(probe, mask(probe))).as_py() for probe in source.iter_batches(
                         batch_size=65536, columns=probe_columns, use_threads=False,
                         row_groups=[group])):
                     ordinal += meta.num_rows
@@ -1585,6 +1600,6 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
                 nulls = pa.nulls(batch.num_rows)
                 batch = pa.RecordBatch.from_arrays([*batch.columns, *([nulls] * len(missing))],
                                                    names=[*batch.schema.names, *missing])
-            yield ordinal, batch, mask(batch)
+            yield ordinal, batch, _checked_mask(batch, mask(batch))
             ordinal += batch.num_rows
             del batch
