@@ -10,7 +10,7 @@ import connection_windows as wire
 from hold_interactions import SPAWN, state_value
 from inventory_slots import BUILDS, LEGACY, reference
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column
 
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 JANUS = "/Game/GameModes/Common/BaseJanusPlayerState.BaseJanusPlayerState_C"
@@ -87,7 +87,7 @@ class Scope:
                     raise WireError("connection_repeated_id")
                 if name == "UniqueId":
                     identity._identity(field, declarations)
-                    identity._no_other_typed(field, "connection_id_columns")
+                    check_typed_column(field, "value_str", "connection_id_columns")
                     entries[key] = identity.decode_checked(field["raw_bits"], field["bit_count"], field["value_str"])
                 else:
                     entries[key] = identity._subject(field, declarations)
