@@ -72,6 +72,21 @@ class DiffTests(unittest.TestCase):
 
 
 class DiffCliTests(TempDirTestCase):
+    def test_the_same_failed_or_incomplete_replay_on_both_sides_never_matches(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for entry, message in (({"error": "timeout"}, "timeout"), (dict(CLEAN_ENTRY, skipped=None), "skipped")):
+            current = measurement({"a.vrf": entry})
+            original = json.dumps(current).encode()
+            baseline.write_bytes(original)
+            with self.subTest(entry=entry), mock.patch.object(guard, "measure", return_value=current):
+                code, output, _ = run_cli(guard.main, "--baseline", baseline, "--exe", sys.executable,
+                                          "--corpus", root, prog="check_corpus_baseline.py", merged=True)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+                self.assertNotIn("OK:", output)
+                self.assertEqual(baseline.read_bytes(), original)
+
     def test_boolean_and_float_baseline_counts_are_drift(self):
         root = self.tmp()
         baseline = root / "baseline.json"

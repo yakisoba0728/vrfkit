@@ -41,9 +41,10 @@ LABELS = {"branch": "Branch", "blocks": "Total content blocks", "malformed": "Ma
           "skipped": "Skipped bits", "rate": "ORACLE PASS RATE", "fields": "Fields emitted",
           "rpcs": "RPCs emitted"}
 COUNTERS = ("blocks", "fields", "rpcs", "malformed", "skipped")
+RATE = r"[0-9]+(?:\.[0-9]+)?"
 PATTERNS = {key: _line(label) for key, label in LABELS.items()}
 PATTERNS["branch"] = _line(LABELS["branch"], r"(\S+)")
-PATTERNS["rate"] = _line(LABELS["rate"], r"([0-9]+(?:\.[0-9]+)?)%"
+PATTERNS["rate"] = _line(LABELS["rate"], rf"({RATE})%"
                          r"(?:[ \t]+\(([0-9]{1,20}) / ([0-9]{1,20}) blocks passed\))?")
 _CLAIM = re.compile(r"^[ \t]*(" + "|".join(map(re.escape, LABELS.values())) + r"):", re.MULTILINE)
 

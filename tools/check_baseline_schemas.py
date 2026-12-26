@@ -8,6 +8,7 @@ import math
 import re
 import sys
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 
 from atomic_io import console, strict_json_loads
@@ -15,13 +16,13 @@ from check_export_baseline import (
     CHECKPOINT_COUNTERS, CHECKPOINT_PARQUET_FILES, COUNTERS, PARQUET_FILES,
 )
 import summary_counters as sc
+from validate_corpus import COUNTERS as CORPUS_TOTALS, RATE
 
 REPO = Path(__file__).resolve().parent.parent
 BASELINES = REPO / "tools" / "baselines"
 MAIN_COUNTERS = frozenset(COUNTERS)
 CHECKPOINT_ONLY_COUNTERS = frozenset(CHECKPOINT_COUNTERS)
 MAIN_PARQUET = tuple(PARQUET_FILES)
-CORPUS_TOTALS = ("blocks", "fields", "rpcs", "malformed", "skipped")
 #: Builds pinned by metrics_builds.json; each also has a corpus baseline.
 BUILDS = ("12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06")
 #: Builds pinned by a corpus baseline: every build in the transform registry.
@@ -158,21 +159,20 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
             continue
         _keys(path, entry, {"branch", "rate", *CORPUS_TOTALS}, problems)
         branch = entry.get("branch")
-        if isinstance(branch, str) and branch:
+        if isinstance(branch, str) and re.fullmatch(r"\S+", branch):
             seen_branches[branch] += 1
         else:
-            problems.append(f"{path.name}: {name}.branch must be a non-empty string")
-        try:
-            rate = float(entry["rate"]) if isinstance(entry.get("rate"), str) else -1
-        except ValueError:
-            rate = -1
-        if not 0 <= rate <= 100:
+            problems.append(f"{path.name}: {name}.branch must be a non-empty string without whitespace")
+        rate = entry.get("rate")
+        if not isinstance(rate, str) or not re.fullmatch(RATE, rate) or Decimal(rate) > 100:
             problems.append(f"{path.name}: {name}.rate is not a percentage")
         for key in CORPUS_TOTALS:
             value = entry.get(key)
             if not sc.is_u64_count(value):
                 problems.append(f"{path.name}: {name}.{key} must be a u64 count")
             else:
+                if key == "blocks" and not value:
+                    problems.append(f"{path.name}: {name}.blocks must be positive")
                 summed[key] += value
     # A sum over multiple replays can legitimately exceed u64.
     for label, values in (("totals", totals), ("branches", branches)):

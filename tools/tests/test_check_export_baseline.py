@@ -927,6 +927,19 @@ class MainTests(TempDirTestCase):
                                       merged=True, encoding=encoding)
         return code, output, measured
 
+    def test_a_counter_missing_again_cannot_match_a_broken_baseline(self):
+        root = self.tmp()
+        (root / "match.vrf").touch()
+        current = measurement(actor_closes=0, struct_blobs_decoded=None)
+        original = json.dumps(dict(current, replay="match.vrf")).encode()
+        baseline = root / "baseline.json"
+        baseline.write_bytes(original)
+        code, output, _ = self.run_main(root, corpus_dir=str(root), current=current)
+        self.assertEqual(code, 1, output)
+        self.assertIn("struct_blobs_decoded", output)
+        self.assertNotIn("OK:", output)
+        self.assertEqual(baseline.read_bytes(), original)
+
     def test_unknown_parquet_records_and_columns_cannot_escape_the_diff(self):
         root = self.tmp()
         (root / "match.vrf").touch()

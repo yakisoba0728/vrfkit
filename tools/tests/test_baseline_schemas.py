@@ -269,6 +269,26 @@ class BaselineSchemaTests(TempDirTestCase):
             data["totals"] = {k: 2 * entry[k] for k in schemas.CORPUS_TOTALS}
             self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
 
+    def test_corpus_requires_oracle_evidence_and_exact_decimal_percentages(self):
+        path = Path("build_sample.json")
+        for key, invalid in (("blocks", 0), ("branch", " "), ("branch", "two branches"),
+                             ("rate", "100.00000000000000000000001"), ("rate", "-1e-400"),
+                             ("rate", "1e1"), ("rate", "9_9"), ("rate", " 100")):
+            data = self._corpus_baseline()
+            data["per_file"]["sample.vrf"][key] = invalid
+            if key == "blocks":
+                data["totals"][key] = invalid
+            if key == "branch":
+                data["branches"] = {invalid: 1}
+            with self.subTest(key=key, invalid=invalid):
+                problems = schemas.validate_corpus_baseline(path, data)
+                self.assertIn(f"sample.vrf.{key}", " ".join(problems))
+        for rate in ("100.000000", "99.999999999999999999", "0", "0.0"):
+            data = self._corpus_baseline()
+            data["per_file"]["sample.vrf"]["rate"] = rate
+            with self.subTest(valid=rate):
+                self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
+
     def test_corpus_rate_must_be_a_percentage_string(self):
         data = self._corpus_baseline()
         for rate in (True, False, 100, 100.0, None, "not-a-rate"):

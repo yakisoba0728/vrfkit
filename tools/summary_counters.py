@@ -875,16 +875,16 @@ def checked_input(args, label, sections, records) -> tuple[dict, Path] | int:
 
 def pin_or_diff(baseline: Path, stored: dict, current: dict, update: bool,
                 refusals: list[str], diff) -> int | None:
-    """`--update`: write `current`, or refuse (1) a run with `refusals` -- a
-    figure never measured, pinned, is matched by the same failure next time.
-    Otherwise 2 without a baseline, 1 on drift, None when `current` matches."""
+    """Reject missing measurements even if the baseline has the same gaps.
+    Return 0 after an update, 2 without a baseline, 1 on failure or drift,
+    and None for a complete match that the caller will summarize."""
+    if refusals:
+        verb = "pin" if update else "accept"
+        print(f"FAILED: refusing to {verb} a run with {len(refusals)} figure(s) never measured", file=sys.stderr)
+        for line in refusals[:15]:
+            console(f"  {line}", file=sys.stderr)
+        return 1
     if update:
-        if refusals:
-            print(f"FAILED: refusing to pin a run with {len(refusals)} figure(s) never "
-                  f"measured", file=sys.stderr)
-            for line in refusals[:15]:
-                console(f"  {line}", file=sys.stderr)
-            return 1
         atomic_write_text(baseline, json.dumps(current, indent=1) + "\n")
         console(f"wrote {baseline}")
         return 0
