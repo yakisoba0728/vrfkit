@@ -6,9 +6,12 @@ the Rust source, including the shapes that must be refused, and against the
 repository's own tables so a rustfmt change that the pattern misses fails here
 instead of silently checking fewer entries.
 """
+import json
 import unittest
 
 from support import REPO
+from check_checksum_types import Resolver, canonical_type
+from entry_catalog import Overlay, Sources, load_catalog
 import overlay_mirror as mirror
 
 OVERLAY = '''
@@ -297,6 +300,24 @@ class RepositorySourceTests(unittest.TestCase):
 
     def read(self, name):
         return (REPO / "crates" / "vrf-decode" / "src" / name).read_text(encoding="utf-8")
+
+    def test_both_mirrors_match_the_published_rust_resolver_cases(self):
+        fixture = REPO / "tools/fixtures/overlay_resolution.json"
+        rows = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
+        checksums = Resolver.from_repo()
+        survival = Overlay(load_catalog(Sources.from_repo()))
+        self.assertEqual(len(rows), 29)
+        seen = set()
+        for row in rows:
+            group, name, handle, checksum = (row[key] for key in ("group", "name", "handle", "checksum"))
+            key = group, name, handle, checksum
+            with self.subTest(key=key):
+                self.assertNotIn(key, seen)
+                seen.add(key)
+                expected = row["expected_type"]
+                self.assertEqual(checksums.resolve(*key), (expected, row["expected_step"]))
+                hit = survival.resolve(group, name, checksum, handle)
+                self.assertEqual(canonical_type(hit.ftype) if hit is not None else None, expected)
 
     def test_every_table_parses_whole_and_is_not_empty(self):
         table, overlay = self.read("table.rs"), self.read("overlay.rs")
