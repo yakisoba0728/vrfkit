@@ -655,3 +655,29 @@ fn team_economy_replication_id_that_underreads_is_reported_by_its_label() {
         other => panic!("expected MemberNotFullyConsumed, got {other:?}"),
     }
 }
+
+#[test]
+fn distinct_handles_cannot_silently_replace_the_same_typed_slot() {
+    // The outer WinningTeam scalar and the array's member share their name.
+    // Seeing both in one element must not turn a Red result into a Blue one.
+    let mut bits = BitWriter::new();
+    bits.int_packed(1).int_packed(1);
+    for (handle, team) in [(50, "Red"), (93, "Blue")] {
+        let mut value = BitWriter::new();
+        value.bit(false).fstring(team).i32(0);
+        bits.int_packed(handle + 1)
+            .int_packed(value.len() as u32)
+            .extend_bits(&value);
+    }
+    bits.int_packed(0).int_packed(0);
+    let (data, bit_len) = bits.finish();
+    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
+    assert!(matches!(
+        decode_round_results(&mut r, &bomb_game_state_1301()),
+        Err(StructBlobError::DuplicateMember {
+            handle: 93,
+            context: "RoundResults",
+            ..
+        })
+    ));
+}
