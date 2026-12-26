@@ -112,12 +112,24 @@ def read_object(path: Path) -> dict:
 
 
 def registry_versions(registry: str) -> list[str]:
-    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
-    if not match:
+    """Require exactly one registry, with both version identifiers agreeing with each label."""
+    blocks = re.findall(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
+    if len(blocks) != 1:
         return []
-    return re.findall(
-        r'\bV(?:China)?\d\d\d\d\s+\S+\s+"((?:china-)?\d\d\.\d\d)"', match[1]
-    )
+    versions = []
+    *entries, tail = re.sub(r"//[^\n]*", "", blocks[0]).split(";")
+    if tail.strip():
+        return []
+    for entry in entries:
+        match = re.match(r'\s*(\w+)\s+(\w+)\s+"((?:china-)?[0-9]{2}\.[0-9]{2})"\s+', entry)
+        if not match:
+            return []
+        variant, module, version = match.groups()
+        tag = "V" + version.replace("china-", "China")
+        if variant != tag.replace(".", "") or module != tag.replace(".", "_"):
+            return []
+        versions.append(version)
+    return versions
 
 
 def check_build_verification(readme: str, usage: str, registry: str, report: dict) -> list[str]:
@@ -125,13 +137,10 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     audit's clean/checked counts and one acceptance rule; USAGE's layer table
     must count the same builds."""
     problems = []
-    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
-    if not match:
-        return ["cannot read supported transform registry"]
     names = registry_versions(registry)
+    if not names:
+        return ["cannot read supported transform registry"]
     versions = set(names)
-    if not versions:
-        return ["supported transform registry is empty"]
     if len(versions) != len(names):
         problems.append("supported transform registry repeats a build")
     if not isinstance(report, dict):
@@ -220,7 +229,6 @@ NUMBER_WORDS = {word: i for i, word in enumerate(
     "fifteen sixteen seventeen eighteen nineteen".split())}
 NUMBER_WORDS.update({word: 10 * i for i, word in enumerate(
     "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)})
-VERSION_RE = re.compile(r"\d\d\.\d\d")
 #: One vector tuple per line, `("++Ares-Core+release-11.06", ...` or `(287, "...`.
 BRANCH_TUPLE_RE = re.compile(r'^\s*\("\+\+Ares-Core\+release-(\d\d\.\d\d)",', re.M)
 BIT_TUPLE_RE = re.compile(r'^\s*\(\d+,\s*"', re.M)
@@ -283,6 +291,8 @@ def check_transform_evidence(build_doc: str, registry: str,
             if first not in order or last not in order:
                 problems.append(f"BUILD_VERIFICATION.md: {first}--{last} is not registered")
                 continue
+            if order.index(first) > order.index(last):
+                problems.append(f"BUILD_VERIFICATION.md: {first}--{last} is reversed")
             builds += order[order.index(first):order.index(last) + 1]
         return builds
 
@@ -298,7 +308,7 @@ def check_transform_evidence(build_doc: str, registry: str,
         builds = expand(listed)
         covered += builds
         where = f"BUILD_VERIFICATION.md: {source} group {listed}"
-        if number(count) != len(builds):
+        if not builds or number(count) != len(builds):
             problems.append(f"{where} says {count} builds, lists {len(builds)}")
         # A listed build its source lacks has no count, so it fails here; with
         # every registered build listed exactly once, no vector goes unclaimed.

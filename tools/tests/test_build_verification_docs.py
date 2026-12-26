@@ -41,6 +41,16 @@ class BuildVerificationDocsTests(unittest.TestCase):
         self.assertEqual(self.check(readme=self.README.replace("2/3", "0/0"), report=report),
                          ["build audit 11.06: invalid replay accounting"])
 
+    def test_partial_registry_reads_cannot_hide_builds_or_conflicting_versions(self):
+        commented = self.REGISTRY.replace("}", "    // V1107 V11_07 \"11.07\" ignored;\n}")
+        with self.subTest("commented"):
+            self.assertEqual(self.check(registry=commented), [])
+        for registry in (self.REGISTRY * 2, self.REGISTRY.replace("V1106 ", "V1107 "),
+                         self.REGISTRY.replace("}", '    VNew VNew "11.07" marker;\n}'),
+                         self.REGISTRY.replace("V11_06", "VChina11_06")):
+            with self.subTest(registry=registry):
+                self.assertTrue(self.check(registry=registry))
+
     def test_a_duplicate_or_abbreviated_branch_cannot_hide_a_bad_build(self):
         report = deepcopy(self.REPORT)
         row = next(iter(report["builds"].values()))
@@ -187,7 +197,7 @@ class TransformEvidenceTests(unittest.TestCase):
                 self.assertTrue(self.check(self.mutated("13.10 has eleven", f"13.10 has {count}"), vectors=vectors))
 
     def test_number_words_are_not_free_sums_and_bad_digits_do_not_raise(self):
-        for invalid in ("one-two", "twenty-zero", "one-ten", "9" * 5000, "\u00b2"):
+        for invalid in ("one-two", "twenty-zero", "one-ten", "seven-", "twenty-", "9" * 5000, "\u00b2"):
             with self.subTest(value=invalid[:20]):
                 self.assertIsNone(guard.number(invalid))
         self.assertEqual(guard.number("twenty-nine"), 29)
@@ -208,6 +218,13 @@ class TransformEvidenceTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertEqual(self.check(doc=self.mutated(old, old)), [])
                 self.assertTrue(self.check(doc=self.mutated(old, new)))
+
+    def test_extra_reversed_or_empty_ranges_must_not_disappear(self):
+        for extra in ("the zero builds 13.09--13.08 have 1 golden cases each.",
+                      "the zero builds 13.09--13.08 have zero golden cases each."):
+            with self.subTest(extra=extra):
+                doc = self.DOC.replace("## Arithmetic evidence", "## Arithmetic evidence\n\n" + extra)
+                self.assertTrue(self.check(doc=doc))
 
     def test_a_build_moved_between_groups_fails(self):
         """Counts and coverage intact, but 13.06 has no native vectors and
