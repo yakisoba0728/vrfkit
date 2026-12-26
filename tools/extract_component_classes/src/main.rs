@@ -56,7 +56,12 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args_os().skip(1);
+    let text = |value: std::ffi::OsString| {
+        value
+            .into_string()
+            .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))
+    };
     let mut paks = None;
     let mut format = Format::Tsv;
     let mut kind = None;
@@ -67,16 +72,19 @@ fn parse_args() -> Result<Args, String> {
     let mut out = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
-        match arg.as_str() {
+        // Keep OS path arguments intact. Only option values interpreted as
+        // text need a Unicode representation.
+        let flag = arg.to_str().unwrap_or("");
+        match flag {
             "--format" => {
-                format = match value("--format")?.as_str() {
+                format = match text(value("--format")?)?.as_str() {
                     "tsv" => Format::Tsv,
                     "json" => Format::Json,
                     other => return Err(format!("unknown --format {other}")),
                 }
             }
             "--kind" => {
-                let k = value("--kind")?;
+                let k = text(value("--kind")?)?;
                 match k.as_str() {
                     "all" => kind = None,
                     "gen_variable" | "cdo_subobject" => kind = Some(k),
@@ -84,10 +92,10 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--name" => {
-                names.insert(value("--name")?);
+                names.insert(text(value("--name")?)?);
             }
             "--jobs" => {
-                jobs = value("--jobs")?
+                jobs = text(value("--jobs")?)?
                     .parse()
                     .map_err(|_| "--jobs needs a positive number".to_owned())?;
                 if jobs == 0 {
@@ -97,8 +105,8 @@ fn parse_args() -> Result<Args, String> {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
-            path => {
-                if paks.replace(PathBuf::from(path)).is_some() {
+            _ => {
+                if paks.replace(PathBuf::from(arg)).is_some() {
                     return Err("more than one PAKS_DIR given".to_owned());
                 }
             }
@@ -195,27 +203,39 @@ struct Provenance {
     ucas_modified_unix: Option<u64>,
 }
 
+/// The data output has its own escaping. Keep control characters in names
+/// and errors from creating extra terminal lines.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        text.escape_debug().to_string().into()
+    } else {
+        text.into()
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("error: {msg}");
+                let _ = writeln!(std::io::stderr(), "error: {}", one_line(&msg));
             }
-            eprintln!("{USAGE}");
+            let _ = writeln!(std::io::stderr(), "{USAGE}");
             std::process::exit(2);
         }
     };
-    match run(&args) {
+    match run(&args, &mut std::io::stderr()) {
         Ok(code) => std::process::exit(code),
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(std::io::stderr(), "error: {}", one_line(&msg));
             std::process::exit(2);
         }
     }
 }
 
-fn run(args: &Args) -> Result<i32, String> {
+fn run(args: &Args, diagnostics: &mut impl std::io::Write) -> Result<i32, String> {
     let out = args
         .out
         .as_deref()
@@ -274,16 +294,16 @@ fn run(args: &Args) -> Result<i32, String> {
             job.file.as_deref().unwrap_or("unindexed")
         )
     }));
-    report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
-    if run_failed(&counts) {
-        eprintln!(
-            "FAILED: the listing above is incomplete or a self-check did not hold; \
-             see the counters. Rows that could be read were still written."
-        );
-        return Ok(1);
-    }
-    eprintln!("OK: every package read, every self-check held");
-    Ok(0)
+    let mut summary = report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
+    let failed = run_failed(&counts);
+    summary.push_str(if failed {
+        "FAILED: the listing above is incomplete or a self-check did not hold; \
+         see the counters. Rows that could be read were still written.\n"
+    } else {
+        "OK: every package read, every self-check held\n"
+    });
+    let _ = diagnostics.write_all(summary.as_bytes());
+    Ok(i32::from(failed))
 }
 
 /// A container and its directory index's files: both readable, or an error.
@@ -565,8 +585,8 @@ fn load_script_objects(global: &Path) -> Result<(ScriptObjects, Container), Stri
 type Scanned = Vec<(Job, PackageScan)>;
 type Failed = Vec<(Job, String)>;
 
-/// Read every package on `workers` threads. Results come back in job order, so
-/// the output does not depend on scheduling.
+/// Read every package on up to `workers` threads. Results come back in job
+/// order, so the output does not depend on scheduling.
 fn scan_all(
     containers: &[Container],
     jobs: &[Job],
@@ -577,29 +597,35 @@ fn scan_all(
     let results: Mutex<Vec<(usize, Result<PackageScan, String>)>> =
         Mutex::new(Vec::with_capacity(jobs.len()));
     std::thread::scope(|s| {
-        for _ in 0..workers.min(jobs.len().max(1)) {
-            s.spawn(|| {
-                let mut handles: Vec<Option<std::fs::File>> =
-                    (0..containers.len()).map(|_| None).collect();
-                let mut local = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(i) else { break };
-                    let container = &containers[job.container];
-                    let outcome = match &mut handles[job.container] {
-                        Some(file) => Ok(file),
-                        slot => container.open_ucas().map(|file| slot.insert(file)),
-                    }
-                    .and_then(|file| scan_package(container, file, job, script))
-                    .map_err(|e| e.to_string());
-                    local.push((i, outcome));
+        let scan = || {
+            let mut handles: Vec<Option<std::fs::File>> =
+                (0..containers.len()).map(|_| None).collect();
+            let mut local = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let container = &containers[job.container];
+                let outcome = match &mut handles[job.container] {
+                    Some(file) => Ok(file),
+                    slot => container.open_ucas().map(|file| slot.insert(file)),
                 }
-                results
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .extend(local);
-            });
+                .and_then(|file| scan_package(container, file, job, script))
+                .map_err(|e| e.to_string());
+                local.push((i, outcome));
+            }
+            results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(local);
+        };
+        // The calling thread always works. If the OS refuses another
+        // worker, the remaining threads still drain every job exactly once.
+        for _ in 1..workers.min(jobs.len()) {
+            if std::thread::Builder::new().spawn_scoped(s, scan).is_err() {
+                break;
+            }
         }
+        scan();
     });
     let mut all = results.into_inner().unwrap_or_else(|p| p.into_inner());
     all.sort_by_key(|(i, _)| *i);
@@ -759,14 +785,14 @@ fn report(
     failures: &[String],
     rows: &[Row],
     args: &Args,
-) {
+) -> String {
     let mut err = String::new();
-    let _ = writeln!(err, "paks: {}", args.paks.display());
+    let _ = writeln!(err, "paks: {}", one_line(&args.paks.to_string_lossy()));
     for p in provenance {
         let _ = writeln!(
             err,
             "  {:<32} id {:#018x}  {:>7} chunks  {:>6} packages  ucas {:>12} bytes  modified {}",
-            p.name,
+            one_line(&p.name),
             p.container_id,
             p.toc_entries,
             p.package_chunks,
@@ -778,9 +804,7 @@ fn report(
         let _ = writeln!(
             err,
             "  not read (legacy .pak): {}",
-            pak.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default()
+            one_line(&pak.file_name().unwrap_or_default().to_string_lossy())
         );
     }
     for (k, v) in counts.pairs() {
@@ -788,7 +812,7 @@ fn report(
     }
     let _ = writeln!(err, "  rows written                         {}", rows.len());
     for line in failures.iter().take(20) {
-        let _ = writeln!(err, "  failed: {line}");
+        let _ = writeln!(err, "  failed: {}", one_line(line));
     }
     if failures.len() > 20 {
         let _ = writeln!(err, "  ... and {} more failures", failures.len() - 20);
@@ -799,7 +823,8 @@ fn report(
             if !found.contains(name.as_str()) {
                 let _ = writeln!(
                     err,
-                    "  not found: {name} (no {} export that was read has this instance name)",
+                    "  not found: {} (no {} export that was read has this instance name)",
+                    one_line(name),
                     args.kind
                         .as_deref()
                         .unwrap_or("gen_variable or cdo_subobject")
@@ -807,7 +832,7 @@ fn report(
             }
         }
     }
-    eprint!("{err}");
+    err
 }
 
 #[cfg(test)]
@@ -854,7 +879,7 @@ mod tests {
             jobs: 1,
             out: Some(out.clone()),
         };
-        let code = run(&args);
+        let code = run(&args, &mut std::io::sink());
         let json = std::fs::read_to_string(&out).ok();
         (code, json)
     }
@@ -938,7 +963,7 @@ mod tests {
                 jobs: 1,
                 out: Some(out),
             };
-            let error = run(&args).unwrap_err();
+            let error = run(&args, &mut std::io::sink()).unwrap_err();
             assert!(error.contains("--out"), "{error}");
             assert_eq!(std::fs::read(&global).unwrap(), b"unchanged");
             assert_eq!(std::fs::read_dir(&paks).unwrap().count(), 2);
