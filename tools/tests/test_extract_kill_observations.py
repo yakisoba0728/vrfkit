@@ -138,9 +138,10 @@ class HashingAndDeclarationTests(TempDirTestCase):
             given = tool.extract(export, hashes=(dict(names), manifest))
         hashed = {c.args[0].name for c in sha.call_args_list}
         self.assertEqual(given, alone)
-        # Only the two source files recorded as provenance are hashed.
-        self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
-        self.assertEqual(len(sha.call_args_list), 2)
+        # No input file is rehashed when hashes are supplied by the ledger.
+        self.assertLessEqual({Path(tool.__file__).name, "wire_bits.py", "atomic_io.py", "export_scan.py"}, hashed)
+        self.assertEqual(hashed, set(given["provenance"]["source_sha256"]))
+        self.assertEqual(len(sha.call_args_list), len(hashed))
 
     def test_declaration_prefilter_matches_the_unfiltered_scan(self):
         export = build_export(self.tmp() / "export", self.BUILD)

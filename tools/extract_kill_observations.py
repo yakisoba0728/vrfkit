@@ -11,11 +11,13 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations
 from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
                        parse_array, read_parquet, text_mask, weapon_theme)
 
 SCHEMA_VERSION = 1
+SOURCES = [TOOLS / name for name in source_files(__file__)]
 GROUP = "/Script/ShooterGame.PlayerMatchStatsComponent"
 PARENT = ("KillData", 1493759848)
 #: Builds whose KillData identities and values were measured (not the parser's
@@ -436,6 +438,7 @@ def extract(export, *, hashes=None):
         input_after, manifest_after = input_before, manifest_before
     if input_after != input_before or manifest_after != manifest_before:
         raise InputError("source export changed while it was being read")
+    sources = {p.name: sha(p) for p in SOURCES}
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "vrfkit_killdata_observation_export",
@@ -444,8 +447,9 @@ def extract(export, *, hashes=None):
             "replay_build": manifest["replay_build"],
             "manifest_sha256": manifest_before,
             "input_sha256": input_before,
-            "extractor_sha256": sha(Path(__file__)),
-            "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
+            "source_sha256": sources,
+            "extractor_sha256": sources[Path(__file__).name],
+            "wire_bits_sha256": sources["wire_bits.py"],
         },
         "counts": counts,
         "observations": tables["fields"] + tables["checkpoint_fields"],
@@ -461,7 +465,7 @@ def summarize(document, out):
 
 def main(argv=None):
     return run_json_cli(__doc__, extract, summarize,
-        argv, sources=[Path(__file__)], ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        argv, sources=SOURCES, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 if __name__ == "__main__":

@@ -14,13 +14,14 @@ import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
+from domain_lifetimes import Dormancy
+from domain_report import source_files
 from wire_bits import InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
 #: This file and the modules it runs, hashed as provenance and refused as --out.
-SOURCE_NAMES = ('extract_kill_ledger.py','kill_state.py','extract_kill_observations.py','wire_bits.py',
-                'atomic_io.py')
+SOURCE_NAMES = source_files(__file__)
 DEATH_NAME = 'EReplayEventGroup::CharacterDeath'
 IDENTITY_STATUSES = (
     'resolved', 'absent_reference', 'null_reference', 'lifecycle_time_regression',
@@ -38,21 +39,31 @@ class ActorIdentityIndex:
         self.lifecycle = defaultdict(list)
         self.properties = defaultdict(list)
         self.invalid_order = set()
+        self.wakes = 0
+        dormancy, last = Dormancy(), {}
         for ordinal, row in enumerate(actors):
             guid = row['actor_net_guid']
             if row['event'] not in ('open', 'close', 'dormant'):
                 raise InputError('unknown actor lifecycle event')
-            if row['event'] == 'dormant':
-                continue
             coordinate = (row['time_ms'], row['packet_id'])
             if type(coordinate[0]) is not int or type(coordinate[1]) is not int:
                 self.invalid_order.add(guid)
                 continue
-            previous = self.lifecycle[guid]
-            if previous and coordinate < previous[-1]['coordinate']:
+            if guid in last and coordinate < last[guid]:
                 self.invalid_order.add(guid)
+            last[guid] = coordinate
+            event = row["event"]
+            woke = dormancy.continues(guid, event)
+            if event == "dormant":
+                continue
+            previous = self.lifecycle[guid]
+            if woke:
+                if previous[-1]["event"] == "open" and previous[-1]["class_path"] == row["class_path"]:
+                    self.wakes += 1
+                    continue
+                event = "conflict"
             previous.append({'coordinate': coordinate,
-                             'event': row['event'], 'class_path': row['class_path'],
+                             'event': event, 'class_path': row['class_path'],
                              'source_row': ordinal})
         for ordinal, row in player_states:
             if row['field_name'] != 'PlayerState' or row['object_net_guid'] is not None:
@@ -86,7 +97,7 @@ class ActorIdentityIndex:
             return unresolved('ambiguous_actor_lifecycle')
         opened = boundaries[0]
         if opened['event'] != 'open':
-            return unresolved('actor_closed')
+            return unresolved('actor_closed' if opened['event'] == 'close' else 'ambiguous_actor_lifecycle')
         result.update(actor_class=opened['class_path'], actor_open_row=opened['source_row'])
         if not (opened['class_path'] or '').startswith('/Game/Characters/'):
             return unresolved('non_character_actor')
@@ -333,7 +344,7 @@ def extract(export):
                   'ambiguous_events':sum(x['killdata_join']['status']=='ambiguous' for x in deaths),
                   'ambiguous_main_observations':sum(x['status']=='ambiguous' for x in unmatched),
                   'unmatched_with_different_killer_context':sum(bool(x['different_killer_same_victim_context']) for x in unmatched),
-                  'round_start_events':len(rounds),
+                  'actor_wakes':identity.wakes, 'round_start_events':len(rounds),
                   'validated_round_payloads':sum(x['payload_issue'] is None for x in rounds),
                   'unresolved_death_rounds':sum(x['round_identity']['status']!='resolved' for x in deaths),
                   'identity_status':dict(identity_counts),'state':projection['counts']},

@@ -32,7 +32,8 @@ The tool fails when declarations differ from the measured group/name/checksum
 identities, array framing is incomplete, a nested handle is unexpected, a
 typed child differs from its raw window, child coordinates cross scopes, or
 children are not physically adjacent to their parent. `provenance` records the
-manifest, input Parquet, extractor and `wire_bits.py` SHA-256.
+manifest, input Parquet and transitive reader SHA-256 hashes. It retains
+the extractor and `wire_bits.py` hash keys for compatibility.
 
 ## Ledger
 
@@ -46,15 +47,19 @@ element_index)`. A complete main observation creates a base state; later
 finisher-only updates to that key are revisions. `tools/kill_state.py` fails
 on a partial update before a base, duplicate complete keys, conflicting
 ownership, duplicate coordinates or an unmeasured partial shape. Checkpoint
-observations are snapshots compared against the base and every revision; they
-never create entities, and unmatched ones stay in
+observations are snapshots compared against the base and every revision.
+The signature uses validated member handles, widths and bytes. Actor and
+NetGUID resolution labels depend on the snapshot's tables. Matches keep
+`resolution_difference_revision_indices` to identify those differences.
+Snapshots never create entities. Unmatched ones stay in
 `checkpoint_snapshots.unresolved`.
 
 Every `characterDeath` and `roundStarted` payload is validated whole (tag,
 words, bounded FString, terminator, float value agreeing with `time1`);
 invalid ones stay visible and cannot join. Death words name character pawns,
 KillData names PlayerStates, so each pawn is bridged through its `PlayerState`
-field within its actor lifetime (a reopen resets it; dormancy does not). A
+field within its actor lifetime. A wake on a new channel with the same class
+preserves the mapping and increments `actor_wakes`. A new lifetime resets it. A
 match needs all of: both pawns resolving to the KillData owner/victim pair,
 `round_number` equal to the unique strictly prior validated `roundStarted`
 word, KillData's `time_ms` 0-50 ms after the event's `time1`, and exactly one
