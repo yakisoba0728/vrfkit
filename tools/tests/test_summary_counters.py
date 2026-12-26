@@ -180,6 +180,13 @@ class SpecTests(unittest.TestCase):
                     self.assertEqual(RUST_NAMES.get(key, key.removeprefix("cp_")),
                                      rust_name(arg), f"{key} reads {arg}")
 
+    def test_diagnostics_outside_the_counter_table_still_appear_in_rust(self):
+        labels = {fmt.partition(":")[0] for fmt, _, _ in printed_lines()}
+        self.assertLessEqual({"Diagnostics", "ReplayData unread", "MultiContents items",
+                              "Handle conflicts", "Event unread", "Checkpoint diag",
+                              "Checkpoint MultiContents", "Checkpoint raw", "Partial causes",
+                              "Checkpoint causes", "Dropped", "DROPPED TABLE"}, labels)
+
     def test_each_pattern_matches_exactly_one_printed_line(self):
         """A pattern matching two lines reads whichever comes first."""
         rendered = [sc.PLACEHOLDER.sub("7", fmt) for fmt, _, _ in printed_lines()]
@@ -242,6 +249,14 @@ class MovementContractTests(unittest.TestCase):
                     else:
                         counters[key] = value
                     self.assertIn(key, " ".join(sc.movement_contract_errors(counters)))
+
+    def test_each_native_component_order_relation_has_its_own_diagnostic(self):
+        for changes in ({"empty": 3}, {"envelopes": 1}, {"envelopes": 5}):
+            counters = self.counters()
+            with self.subTest(changes=changes):
+                counters.update({"movement_component_" + k: v for k, v in changes.items()})
+                self.assertIn("expected empty <= complete <= validated envelopes <= attempted",
+                              " ".join(sc.movement_contract_errors(counters)))
 
     def test_bookkeeping_cannot_claim_unobserved_headers_or_discarded_bits(self):
         for key, value in (("streams", 5), ("complete", 4), ("empty", 3),

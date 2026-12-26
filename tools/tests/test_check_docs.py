@@ -163,6 +163,9 @@ class LinkTests(TempDirTestCase):
 
 
 class WrappedLinkTests(unittest.TestCase):
+    def test_an_empty_angle_destination_cannot_hide_the_next_link(self):
+        self.assertEqual(guard.local_links("[empty](<>) and [later](later.md)"), [(1, "later.md")])
+
     def test_a_link_whose_text_wraps_over_a_line_end_is_checked(self):
         text = "see [the movement\nevidence](no_such_file.md) and [ok](USAGE.md)\n\nand [x\ny\nz](gone.md)"
         self.assertEqual([(n, target) for n, target in guard.local_links(text)],
@@ -219,6 +222,12 @@ class AnchorTests(TempDirTestCase):
                 ("참조 저장소 및 PR 조사", "참조-저장소-및-pr-조사")):
             with self.subTest(heading=heading):
                 self.assertEqual(guard.github_slug(heading), slug)
+
+    def test_numerical_suffixes_cannot_collide_with_earlier_rendered_anchors(self):
+        self.assertEqual(guard.heading_anchors("# A\n# A-1\n# A\n# A-1"),
+                         {"a", "a-1", "a-2", "a-1-1"})
+        self.assertEqual(guard.heading_anchors("# A\n# A\n# A-1"),
+                         {"a", "a-1", "a-1-1"})
 
     def test_a_repeated_heading_gets_a_numbered_anchor(self):
         self.assertEqual(guard.heading_anchors("# A\n## A\n### A b\n#### A"),
@@ -482,6 +491,21 @@ class SuiteMeasurementTests(unittest.TestCase):
                               ("python", self.PYTHON.replace("4 tests", "0 tests"))):
             with self.subTest(label=label, output=output):
                 self.assertTrue(self.measure(**{label: output})[0][2])
+
+    def test_exit_zero_does_not_prove_a_complete_unambiguous_unittest_summary(self):
+        for output in (self.PYTHON * 2, self.PYTHON.replace("OK", "FAILED (failures=1)"),
+                       self.PYTHON.replace("OK", "OK (expected failures=1)"),
+                       self.PYTHON.replace("OK", "OK (unexpected successes=1)"),
+                       self.PYTHON.replace("OK", ""), self.PYTHON.replace("4 tests", "00 tests")):
+            with self.subTest(output=output):
+                self.assertTrue(self.measure(python=output)[0][2])
+
+    def test_rust_exit_zero_cannot_hide_a_failed_or_filtered_suite(self):
+        for output in (self.RUST.replace("0 failed", "1 failed"),
+                       self.RUST.replace("0 filtered", "2 filtered"),
+                       self.RUST + self.RUST.replace("ok.", "FAILED.")):
+            with self.subTest(output=output):
+                self.assertTrue(self.measure(rust=output)[0][2])
 
     def test_passing_text_cannot_hide_a_failed_process(self):
         for kwargs in ({"rust_exit": 1}, {"python_exit": 1}):
@@ -902,6 +926,19 @@ class ContradictingCountTests(unittest.TestCase):
         problems = guard.contradicting_test_counts(docs)
         self.assertTrue(problems)
         self.assertIn("355", " ".join(problems))
+
+    def test_two_different_counts_for_one_named_suite_already_contradict_each_other(self):
+        for suite in ("Python", "Rust"):
+            with self.subTest(suite=suite):
+                text = f"35 {suite} tests\n31 {suite} tests"
+                self.assertTrue(guard.contradicting_test_counts({"a": text}))
+
+    def test_matching_the_number_but_naming_another_suite_does_not_quote_it(self):
+        self.assertTrue(guard.unquoted_test_counts({"a": "123 Rust tests"}, {"tools": 123}))
+
+    def test_overlong_measured_route_claims_are_reported(self):
+        claim = "5" * 5000 + " measured routes"
+        self.assertTrue(guard.check_route_count({"a": claim}))
 
     def test_the_two_live_suites_are_not_a_contradiction(self):
         docs = {"README.md": "394 tests and the Python suite has 133 tests",

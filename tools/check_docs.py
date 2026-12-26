@@ -128,53 +128,29 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
     if not match:
         return ["cannot read supported transform registry"]
-    versions = set(registry_versions(registry))
+    names = registry_versions(registry)
+    versions = set(names)
     if not versions:
         return ["supported transform registry is empty"]
+    if len(versions) != len(names):
+        problems.append("supported transform registry repeats a build")
     if not isinstance(report, dict):
         return ["build audit report is malformed"]
     builds = report.get("builds", {})
     if not isinstance(builds, dict):
         problems.append("build audit expected an object for builds")
         builds = {}
-    measured = {branch.removeprefix("++Ares-Core+release-"): row
-                for branch, row in builds.items()}
-    if set(measured) != versions:
+    prefix = "++Ares-Core+release-"
+    measured = {branch[len(prefix):]: row for branch, row in builds.items()
+                if isinstance(branch, str) and branch.startswith(prefix)}
+    if len(measured) != len(builds) or set(measured) != versions:
         problems.append("build audit does not cover exactly the supported registry")
-    if report.get("executable_changed") is not False:
-        problems.append("build audit executable changed or its integrity result is absent")
-    for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
-        failures = report.get(key)
-        if not isinstance(failures, list):
-            problems.append(f"build audit {key} must be a list")
-        elif failures:
-            problems.append(f"build audit has unresolved {reason}")
-    for version, row in measured.items():
-        if not isinstance(row, dict):
-            problems.append(f"build audit {version}: malformed build row")
-            continue
-        counts = [row.get(key) for key in ("replays", "passed", "failed")]
-        if (any(type(value) is not int or value < 0 for value in counts)
-                or counts[0] == 0 or counts[1] + counts[2] != counts[0]):
-            problems.append(f"build audit {version}: invalid replay accounting")
-            continue
-        hashes = row.get("input_sha256", [])
-        if (not isinstance(hashes, list)
-                or not all(isinstance(value, str) for value in hashes)
-                or len(hashes) != counts[0] or len(set(hashes)) != counts[0]):
-            problems.append(f"build audit {version}: input hashes do not match replay count")
-        work = row.get("counts", {})
-        checkpoint_counts = [
-            work.get(key) if isinstance(work, dict) else None
-            for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
-        if (row.get("checkpoint_evidence") != "observed"
-                or any(type(value) is not int or value <= 0 for value in checkpoint_counts)):
-            problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
+    problems.extend(_audit_problems(report, measured))
     layers = re.findall(r"Payload transform \((\d+) builds\)", readme + usage)
     if not layers:
         problems.append("transform layer: no `Payload transform (N builds)` count to check")
     for quoted in layers:
-        if int(quoted) != len(versions):
+        if measured_digits(quoted) != str(len(versions)):
             problems.append(f"transform layer lists {quoted} builds, registry has {len(versions)}")
     rows = {}
     for line in readme.splitlines():
@@ -202,6 +178,43 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     return problems
 
 
+def _audit_problems(report, measured):
+    """Check the primary audit only. Each replay belongs to exactly one build."""
+    problems = []
+    if report.get("executable_changed") is not False:
+        problems.append("build audit executable changed or its integrity result is absent")
+    for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
+        failures = report.get(key)
+        if not isinstance(failures, list):
+            problems.append(f"build audit {key} must be a list")
+        elif failures:
+            problems.append(f"build audit has unresolved {reason}")
+    inputs = set()
+    for version, row in measured.items():
+        if not isinstance(row, dict):
+            problems.append(f"build audit {version}: malformed build row")
+            continue
+        counts = [row.get(key) for key in ("replays", "passed", "failed")]
+        if not all(map(is_u64_count, counts)) or not counts[0] or sum(counts[1:]) != counts[0]:
+            problems.append(f"build audit {version}: invalid replay accounting")
+            continue
+        hashes = row.get("input_sha256", [])
+        if (not isinstance(hashes, list) or len(hashes) != counts[0]
+                or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
+                or len(set(hashes)) != len(hashes) or not inputs.isdisjoint(hashes)):
+            problems.append(f"build audit {version}: input hashes do not match replay count")
+        else:
+            inputs.update(hashes)
+        work = row.get("counts", {})
+        checkpoint_counts = [
+            work.get(key) if isinstance(work, dict) else None
+            for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
+        if (row.get("checkpoint_evidence") != "observed"
+                or any(not is_u64_count(value) or not value for value in checkpoint_counts)):
+            problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
+    return problems
+
+
 NUMBER_WORDS = {word: i for i, word in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
     "fifteen sixteen seventeen eighteen nineteen".split())}
@@ -217,12 +230,12 @@ RECOVERED_RE = re.compile(r"recovered_(?:(china)_)?(\d\d)(\d\d)_vectors\.rs")
 def number(text: str) -> int | None:
     """`79`, `eleven` or `twenty-seven` as an int; None for anything else."""
     text = text.lower()
-    if text.isdigit():
+    if re.fullmatch("[0-9]{1,20}", text):
         return int(text)
     tens, _, unit = text.partition("-")
     if unit:
         return (NUMBER_WORDS[tens] + NUMBER_WORDS[unit]
-                if tens in NUMBER_WORDS and NUMBER_WORDS.get(unit, 10) < 10 else None)
+                if NUMBER_WORDS.get(tens, 0) >= 20 and 0 < NUMBER_WORDS.get(unit, 0) < 10 else None)
     return NUMBER_WORDS.get(text)
 
 
@@ -289,7 +302,8 @@ def check_transform_evidence(build_doc: str, registry: str,
             problems.append(f"{where} says {count} builds, lists {len(builds)}")
         # A listed build its source lacks has no count, so it fails here; with
         # every registered build listed exactly once, no vector goes unclaimed.
-        wrong = sorted(b for b in builds if data[source].get(b) != number(cases))
+        expected = number(cases)
+        wrong = sorted(b for b in builds if not expected or data[source].get(b) != expected)
         if wrong:
             problems.append(f"{where} says {cases} cases each; {wrong} have "
                             f"{[data[source].get(b) for b in wrong]}")
@@ -342,7 +356,7 @@ def check_route_count(docs: dict[str, str]) -> list[str]:
         if not quoted:
             problems.append(f"{name}: states no measured route count (\"{live} measured routes\")")
         problems += [f"{name}: says {n} measured routes; there are {live}"
-                     for n in quoted if int(n) != live]
+                     for n in quoted if measured_digits(n) != str(live)]
     return problems
 
 
@@ -356,7 +370,7 @@ def local_links(text: str) -> list[tuple[int, str]]:
         joined = "\n".join(block)
         for match in LINK_RE.finditer(joined):
             target = match[2] or match[3]
-            if not target.startswith(("http://", "https://", "mailto:")):
+            if target and not target.startswith(("http://", "https://", "mailto:")):
                 links.append((first + joined.count("\n", 0, match.start()), target))
 
     block: list[str] = []
@@ -527,11 +541,12 @@ def unquoted_test_counts(docs: dict[str, str], counts: dict[str, int], *,
                          platform: str | None = None) -> list[str]:
     """Each doc must quote each live suite size in a `TEST_COUNT_RE` claim, in
     either spelling; a longer number that contains it quotes nothing."""
+    suites = {"rust": "Rust", "tools": "Python"}
     return [f"{name}: {label} test count is {count}, not quoted"
             for label, count in counts.items()
             for name, text in docs.items()
-            if not any(count_digits(q) == str(count)
-                       for _i, q, _suite in test_count_claims(text, platform))]
+            if not any(count_digits(q) == str(count) and (not suite or suite == suites.get(label))
+                       for _i, q, suite in test_count_claims(text, platform))]
 
 
 def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
@@ -543,21 +558,17 @@ def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
     contradiction. Blind to a count wrong the same way everywhere.
     """
     for platform in ("Windows", "Linux", "other Unix"):
-        seen = [
-            (name, i, quoted)
-            for name, text in docs.items()
-            for i, quoted, _suite in test_count_claims(text, platform)
-        ]
-        distinct = {count_digits(quoted) for _, _, quoted in seen}
+        seen = [(name, i, quoted, suite) for name, text in docs.items()
+                for i, quoted, suite in test_count_claims(text, platform)]
+        distinct = {count_digits(q) for _, _, q, _ in seen}
         if None in distinct:
-            return [f"{name}:{i}: malformed test count {quoted}"
-                    for name, i, quoted in seen if count_digits(quoted) is None]
-        if len(distinct) > 2:
-            sites = ", ".join(f"{name}:{i} says {quoted}" for name, i, quoted in seen)
-            return [
-                f"{len(distinct)} different test counts claimed for {platform} "
-                f"but there are two suites, so at least one is stale -- {sites}"
-            ]
+            return [f"{name}:{i}: malformed test count {q}"
+                    for name, i, q, _ in seen if count_digits(q) is None]
+        conflicting = any(len({count_digits(q) for _, _, q, kind in seen if kind == suite}) > 1
+                          for suite in ("Rust", "Python"))
+        if len(distinct) > 2 or conflicting:
+            sites = ", ".join(f"{name}:{i} says {q}" for name, i, q, _ in seen)
+            return [f"conflicting test counts for {platform} -- {sites}"]
     return []
 
 
@@ -726,8 +737,12 @@ def heading_anchors(text: str) -> set[str]:
             continue
         slug = github_slug((heading.group(1) or "").strip())
         count = seen.get(slug, 0)
-        anchors.add(f"{slug}-{count}" if count else slug)
-        seen[slug] = count + 1
+        anchor = slug
+        while anchor in anchors:
+            count += 1
+            anchor = f"{slug}-{count}"
+        anchors.add(anchor)
+        seen[slug] = count
     return anchors
 
 
@@ -1139,12 +1154,16 @@ def _measure_rust(*, children):
     rc, out = _run(["cargo", *cargo_toolchain(), "test", "--workspace", "--locked", "--quiet"],
                    3600, children=children)
     problems = []
-    passed = re.findall(r"^test result: ok\. (\d+) passed;", out, re.M)
-    rust = sum(int(n) for n in passed)
+    results = re.findall(r"^test result: (.*)$", out, re.M)
+    passed = re.findall(r"^test result: ok\. ([0-9]{1,20}) passed; 0 failed; 0 ignored; "
+                        r"0 measured; 0 filtered out(?:;|$)", out, re.M)
+    rust = sum(map(int, passed))
     if rc != 0:
         problems.append("cargo test did not pass; doc counts not checked against it\n" + out[-4000:])
     elif re.search(r"^test result: ok\. \d+ passed; \d+ failed; [1-9]\d* ignored;", out, re.M):
         problems.append("cargo test ignored tests despite the README's zero-ignored claim")
+    elif len(passed) != len(results):
+        problems.append("cargo test printed a failed, filtered or incomplete test summary")
     elif rust == 0:
         # No "N passed" line after exit 0 means the output format changed, not
         # that nothing ran; a defaulted 0 would fail every quoted count wrongly.
@@ -1159,17 +1178,14 @@ def _measure_module(module, *, children):
                     "-s", "tools/tests", "-p", module], 1800, children=children)
     problems = []
     count = 0
-    ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+    ran = re.findall(r"^Ran ([1-9][0-9]{0,19}) tests? in ", out, re.M)
     if rc != 0:
         problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
-    elif ran is None or ran.group(1) == "0":
-        problems.append(f"tools test module {module} exited 0 but ran no test; "
-                        f"the tools test count was not measured")
+    elif len(ran) != 1 or not out.rstrip().endswith("\nOK"):
+        problems.append(f"tools test module {module} did not report one complete, "
+                        "unskipped passing suite")
     else:
-        count = int(ran.group(1))
-    if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
-        problems.append(f"tools test module {module} skipped tests; not every "
-                        f"reported test passed")
+        count = int(ran[0])
     return count, problems
 
 
@@ -1215,6 +1231,24 @@ def main() -> int:
     except (OSError, ValueError) as error:
         console(f"FAILED: {error}", file=sys.stderr)
         return 2
+
+
+def _suite_problems(docs, every):
+    """Check both measured suites and all platform-specific claims."""
+    rust, tools_n, run_problems = measure_tests()
+    platform = suite_platform(sys.platform)
+    run_problems += unquoted_test_counts(
+        docs, {"rust": rust, "tools": tools_n}, platform=platform)
+    by_suite = {suite: {str(c), f"{c:,}"}
+                for suite, c in (("Rust", rust), ("Python", tools_n))}
+    live = by_suite["Rust"] | by_suite["Python"]
+    for name, text in every.items():
+        run_problems += [
+            f"{name}:{i}: says {quoted}; the suites are {rust} (Rust) "
+            f"and {tools_n} (Python)"
+            for i, quoted in stale_test_counts(text, live, by_suite, platform=platform)]
+    print(f"tests: rust {rust} ({platform}), tools {tools_n}")
+    return run_problems
 
 
 def check_docs(fast: bool) -> int:
@@ -1276,20 +1310,7 @@ def check_docs(fast: bool) -> int:
     ]
 
     if not fast:
-        rust, tools_n, run_problems = measure_tests()
-        platform = suite_platform(sys.platform)
-        run_problems += unquoted_test_counts(
-            docs, {"rust": rust, "tools": tools_n}, platform=platform)
-        by_suite = {suite: {str(c), f"{c:,}"}
-                    for suite, c in (("Rust", rust), ("Python", tools_n))}
-        live = by_suite["Rust"] | by_suite["Python"]
-        for name, text in every.items():
-            run_problems += [
-                f"{name}:{i}: says {quoted}; the suites are {rust} (Rust) "
-                f"and {tools_n} (Python)"
-                for i, quoted in stale_test_counts(text, live, by_suite, platform=platform)]
-        print(f"tests: rust {rust} ({platform}), tools {tools_n}")
-        checks.append(run_problems)
+        checks.append(_suite_problems(docs, every))
     problems = [p for found in checks for p in found]
 
     print(f"docs: {len(ALL_DOCS)} files ({len(links)} link-checked)   "
