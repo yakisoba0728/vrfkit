@@ -15,7 +15,7 @@ use vrf_bitio::{BitError, BitReader};
 
 use crate::{
     unique_net_id,
-    wire::{is_zero_padded, read_minimal_packed},
+    wire::{read_minimal_packed, window},
 };
 
 #[cfg(test)]
@@ -192,10 +192,10 @@ pub fn decode_with_roster(
 
 fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta, Error> {
     let (max_capacity, base) = layout(parent)?;
-    if bit_count == 0 || !is_zero_padded(raw, bit_count) {
+    if bit_count == 0 {
         return Err(Error::Window);
     }
-    let mut r = BitReader::with_bit_len(raw, u64::from(bit_count))?;
+    let mut r = window(raw, bit_count, Error::Window)?;
     let capacity = packed(&mut r)?;
     if capacity == 0 || capacity > u32::from(max_capacity) + u32::from(extended) {
         return Err(Error::Layout);

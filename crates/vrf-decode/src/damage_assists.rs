@@ -6,7 +6,7 @@
 //! structural parse alone cannot identify which role a null reference has.
 //! The caller resolves NetGUIDs and tag indices within the source population.
 
-use crate::wire::{is_zero_padded, read_minimal_packed};
+use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -96,30 +96,17 @@ fn layout(branch: &str, route: Route) -> Result<(u8, Fields), Error> {
 
 // Every count, index, handle, width and terminator here occupies exactly
 // one IntPacked byte. The references and tag can use several groups.
-fn small(r: &mut BitReader<'_>) -> Result<u8, Error> {
-    let byte = r.read_u8()?;
-    if byte & 1 != 0 {
-        return Err(Error::Layout);
-    }
-    Ok(byte >> 1)
-}
-
 fn expect(r: &mut BitReader<'_>, value: u8) -> Result<(), Error> {
-    if small(r)? != value {
-        return Err(Error::Layout);
-    }
-    Ok(())
+    wire::expect_small(r, value, Error::Layout)
 }
 
 fn packed_field(r: &mut BitReader<'_>, handle: u8) -> Result<u32, Error> {
     expect(r, handle + 1)?;
-    let width = small(r)?;
-    let mut leaf = r.sub_reader(width.into())?;
-    let value = read_minimal_packed(&mut leaf)?.ok_or(Error::Window)?;
-    if !leaf.at_end() {
-        return Err(Error::Window);
+    let width = r.read_u8()?;
+    if width & 1 != 0 {
+        return Err(Error::Layout);
     }
-    Ok(value)
+    wire::exact_packed(r.sub_reader((width >> 1).into())?, Error::Window)
 }
 
 /// One element after its index: kind, player, the fields this route carries
@@ -187,23 +174,12 @@ pub fn decode(
     route: Route,
 ) -> Result<Vec<Assist>, Error> {
     let (parent, fields) = layout(branch, route)?;
-    if !is_zero_padded(raw, bit_count) {
-        return Err(Error::Window);
-    }
-    let mut r = BitReader::with_bit_len(raw, bit_count.into())?;
-    let count = small(&mut r)?;
-    if !(1..=4).contains(&count) {
-        return Err(Error::Layout);
-    }
-    let mut result = Vec::with_capacity(count.into());
-    for index in 1..=count {
-        expect(&mut r, index)?;
-        let assist = read_assist(&mut r, parent, fields, &result)?;
-        result.push(assist);
-    }
-    expect(&mut r, 0)?;
-    if !r.at_end() {
-        return Err(Error::Window);
-    }
-    Ok(result)
+    wire::small_array(
+        raw,
+        bit_count,
+        1..=4,
+        Error::Layout,
+        Error::Window,
+        |r, seen, _| read_assist(r, parent, fields, seen),
+    )
 }

@@ -6,7 +6,7 @@
 //! notification carries the same changes at the damage component's slots.
 //! See the life report for declaration, player and registry checks.
 
-use crate::wire::{is_zero_padded, read_minimal_packed};
+use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -71,10 +71,7 @@ fn layout(build: &str, route: Route) -> Result<(u8, bool), Error> {
 
 // Every header, including the width of a packed reference, has one group.
 fn expect(r: &mut BitReader<'_>, expected: u8) -> Result<(), Error> {
-    if r.read_u8()? != expected << 1 {
-        return Err(Error::Layout);
-    }
-    Ok(())
+    wire::expect_small(r, expected, Error::Layout)
 }
 
 fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
@@ -83,9 +80,8 @@ fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
         48 => 24,
         _ => return Err(Error::Layout),
     };
-    let mut bits = r.sub_reader(width)?;
-    let guid = read_minimal_packed(&mut bits)?.ok_or(Error::Value)?;
-    if !bits.at_end() || guid & 1 != 0 {
+    let guid = wire::exact_packed(r.sub_reader(width)?, Error::Value)?;
+    if guid & 1 != 0 {
         return Err(Error::Value);
     }
     Ok(guid)
@@ -107,46 +103,38 @@ fn number(r: &mut BitReader<'_>, handle: u8) -> Result<f32, Error> {
 /// an invalid or empty array. Preserve the original bits on all paths.
 pub fn decode(raw: &[u8], bit_count: u32, build: &str, route: Route) -> Result<Vec<Change>, Error> {
     let (parent, allow_two) = layout(build, route)?;
-    if !is_zero_padded(raw, bit_count) {
-        return Err(Error::Window);
-    }
-    let mut r = BitReader::with_bit_len(raw, bit_count.into())?;
-    let count = match r.read_u8()? {
-        4 if allow_two => 2,
-        6 => 3,
-        _ => return Err(Error::Layout),
-    };
-    let mut changes = Vec::with_capacity(usize::from(count));
-    for index in 1..=count {
-        expect(&mut r, index)?;
-        expect(&mut r, parent + 2)?;
-        let component_net_guid = reference(&mut r)?;
-        let life_result = number(&mut r, parent + 2)?;
-        let delta_life = number(&mut r, parent + 3)?;
-        expect(&mut r, parent + 5)?;
-        expect(&mut r, 1)?;
-        let alive_after_change = r.read_bit()?;
-        expect(&mut r, 0)?;
-        if life_result < 0.
-            || delta_life > 0.
-            || !alive_after_change
-            || (index == count && (delta_life >= 0. || !matches!(life_result, 0. | 100.)))
-            || changes
-                .iter()
-                .any(|s: &Change| s.component_net_guid == component_net_guid)
-        {
-            return Err(Error::Value);
-        }
-        changes.push(Change {
-            component_net_guid,
-            life_result,
-            delta_life,
-            alive_after_change,
-        });
-    }
-    expect(&mut r, 0)?;
-    if !r.at_end() {
-        return Err(Error::Window);
-    }
-    Ok(changes)
+    let min = if allow_two { 2 } else { 3 };
+    wire::small_array(
+        raw,
+        bit_count,
+        min..=3,
+        Error::Layout,
+        Error::Window,
+        |r, changes, last| {
+            expect(r, parent + 2)?;
+            let component_net_guid = reference(r)?;
+            let life_result = number(r, parent + 2)?;
+            let delta_life = number(r, parent + 3)?;
+            expect(r, parent + 5)?;
+            expect(r, 1)?;
+            let alive_after_change = r.read_bit()?;
+            expect(r, 0)?;
+            if life_result < 0.
+                || delta_life > 0.
+                || !alive_after_change
+                || (last && (delta_life >= 0. || !matches!(life_result, 0. | 100.)))
+                || changes
+                    .iter()
+                    .any(|s: &Change| s.component_net_guid == component_net_guid)
+            {
+                return Err(Error::Value);
+            }
+            Ok(Change {
+                component_net_guid,
+                life_result,
+                delta_life,
+                alive_after_change,
+            })
+        },
+    )
 }

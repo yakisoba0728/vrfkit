@@ -45,10 +45,96 @@ pub(crate) fn short_field_width(r: &mut BitReader<'_>, handle: u32) -> Option<u3
     Some(word >> 9)
 }
 
+/// The full branch is required. Keep the list finite even for a layout
+/// observed on every measured build.
+pub(crate) fn measured_version(branch: &str) -> Option<&str> {
+    let v = branch.strip_prefix("++Ares-Core+release-")?;
+    match v {
+        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01" | "12.02"
+        | "12.03" | "12.04" | "12.05" | "12.06" | "12.07" | "12.08" | "12.09" | "12.10"
+        | "12.11" | "13.00" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" | "13.08"
+        | "13.09" | "13.10" | "13.11" | "china-13.11" => Some(v),
+        _ => None,
+    }
+}
+
+/// Open a complete, zero-padded window with the caller's framing error.
+pub(crate) fn window<E: From<BitError>>(
+    raw: &[u8],
+    bits: u32,
+    invalid: E,
+) -> Result<BitReader<'_>, E> {
+    if !is_zero_padded(raw, bits) {
+        return Err(invalid);
+    }
+    Ok(BitReader::with_bit_len(raw, bits.into())?)
+}
+
+/// Exactly one canonical IntPacked, including the entire declared width.
+pub(crate) fn exact_packed<E: From<BitError>>(mut r: BitReader<'_>, invalid: E) -> Result<u32, E> {
+    read_minimal_packed(&mut r)?
+        .filter(|_| r.at_end())
+        .ok_or(invalid)
+}
+
+/// An expected one-group count, index, handle, width or terminator.
+pub(crate) fn expect_small<E: From<BitError>>(
+    r: &mut BitReader<'_>,
+    value: u8,
+    invalid: E,
+) -> Result<(), E> {
+    (value < 128 && r.read_u8()? == value << 1)
+        .then_some(())
+        .ok_or(invalid)
+}
+
+/// Complete ordered arrays with one-group indices. The callback owns the
+/// element terminator so it can check it before validating member values.
+pub(crate) fn small_array<T, E: From<BitError> + Clone>(
+    raw: &[u8],
+    bits: u32,
+    counts: std::ops::RangeInclusive<u8>,
+    layout: E,
+    invalid: E,
+    mut element: impl FnMut(&mut BitReader<'_>, &[T], bool) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    let mut r = window(raw, bits, invalid.clone())?;
+    let byte = r.read_u8()?;
+    let count = byte >> 1;
+    if byte & 1 != 0 || !counts.contains(&count) {
+        return Err(layout);
+    }
+    let mut results = Vec::with_capacity(count.into());
+    for index in 1..=count {
+        expect_small(&mut r, index, layout.clone())?;
+        results.push(element(&mut r, &results, index == count)?);
+    }
+    expect_small(&mut r, 0, layout)?;
+    r.at_end().then_some(results).ok_or(invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vrf_testkit::{BitWrite, BitWriter};
+
+    #[test]
+    fn one_group_expectation_cannot_alias_an_overwide_value() {
+        for byte in 0..=u8::MAX {
+            for wanted in 0..=u8::MAX {
+                let raw = [byte];
+                let mut reader = BitReader::new(&raw);
+                let error = crate::damage_assists::Error::Layout;
+                let result = expect_small(&mut reader, wanted, error.clone());
+                if u16::from(byte) == 2 * u16::from(wanted) {
+                    assert_eq!(result, Ok(()));
+                    assert!(reader.at_end());
+                } else {
+                    assert_eq!(result, Err(error));
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_padding_includes_empty_and_partial_bytes() {
