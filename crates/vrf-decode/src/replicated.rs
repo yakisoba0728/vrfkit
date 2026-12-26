@@ -1,0 +1,370 @@
+//! Complete measured inventory, voice and force-module array windows.
+//!
+//! The caller verifies the enclosing property or RPC, branch and live
+//! declarations before decoding. Handles here are zero-based. A refusal
+//! returns no partial rows. Keep the original window and its source identity.
+//! Object references are local to their stream or checkpoint.
+
+use crate::wire;
+use vrf_bitio::{BitError, BitReader};
+
+#[cfg(test)]
+mod tests;
+
+/// An error rejects the whole supplied window.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error(transparent)]
+    Bits(#[from] BitError),
+    #[error("unmeasured array layout or parent handle")]
+    Scope,
+    #[error("unexpected array count, index, member, width or terminator")]
+    Layout,
+    #[error("invalid padding, packed value or residual bits")]
+    Window,
+    #[error("unmeasured array value or reference")]
+    Value,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
+    wire::expect_small(r, key, Error::Layout)
+}
+
+fn packed(r: &mut BitReader<'_>) -> Result<u32> {
+    wire::read_minimal_packed(r)?.ok_or(Error::Window)
+}
+
+/// A complete ordered update. Counts, indices, handles and terminators
+/// fit one group. A switch string's bit width can require two.
+fn dense<T>(
+    raw: &[u8],
+    bits: u32,
+    counts: std::ops::RangeInclusive<u8>,
+    mut row: impl FnMut(&mut BitReader<'_>, &[T]) -> Result<T>,
+) -> Result<Vec<T>> {
+    wire::small_array(
+        raw,
+        bits,
+        counts,
+        Error::Layout,
+        Error::Window,
+        |r, seen, _| {
+            let value = row(r, seen)?;
+            expect(r, 0)?;
+            Ok(value)
+        },
+    )
+}
+
+fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
+    expect(r, handle + 1)?;
+    let bits = packed(r)?;
+    Ok(r.sub_reader(bits.into())?)
+}
+
+fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
+    expect(r, handle + 1)?;
+    expect(r, bits)
+}
+
+/// The dynamic inventory and ally references use two or three groups.
+fn reference(r: &mut BitReader<'_>, handle: u8) -> Result<u32> {
+    let field = member(r, handle)?;
+    if !matches!(field.bits_remaining(), 16 | 24) {
+        return Err(Error::Layout);
+    }
+    let guid = wire::exact_packed(field, Error::Window)?;
+    (guid & 1 == 0).then_some(guid).ok_or(Error::Value)
+}
+
+/// The four signed Int32 members of a declared FGuid, in A, B, C, D order.
+/// No byte-order conversion to an external asset catalogue is implied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetId(pub [i32; 4]);
+
+/// One or two complete AttachmentDataAssetIds for the given parent slot.
+pub fn attachments(raw: &[u8], bits: u32, parent: u32) -> Result<Vec<AssetId>> {
+    if !matches!(parent, 41 | 47 | 48) {
+        return Err(Error::Scope);
+    }
+    dense(raw, bits, 1..=2, |r, _| {
+        let mut words = [0; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            fixed(r, parent as u8 + 1 + i as u8, 32)?;
+            *word = r.read_i32()?;
+        }
+        Ok(AssetId(words))
+    })
+}
+
+/// Which declarations the inventory uses for SlotModifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModifierLayout {
+    /// Two references to independently replicated components.
+    Components,
+    /// Inline byte pairs starting at inventory slot 14.
+    Inline,
+    /// Inline byte pairs starting at inventory slot 15.
+    Shifted,
+}
+
+impl ModifierLayout {
+    /// Select by full branch name. Unknown branches have no default layout.
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        Some(match wire::measured_version(branch)? {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
+            | "12.02" | "12.03" => Self::Components,
+            "13.09" | "13.10" | "13.11" | "china-13.11" => Self::Shifted,
+            _ => Self::Inline,
+        })
+    }
+
+    /// Zero-based handle of the SlotModifiers parent.
+    pub const fn parent(self) -> u32 {
+        match self {
+            Self::Shifted => 26,
+            _ => 25,
+        }
+    }
+}
+
+/// One inline slot modifier. Both values are transmitted bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotModifier {
+    pub target_slot: u8,
+    pub added_compatibility: u8,
+}
+
+/// The two representations contain different information.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotModifiers {
+    Components([u32; 2]),
+    Inline([SlotModifier; 2]),
+}
+
+/// Two distinct component references or two measured inline pairs.
+pub fn slot_modifiers(raw: &[u8], bits: u32, layout: ModifierLayout) -> Result<SlotModifiers> {
+    let first = layout.parent() as u8 + 1;
+    if layout == ModifierLayout::Components {
+        let refs = distinct_pair(raw, bits, first)?;
+        return Ok(SlotModifiers::Components(refs));
+    }
+    let pairs = dense(raw, bits, 2..=2, |r, seen| {
+        fixed(r, first, 8)?;
+        let target_slot = r.read_u8()?;
+        fixed(r, first + 1, 8)?;
+        let added_compatibility = r.read_u8()?;
+        let start = if layout == ModifierLayout::Shifted {
+            15
+        } else {
+            14
+        };
+        if target_slot != start + seen.len() as u8 || added_compatibility != seen.len() as u8 {
+            return Err(Error::Value);
+        }
+        Ok(SlotModifier {
+            target_slot,
+            added_compatibility,
+        })
+    })?;
+    Ok(SlotModifiers::Inline([pairs[0], pairs[1]]))
+}
+
+/// One MultiContents delta. Unwritten indices have no value in this update.
+/// A new capacity of zero clears all previous contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiContents {
+    pub capacity: u8,
+    /// Zero-based wire index and item actor NetGUID for each explicit write.
+    pub writes: Vec<(u8, u32)>,
+}
+
+/// Read the capacity as well as the sparse writes. An append can write only
+/// the last item, and a replacement can leave the end of the list unchanged.
+pub fn multi_contents(raw: &[u8], bits: u32) -> Result<MultiContents> {
+    let mut r = wire::window(raw, bits, Error::Window)?;
+    let capacity = packed(&mut r)?;
+    if capacity > 4 {
+        return Err(Error::Layout);
+    }
+    let mut writes = Vec::new();
+    while let Some(index) = packed(&mut r)?.checked_sub(1) {
+        if index >= capacity || writes.len() >= capacity as usize {
+            return Err(Error::Layout);
+        }
+        let guid = reference(&mut r, 2)?;
+        expect(&mut r, 0)?;
+        writes.push((index as u8, guid));
+    }
+    if !r.at_end() {
+        return Err(Error::Window);
+    }
+    let capacity = capacity as u8;
+    let full = writes.len() == capacity as usize;
+    let prefix = matches!((capacity, writes.len()), (2 | 3, 1) | (3, 2));
+    let append = matches!(writes.as_slice(), [(index, _)] if *index + 1 == capacity);
+    if !append && (!(full || prefix) || !writes.iter().map(|w| w.0).eq(0..writes.len() as u8)) {
+        return Err(Error::Layout);
+    }
+    Ok(MultiContents { capacity, writes })
+}
+
+fn distinct_pair(raw: &[u8], bits: u32, handle: u8) -> Result<[u32; 2]> {
+    let ids = dense(raw, bits, 2..=2, |r, _| reference(r, handle))?;
+    if ids[0] == ids[1] {
+        return Err(Error::Value);
+    }
+    Ok([ids[0], ids[1]])
+}
+
+/// SpecificAllies on TriggerVOLineToTeam. References do not prove playback.
+pub fn specific_allies(raw: &[u8], bits: u32, parent: u32) -> Result<[u32; 2]> {
+    if !matches!(parent, 16 | 17) {
+        return Err(Error::Scope);
+    }
+    distinct_pair(raw, bits, parent as u8 + 1)
+}
+
+/// One transmitted Wwise switch. The single empty pair is explicit data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceSwitch {
+    pub group: String,
+    pub state: String,
+}
+
+fn switch_text(r: &mut BitReader<'_>, handle: u8) -> Result<String> {
+    let mut field = member(r, handle)?;
+    if !matches!(field.clone().read_i32()?, 0 | 2..=64) {
+        return Err(Error::Value);
+    }
+    let text = field.read_terminated_fstring(64)?;
+    if !field.at_end() {
+        return Err(Error::Window);
+    }
+    Ok(text)
+}
+
+/// The one empty pair, or two measured match-state and side switches.
+/// Only the team RPC has carried the nonempty layout.
+pub fn voice_switches(raw: &[u8], bits: u32, parent: u32, team: bool) -> Result<Vec<VoiceSwitch>> {
+    if !matches!(parent, 7 | 8) {
+        return Err(Error::Scope);
+    }
+    let switches = dense(raw, bits, 1..=if team { 2 } else { 1 }, |r, _| {
+        Ok(VoiceSwitch {
+            group: switch_text(r, parent as u8 + 1)?,
+            state: switch_text(r, parent as u8 + 2)?,
+        })
+    })?;
+    let valid = match switches.as_slice() {
+        [pair] => pair.group.is_empty() && pair.state.is_empty(),
+        [first, second] => {
+            first.group == "VOBubbleDownMatchState"
+                && matches!(first.state.as_str(), "DoingGreat" | "DoingPoorly" | "Tied")
+                && second.group == "VOBubbleDownSide"
+                && matches!(second.state.as_str(), "Attacker" | "Defender")
+        }
+        _ => false,
+    };
+    valid.then_some(switches).ok_or(Error::Value)
+}
+
+/// One predicted force module. NetTimestamp is a separate replicated clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictedForceModule {
+    pub source_net_guid: u32,
+    pub module_net_guid: u32,
+    pub duration_seconds: f32,
+    pub character_net_guid: u32,
+    pub net_timestamp: f32,
+    pub respawn_number: i32,
+    pub context_actor_net_guid: u32,
+}
+
+/// Read an explicitly empty or single-entry AuthActivePredictedForceModules.
+/// The supplied actor is the owning channel's actor at this update.
+pub fn predicted_force_module(
+    raw: &[u8],
+    bits: u32,
+    actor: u32,
+) -> Result<Option<PredictedForceModule>> {
+    let mut modules = dense(raw, bits, 0..=1, |r, _| {
+        let static_ref = |r: &mut BitReader<'_>, h| {
+            let field = member(r, h)?;
+            if field.bits_remaining() != 16 {
+                return Err(Error::Layout);
+            }
+            let guid = wire::exact_packed(field, Error::Window)?;
+            (guid & 1 != 0).then_some(guid).ok_or(Error::Value)
+        };
+        let source_net_guid = static_ref(r, 3)?;
+        let module_net_guid = static_ref(r, 4)?;
+        fixed(r, 5, 32)?;
+        let duration_seconds = r.read_f32()?;
+        let character = member(r, 6)?;
+        if !matches!(character.bits_remaining(), 8 | 16 | 24) {
+            return Err(Error::Layout);
+        }
+        let character_net_guid = wire::exact_packed(character, Error::Window)?;
+        fixed(r, 7, 32)?;
+        let net_timestamp = r.read_f32()?;
+        fixed(r, 8, 32)?;
+        let respawn_number = r.read_i32()?;
+        let context_actor_net_guid = wire::exact_packed(member(r, 9)?, Error::Window)?;
+        if actor == 0
+            || actor & 1 != 0
+            || actor != character_net_guid
+            || duration_seconds != 0.
+            || context_actor_net_guid != 0
+            || respawn_number < 0
+            || !net_timestamp.is_finite()
+            || net_timestamp <= 0.
+            || (f64::from(net_timestamp) * 128.).fract() != 0.
+        {
+            return Err(Error::Value);
+        }
+        Ok(PredictedForceModule {
+            source_net_guid,
+            module_net_guid,
+            duration_seconds,
+            character_net_guid,
+            net_timestamp,
+            respawn_number,
+            context_actor_net_guid,
+        })
+    })?;
+    Ok(modules.pop())
+}
+
+/// One entry in ModulesCleanedUpByServer. The three-bit module type is a
+/// code, distinct from the class reference in a predicted force module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForceHandle {
+    pub handle_number: u32,
+    pub module_type: u8,
+}
+
+/// One through ten unique handles from NetMulticastEnforceEndOfLifeCleanup.
+pub fn force_cleanup(raw: &[u8], bits: u32) -> Result<Vec<ForceHandle>> {
+    dense(raw, bits, 1..=10, |r, seen| {
+        fixed(r, 1, 32)?;
+        let handle_number = r.read_u32()?;
+        fixed(r, 2, 3)?;
+        let module_type = r.read_bits(3)? as u8;
+        if handle_number == 0
+            || module_type > 3
+            || seen
+                .iter()
+                .any(|h: &ForceHandle| h.handle_number == handle_number)
+        {
+            return Err(Error::Value);
+        }
+        Ok(ForceHandle {
+            handle_number,
+            module_type,
+        })
+    })
+}
