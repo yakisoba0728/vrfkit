@@ -321,6 +321,31 @@ class CliGuardTests(TempDirTestCase):
         self.assertFalse(overlap & gen.load_scoped_checksums())
         self.assertFalse(conflicts)
 
+    def test_check_refuses_each_unsafe_committed_mapping_despite_a_safe_overlap(self):
+        root = self.tmp()
+        out = root / "checksum_table.rs"
+        table = {("/g", "first"): "FieldType::Int32", ("/g", "other"): "FieldType::Float",
+                 ("/g", "safe"): "FieldType::Bool"}
+        for selected, committed, scoped, marker in (
+                (["first"], "Float", set(), "DISAGREE 7"),
+                (["first", "other"], "Int32", set(), "AMBIGUOUS 7"),
+                (["first", "other"], "Bool", set(), "RULED OUT 7"),
+                (["first"], "Int32", {7}, "scoped or ambiguous")):
+            with (self.subTest(case=marker), mock.patch.object(gen, "OUT_RS", out),
+                  mock.patch.object(gen, "load_overlay_table", return_value=table),
+                  mock.patch.object(gen, "load_scoped_checksums", return_value=scoped)):
+                fields = [{"name": name, "compatible_checksum": 7} for name in selected]
+                fields.append({"name": "safe", "compatible_checksum": 8})
+                (root / "manifest.json").write_text(json.dumps({"net_field_export_groups": [
+                    {"path": "/g", "fields": fields}]}), encoding="utf-8")
+                out.write_text(gen.render({7: f"FieldType::{committed}", 8: "FieldType::Bool"}), encoding="utf-8")
+                before = out.read_bytes()
+                code, stdout, stderr = run_cli(gen.main, "--export", root, "--check", prog="extract_checksum_types")
+                self.assertEqual(code, 1, stdout + stderr)
+                self.assertIn(marker, stdout + stderr)
+                self.assertIn("FAILED:", stderr)
+                self.assertNotIn("OK:", stdout)
+                self.assertEqual(out.read_bytes(), before)
 
     def test_a_check_requires_real_overlap_and_honors_its_floor(self):
         export = TOOLS / "fixtures" / "checksum_export"

@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 
-from atomic_io import strict_json_loads
+from atomic_io import console, strict_json_loads
 from check_export_baseline import (
     CHECKPOINT_COUNTERS, CHECKPOINT_PARQUET_FILES, COUNTERS, PARQUET_FILES,
 )
@@ -67,7 +67,9 @@ def _object(path: Path, data: dict, key: str, problems: list[str]) -> dict:
 
 
 def _replay_name(value) -> bool:
-    return isinstance(value, str) and value.lower().endswith(".vrf")
+    # Match corpus discovery for both POSIX and Windows baseline labels.
+    return (isinstance(value, str) and "\0" not in value and not value.endswith(("/", "\\"))
+            and PureWindowsPath(value).suffix.casefold() == ".vrf")
 
 
 def _nonnegative_int(value) -> bool:
@@ -197,7 +199,11 @@ def _basename(raw: str) -> str:
 def validate_repository(root: Path = BASELINES) -> list[str]:
     problems: list[str] = []
     loaded: dict[str, dict] = {}
-    for path in sorted(root.glob("*.json")):
+    try:
+        paths = sorted(p for p in root.iterdir() if p.name.casefold().endswith(".json"))
+    except OSError as exc:
+        return [f"cannot list {root}: {exc}"]
+    for path in paths:
         try:
             value = strict_json_loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError) as exc:
@@ -275,12 +281,9 @@ def main() -> int:
     if problems:
         print(f"FAILED: {len(problems)} baseline schema/cross-file problem(s)", file=sys.stderr)
         for problem in problems:
-            print(f"  {problem}", file=sys.stderr)
+            console(f"  {problem}", file=sys.stderr)
         return 1
-    print(
-        f"OK: {len(list(BASELINES.glob('*.json')))} committed baselines are "
-        f"consistent"
-    )
+    print(f"OK: {len(KNOWN_BASELINES)} committed baselines are consistent")
     return 0
 
 

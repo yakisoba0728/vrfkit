@@ -89,12 +89,24 @@ class ManifestTests(unittest.TestCase):
         }
         self.assertCountEqual(audit.NET_ZERO, expected)
 
+    def test_sink_zero_contract_is_independent_of_the_implementation(self):
+        self.assertCountEqual(audit.SINK_ZERO, {
+            "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
+            "array_truncations", "array_errors", "array_unconsumed_nested_bits",
+            "array_unconsumed_root_bits", "array_implicit_terminations", "array_leaf_decode_errors",
+            "array_leaf_refusals", "truncated_rpcs", "cnc_bruteforce_payloads_unwalked",
+            "movement_component_errors", "movement_skipped_properties", "movement_skipped_property_bits",
+        })
+
     def test_schema_frame_header_and_checkpoint_losses_are_required_and_zero(self):
         data = manifest()
         for scope, names in (
             (data, ("header_trailing_bytes", "dropped_field_exports", "replaced_export_groups",
                     "renamed_field_exports")),
-            (data["quality"], ("frame_non_finite_times",)),
+            (data["quality"], (
+                "frame_non_finite_times", "content_blocks_lost", "event_trailing_bytes",
+                "replay_data_trailing_bytes", "event_layout_mismatches", "overlay_error_buckets",
+                "overlay_errors_reported", "overlay_errors_unattributed", "unknown_chunks")),
             (data["quality"]["checkpoints"], (
                 "checkpoint_frame_non_finite_times", "checkpoint_trailing_bytes",
                 "checkpoint_dropped_field_exports", "checkpoint_replaced_export_groups",
