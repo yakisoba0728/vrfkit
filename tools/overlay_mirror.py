@@ -29,14 +29,6 @@ FIELD_TYPE = r"(FieldType::\w+(?:\s*\{[^}]*\})?)"
 _ESCAPE = re.compile(r"\\(\r?\n[ \t\r\n]*|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)")
 _SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\": "\\"}
 _STRING = re.compile(STR, re.S)
-_OVERLAY_HEADER = re.compile(
-    r"pub static OVERLAY_TABLE: \[OverlayEntry; (\d+)\] = \[")
-_HANDLE_HEADER = re.compile(
-    r"pub static OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\] = \[")
-_SCOPED_HEADER = re.compile(
-    r"static SCOPED_TYPES: \[\(&str, &str, u32, FieldType\); (\d+)\] = \[")
-_CHECKSUM_HEADER = re.compile(
-    r"pub static CHECKSUM_TYPES: \[\(u32, FieldType\); (\d+)\] = \[")
 _OVERLAY_PATTERN = re.compile(
     r"OverlayEntry \{\s*group_path: " + STR + r",\s*field_name: " + STR
     + r",\s*field_type: " + FIELD_TYPE + r",?\s*\}", re.S)
@@ -50,8 +42,8 @@ _CHECKSUM_PATTERN = re.compile(
     r"\(\s*(\d+),\s*" + FIELD_TYPE + r",?\s*\)", re.S)
 _PAIR_PATTERN = re.compile(
     r"\(\s*" + STR + r",\s*" + STR + r",?\s*\)", re.S)
-_ENGINE_PATTERN = re.compile(
-    r"const ENGINE_OBJECT_REFS: \[&str; (\d+)\] = \[([^\]]*)\];")
+_ALIAS_HEADER = re.escape("const GROUP_ALIASES: &[(&str, &str)] = &[")
+_ENGINE_PATTERN = r"const ENGINE_OBJECT_REFS: \[&str; (\d+)\] = \[([^\]]*)\];"
 
 
 class ParseError(ValueError):
@@ -105,18 +97,31 @@ def unescape(raw: str) -> str:
     return _ESCAPE.sub(substitute, raw)
 
 
-def array_body(src: str, header: str | re.Pattern, what: str) -> tuple[int, str]:
-    """`(declared length, body)` of a `[T; N] = [ ... ];` array literal,
-    rustfmt's one-line `= [];` included."""
-    m = re.search(header, src)
-    if m is None:
-        raise ParseError(f"{what}: array header not found")
-    if src.startswith("];", m.end()):
-        return int(m.group(1)), ""
-    end = src.find("\n];", m.end())
+def _declaration(src, pattern, what, missing="not found"):
+    """Generated declarations begin a line. Never take an example in a // comment."""
+    matches = (m for m in re.finditer(pattern, src)
+               if not src[src.rfind("\n", 0, m.start()) + 1:m.start()].strip())
+    match = next(matches, None)
+    if match is None:
+        raise ParseError(f"{what}: {missing}")
+    if next(matches, None):
+        raise ParseError(f"{what}: multiple declarations")
+    return match
+
+
+def _body(src, start, what):
+    if src.startswith("];", start):
+        return ""
+    end = src.find("\n];", start)
     if end < 0:
         raise ParseError(f"{what}: array end not found")
-    return int(m.group(1)), src[m.end():end]
+    return src[start:end]
+
+
+def array_body(src: str, header: str | re.Pattern, what: str) -> tuple[int, str]:
+    """Declared length and body of a Rust array including rustfmt's one-line empty form."""
+    match = _declaration(src, header, what, "array header not found")
+    return u32_literal(match[1]), _body(src, match.end(), what)
 
 
 def check_count(what: str, declared: int, literal: int, parsed: int) -> None:
@@ -154,7 +159,10 @@ def array_items(what, body, pattern, declared=None, token=None):
         body = re.sub(STR + r"|//[^\n]*", lambda m: m[0] if m[1] is not None else "", body, flags=re.S)
     matches = list(pattern.finditer(body))
     if declared is not None:
-        check_count(what, declared, body.count(token) if token else len(matches), len(matches))
+        literals = body.count(token) if token else len(matches)
+        if literals != len(matches):
+            literals = _STRING.sub("", body).count(token)
+        check_count(what, declared, literals, len(matches))
     end = 0
     for match in matches:
         gap = body[end:match.start()].strip()
@@ -162,72 +170,61 @@ def array_items(what, body, pattern, declared=None, token=None):
             raise ParseError(f"{what}: unexpected text between entries")
         end = match.end()
         yield match.groups()
-    if body[end:].strip() not in ("", ","):
+    tail = body[end:].strip()
+    if tail and (not end or tail != ","):
         raise ParseError(f"{what}: unparsed array entry")
 
 
-def overlay_entries(src: str) -> list[tuple[str, str, str]]:
-    """`(group, field name, FieldType text)` for every `OVERLAY_TABLE` entry."""
-    declared, body = array_body(src, _OVERLAY_HEADER, "OVERLAY_TABLE")
-    entries = [(unescape(g), unescape(n), t)
-               for g, n, t in array_items("OVERLAY_TABLE", body, _OVERLAY_PATTERN, declared, "OverlayEntry {")]
-    require_unique("OVERLAY_TABLE", ((g, n) for g, n, _ in entries))
+def _table(src, name, item_type, pattern, token, decode, *, ordered=False):
+    prefix = r"(?:pub\(crate\) )?" if name == "SCOPED_TYPES" else "pub "
+    header = prefix + re.escape(f"static {name}: [{item_type}; ") + r"(\d+)\] = \["
+    declared, body = array_body(src, header, name)
+    entries = [decode(*values) for values in array_items(name, body, pattern, declared, token)]
+    require_unique(name, (row[0] if len(row) == 2 else row[:-1] for row in entries), ordered=ordered)
     return entries
+
+
+def overlay_entries(src: str) -> list[tuple[str, str, str]]:
+    """Group, field name and FieldType text."""
+    return _table(src, "OVERLAY_TABLE", "OverlayEntry", _OVERLAY_PATTERN, "OverlayEntry {",
+                  lambda g, n, t: (unescape(g), unescape(n), t))
 
 
 def handle_entries(src: str) -> list[tuple[str, int, str]]:
-    """`(group, handle, field name)` for every `OVERLAY_HANDLE_TABLE` entry."""
-    declared, body = array_body(src, _HANDLE_HEADER, "OVERLAY_HANDLE_TABLE")
-    entries = [(unescape(g), u32_literal(h), unescape(n)) for g, h, n in
-               array_items("OVERLAY_HANDLE_TABLE", body, _HANDLE_PATTERN, declared, "OverlayHandleEntry {")]
-    require_unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
-    return entries
+    """Group, handle and field name."""
+    return _table(src, "OVERLAY_HANDLE_TABLE", "OverlayHandleEntry", _HANDLE_PATTERN,
+                  "OverlayHandleEntry {", lambda g, h, n: (unescape(g), u32_literal(h), unescape(n)))
 
 
 def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
-    """`(field name, group, checksum, FieldType text)` for every `SCOPED_TYPES` entry."""
-    declared, body = array_body(src, _SCOPED_HEADER, "SCOPED_TYPES")
-    entries = [(unescape(n), unescape(g), u32_literal(c), t)
-               for n, g, c, t in array_items("SCOPED_TYPES", body, _SCOPED_PATTERN, declared, "FieldType::")]
-    require_unique("SCOPED_TYPES", (e[:3] for e in entries), ordered=True)
-    return entries
+    """Field name, group, checksum and FieldType text."""
+    return _table(src, "SCOPED_TYPES", "(&str, &str, u32, FieldType)", _SCOPED_PATTERN, "FieldType::",
+                  lambda n, g, c, t: (unescape(n), unescape(g), u32_literal(c), t), ordered=True)
 
 
 def checksum_entries(src: str) -> list[tuple[int, str]]:
-    """`(checksum, FieldType text)` for every `CHECKSUM_TYPES` entry."""
-    declared, body = array_body(src, _CHECKSUM_HEADER, "CHECKSUM_TYPES")
-    entries = [(u32_literal(c), t) for c, t in
-               array_items("CHECKSUM_TYPES", body, _CHECKSUM_PATTERN, declared, "FieldType::")]
-    require_unique("CHECKSUM_TYPES", (c for c, _ in entries), ordered=True)
-    return entries
+    """Checksum and FieldType text."""
+    return _table(src, "CHECKSUM_TYPES", "(u32, FieldType)", _CHECKSUM_PATTERN, "FieldType::",
+                  lambda c, t: (u32_literal(c), t), ordered=True)
 
 
 def group_aliases(src: str) -> list[tuple[str, str]]:
-    """`(source group, canonical group)` for every `GROUP_ALIASES` pair."""
-    start = src.find("const GROUP_ALIASES: &[(&str, &str)] = &[")
-    if start < 0:
-        raise ParseError("GROUP_ALIASES: not found")
-    end = src.find("\n];", start)
-    if end < 0:
-        # find() == -1 would slice off the last character and parse the rest
-        # of the file as if the array ended there.
-        raise ParseError("GROUP_ALIASES: array end not found")
-    body = src[start:end]
-    body = body[body.index("= &[") + 4:]
-    pairs = [(unescape(a), unescape(b)) for a, b in array_items("GROUP_ALIASES", body, _PAIR_PATTERN)]
+    """Source group and canonical group."""
+    name = "GROUP_ALIASES"
+    body = _body(src, _declaration(src, _ALIAS_HEADER, name).end(), name)
+    pairs = [(unescape(a), unescape(b)) for a, b in array_items(name, body, _PAIR_PATTERN)]
     if not pairs:
-        raise ParseError("GROUP_ALIASES: parsed no pair")
-    require_unique("GROUP_ALIASES", (a for a, _ in pairs))
+        raise ParseError(f"{name}: parsed no pair")
+    require_unique(name, (a for a, _ in pairs))
     return pairs
 
 
 def engine_object_refs(src: str) -> list[str]:
-    """The field names `ENGINE_OBJECT_REFS` types as object references."""
-    m = _ENGINE_PATTERN.search(src)
-    if m is None:
-        raise ParseError("ENGINE_OBJECT_REFS: not found")
-    names = [unescape(n) for n, in array_items("ENGINE_OBJECT_REFS", m[2], _STRING, int(m[1]))]
-    require_unique("ENGINE_OBJECT_REFS", names)
+    """The field names ENGINE_OBJECT_REFS types as object references."""
+    name = "ENGINE_OBJECT_REFS"
+    m = _declaration(src, _ENGINE_PATTERN, name)
+    names = [unescape(n) for n, in array_items(name, m[2], _STRING, u32_literal(m[1]))]
+    require_unique(name, names)
     return names
 
 

@@ -220,6 +220,37 @@ const GROUP_ALIASES: &[(&str, &str)] = &[
 
 
 class ResolutionConstantTests(unittest.TestCase):
+    def test_comment_cannot_replace_a_live_declaration(self):
+        scoped = 'pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 0] = [];\n'
+        checksum = 'pub static CHECKSUM_TYPES: [(u32, FieldType); 0] = [];\n'
+        refs = 'const ENGINE_OBJECT_REFS: [&str; 1] = ["Owner"];\n'
+        for parser, src in ((mirror.overlay_entries, OVERLAY), (mirror.handle_entries, HANDLES),
+                            (mirror.scoped_entries, scoped), (mirror.checksum_entries, checksum),
+                            (mirror.group_aliases, ALIASES), (mirror.engine_object_refs, refs)):
+            with self.subTest(table=parser.__name__):
+                with self.assertRaises(mirror.ParseError):
+                    parser(" // " + src.lstrip())
+                self.assertEqual(parser(" // " + src.lstrip() + src), parser(src))
+                with self.assertRaises(mirror.ParseError):
+                    parser(src + src)
+
+    def test_declaration_lengths_are_ascii_and_report_parse_errors(self):
+        for length in ("\u0662", "8" * 5000):
+            with self.subTest(length=length[:8]), self.assertRaises(mirror.ParseError):
+                mirror.overlay_entries(OVERLAY.replace("; 2]", f"; {length}]"))
+        self.assertEqual(mirror.overlay_entries(OVERLAY.replace("; 2]", "; " + "0" * 5000 + "2]")),
+                         mirror.overlay_entries(OVERLAY))
+
+    def test_only_entries_take_a_trailing_comma(self):
+        with self.assertRaises(mirror.ParseError):
+            mirror.checksum_entries("pub static CHECKSUM_TYPES: [(u32, FieldType); 0] = [\n,\n];")
+
+    def test_literal_text_in_a_name_does_not_count_as_an_extra_entry(self):
+        for parser, source, name in ((mirror.overlay_entries, OVERLAY, "OverlayEntry {"),
+                                     (mirror.handle_entries, HANDLES, "OverlayHandleEntry {")):
+            with self.subTest(table=parser.__name__):
+                self.assertIn(name, parser(source.replace("Health", name))[0])
+
     def test_group_aliases_join_continued_paths(self):
         self.assertEqual(mirror.group_aliases(ALIASES), [
             ("/Game/Dev/Eor/State.State_C", "/Game/Bomb/State.State_C"),
