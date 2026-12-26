@@ -753,7 +753,8 @@ unconstructed `NetError` variants `MalformedPacket`, `PartialSequence` and
 match arms. Register declarations through `NetGuidCache` so its limits and
 lookup tables stay in sync. `NetGuidCache::get_group_by_index_mut` and
 `NetFieldExportGroup::merge_from` are gone. `SchemaLimits::with_max_lookup_rebuilds`
-sets the per-cache rebuild budget, which defaults to 256.
+limits path spelling changes and index replacements to 256 per cache by
+default. These declarations now update only the affected keys.
 `with_max_guids` and `with_max_retained_string_bytes` limit live GUID entries
 and text in each cache. `NetGuidCache::set_net_guid_path` now returns
 `Result<(), SchemaError>` and `set_field_on_group` returns `Result<bool, SchemaError>`.

@@ -131,8 +131,25 @@ use a stack buffer for the callback, with a sized `String` for longer keys.
 Code: `NetGuidCache::index_group` in `crates/vrf-schema/src/cache.rs`.
 
 A new group registers only itself. Moving an existing group to another
-index updates the index in place. Changing the path spelling or replacing a
-group rebuilds the lookups, subject to a per-cache limit.
+index updates the index in place. When a path changes or an index is reused,
+the cache removes that group's claims and registers its new keys. A shared
+spelling goes to its exact path, then the last surviving alias in storage
+order. A shared leaf resolves only when one claimant remains. The cache
+keeps sets of claimants for contested keys only. The existing per-cache
+limit and errors still apply.
+
+Five alternating pairs on Linux x86_64 with Rust 1.86 measured ten fresh
+4,096-group caches per run, with 256 charged changes in each. Against full
+rebuilds, the median instruction reductions were 99.12% for replacement,
+99.11% for spelling changes and 99.10% when adding and removing a shared
+alias. CPU time fell from 3.22-3.24 s to 0.03 s. Median peak RSS remained
+within 0.1 MiB of 5 MiB for the incremental runs. A separate setup-only
+workload (2,000 caches of 600 groups) took 3.66% fewer instructions and
+5.05% less CPU time. These workloads exercise schema registration in
+isolation. They do not establish a whole-replay speedup.
+
+Earlier measurements compared a full rebuild on every insertion with
+direct registration of a new group.
 Rebuilding every group on every add cost a checkpoint of n groups n(n+1)/2
 registrations: 3.6-4.5 million per export where 14-17 thousand are needed.
 `export --checkpoints` on three 84-89 MB 13.05/13.06 replays, 7 alternating

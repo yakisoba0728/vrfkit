@@ -15,7 +15,6 @@
 
 use crate::cache::NetGuidCache;
 use crate::export::NetFieldExportGroup;
-use crate::hash::FxHashMap;
 use crate::path::{has_path_separator, with_joined};
 
 /// Longest `stem + suffix` built on the stack; the reference replay's longest
@@ -24,30 +23,6 @@ const JOIN_STACK_CAP: usize = 128;
 
 /// Bound the work even when a replay also declares an unusually long leaf.
 const MAX_INSTANCE_NAME_BYTES: usize = 4096;
-
-/// File a group path under its leaf (the text after its last `.`) in
-/// `by_leaf`, turning the leaf ambiguous if another group already claims it.
-pub(crate) fn register_leaf(
-    by_leaf: &mut FxHashMap<String, usize>,
-    path: &str,
-    idx: usize,
-) -> usize {
-    let leaf = match path.rfind('.') {
-        Some(dot_pos) => &path[dot_pos + 1..],
-        None => return 0, // not a qualified path
-    };
-    if leaf.is_empty() {
-        return 0;
-    }
-    if let Some(existing) = by_leaf.get_mut(leaf) {
-        if *existing != idx {
-            *existing = NetGuidCache::AMBIGUOUS_LEAF;
-        }
-    } else {
-        by_leaf.insert(leaf.to_owned(), idx);
-    }
-    leaf.len()
-}
 
 impl NetGuidCache {
     /// Resolve a bare class name to the one group whose path ends in `.{name}`,
