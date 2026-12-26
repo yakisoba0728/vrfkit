@@ -78,6 +78,7 @@ impl ExportSink<'_> {
             (&self.current_group_path, self.current_group_hash),
             kind,
             !self.release_1310_layouts(),
+            &mut self.stats.array_leaf_refusals,
         );
         drop(names);
         if route.is_some_and(MeasuredArrayRoute::requires_exact_members)
@@ -193,6 +194,7 @@ fn type_leaves(
     (group_path, group_hash): (&str, GroupHashState),
     kind: ArrayKind,
     legacy: bool,
+    refusals: &mut u64,
 ) -> Leaves {
     let mut resolved_cache: SmallVec<[(u32, Option<FieldType>); 16]> = SmallVec::new();
     flattened
@@ -214,7 +216,7 @@ fn type_leaves(
                     resolved
                 }
             };
-            leaf_for(kind, f, name, group, resolved, legacy)
+            leaf_for(kind, f, name, group, resolved, legacy, refusals)
         })
         .collect()
 }
@@ -227,6 +229,7 @@ fn leaf_for(
     group: Option<&NetFieldExportGroup>,
     resolved: Option<FieldType>,
     legacy: bool,
+    refusals: &mut u64,
 ) -> Option<Leaf> {
     let ArrayKind::Measured(route) = kind else {
         // An entry that says Raw or Skip is a decision, not a gap: only no
@@ -258,4 +261,5 @@ fn leaf_for(
         checksum,
         resolved,
     )
+    .record(refusals)
 }

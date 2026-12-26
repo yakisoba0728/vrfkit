@@ -106,7 +106,7 @@ SINK_ZERO = (
     "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
     "array_truncations", "array_errors", "array_unconsumed_nested_bits",
     "array_unconsumed_root_bits", "array_implicit_terminations",
-    "array_leaf_decode_errors", "truncated_rpcs",
+    "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
     # The brute force rests on one empirical constant (fc=34). Native
     # component errors include malformed envelopes and unrepresented bodies.
     "cnc_bruteforce_payloads_unwalked",
@@ -193,6 +193,7 @@ LINES = (
     ("Array residual: {} root bits / {} nested bits / {} implicit ends",
      "array_unconsumed_root_bits array_unconsumed_nested_bits array_implicit_terminations", "G"),
     ("Array leaf errs: {}", "array_leaf_decode_errors", "G"),
+    ("Array leaf refusals: {}", "array_leaf_refusals", "G"),
     ("Target locations: {} array children", "targeting_world_locations_decoded", "P"),
     # One count per measured array route: a route that stops typing shows here
     # while the others keep the array totals up.
@@ -297,6 +298,7 @@ LINES = (
      "cp_array_unconsumed_root_bits cp_array_unconsumed_nested_bits "
      "cp_array_implicit_terminations", "G"),
     ("Checkpoint leaf: {} typed decode errors", "cp_array_leaf_decode_errors", "G"),
+    ("Checkpoint leaf refusals: {}", "cp_array_leaf_refusals", "G"),
     ("Checkpoint targets: {} array children", "cp_targeting_world_locations_decoded", "P"),
     ("Checkpoint r" + ROUTE_CHILDREN[1:],
      " ".join("cp_" + key for key in ROUTES), "PG"),

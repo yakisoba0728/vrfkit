@@ -306,6 +306,11 @@ pub struct ExportStats {
     /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
+    /// Measured leaf handles refused by a name, checksum, width or overlay
+    /// guard. Count each failed rule selection, including on a strict route
+    /// that also counts the entire refused walk as a decode error.
+    pub array_leaf_refusals: u64,
+
     /// Typed world-location children emitted from the guarded map-click array.
     pub targeting_world_locations_decoded: u64,
 
@@ -384,7 +389,7 @@ export_counters! {
         movement_component_payload_bytes, movement_component_unused_bits,
         movement_component_input_headers, movement_component_discrepancy_headers,
         truncated_rpcs, rpc_param_walks, rpc_suffix_bits_dropped,
-        array_leaf_decode_errors, targeting_world_locations_decoded,
+        array_leaf_decode_errors, array_leaf_refusals, targeting_world_locations_decoded,
         route_children_player_information, route_children_tracked_rewards,
         route_children_selected_v2, route_children_kill_data, route_children_server_active_effects,
         route_children_requested_ignore_actors, route_children_active_blinds,

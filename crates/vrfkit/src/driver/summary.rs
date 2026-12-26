@@ -347,6 +347,11 @@ fn print_array_routes(out: &mut dyn Write, totals: &RunTotals) {
     );
     report_line!(
         out,
+        "  Array leaf refusals: {}",
+        totals.sink.array_leaf_refusals
+    );
+    report_line!(
+        out,
         "  Target locations: {} array children",
         totals.sink.targeting_world_locations_decoded
     );
@@ -667,6 +672,11 @@ fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
         out,
         "  Checkpoint leaf:  {} typed decode errors",
         cp.sink.array_leaf_decode_errors
+    );
+    report_line!(
+        out,
+        "  Checkpoint leaf refusals: {}",
+        cp.sink.array_leaf_refusals
     );
     report_line!(
         out,
@@ -1014,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn native_component_counters_reach_main_and_checkpoint_summaries() {
+    fn component_and_leaf_counters_reach_main_and_checkpoint_summaries() {
         // Given: zero controls, then different accumulated values in each pass.
         let mut totals = super::RunTotals::default();
         let mut cp = super::CheckpointStats::default();
@@ -1034,6 +1044,8 @@ mod tests {
                     component_discrepancy_headers: 1,
                     ..Default::default()
                 };
+                totals.sink.array_leaf_refusals = 7;
+                cp.sink.array_leaf_refusals = 14;
                 totals.sink.record_movement_decode(Ok(&result));
                 cp.sink.record_movement_decode(Ok(&result));
                 cp.sink.record_movement_decode(Ok(&result));
@@ -1069,7 +1081,13 @@ mod tests {
                 } else {
                     "component"
                 };
+                let leaf = if prefix.is_empty() {
+                    "Array leaf"
+                } else {
+                    "leaf"
+                };
                 for expected in [
+                    format!("{prefix}{leaf} refusals: {}", n * 7),
                     format!(
                         "{prefix}{movement} properties: {} skipped / {} skipped bits / {} fast-forward flags",
                         n * 3,

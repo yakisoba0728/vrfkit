@@ -1,4 +1,4 @@
-use super::rules::{LEAF_RULES, Leaf, NESTED_RULES, leaf_rule};
+use super::rules::{LEAF_RULES, Leaf, LeafDecision, NESTED_RULES, leaf_rule};
 use super::single_object::single_object_array_spec;
 use super::*;
 use crate::sink::test_fixtures::Rig;
@@ -97,6 +97,7 @@ fn typed(
         Some(checksum),
         resolved,
     )
+    .record(&mut 0)
 }
 
 fn one_leaf(handle: u32, payload: &[bool]) -> Vec<bool> {
@@ -1832,7 +1833,7 @@ fn nested_array_identity_and_overlay_disagreements_are_refused() {
             Some(3_666_994_016),
             Some(blocked),
         );
-        assert_eq!(member, None, "{blocked:?}");
+        assert_eq!(member, LeafDecision::Refused, "{blocked:?}");
     }
 }
 
@@ -1881,6 +1882,7 @@ fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
         Some(pack(&valid).as_slice())
     );
     assert_eq!(stats.array_leaf_decode_errors, 1);
+    assert_eq!(stats.array_leaf_refusals, 1);
 }
 
 /// Only on its measured group, parent, checksum and branch; anywhere else
@@ -2870,6 +2872,7 @@ fn property_routes_refuse_the_whole_array_for_one_unmeasured_leaf() {
         let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
         assert_eq!(records.fields.len(), 1, "{at}");
         assert_eq!(stats.array_leaf_decode_errors, 1, "{at}");
+        assert_eq!(stats.array_leaf_refusals, 1, "{at}");
         // A handle the rules do not list.
         let bits = elements(4, &[good.clone(), (1, 19, packed(700))]);
         let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
@@ -2884,6 +2887,7 @@ fn property_routes_refuse_the_whole_array_for_one_unmeasured_leaf() {
             let (records, stats) = export_array(identity, &[declared], &bits, Some(MEASURED_BUILD));
             assert_eq!(records.fields.len(), 1, "{at} {declared:?}");
             assert_eq!(stats.array_leaf_decode_errors, 1, "{at} {declared:?}");
+            assert_eq!(stats.array_leaf_refusals, 1, "{at} {declared:?}");
         }
     }
 }
@@ -2941,9 +2945,13 @@ fn new_routes_type_only_the_verified_leaf_windows() {
     };
     assert_eq!(
         effects(33, Some(FieldType::Float)),
-        Some(Leaf::Field(FieldType::Float))
+        LeafDecision::Typed(Leaf::Field(FieldType::Float))
     );
-    assert_eq!(effects(33, Some(FieldType::Double)), None);
+    assert_eq!(effects(33, Some(FieldType::Double)), LeafDecision::Refused);
+    assert_eq!(
+        effects(99, Some(FieldType::Float)),
+        LeafDecision::Unmeasured
+    );
 }
 
 #[test]
@@ -3041,6 +3049,174 @@ fn measured_effect_value_arrays_render_as_effect_json() {
 }
 
 #[test]
+fn measured_leaf_rules_are_unambiguous_even_with_wildcards() {
+    for rules in [LEAF_RULES, NESTED_RULES] {
+        for (i, rule) in rules.iter().enumerate() {
+            for other in &rules[..i] {
+                if (rule.0, rule.1) == (other.0, other.1) {
+                    assert!(rule.2.is_some() && other.2.is_some() && rule.2 != other.2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn refused_effect_leaves_stay_raw_and_count_separately_from_unmeasured_handles() {
+    let identity = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let members = [
+        (3, "Other", 1_129_645_208),     // name
+        (4, "SourceID", 0),              // checksum
+        (29, "249", 4_117_640_325),      // width
+        (32, "Socket", 1_606_293_411),   // valid width, bad payload
+        (33, "EffectID", 1_129_645_208), // overlay disagrees
+        (35, "Other", 0),                // no rule
+    ];
+    let fields = [
+        (3, vec![false; 64]),
+        (4, vec![true; 9]),
+        (29, vec![false; 191]),
+        (32, vec![false; 9]),
+        (33, vec![false; 32]),
+        (35, vec![false; 8]),
+    ];
+    let bits = one_element(&fields);
+    let run = |retain| {
+        let mut rig = array_rig(0, identity, &members);
+        let mut sink = rig.sink();
+        sink.retain_rows = retain;
+        sink.set_current_group_path(Arc::from(identity.0));
+        sink.enable_measured_array_routes(MEASURED_BUILD);
+        let raw = pack(&bits);
+        let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+        sink.on_field(0, bits.len() as u32, reader);
+        rig
+    };
+    let rows = run(true);
+    assert_eq!(rows.stats.counters(), run(false).stats.counters());
+    assert_eq!(rows.stats.route_children_server_active_effects, 6);
+    assert_eq!(rows.stats.array_leaf_refusals, 4);
+    assert_eq!(rows.stats.array_leaf_decode_errors, 1);
+    assert_eq!(rows.records.fields.len(), 7);
+    for ((_, raw), row) in fields.iter().zip(&rows.records.fields) {
+        assert_eq!(values(row), (None, None, None, None));
+        assert_eq!(row.raw_bits.as_deref(), Some(pack(raw).as_slice()));
+    }
+    assert_eq!(
+        rows.records.fields[6].raw_bits.as_deref(),
+        Some(pack(&bits).as_slice())
+    );
+}
+
+#[test]
+fn server_effect_rules_compare_each_name_to_its_own_checksum_and_width() {
+    let rule = |handle, name, checksum, width, overlay| {
+        leaf_rule(
+            LEAF_RULES,
+            MeasuredArrayRoute::ServerActiveEffects,
+            handle,
+            width,
+            Some(name),
+            Some(checksum),
+            Some(overlay),
+        )
+    };
+    for handle in [3, 4] {
+        for (name, checksum, width, overlay) in [
+            ("EffectID", 1_889_256_837, 64, FieldType::Int64),
+            ("SourceID", 1_129_645_208, 9, FieldType::FName),
+            ("EffectID", 1_129_645_208, 9, FieldType::Int64),
+            ("SourceID", 1_889_256_837, 64, FieldType::FName),
+            ("EffectID", 1_129_645_208, 64, FieldType::FName),
+            ("SourceID", 1_889_256_837, 9, FieldType::Int64),
+        ] {
+            assert_eq!(
+                rule(handle, name, checksum, width, overlay),
+                LeafDecision::Refused
+            );
+        }
+    }
+    assert_eq!(
+        rule(3, "SourceID", 1_889_256_837, 297, FieldType::FName),
+        LeafDecision::Refused
+    );
+    assert_eq!(
+        rule(32, "Socket", 1_606_293_411, 169, FieldType::FName),
+        LeafDecision::Refused
+    );
+}
+
+#[test]
+fn server_effects_follow_names_across_swapped_handles_and_preserve_payloads() {
+    let identity = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let named = |text: &str| {
+        let mut bits = vec![false];
+        bits.extend(unpack(&(text.len() as i32 + 1).to_le_bytes()));
+        bits.extend(unpack(text.as_bytes()));
+        bits.extend(unpack(&[0; 5]));
+        bits
+    };
+    let indexed = || {
+        let mut bits = vec![true];
+        bits.int_packed(0);
+        bits
+    };
+    for (id, source, source_bits, source_name) in [
+        (
+            3,
+            4,
+            named("DedicatedServerWorldSourceID"),
+            "DedicatedServerWorldSourceID",
+        ),
+        (3, 4, indexed(), "0"),
+        (4, 3, indexed(), "0"),
+    ] {
+        for socket in ["0", "abcd", "abcdefghijk", "abcdefghijklmnop"] {
+            let members = [
+                (id, "EffectID", 1_129_645_208),
+                (source, "SourceID", 1_889_256_837),
+                (29, "249", 4_117_640_325),
+                (32, "Socket", 1_606_293_411),
+            ];
+            let mut fields = [
+                (id, unpack(&i64::MIN.to_le_bytes())),
+                (source, source_bits.clone()),
+                (29, vector_bits([1.25, -0.0, 2.0])),
+                (
+                    32,
+                    if socket == "0" {
+                        indexed()
+                    } else {
+                        named(socket)
+                    },
+                ),
+            ];
+            fields.sort_by_key(|f| f.0);
+            let bits = one_element(&fields);
+            let (records, stats) = export_array(identity, &members, &bits, Some(MEASURED_BUILD));
+            assert_eq!(records.fields.len(), 5);
+            for ((handle, raw), row) in fields.iter().zip(&records.fields) {
+                let want = match *handle {
+                    29 => (None, None, None, Some("(1.25,-0,2)")),
+                    32 => (None, None, None, Some(socket)),
+                    h if h == source => (None, None, None, Some(source_name)),
+                    _ => (Some(i64::MIN), None, None, None),
+                };
+                assert_eq!(values(row), want, "handle {handle}");
+                assert_eq!(row.raw_bits.as_deref(), Some(pack(raw).as_slice()));
+            }
+            assert_eq!(
+                records.fields[4].raw_bits.as_deref(),
+                Some(pack(&bits).as_slice())
+            );
+            assert_eq!(stats.route_children_server_active_effects, 4);
+            assert_eq!(stats.array_leaf_refusals, 0);
+            assert_eq!(stats.array_leaf_decode_errors, 0);
+        }
+    }
+}
+
+#[test]
 fn measured_effect_vectors_are_typed_without_a_top_level_overlay() {
     let payload: Vec<bool> = [1.25f64, -0.0, -2.5]
         .iter()
@@ -3061,7 +3237,7 @@ fn measured_effect_vectors_are_typed_without_a_top_level_overlay() {
     let member = Some("DifferentMember");
     assert_eq!(
         leaf_rule(LEAF_RULES, effects, 30, 192, member, None, None),
-        None
+        LeafDecision::Refused
     );
 }
 

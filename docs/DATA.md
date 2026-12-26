@@ -1285,6 +1285,9 @@ their own tables
 | `KillData` | `bDidKillTriggerFinisher` | `value_bool` | One bit; `false` is decoded, not absent |
 | `KillData` | `DamageRegion` | `value_i64` | Unsigned byte, observed 0, 1, 2, 5; labels unverified |
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
+| `ServerActiveEffects` | `EffectID` | `value_i64` | Signed 64-bit effect ID, handle 3 or 4 depending on the declaration |
+| `ServerActiveEffects` | `SourceID`, `Socket` | `value_str` | FName spelling or decimal hardcoded name index. Source and effect IDs trade handles. |
+| `ServerActiveEffects` | `249` | `value_str` | Three doubles on the wire, rendered as a tuple. No rotation conversion. |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
 | `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; admitted builds [above](#whats-new-in-this-branch)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires both declarations: parent/member handles 45/46 (12.04+) or 47/48 (11.06-12.03), name `FocusProjectiles`, checksums 957945936 and 831657485; a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. One trailing zero byte on an empty delta is spared and counted. References are not resolved to paths and imply no gameplay credit. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
@@ -1297,10 +1300,13 @@ The three 0.9.0 property arrays are tabled under
 A reference of 0 is a null reference; a null `value_i64` means nothing was
 decoded. Checkpoint rows also join on `checkpoint_index`. A malformed array
 keeps its raw parent. Framing and preflight failures increment the array error
-counter (`array.errors`). A rejected leaf or a duplicate in an otherwise clean
-structured walk increments the leaf decode error counter
-(`array_leaf_decode_errors`). A repeated index in a single-object preflight
-counts as an array error. `TransitionContext`
+counter (`array.errors`). A measured handle that fails the declared name,
+checksum, width or overlay guard increments `array_leaf_refusals`. An
+unmeasured handle can remain raw without a refusal. If the route requires
+every member to match, the whole refused walk also increments
+`array_leaf_decode_errors`. This latter counter includes corrupt typed payloads
+and duplicates in an otherwise clean structured walk. A repeated index in a
+single-object preflight counts as an array error. `TransitionContext`
 (`EquippableStateMachineComponent`) is a packed NetGUID in `value_i64` too, and
 all its checkpoint observations are 0.
 

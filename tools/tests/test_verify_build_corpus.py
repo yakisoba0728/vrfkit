@@ -445,9 +445,13 @@ class AuditExecutionTests(TempDirTestCase):
 
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2
+        self.data["quality"]["sink"]["array_leaf_refusals"] = 4
+        self.data["quality"]["checkpoints"]["sink"]["array_leaf_refusals"] = 3
         self.data["quality"]["checkpoints"]["sink"]["array_leaf_decode_errors"] = 1
         result, _ = self.run_audit()
         self.assertIn("main_array_errors=2", result["failures"])
+        self.assertIn("main_array_leaf_refusals=4", result["failures"])
+        self.assertIn("checkpoint_array_leaf_refusals=3", result["failures"])
         self.assertIn("checkpoint_array_leaf_decode_errors=1", result["failures"])
 
     def test_a_sink_tally_mismatch_fails_the_replay(self):

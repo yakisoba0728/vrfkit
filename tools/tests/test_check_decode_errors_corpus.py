@@ -42,6 +42,7 @@ Movement properties: 0 skipped / 0 skipped bits / 9 fast-forward flags
 Array decode:      25052 elements / 96076 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
+Array leaf refusals: 0
 Route children:    41 player info / 12 rewards / 30 selected / 55 kills / 380 active effects / 21 ignore actors / 9 blinds / 144 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
 Truncated RPCs:    0
 RPC param walks:   338107
@@ -94,6 +95,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
   Checkpoint array: 44652 elements / 364594 fields / 0 truncations / 0 root bits / 0 nested bits / 0 implicit ends
   Checkpoint leaf:  0 typed decode errors
+  Checkpoint leaf refusals: 0
   Checkpoint route children: 40 player info / 10 rewards / 30 selected / 0 kills / 99 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 7 empty variants
@@ -416,6 +418,7 @@ Movement properties: 0 skipped / 0 skipped bits / 9 fast-forward flags
 Array decode:      10 elements / 40 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
+Array leaf refusals: 0
 Route children:    1 player info / 1 rewards / 1 selected / 1 kills / 1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
 Truncated RPCs:    0
 RPC param walks:   20
@@ -454,6 +457,7 @@ CHECKPOINTS = """
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
   Checkpoint array: 30 elements / 90 fields / 0 truncations / 0 root bits / 0 nested bits / 0 implicit ends
   Checkpoint leaf:  0 typed decode errors
+  Checkpoint leaf refusals: 0
   Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 0 empty variants
@@ -559,7 +563,7 @@ class MainWiringTests(TempDirTestCase):
             "Decode errors: 0", "Movement rows: 100", "Movement errors: 0",
             "Array decode: 10 elements / 40 fields / 0 errors / 0 truncations",
             "Array residual: 0 root bits / 0 nested bits / 0 implicit ends",
-            "Array leaf errs: 0", "Truncated RPCs: 0", "RPC param walks: 20",
+            "Array leaf errs: 0", "Array leaf refusals: 0", "Truncated RPCs: 0", "RPC param walks: 20",
             "Route children: 1 player info / 1 rewards / 1 selected / 1 kills / "
             "1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets",
             "CNC brute force: 4 attempted / 0 unwalked",
@@ -571,7 +575,7 @@ class MainWiringTests(TempDirTestCase):
             "4 conflicts / 1 effect blobs",
             "Checkpoint array: 30 elements / 90 fields / 0 truncations / "
             "0 root bits / 0 nested bits / 0 implicit ends",
-            "Checkpoint leaf: 0 typed decode errors",
+            "Checkpoint leaf: 0 typed decode errors", "Checkpoint leaf refusals: 0",
             "Checkpoint CNC brute force: 0 attempted / 0 unwalked",
             "Checkpoint movement properties: 0 skipped / 0 skipped bits / 0 fast-forward flags",
             "Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty",
@@ -591,7 +595,7 @@ class MainWiringTests(TempDirTestCase):
                     r"Checkpoint CNC brute force unwalked \(.+\)$")
         ok = [line for line in output.splitlines() if line.startswith("OK:")]
         self.assertEqual(len(ok), 1, output)
-        self.assertIn("0 on all 33 failure counters: 32 backed by work that moved (Decoded OK "
+        self.assertIn("0 on all 34 failure counters: 33 backed by work that moved (Decoded OK "
                       "90, Struct blobs decoded 5, Array decode elements 10, Array decode fields "
                       "40, Movement rows 100, RPC param walks 20, Content blocks 50, RPCs 30, "
                       "Actor opens 6, Bunches 70, Partial bunches accepted fragments 8), 1 with "
@@ -604,7 +608,7 @@ class MainWiringTests(TempDirTestCase):
                      "Checkpoint suffix:0 RPC bits"):
             with self.subTest(line=line):
                 self.assertRegex(output, rf"(?m)^  {re.escape(line)}$")
-        self.assertIn("27 backed by work that moved (Checkpoint Overlay decoded 500, "
+        self.assertIn("0 on all 35 failure counters: 28 backed by work that moved (Checkpoint Overlay decoded 500, "
                       "Checkpoint blobs decoded 8, Checkpoint array elements 30, Checkpoint "
                       "array fields 90, Checkpoint net blocks 22,247, Checkpoint net RPCs 170, "
                       "Checkpoint life opens 3,014, Checkpoint net bunches 3,691, Checkpoint partial "

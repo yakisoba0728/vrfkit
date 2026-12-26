@@ -1,4 +1,4 @@
-//! Which wire type a flattened leaf has, per route and handle.
+//! Which wire type a flattened leaf has, per route, handle and declared name.
 
 use smallvec::SmallVec;
 use vrf_decode::{EffectArrayKind, FieldType};
@@ -15,6 +15,28 @@ pub(super) enum Leaf {
     Effect(EffectArrayKind),
     /// A raw container whose own array is typed by [`NESTED_RULES`].
     Nested,
+}
+
+/// An unmeasured handle is expected to stay raw. A known handle that fails
+/// any guard is reportable even on routes that keep emitting raw children.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LeafDecision {
+    Typed(Leaf),
+    Unmeasured,
+    Refused,
+}
+
+impl LeafDecision {
+    pub(super) fn record(self, refusals: &mut u64) -> Option<Leaf> {
+        match self {
+            Self::Typed(leaf) => Some(leaf),
+            Self::Unmeasured => None,
+            Self::Refused => {
+                *refusals += 1;
+                None
+            }
+        }
+    }
 }
 
 /// What the overlay may say about a leaf a rule types.
@@ -83,6 +105,12 @@ pub(super) const LEAF_RULES: &[LeafRule] = {
         (KillData, 13, Some("RoundTimestamp"), Some(2_328_473_242), Field(Float), NoneOrSame, &[]),
         (KillData, 14, Some("RoundNumber"), Some(843_024_485), Field(Int32), NoneOrSame, &[]),
         (KillData, 15, Some("bDidKillTriggerFinisher"), Some(2_795_684_046), Field(Bool), NoneOrSame, &[]),
+        // The identifiers trade handles. SourceID at 3 was only an index;
+        // at 4 it can also be the unnumbered DedicatedServerWorldSourceID.
+        (ServerActiveEffects, 3, Some("EffectID"), Some(1_129_645_208), Field(Int64), SameType, &[64]),
+        (ServerActiveEffects, 3, Some("SourceID"), Some(1_889_256_837), Field(FName), SameType, &[9]),
+        (ServerActiveEffects, 4, Some("EffectID"), Some(1_129_645_208), Field(Int64), SameType, &[64]),
+        (ServerActiveEffects, 4, Some("SourceID"), Some(1_889_256_837), Field(FName), SameType, &[9, 297]),
         (ServerActiveEffects, 5, None, None, Field(Bool), SameType, &[]),
         (ServerActiveEffects, 6, None, None, Field(Bool), SameType, &[]),
         (ServerActiveEffects, 7, None, None, Field(ObjectNetGuid), SameType, &[]),
@@ -90,8 +118,10 @@ pub(super) const LEAF_RULES: &[LeafRule] = {
         (ServerActiveEffects, 9, Some("FloatValues"), Some(3_597_032_544), Effect(Floats), NoEntry, &[]),
         (ServerActiveEffects, 17, Some("ObjectValues"), Some(865_691_585), Effect(Objects), NoEntry, &[]),
         // No top-level overlay; the exact 192-bit windows decode on every measured build.
+        (ServerActiveEffects, 29, Some("249"), Some(4_117_640_325), Field(VectorDouble), NoneOrSame, &[192]),
         (ServerActiveEffects, 30, Some("Translation"), None, Field(VectorDouble), NoneOrSame, &[]),
         (ServerActiveEffects, 31, Some("Scale3D"), None, Field(VectorDouble), NoneOrSame, &[]),
+        (ServerActiveEffects, 32, Some("Socket"), Some(1_606_293_411), Field(FName), SameType, &[9, 105, 161, 201]),
         (ServerActiveEffects, 33, None, None, Field(Float), SameType, &[]),
         (ServerActiveEffects, 34, None, None, Field(EnumByte), SameType, &[]),
         (RequestedIgnoreActors, 5, Some("RequestedIgnoreActors"), Some(3_344_674_359), Field(ObjectNetGuid), NoneOrSame, &[]),
@@ -131,7 +161,8 @@ pub(super) const NESTED_RULES: &[LeafRule] = {
     ]
 };
 
-/// The rule in `rules` for `route`'s `handle`, if the leaf meets every column.
+/// A handle can move between declarations. Match its name too, and then
+/// check the checksum, width and overlay of that particular declaration.
 pub(super) fn leaf_rule(
     rules: &[LeafRule],
     route: MeasuredArrayRoute,
@@ -140,25 +171,34 @@ pub(super) fn leaf_rule(
     name: Option<&str>,
     checksum: Option<u32>,
     resolved: Option<FieldType>,
-) -> Option<Leaf> {
-    let &(_, _, want_name, want_checksum, leaf, overlay, widths) = rules
-        .iter()
-        .find(|rule| rule.0 == route && rule.1 == handle)?;
-    let wanted = match leaf {
-        Leaf::Field(field_type) => Some(field_type),
-        _ => None,
-    };
-    let overlay_agrees = match overlay {
-        Overlay::NoEntry => resolved.is_none(),
-        Overlay::NoneOrSame => resolved.is_none() || resolved == wanted,
-        Overlay::SameType => resolved.is_some() && resolved == wanted,
-        Overlay::RawEntry => resolved == Some(FieldType::Raw),
-    };
-    (overlay_agrees
-        && want_name.is_none_or(|want| name == Some(want))
-        && want_checksum.is_none_or(|want| checksum == Some(want))
-        && (widths.is_empty() || widths.contains(&width)))
-    .then_some(leaf)
+) -> LeafDecision {
+    let mut decision = LeafDecision::Unmeasured;
+    for &(r, h, want_name, want_checksum, leaf, overlay, widths) in rules {
+        if r != route || h != handle {
+            continue;
+        }
+        decision = LeafDecision::Refused;
+        if want_name.is_some_and(|want| name != Some(want)) {
+            continue;
+        }
+        let wanted = match leaf {
+            Leaf::Field(field_type) => Some(field_type),
+            _ => None,
+        };
+        let overlay_agrees = match overlay {
+            Overlay::NoEntry => resolved.is_none(),
+            Overlay::NoneOrSame => resolved.is_none() || resolved == wanted,
+            Overlay::SameType => resolved.is_some() && resolved == wanted,
+            Overlay::RawEntry => resolved == Some(FieldType::Raw),
+        };
+        if overlay_agrees
+            && want_checksum.is_none_or(|want| checksum == Some(want))
+            && (widths.is_empty() || widths.contains(&width))
+        {
+            return LeafDecision::Typed(leaf);
+        }
+    }
+    decision
 }
 
 /// The handles `rules` types for `route`: all a strict preflight admits.

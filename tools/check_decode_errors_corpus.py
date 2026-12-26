@@ -51,7 +51,7 @@ from validate_corpus import add_corpus_args, select_replays
 FAILURES = (
     "overlay_decode_errors", "struct_blobs_failed", "movement_rpc_errors", "array_errors",
     "array_truncations", "array_unconsumed_root_bits", "array_unconsumed_nested_bits",
-    "array_implicit_terminations", "array_leaf_decode_errors", "truncated_rpcs",
+    "array_implicit_terminations", "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
     "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
     "movement_skipped_properties", "movement_skipped_property_bits",
 )
@@ -77,7 +77,7 @@ MUST_MOVE = (
     ("struct_blobs_decoded", ("struct_blobs_failed",)),
     ("array_elements_decoded", ("array_errors", "array_truncations", "array_unconsumed_root_bits",
                                 "array_unconsumed_nested_bits", "array_implicit_terminations")),
-    ("array_fields_emitted", ("array_leaf_decode_errors",)),
+    ("array_fields_emitted", ("array_leaf_decode_errors", "array_leaf_refusals")),
     ("movement_rows", ("movement_rpc_errors", "movement_component_errors",
                        "movement_skipped_properties", "movement_skipped_property_bits")),
     ("rpc_param_walks", ("truncated_rpcs",)),

@@ -80,7 +80,8 @@ pub(super) fn decode_nested<'a>(
             name,
             checksum,
             resolved,
-        );
+        )
+        .record(&mut stats.array_leaf_refusals);
         let Some(Leaf::Field(field_type)) = rule else {
             *failures += 1;
             return None;
