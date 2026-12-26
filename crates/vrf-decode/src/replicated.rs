@@ -1,4 +1,4 @@
-//! Complete measured inventory, voice and force-module array windows.
+//! Complete measured inventory, reward, voice and force-module array windows.
 //!
 //! The caller verifies the enclosing property or RPC, branch and live
 //! declarations before decoding. Handles here are zero-based. A refusal
@@ -7,6 +7,9 @@
 
 use crate::wire;
 use vrf_bitio::{BitError, BitReader};
+
+mod rewards;
+pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +20,8 @@ mod tests;
 pub enum Error {
     #[error(transparent)]
     Bits(#[from] BitError),
+    #[error(transparent)]
+    Text(#[from] crate::FTextTreeError),
     #[error("unmeasured array layout or parent handle")]
     Scope,
     #[error("unexpected array count, index, member, width or terminator")]
@@ -182,27 +187,43 @@ pub struct MultiContents {
     pub writes: Vec<(u8, u32)>,
 }
 
-/// Read the capacity as well as the sparse writes. An append can write only
-/// the last item, and a replacement can leave the end of the list unchanged.
-pub fn multi_contents(raw: &[u8], bits: u32) -> Result<MultiContents> {
+/// Ordered array deltas. Each occupied slot advances the one-based index,
+/// bounding work and memory even if nothing follows the capacity. As in
+/// `small_array`, each callback consumes its own element terminator.
+fn sparse<T>(
+    raw: &[u8],
+    bits: u32,
+    max: u8,
+    mut row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
+) -> Result<(u8, Vec<T>)> {
     let mut r = wire::window(raw, bits, Error::Window)?;
     let capacity = packed(&mut r)?;
-    if capacity > 4 {
+    if capacity > u32::from(max) {
         return Err(Error::Layout);
     }
     let mut writes = Vec::new();
+    let mut next = 0;
     while let Some(index) = packed(&mut r)?.checked_sub(1) {
-        if index >= capacity || writes.len() >= capacity as usize {
+        if index < next || index >= capacity {
             return Err(Error::Layout);
         }
-        let guid = reference(&mut r, 2)?;
-        expect(&mut r, 0)?;
-        writes.push((index as u8, guid));
+        next = index + 1;
+        writes.push(row(&mut r, index as u8)?);
     }
     if !r.at_end() {
         return Err(Error::Window);
     }
-    let capacity = capacity as u8;
+    Ok((capacity as u8, writes))
+}
+
+/// Read the capacity as well as the sparse writes. An append can write only
+/// the last item, and a replacement can leave the end of the list unchanged.
+pub fn multi_contents(raw: &[u8], bits: u32) -> Result<MultiContents> {
+    let (capacity, writes) = sparse(raw, bits, 4, |r, index| {
+        let guid = reference(r, 2)?;
+        expect(r, 0)?;
+        Ok((index, guid))
+    })?;
     let full = writes.len() == capacity as usize;
     let prefix = matches!((capacity, writes.len()), (2 | 3, 1) | (3, 2));
     let append = matches!(writes.as_slice(), [(index, _)] if *index + 1 == capacity);

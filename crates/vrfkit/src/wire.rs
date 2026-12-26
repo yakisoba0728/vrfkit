@@ -18,9 +18,10 @@ use crate::FieldRecord;
 use declarations::{Plan, asset, parameter, property};
 
 pub use vrf_decode::replicated::{
-    AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, SlotModifier,
-    SlotModifiers, VoiceSwitch,
+    AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, RewardWrite,
+    SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
 };
+pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
 
 /// An observed wire identity. Each variant has a separate zero-inclusive
 /// counter even when multiple variants use the same value type.
@@ -40,11 +41,12 @@ pub enum Route {
     Charm,
     CharmLevel,
     Chroma,
+    TrackedRewards,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -58,6 +60,7 @@ impl Route {
         Self::Charm,
         Self::CharmLevel,
         Self::Chroma,
+        Self::TrackedRewards,
     ];
 }
 
@@ -78,6 +81,8 @@ pub enum Value {
     /// Four adjacent, same-block words. [`Observation::route`] identifies
     /// the asset property to which the words belong.
     Asset(AssetId),
+    /// A sparse delta. Each Rewards word retains its four original bytes.
+    TrackedRewards(TrackedRewards),
 }
 
 impl Value {
@@ -91,6 +96,10 @@ impl Value {
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
+            Self::TrackedRewards(delta) => {
+                let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();
+                return (delta.writes.len() as u64, leaves);
+            }
         };
         (elements as u64, (elements * width) as u64)
     }

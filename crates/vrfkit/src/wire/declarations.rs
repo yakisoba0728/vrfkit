@@ -35,6 +35,23 @@ const CLEANED: &[Signature] = &[
     ("HandleNumber", 1457545067),
     ("ModuleType", 2697682273),
 ];
+pub(super) const REWARDS: &[Signature] = &[
+    ("TrackedRewards", 976048801),
+    ("Rewards", 580216021),
+    ("Rewards", 2586379184),
+    ("Rewards", 2291969118),
+    ("Rewards", 807455547),
+    ("Rewards", 2918708098),
+    ("Rewards", 357274855),
+    ("Rewards", 134101769),
+    ("Rewards", 3208797292),
+    ("Rewards", 3877719098),
+    ("RewardName", 1337472711),
+    ("LocalizedRewardName", 483770233),
+    ("InstancesOfReward", 2922243316),
+    ("RewardGrantStrategy", 3589631714),
+    ("Source", 1118571008),
+];
 const ALLIES: &[Signature] = &[("SpecificAllies", 2068114329), ("SpecificAllies", 32891797)];
 const SWITCH: &[Signature] = &[
     ("Group_4_2284C73E48C4CFE92376BB9EBCB23D16", 4015796765),
@@ -44,6 +61,7 @@ const SWITCH: &[Signature] = &[
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     modifiers: ModifierLayout,
+    rewards: u32,
     skin: u32,
     characters: bool,
     contents: bool,
@@ -60,6 +78,11 @@ impl Plan {
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
             modifiers,
+            rewards: match version {
+                "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
+                | "12.02" | "12.03" => 21,
+                _ => 18,
+            },
             skin: match version {
                 "11.09" | "11.10" | "11.11" => 32,
                 "11.06" | "11.07" | "11.08" | "12.00" | "12.01" | "12.02" | "12.03" | "12.04"
@@ -88,6 +111,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
     match row.field_name.as_deref()? {
         "SlotModifiers" => Some(Route::SlotModifiers),
         "MultiContents" => Some(Route::MultiContents),
+        "TrackedRewards" => Some(Route::TrackedRewards),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -148,6 +172,16 @@ impl Plan {
         };
         let (raw, bits) = payload(row)?;
         match route {
+            Route::TrackedRewards => {
+                require(
+                    path == "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+                        && check(self.rewards, REWARDS[0])
+                        && declares(group, h + 1, &REWARDS[1..]),
+                )?;
+                Ok(Value::TrackedRewards(decode::tracked_rewards(
+                    raw, bits, h,
+                )?))
+            }
             Route::SlotModifiers => {
                 let children: &[Signature] = match self.modifiers {
                     ModifierLayout::Components => &[("SlotModifiers", 92768346)],

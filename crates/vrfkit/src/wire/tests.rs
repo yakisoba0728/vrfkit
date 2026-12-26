@@ -289,3 +289,72 @@ fn parameter_handles_are_checked_separately_from_the_function_slot() {
         2
     );
 }
+
+#[test]
+fn reward_parent_and_all_static_indices_move_together() {
+    let path = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
+    let members = declarations::REWARDS;
+    for (version, parent) in [
+        ("11.06", 21),
+        ("12.03", 21),
+        ("12.04", 18),
+        ("china-13.11", 18),
+    ] {
+        let branch = format!("++Ares-Core+release-{version}");
+        let mut cache = NetGuidCache::new();
+        declare(&mut cache, 1, path, parent, members);
+        let write = BitWriter::new()
+            .int_packed(3)
+            .int_packed(2)
+            .int_packed(parent + 3)
+            .int_packed(32)
+            .u32(0x8000_0001)
+            .int_packed(parent + 13)
+            .int_packed(32)
+            .i32(4)
+            .int_packed(0)
+            .int_packed(0)
+            .finish()
+            .0;
+        let reward = |raw: &[u8]| field(path, parent, "TrackedRewards", 976048801, raw);
+        let mut capture = Capture::new(&branch);
+        capture.block(
+            &cache,
+            &[reward(&[2, 0, 0]), reward(&write), reward(&[0, 0])],
+        );
+        let c = capture.counts.get(Route::TrackedRewards);
+        assert_eq!((c.decoded, c.elements, c.leaves), (3, 1, 2));
+        assert_eq!(c.consumed_bits, 40 + 8 * write.len() as u64);
+        let Ok(Value::TrackedRewards(delta)) = &capture.rows[1].value else {
+            panic!()
+        };
+        assert_eq!((delta.capacity, delta.writes[0].index), (3, 1));
+        assert_eq!(delta.writes[0].words[1], Some([1, 0, 0, 128]));
+        assert_eq!(delta.writes[0].instances, Some(4));
+
+        let other = if parent == 21 {
+            BUILD
+        } else {
+            "++Ares-Core+release-11.06"
+        };
+        let mut wrong = Capture::new(other);
+        wrong.block(&cache, &[reward(&write)]);
+        assert_eq!(wrong.rows[0].value, Err(Error::Declaration));
+        for i in 0..members.len() {
+            let mut altered = members.to_vec();
+            altered[i].1 ^= 1;
+            let mut bad = NetGuidCache::new();
+            declare(&mut bad, 1, path, parent, &altered);
+            capture.clear_packet();
+            capture.block(&bad, &[reward(&[0, 0]), reward(&write)]);
+            assert!(
+                capture
+                    .rows
+                    .iter()
+                    .all(|o| o.value == Err(Error::Declaration))
+            );
+        }
+        let c = capture.counts.get(Route::TrackedRewards);
+        assert_eq!((c.observed, c.decoded, c.declaration_refusals), (33, 3, 30));
+    }
+}

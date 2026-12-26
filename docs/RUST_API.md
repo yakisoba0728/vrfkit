@@ -392,6 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `SpecificAllies` | Two actor references in a team voice request. Playback is unknown. |
 | `PredictedForceModules` | An explicitly empty array or one module with source, module, character, duration, replicated timestamp, respawn number and context actor. |
 | `ForceCleanup` | Unique handle numbers and three-bit module codes in wire order. |
+| `TrackedRewards` | New capacity and sparse writes to the nine reward words, name, localized text history, instances, grant strategy and source. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -406,6 +407,20 @@ Successful `consumed_bits` counts the full windows including framing,
 `elements` counts explicit writes, and `leaves` counts their members.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
+
+For `TrackedRewards`, resize the list first and apply each write at its
+zero-based index. An omitted member retains its prior value, which may be
+unknown. A capacity of zero clears the list. The measured one-slot update
+with no writes has `trailing_zero == true`. The reader requires the parent
+at handle 21 through 12.03 or 18 from 12.04 and checks all fourteen member
+declarations, including those with no writes. It reads the original parent
+window even on builds without exported child rows.
+
+Each `RewardWrite::words` entry is `Option<[u8; 4]>`. For example,
+`write.words[1].map(u32::from_le_bytes)` preserves the transmitted bit
+pattern and distinguishes a missing entry from a written zero. The samples
+do not establish signedness or an engine type. The localized name is a
+complete `FTextTree`, with ordered format arguments and string-table keys.
 
 For a lower-level caller, `vrf_decode::replicated` exposes the standalone
 window decoders. That caller must check the branch, group, parent and

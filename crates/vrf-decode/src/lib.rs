@@ -37,7 +37,7 @@
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
 //! | `reset_pose` | Opt-in reader for character reset transforms |
-//! | `replicated` | Strict inventory, asset, voice and force-module array decoders |
+//! | `replicated` | Strict inventory, reward, asset, voice and force-module array decoders |
 //! | `temporary_death` | Opt-in reader for temporary-death section changes |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!

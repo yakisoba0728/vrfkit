@@ -309,3 +309,172 @@ fn cleaned_handles_are_unsigned_unique_and_three_bit_codes_do_not_align() {
         assert!(force_cleanup(&raw, width).is_err());
     }
 }
+
+fn reward_text(w: &mut BitWriter) -> &mut BitWriter {
+    w.u32(0)
+        .u8(11)
+        .bit(false)
+        .fstring("Table")
+        .i32(0)
+        .fstring("Key")
+}
+
+#[test]
+fn reward_updates_preserve_each_word_and_all_declared_members() {
+    let words = [0, u32::MAX, 1 << 31, 20, 40, 60, 80, 100, 120];
+    for parent in [18, 21] {
+        let mut row = BitWriter::new();
+        for (i, word) in words.into_iter().enumerate() {
+            field(&mut row, parent + i as u32 + 1, BitWriter::new().u32(word));
+        }
+        field(
+            &mut row,
+            parent + 10,
+            BitWriter::new().bit(false).fstring("Example").i32(0),
+        );
+        field(&mut row, parent + 11, reward_text(&mut BitWriter::new()));
+        field(&mut row, parent + 12, BitWriter::new().i32(6));
+        field(&mut row, parent + 13, BitWriter::new().bits(0, 2));
+        field(&mut row, parent + 14, BitWriter::new().bits(3, 3));
+        let w = array(7, [(6, row)]);
+        let decoded = exact(&w, |r, bits| tracked_rewards(r, bits, parent));
+        assert_eq!(decoded.capacity, 7);
+        assert!(!decoded.trailing_zero);
+        assert_eq!(decoded.writes.len(), 1);
+        let update = &decoded.writes[0];
+        assert_eq!(update.index, 6);
+        assert_eq!(update.words, words.map(|word| Some(word.to_le_bytes())));
+        assert_eq!(update.name.as_deref(), Some("Example"));
+        assert_eq!(
+            update.localized_name,
+            Some(crate::FTextTree::StringTable {
+                flags: 0,
+                table: crate::FTextName {
+                    name: "Table".into(),
+                    number: 0
+                },
+                key: "Key".into(),
+            })
+        );
+        assert_eq!(update.instances, Some(6));
+        assert_eq!(update.grant_strategy, Some(0));
+        assert_eq!(update.source, Some(3));
+        assert_eq!(update.leaf_count(), 14);
+        assert!(tracked_rewards(&w.finish().0, w.bit_len(), 39 - parent).is_err());
+    }
+}
+
+#[test]
+fn sparse_rewards_distinguish_zero_absence_truncation_and_no_writes() {
+    let decode = |r: &[u8], n| tracked_rewards(r, n, 18);
+    let clear = exact(&array(0, []), decode);
+    assert_eq!(
+        clear,
+        TrackedRewards {
+            capacity: 0,
+            writes: vec![],
+            trailing_zero: false
+        }
+    );
+    let mut blank = array(1, []);
+    blank.u8(0);
+    let delta = exact(&blank, decode);
+    assert_eq!(
+        delta,
+        TrackedRewards {
+            capacity: 1,
+            writes: vec![],
+            trailing_zero: true
+        }
+    );
+    let mut first = BitWriter::new();
+    field(&mut first, 20, BitWriter::new().u32(0));
+    field(&mut first, 30, BitWriter::new().i32(1));
+    let mut second = BitWriter::new();
+    field(&mut second, 23, BitWriter::new().u32(0));
+    let delta = exact(&array(3, [(0, first), (2, second)]), decode);
+    let mut a = RewardWrite {
+        instances: Some(1),
+        ..RewardWrite::default()
+    };
+    a.words[1] = Some([0; 4]);
+    let mut b = RewardWrite {
+        index: 2,
+        ..RewardWrite::default()
+    };
+    b.words[4] = Some([0; 4]);
+    assert_eq!(delta.writes, [a, b]);
+    assert_eq!(
+        delta
+            .writes
+            .iter()
+            .map(RewardWrite::leaf_count)
+            .sum::<usize>(),
+        3
+    );
+    for raw in [&[0, 0, 0][..], &[2, 0, 1], &[4, 0, 0], &[2, 0], &[1, 0, 0]] {
+        assert!(decode(raw, raw.len() as u32 * 8).is_err());
+    }
+    assert_eq!(tracked_rewards(&[2, 0, 0], 24, 19), Err(Error::Scope));
+}
+
+#[test]
+fn tracked_rewards_refuse_out_of_order_or_unknown_slots_and_members() {
+    let row = |handles: &[u32]| {
+        let mut w = BitWriter::new();
+        for &h in handles {
+            field(&mut w, h, BitWriter::new().u32(1));
+        }
+        w
+    };
+    let a = || row(&[23, 24]);
+    for w in [
+        array(2, [(1, a()), (0, a())]),
+        array(2, [(1, a()), (1, a())]),
+        array(2, [(0, a()), (2, a())]),
+        array(8, [(7, a())]),
+        array(1, [(0, row(&[]))]),
+        array(1, [(0, row(&[20, 20]))]),
+        array(1, [(0, row(&[21, 20]))]),
+        array(1, [(0, row(&[18]))]),
+        array(1, [(0, row(&[33]))]),
+        array(1, [(0, row(&[u32::MAX - 1]))]),
+    ] {
+        assert!(tracked_rewards(&w.finish().0, w.bit_len(), 18).is_err());
+    }
+}
+
+#[test]
+fn one_invalid_reward_leaf_refuses_the_whole_window() {
+    let check = |handle, bits: &BitWriter| {
+        let mut row = BitWriter::new();
+        field(&mut row, 19, BitWriter::new().i32(10));
+        field(&mut row, handle, bits);
+        let w = array(1, [(0, row)]);
+        assert!(
+            tracked_rewards(&w.finish().0, w.bit_len(), 18).is_err(),
+            "{handle}"
+        );
+    };
+    for width in [0, 16, 31, 33] {
+        check(20, BitWriter::new().bits(0, width));
+        check(30, BitWriter::new().bits(0, width));
+    }
+    check(28, BitWriter::new().bit(true).int_packed(7));
+    check(28, BitWriter::new().bit(false).i32(0).i32(0));
+    check(28, BitWriter::new().bit(false).i32(2).bytes(b"XX").i32(0));
+    check(28, BitWriter::new().bit(false).fstring("X").i32(1));
+    check(
+        28,
+        BitWriter::new().bit(false).fstring("X").i32(0).bit(false),
+    );
+    check(29, reward_text(&mut BitWriter::new()).bit(false));
+    check(29, BitWriter::new().u32(0).u8(255).i32(0));
+    check(29, BitWriter::new().u32(0).u8(99));
+    check(30, BitWriter::new().i32(-1));
+    for (h, width) in [(31, 2), (32, 3)] {
+        check(h, BitWriter::new().bits(0, width - 1));
+        check(h, BitWriter::new().bits(0, width + 1));
+        check(h, BitWriter::new().bits(1 << (width - 1), width));
+    }
+}
