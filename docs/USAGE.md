@@ -1143,7 +1143,25 @@ counter including zeros. A change in `bundle_schema_version` makes valplay
 rebuild the bundle. Valplay derives its own players from `BombPlayerState`
 rows, keeping a set of character GUIDs, so the bundle omits `players`.
 
+RPC rows group by packet, time, channel, actor, subobject, cache and
+function handle. Within one group a repeated parameter name and checksum,
+a repeated function marker, or a return to a parameter declared only at
+handle zero starts a new call. Legacy exports without checksums use names
+alone. The export has no call ordinal, so adjacent calls with disjoint
+parameters and no known first parameter can still appear as one.
+
 The `losses` counters distinguish several kinds of information loss.
+
+- `rpc_param_collisions` counts overwritten keys within a call, including
+  same-named parameters with different wire checksums. `empty_property_rows`
+  and `empty_rpc_parameters` count named rows lacking both typed values and
+  raw data. Function markers and expanded property containers are excluded.
+  An unavailable requested blob has its own count.
+- `untyped_shot_booleans` counts raw `bLocalEffect` and `bTransient` blobs
+  passed through in the shot. A blob alone cannot establish a true flag.
+- `effect_framing_deviations` counts affected shot arrays once per blob.
+  It covers invalid counts, indices, terminators and payload widths, failed
+  reads and residual bits. The adapter retains usable pairs.
 
 - `property_key_collisions` counts values overwritten by a same-named row
   of the same event, even when `handle` distinguishes them in the export

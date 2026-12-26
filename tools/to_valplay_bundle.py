@@ -4,7 +4,8 @@ Writes the events.ndjson, movement.ndjson and manifest.json that valplay's
 compute_metrics.py consumes; only the serialization is bridged, no metric is
 reimplemented. Replicated properties group by (packet_id, actor, object,
 group_path) into export_group_received events; RPCs (group_path contains
-'_ClassNetCache') by (packet_id, actor, object, group_path, handle) into rpc_received.
+'_ClassNetCache') use the same identity plus handle, time and channel. Repeated
+parameter declarations or a restart at a known first parameter split calls.
 A shot RPC also becomes a valorant_shot_received event: its effect blobs are
 decoded with the manifest's gameplay-tag table, and the gun is the
 FiringState subobject's outer (net_guids.parquet) named from its class path
@@ -48,7 +49,7 @@ from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_file, is_link,  # noqa: E402
                        load_manifest, path_exists, path_lexists, remove_tree, require_descendant,
                        strict_json_loads)
-from export_scan import declaration_groups  # noqa: E402
+from export_scan import declaration_groups, is_u32  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, finite_vector_text,  # noqa: E402
                        read_net_guids, read_parquet, require_projection, uint32_column, valid_window)
 
@@ -189,6 +190,14 @@ class _Tally(dict):
     REASONS = {
         "unnamed_property_rows":
             "property rows with no field name (value dropped)",
+        "empty_property_rows":
+            "named property rows with neither a value nor raw bits",
+        "empty_rpc_parameters":
+            "named RPC parameters with neither a value nor raw bits",
+        "untyped_shot_booleans":
+            "shot flags still represented by a raw blob",
+        "effect_framing_deviations":
+            "shot effect arrays with invalid framing or unreadable declared members",
         "unnamed_rpc_rows":
             "RPC rows with no field name (parameter dropped)",
         "unnamed_rpc_invocations":
@@ -582,11 +591,10 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
     """Decode one effect value array -> list of (tag_index, value) tuples.
 
     ``spec.read_value`` must raise on a short read, not return a sentinel:
-    a failed read leaves the earlier value untouched. Each leaf reader ends
-    must end at its declared payload boundary. An independent port of effect.rs
-    over the raw blob: where Rust rejects a blob whole, this keeps what it decoded and
-    counts the two shapes that fabricate values downstream, a half-read pair
-    (dropped by `_decode_effect_blob`) and any bit left after the loop.
+    a failed read leaves the earlier value untouched. Each leaf reader must
+    end at its declared payload boundary. Keep usable pairs on malformed
+    input. Count the affected blob once, independently of incomplete pairs
+    and residual bits.
     """
     r = _BitReader(data, bit_count)
     try:
@@ -597,30 +605,45 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
     # residual check; count 0 enters the loop to consume Rust's terminator.
     framed = count is not None and count <= 256
     elements = [(None, None)] * count if framed else []
+    deviation = not framed
+    array_end = count == 0
+    previous = -1
     while framed and r.pos < r.end:
         try:
             enc_idx = r.read_int_packed()
         except (EOFError, ValueError):
+            deviation = True
             break
         if enc_idx == 0:
+            array_end = True
             if r.end - r.pos == 8:
                 try:
-                    r.read_int_packed()
+                    if r.read_int_packed() != 0:
+                        deviation = True
                 except (EOFError, ValueError):
-                    pass
+                    deviation = True
             break
         idx = enc_idx - 1
         if idx >= count:
+            deviation = True
             break
-        tag = None
-        val = None
+        if idx <= previous:
+            deviation = True
+        previous = idx
+        tag = val = None
+        fields = 0
+        element_end = False
         while r.pos < r.end:
             try:
                 enc_h = r.read_int_packed()
             except (EOFError, ValueError):
                 break
             if enc_h == 0:
+                element_end = True
                 break
+            fields += 1
+            if fields > 8:  # vrf-decode MAX_FIELDS_PER_ELEMENT
+                deviation = True
             handle = enc_h - 1
             try:
                 payload_bits = r.read_int_packed()
@@ -631,11 +654,21 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
             payload = r.take(payload_bits)
             if handle == spec.tag_handle:
                 read = _read_leaf(_BitReader.read_int_packed, payload)
-                tag = tag if read is None else read
+                if read is None:
+                    deviation = True
+                else:
+                    tag = read
             elif handle == spec.value_handle:
                 read = _read_leaf(spec.read_value, payload)
-                val = val if read is None else read
+                if read is None:
+                    deviation = True
+                else:
+                    val = read
+        if not element_end:
+            deviation = True
         elements[idx] = (tag, val)
+    if deviation or not array_end or r.pos < r.end:
+        _bump(tally, "effect_framing_deviations")
     # A declared slot missing either half, never visited or lost mid-read, is
     # a pair `_decode_effect_blob` drops.
     half_read = sum(1 for tag, val in elements if tag is None or val is None)
@@ -727,11 +760,13 @@ _ATTACK_PREFIX = "FiringState.AttackVector."
 _ATTACK_KEYS = tuple(f"{_ATTACK_PREFIX}{i}" for i in range(1, 16))
 
 
-def _wire_bool(value, absent: bool):
+def _wire_bool(value, absent: bool, tally):
     """A wire bool, `absent` when not sent; an untyped {BitCount, Data} blob
     passes through, since bool() of it would publish a zero bit as true."""
     if value is None:
         return absent
+    if isinstance(value, dict):
+        _bump(tally, "untyped_shot_booleans")
     return bool(value) if isinstance(value, int) else value
 
 
@@ -750,8 +785,8 @@ def _shot_call_values(params: dict, tally) -> dict:
         "start_movement_time": _f32_shortest(start_time)
         if isinstance(start_time, float) else start_time,
         "source_id": params.get("SourceID"),
-        "is_local_effect": _wire_bool(params.get("bLocalEffect"), False),
-        "is_transient": _wire_bool(params.get("bTransient"), True),
+        "is_local_effect": _wire_bool(params.get("bLocalEffect"), False, tally),
+        "is_transient": _wire_bool(params.get("bTransient"), True, tally),
         "wait_on_replication_actor": params.get("WaitOnReplicationActor") or 0,
         # Null when absent, as in the reference: a default merges two states.
         "alliance_filter": alliance,
@@ -1333,6 +1368,7 @@ class _FieldColumns(NamedTuple):
     handle: object
     field_name: list
     rpc_keys: dict
+    checksums: object
     bit_count: object
     raw_bits: list
     typed: list
@@ -1344,8 +1380,8 @@ class _FieldColumns(NamedTuple):
     flat_number: bytearray
 
 
-#: The columns `_load_field_columns` reads: not `compatible_checksum`, which
-#: nothing here consumes, and not whatever a future export adds.
+#: Required projection. Compatible checksums disambiguate repeated parameter
+#: names on current exports. Legacy tables can omit the column.
 _FIELD_COLUMNS = (
     "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
     "group_path", "handle", "field_name", "bit_count", "raw_bits",
@@ -1458,6 +1494,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     ints = {name: array.array("I") for name in
             ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
     obj = array.array("q")
+    checksums = array.array("q")
     group_ids = array.array("q")
     bit_count = array.array("I")
     bit_count_nulls = None
@@ -1497,6 +1534,9 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         if guids.null_count:
             guids = pc.fill_null(guids, -1)
         obj.frombytes(_column_bytes(guids))
+        if "compatible_checksum" in batch.schema.names:
+            crc = uint32_column(batch.column("compatible_checksum"), "compatible_checksum", "fields")
+            checksums.frombytes(_column_bytes(pc.fill_null(pc.cast(crc, pa.int64()), -1)))
         group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index, flags))
         raw = batch.column("raw_bits")
         # A fallback blob for an untyped field, or a name that requests
@@ -1520,12 +1560,64 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         obj=obj,
         channel=ints["channel_index"],
         group_id=group_ids, group_names=list(group_index), handle=ints["handle"],
-        field_name=lists["field_name"], rpc_keys=rpc_keys,
+        field_name=lists["field_name"], rpc_keys=rpc_keys, checksums=checksums,
         bit_count=bit_count_nulls if bit_count_nulls is not None else bit_count,
         raw_bits=lists["raw_bits"],
         typed=lists["typed"], has_bool=bool_flags, multiple=multiple,
         class_net_cache=flags, unresolved=unresolved_flags, named=named_flags, flat_number=flat_numbers,
     )
+
+
+def _rpc_first_parameters(manifest):
+    """Keys known only at parameter handle zero, even across inherited calls."""
+    first, other = set(), set()
+    if manifest.get("net_field_export_groups") is None:
+        return first
+    for path, fields in declaration_groups(manifest, allow_missing_fields=True):
+        _, colon, function = path.rpartition(":")
+        if not colon or not function:
+            continue
+        for field in fields:
+            name, crc = field.get("name"), field.get("compatible_checksum")
+            handle = field.get("handle")
+            if isinstance(name, str) and is_u32(crc):
+                key = (function + "." + name, crc)
+                (first if is_u32(handle) and handle == 0 else other).add(key)
+    return first - other
+
+
+def _split_rpc_rows(cols, rows, change, first_parameters):
+    """Mark observable call boundaries within each packet/object/function.
+
+    The export has no invocation number. Distinct declarations can share a
+    name, but a repeated declaration begins a new call. A parameter's array
+    children precede it, and a truncated call can end in a bare raw row.
+    """
+    starts = numpy.flatnonzero(change)
+    ends = numpy.append(starts[1:], len(rows))
+    multi = ends - starts > 1
+    indices = memoryview(rows)
+    names, checksums = cols.field_name, cols.checksums
+    for begin, end in zip(starts[multi].tolist(), ends[multi].tolist()):
+        seen = set()
+        children = None
+        for pos in range(begin, end):
+            i = indices[pos]
+            name = names[i]
+            if not name:
+                children = None
+                continue
+            if "[" in name:
+                parent = name.split("[", 1)[0]
+                if children is None or children[0] != parent:
+                    children = (parent, pos)
+                continue
+            key = (name, checksums[i] if checksums else -1)
+            if key in seen or (seen and key in first_parameters):
+                change[children[1] if children and children[0] == name else pos] = True
+                seen.clear()
+            seen.add(key)
+            children = None
 
 
 class _RowGroups:
@@ -1536,7 +1628,7 @@ class _RowGroups:
 
     __slots__ = ("rows", "starts", "order", "_ordered_starts", "_ordered_ends", "_view")
 
-    def __init__(self, rows, keys):
+    def __init__(self, rows, keys, *, rpc=None, first_parameters=()):
         # lexsort is stable, so a group's rows stay ascending and its first
         # element is its first row; the last key is the primary one.
         sorted_at = numpy.lexsort(keys[::-1]) if len(rows) else numpy.empty(0, dtype=numpy.intp)
@@ -1547,6 +1639,8 @@ class _RowGroups:
             for key in keys:
                 key = key[sorted_at]
                 change[1:] |= key[1:] != key[:-1]
+        if rpc is not None and len(rows):
+            _split_rpc_rows(rpc, self.rows, change, first_parameters)
         self.starts = numpy.flatnonzero(change)
         ends = numpy.append(self.starts[1:], len(rows)).astype(numpy.int64)
         self.order = numpy.argsort(self.rows[self.starts], kind="stable")
@@ -1582,7 +1676,7 @@ def _packed_key(high, low) -> numpy.ndarray:
     return (high.astype(numpy.uint64) << numpy.uint64(32)) | low.astype(numpy.uint64)
 
 
-def _group_rows(cols: _FieldColumns):
+def _group_rows(cols: _FieldColumns, first_parameters=()):
     """Group field rows into property and RPC (group_path contains
     '_ClassNetCache') groups of row indices, in one pass: the groups' first-row
     order decides how events tying on (packet_id, time_ms) are written."""
@@ -1606,7 +1700,10 @@ def _group_rows(cols: _FieldColumns):
                 | group[rows].astype(numpy.uint64)]
         if with_handle:
             keys.append(handle[rows].astype(numpy.uint64))
-        groups.append(_RowGroups(rows, keys))
+            keys.append(_packed_key(numpy.asarray(cols.time_ms)[rows],
+                                    numpy.asarray(cols.channel)[rows]))
+        groups.append(_RowGroups(rows, keys, rpc=cols if with_handle else None,
+                                 first_parameters=first_parameters))
     return groups[0], groups[1], int(numpy.count_nonzero(unresolved))
 
 
@@ -1983,7 +2080,10 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
                                     col_raw[ri], col_bits[ri], tally)
             continue
         # A container is skipped raw or typed: its elements carry the data.
-        if (indexed_names is not None and fn in indexed_names) or (value is None and not is_raw):
+        if indexed_names is not None and fn in indexed_names:
+            continue
+        if value is None and not is_raw:
+            tally.bump("empty_property_rows")
             continue
 
         # See "Combat report leaf labels".
@@ -2089,10 +2189,8 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                 tally: _Tally) -> tuple:
     """Return (shot event or None, RPC name, payload).
 
-    Counted, not fixed: a function invoked TWICE on one object in one packet
-    is one group whose second call overwrites the first's parameters (nothing
-    marks an invocation's end), and a group of only unnamed rows cannot name
-    its function, so it is dropped whole.
+    A group of only unnamed rows cannot name its function, so it is dropped
+    whole. Within a call, count collisions after parameter name normalization.
     """
     col_fn = cols.field_name
     col_bits = cols.bit_count
@@ -2134,6 +2232,8 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
         if param in blob_state and is_raw and isinstance(value, dict):
             blob_state[param] = True
         if value is None and not is_raw:
+            if param not in blob_state:
+                tally.bump("empty_rpc_parameters")
             continue
         if rpc_name in DAMAGE_RPC_NAMES:
             param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
@@ -2224,6 +2324,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
         # their exact output key. Defer counters until every row qualifies.
         payload = {}
         count = len(rows)
+        empty = 0
         for i in rows:
             parts = keys.get(names[i])
             if parts is None or multiple[i]:
@@ -2232,9 +2333,12 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
             if value is None:
                 if raw[i] is None:
                     count -= 1
+                    empty += "." in names[i]
                     continue
                 value = _raw_blob(raw[i], widths[i])
             payload[parts[1]] = value
+        if empty:
+            tally.bump("empty_rpc_parameters", empty)
         if count != len(payload):
             tally.bump("rpc_param_collisions", count - len(payload))
         return None, keys[names[rows[0]]][0], payload or None
@@ -2429,15 +2533,19 @@ def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
         # Future frames can regress in time or in packet order. Read the two
         # sort keys first to place every server event and check whether it is
         # safe to release groups at packet boundaries.
-        require_projection(source, _FIELD_COLUMNS)
+        projection = _FIELD_COLUMNS
+        if "compatible_checksum" in source.schema_arrow.names:
+            projection += ("compatible_checksum",)
+        require_projection(source, projection)
+        first_parameters = _rpc_first_parameters(manifest)
         ordered, timeline = _build_server_timeline_events(export_dir, source, verbose)
         counts.timeline_rows_read = len(timeline)
-        for batches, through in _packet_windows(source, _FIELD_COLUMNS, _FIELD_BATCH_ROWS, ordered):
+        for batches, through in _packet_windows(source, projection, _FIELD_BATCH_ROWS, ordered):
             cols = _load_field_columns(batches, group_index)
             if ordered:
                 # Release the completed slices held by the suspended window iterator.
                 batches.clear()
-            prop_groups, rpc_groups, unresolved = _group_rows(cols)
+            prop_groups, rpc_groups, unresolved = _group_rows(cols, first_parameters)
             counts.field_rows += cols.n_rows
             counts.unresolved_cnc_rows += unresolved
             # Every tied packet stays in one window, in conversion phase order.
