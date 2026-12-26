@@ -55,9 +55,21 @@ RepLayout headers check for an eight-bit terminator, a 16-bit header or a
 
 Code: `BitReader::copy_bits_to` in `crates/vrf-bitio/src/lib.rs`.
 
-A byte-aligned `copy_from_slice` fast path measured neutral (1.224 s / 1.211 s
-against 1.225 s / 1.211 s, two interleaved best-of-7 runs): payloads sit behind
-variable-bit headers, so alignment is the exception, and one loop is kept.
+A byte-aligned `copy_from_slice` alone measured neutral in the original
+interleaved best-of-seven runs. The current implementation separates
+aligned copies to make the unaligned case simpler. With a positive bit
+offset each complete 64-bit result spans exactly nine source bytes.
+Two overlapping eight-byte little-endian loads cover the entire window.
+The shifts place their seven shared bytes at identical output positions,
+so OR combines them without a carry dependency between iterations. A
+bounded `read_bits` load handles the partial word and clears padding.
+
+An isolated test on Linux x86_64 with Rust 1.86 replayed the offsets,
+lengths and available source sizes of 1,159,198 copies against synthetic
+bytes. Of these, 256,579 started on a byte boundary. Across 11 alternating
+pairs of 24 repetitions, the median instruction reduction against the
+carry loop was 62.13%. Median CPU time fell from 1.69 s to 0.81 s. Both
+versions used 37.5 MiB median peak RSS. These timings cover only copying.
 
 ### copy_bits_to: the tail write stays a memcpy
 

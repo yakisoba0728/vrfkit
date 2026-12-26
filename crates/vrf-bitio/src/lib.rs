@@ -325,20 +325,26 @@ impl<'a> BitReader<'a> {
         let byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
 
+        let value = self.bits_at(byte, off, count);
+        self.cursor += u64::from(count);
+        Ok(value)
+    }
+
+    /// Read an already bounded window of 1 through 64 bits.
+    #[inline]
+    fn bits_at(&self, byte: usize, off: u32, count: u32) -> u64 {
         // One load holds `64 - off` bits. A longer read is short by
         // `count + off - 64 <= 7` bits, so one more byte completes it, not a
         // second word; `got` is then 57..=63, so `high << got` is in range. That
         // byte is in range, and read fallibly, as in `read_bit`.
         let low = self.load_u64(byte) >> off;
         let got = 64 - off;
-        let value = if count <= got {
+        if count <= got {
             low & mask_u64(count)
         } else {
             let high = u64::from(self.data.get(byte + 8).copied().unwrap_or(0));
             (low | (high << got)) & mask_u64(count)
-        };
-        self.cursor += u64::from(count);
-        Ok(value)
+        }
     }
 
     /// Read 8 bits as a byte.
@@ -783,42 +789,37 @@ impl<'a> BitReader<'a> {
 
         let abs = self.cursor;
         self.cursor += count;
-        let mut byte = (abs >> 3) as usize;
+        let byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
+        let dst = &mut dst[..byte_count];
+        if off == 0 {
+            dst.copy_from_slice(&self.data[byte..byte + byte_count]);
+            if count % 8 != 0 {
+                dst[byte_count - 1] &= (1 << (count % 8)) - 1;
+            }
+            return Ok(());
+        }
 
-        // Each output word needs this word and the low `off` bits of the next,
-        // which is the next iteration's first: carrying it halves the loads.
-        // `<< (63 - off) << 1` is `<< (64 - off)` kept defined at `off == 0`. A
-        // byte-aligned fast path measured neutral
-        // (docs/PERFORMANCE_NOTES.md#copy_bits_to-the-byte-aligned-path).
-        let full_words = (count / 64) as usize;
-        let (words, tail) = dst[..byte_count].split_at_mut(full_words * 8);
-
-        let mut carry = self.load_u64(byte);
-        for out in words.chunks_exact_mut(8) {
-            byte += 8;
-            let next = self.load_u64(byte);
-            let word = (carry >> off) | (next << (63 - off) << 1);
-            out.copy_from_slice(&word.to_le_bytes());
-            carry = next;
+        // Every unaligned full word spans nine bytes. Read eight from
+        // each end of that window. The middle seven bytes align at the
+        // same bit positions after shifting, so OR combines the fragments.
+        // Both slices stay in bounds even when there are no full words.
+        // count is positive and need() checked the whole source range.
+        let (words, tail) = dst.split_at_mut((count / 64) as usize * 8);
+        let end = byte + words.len();
+        let input = &self.data[byte..=end];
+        let low = input[..words.len()].chunks_exact(8);
+        let high = input[1..].chunks_exact(8);
+        let shift = 8 - off;
+        for (out, (lo, hi)) in words.chunks_exact_mut(8).zip(low.zip(high)) {
+            let lo = u64::from_le_bytes(lo.try_into().expect("whole word"));
+            let hi = u64::from_le_bytes(hi.try_into().expect("whole word"));
+            let value = (lo >> off) | (hi << shift);
+            out.copy_from_slice(&value.to_le_bytes());
         }
         if !tail.is_empty() {
-            // The mask zero-fills the padding; `tail.len()` is
-            // `ceil(leftover / 8)`, so nothing past `byte_count` is written.
-            let leftover = (count % 64) as u32;
-            // `carry >> off` holds the first `64 - off` bits; only a tail
-            // reaching past them needs the next word, and then only its low
-            // `off` (at most 7) bits, so the next word's first byte. At
-            // `off == 0` nothing more is ever needed. A byte past the end
-            // reads as the zero the padded word load would give.
-            let mut word = carry >> off;
-            if off != 0 && leftover > 64 - off {
-                let next = u64::from(self.data.get(byte + 8).copied().unwrap_or(0));
-                word |= next << (64 - off);
-            }
-            word &= mask_u64(leftover);
-            // A runtime-length memcpy; a shift-and-peel loop measured neutral
-            // (docs/PERFORMANCE_NOTES.md#copy_bits_to-the-tail-write-stays-a-memcpy).
+            // The same bounded load as read_bits also clears the padding.
+            let word = self.bits_at(end, off, (count % 64) as u32);
             tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
         }
         Ok(())
@@ -967,6 +968,49 @@ mod tests {
                     "bit_len={bit_len} off={off}"
                 );
                 assert!(r.read_bit().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn copies_match_single_bits_across_word_boundaries_and_short_windows() {
+        // Start at unaligned byte addresses too. Exercise slices ending at
+        // the final bit, including tails of 57..63 bits that span two words.
+        for bytes in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257, 4097] {
+            let data = pattern(bytes + 5);
+            let data = &data[5..];
+            for off in 0..8 {
+                let available = u64::from(bytes) * 8 - off;
+                let mut reference = vec![0u8; bytes as usize];
+                for i in 0..available {
+                    reference[(i / 8) as usize] |= bit(data, off + i) << (i % 8);
+                }
+                let lengths =
+                    (0..=available.min(512)).chain(available.saturating_sub(70)..=available);
+                for n in lengths {
+                    let mut outer = BitReader::new(data);
+                    outer.skip_bits(off).unwrap();
+                    let mut input = outer.sub_reader(n).unwrap();
+                    let len = n.div_ceil(8) as usize;
+                    let mut guarded = vec![0xa5; len + 4];
+                    let dst = &mut guarded[1..];
+                    assert!(matches!(
+                        input.copy_bits_to(dst, n + 1),
+                        Err(BitError::Eof { .. })
+                    ));
+                    assert_eq!(input.position(), 0);
+                    assert!(dst.iter().all(|&v| v == 0xa5));
+                    input.copy_bits_to(dst, n).unwrap();
+                    let full = (n / 8) as usize;
+                    assert_eq!(&dst[..full], &reference[..full]);
+                    if full != len {
+                        assert_eq!(dst[full], reference[full] & ((1 << (n % 8)) - 1));
+                    }
+                    assert_eq!(&dst[len..], &[0xa5; 3]);
+                    assert_eq!(guarded[0], 0xa5);
+                    assert!(input.at_end());
+                    assert_eq!(outer.position(), off + n);
+                }
             }
         }
     }
