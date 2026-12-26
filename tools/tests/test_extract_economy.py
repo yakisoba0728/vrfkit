@@ -164,13 +164,55 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(document["counts"]["RoundInfos actors with more than one owner"], 1)
         self.assertEqual(document["counts"]["RoundInfos actors whose controller names two players"], 0)
 
-    def test_owners_that_name_two_players_leave_the_subject_null(self):
+    def test_a_later_controller_change_cannot_reattribute_an_earlier_window(self):
         rows = [*self.rows(), row(2600, 91, A["info"], economy.OEPI_GROUP, "Owner", value_i64=B["ctrl"])]
         document, snaps = self.snapshots(rows)
-        self.assertNotIn("subject-a", snaps)
+        self.assertEqual(snaps["subject-a"]["player_state_net_guid"], 10)
         counts = document["counts"]
         self.assertEqual((counts["RoundInfos actors with more than one owner"],
-                          counts["RoundInfos actors whose controller names two players"]), (1, 1))
+                          counts["RoundInfos actors whose controller names two players"]), (1, 0))
+
+    def test_a_cleared_owner_between_rounds_interrupts_the_join_until_reconnect(self):
+        rows = [*self.two_rounds((1200, 200), (2400, 100)), *self.owner(2200, A, 0),
+                *self.owner(2900, A, 955, packet=22),  # later than the second update
+                *info_rows(A, 3900, 30, 2, RoundNumber=2, EndOfRoundMoney=700)]
+        for raw, children in ((True, False), (False, True), (True, True)):
+            kept = [r for r in rows if ((raw or r["field_name"] != "RoundInfos")
+                    and (children or not r["field_name"].startswith("RoundInfos[")))]
+            document = economy.build(self.write(kept, events=ROUNDS + [(3000, 2)]))
+            snapshots = sorted(document["round_snapshots"], key=lambda r: r["round_index"])
+            self.assertEqual([r["subject"] for r in snapshots], ["subject-a", None, "subject-a"])
+            self.assertIsNone(snapshots[1]["money_low"])
+            self.assertEqual(document["counts"]["RoundInfos elements without a current player"], 1)
+
+    def test_a_controller_reused_after_a_clear_names_only_the_current_player(self):
+        rows = [*self.two_rounds(), *self.owner(2001, A, 0),
+                row(2050, 92, A["info"], economy.OEPI_GROUP, "Owner", value_i64=A["ctrl"]),
+                row(2050, 92, B["ps"], PS_GROUP, "Owner", value_i64=A["ctrl"])]
+        document = economy.build(self.write(rows))
+        self.assertEqual([r["subject"] for r in document["round_snapshots"]], ["subject-a", "subject-b"])
+
+    def test_a_controller_with_two_current_player_states_is_ambiguous(self):
+        rows = [*self.rows(), row(1500, 3, B["ps"], PS_GROUP, "Owner", value_i64=A["ctrl"])]
+        document, snaps = self.snapshots(rows)
+        self.assertNotIn("subject-a", snaps)
+        self.assertEqual(document["counts"]["RoundInfos actors whose controller names two players"], 1)
+
+    def test_conflicting_owner_writes_at_the_same_time_and_packet_break_the_join(self):
+        rows = [*self.rows(), *self.owner(800, A, 0), *self.owner(800, A, A["ctrl"])]
+        document, snaps = self.snapshots(rows)
+        self.assertNotIn("subject-a", snaps)
+        self.assertEqual(document["counts"]["ambiguous Owner updates"], 2)
+
+    def test_an_element_that_spans_two_controller_assignments_has_no_single_player(self):
+        rows = [*self.rows(), *self.owner(2001, A, 0), *self.owner(2001, B, 0),
+                row(2050, 92, A["info"], economy.OEPI_GROUP, "Owner", value_i64=B["ctrl"]),
+                row(2050, 92, B["ps"], PS_GROUP, "Owner", value_i64=B["ctrl"]),
+                *info_rows(A, 2100, 94, 0, EndOfRoundMoney=10)]
+        document = economy.build(self.write(rows))
+        a = next(r for r in document["round_snapshots"] if r["owner_info_net_guid"] == A["info"])
+        self.assertIsNone(a["subject"])
+        self.assertIsNone(a["start_money"])
 
     def test_an_owner_that_names_no_player_beside_one_that_does_keeps_the_match(self):
         rows = [*self.rows(), row(2600, 91, A["info"], economy.OEPI_GROUP, "Owner", value_i64=955)]
@@ -180,7 +222,7 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(document["counts"]["RoundInfos actors without a player"], 0)
 
     def test_two_info_actors_that_name_one_player_are_both_left_null(self):
-        rows = [*self.rows(), row(2600, 91, B["info"], economy.OEPI_GROUP, "Owner", value_i64=A["ctrl"]),
+        rows = [*self.rows(), row(1600, 91, B["info"], economy.OEPI_GROUP, "Owner", value_i64=A["ctrl"]),
                 row(2600, 92, B["ps"], PS_GROUP, "Owner", value_i64=0)]
         rows = [r for r in rows if not (r["actor_net_guid"] == B["info"] and r["field_name"] == "Owner"
                                         and r["value_i64"] == B["ctrl"])]
@@ -206,6 +248,24 @@ class RoundSnapshotTests(EconomyFixture):
         """A save round: the only write is the end-of-round reward."""
         self.assertEqual(self.lows(self.two_rounds((1500, 2250), (2900, 5250))), ([2250, 2250], 0))
 
+    def test_the_component_start_is_a_low_candidate_even_without_an_earlier_money_write(self):
+        rows = [*self.two_rounds((1900, 2700)), self.money(A, 1010, "StartOfRoundMoney", 800)]
+        self.assertEqual(self.lows(rows), ([800, 800], 0))
+
+    def test_overtime_reset_without_a_switch_does_not_overwrite_the_previous_round(self):
+        rows = [*self.two_rounds((1500, 6900), (1850, 5000), (2100, 4800)),
+                self.money(A, 1010, "StartOfRoundMoney", 6500),
+                self.money(A, 1030, "TotalMoneyGranted", 6600),
+                self.money(A, 1850, "StartOfRoundMoney", 0),
+                self.money(A, 1850, "TotalMoneyGranted", 5000),
+                self.money(A, 2010, "StartOfRoundMoney", 5000)]
+        result = economy.build(self.write(rows))
+        self.assertEqual([(r["start_money"], r["money_low"], r["total_money_granted"])
+                          for r in result["round_snapshots"]], [(6500, 6500, 6600), (5000, 4800, 5000)])
+        self.assertEqual(result["counts"]["overtime credit resets without switchTeams"], 1)
+        # Without a matching next round, a zero alone cannot prove a reset.
+        self.assertEqual(self.lows(rows[:-1])[0][0], 0)
+
     def test_money_low_of_a_round_without_a_write_is_the_carried_balance(self):
         self.assertEqual(self.lows(self.two_rounds((900, 800))), ([800, 800], 0))
 
@@ -213,6 +273,14 @@ class RoundSnapshotTests(EconomyFixture):
         rows = self.two_rounds((1500, 2900), (1960, 800), (2500, 3000))
         self.assertEqual(self.lows(rows, switches=[1950]), ([2900, 800], 1))
         self.assertEqual(self.lows(rows), ([800, 800], 0))
+
+    def test_a_cleared_start_at_the_switch_is_not_a_zero_start_in_the_next_round(self):
+        rows = [*self.two_rounds((1350, 2400), (1960, 800), (2050, 1700)),
+                self.money(A, 1010, "StartOfRoundMoney", 2200),
+                self.money(A, 1960, "StartOfRoundMoney", 0)]
+        result = economy.build(self.write(rows, switches=[1950]))
+        self.assertEqual([(r["start_money"], r["money_low"]) for r in result["round_snapshots"]],
+                         [(2200, 2200), (None, 800)])
 
     def test_the_side_switch_does_not_rewrite_the_half_it_ends(self):
         rows = [*self.two_rounds((1500, 2900), (1960, 800), (2500, 3000)),
