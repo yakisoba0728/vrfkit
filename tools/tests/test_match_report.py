@@ -76,6 +76,16 @@ class MatchTests(TempDirTestCase):
         self.assertIsNone(doc["players"][0]["row_of_last_score"])
         self.assertIsNone(doc["players"][0]["score_per_played_round"])
 
+    def test_physically_earlier_binding_cannot_lead_the_score_on_either_clock(self):
+        for column, value in (("time_ms", 151), ("packet_id", 21)):
+            with self.subTest(column=column):
+                rows = source.records()
+                binding = next(r for r in rows if r["field_name"] == "PlayerScoreComponent")
+                binding[column] = value
+                doc, _ = self.publish(source.fixture(self.tmp(), fields=rows))
+                self.assertEqual(doc["coverage"]["score_without_prior_binding"], 1)
+                self.assertIsNone(doc["players"][0]["last_score"])
+
     def test_an_explicit_zero_score_is_not_an_absent_score(self):
         fields = source.records()
         next(r for r in fields if r["field_name"] == "Score").update(raw_bits=bytes(4), value_i64=0)

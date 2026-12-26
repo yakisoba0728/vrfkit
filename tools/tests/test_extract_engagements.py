@@ -127,6 +127,41 @@ class EngagementTests(TempDirTestCase):
                 self.assertGreater(receipt["counts"]["rejected"], 0)
                 self.assertTrue(receipt["counts"]["analysis_withheld"])
 
+    def test_dotted_suffix_on_a_scalar_slot_is_never_a_parameter(self):
+        for name in ("Score", "ClutchPlayer", "PlayerScoreComponent", "AssignedTeamState", "SpawnedCharacter"):
+            rows = source.records()
+            next(r for r in rows if r["field_name"] == name)["field_name"] += ".suffix"
+            with self.subTest(name=name):
+                _, receipt = self.run_reader(source.fixture(self.tmp(), fields=rows), code=1)
+                self.assertEqual(receipt["rejection_reasons"]["fields.declaration_name"], 1)
+                self.assertTrue(receipt["counts"]["analysis_withheld"])
+
+    def test_live_event_with_a_late_damage_call_leaves_a_gap_in_the_round(self):
+        rows = source.records()
+        for row in rows:
+            if row["time_ms"] == 500:
+                row["time_ms"] = 99
+        events = source.events()
+        events[-1] = source.event("spikeDefused", 5, "EReplayEventGroup::SpikeDefused", [], 98)
+        src = source.fixture(self.tmp(), fields=rows, timeline=events)
+        out, receipt = self.run_reader(src)
+        hit, = load(out, "contacts")
+        self.assertEqual((hit["death_ms"], hit["time_ms"], hit["live_kill"]), (94, 100, False))
+        item, = load(out, "rounds")
+        self.assertTrue(item["unlinked_live_death"])
+        self.assertEqual(item["last_player_gap"], "unlinked_death")
+        counts = receipt["counts"]
+        self.assertEqual(counts["unlinked_death_events"], 0)
+        self.assertEqual(counts["late_damage_for_live_death"], 1)
+
+    def test_an_unrelated_ceremony_flag_cannot_hide_a_declared_game_rpc(self):
+        rows = source.records()
+        for row in rows:
+            if row["field_name"].startswith("SoundTheAlarm."):
+                row["field_name"] = "bShouldDisplayCeremony"
+        _, receipt = self.run_reader(source.fixture(self.tmp(), fields=rows), code=1)
+        self.assertEqual(receipt["rejection_reasons"]["fields.declaration_name"], len(source.f.alarm()))
+
     def test_prior_round_clocks_cannot_be_reordered_into_a_live_window(self):
         fields = source.records()
         for row in fields:

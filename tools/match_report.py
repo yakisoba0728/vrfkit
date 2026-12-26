@@ -78,9 +78,11 @@ def _scores(data, diagnostics):
     for record in data.rows["signals"]:
         name, state = record["name"], record["actor_net_guid"]
         if name == "PlayerScoreComponent":
-            bindings[state] = record["component_net_guid"]
+            bindings[state] = record
         elif name == "Score":
-            if bindings.get(state) != record["component_net_guid"]:
+            prior = bindings.get(state)
+            if (not prior or prior["component_net_guid"] != record["component_net_guid"]
+                    or prior["time_ms"] > record["time_ms"] or prior["packet_id"] > record["packet_id"]):
                 diagnostics["score_without_prior_binding"] += 1
                 continue
             latest[state].update(last_score=record["value"], row_of_last_score=record["first_row_ordinal"])

@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import unittest
 
 import support
-from extract_engagements import _clutch, _objective, _openings
+from extract_engagements import Match, _clutch, _objective, _openings
+from wire_bits import WireError
 import tactical_rounds as rounds
 
 RESET = "MulticastResetForRespawn"
@@ -38,6 +39,17 @@ def lineup():
 
 
 class OpeningTests(unittest.TestCase):
+    def test_a_later_round_cannot_open_before_the_previous_live_window_closes(self):
+        first = dict(ITEM, reset_ms=0, start_ms=20, plant_ms=None, defuse_ms=None, explode_ms=None)
+        second = dict(first, round_number=1, reset_ms=11001, start_ms=12000, buy_end_ms=13000, post_round_ms=15000)
+        match = SimpleNamespace(rounds=[first, second], counts=Counter(),
+                                starts=[{"round": 0, "time_ms": 20}, {"round": 1, "time_ms": 12000}])
+        Match._check_events(match, [])
+        for reset in (0, 10500, 11000):
+            second["reset_ms"] = reset
+            with self.subTest(reset=reset), self.assertRaisesRegex(WireError, "round_phase_order"):
+                Match._check_events(match, [])
+
     def test_both_clocks_and_explicit_end_are_required(self):
         self.assertEqual([rounds.live(ITEM, t) for t in (999, 1000, 11000, 11001)], [False, True, True, False])
         for key in ("post_round_ms", "buy_end_ms"):
@@ -143,6 +155,18 @@ class TradeTests(unittest.TestCase):
             self.assertEqual(rounds.trades([*batch, kill(7, 2400, 6, 1)], [], counts), [])
             self.assertEqual(counts["same_tick_replies"], 1)
 
+    def test_newer_unknown_team_cannot_be_ignored_to_credit_an_older_enemy_death(self):
+        first, reply = kill(3, 2000, 1, 4), kill(9, 3500, 6, 1)
+        for time in (2000, 2500):
+            counts = Counter()
+            other = dict(kill(5, time, 1, 5, enemy=None), victim_team=None)
+            with self.subTest(time=time):
+                self.assertEqual(rounds.trades([first, other, reply], [], counts), [])
+                self.assertEqual(counts["reply_unknown_team" if time > 2000 else "ambiguous_replies"], 1)
+        known = kill(5, 2500, 1, 2, enemy=False)
+        trade, = rounds.trades([first, known, reply], [], Counter())
+        self.assertEqual(trade["lost_player"], 4)
+
     def test_return_kill_requires_a_different_teammate_and_two_enemy_credits(self):
         a, b = kill(1, 2000, 1, 4), kill(2, 3000, 5, 1)
         for edit in ({"killer": 4}, {"killer_team": "Red"}, {"victim_team": "Blue"}, {"enemy_kill": False}):
@@ -198,9 +222,28 @@ class PressureTests(unittest.TestCase):
                 self.assertIsNone(windows)
                 self.assertTrue(gap)
 
+    def test_a_different_body_or_team_cannot_be_removed_from_a_buy_end_lineup(self):
+        hit = kill(1, 2000, 4, 1)
+        for change, gap in (({"victim_character": 50}, "body_change"), ({"victim_team": "Blue"}, "team_change"),
+                            ({"killer_team": "Red"}, "team_change")):
+            with self.subTest(change=change):
+                self.assertEqual(rounds.last_players(ITEM, lineup(), [dict(hit, **change)], []), (None, gap))
+        calls = revived(1)
+        for entry in calls:
+            entry["target"]["character_net_guid"] = 50
+        self.assertEqual(rounds.last_players(ITEM, lineup(), [hit], calls), (None, "body_change"))
+
+    def test_a_mid_round_change_of_team_code_invalidates_the_lineup(self):
+        roster = SimpleNamespace(history={}, actors=SimpleNamespace(closes={}))
+        change = {"time_ms": 11000, "value": 1}
+        match = SimpleNamespace(roster=roster, teams=SimpleNamespace(fields={(1, "241"): [change]}))
+        self.assertEqual(rounds.life_gaps(match, ITEM, lineup()), "team_change")
+        change["time_ms"] += 1
+        self.assertIsNone(rounds.life_gaps(match, ITEM, lineup()))
+
     def test_lineup_requires_two_teams_and_stable_reciprocal_bodies(self):
         roster = SimpleNamespace(history={}, actors=SimpleNamespace(closes={}))
-        match = SimpleNamespace(roster=roster)
+        match = SimpleNamespace(roster=roster, teams=SimpleNamespace(fields={}))
         players = lineup()
         self.assertIsNone(rounds.life_gaps(match, ITEM, players))
         self.assertEqual(rounds.life_gaps(match, ITEM, players[:3]), "lineup")

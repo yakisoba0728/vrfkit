@@ -1119,7 +1119,10 @@ NetGUIDs are local to this export. Counts are observations, including zero
 when a stream has no qualifying records. Check `rounds_without_combat`,
 `incomplete_live_window`, `missing_buy_lineup`, `unresolved_openings`,
 `last_player_unknown`, `unresolved_clutch_player` and the scoreboard losses
-before comparing matches. `receipt.json` gives zero-inclusive counts, source
+before comparing matches. A late damage call can leave a live death out
+of the kill sequence. Inspect `late_damage_for_live_death` and the round's
+`unlinked_live_death` flag. For a trade review, compare `ambiguous_replies`,
+`reply_unknown_team` and `reply_life_break`. `receipt.json` gives zero-inclusive counts, source
 and participant counts, rejection reasons, hashes of all five inputs before
 and after the scan, every local Python dependency and every output. A bad
 event clock, failed consistency check, changed input or I/O failure leaves

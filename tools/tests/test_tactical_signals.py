@@ -132,6 +132,14 @@ class SignalTests(unittest.TestCase):
         with self.assertRaises(WireError):
             read(rows, source)
 
+    def test_a_component_cannot_be_its_own_owner(self):
+        source = roster()
+        source.registry[30] = ("PlayerScoreComponent", 30)
+        for row in (dict(f.score(270), object_net_guid=30),
+                    dict(f.component(), raw_bits=f.packed(30), value_i64=30)):
+            with self.subTest(name=row["field_name"]), self.assertRaisesRegex(WireError, "score_owner"):
+                read([row], source)
+
     def test_score_reference_requires_the_exact_component_and_owner(self):
         self.assertEqual(read([f.component()])["component_net_guid"], 32)
         self.assertEqual(read([f.score(270)])["value"], 270)

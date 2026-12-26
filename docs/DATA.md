@@ -1293,6 +1293,9 @@ streams. The two commands share the following definitions.
   event must be in this interval. Match a death by victim body, with the
   damage call 0 through 50 ms later. A shared event or multiple candidates
   leave the death time null. The result retains all candidate ordinals.
+  Consecutive rounds cannot overlap. A linked live death with a damage
+  call after post-round increments `late_damage_for_live_death` and leaves
+  a gap in the live sequence, even though the event itself is linked.
 - **First contact** uses the earliest positive enemy `DamageTaken` by
   damage time. **Opening kill** uses the earliest live enemy kill by death
   event time. Equal-time candidates share a list. A tie or unresolved
@@ -1300,7 +1303,9 @@ streams. The two commands share the following definitions.
   suppress opening credit, trades and last-player windows for that round.
 - **Trade** means a different teammate kills the same credited killer's
   body 1 through 5,000 ms after the unique latest enemy kill in the same
-  round. Both sides must agree across the pair. A death of that body or a
+  round. Both sides must agree across the pair. A later possible enemy
+  kill with an unknown team prevents credit to the earlier one. A tie
+  leaves the reply ambiguous. A death of that body or a
   reset, resurrection or temporary death during the interval breaks the
   link. A single reply can answer only one death. This rule measures
   timing and team affiliation, with no line-of-sight or intent claim.
@@ -1316,7 +1321,7 @@ streams. The two commands share the following definitions.
   entry and ends at a change to that condition or post-round. Deaths in
   the same millisecond are applied together. A reset and a later ordered
   resurrection of the same body in that millisecond can restore a player.
-  Missing lineups, changed bodies, unpaired life changes and temporary
+  Missing lineups, conflicting teams or bodies, unpaired life changes and temporary
   deaths make the interval analysis unavailable for the whole round.
   These are observed body counts. They do not establish connectivity,
   ability to act or a game's official clutch result.
@@ -1344,7 +1349,9 @@ declared widths and terminators are checked. Only four builds also supplied
 The output keeps the numeric codes. They differ from the player team byte.
 
 All 370,263 main `PlayerScoreComponent.Score` writes followed a binding to
-the owning player. The derived score per round excludes unplayed awards.
+the owning player. A binding must precede the score in field order and
+cannot be later in time or packet number. The derived score per round
+excludes unplayed awards.
 The report keeps the last scoreboard writes separate from the live damage
 ledger. On 12.10, 12.11 and 13.00 the sample supplies no main combat calls.
 A zero event count on those builds cannot establish a player's performance.

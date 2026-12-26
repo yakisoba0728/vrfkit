@@ -86,6 +86,9 @@ def trades(kills, life, counts):
                 counts["ambiguous_replies"] += 1
                 continue
             prior, = candidates
+            if prior["enemy_kill"] is None:
+                counts["reply_unknown_team"] += 1
+                continue
             if (prior["victim"] == who or prior["victim_team"] != hit["killer_team"]
                     or prior["killer_team"] != hit["victim_team"]):
                 counts["reply_team_or_self"] += 1
@@ -104,8 +107,11 @@ def trades(kills, life, counts):
         for target in deaths:
             history.pop(target, None)
         for hit in batch:
-            if hit["enemy_kill"] and hit["killer"] not in deaths:
-                history[hit["killer"]].append(hit)
+            # Keep a possible enemy death until the next confirmed one.
+            # Skipping it could credit a reply to an older, easier-to-link kill.
+            killer = hit["killer"]
+            if killer and killer not in deaths and hit["enemy_kill"] is not False:
+                history[killer].append(hit)
     return results
 
 
@@ -122,6 +128,10 @@ def life_gaps(match, item, players):
             return "lineup"
         sides.add(player["team"]["name"])
         state, pawn = player["player_state_net_guid"], link["character_net_guid"]
+        code = SIDES.index(player["team"]["name"])
+        if any(start <= r["time_ms"] <= end and r["value"] != code
+               for r in match.teams.fields.get((state, "241"), ())):
+            return "team_change"
         for actor, field, expected in ((state, SPAWN, pawn), (pawn, "PlayerState", state)):
             if any(start <= time <= end and value != expected
                    for _, time, _, value in roster.history.get((actor, field), ())):
@@ -158,6 +168,18 @@ def last_players(item, players, kills, life):
     kill. An unmodelled life change invalidates the whole round.
     """
     teams = {p["player_state_net_guid"]: p["team"]["name"] for p in players}
+    bodies = {p["player_state_net_guid"]: p["body"]["character_net_guid"] for p in players}
+    for hit in kills:
+        if hit["victim"] in bodies and hit["victim_character"] != bodies[hit["victim"]]:
+            return None, "body_change"
+        for role in ("killer", "victim"):
+            if hit[role] in teams and hit[role + "_team"] and hit[role + "_team"] != teams[hit[role]]:
+                return None, "team_change"
+    for call in life:
+        target = call["target"]
+        state = target["player_state_net_guid"]
+        if state in bodies and target["character_net_guid"] != bodies[state]:
+            return None, "body_change"
     remaining = {name: {p for p in teams if teams[p] == name} for name in SIDES}
     opened, windows = {}, []
     ticks, gap = _timeline(kills, life)

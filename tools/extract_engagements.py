@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 
-from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from atomic_io import report_hashes, run_report_cli, staged_output, write_streams
 from domain_report import closed_counts, source_files
 from engagement_evidence import COUNTS as DAMAGE_COUNTS, Evidence
 from extract_rounds import SPIKE_COLUMNS
@@ -20,14 +20,15 @@ import tactical_rounds as tactics
 from tactical_signals import ALARM, END, KILL, PHASE
 
 OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "rejections")
-GAPS = ("unbounded", "lineup", "body_change", "simultaneous_life", "unknown_player", "temporary_death",
+GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
         "life_sequence", "unlinked_death")
 COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
           "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "played_surrenders",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
           "opening_kills", "tied_opening_kills",
           "unresolved_openings", "opening_team_wins", "same_tick_replies", "ambiguous_replies",
-          "reply_team_or_self", "reply_life_break", "last_player_windows", "last_player_unknown",
+          "reply_team_or_self", "reply_unknown_team", "reply_life_break", "late_damage_for_live_death",
+          "last_player_windows", "last_player_unknown",
           *("last_player_" + reason for reason in GAPS), "clutch_ceremonies", "unresolved_clutch_player",
           "observed_plants", "observed_retakes", "plants_without_known_winner", "unlinked_transitions",
           "rounds_without_combat", "scoreboard_disagreements", "scoreboard_tails")
@@ -132,8 +133,14 @@ class Analysis:
             if contact:
                 self.rows["contacts"].append(contact)
                 self.by_round[n].append(contact)
-                if contact["fatal"] and contact["live_damage"] and not contact["live_kill"]:
-                    self.missing.add(n)
+                if contact["fatal"] and not contact["live_kill"]:
+                    if contact["live_damage"]:
+                        self.missing.add(n)
+                    elif (time := contact["death_ms"]) is not None:
+                        source = number(time)
+                        if source >= 0 and tactics.live(match.rounds[source], time):
+                            self.counts["late_damage_for_live_death"] += 1
+                            self.missing.add(source)
         evidence.unmatched()
         for events in match.combat.events.events.values():
             for i, time, _ in events:
@@ -211,10 +218,7 @@ class Analysis:
 
 def write(stage, data, script):
     match = data.match
-    with ndjson_files(stage, OUTPUTS) as files:
-        for name, rows in data.rows.items():
-            for row in rows:
-                write_line(files[name], row)
+    write_streams(stage, **data.rows)
     return {"schema_version": 1, "replay_build": match.roster.build, "trade_window_ms": tactics.TRADE_MS,
             "counts": data.counts, "rejection_reasons": match.reasons, "source_counts": match.counts,
             "participant_counts": match.participant_counts, **report_hashes(stage, source_files(script))}

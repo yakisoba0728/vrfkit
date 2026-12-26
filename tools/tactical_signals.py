@@ -110,7 +110,7 @@ def _property(roster, name, row):
         return {"value": bool(small(row, 1, "value_bool"))}
     if name in ("Score", "PlayerScoreComponent"):
         component = obj if name == "Score" else _ref(row)
-        if (path not in PLAYER_STATE_GROUPS or not component or component & 1
+        if (path not in PLAYER_STATE_GROUPS or not component or component & 1 or component == actor
                 or roster.registry.get(component) != ("PlayerScoreComponent", actor)):
             raise WireError("score_owner")
         return {"component_net_guid": component, "value": _number(row) if name == "Score" else component}

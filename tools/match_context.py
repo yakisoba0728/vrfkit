@@ -50,6 +50,10 @@ def _routes(roster, lives, teams):
     return routes
 
 
+def _game_signals(lives):
+    return {4: wire.ALARM, 14: wire.END, 23 if lives.reset == 31 else 25: wire.PHASE}
+
+
 def _mask(roster, lives, routes):
     # Select both names and measured function slots. Even an invalid name
     # on a declared slot still reaches a decoder.
@@ -57,7 +61,7 @@ def _mask(roster, lives, routes):
     labels = pa.array(sorted({*wire.PROPERTIES, *team_state.GAME_NAMES, "AssignedTeamState"}))
     groups = pa.array([team_state.TEAM, team_state.BASE, team_state.INFO])
     caches = pa.array(sorted(life_stream.CACHES))
-    slots = pa.array([*lives.handles, 4, 14, 23 if lives.reset == 31 else 25])
+    slots = pa.array([*lives.handles, *_game_signals(lives)])
     participants = selection(roster.build)
     paths = pa.array(sorted({g for g, _ in routes}))
     handles = pa.array(sorted({h for _, h in routes}))
@@ -135,14 +139,16 @@ class Match:
     def _check_events(self, events):
         if len(self.rounds) != len(self.starts):
             raise WireError("played_rounds")
+        previous = None
         for item, start in zip(self.rounds, self.starts):
             if (item["round_number"] != start["round"] or item["start_ms"] is None
                     or abs(item["start_ms"] - start["time_ms"]) > 1):
                 raise WireError("round_clock")
             times = [item[key] for key in ("reset_ms", "start_ms", "buy_end_ms", "post_round_ms")
                      if item[key] is not None]
-            if times != sorted(times):
+            if times != sorted(times) or previous is not None and times[0] <= previous:
                 raise WireError("round_phase_order")
+            previous = times[-1]
         expected = Counter((name, r[column]) for r in self.rounds
                            for name, column in extract_rounds.SPIKE_COLUMNS.items() if r[column] is not None)
         self.objectives = {}
@@ -164,11 +170,12 @@ class Match:
     def _read_fields(self, rows, lives, routes):
         signals = []
         h = self.participants.handle
+        game = _game_signals(lives)
         for i, row in rows:
             require_field_clock(i, row)
             name, group, slot = row["field_name"] or "", row["group_path"], row["handle"]
-            expected = routes.get((group, slot))
-            if expected and name.partition(".")[0] != expected:
+            expected = game.get(slot) if group in life_stream.CACHES else routes.get((group, slot))
+            if expected and name != expected and not (expected in wire.PARAMETERS and name.startswith(expected + ".")):
                 self._reject("fields", "declaration_name", i)
                 continue
             if (name == PARENT[0] or row["compatible_checksum"] == PARENT[1]
@@ -188,8 +195,7 @@ class Match:
                     self._reject("teams", entry["status"], i)
             elif name.startswith(life_stream.ROUTES) or group in life_stream.CACHES and slot in lives.handles:
                 lives.rows.append((i, row))
-            elif (name in wire.PROPERTIES or name.startswith(tuple(wire.PARAMETERS))
-                  or group in life_stream.CACHES and slot in (4, 14, 23, 25)):
+            elif name in wire.PROPERTIES or name.startswith(tuple(wire.PARAMETERS)):
                 if name != "bShouldDisplayCeremony" or group in wire.CLUTCH:
                     signals.append((i, row))
         self.participant_counts = self.participants.finish()
