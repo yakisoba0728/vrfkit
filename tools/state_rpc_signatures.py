@@ -81,6 +81,11 @@ SHORT_BUILDS = ("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.04 12.
 PINE_BUILDS = "11.07 11.11 12.03 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"
 COVER_BUILDS = "11.06 11.08 12.00 12.01 12.03 12.07 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11"
 
+TELEPORT_OK = (_bind(EQS_OK, PINE, PINE_BUILDS), _bind(EQS_OK, SHORT, SHORT_BUILDS))
+DASH_FORCE = (_bind(MODULE, DOUBLE, TERRA),)
+SLOW_INTRO = (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),)
+FAST_INTRO = (_bind(COUNTDOWN, WAVE, "13.01 13.05 13.11"),)
+
 PROFILES = {
     "AirBendingState": (
         _bind(BEND_STOP, _asset("Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop"), PAPRIKA),
@@ -119,13 +124,13 @@ PROFILES = {
               "11.06 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.04 12.05 12.07 13.01 13.02 13.04 13.05 "
               "13.06 13.08 13.10 13.11 china-13.11"),
     ),
-    "DoubleDash_First_ForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "DoubleDash_First_StopMovementForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "DoubleDash_Second_ForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "FastIntroState": (_bind(COUNTDOWN, WAVE, "13.01 13.05 13.11"),),
-    "FastOutroState": (_bind(COUNTDOWN, WAVE, "13.01 13.05 13.11"),),
+    "DoubleDash_First_ForceModuleState": DASH_FORCE,
+    "DoubleDash_First_StopMovementForceModuleState": DASH_FORCE,
+    "DoubleDash_Second_ForceModuleState": DASH_FORCE,
+    "FastIntroState": FAST_INTRO,
+    "FastOutroState": FAST_INTRO,
     "IntroFadeoutState": (_bind(COUNTDOWN, WAVE, "13.01 13.02 13.05 13.11"),),
-    "PreSlowIntroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
+    "PreSlowIntroState": SLOW_INTRO,
     "PreventDeathState": (
         _bind(PREVENT, SELF_RES,
               "11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.08 12.09 13.01 13.02 "
@@ -159,21 +164,14 @@ PROFILES = {
         _bind(MODULE, _asset("Sprinter/S0/Ability_E/Ability_Sprinter_E_Sprint_Production"),
               "11.06 11.07 12.01 12.02 12.03 12.05 12.06 12.07 13.01"),
     ),
-    "SlowIntroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
-    "SlowOutroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
+    "SlowIntroState": SLOW_INTRO,
+    "SlowOutroState": SLOW_INTRO,
     "SlowRoundStateMachine": (
         _bind(RESET, _asset("Deadeye/S0/Ability_Q/Gun/Gun_Deadeye_Q_Pistol"),
               "11.06 11.07 11.08 11.09 11.10 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07"),
     ),
-    "StartTeleportAndCheckDestination_TeleportExecute": (
-        _bind(EQS_FAIL, SHORT, "13.05"),
-        _bind(EQS_OK, PINE, PINE_BUILDS),
-        _bind(EQS_OK, SHORT, SHORT_BUILDS),
-    ),
-    "StartTeleportAndCheckDestination_TeleportStart": (
-        _bind(EQS_OK, PINE, PINE_BUILDS),
-        _bind(EQS_OK, SHORT, SHORT_BUILDS),
-    ),
+    "StartTeleportAndCheckDestination_TeleportExecute": (_bind(EQS_FAIL, SHORT, "13.05"), *TELEPORT_OK),
+    "StartTeleportAndCheckDestination_TeleportStart": TELEPORT_OK,
     "State_Dashing": (
         _bind(MODULE, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash"),
               "12.09 13.01"),
