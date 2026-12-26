@@ -557,6 +557,27 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual((first["defuser_guid"], second["defuser_guid"]), (578, None))
         self.assertEqual(counts["BombPlantStartRPC invocations"], 2)
 
+    def test_defuse_rpc_pairs_add_taps_only_where_state_missed_the_boundary(self):
+        fields = [*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                  (1400, 30, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1400, 31, 88, "BombDefuseState", 1, None),
+                  (1450, 32, 46, "BombDefuseStopRPC", None, None),
+                  (1450, 33, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1500, 34, 88, "BombDefuseState", 0, None),
+                  (1600, 35, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1600, 36, 46, "BombDefuseStopRPC", None, None),
+                  (1650, 37, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1650, 38, 47, "BombDefuseStopRPC", None, None),
+                  (1700, 39, 88, "BombDefuseState", 1, None)]
+        self.write(fields, self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual(rows[0]["defuse_taps"], 4)
+        self.assertEqual(counts["BombDefuseStartRPC invocations"], 4)
+        self.assertEqual(counts["defuse start RPCs without a defusing write"], 3)
+        self.assertEqual(counts["defusing writes without a start RPC"], 1)
+        self.assertEqual(counts["defuse taps recovered from paired RPCs"], 2)
+
     def test_a_defuser_is_named_only_on_a_defused_round(self):
         """A defuse that was abandoned names nobody."""
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),

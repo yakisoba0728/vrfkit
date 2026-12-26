@@ -22,7 +22,9 @@ different sites fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
 `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps`) are
 filed into a round by time like the plant; a count is null, not 0, when the
 replay never replicates its field. `defuse_taps` counts every `BombDefuseState`
-= 1 write, the one that ends in a completed defuse included. `ceremony` is the class of the actor
+= 1 write (including the one that ends in a completed defuse) and unmatched
+start/stop pairs on the same component within one frame. A lone unpaired
+RPC is counted separately. `ceremony` is the class of the actor
 `BombGameState.ChosenCeremonyForRound` names, written after the round ends.
 """
 
@@ -64,6 +66,7 @@ PLANTED_RPC = "BombPlantedRPC"  # bare: the exporter's fallback for a call it cu
 RPC_PLANT_SITE = "BombPlantedRPC.PlantSite"
 PLANT_START = "BombPlantStartRPC"  # also its `.Planter` / `.PlantSite` parameter rows
 DEFUSE_STATE, DEFUSER, DEFUSE_SECTION = "BombDefuseState", "CurrentDefuser", "CurrentDefuseSection"
+DEFUSE_START, DEFUSE_STOP = "BombDefuseStartRPC.Defuser", "BombDefuseStopRPC"
 CEREMONY = "ChosenCeremonyForRound"
 #: `BombDefuseState` value of a defuse in progress; 0 is idle, 2 is defused.
 DEFUSING = 1
@@ -73,9 +76,10 @@ HALF_SECTION = 1
 DEFUSE_SLACK_MS = 100
 _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
                    PLANTED_RPC, RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
+                   DEFUSE_START, DEFUSE_STOP,
                    *PHASE_RPCS.values()])
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
-_FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "field_name", "value_i64", "value_str")
+_FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "value_i64", "value_str")
 
 SCHEMA = pa.schema([
     ("round_ordinal", pa.int32()), ("round_number", pa.int32()),
@@ -109,7 +113,9 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "BombDestination name disagrees with plant_site",
               "plant location sources disagree", "BombLocation rows on an unnamed actor",
               "BombDestination GUIDs named two sites", "truncated BombPlantedRPC rows",
-              "BombPlantStartRPC invocations",
+              "BombPlantStartRPC invocations", "BombDefuseStartRPC invocations",
+              "defuse start RPCs without a defusing write", "defusing writes without a start RPC",
+              "defuse taps recovered from paired RPCs",
               "BombDefuseState defusing writes", "CurrentDefuseSection rows",
               "ceremony GUIDs without a class", "ceremony GUIDs named two classes",
               "characterUltimateUsed events", "switchTeams events",
@@ -184,12 +190,13 @@ class _Fields:
         self.attempts, self.fields_seen = set(), set()
         self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
         self.rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
+        self.starts, self.stops = Counter(), Counter()
 
 
 def _checked(ordinal: int, row: dict) -> tuple:
     """`(name, time_ms, value_i64)` of a selected row whose ids and value are in range."""
     require_u32_keys(ordinal, row, "fields", "time_ms")
-    for key in ("packet_id", "actor_net_guid"):
+    for key in ("packet_id", "actor_net_guid", "object_net_guid"):
         if row.get(key) is not None:
             require_u32_keys(ordinal, row, "fields", key)
     name, value = row["field_name"], row["value_i64"]
@@ -250,6 +257,9 @@ def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
         if value == DEFUSING:
             counts["BombDefuseState defusing writes"] += 1
             seen.taps.append(t)
+    elif name in (DEFUSE_START, DEFUSE_STOP):
+        calls = seen.starts if name == DEFUSE_START else seen.stops
+        calls[t, row.get("actor_net_guid"), row.get("object_net_guid")] += 1
     elif name == DEFUSER:
         seen.defusers.append((t, value))
     elif name == DEFUSE_SECTION:
@@ -279,6 +289,19 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
         elif not _add_plant_source(seen, row, value, site_of, counts):
             _add_activity(seen, row, value, counts)
     counts["BombPlantStartRPC invocations"] = len(seen.attempts)
+    # A start has exactly one Defuser parameter. Its presence identifies
+    # the call even when the parameter has only a raw value. Never pair
+    # calls from different actors or components or count a matched start twice.
+    starts = Counter(t for t, _, _ in seen.starts.elements())
+    writes = Counter(seen.taps)
+    counts["BombDefuseStartRPC invocations"] = sum(starts.values())
+    counts["defuse start RPCs without a defusing write"] = sum((starts - writes).values())
+    counts["defusing writes without a start RPC"] = sum((writes - starts).values())
+    for t, actor, _ in (seen.starts & seen.stops).elements():
+        if actor and starts[t] == 1 and not writes[t]:
+            seen.taps.append(t)
+            seen.fields_seen.add(DEFUSE_STATE)
+            counts["defuse taps recovered from paired RPCs"] += 1
     return seen
 
 

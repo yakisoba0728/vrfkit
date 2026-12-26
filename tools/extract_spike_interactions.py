@@ -23,6 +23,9 @@ order per bomb actor: `BombDefuseState` 1 opens an attempt, 0 closes it as
 `cancelled`, 2 as `completed` (a start while one is open `supersedes` it). One
 with no closing write ends at the bomb actor's close as `bomb_closed` (the
 spike exploded mid-defuse) and is `open_at_end` only when the actor never closes.
+A stop followed by a restart in one frame can leave the state unchanged.
+Split only when the same component and defuser identify one open attempt
+and its bomb writes progress afterwards, without another state write.
 `CurrentDefuser` names the defuser (it follows the state write in the same
 packet). A completion's packet also writes the final `DefuseProgress` and
 section 2 after the state (24 of 24 completions), so both belong to the attempt;
@@ -31,7 +34,7 @@ a cancel's packet writes the reset to the checkpoint, which does not.
 `DefuseProgress` / `TimeRemainingToExplode` are reported as the raw numbers the
 game wrote (first, last and max inside the attempt; the value last written at
 or before the start and the end), with no unit assumed. The `Comp_BombEvents`
-defuse RPCs are matched to the attempts independently (start and defused on the
+defuse RPCs are matched to the resulting attempts (start and defused on the
 same `time_ms` and defuser, stop on an attempt's end `time_ms`, checkpoints by
 the attempt whose time span holds them); the agreements and every miss are
 counted. A short cancelled attempt is what players call a tap or a fake; the
@@ -52,6 +55,7 @@ import math
 import re
 import struct
 from collections import Counter, defaultdict
+from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 
@@ -115,7 +119,7 @@ COUNT_KEYS = (
     "plant sites from default A",
     "truncated BombPlantedRPC calls",
     "TimedBomb rows without a usable value", "TimedBomb rows with a non-finite value",
-    "defuse starts that superseded an open attempt",
+    "defuse starts that superseded an open attempt", "defuse restarts recovered from paired RPCs",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
     "defuse states of another value", "defusers written after the start",
     "defusers that changed within an attempt", "defuse attempts without a defuser",
@@ -275,20 +279,27 @@ def _scan(export: Path, counts: Counter) -> tuple:
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
-        packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
-        if packet < last_packet:
-            counts["rows out of packet order"] += 1
-        last_packet = max(last_packet, packet)
-        if name == "Instigator":
-            instigators[row["actor_net_guid"]].append(((row["time_ms"], packet, ordinal), row))
-        elif group.endswith(EVENTS_SUFFIX):
-            _rpc_row(row, ordinal, calls, open_calls, counts)
-        elif group.endswith(DESTINATION_SUFFIX):
-            location = _vector(row, counts)
-            effects.append({"time_ms": row["time_ms"], "packet_id": packet,
-                            "destination_net_guid": row["actor_net_guid"], "location": location})
-        else:
+    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask)
+    for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
+        first_call, writes = len(calls), []
+        for ordinal, row in frame:
+            packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
+            if packet < last_packet:
+                counts["rows out of packet order"] += 1
+            last_packet = max(last_packet, packet)
+            if name == "Instigator":
+                instigators[row["actor_net_guid"]].append(((time_ms, packet, ordinal), row))
+            elif group.endswith(EVENTS_SUFFIX):
+                _rpc_row(row, ordinal, calls, open_calls, counts)
+            elif group.endswith(DESTINATION_SUFFIX):
+                location = _vector(row, counts)
+                effects.append({"time_ms": time_ms, "packet_id": packet,
+                                "destination_net_guid": row["actor_net_guid"], "location": location})
+            else:
+                writes.append((ordinal, row))
+        if first_call < len(calls):
+            _restart(calls[first_call:], writes, bombs, defuses, counts)
+        for _, row in writes:
             _bomb_row(row, bombs, defuses, planted_at_site, counts)
     return calls, effects, bombs, defuses, planted_at_site, instigators
 
@@ -477,6 +488,33 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
     kind = RPC_MEMBERS[base][member]
     call["params"][member] = (_vector(row, counts) if kind == "vector"
                               else _scalar(row, kind, counts, "bomb RPC"))
+
+
+def _restart(calls, writes, bombs, defuses, counts):
+    """Recover 1 -> 1 transitions only with unambiguous same-frame evidence."""
+    if [c["rpc"] for c in calls] != [DEFUSE_STOP, DEFUSE_START] or not writes:
+        return
+    stop, start = calls
+    who = start["params"].get("Defuser")
+    if (not who or not all(start["key"][:2]) or stop["key"][:2] != start["key"][:2]
+            or stop["packet_id"] > start["packet_id"] or start["order"] >= writes[0][0]
+            or start["packet_id"] > writes[0][1]["packet_id"]):
+        return
+    # Actor closes are joined after this scan. An earlier bomb may still
+    # have a pending attempt, so require a unique bomb in this frame.
+    bomb = bombs.get(writes[0][1]["actor_net_guid"])
+    if not bomb or not bomb["open"] or bomb["open"]["defuser_net_guid"] != who:
+        return
+    time = start["time_ms"]
+    if (bomb["open"]["start_time_ms"] >= time
+            or any(row["actor_net_guid"] != bomb["guid"] for _, row in writes)
+            or {row["field_name"] for _, row in writes} - {"TimeRemainingToExplode", "DefuseProgress"}
+            or not any(row["field_name"] == "DefuseProgress" for _, row in writes)):
+        return
+    _close_defuse(bomb["open"], bomb, time, stop["packet_id"], "cancelled")
+    bomb["open"] = _new_defuse(time, start["packet_id"], bomb, who)
+    defuses.append(bomb["open"])
+    counts["defuse restarts recovered from paired RPCs"] += 1
 
 
 def _bomb_row(row, bombs, defuses, planted_at_site, counts):

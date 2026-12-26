@@ -377,6 +377,49 @@ class DefuseTests(SpikeFixture):
         self.assertEqual(attempt["sections_written"], [])
         self.assertIsNone(attempt["section_at_start"])
 
+    def test_stop_then_start_with_no_state_change_splits_before_progress(self):
+        doc = self.build(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6100, 51, BOMB_1, "DefuseProgress", value_f64=0.25),
+            bomb(6200, 52, BOMB_1, "CurrentDefuseSection", value_i64=1),
+            rpc(6400, 53, "BombDefuseStopRPC", bit_count=0),
+            ref(6400, 54, "BombDefuseStartRPC.Defuser", A["pawn"]),
+            bomb(6400, 55, BOMB_1, "DefuseProgress", value_f64=0.5),
+            defuse_state(6900, 56, 2),
+            bomb(6900, 56, BOMB_1, "CurrentDefuseSection", value_i64=2))
+        first, second = doc["defuse_attempts"]
+        self.assertEqual((first["outcome"], first["duration_ms"], first["progress_last"],
+                          first["end_packet_id"], first["sections_written"]), ("cancelled", 400, 0.25, 53, [1]))
+        self.assertEqual((second["outcome"], second["duration_ms"], second["progress_first"],
+                          second["start_packet_id"], second["section_at_start"], second["sections_written"]),
+                         ("completed", 500, 0.5, 54, 1, [2]))
+        self.assertEqual(doc["counts"]["defuse restarts recovered from paired RPCs"], 1)
+        self.assertEqual(doc["counts"]["defuse start RPCs without an attempt"], 0)
+
+    def test_a_previous_bomb_pending_actor_close_does_not_obscure_progress_on_the_current_one(self):
+        doc = self.build(
+            defuse_state(6000, 40, 1, actor=BOMB_2, defuser=B["pawn"]),
+            defuse_state(6200, 50, 1, defuser=A["pawn"]),
+            rpc(6400, 53, "BombDefuseStopRPC", bit_count=0),
+            ref(6400, 54, "BombDefuseStartRPC.Defuser", A["pawn"]),
+            bomb(6400, 55, BOMB_1, "DefuseProgress", value_f64=0.5),
+            defuse_state(6900, 56, 2))
+        self.assertEqual([a["bomb_net_guid"] for a in doc["defuse_attempts"]], [BOMB_2, BOMB_1, BOMB_1])
+
+    def test_ambiguous_or_explicit_defuse_boundaries_do_not_create_extra_attempts(self):
+        stop = rpc(6400, 53, "BombDefuseStopRPC", bit_count=0)
+        start = ref(6400, 54, "BombDefuseStartRPC.Defuser", A["pawn"])
+        progress = bomb(6400, 55, BOMB_1, "DefuseProgress", value_f64=0.5)
+        for rows in ([start], [stop, dict(start, object_net_guid=987)],
+                     [stop, dict(start, packet_id=52)], [stop, start, start],
+                     [stop, ref(6400, 54, "BombDefuseStartRPC.Defuser", B["pawn"])],
+                     [stop, start, dict(progress, actor_net_guid=BOMB_2)],
+                     [stop, start, *defuse_state(6400, 55, 0)]):
+            with self.subTest(rows=rows):
+                doc = self.build(defuse_state(6000, 50, 1, defuser=A["pawn"]), rows, progress)
+                self.assertEqual(len(doc["defuse_attempts"]), 1)
+                self.assertEqual(doc["counts"]["defuse restarts recovered from paired RPCs"], 0)
+
     def test_a_completion_records_the_sections_and_the_defused_flag(self):
         document = self.build(
             defuse_state(6000, 50, 1, defuser=A["pawn"]),
