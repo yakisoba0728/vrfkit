@@ -12,8 +12,17 @@ import math
 import struct
 
 import rpc_signatures as sig
+from export_scan import is_u32
 from replication_schema import main_declarations
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, check_typed_column, field_scope, same_coordinates
+
+
+def check_field(row, column, reason, *, expected=None):
+    """Check both the main stream coordinates and any supplied scalar evidence."""
+    if (not field_scope(row, None) or not same_coordinates(row, row)
+            or not is_u32(row["bit_count"])):
+        raise WireError(reason)
+    check_typed_column(row, column, reason, expected=expected)
 
 
 @dataclass(frozen=True)
@@ -41,7 +50,7 @@ ARMOR_CACHE = sig.DAMAGE_CLASSES[sig.ARMOR] + sig.CNC
 
 def armor_function(schema, handle):
     """Check the Blueprint declaration before reading a split call or an old body."""
-    if handle not in sig.DAMAGE:
+    if not is_u32(handle) or handle not in sig.DAMAGE:
         raise WireError("armor_function")
     fn = sig.DAMAGE[handle]
     schema.require(ARMOR_CACHE, handle, fn.name, fn.checksum)

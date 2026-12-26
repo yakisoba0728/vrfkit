@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 import rpc_signatures as sig
 import state_rpc_signatures as routes
 from domain_lifetimes import channel_opening
+from recovered_rpcs import check_field
 from wire_bits import ExactBits, PendingTuples, WireError, read_parquet, rows_at, text_mask
 
 MACHINES = {
@@ -96,7 +97,7 @@ class StateEvidence:
             return pc.and_(pc.is_in(batch.column("actor_net_guid"), selected),
                            text_mask(batch, "field_name", pc.is_in, names))
 
-        return PendingTuples(mask, [*columns, "value_i64"], limit_bytes=limit_bytes)
+        return PendingTuples(mask, columns, limit_bytes=limit_bytes)
 
     def observe(self, rows):
         for i, row in rows:
@@ -135,8 +136,8 @@ class StateEvidence:
         target = bits.packed()
         bits.finish()
         name, outer = self.registry.get(target, (None, None))
-        if (field["value_i64"] not in (None, target) or target & 1
-                or (target and (not name or outer != actor))):
+        check_field(field, "value_i64", "machine_target", expected=target)
+        if target & 1 or (target and (not name or outer != actor)):
             raise WireError("machine_target")
         return {"physical_row_ordinal": i, "time_ms": field["time_ms"], "packet_id": field["packet_id"],
                 "offset_ms": delay, "object_net_guid": machine, "state_net_guid": target,
@@ -164,6 +165,7 @@ class StateEvidence:
                 or peer["compatible_checksum"] is not None or peer["bit_count"] != 9
                 or peer["raw_bits"] != bytes(2)):
             raise WireError("empty_command_peer")
+        check_field(peer, None, "empty_command_peer")
 
     def _covers(self, row, ordinal):
         start = ordinal - 2 * routes.COVERS.index(row["group_path"])
@@ -200,7 +202,8 @@ class StateEvidence:
             raise WireError("chunk_initialization")
         bits = ExactBits(init["raw_bits"], 32)
         count = bits.i32()
-        if count <= 0 or init["value_i64"] not in (None, count):
+        check_field(init, "value_i64", "chunk_count", expected=count)
+        if count <= 0:
             raise WireError("chunk_count")
         return {"physical_row_ordinal": i, "packet_id": init["packet_id"],
                 "time_ms": init["time_ms"], "count": count}
@@ -230,6 +233,7 @@ class StateEvidence:
             if not obj or obj & 1 or name != other or owner != actor:
                 raise WireError("projectile_peer")
             return {"redirect_row": i}
+        check_field(peer, None, "projectile_peer")
         if (peer["bit_count"] != 0 or peer["raw_bits"] is not None
                 or peer["compatible_checksum"] is not None):
             raise WireError("projectile_peer")

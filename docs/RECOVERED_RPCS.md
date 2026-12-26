@@ -68,7 +68,9 @@ held 5,872,420 primary windows. The table counts each exactly once.
    actor and object, including the outer actor of a dynamic component.
    A placed actor can open with no class path. Check its exact instance,
    `PersistentLevel` and level package instead. The two Plummet instance
-   suffixes have a restricted shape.
+   suffixes have a restricted shape. A preserved call has no typed
+   projection. A supporting field can supply only its expected scalar,
+   and that scalar must agree with the raw bits.
 2. Use the **declared slot count** of the candidate ClassNetCache. The
    largest exported handle only describes what this replay has declared
    so far. Checkpoint group declarations can confirm the count or veto a
@@ -110,7 +112,7 @@ for the empty state and projectile commands.
 | Family | Calls | Checks and limits |
 |---|---:|---|
 | Damage sections | 696,673 | 477,808 life notifications, 111,911 new owners and 106,954 clears. Owners resolve to a damage handler with an outer. A life notification can omit the amount while transmitting `bNewAlive` |
-| State-machine resets with own state | 281,393 | One later `CurrentState` write on the same tick, actor, component and channel, with a state owned by that actor. The write retains its own packet and ordinal |
+| State-machine resets with own state | 281,393 | One later `CurrentState` write on the same tick, actor, component and channel, with a state owned by that actor. The write retains its own packet and ordinal. Its packet cannot precede the command |
 | Synchronized timers | 157,283 | 108,436 expiry writes, 26,406 duration calls and 22,441 stops. A duration can be omitted on the measured expand timer |
 | Tactical map and teleport | 127,662 | Six slots on the early route and twelve later. 31,268 single clicks and 24,732 array calls. Also clears, stops and map closes |
 | Attacker and defender announcers | 98,311 | A static event and package, three-bit priority 3, three audience flags, a binary64 timeout of 1 or 5, one switch pair and a signed seed. Switch words were both zero. Keep them as words |

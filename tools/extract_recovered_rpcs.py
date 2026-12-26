@@ -17,14 +17,16 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
+from export_scan import is_u32
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
-from recovered_rpcs import ARMOR_CACHE, Schema, decode
+from recovered_rpcs import ARMOR_CACHE, Schema, check_field, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import ExactBits, PendingTuples, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
+from wire_bits import (VALUE_COLUMNS, ExactBits, PendingTuples, WireError, column_rows, iter_selected,
+                       raw_hex, read_parquet, text_mask)
 
 PENDING_LIMIT = 64 << 20  # Four independent selections at most.
 
@@ -32,7 +34,7 @@ INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parque
           "checkpoint_export_groups.parquet", "events.parquet")
 IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
             "group_path", "field_name", "handle", "compatible_checksum", "bit_count")
-COLUMNS = [*IDENTITY, "raw_bits"]
+COLUMNS = [*IDENTITY, "raw_bits", *VALUE_COLUMNS]
 ACTOR_CLASSES = {
     sig.ARMOR: {"LightArmorItem_C", "HeavyArmorItem_C", "PlasmaArmorItem_C"},
     sig.HEALTH: {
@@ -58,17 +60,20 @@ ACTOR_CLASSES = {
 }
 
 
-def schema_for(export):
-    manifest = load_manifest(export)
+def schema_for(export, manifest=None):
+    if manifest is None:
+        manifest = load_manifest(export)
     groups = read_parquet(export / "checkpoint_export_groups.parquet",
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
     for path, count in column_rows(groups):
-        if path is None:
-            raise ValueError("checkpoint declaration has null group_path")
+        if not isinstance(path, str):
+            raise ValueError("checkpoint declaration has null group_path or invalid label")
         if (path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS
                 or path in sig.PANEL_SLOTS or path in sig.OBJECT_SLOTS or path == sig.GAMEPLAY.path
                 or path == sig.state.WAVE + ":MulticastInitialize"):
+            if not is_u32(count):
+                raise ValueError("invalid checkpoint declared_slots")
             slots[path].add(count)
     return Schema.read(manifest, slots)
 
@@ -84,13 +89,14 @@ def _reset_state(rows, source, ordinal, schema, registry):
         raise WireError("missing_or_ambiguous_state")
     index, state = rows[0]
     if (index <= ordinal or _state_key(state) != _state_key(source)
-            or state["group_path"] != sig.STATE or state["handle"] != 2
+            or state["packet_id"] < source["packet_id"] or state["group_path"] != sig.STATE or state["handle"] != 2
             or (state["field_name"], state["compatible_checksum"]) != sig.CURRENT):
         raise WireError("state_identity")
     schema.require(sig.STATE, 2, *sig.CURRENT)
     bits = ExactBits(state["raw_bits"], state["bit_count"])
     ref = bits.packed()
     bits.finish()
+    check_field(state, "value_i64", "state_reference", expected=ref)
     path, outer = registry.get(ref, (None, None))
     if not ref or ref & 1 or not path or outer != source["actor_net_guid"]:
         raise WireError("state_reference")
@@ -106,6 +112,7 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
               "raw_bits_hex": raw_hex(raw), "actor_class": cls,
               "call": None, "state_observation": None}
     try:
+        check_field(row, None, "route_identity")
         if (row["field_name"] != sig.UNRESOLVED or row["handle"] != 0xffffffff
                 or row["compatible_checksum"] is not None):
             raise WireError("route_identity")
@@ -121,7 +128,7 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
             if obj is not None or cls != leaf:
                 raise WireError("cover_actor")
         else:
-            if not actor or not obj or registry.get(obj) != (leaf, actor):
+            if not actor or not obj or obj == actor or registry.get(obj) != (leaf, actor):
                 raise WireError("component_identity")
             if leaf in sig.state.PROFILES and obj & 1:
                 raise WireError("component_identity")
@@ -186,7 +193,7 @@ def _commands(export, schema, registry, actors, evidence, state_evidence):
         panels = PanelEvidence.pending(schema, registry, cap)
     if not names and states is None and panels is None:
         evidence.objects = ObjectEvidence()
-        return iter_selected(path, COLUMNS, _command_mask())
+        return iter_selected(path, COLUMNS, _command_mask(), require_columns=True)
 
     commands = PendingTuples(_command_mask(), COLUMNS, limit_bytes=cap)
     collect = [commands]

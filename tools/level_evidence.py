@@ -5,7 +5,7 @@ from collections import defaultdict
 
 import rpc_signatures as sig
 from domain_lifetimes import channel_opening
-from wire_bits import WireError, column_records, read_parquet
+from wire_bits import WireError, column_records, read_parquet, require_u32_keys
 
 
 def level_identity(key, actor, obj, leaf, registry, actors):
@@ -30,6 +30,7 @@ class LevelEvidence:
             self.actors[row["actor_net_guid"]].append((ordinal, row))
         for ordinal, row in enumerate(events):
             if row["group"] == "roundStarted":
+                require_u32_keys(ordinal, row, "events", "time1")
                 self.rounds[row["time1"]].append(ordinal)
 
     @classmethod

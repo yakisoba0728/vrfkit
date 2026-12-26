@@ -24,6 +24,7 @@ from atomic_io import console, load_manifest
 from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
+from summary_counters import is_u64_count
 from wire_bits import ExactBits, WireError
 
 
@@ -78,9 +79,11 @@ class Trace:
     @classmethod
     def read(cls, stream, manifest):
         quality = manifest["quality"]
-        if any(quality[key] for key in ("unknown_chunks", "replay_data_trailing_bytes",
-                                        "frame_non_finite_times")):
-            raise ValueError("incomplete main stream")
+        errors = ("unknown_chunks", "replay_data_trailing_bytes", "frame_non_finite_times")
+        if (any(not is_u64_count(quality[k]) or quality[k] for k in errors)
+                or not is_u64_count(quality["export_groups"])
+                or not is_u64_count(quality["net"]["packets"])):
+            raise ValueError("incomplete main stream or invalid quality counters")
         members = main_declarations(manifest)
         paths = {g["path_name_index"]: g["path"] for g in manifest["net_field_export_groups"]}
         if not all(map(is_u32, paths)) or len(paths) != len(members) or len(paths) != quality["export_groups"]:
@@ -143,7 +146,8 @@ class Trace:
 
     def require(self, path, handle, name, checksum):
         cmd = self.fields.get((path, handle))
-        if cmd is None or (cmd.name, cmd.checksum) != (name, checksum):
+        if (not is_u32(handle) or not is_u32(checksum) or cmd is None
+                or (cmd.name, cmd.checksum) != (name, checksum)):
             raise ValueError("missing or inconsistent declaration")
         return cmd
 
@@ -156,11 +160,11 @@ def check_calls(trace, records):
         row, call = record["identity"], record["call"]
         if not call or record["status"] != "decoded":
             raise ValueError("rejected call in recovered RPCs")
-        if not 0 <= row["packet_id"] < trace.packets:
+        if not is_u32(row["packet_id"]) or not is_u32(row["time_ms"]) or row["packet_id"] >= trace.packets:
             raise ValueError("packet outside main stream")
         cmd = trace.require(call["declaration_group"], call["function_handle"], call["function"],
                             call["function_checksum"])
-        if cmd.slots != call["slots"]:
+        if not is_u32(call["slots"]) or cmd.slots != call["slots"]:
             raise ValueError("main-stream slot count mismatch")
         for arg in call["parameters"]:
             param = trace.require(call["parameter_group"], arg["handle"], arg["name"], arg["compatible_checksum"])
@@ -189,7 +193,7 @@ def check(export, path):
     manifest = load_manifest(export)
     with path.open(encoding="ascii") as stream:
         trace = Trace.read(stream, manifest)
-    schema = rpc.schema_for(export)
+    schema = rpc.schema_for(export, manifest)
     registry, actors = registries(export, False)
     calls = rpc.observations(export, schema, registry[None], actors[None])
     with closing(calls):

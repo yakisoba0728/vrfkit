@@ -380,6 +380,41 @@ def calls(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_unresolved_window_needs_unprojected_bytes_and_integer_coordinates(self):
+        schema = rpc.Schema(BUILD, DAMAGE, {ARMOR: {3}})
+        row = unresolved("AttachedDamageSection", command(0, 2), 42)
+
+        def read_observation(**changes):
+            source = dict(row, **changes)
+            reg = {source["object_net_guid"]: (sig.ARMOR, 22)}
+            return extractor.observation(source, 3, schema, reg, {22: "HeavyArmorItem_C"})
+
+        self.assertEqual(read_observation()["status"], "decoded")
+        for key in ("actor_net_guid", "object_net_guid", "channel_index", "time_ms", "packet_id", "handle"):
+            with self.subTest(key=key):
+                self.assertIsNone(read_observation(**{key: float(row[key])})["call"])
+        for edit in (dict(value_i64=0), dict(value_bool=False), dict(value_f64=0.), dict(value_str=""),
+                     dict(object_net_guid=22), dict(checkpoint_index=0, checkpoint_id="cp")):
+            with self.subTest(edit=edit):
+                self.assertIsNone(read_observation(**edit)["call"])
+
+    def test_wrong_state_projection_or_earlier_packet_cannot_corroborate_reset(self):
+        reset = unresolved("ZoomStateMachine", command(0, 1))
+        for edit in (dict(packet_id=229), dict(value_i64=903), dict(value_bool=False),
+                     dict(value_str=""), dict(value_f64=904.)):
+            with self.subTest(edit=edit):
+                root = self.tmp()
+                doc = extractor.extract(fixture(root, [reset, current(**edit)]), root / "out")
+                self.assertEqual(doc["counts"]["rejected"], 1)
+                (record,) = calls(root / "out")
+                self.assertIsNone(record["state_observation"])
+
+    def test_checkpoint_slot_counts_are_unsigned_integers(self):
+        root = self.tmp()
+        src = fixture(root, [], slot_count=3.)
+        with self.assertRaises(ValueError):
+            extractor.schema_for(src)
+
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(extractor.extract, fixture(self.tmp(), []))
 

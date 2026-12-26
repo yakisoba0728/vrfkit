@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from export_scan import is_u32
 from wire_bits import iter_selected, read_selected, require_text_columns, require_u32_keys, text_mask
 
 END_OF_PACKET = float("inf")
@@ -103,11 +104,16 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False)
     RPC evidence requires a channel as well as an actor. Preserve the
     opening-packet and close rules of the caller, including across a wake.
     """
+    coordinates = ("actor_net_guid", "channel_index", "time_ms", "packet_id")
+    if not all(is_u32(row[k]) for k in coordinates):
+        return None
     opening = active = last = None
     asleep = closed = False
     for ordinal, event in entries:
         time, packet = event["time_ms"], event["packet_id"]
-        if closed or last and (time < last[0] or packet < last[1]):
+        if (closed or not all(is_u32(event[k]) for k in coordinates)
+                or event["actor_net_guid"] != row["actor_net_guid"]
+                or last and (time < last[0] or packet < last[1])):
             return None
         last = time, packet
         if event["event"] == "open":
