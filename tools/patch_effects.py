@@ -17,8 +17,8 @@ from domain_lifetimes import replay_openings
 from effect_links import witness
 from export_scan import is_u32
 from inventory_slots import reference
-from wire_bits import (WireError, check_typed_column, finite_measurements, iter_selected, movement_key, pack_u32_keys,
-                       require_u32_keys, same_coordinates, valid_window)
+from wire_bits import (OBJECT_COORDINATES, WireError, check_typed_column, finite_measurements, iter_selected,
+                       movement_key, pack_u32_keys, require_u32_keys, same_coordinates, valid_window)
 
 # The measured owners, including those that only send the component prefix.
 CLASSES = {
@@ -232,7 +232,7 @@ class Patch:
         cells = self.snapshot()
         out = {
             "kind": "effect" if effect is not None else "damage_causer", "physical_row_ordinal": ordinal,
-            **{k: row[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid")},
+            **{k: row[k] for k in OBJECT_COORDINATES},
             "patch_net_guid": self.actor, "patch_class": self.path, "component_net_guid": self.component,
             "patch_owner": self.refs.get("Owner"), "patch_instigator": self.refs.get("Instigator"),
             "component_active": self.prefix.get("bIsActive"), "final_count": self.prefix.get("FinalCount"),

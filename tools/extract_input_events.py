@@ -46,7 +46,8 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, load_manifest, run_json_cli
 from domain_report import closed_counts
 from input_event import BUILDS as ACTION_BUILDS
-from wire_bits import OTHER_TYPED, Bits, WireError, iter_selected, require_selected_keys, text_mask, valid_window
+from wire_bits import (COORDINATE_COLUMNS, OTHER_TYPED, Bits, WireError, iter_selected,
+                       require_selected_keys, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -57,8 +58,7 @@ TAG_BITS, FLAG_BITS = 4, 1
 #: Distinct payload values kept per subtype before new ones are only counted.
 PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
-_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "group_path", "handle", "field_name", "bit_count", "raw_bits", "value_i64"]
+_COLUMNS = [*COORDINATE_COLUMNS, "field_name", "bit_count", "raw_bits", "value_i64"]
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",

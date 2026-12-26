@@ -20,7 +20,7 @@ import rpc_signatures as sig
 from recovered_rpcs import check_field
 from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
-COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
+COLUMNS = actions.TYPED_COLUMNS
 PHASE = "MulticastSetPhase.NewPhase"
 CLIENT_PHASE = "ClientGamePhaseBegin.NewPhase"
 STATES = {

@@ -21,8 +21,13 @@ _VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value
 VALUE_COLUMNS = tuple(_VALUE_TYPES)
 # Canonical field projections. Tuple readers rely on this order even when
 # the Parquet columns are stored in a different order.
-COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
-                      "object_net_guid", "group_path", "handle")
+ACTOR_COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
+OBJECT_COORDINATES = (*ACTOR_COORDINATES, "object_net_guid")
+GROUP_COORDINATES = (*OBJECT_COORDINATES, "group_path")
+COORDINATE_COLUMNS = (*GROUP_COORDINATES, "handle")
+FIELD_IDENTITY = (*GROUP_COORDINATES, "field_name", "handle", "compatible_checksum", "bit_count")
+PROPERTY_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path",
+                    "field_name", "bit_count", "raw_bits", *VALUE_COLUMNS]
 RAW_FIELDS = [*COORDINATE_COLUMNS, "field_name", "compatible_checksum", "bit_count", "raw_bits"]
 FIELDS = [*RAW_FIELDS, *VALUE_COLUMNS]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]

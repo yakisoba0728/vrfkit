@@ -4,7 +4,7 @@ from __future__ import annotations
 # Retain this import for callers using effect_links.write_line.
 from atomic_io import write_line as write_line
 from inventory_slots import reference
-from wire_bits import InputError, WireError, has_other_typed, raw_hex, same_coordinates
+from wire_bits import FIELD_IDENTITY, InputError, WireError, has_other_typed, raw_hex, same_coordinates
 
 REFERENCES = {"Owner": (11, 1022089157), "Instigator": (13, 220456479)}
 
@@ -40,9 +40,7 @@ def actor_ref(row, declared):
 def witness(row, ordinal, value):
     """Self-contained main-stream write. Preserve a literal null reference (0)."""
     record = {"physical_row_ordinal": ordinal,
-              **{k: row[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid",
-                                    "object_net_guid", "group_path", "field_name", "handle",
-                                    "compatible_checksum", "bit_count")}}
+              **{k: row[k] for k in FIELD_IDENTITY}}
     if _private(row):
         return dict(record, value=None, raw_bits_hex=None, redacted=True)
     return dict(record, value=value, raw_bits_hex=raw_hex(row["raw_bits"]))

@@ -24,8 +24,9 @@ from atomic_io import console
 from export_scan import discover_exports
 from replication_schema import registries
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import (VALUE_COLUMNS, ExactBits, check_typed_column, finite_vectors, iter_text_matches,
-                       remember_checkpoint, require_u32_keys, same_coordinates, vector_text_matches)
+from wire_bits import (FIELD_IDENTITY, VALUE_COLUMNS, ExactBits, check_typed_column, finite_vectors,
+                       iter_text_matches, remember_checkpoint, require_u32_keys, same_coordinates,
+                       vector_text_matches)
 
 ROOT = "/Game/Characters/Paprika/S0/Ability_"
 PROXY = ROOT + "X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C"
@@ -43,8 +44,7 @@ PROJECTILES = (PULL, FLASH)
 CLASSES = (*PROJECTILES, PROXY)
 FIELDS = {MOVEMENT: (10, 2749104612), PARENT: (4, 3846863854), POINT: (15, 2469525580),
           STOP: (9, None), HIT: (0, 2537364069)}
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-           "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits", "value_str"]
+COLUMNS = [*FIELD_IDENTITY, "raw_bits", "value_str"]
 SCALES = (1, 10, 100)
 COUNTS = ("rows", "one_width", "compared", "typed_mismatches", "tracks", "aims", "anchors", "older_pickups",
           "pairs", "pair_1", "pair_10", "pair_100", "segments", "segment_1", "segment_10", "segment_100", "overlap_1",

@@ -51,9 +51,10 @@ from extract_recovered_rpcs import observation, schema_for
 from player_identity import load_player_bodies, owner_history, pending_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
-from wire_bits import (VALUE_COLUMNS, InputError, PendingTuples, check_typed_column, counted_vector, indexed_member,
-                       iter_selected, owner_or_group, packed_guid, parse_array, require_field_keys,
-                       require_u32_keys, same_number, selected_guid_names, text_mask, unique_names, valid_window)
+from wire_bits import (GROUP_COORDINATES, VALUE_COLUMNS, InputError, PendingTuples, check_typed_column,
+                       counted_vector, indexed_member, iter_selected, owner_or_group, packed_guid, parse_array,
+                       require_field_keys, require_u32_keys, same_number, selected_guid_names, text_mask,
+                       unique_names, valid_window)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -70,8 +71,7 @@ CURSOR_HANDLE, VECTOR_WIDTH = 2, 192
 #: The handle of each multi-click `WorldLocation` element in its array window.
 MULTI_ELEMENT_HANDLE = 1
 UNRESOLVED_PAYLOAD = "__vrfkit_unresolved_class_net_cache_payload__"
-_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path",
-            "field_name", "handle", "bit_count", "raw_bits", *VALUE_COLUMNS]
+_COLUMNS = [*GROUP_COORDINATES, "field_name", "handle", "bit_count", "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "cursor rows", "cursor rows from an unnamed group", "cursor rows without a usable vector",
     "unnamed group rows not read", "unresolved map targeting RPC payloads",

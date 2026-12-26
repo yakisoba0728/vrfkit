@@ -22,8 +22,8 @@ import pyarrow.compute as pc
 from atomic_io import console, load_manifest
 from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
-from wire_bits import (VALUE_COLUMNS, array_window, iter_selected, require_field_keys,
-                       require_text_columns, require_u32_keys, same_number, text_mask,
+from wire_bits import (GROUP_COORDINATES, OBJECT_COORDINATES, VALUE_COLUMNS, array_window, iter_selected,
+                       require_field_keys, require_text_columns, require_u32_keys, same_number, text_mask,
                        valid_window, vector_text)
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
@@ -170,12 +170,11 @@ def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
         raise ValueError("unexpected typed value on raw array parent")
     require_field_keys(0, parent)
     require_u32_keys(0, parent, "array parent", "channel_index", "handle")
-    scope = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
     path_point = parent["field_name"].startswith("MulticastSetPath.")
     for (name, (handle, width, raw, column, value)), child in zip(expected.items(), emitted):
         if child["field_name"] != name:
             raise ValueError(f"child path {child['field_name']} != {name}")
-        if any(child[key] != parent[key] or type(child[key]) is not type(parent[key]) for key in scope):
+        if any(child[key] != parent[key] or type(child[key]) is not type(parent[key]) for key in GROUP_COORDINATES):
             raise ValueError(f"{name}: child context differs from parent")
         if type(child["handle"]) is not int or child["handle"] != (parent["handle"] if path_point else handle):
             raise ValueError(f"{name}: wrong exported handle {child['handle']}")
@@ -202,10 +201,7 @@ def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
 def relevant_rows(export: Path, compare_typed: bool):
     columns = ["group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits"]
     if compare_typed:
-        columns += [
-            "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "handle", *VALUE_COLUMNS,
-        ]
+        columns += [*OBJECT_COORDINATES, "handle", *VALUE_COLUMNS]
     parents = [key[1] for key in ROUTES]
     parent_names = pa.array(parents)
 

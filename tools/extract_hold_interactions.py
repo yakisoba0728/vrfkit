@@ -27,7 +27,7 @@ from wire_bits import PendingTuples, WireError, iter_selected, require_u32_keys,
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
 PENDING_LIMIT = 64 << 20  # Shared across the input, clock and optional effect selections.
-COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
+COLUMNS = actions.TYPED_COLUMNS
 COUNTS = ("user_packets", "starts", "clears", "change_only", "rewrites", "unlinked_rewrites",
           "orphan_clears", "closed", "interrupted", "clock_replaced", "open_at_end", "rejected",
           "auth_packets", "reciprocal_starts", "clock_offsets", "with_progress", "progress_samples",

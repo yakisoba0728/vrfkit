@@ -21,8 +21,9 @@ import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
-from wire_bits import (VALUE_COLUMNS, Bits as _Bits, InputError, WireError, fastarray_header, field_pairs,
-                       iter_selected, raw_hex, remember_checkpoint, same_coordinates, text_mask)
+from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits as _Bits, InputError, WireError,
+                       fastarray_header, field_pairs, iter_selected, raw_hex, remember_checkpoint,
+                       same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -63,9 +64,6 @@ ACCEPTED_BUILDS = {
 }
 #: Per-observation totals, reported overall and for every route and stream.
 METRICS = ("rows", "structural_exact", "rejected", "deleted_items", "changed_items", "raw_fields")
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path", "handle", "field_name",
-           "compatible_checksum", "bit_count", "raw_bits"]
 
 
 class Bits(_Bits):

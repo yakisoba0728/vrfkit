@@ -41,8 +41,8 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import character_asset, is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, actor_class_names, character_deaths, check_typed_column,
-                       finite_vector_text, iter_selected, load_net_guids, require_field_keys,
+from wire_bits import (OBJECT_COORDINATES, VALUE_COLUMNS, InputError, actor_class_names, character_deaths,
+                       check_typed_column, finite_vector_text, iter_selected, load_net_guids, require_field_keys,
                        require_text_columns, require_u32_keys, text_mask)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
@@ -156,8 +156,7 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
     return None, None
 
 
-_DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-                   "field_name", "group_path", "raw_bits", "bit_count", *VALUE_COLUMNS]
+_DAMAGE_COLUMNS = [*OBJECT_COORDINATES, "field_name", "group_path", "raw_bits", "bit_count", *VALUE_COLUMNS]
 
 
 def invocations(export: Path, counts: Counter, *, collect=()):

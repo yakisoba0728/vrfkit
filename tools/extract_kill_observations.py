@@ -17,9 +17,9 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
-from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, checkpoint_groups, column_values,
-                       declaration_index, exact_ref, field_scope, iter_selected, parse_array, read_parquet,
-                       remember_checkpoint, same_number, text_mask, uint32_column, valid_window,
+from wire_bits import (OBJECT_COORDINATES, VALUE_COLUMNS, InputError, check_typed_column, checkpoint_groups,
+                       column_values, declaration_index, exact_ref, field_scope, iter_selected, parse_array,
+                       read_parquet, remember_checkpoint, same_number, text_mask, uint32_column, valid_window,
                        weapon_theme)
 
 SCHEMA_VERSION = 1
@@ -191,8 +191,7 @@ def _leaves(parent, declaration, table):
 
 # The ledger retains untimed observations as unmatched. Validate every present
 # coordinate before comparing it, including optional clocks and channel numbers.
-_COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-           "checkpoint_index", "checkpoint_id")
+_COORDS = (*OBJECT_COORDINATES, "checkpoint_index", "checkpoint_id")
 
 
 def _coordinates(row, table):

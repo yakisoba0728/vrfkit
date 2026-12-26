@@ -15,7 +15,8 @@ from atomic_io import write_line
 from continuous_values import scalar, small
 from effect_links import witness
 from inventory_slots import BUILDS, reference
-from wire_bits import VALUE_COLUMNS, WireError, check_typed_column, iter_selected, same_coordinates, text_mask
+from wire_bits import (COORDINATE_COLUMNS as ID, VALUE_COLUMNS, WireError, check_typed_column,
+                       iter_selected, same_coordinates, text_mask)
 
 BASE = "/Script/ShooterGame.DamageableComponent"
 CNC = BASE + "_ClassNetCache"
@@ -38,7 +39,6 @@ POSITIONS = ((0, 1, 2, 3, 5, 7, 15, 18, 19, 20, 22, 27),
              (0, 1, 2, 3, 5, 7, 16, 20, 21, 22, 24, 29))
 LATE = {"13.10", "13.11", "china-13.11"}
 MIDDLE = {"13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09"}
-ID = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 
 
 def wanted(event):

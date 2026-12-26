@@ -13,7 +13,7 @@ from effect_links import actor_ref
 from inventory_slots import reference
 import recovered_rpcs
 import rpc_signatures as sig
-from wire_bits import ExactBits, WireError, check_typed_column, field_scope, same_coordinates
+from wire_bits import COORDINATE_COLUMNS, ExactBits, WireError, check_typed_column, field_scope, same_coordinates
 
 BASIC = sig.DAMAGE_CLASSES[sig.ARMOR]
 NATIVE = sig.DAMAGE_CLASSES[sig.PREVENT]
@@ -27,8 +27,7 @@ REGEN = PLASMA + ":ForceRegenPoolUpdate"
 PATHS = ({BASIC, NATIVE, *ITEMS} | {g + CNC for g in (BASIC, NATIVE, *ITEMS)}
          | {sig.DAMAGE[1].path, sig.LIFE.path, REGEN})
 BUILDS = {sig.PREFIX + b for b in sig.BUILDS - {"12.10", "12.11", "13.00"}}
-SAME_CALL = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-             "group_path", "handle", "checkpoint_index", "checkpoint_id")
+SAME_CALL = (*COORDINATE_COLUMNS, "checkpoint_index", "checkpoint_id")
 MEMBERS = {2: ("bAlive", 622178691), 3: ("Life", 962760191), 5: ("LastKnownDamageOwner", 205313645)}
 PLASMA_CALLS = (
     ("force_pool", "ForceRegenPoolUpdate", 755830517),

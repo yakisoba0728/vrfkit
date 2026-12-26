@@ -61,7 +61,7 @@ def _equipment(row, index, build, declared, registry):
             "raw_bits_hex": row["raw_bits"].hex(), "bit_count": row["bit_count"]}
 
 
-_COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
+_COLUMNS = actions.TYPED_COLUMNS
 
 
 def _mask(batch):

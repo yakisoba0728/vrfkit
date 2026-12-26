@@ -67,7 +67,7 @@ from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import read_round_starts
 from player_identity import load_player_bodies, pending_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
                        optional_scalar, read_selected, require_field_keys, string_codes, text_mask,
                        unique_names)
 
@@ -97,8 +97,6 @@ BOMB_FIELDS = {"BombDefuseState": "enum", "CurrentDefuser": "ref", "CurrentDefus
                "DefuseProgress": "float", "TimeRemainingToExplode": "float",
                "BombHasBeenDefused": "bool", "PlantedAtSite": "enum"}
 _BOMB_FIELD_SET = frozenset(BOMB_FIELDS)
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "plant RPC calls", "defuse RPC calls", "bomb RPC calls sharing a packet",
     "bomb RPC unrecognised calls", "bomb RPC unrecognised members",

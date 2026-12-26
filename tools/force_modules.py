@@ -11,14 +11,15 @@ import struct
 from continuous_values import scalar, small, transform
 from inventory_slots import BUILDS, reference
 from levitation_force import APPLY, BASE, CNC, REMOVE, SIGNATURES
-from wire_bits import ExactBits, MAX_ELEMENTS, WireError, check_typed_column, same_coordinates
+from wire_bits import (COORDINATE_COLUMNS, ExactBits, MAX_ELEMENTS, WireError,
+                       check_typed_column, same_coordinates)
 
 CLEAN = "NetMulticastEnforceEndOfLifeCleanup"
 ACTIVE = "AuthActivePredictedForceModules"
 CLEANED = "ModulesCleanedUpByServer"
 CLEANUP = CLEAN + "." + CLEANED
 PATHS = {BASE, CNC, *(BASE + ":" + fn for fn in (APPLY, REMOVE, CLEAN))}
-IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
+IDENTITY = COORDINATE_COLUMNS
 PREDICTED = {
     2: (ACTIVE, 888626701), 3: ("Source", 2427081626), 4: ("ModuleType", 2309649446),
     5: ("ModuleDuration", 154958707), 6: ("Character", 3957230133),

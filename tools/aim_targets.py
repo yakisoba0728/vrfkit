@@ -9,7 +9,8 @@ from __future__ import annotations
 from itertools import groupby
 
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, check_typed_column, field_scope, parse_array, same_array_source, valid_window
+from wire_bits import (GROUP_COORDINATES as COORDS, InputError, WireError, check_typed_column, field_scope,
+                       parse_array, same_array_source, valid_window)
 
 PREFIX = "/Script/InputTooling.AimTooling"
 SKELETAL = PREFIX + "SkeletalTargetComponent"
@@ -29,7 +30,6 @@ MEMBERS = {2: ("AttachParent", 4168371630), 4: ("AttachChildren", 810359350), 5:
            14: ("bShouldBeAttached", 78135473), 19: ("TargetID", 2097128563)}
 ORDER = {SKELETAL: (2, 14, 19), POINTS: (2, 4, 14, 19)}
 EXPANDED = (2, 5, 4, 14, 19)
-COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 
 
 def _key(row):

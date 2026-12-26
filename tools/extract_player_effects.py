@@ -28,8 +28,8 @@ import pyarrow.parquet as pq
 from atomic_io import load_manifest, run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
-from wire_bits import (indexed_member, iter_selected, load_net_guids, optional_scalar,
-                       require_selected_keys, require_text_columns, text_mask)
+from wire_bits import (GROUP_COORDINATES, VALUE_COLUMNS, indexed_member, iter_selected, load_net_guids,
+                       optional_scalar, require_selected_keys, require_text_columns, text_mask)
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
@@ -43,9 +43,8 @@ RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",
     "MulticastStopContinuousEffect": "continuous_stop",
 }
-CONTEXT = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path"]
-COLUMNS = [*CONTEXT, "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
+CONTEXT = list(GROUP_COORDINATES)
+COLUMNS = [*CONTEXT, "field_name", *VALUE_COLUMNS]
 EVIDENCE_COLUMNS = ["handle", "compatible_checksum", "bit_count", "raw_bits"]
 #: Totals printed with their zeros, in published order.
 COUNTERS = ("blind_update", "continuous_start", "continuous_stop",

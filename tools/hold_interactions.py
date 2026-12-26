@@ -11,7 +11,8 @@ import struct
 
 from export_scan import is_u32
 from inventory_slots import BUILDS, reference
-from wire_bits import Bits, InputError, WireError, check_typed_column, parse_array, same_number
+from wire_bits import (GROUP_COORDINATES as ID, Bits, InputError, WireError, check_typed_column, parse_array,
+                       same_number)
 
 USER = "/Script/ShooterGame.InteractableUserComponent"
 USABLE = "/Script/ShooterGame.UsableComponent"
@@ -25,7 +26,6 @@ START = (2, 3, 4, 5, 6, 7, 8)
 SPARSE_START = (2, 4, 5, 6, 7, 8)
 REWRITE = (4, 5, 7)
 CHANGES = ((4,), (3, 4))
-ID = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 RESET = -float.fromhex("0x1.fffffep+127")
 USER_FIELDS = {
     2: ("CurrentUsingComponent", 2976205367, "ref"),

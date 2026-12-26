@@ -25,15 +25,13 @@ from recovered_rpcs import ARMOR_CACHE, Schema, check_field, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import (VALUE_COLUMNS, ExactBits, PendingTuples, WireError, column_rows, iter_selected,
-                       raw_hex, read_parquet, text_mask)
+from wire_bits import (FIELD_IDENTITY as IDENTITY, VALUE_COLUMNS, ExactBits, PendingTuples, WireError, column_rows,
+                       iter_selected, raw_hex, read_parquet, text_mask)
 
 PENDING_LIMIT = 64 << 20  # Four independent selections at most.
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
-IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "group_path", "field_name", "handle", "compatible_checksum", "bit_count")
 COLUMNS = [*IDENTITY, "raw_bits", *VALUE_COLUMNS]
 ACTOR_CLASSES = {
     sig.ARMOR: {"LightArmorItem_C", "HeavyArmorItem_C", "PlasmaArmorItem_C"},

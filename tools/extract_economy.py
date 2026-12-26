@@ -74,9 +74,10 @@ from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
-from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, check_typed_column,
-                       checkpoint_groups, indexed_member, iter_selected, optional_scalar, owner_reference, parse_array,
-                       read_parquet, remember_component, require_field_keys, selected_guid_names, text_mask, unique_names)
+from wire_bits import (PROPERTY_SUFFIX, PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
+                       checkpoint_groups, indexed_member, iter_selected, optional_scalar, owner_reference,
+                       parse_array, read_parquet, remember_component, require_field_keys, selected_guid_names,
+                       text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -93,8 +94,6 @@ PURCHASE_FIELDS = {"Purchaseable": "ref", "PurchasingPlayerState": "ref",
                    "PurchasableTransactionSource": "enum", "bIsCurrentSessionPurchase": "bool"}
 #: Every RoundInfos member is an int32.
 MEMBER_WIDTH = 32
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", *VALUE_COLUMNS]
 
 COUNT_KEYS = (
     "RoundInfos child rows", "RoundInfos child rows without a value", "RoundInfos raw windows",

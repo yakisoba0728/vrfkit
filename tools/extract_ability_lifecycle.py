@@ -22,10 +22,10 @@ from pathlib import Path
 from atomic_io import load_manifest, run_json_cli
 from domain_lifetimes import Dormancy, channel_opening
 from player_identity import FINAL_PROVENANCE, actor_references, player_bodies
-from wire_bits import column_records, optional_scalar, owner_reference, read_parquet, require_u32_keys
+from wire_bits import (ACTOR_COORDINATES as JOIN_KEYS, column_records, optional_scalar, owner_reference,
+                       read_parquet, require_u32_keys)
 
 
-JOIN_KEYS = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 ACTOR_COLUMNS = (*JOIN_KEYS, "event", "class_path")
 ACTOR_EVENTS = ("open", "close", "dormant")
 UNRESOLVED_REASONS = (

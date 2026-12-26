@@ -17,7 +17,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from export_scan import is_u32
-from wire_bits import iter_selected, read_selected, require_text_columns, require_u32_keys, text_mask
+from wire_bits import (ACTOR_COORDINATES, iter_selected, read_selected, require_text_columns, require_u32_keys,
+                       text_mask)
 
 END_OF_PACKET = float("inf")
 ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
@@ -53,7 +54,7 @@ class Dormancy:
 
 def actor_rows(path, *, batch_size=65536):
     """Actor boundaries in file order, leaving missing clocks for the caller."""
-    columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
+    columns = [*ACTOR_COORDINATES, "event", "class_path"]
     events = pa.array(["open", "close", "dormant"])
 
     def selected(batch):

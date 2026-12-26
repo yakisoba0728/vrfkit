@@ -14,14 +14,14 @@ import continuous_values as payload
 from extract_kill_observations import MEASURED_BUILDS
 from force_damage import LATE
 from inventory_slots import reference
-from wire_bits import (InputError, WireError, check_typed_column, field_scope, parse_array,
-                       same_array_source, valid_window)
+from wire_bits import (GROUP_COORDINATES, InputError, WireError, check_typed_column, field_scope,
+                       parse_array, same_array_source, valid_window)
 
 GROUP = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C"
+COORDS = GROUP_COORDINATES
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 PARENT = ("Rounds", 3363157907)
 ROUND_ONLY = {f"++Ares-Core+release-{version}" for version in ("12.10", "12.11", "13.00")}
-COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 ICONS = (36, 71)
 NAMES = {
     2: PARENT, 3: ("RoundNum", 1435409732), 4: ("Reports", 385022507),

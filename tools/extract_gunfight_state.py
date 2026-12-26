@@ -47,7 +47,7 @@ from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
 from player_identity import load_player_bodies, owner_history, pending_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, iter_selected, optional_scalar, owner_or_group,
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, iter_selected, optional_scalar, owner_or_group,
                        owner_reference, remember_component, require_field_keys, selected_guid_names, unique_names)
 
 SCHEMA_VERSION = 1
@@ -68,8 +68,6 @@ _UNSET = object()
 STATE_MEMBERS = {"CurrentState": "state_net_guid", "TransitionContext": "transition_context_net_guid",
                  "AuthStartWorldTime": "auth_start_world_time"}
 STATE_FIELDS = tuple(STATE_MEMBERS.values())
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "ammo rows", "ammo unrecognised members", "ammo rows without a usable value", "ammo integer rows read from raw bits",
     "ammo first writes", "ammo writes after an unreadable one", "ammo writes sharing a packet",

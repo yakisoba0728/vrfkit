@@ -23,8 +23,8 @@ from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
 from replication_schema import main_declarations
-from wire_bits import (OTHER_TYPED, PendingTuples, WireError, iter_selected, raw_hex, read_selected,
-                       text_mask, valid_window)
+from wire_bits import (GROUP_COORDINATES as COORDINATES, OTHER_TYPED, PendingTuples, WireError, iter_selected,
+                       raw_hex, read_selected, text_mask, valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -40,8 +40,8 @@ STATES = {
     "Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C",
 }
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
-COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
+TYPED_COLUMNS = [*COLUMNS, *OTHER_TYPED[1]]
 PENDING_LIMIT = 64 << 20  # Retained Arrow buffers when sharing another reader's scan.
 COORDINATE_COUNT = len(COORDINATES)
 _ActionRow = namedtuple("_ActionRow", [*COLUMNS, "other_typed"])
