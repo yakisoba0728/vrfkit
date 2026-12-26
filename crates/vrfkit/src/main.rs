@@ -2,8 +2,8 @@
 //! The subcommands are listed once, in `cli.rs`'s `USAGE`.
 //!
 //! `export` is the only optional feature (on by default). Without it the
-//! binary still inspects, validates and runs diag -- the last two drive the
-//! whole decode pipeline -- and nothing links arrow, parquet or zstd.
+//! binary still supports inspect, validate, gameplay and diag and links no
+//! Arrow, Parquet or Zstd writer.
 
 #![forbid(unsafe_code)]
 

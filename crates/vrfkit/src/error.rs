@@ -56,6 +56,9 @@ pub enum CliError {
     #[error("unsupported branch: {message}")]
     UnsupportedBranch { branch: String, message: String },
 
+    #[error("gameplay evidence error: {0}")]
+    Gameplay(#[from] crate::gameplay::MatchError),
+
     #[error("export error: {0}")]
     Export(#[from] vrf_export::ExportError),
 

@@ -21,6 +21,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`gameplay::read_path`] assembles main-stream players, rounds, spike
+//! observations and deaths. [`CheckpointReader`] can index and read a single
+//! independent checkpoint. [`ReadOptions::with_wire_values`] attaches selected
+//! wire observations to the original field batches.
+//!
 //! Disable default features to omit Arrow, Parquet and Zstd. The reader still
 //! performs the complete main-stream and optional checkpoint decode. The
 //! optional `export` feature enables the CLI's Parquet writers; it does not
@@ -35,6 +40,7 @@ mod diagnose;
 mod driver;
 mod error;
 pub mod gameplay;
+mod gameplay_cli;
 mod groups;
 mod inspect;
 mod json;

@@ -1332,3 +1332,215 @@ fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
         }
     }
 }
+
+fn match_replay(phase_crc: u32) -> Vec<u8> {
+    const GAME: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+    let mut phase = BitWriter::new();
+    phase
+        .bit(false)
+        .int_packed(1)
+        .int_packed(8)
+        .bits(3, 8)
+        .int_packed(0);
+    let mut plain = BitWriter::new();
+    plain
+        .serialized_int(23, 24)
+        .int_packed(phase.bit_len())
+        .extend_bits(&phase)
+        .serialized_int(1, 24)
+        .int_packed(0);
+    // Each unassigned handle-0 call occupies thirteen bits.
+    while plain.len() % 64 != 0 {
+        plain.serialized_int(0, 24).int_packed(0);
+    }
+    let packet = reliable_packet(
+        2,
+        BitWriter::new()
+            .int_packed(3)
+            .extend_bits(&actor_block(&plain, 3)),
+        true,
+        None,
+    );
+    let f = actor_frame(
+        1.25,
+        &[
+            declare_export_group(1, &format!("{GAME}_ClassNetCache"), 24),
+            export_field(1, 1, "ClientRoundStart"),
+            export_field(1, 23, "MulticastSetPhase"),
+            declare_export_group(2, &format!("{GAME}:MulticastSetPhase"), 1),
+            export_field_with_checksum(2, 0, "NewPhase", phase_crc),
+        ],
+        3,
+        GAME,
+        &[&packet, &[1]],
+    );
+    let mut replay = replay_preamble();
+    replay.extend(native_chunk(
+        "characterDeath",
+        &payload(
+            8,
+            &[0, 42],
+            "EReplayEventGroup::CharacterDeath",
+            1.25,
+            false,
+        ),
+    ));
+    replay.extend(chunk(1, &replay_data(&f, f.len())));
+    replay.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&f), 0)));
+    for (group, tag, words, name) in [
+        ("roundStarted", 2, &[17][..], "RoundStart"),
+        ("spikePlanted", 4, &[], "SpikePlanted"),
+        ("characterUltimateUsed", 11, &[91], "CharacterUltimateUsed"),
+        ("switchTeams", 3, &[0], "SwitchTeams"),
+    ] {
+        replay.extend(native_chunk(
+            group,
+            &payload(
+                tag,
+                words,
+                &format!("EReplayEventGroup::{name}"),
+                1.25,
+                true,
+            ),
+        ));
+    }
+    replay.extend(native_chunk("Unmeasured", &[]));
+    replay
+}
+
+#[test]
+fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
+    use vrfkit::gameplay::{DeathRound, IdentityStatus, KillMatch, MatchBuilder, MatchError};
+    let bytes = match_replay(3_954_716_686);
+    let dir = scratch("gameplay", "match");
+    let path = dir.join("synthetic.vrf");
+    std::fs::write(&path, &bytes).unwrap();
+    let (game, file) = vrfkit::gameplay::read_path(&path).unwrap();
+    assert_eq!(file.skipped_checkpoint_chunks, 1);
+    assert_eq!(game.unknown_events, 1);
+    let mut builder = MatchBuilder::default();
+    let replay = ReplayReader
+        .read_with_options(
+            &bytes,
+            vrfkit::ReadOptions::default().with_checkpoints(true),
+            |event| builder.observe(&event),
+        )
+        .unwrap();
+    assert_eq!(replay.checkpoints.chunks, 1);
+    assert_eq!(builder.finish(&replay).unwrap(), game);
+    assert_eq!(game.rounds.played.len(), 1);
+    let round = game.rounds.at(1250).unwrap();
+    assert_eq!(round.round_number(), Some(17));
+    assert_eq!(round.start_ms, Some(1250));
+    assert_eq!(round.reset_ms, None);
+    assert_eq!(round.ultimates_used, Some(1));
+    assert_eq!(round.switch_events, 1);
+    assert_eq!(round.spike.plant_ms, Some(1250));
+    assert_eq!(round.spike.site, None);
+    assert_eq!(round.spike.defuse_taps, None);
+    assert!(round.win.is_none());
+    assert_eq!(game.ledger.deaths.len(), 1);
+    let death = &game.ledger.deaths[0];
+    assert_eq!(death.event_row_ordinal, 0);
+    assert_eq!(death.round, DeathRound::Boundary);
+    assert_eq!(death.killer.status, IdentityStatus::NullReference);
+    assert_eq!(death.victim.status, IdentityStatus::NoPriorActorOpen);
+    assert_eq!(death.corroboration, KillMatch::NoCandidate);
+    assert!(!game.ledger.kill_data_supported);
+    let mut skipped = MatchBuilder::default();
+    let replay = ReplayReader
+        .read(&bytes, |event| {
+            if !matches!(event, ReplayEvent::Records(_)) {
+                skipped.observe(&event)?;
+            }
+            Ok::<_, MatchError>(())
+        })
+        .unwrap();
+    assert_eq!(skipped.finish(&replay), Err(MatchError::Incomplete));
+}
+
+#[test]
+fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() {
+    let scratch = scratch("gameplay", "cli");
+    let input = scratch.join("synthetic-name.vrf");
+    let bytes = match_replay(3_954_716_686);
+    std::fs::write(&input, &bytes).unwrap();
+    let run = vrfkit(&["gameplay", "--json", "--", path_arg(&input)]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stderr.is_empty());
+    assert!(run.stdout.is_ascii());
+    for absent in [
+        "synthetic-name",
+        "synthetic-native-event",
+        "subject",
+        "friendly_name",
+    ] {
+        assert!(!run.stdout.contains(absent));
+    }
+    let header = run.stdout.split_once("\"players\": [").unwrap().0;
+    for key in ["played", "deaths", "unknown_events", "skipped_checkpoints"] {
+        assert_eq!(json_u64(header, key), 1);
+    }
+    assert!(run.stdout.contains("\"round_number\": 17"));
+    assert!(run.stdout.contains("\"kill_data_supported\": false"));
+    assert!(
+        run.stdout
+            .contains("\"round_status\": \"event_time_round_boundary\"")
+    );
+    #[cfg(feature = "export")]
+    {
+        let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(doc["rounds"][0]["plant_ms"], 1250);
+        assert!(doc["rounds"][0]["plant_site"].is_null());
+    }
+    let text = vrfkit(&["gameplay", path_arg(&input)]);
+    assert_eq!(text.code, Some(0));
+    assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
+    assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    for data in [
+        match_replay(12),
+        [&bytes[..], &native_chunk("roundStarted", &[])].concat(),
+    ] {
+        std::fs::write(&input, data).unwrap();
+        let failed = vrfkit(&["gameplay", path_arg(&input), "--json"]);
+        assert_eq!(failed.code, Some(1));
+        assert!(failed.stdout.is_empty());
+        assert!(
+            failed.stderr.contains("gameplay evidence error"),
+            "{}",
+            failed.stderr
+        );
+    }
+    assert_eq!(vrfkit(&["gameplay", "--json", "--help"]).code, Some(0));
+}
+
+#[test]
+fn a_match_builder_cannot_publish_after_an_ignored_error() {
+    use vrfkit::gameplay::{MatchBuilder, MatchError};
+    let bytes = match_replay(12);
+    let mut builder = MatchBuilder::default();
+    let mut refusal = None;
+    let mut later = 0;
+    let replay = ReplayReader
+        .read(&bytes, |event| {
+            let result = builder.observe(&event);
+            if let Some(reason) = refusal {
+                assert_eq!(result, Err(reason));
+                later += 1;
+            } else {
+                refusal = result.err();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(
+        refusal,
+        Some(MatchError::Event(GameplayError::PhaseIdentity))
+    );
+    assert!(later > 0);
+    assert_eq!(builder.finish(&replay), Err(refusal.unwrap()));
+    let mut other = MatchBuilder::default();
+    let meta = ReplayEvent::Metadata(&replay.metadata);
+    other.observe(&meta).unwrap();
+    assert_eq!(other.observe(&meta), Err(MatchError::Incomplete));
+}

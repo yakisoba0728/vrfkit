@@ -13,6 +13,7 @@ vrfkit -- VALORANT replay (.vrf) toolkit
 USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics]
+    vrfkit gameplay <file.vrf> [--json]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
                     [--progress] [--cancel-file <path>]
@@ -28,6 +29,9 @@ SUBCOMMANDS:
               block. Exits 0 on a pass, 1 on any counted failure, and 2
               when the file carried no content blocks to check.
               --diagnostics  Print full context for every malformed/skipped event
+    gameplay  Summarize the roster, rounds, spike and death evidence
+              --json  Print a main-stream report with replay-local references.
+                      Account identifiers and player names are omitted.
     diag      Walk ReplayData and every Checkpoint chunk and aggregate every
               stream failure (kind, cause, group, function count, handle)
               into one bounded JSON document. Writes no table.
@@ -86,6 +90,10 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             let (file, [diagnostics], []) = parse(args, ["--diagnostics"], [])?;
             oracle::run(file, diagnostics).map(oracle::Verdict::exit_code)
         }
+        "gameplay" => {
+            let (file, [json], []) = parse(args, ["--json"], [])?;
+            crate::gameplay_cli::run(file, json).map(|()| 0)
+        }
         "diag" => {
             let (file, [include_payloads], [json]) = parse(
                 args,
@@ -110,12 +118,12 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
     }
 }
 
-const SUBCOMMANDS: [&str; 4] = ["inspect", "validate", "diag", "export"];
+const SUBCOMMANDS: [&str; 5] = ["inspect", "validate", "gameplay", "diag", "export"];
 
 /// Every option that takes the next argument as its value, whatever it looks
-/// like. `--json` is one for `diag` (a path) and a plain flag for `inspect`.
+/// like. `--json` is one for `diag` (a path) and a flag for `inspect` and `gameplay`.
 fn valued_options(subcommand: &str) -> &'static [&'static str] {
-    if subcommand == "inspect" {
+    if matches!(subcommand, "inspect" | "gameplay") {
         &["--out", "--cancel-file"]
     } else {
         &["--json", "--out", "--cancel-file"]
@@ -275,6 +283,9 @@ mod tests {
             (&["inspect", "m.vrf", "extra"], true),
             (&["inspect", "m.vrf", REDACT], false),
             (&["inspect", "m.vrf", REDACT, REDACT], true),
+            (&["gameplay", "m.vrf", "--json"], false),
+            (&["gameplay", "--json", "m.vrf", "--json"], true),
+            (&["gameplay", "--json=out", "m.vrf"], true),
             (&["validate", "m.vrf", "--unknown"], true),
             (&["validate", "m.vrf", "other.vrf"], true),
         ];

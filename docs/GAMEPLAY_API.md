@@ -1,17 +1,163 @@
 # Optional gameplay observations
 
-The Rust `vrfkit::gameplay` module adds a small, explicit interpretation layer
-on top of `ReplayReader`. It supports native round starts, character deaths,
-spike plants, defuses and explosions, observed round-phase bytes from the
-main replication stream, and typed [record projections](#typed-record-projections)
-(damage, round results, team economy, kills, round infos). Calling the helpers opts in; ordinary Reader and CLI
-paths do not call them or perform additional gameplay work.
+Use `vrfkit gameplay` for a main-stream match summary or
+`vrfkit::gameplay::read_path` for the corresponding Rust values. Both read
+the replay directly. Neither requires an export directory, Python, Arrow or
+Parquet. The low-level [Event helpers](#contract),
+[packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
+and [typed record projections](#typed-record-projections) remain available
+independently. Ordinary Reader and export calls skip gameplay analysis.
 
-This is an observation API. It does not assemble a complete match, resolve
-accounts, award kill credit or infer missing events. Stateless projections
-borrow source evidence. The optional `MainIdentityTimeline` retains identity
-and lifecycle evidence for packet-scoped queries; raw Event payloads and field
-rows remain unchanged.
+## Read a match
+
+```bash
+vrfkit gameplay match.vrf
+vrfkit gameplay --json match.vrf > match.json
+```
+
+```rust
+use vrfkit::gameplay::{self, KillMatch};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (game, replay) = gameplay::read_path("match.vrf")?;
+    println!("ReplayData blocks {:?}", replay.block_verdict());
+    for death in &game.ledger.deaths {
+        if let KillMatch::Matched { observation_index, replication_lag_ms } = death.corroboration {
+            let update = &game.ledger.observations[observation_index];
+            println!("Event {} and field {} agree ({} ms)",
+                     death.event_row_ordinal, update.parent_row_ordinal, replication_lag_ms);
+        }
+    }
+    Ok(())
+}
+```
+
+For an existing Reader pass, make a fresh `MatchBuilder::default()`. Feed
+every callback to `builder.observe(&event)`, including metadata. After the
+Reader returns `Ok(replay)`, call `builder.finish(&replay)`. It verifies the
+branch and the physical counts of actors, fields and native Events. Use the
+summary from the same pass even when two files have matching counts. A
+refusal invalidates the builder. `read_path` returns a gameplay refusal as
+`ReadError::Consumer(MatchError)`. Successful completion can still include
+network loss, skipped frames and fields beyond the measured routes. Inspect
+`ReplaySummary` for those limits.
+
+The builder keeps selected observations, actor lifetimes and player writes.
+Memory grows with that evidence. Checkpoint callbacks never contribute to
+the match. All source ordinals and vector indices below start at zero. File
+order, packet order and the two clocks serve different purposes.
+
+### Roster and reconnects
+
+`game.roster.players()` yields PlayerStates with a validated BombPlayerState
+`Subject`, in ascending GUID order. Its typed string must agree with the
+entire FString. The account subject is sensitive. The Rust value redacts
+its debug representation and exposes the string through `Subject::as_str`.
+The CLI omits subjects, player names, native Event IDs and weapon themes.
+
+`Roster::states()` also includes states with body writes and no subject.
+`Roster::state(guid)` looks up a PlayerState. `Player::history` includes
+every `SpawnedCharacter` write, including zero clears. The distinct nonzero
+bodies are ordered by their last write. `character_net_guid()` returns the
+last nonzero body even after a clear. `Roster::body(guid)` distinguishes
+`Earlier`, `LastNonzero`, `MissingSubject`, `Conflict`, `Unknown` and `Null`.
+Multiple PlayerStates claiming the same nonzero body leave it in
+`conflicts()`. A conflicting subject on one state is an error.
+
+A `RosterBuilder` alone needs only `observe(&event)` and `finish()`. Use
+the whole-replay roster for reconnects. Use `MainIdentityTimeline` for
+queries that must exclude future writes.
+
+### Played rounds and spike evidence
+
+`game.rounds.played` follows replication order. `RoundTable::at(ms)` uses
+half-open intervals from one reset to the next. The first observed phase
+can open the first interval when a recording begins without a reset. A
+trailing reset with no start still closes the previous round. Openings must
+increase strictly. The first occurrence of each known phase supplies its
+time. The named RPCs in the [phase table](#phase-observations-and-existing-python-tools)
+must agree in order and time, after coalescing repeated confirmations.
+
+`starts` retains native `roundStarted` declarations, sorted by Event time
+with file order breaking ties. A unique declaration in an interval supplies
+the round number. The measured reset-free opening also accepts a declaration
+exactly 1 ms before its start phase. Missing or repeated declarations leave
+the number unset. `RoundWin` uses the latest complete `RoundResults` entry
+at that number. Team names and roles must agree with the winner. Unjoined
+surrender awards appear separately in `awarded`. Other unjoined results
+are an error. Round ordinals never provide a missing wire number.
+
+Spike plant, defuse and explosion times come from strict native Events.
+Replicated site, location, planter and defuser evidence is independent.
+
+- Site codes 0, 1 and 2 mean A, B and C. `SiteSource` records
+  `TimedBomb`, `PlantRpc`, `Both` or `OmittedDefault`. The default A
+  requires adjacent location and nonzero planter rows from the same
+  packet, time, channel, actor and component, with no site override or
+  truncated plant call. A native timestamp alone cannot establish A.
+  Actor instance names play no role.
+- The two site sources and the two location sources must agree when both
+  are present. Repeated single-valued evidence is counted and left unset.
+  Locations preserve the three finite world coordinates.
+- Attempts count distinct plant-start packet/time pairs. Tap counts include
+  state writes of 1 and a same-component start/stop pair at a timestamp
+  with exactly one start and no such write. A nonzero defuse section
+  records reaching the half. The defuser is the last nonzero
+  `CurrentDefuser` in the interval through 100 ms after the declaration.
+- A missing count means the needed source was unavailable. Zero reports
+  an observed source with no qualifying occurrence. `RoundCounts` separates
+  unknown phases, repetitions, unplaced evidence, truncated calls and
+  recovered taps. Strict ultimate-use and side-switch Events contribute
+  timestamps only.
+
+### Native deaths and KillData
+
+`game.ledger.deaths` preserves every validated `characterDeath` in Event
+order. Each names two pawns. For each pawn the ledger examines the latest
+strictly prior actor boundary and the latest matching top-level
+`PlayerState` within that character lifetime. Mapping order is
+`(time_ms, packet_id)`. Equal-coordinate writes must agree. Dormant wakes
+with the same class preserve the opening. Changed classes, overlapping
+opens and regressing lifecycles remain unresolved. An Event at a boundary
+cannot establish which side it belongs to. `DeathIdentity` exposes the
+status, actor class and source rows. The death round uses a unique strictly
+prior native start, independently of the replication interval.
+
+`observations` holds updates in physical parent and element order. A
+complete observation establishes a component and index. A later
+finisher-only change points back through `revises`. Duplicate bases,
+unexpanded assist arrays, orphan revisions and changed owners are errors.
+Check both `kill_data_supported` and `kill_data_parents`. Even a supported
+branch can have no declared component.
+
+A match requires identical resolved killer, victim and round, and an
+update 0 through 50 ms after the death. Each side must have exactly one
+candidate. `KillMatch` records the observation index and lag, no candidate,
+or ambiguity. Each update has a candidate count and optional reverse index
+into `deaths`. `DeathLedger::unmatched()` yields complete, unpaired updates.
+`different_killers(update)` scans the native stream for a different
+resolved killer in the same victim, round and delay window. It supplies
+context only. The ledger never substitutes one killer for another.
+
+### CLI output
+
+The default report numbers played intervals from one for display. The
+JSON report uses `schema_version` 1 and the following top-level values.
+
+| Key | Contents |
+| --- | --- |
+| `replay_build`, `coverage` | Replay branch, block verdict, skipped checkpoints, partial and decode counts, unknown Events, KillData route and parent count |
+| `counts` | Player, played, awarded, death, match and unmatched totals, actor wakes and all round diagnostics, including zeroes |
+| `players`, `conflicting_bodies` | Replay-local PlayerState and body GUIDs, plus contested bodies |
+| `rounds`, `awarded` | Played intervals with both clocks, winner, spike and ceremony evidence, then separate surrender awards |
+| `deaths`, `kill_data` | Physical Event and parent ordinals, identities, status, candidate counts, mutually unique indices, update members and revision links |
+
+A missing optional value is JSON `null`. References are local to the replay.
+The report is staged until the read and joins finish. A successful command
+means the report was produced. Check `coverage.block_verdict` separately.
+Treat replay-controlled text and local identifiers as sensitive when sharing.
+
+## Observe individual Events
 
 ```rust
 use vrfkit::{ReplayEvent, ReplayReader};
@@ -67,8 +213,9 @@ payload length, no unexplained trailing chunk bytes and a NUL-terminated UTF-8
 or UTF-16 enum name. The export writer runs the same function in `Layout` mode
 (the parse, the group lookup and the time relation only), so the two paths
 cannot drift apart; the stricter rules do not change the raw parser's tolerance
-or preservation behavior. Ultimate-use and side-switch Event payloads
-remain unprojected: their words are not assigned additional semantics here.
+or preservation behavior. The individual helper returns
+`Ok(None)` for ultimate-use and side-switch Events. The match builder
+validates these and uses their timestamps.
 
 ## Phase observations and existing Python tools
 
@@ -88,28 +235,19 @@ integer and equal the exact eight-bit raw window.
 | 6 | `SideSwitch` | `side_switch_ms`, corroborated by `Multicast Side Switch Event` |
 | Other byte | `Unknown(value)` | Preserved without a game meaning |
 
-Repeated observations remain repeated. No previous state is retained, so the
-API does not invent a transition before the first observation or deduplicate
-repeated phases. Source timestamps are not sorted or used to guess order.
+The individual helper returns repeated observations in arrival order.
+It keeps no previous state. The match builder performs the interval joins.
 Checkpoint fields must not be passed as main fields. The default Reader calls
 skip checkpoint snapshots and report their count separately; optional
 checkpoint delivery remains a distinct source and state scope.
 
-The Rust projection reuses the existing field decode and the Python phase
-mapping's meaning. It deliberately does not duplicate the richer algorithms
-in `tools/extract_rounds.py`, `extract_damage_events.py`, `extract_kill_ledger.py`
-or `player_identity.py`. Those tools retain full-round RPC corroboration,
-ambiguous-reference handling and independent kill evidence. For example:
+For corresponding Python tables from an export, use the round and damage
+extractors.
 
 ```bash
 python tools/extract_rounds.py --export out/match --out out/rounds.parquet
 python tools/extract_damage_events.py --export out/match --out out/damage.parquet
 ```
-
-Full round-end results, account identity, damage details and ability semantics
-remain outside this API. The optional main-stream body relation and movement
-association below do not infer those meanings. Spike native
-payloads contain no planter, defuser or site; this API supplies none.
 
 ## Packet-scoped body identity and movement
 
@@ -123,9 +261,7 @@ names return `None`. The exact borrowed row is available as `source`.
 
 The body criterion comes from `tools/player_identity.py` and the existing
 typed overlay. A pawn's `PlayerState`, `Owner` or `PossessedCharacter` is not
-accepted as independent proof that it is a player's body. The new Rust layer
-does not copy the Python tool's whole-export account join: it records what
-was observed before an explicit packet boundary. No final `net_guids`
+accepted as independent proof that it is a player's body. The timeline records what was observed before an explicit packet boundary. No final `net_guids`
 snapshot, manifest account, coordinate proximity or future write is used.
 
 ```rust
@@ -227,8 +363,7 @@ cargo +1.86.0 run --release -p vrfkit --no-default-features \
 
 Five pure functions read the typed field rows a `ReplayEvent::Records` batch
 already carries and return a `Projection<T>` (`items` and a `refused` tally).
-Nothing runs unless it is called: the reader, the writers and the CLI never
-call them, and no row is changed.
+The match builder uses round results and kill records. No row is changed.
 
 | Function | Item | Source rows |
 | --- | --- | --- |
@@ -270,8 +405,8 @@ Some values need care:
   packet can resend an element with only the finisher flag. Count the items that
   carry a `victim`, or key them by `(source.object_net_guid, index)`.
 - `KillEvent.source.actor_net_guid` is the killer's PlayerState and `victim` the
-  victim's. `CharacterDeath` names pawns, so join the two through
-  `SpawnedCharacter`.
+  victim's. `CharacterDeath` names pawns. Use the death ledger for the
+  time-local character-to-PlayerState join.
 - `RoundInfoEvent.start_of_round_money` and `start_of_round_loadout_value` are
   filled on 11.06-12.03 only. From 12.04 to 13.11 the wire sends 0 on every row
   (5,582 of 5,990 money rows nonzero before the change and 0 of 183,055
@@ -304,9 +439,9 @@ println!("{damage} damage, {kills} kills, {refused} refused");
 ```
 
 The `gameplay_events` example prints the five counts, refusal total and
-parent frames without elements, zeros included. The Python extractors remain the richer readers
-(`extract_damage_events.py`, `extract_rounds.py`, `extract_economy.py`); these
-projections are a typed Rust view of the same rows, not a replacement.
+parent frames without elements, zeros included. See also
+`extract_damage_events.py`, `extract_rounds.py` and `extract_economy.py`
+for the corresponding Python analysis of an export.
 
 ## Reference comparison
 
@@ -318,10 +453,8 @@ flushes deferred enrichers after successful completion. It supports movement,
 shots, flashes, nearsights, walls, footsteps, crosshair and ownership features
 beyond this Rust module's scope. Its
 [round phase projection](https://github.com/michel-giehl/ValorantReplayParser/blob/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8/src/Replay.Valorant.Events/Rounds/ValorantRoundPhaseChanged.cs)
-uses named RPCs. vrfkit's initial Rust projection uses validated native Event
-chunks and explicit observed phase values, while its existing Python layer
-continues the richer analytical joins. These are different contracts; no
-event-coverage or performance superiority claim follows from this API.
+uses named RPCs. vrfkit exposes both the observed phase values and a match
+builder that corroborates them against the named RPCs.
 
 ## Identity timeline validation
 

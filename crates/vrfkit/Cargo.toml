@@ -12,7 +12,7 @@ name = "vrfkit"
 path = "src/main.rs"
 
 [features]
-# `export` is the only optional part: without it `inspect`, `validate` and `diag`
+# `export` is the only optional part: without it `inspect`, `validate`, `gameplay` and `diag`
 # remain and arrow, parquet and zstd leave the graph. The decode crates get no
 # flag: `validate` runs all of them on every packet.
 default = ["export"]

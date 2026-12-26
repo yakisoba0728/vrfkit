@@ -19,7 +19,7 @@ fn replay() -> Vec<u8> {
 }
 
 fn subcommands() -> Vec<&'static str> {
-    let mut all = vec!["inspect", "validate", "diag"];
+    let mut all = vec!["inspect", "validate", "gameplay", "diag"];
     if cfg!(feature = "export") {
         all.push("export");
     }
