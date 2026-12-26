@@ -24,7 +24,9 @@ from recovered_rpcs import ARMOR_CACHE, Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import ExactBits, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
+from wire_bits import ExactBits, PendingTuples, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
+
+PENDING_LIMIT = 64 << 20  # Four independent selections at most.
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
@@ -153,13 +155,8 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
     return record
 
 
-def observations(export, schema, registry, actors, *, counts=None):
+def _command_mask():
     leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
-    evidence = LevelEvidence.read(export, registry)
-    evidence.objects = ObjectEvidence.read(export, registry, COLUMNS)
-    state_evidence = StateEvidence.read(export, registry, actors, COLUMNS)
-    if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
-        evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors)
 
     def routes(group):
         selected = pc.or_(pc.is_in(group, value_set=leaves), pc.starts_with(group, sig.SHOOTABLE_PREFIX))
@@ -175,7 +172,41 @@ def observations(export, schema, registry, actors, *, counts=None):
         armor = text_mask(batch, "group_path", pc.equal, ARMOR_CACHE)
         return pc.or_(pc.or_(candidate, state), armor)
 
-    with closing(iter_selected(export / "fields.parquet", COLUMNS, mask)) as rows:
+    return mask
+
+
+def _commands(export, schema, registry, actors, evidence, state_evidence):
+    """Gather independent evidence before interpreting any command, even in the first packet."""
+    path = export / "fields.parquet"
+    cap = max(1, PENDING_LIMIT // 4)
+    names = {name for name, _ in registry.values() if name in sig.OBJECT_LEVELS}
+    states = state_evidence.prepare(export, COLUMNS, cap)
+    panels = None
+    if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
+        panels = PanelEvidence.pending(schema, registry, cap)
+    if not names and states is None and panels is None:
+        evidence.objects = ObjectEvidence()
+        return iter_selected(path, COLUMNS, _command_mask())
+
+    commands = PendingTuples(_command_mask(), COLUMNS, limit_bytes=cap)
+    collect = [commands]
+    if states is not None:
+        collect.append(states)
+    if panels is not None:
+        collect.extend(selection for selection in panels if selection is not None)
+    evidence.objects = ObjectEvidence.read(export, names, COLUMNS, collect=collect)
+    if states is not None:
+        with closing(states.dict_rows(path)) as rows:
+            state_evidence.observe(rows)
+    if panels is not None:
+        evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors, pending=panels)
+    return commands.dict_rows(path)
+
+
+def observations(export, schema, registry, actors, *, counts=None):
+    evidence = LevelEvidence.read(export, registry)
+    state_evidence = StateEvidence(registry, actors)
+    with closing(_commands(export, schema, registry, actors, evidence, state_evidence)) as rows:
         for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
             calls = []
             states = {}

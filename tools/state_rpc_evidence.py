@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 import rpc_signatures as sig
 import state_rpc_signatures as routes
 from domain_lifetimes import channel_opening
-from wire_bits import ExactBits, WireError, iter_selected, read_parquet, rows_at, text_mask
+from wire_bits import ExactBits, PendingTuples, WireError, read_parquet, rows_at, text_mask
 
 MACHINES = {
     "Slide_State_Sliding": "Slide_StateMachine",
@@ -78,36 +78,36 @@ class StateEvidence:
         self.chunks = defaultdict(list)
         self.peers = {}
 
-    @classmethod
-    def read(cls, export, registry, actors, columns):
-        result = cls(registry, actors)
-        ids = {owner for name, owner in registry.values() if name in routes.PROFILES and owner}
-        ids.update(a for a, path in actors.items() if path in routes.COVERS)
+    def prepare(self, export, columns, limit_bytes):
+        """Index actor lifetimes before collecting their state writes and commands."""
+        ids = {owner for name, owner in self.registry.values() if name in routes.PROFILES and owner}
+        ids.update(a for a, path in self.actors.items() if path in routes.COVERS)
         if not ids:
-            return result
+            return None
         selected = pa.array(sorted(ids), pa.uint32())
         openings = read_parquet(export / "actors.parquet",
                                 columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
         positions = pc.indices_nonzero(pc.is_in(openings.column("actor_net_guid"), selected))
         for i, row in rows_at(openings, positions, 0):
-            result.lifetimes[row["actor_net_guid"]].append((i, row))
+            self.lifetimes[row["actor_net_guid"]].append((i, row))
         names = pa.array(["CurrentState", sig.UNRESOLVED, routes.TRIGGER.name, INITIALIZE, REDIRECT])
 
         def mask(batch):
             return pc.and_(pc.is_in(batch.column("actor_net_guid"), selected),
                            text_mask(batch, "field_name", pc.is_in, names))
 
-        for i, row in iter_selected(export / "fields.parquet", [*columns, "value_i64"], mask,
-                                    probe_columns=["actor_net_guid", "field_name"]):
+        return PendingTuples(mask, [*columns, "value_i64"], limit_bytes=limit_bytes)
+
+    def observe(self, rows):
+        for i, row in rows:
             actor = row["actor_net_guid"]
             if row["field_name"] == "CurrentState":
-                machine = registry.get(row["object_net_guid"], (None, None))[0]
-                result.histories[actor, machine].append((i, row))
+                machine = self.registry.get(row["object_net_guid"], (None, None))[0]
+                self.histories[actor, machine].append((i, row))
             elif row["field_name"] == INITIALIZE:
-                result.chunks[actor].append((i, row))
+                self.chunks[actor].append((i, row))
             else:
-                result.peers[i] = row
-        return result
+                self.peers[i] = row
 
     def _open(self, row, *, allow_open_packet=False):
         actor = row["actor_net_guid"]

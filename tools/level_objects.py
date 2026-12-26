@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -17,26 +18,25 @@ class ObjectEvidence:
         self.phases = []
 
     @classmethod
-    def read(cls, export, registry, columns):
+    def read(cls, export, names, columns, *, collect):
         evidence = cls()
-        names = {name for name, _ in registry.values() if name in sig.OBJECT_LEVELS}
-        if not names:
-            return evidence
-
-        groups = pa.array(sorted(names))
+        groups = pa.array(sorted(names), pa.string())
 
         def mask(batch):
+            if not names:
+                return pa.repeat(False, batch.num_rows)
             selected = text_mask(batch, "group_path", pc.is_in, groups)
             if sig.BARRIER in names:
                 return pc.or_kleene(selected, text_mask(batch, "field_name", pc.equal, PHASE))
             return selected
 
-        for i, row in iter_selected(export / "fields.parquet", [*columns, "value_i64"], mask,
-                                    probe_columns=["group_path", "field_name"]):
-            if row["field_name"] == PHASE:
-                evidence.phases.append((i, row))
-            elif row["field_name"] != sig.UNRESOLVED:
-                evidence.properties[row["actor_net_guid"]].append((i, row))
+        # A row group without object writes can still contain commands or inputs.
+        with closing(iter_selected(export / "fields.parquet", [*columns, "value_i64"], mask, collect=collect)) as rows:
+            for i, row in rows:
+                if row["field_name"] == PHASE:
+                    evidence.phases.append((i, row))
+                elif row["field_name"] != sig.UNRESOLVED:
+                    evidence.properties[row["actor_net_guid"]].append((i, row))
         return evidence
 
     @staticmethod
