@@ -9,9 +9,9 @@
 //!   arrow's for the short strings these columns hold.
 //! - The `fields` and `checkpoint-context` features enable `dict_interned`
 //!   and `dict_interned_opt`. Both first look up the address of the `Arc<str>`.
-//!   Rows sharing an allocation reuse its key after hashing a single `usize`.
-//!   A new address triggers a text lookup so identical strings behind
-//!   different allocations still share one dictionary entry.
+//!   A cache hit reuses the key after hashing a single `usize`. A miss
+//!   falls back to a text lookup, so equal strings in different allocations
+//!   share one dictionary entry even after eviction.
 //!
 //! The dictionary's value buffer is sized for the distinct values a column
 //! can hold, `min(distinct, rows)`, not for one value per row.
@@ -171,35 +171,24 @@ pub(crate) fn dict_interned_opt<'a>(
     bytes_per_value: usize,
 ) -> Result<DictionaryArray<Int32Type>, ExportError> {
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
-    // Every allocation seen so far and its key. The column holds each `Arc`
-    // for the whole build, so an address names one allocation throughout.
-    let mut by_address: FxMap<usize> =
-        FxMap::with_capacity_and_hasher(distinct.min(values.len()), BuildHasherDefault::default());
-    // Adjacent rows often use the same name. Even an empty Arc<str> has
-    // a non-null data pointer, so zero marks a cold cache.
-    let mut previous = (0, 0);
+    // A short direct-mapped cache for shared allocations. The borrowed
+    // Arcs keep their non-null addresses live throughout the column. Zero
+    // marks a cold slot. The high hash bits avoid allocator alignment.
+    const SLOTS: usize = 1024;
+    let mut cache = [(0usize, 0i32); SLOTS];
     for value in values {
         let Some(name) = value else {
             dictionary.keys.append_null();
             continue;
         };
         let address = Arc::as_ptr(name).cast::<u8>() as usize;
-        if previous.0 == address {
-            dictionary.keys.append_value(previous.1);
-            continue;
+        let index = (address as u64).wrapping_mul(SEED) >> (64 - SLOTS.ilog2());
+        let entry = &mut cache[index as usize];
+        if entry.0 != address {
+            *entry = (address, dictionary.key_of(name)?);
         }
-        let key = match by_address.entry(address) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let key = dictionary.key_of(name)?;
-                entry.insert(key);
-                key
-            }
-        };
-        previous = (address, key);
-        dictionary.keys.append_value(key);
+        dictionary.keys.append_value(entry.1);
     }
-    drop(by_address);
     Ok(dictionary.finish())
 }
 

@@ -2,8 +2,9 @@
 //! file it did not write. Every schema compiles under `parquet` alone; a
 //! table's array builder compiles only with the features that write it.
 
-use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder};
+use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::{BinaryArray, BooleanArray, StringArray};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
 
@@ -22,31 +23,40 @@ pub(crate) fn offset_overflow() -> ExportError {
     ExportError::Usage("Arrow column exceeds the signed 32-bit offset limit".into())
 }
 
-/// A non-null boolean column, sized from the actual rows.
+/// Pack one validity word at a time while copying the values. Null slots
+/// contain the native default, matching the Arrow primitive builder.
 #[allow(dead_code)]
-fn boolean_values(values: impl ExactSizeIterator<Item = bool> + Clone) -> BooleanArray {
-    let rows = values.len();
-    let mut builder = BooleanBuilder::with_capacity(rows);
-    for value in values {
-        builder.append_value(value);
-    }
-    builder.finish()
+fn optional_primitive<T: arrow_array::types::ArrowPrimitiveType>(
+    values: impl ExactSizeIterator<Item = Option<T::Native>>,
+) -> arrow_array::PrimitiveArray<T> {
+    let mut data = Vec::with_capacity(values.len());
+    let valid = bitmap(values.map(|value| {
+        data.push(value.unwrap_or_default());
+        value.is_some()
+    }));
+    arrow_array::PrimitiveArray::new(data.into(), nulls(valid))
 }
 
-/// A nullable boolean column, sized like [`boolean_values`].
+fn nulls(valid: BooleanBuffer) -> Option<NullBuffer> {
+    let nulls = NullBuffer::new(valid);
+    (nulls.null_count() != 0).then_some(nulls)
+}
+
+fn bitmap(mut values: impl ExactSizeIterator<Item = bool>) -> BooleanBuffer {
+    BooleanBuffer::collect_bool(values.len(), |_| values.next().expect("exact row count"))
+}
+
+#[allow(dead_code)]
+fn boolean_values(values: impl ExactSizeIterator<Item = bool>) -> BooleanArray {
+    BooleanArray::new(bitmap(values), None)
+}
+
 #[allow(dead_code)]
 fn optional_boolean_values(
     values: impl ExactSizeIterator<Item = Option<bool>> + Clone,
 ) -> BooleanArray {
-    let rows = values.len();
-    let mut builder = BooleanBuilder::with_capacity(rows);
-    for value in values {
-        match value {
-            Some(value) => builder.append_value(value),
-            None => builder.append_null(),
-        }
-    }
-    builder.finish()
+    let valid = bitmap(values.clone().map(|v| v.is_some()));
+    BooleanArray::new(bitmap(values.map(Option::unwrap_or_default)), nulls(valid))
 }
 
 /// A non-null UTF-8 column, with its value buffer sized from the actual rows:
@@ -180,11 +190,10 @@ macro_rules! column {
         column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes)?)
     };
     ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
-        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
+        column!(@array optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map($get),
         ))
     };
-    // Every bool form reaches the same builder through arrow's `BooleanAdapter`.
     ($rows:ident $name:ident @kind bool) => {
         column!(@array boolean_values($rows.clone().map(|r| r.$name)))
     };
@@ -237,7 +246,7 @@ macro_rules! column {
         ))
     };
     ($rows:ident $name:ident @opt $prim:ident) => {
-        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
+        column!(@array optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map(|r| r.$name),
         ))
     };
@@ -547,5 +556,35 @@ columns! {
         source_payload_bit_count: i32,
         bit_count: u64,
         raw_bits: bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Array, Int64Array};
+
+    #[test]
+    fn packed_validity_and_values_match_arrow_at_word_boundaries() {
+        for len in (0..=65).chain([127, 128, 129, 8191, 8192, 8193]) {
+            for period in [0, 1, 2, 7, 64] {
+                let present = |i| period == 0 || i % period != 0;
+                let ints = (0..len).map(|i| present(i).then_some(-(i as i64) - 1));
+                let expected = Int64Array::from_iter(ints.clone());
+                let actual = optional_primitive::<Int64Type>(ints);
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.nulls(), expected.nulls());
+
+                let bools = (0..len).map(|i| present(i).then_some(i % 3 == 1));
+                let expected = BooleanArray::from_iter(bools.clone());
+                let actual = optional_boolean_values(bools);
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.nulls(), expected.nulls());
+            }
+            let dense = (0..len).map(|i| i % 5 == 1);
+            let expected = BooleanArray::from_iter(dense.clone().map(Some));
+            assert_eq!(boolean_values(dense), expected);
+        }
     }
 }
