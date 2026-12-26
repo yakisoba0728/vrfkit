@@ -213,6 +213,20 @@ class PanelTests(TempDirTestCase):
             self.assertTrue(records)
             self.assertEqual(receipt["counts"]["decoded"], 0)
 
+    def test_optional_projections_cannot_override_panel_or_phase_windows(self):
+        for i, name, value in ((1, "value_str", ""), (3, "value_i64", 1), (0, "value_bool", False),
+                               (-2, "value_f64", 4.), (-1, "value_str", "4")):
+            rows = panels()
+            rows[i][name] = value
+            with self.subTest(index=i):
+                receipt, _ = report(self.tmp(), rows)
+                self.assertEqual(receipt["counts"]["rejected"], 2)
+        rows = panels(True)
+        rows[12]["value_str"] = "8"
+        receipt, _ = report(self.tmp(), rows)
+        self.assertEqual(receipt["functions"], {"StopSequence": 2})
+        self.assertEqual(receipt["rejection_reasons"], {"typed_disagreement": 1})
+
     def test_press_order_is_explicit_and_the_character_update_is_separate(self):
         for early in (False, True):
             receipt, (play, a, b) = report(self.tmp(), panels(True, early))
