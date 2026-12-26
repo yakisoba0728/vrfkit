@@ -34,7 +34,7 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from atomic_io import (atomic_write_text, console, iter_json_objects, load_manifest,  # noqa: E402
-                       path_exists, refuse_input_path)
+                       path_exists, refuse_input_path, run_file_cli)
 from summary_counters import is_u64_count  # noqa: E402
 from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
@@ -593,8 +593,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    try:
-        raise SystemExit(main())
-    except OSError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        raise SystemExit(2) from None
+    raise SystemExit(run_file_cli(main, error_code=2))

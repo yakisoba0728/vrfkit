@@ -772,6 +772,16 @@ class SharedCliGuardTests(TempDirTestCase):
     """The shared CLIs refuse to write over the helper that implements them,
     and every Parquet view takes `parquet_cli` from one place."""
 
+    def test_file_cli_reports_a_refused_output_without_masking_other_value_errors(self):
+        directory = self.tmp()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = atomic_io.run_file_cli(lambda: atomic_io.atomic_write_text(directory, "x"), error_code=2)
+        self.assertEqual(code, 2)
+        self.assertIn("regular file", err.getvalue())
+        self.assertEqual(list(directory.iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "other"):
+            atomic_io.run_file_cli(mock.Mock(side_effect=ValueError("other")))
+
     def test_the_parquet_cli_is_one_function_shared_by_every_view(self):
         import extract_damage_events
         import extract_round_rewards

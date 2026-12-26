@@ -662,6 +662,12 @@ class MainTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
+    def test_json_directory_is_an_output_error(self):
+        d = write_export(self.root, "e", {INVENTORY: [(2, "Owner", OWNER)]})
+        code, _, err = run_main("--export", d, "--json", self.root)
+        self.assertEqual(code, 2)
+        self.assertIn("regular file", err)
+
     def test_a_clean_export_exits_0_and_prints_its_zeros(self):
         self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX),

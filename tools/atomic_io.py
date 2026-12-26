@@ -174,17 +174,21 @@ def _check_parent_creation(path: Path) -> None:
         raise FileExistsError(f"creating the parent would expose an existing output: {path}")
 
 
+class InvalidOutputError(ValueError):
+    """A destination entry cannot be published as a regular file."""
+
+
 def require_regular_output(path: Path) -> Path:
     """Return a new or regular file entry, without following a final link."""
     # Some Windows device aliases have no ordinary directory entry to stat.
     if os.name == "nt" and (os.path.isreserved(path) if hasattr(os.path, "isreserved")
                             else path.is_reserved()):
-        raise ValueError(f"output must be a regular file: {path}")
+        raise InvalidOutputError(f"output must be a regular file: {path}")
     _check_parent_creation(path)
     path = output_entry(path)
     info = _lstat(path)
     if info is not None and not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"output must be a regular file: {path}")
+        raise InvalidOutputError(f"output must be a regular file: {path}")
     return path
 
 
@@ -234,7 +238,7 @@ def run_file_cli(main, *, error_code=1) -> int:
     """Report filesystem errors at the script boundary. Library calls still raise."""
     try:
         return main()
-    except OSError as exc:
+    except (OSError, InvalidOutputError) as exc:
         best_effort_stderr(f"FAILED: {exc}")
         return error_code
 

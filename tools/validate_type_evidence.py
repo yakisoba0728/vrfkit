@@ -47,7 +47,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import (atomic_write_text, console, display_text, is_file, output_entry, path_exists,
+from atomic_io import (InvalidOutputError, atomic_write_text, console, display_text, is_file, output_entry, path_exists,
                        path_lexists, refuse_input_path, strict_json_loads, walk_directories)
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
@@ -778,7 +778,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return _run(args, parser)
-    except OSError as exc:
+    except (OSError, InvalidOutputError) as exc:
         console(f"error: {exc}", file=sys.stderr)
         return 2
 

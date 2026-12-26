@@ -1410,9 +1410,13 @@ def main(argv=None) -> int:
                              "expected": id(carrier) in listed})
         items = [{**r.item._asdict(), "state": r.state, "identities": len(r.identities),
                   "carriers": len(r.carriers), "why": r.why} for r in outcome.results]
-        atomic_write_text(args.json, json.dumps({"identities": rows, "checksum_table_mismatches": carriers,
-                                                "expected_items": items, "tested_identities": tested,
-                                                "orphan_checkpoint_fields": orphans}, indent=1))
+        document = {"identities": rows, "checksum_table_mismatches": carriers,
+                    "expected_items": items, "tested_identities": tested, "orphan_checkpoint_fields": orphans}
+        try:
+            atomic_write_text(args.json, json.dumps(document, indent=1))
+        except (OSError, ValueError) as exc:
+            console(f"FAILED: {exc}", file=sys.stderr)
+            return 2
 
     code, message = exit_status(report, table_bad, outcome, args.expected.name)
     if args.require_complete and (orphans or not tested):

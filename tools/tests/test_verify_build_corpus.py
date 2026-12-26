@@ -907,6 +907,14 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual((code, writes, final), (0, [1, 26, 26], 26))
         self.assertEqual(errors.getvalue().count("cannot write progress.json"), 1)
 
+    def test_unusable_progress_destination_does_not_abort_the_audit(self):
+        occupied = self.root / "progress.json"
+        occupied.mkdir()
+        with redirect_stderr(StringIO()) as errors:
+            self.assertFalse(audit._write_progress(occupied, []))
+        self.assertIn("warning: cannot write progress.json", errors.getvalue())
+        self.assertTrue(occupied.is_dir())
+
     def test_a_progress_write_failure_is_a_warning_and_the_report_is_written(self):
         real_write = audit.atomic_write_text
 

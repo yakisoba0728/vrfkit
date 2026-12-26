@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-from atomic_io import atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
+from atomic_io import InvalidOutputError, atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
@@ -300,7 +300,7 @@ def _write_progress(path: Path, rows: list) -> bool:
     """Progress is advisory: a failed write warns and the audit goes on."""
     try:
         atomic_write_text(path, json.dumps(summarize(rows), indent=2) + "\n")
-    except OSError as exc:
+    except (OSError, InvalidOutputError) as exc:
         print(f"warning: cannot write progress.json: {type(exc).__name__}", file=sys.stderr)
         return False
     return True
@@ -347,7 +347,7 @@ def main(argv=None):
         parser.error("an existing evidence file is required")
     try:
         return _verify(args, parser)
-    except OSError:
+    except (OSError, InvalidOutputError):
         parser.error("cannot read verification inputs or write audit files")
 
 

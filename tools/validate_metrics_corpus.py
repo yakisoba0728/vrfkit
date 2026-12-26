@@ -28,7 +28,7 @@ from pathlib import Path
 
 import check_metrics_baseline as cmb
 from atomic_io import (atomic_write_text, console, is_dir, path_exists, remove_tree,
-                       require_descendant, strict_json_loads)
+                       require_descendant, run_file_cli, strict_json_loads)
 
 REPO = Path(__file__).resolve().parent.parent
 EXPORTS = cmb.valplay_path("pipeline", "exports")
@@ -303,4 +303,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

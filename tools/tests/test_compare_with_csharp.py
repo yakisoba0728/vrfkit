@@ -321,6 +321,8 @@ class CliTests(TempDirTestCase):
             capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(script.returncode, 2, script.stderr)
         self.assertIn("FAILED:", script.stderr)
+        self.assertNotIn("Traceback", script.stderr)
+        self.assertNotIn("Report written", script.stdout)
 
     def test_help_documents_out_and_wrong_arity_is_a_usage_error(self):
         with self.assertRaises(SystemExit) as helped:
