@@ -79,6 +79,16 @@ class ArrayCoordinateTests(unittest.TestCase):
                 row = dict(snapshot, **{field: value})
                 self.assertNotEqual(reader.observe(5, row)["status"], "decoded")
 
+    def test_blind_component_cannot_be_its_own_actor(self):
+        with self.assertRaisesRegex(WireError, "blind_component"):
+            reader = blind.decoder(registry={200: ("BlindManagerComponent", 200)})
+            reader.array(blind.delta(object_net_guid=200))
+
+    def test_effect_component_cannot_be_its_own_actor(self):
+        with self.assertRaisesRegex(WireError, "effect_state_manager"):
+            rows = state.group([state.item()], scope={"object_net_guid": 20})
+            state.read(rows, registry={**state.REG, 20: ("EffectManager", 20)})
+
     def test_effect_array_parent_and_children_reject_stray_projections(self):
         for j, (_, row) in enumerate(state.group([state.item()])):
             field = "value_i64" if row["handle"] in (5, 6) else "value_bool"

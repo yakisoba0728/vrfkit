@@ -9,16 +9,15 @@ import pyarrow.compute as pc
 
 from ability_resources import COMPONENTS, Decoder
 from combat_actors import COUNTERS, SCORES
+from domain_report import CHECKPOINTS
 from effect_links import REFERENCES
 from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import WireError, iter_selected, read_parquet, text_mask
+from wire_bits import WireError, iter_selected, read_parquet, remember_checkpoint, text_mask
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
-CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
-               "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 PROBE = ("group_path", "actor_net_guid", "object_net_guid", "field_name", "handle")
 
 
@@ -93,8 +92,7 @@ def _scopes(export):
         for batch in source.to_batches():
             groups = pa.Table.from_batches([batch]).group_by(keys, use_threads=False)
             for row in groups.aggregate([]).to_pylist():
-                i, identity = row["checkpoint_index"], row["checkpoint_id"]
-                if i is None or identity is None or names.setdefault(i, identity) != identity:
+                if not remember_checkpoint(names, row):
                     raise WireError("resource_checkpoint_identity")
     return set(names)
 

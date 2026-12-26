@@ -431,6 +431,16 @@ class Extract(TempDirTestCase):
             self.assertEqual(stream._mask({22})(batch).to_pylist(),
                              [True, True, False, False, False, False, False, False])
 
+    def test_checkpoint_identity_is_typed_even_on_unselected_rows(self):
+        stream = tool.resource_stream
+        for key, identity in ((False, "cp"), (0., "cp"), (-1, "cp"), (2**32, "cp"),
+                              (0, ""), (0, 1), (0, b"cp")):
+            source = pa.table({"checkpoint_index": [key], "checkpoint_id": [identity]})
+            with self.subTest(index=key, label=identity), mock.patch.object(
+                    stream, "read_parquet", return_value=source), self.assertRaisesRegex(
+                        WireError, "resource_checkpoint_identity"):
+                stream._scopes(self.tmp())
+
     def test_dictionary_checkpoint_ids_compare_values_per_chunk_and_reject_null_values(self):
         stream = tool.resource_stream
 

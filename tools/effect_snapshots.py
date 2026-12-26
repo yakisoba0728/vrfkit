@@ -34,8 +34,8 @@ PROJECTIONS = {**effects.PROJECTIONS, "Socket": "value_str", "StartTimeStamp": "
 def manager(row, registry, actors, label="EffectManager"):
     actor, obj = row["actor_net_guid"], row["object_net_guid"]
     opened = actors.at(actor, row)
-    if (not opened or opened["channel_index"] != row["channel_index"] or not obj or obj % 2 != actor % 2
-            or registry.get(obj) != (label, actor)):
+    if (not opened or opened["channel_index"] != row["channel_index"] or not obj or obj == actor
+            or obj % 2 != actor % 2 or registry.get(obj) != (label, actor)):
         raise WireError("effect_state_manager")
     return {"manager_net_guid": obj, "target_net_guid": actor,
             "target_class": opened["class_path"], "target_open_ordinal": opened["physical_row_ordinal"]}

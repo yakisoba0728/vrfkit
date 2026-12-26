@@ -91,7 +91,7 @@ class Decoder:
         a, obj = row["actor_net_guid"], row["object_net_guid"]
         opening = self.actors.at(a, row)
         if (not opening or a & 1 or opening["channel_index"] != row["channel_index"]
-                or not obj or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
+                or not obj or obj == a or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
             raise WireError("blind_component")
 
     def duration(self, row):
