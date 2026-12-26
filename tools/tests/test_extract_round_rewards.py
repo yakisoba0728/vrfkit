@@ -303,6 +303,83 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(counts["round ends: balance already the expected value, no Money row"], 0)
         self.assertEqual(counts["round ends: unexplained"], 1)
 
+    def test_overtime_start_can_pay_a_separate_missing_player_grant(self):
+        start = element("OvertimeStart", 0, 5000)
+        missing = element("MissingPlayer(s)", 0, 1200)
+        window = rewards_window(20, 2, [(0, start), (1, missing)])
+        for early in (True, False):
+            writes = [window, end_of_round(20, 5000)]
+            writes.insert(0 if early else 2, dict(money(20, 6200), packet_id=10 if early else 30))
+            with self.subTest(early=early):
+                _, counts, problems = self.build([*writes, money(31, 2500)])
+                self.assertEqual(problems, [])
+                self.assertEqual(counts["round ends: equal, overtime reset plus missing-player grant"], 1)
+                self.assertEqual(counts["Money written earlier at the timestamp of E"], int(early))
+
+    def test_overtime_extension_needs_exact_evidence_from_one_packet(self):
+        for name, amount, base, seen, packet in (
+                ("MissingPlayer(s)", 1200, 5000, 6201, 20),
+                ("MissingPlayer(s)", 1200, 4999, 6200, 20),
+                ("MissingPlayer(s)", 1200, 5000, 6200, 19),
+                ("MissingPlayer(s)", -200, 5000, 4800, 20),
+                ("Other", 1200, 5000, 6200, 20)):
+            window = rewards_window(20, 2, [(0, element("OvertimeStart", 0, 5000)),
+                                            (1, element(name, 0, amount))])
+            with self.subTest(name=name, amount=amount, base=base, seen=seen, packet=packet):
+                _, counts, problems = self.build([dict(window, packet_id=packet), end_of_round(20, base),
+                                                  money(20, seen)])
+                self.assertEqual(counts["round ends: unexplained"], 1)
+                self.assertEqual(len(problems), 1)
+
+    def test_earlier_grant_is_not_reported_as_a_write_after_e(self):
+        window = rewards_window(20, 2, [(0, element("LoseRound", 1, 1900)),
+                                        (1, element("RoundNumStart", 0, 2400))])
+        _, counts, problems = self.build([money(20, 4400), window, end_of_round(20, 100)])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: equal, a round-start grant in earlier Money"], 1)
+        self.assertEqual(counts["round ends: equal, a round-start grant added after E"], 0)
+
+    def test_overtime_grant_needs_an_observed_same_tick_balance(self):
+        window = rewards_window(20, 2, [(0, element("OvertimeStart", 0, 5000)),
+                                        (1, element("MissingPlayer(s)", 0, 1200))])
+        _, counts, problems = self.build([window, end_of_round(20, 5000), money(21, 6200)])
+        self.assertEqual(counts["round ends: unexplained"], 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_conflicting_resets_never_pick_the_last_value(self):
+        window = rewards_window(20, 2, [(0, element("GameStart", 0, 800)),
+                                        (1, element("OvertimeStart", 0, 5000))])
+        _, counts, problems = self.build([window, end_of_round(20, 5000), money(20, 5000)])
+        self.assertEqual(counts["round ends: unexplained"], 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_reset_before_e_is_the_observed_balance_unless_the_packet_writes_again(self):
+        reset = rewards_window(20, 1, [(0, element("OvertimeStart", 0, 5000))])
+        for later in ([], [money(21, 3300)], [money(20, 3300)]):
+            with self.subTest(later=later):
+                _, counts, problems = self.build([money(20, 5000), reset, end_of_round(20, 100), *later])
+                conflict = bool(later and later[0]["time_ms"] == 20)
+                self.assertEqual(len(problems), int(conflict))
+                self.assertEqual(counts["round ends: equal, reset to the GameStart/OvertimeStart credits"],
+                                 1 - int(conflict))
+
+    def test_prior_balance_cannot_hide_a_conflicting_reset(self):
+        reset = rewards_window(20, 1, [(0, element("GameStart", 0, 800))])
+        for prior, expected in ((800, 1), (100, 0)):
+            _, counts, _ = self.build([money(10, prior), reset, end_of_round(20, 100), money(21, 500)])
+            self.assertEqual(counts["round ends: balance already the expected value, no Money row"], expected)
+            self.assertEqual(counts["round ends: unexplained"], 1 - expected)
+
+    def test_earlier_same_packet_money_cannot_be_reported_as_absent(self):
+        first, end = won_round()[:2]
+        for value in (3800, 3801, None):
+            with self.subTest(value=value):
+                _, counts, _ = self.build([first, money(8000, value), end, money(8100, 3800)])
+                self.assertEqual(counts["round ends: equal"], int(value == 3800))
+                self.assertEqual(counts["round ends: unexplained"], int(value == 3801))
+                self.assertEqual(counts["round ends: earlier Money without a value"], int(value is None))
+                self.assertEqual(counts["Money written earlier at the timestamp of E"], 1)
+
     def test_a_round_end_or_money_without_a_value_is_its_own_category(self):
         window = rewards_window(1000, 1, [(0, element("WinRound", 1, 3000))])
         for label, rows, key in (

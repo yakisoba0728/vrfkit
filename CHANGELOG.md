@@ -154,6 +154,11 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 - Tie spike custody to one actor lifetime and retain the order of inventory
   changes within a frame. Map clicks use the ability actor's owner through
   the click row. Multi-click vector checks require exact finite coordinates.
+- Compare reward payments in both serialization orders at the same replay
+  timestamp. Record overtime resets with a separate missing-player grant
+  when both grants and the resulting balance agree.
+- Check both unsigned coordinates before pairing damage and rope evidence.
+  These lookups now handle the full actor and timestamp range.
 - Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
   `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
   for opening pairs, trades, last-player windows and the observed lineup

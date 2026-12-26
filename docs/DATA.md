@@ -1526,10 +1526,22 @@ min(9000, E + credits of elements with `RewardGrantStrategy` 1):
 | unexplained | 0 |
 | no Money after E | 1 |
 
-The figures above describe the original audit. The current check uses time,
-packet and physical row order at the round-end write. Missing windows and
-unobserved slots are counted separately. An element whose name or grant
-strategy has yet to arrive also leaves its slot unobserved for this check.
+The figures above describe the original audit. The current check orders
+writes by replay time, packet and physical row. At the timestamp of E it
+prefers the first `Money` write after E, then the last one before E. The
+latter has its own counter since the two actors can serialize in either
+order across packets. If neither exists, it checks the next write and the
+prior balance. A reset overrides the ordinary payout calculation.
+
+An overtime reset can arrive with a `MissingPlayer(s)` grant. The combined
+case requires both immediate grants to start in the packet of E, no credits
+paid at round end, E equal to the reset, and a `Money` write at the same
+timestamp matching the exact sum within the credit cap. A matching later
+purchase balance alone cannot establish this case.
+
+Missing windows and unobserved slots are counted separately. An element
+whose name or grant strategy has yet to arrive also leaves its slot
+unobserved for this check.
 Truncating an unseen slot emits no reward life. Connection state expires when
 its viewer slot changes or disappears. A malformed account window increments
 `SubjectUniqueId leaves not read` and cannot establish a disconnect.

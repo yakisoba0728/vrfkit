@@ -16,8 +16,9 @@ published. Slots are kept per index, and each window updates only the
 leaves it carries, as Unreal sends only changed properties.
 
 The credits are checked, not assumed: at each `EndOfRoundBeforeRewardsMoney`
-write E, the player's next `MoneyManagementComponent.Money` must equal
-min(9000, E + the element credits paid at round end), and every round end is
+write E, compare the player's Money with min(9000, E + the element credits
+paid at round end), allowing the explicit reset and grant cases below.
+Money can precede E at the same timestamp. Every round end is
 counted into exactly one category below, zeros included (an E or a next Money
 without a value is its own category, never skipped over). The player is joined
 through the `Owner` value the two actors share; a run whose round ends could not
@@ -81,24 +82,20 @@ SCHEMA = pa.schema([
     ("credits", pa.int64()), ("rewards", pa.list_(pa.int64())),
 ])
 
+UNCHANGED = "balance already the expected value, no Money row"
+EARLY_GRANT = "equal, a round-start grant in earlier Money"
+OVERTIME_GRANT = "equal, overtime reset plus missing-player grant"
+EARLIER_MONEY = "Money written earlier at the timestamp of E"
 ROUND_KEYS = (
     "round ends",
-    "round ends: equal",
-    "round ends: equal, a round-start grant added after E",
-    "round ends: equal, the round-start grant already in E",
-    "round ends: equal, save grant in E and missing-player grant after E",
-    "round ends: equal, reset to the GameStart/OvertimeStart credits",
-    "round ends: of the equal, capped at 9000",
-    "round ends: balance already the expected value, no Money row",
-    "round ends: player not connected or AFK",
-    "round ends: unexplained",
-    "round ends: no Money at or after E",
-    "round ends: an element without Rewards",
-    "round ends: info not joined to a PlayerState",
-    "round ends: no TrackedRewards window yet",
-    "round ends: unobserved reward slots",
-    "round ends: E without a value",
-    "round ends: next Money without a value",
+    *(f"round ends: {case}" for case in (
+        "equal", "equal, a round-start grant added after E", "equal, the round-start grant already in E",
+        EARLY_GRANT, "equal, save grant in E and missing-player grant after E",
+        "equal, reset to the GameStart/OvertimeStart credits", OVERTIME_GRANT,
+        "of the equal, capped at 9000", UNCHANGED, "player not connected or AFK", "unexplained",
+        "no Money at or after E", "an element without Rewards", "info not joined to a PlayerState",
+        "no TrackedRewards window yet", "unobserved reward slots", "E without a value",
+        "next Money without a value", "earlier Money without a value")),
 )
 COUNT_KEYS = (
     "TrackedRewards windows", "windows with a zero trailer", "Rewards leaves",
@@ -107,8 +104,7 @@ COUNT_KEYS = (
     "unobserved slots truncated",
     "info actors", "info actors joined to a PlayerState", "players without a manifest subject",
     "SubjectUniqueId leaves not read", "child status rows equal to their leaf",
-    "Money rows without a value",
-    *ROUND_KEYS,
+    "Money rows without a value", EARLIER_MONEY, *ROUND_KEYS,
 )
 
 
@@ -367,16 +363,17 @@ def _resize(slots: list, length: int, closed: list, counts: Counter) -> None:
     slots.extend([None] * (length - len(slots)))
 
 
-def _update(slots: list, changed: dict, t: int, closed: list) -> None:
+def _update(slots: list, changed: dict, position: tuple, closed: list) -> None:
+    t, packet, _ = position
     for index, values in sorted(changed.items()):
         element = slots[index]
         if element is not None and "RewardName" in values and values["RewardName"] != element["RewardName"]:
             closed.append((element, "ended by rename"))
             # Unchanged leaves are not resent: the new life starts from the old values.
-            element = dict(element, rewards=list(element["rewards"]), first_ms=t)
+            element = dict(element, rewards=list(element["rewards"]), first_ms=t, first_packet=packet)
         elif element is None:
-            element = {"slot": index, "first_ms": t, "rewards": [None] * REWARDS_LEN,
-                       **dict.fromkeys(MEMBERS)}
+            element = {"slot": index, "first_ms": t, "first_packet": packet,
+                       "rewards": [None] * REWARDS_LEN, **dict.fromkeys(MEMBERS)}
         element["last_ms"] = t
         for key, value in values.items():
             if isinstance(key, int):
@@ -400,7 +397,7 @@ def _replay_actor(replay: _Replay, actor: int, windows: list) -> tuple | None:
             replay.problems.append("TrackedRewards window observed without declared Rewards handles")
             return None
         _resize(slots, length, closed, replay.counts)
-        _update(slots, _changes(replay, (actor, packet, t, channel), leaves, base), t, closed)
+        _update(slots, _changes(replay, (actor, packet, t, channel), leaves, base), position, closed)
         observed = [dict(e, rewards=list(e["rewards"])) for e in slots if e is not None]
         snapshots.append((position, observed, len(observed) != length))
     closed.extend((element, "open") for element in slots if element is not None)
@@ -437,8 +434,7 @@ def _check_coverage(counts: Counter, problems: list) -> None:
     """Fail when too many checked round ends are unexplained, or none could be checked."""
     checked = sum(counts[key] for key in ROUND_KEYS if key.startswith("round ends: equal"))
     checked += sum(counts[key] for key in (
-        "round ends: balance already the expected value, no Money row",
-        "round ends: player not connected or AFK", "round ends: unexplained"))
+        f"round ends: {UNCHANGED}", "round ends: player not connected or AFK", "round ends: unexplained"))
     if counts["round ends: unexplained"] * 100 > checked * MAX_UNEXPLAINED_PERCENT:
         problems.append(f"{counts['round ends: unexplained']} of {checked} checked round ends are "
                         f"unexplained, over {MAX_UNEXPLAINED_PERCENT}%")
@@ -544,10 +540,21 @@ def _unchecked(before_rewards, state, snapshot) -> str | None:
     return None
 
 
-def _compare(position: tuple, before_rewards: int, elements: list, money: list) -> tuple:
-    """`(category, Money after E)` of a comparable round end; a None category
-    is a Money value the rewards do not explain."""
-    t = position[0]
+def _balance_index(position, money):
+    """Prefer the first write after E in its tick, then the last one before it in that tick.
+
+    Different actors can serialize in either order across packets. If no
+    Money write shared the tick, retain the next write as a separate check.
+    """
+    i = bisect.bisect_left(money, position)
+    if i and money[i - 1][0] == position[0] and (i == len(money) or money[i][0] > position[0]):
+        return i - 1, True
+    return i, False
+
+
+def _compare(position, before_rewards, elements, money, counts):
+    """Return the evidence category and the balance eligible for the cap tally."""
+    t, packet, _ = position
     paid = sum(e["rewards"][CREDITS_INDEX] for e in elements if e["RewardGrantStrategy"] == PAID_AT_ROUND_END)
     now = [e for e in elements if e["RewardGrantStrategy"] != PAID_AT_ROUND_END
            and e["first_ms"] == t and e["rewards"][CREDITS_INDEX]]
@@ -555,23 +562,30 @@ def _compare(position: tuple, before_rewards: int, elements: list, money: list) 
     granted = sum(e["rewards"][CREDITS_INDEX] for e in now if e["RewardName"] not in RESETS)
     expected = min(MAX_CREDITS, before_rewards + paid)
     with_grant = min(MAX_CREDITS, expected + granted)
-    i = bisect.bisect_left(money, position)
+    i, earlier = _balance_index(position, money)
+    counts[EARLIER_MONEY] += earlier
+    previous = money[i - 1][3] if i else None
+    if len(resets) > 1:
+        return None, None
+    unchanged = previous in (resets or (expected, with_grant))
     if i == len(money):
-        previous = money[-1][3] if money else None
-        if previous in (expected, with_grant) and money[-1][0] < t:
-            return "balance already the expected value, no Money row", None
-        return "no Money at or after E", None
-    after, previous = money[i][3], money[i - 1][3] if i else None
+        return (UNCHANGED if unchanged else "no Money at or after E"), None
+    after = money[i][3]
     if after is None:
-        return "next Money without a value", None
+        return ("earlier Money without a value" if earlier else "next Money without a value"), None
     if resets:
-        if after == resets[-1]:
+        if after == resets[0]:
             return "equal, reset to the GameStart/OvertimeStart credits", None
+        if (len(now) == 2 and {e["RewardName"] for e in now} == {"OvertimeStart", "MissingPlayer(s)"}
+                and all(e["first_packet"] == packet for e in now) and money[i][0] == t
+                and before_rewards == resets[0] and not paid and granted > 0
+                and after == before_rewards + granted <= MAX_CREDITS):
+            return OVERTIME_GRANT, None
     elif after == expected:
         return ("equal, the round-start grant already in E" if granted else "equal"), after
     elif granted and after == with_grant:
-        return "equal, a round-start grant added after E", after
-    elif (previous is not None and len(now) == 2
+        return (EARLY_GRANT if earlier else "equal, a round-start grant added after E"), after
+    elif (not earlier and previous is not None and len(now) == 2
           and {e["RewardName"] for e in now} in (
               {"LoseSaveRoundAttacker", "MissingPlayer(s)"},
               {"LoseSaveRoundDefender", "MissingPlayer(s)"})):
@@ -582,8 +596,8 @@ def _compare(position: tuple, before_rewards: int, elements: list, money: list) 
         if (save > 0 and missing > 0 and previous + save == before_rewards
                 and after == min(MAX_CREDITS, expected + missing)):
             return "equal, save grant in E and missing-player grant after E", after
-    if previous in (expected, with_grant) and money[i][0] > t:
-        return "balance already the expected value, no Money row", None
+    if unchanged and money[i][0] > t:
+        return UNCHANGED, None
     return None, None
 
 
@@ -597,7 +611,7 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
         category = _unchecked(before_rewards, state, snapshot)
         after = None
         if category is None:
-            category, after = _compare(position, before_rewards, snapshot[1], money)
+            category, after = _compare(position, before_rewards, snapshot[1], money, counts)
         if category is None:
             category = ("player not connected or AFK" if _disconnected_at(connection, position)
                         else "unexplained")
