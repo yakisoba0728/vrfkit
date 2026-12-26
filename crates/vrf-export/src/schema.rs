@@ -23,17 +23,24 @@ pub(crate) fn offset_overflow() -> ExportError {
     ExportError::Usage("Arrow column exceeds the signed 32-bit offset limit".into())
 }
 
-/// Pack one validity word at a time while copying the values. Null slots
-/// contain the native default, matching the Arrow primitive builder.
+/// Collect values directly into the final buffer. Record validity in the
+/// same pass, keeping Arrow's physical default in each null slot.
 #[allow(dead_code)]
 fn optional_primitive<T: arrow_array::types::ArrowPrimitiveType>(
     values: impl ExactSizeIterator<Item = Option<T::Native>>,
 ) -> arrow_array::PrimitiveArray<T> {
-    let mut data = Vec::with_capacity(values.len());
-    let valid = bitmap(values.map(|value| {
-        data.push(value.unwrap_or_default());
-        value.is_some()
-    }));
+    let n = values.len();
+    let mut valid = vec![0u8; n.div_ceil(8)];
+    let data = values
+        .enumerate()
+        .map(|(i, v)| {
+            if v.is_some() {
+                arrow_buffer::bit_util::set_bit(&mut valid, i);
+            }
+            v.unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let valid = BooleanBuffer::new(valid.into(), 0, n);
     arrow_array::PrimitiveArray::new(data.into(), nulls(valid))
 }
 
@@ -52,11 +59,16 @@ fn boolean_values(values: impl ExactSizeIterator<Item = bool>) -> BooleanArray {
 }
 
 #[allow(dead_code)]
-fn optional_boolean_values(
-    values: impl ExactSizeIterator<Item = Option<bool>> + Clone,
-) -> BooleanArray {
-    let valid = bitmap(values.clone().map(|v| v.is_some()));
-    BooleanArray::new(bitmap(values.map(Option::unwrap_or_default)), nulls(valid))
+fn optional_boolean_values(values: impl ExactSizeIterator<Item = Option<bool>>) -> BooleanArray {
+    let n = values.len();
+    let mut bits = vec![0u8; n.div_ceil(8)];
+    let valid = bitmap(values.enumerate().map(|(i, v)| {
+        if v == Some(true) {
+            arrow_buffer::bit_util::set_bit(&mut bits, i);
+        }
+        v.is_some()
+    }));
+    BooleanArray::new(BooleanBuffer::new(bits.into(), 0, n), nulls(valid))
 }
 
 /// A non-null UTF-8 column, with its value buffer sized from the actual rows:
@@ -572,6 +584,46 @@ mod tests {
     use super::*;
     use arrow_array::types::Int64Type;
     use arrow_array::{Array, Int64Array};
+
+    #[test]
+    fn nullable_booleans_keep_every_physical_bit_in_a_byte() {
+        for mut pattern in 0..3u32.pow(8) {
+            let rows: [Option<bool>; 8] = std::array::from_fn(|_| {
+                let value = [None, Some(false), Some(true)][(pattern % 3) as usize];
+                pattern /= 3;
+                value
+            });
+            let actual = optional_boolean_values(rows.into_iter());
+            let expected = BooleanArray::from_iter(rows);
+            assert_eq!(actual.values(), expected.values(), "{rows:?}");
+            assert_eq!(actual.nulls(), expected.nulls(), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn primitive_slots_keep_float_payloads_and_zero_nulls() {
+        use arrow_array::types::Float64Type;
+
+        let rows = [
+            Some(-0.0),
+            None,
+            Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::from_bits(1)),
+            Some(0.0),
+            None,
+            Some(-1.25),
+        ];
+        let actual = optional_primitive::<Float64Type>(rows.into_iter());
+        for (i, value) in rows.into_iter().enumerate() {
+            assert_eq!(actual.is_valid(i), value.is_some());
+            assert_eq!(
+                actual.value(i).to_bits(),
+                value.unwrap_or_default().to_bits()
+            );
+        }
+    }
 
     #[test]
     fn packed_validity_and_values_match_arrow_at_word_boundaries() {

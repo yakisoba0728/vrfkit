@@ -339,6 +339,30 @@ into 256 groups of 32 rows when the paths are empty. Events also count the
 raw payload and all four strings. The budget applies across Arrow batches
 until the group closes.
 
+### Collecting nullable values
+
+`crates/vrf-export/src/schema.rs` builds each optional primitive column by collecting
+the native values and marking valid rows in a zeroed Arrow bitmap in the same
+pass. A null slot keeps its physical default. For booleans the builder instead
+marks only the true value bits while packing validity. A false value stays
+distinct from a null. All-valid columns omit the validity buffer.
+
+Comparisons with the preceding packed builder on Linux x86_64 with Rust 1.86
+used the same 131,072 reference fields in 8,192-row batches.
+The table gives median changes within 13 alternating pairs on one pinned CPU.
+
+| Scope | Iterations per process | User instructions | CPU time | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Construct Arrow batches | 115 | -15.11% | -2.97% | +0.13% |
+| Write complete fields tables to a sink | 40 | -1.56% | -1.05% | +0.08% |
+
+All instruction pairs improved. CPU time was noisier on the shared host.
+In 11 pairs on the reference replay with five CPUs available, checkpoint
+export used 0.56% fewer instructions with a flat CPU median. Across one
+replay per build, all 377 Parquet files matched byte for byte and 29 manifests
+matched after removing elapsed time. The row groups, statistics, dictionaries
+and compression settings stayed the same.
+
 ### Sparse nullable columns vs Arrow Union
 
 A `fields` row carries at most one typed value, so it has four nullable value
