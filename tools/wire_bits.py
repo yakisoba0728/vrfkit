@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
+from itertools import repeat
 import math
 import re
 import struct
@@ -970,6 +971,8 @@ def column_values(column, intern=None):
 
 def column_rows(table):
     """Tuples in projection order, sharing repeated dictionary strings."""
+    if not table.num_columns:
+        return repeat((), table.num_rows)
     return zip(*(column_values(column) for column in table.columns), strict=True)
 
 
@@ -1269,7 +1272,13 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
     """
     if not len(positions):
         return
-    hits = batch.take(positions)
+    if batch.num_columns:
+        hits = batch.take(positions)
+    else:
+        # With no columns, take skips bounds checks and Table loses the
+        # result length. A null array costs no value or validity buffer.
+        checked = pa.nulls(batch.num_rows).take(positions)
+        hits = pa.record_batch([checked], names=["_"]).select([])
     names = hits.schema.names
     if tuple_columns is not None and names != tuple_columns:
         hits = hits.select(tuple_columns)

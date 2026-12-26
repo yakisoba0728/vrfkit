@@ -1220,6 +1220,31 @@ class ParquetHelperTests(TempDirTestCase):
                 with self.subTest(count=count, columns=columns), self.assertRaisesRegex(KeyError, "ambiguous.*actor"):
                     wire.read_parquet(path, columns=columns)
 
+    def test_empty_projection_keeps_each_physical_row(self):
+        table = pa.table({"x": [2, 4, 6]})
+        positions = pa.array([2, 1, 2])
+        for source in (table, table.to_batches()[0]):
+            empty = source.select([])
+            with self.subTest(source=type(source).__name__):
+                self.assertEqual(list(wire.column_rows(empty)), [(), (), ()])
+                self.assertEqual(list(wire.column_records(empty)), [{}, {}, {}])
+                self.assertEqual(list(wire.rows_at(source, positions, 7, tuple_columns=[])),
+                                 [(9, ()), (8, ()), (9, ())])
+                rows = list(wire.rows_at(empty, positions, 7))
+                self.assertEqual(rows, [(9, {}), (8, {}), (9, {})])
+                self.assertIsNot(rows[0][1], rows[2][1])
+                with self.assertRaises(IndexError):
+                    list(wire.rows_at(empty, pa.array([3]), 0))
+
+    def test_no_optional_columns_available_still_yields_physical_ordinals(self):
+        path = self.tmp() / "empty.parquet"
+        pq.write_table(pa.table({"x": [2, 4, 6]}), path, row_group_size=2)
+        for keys, tuples in ((["missing"], False), ([], False), ([], True)):
+            with self.subTest(keys=keys, tuples=tuples):
+                rows = wire.iter_selected(path, keys, lambda b: pa.repeat(True, b.num_rows),
+                                          as_tuple=tuples, batch_size=2)
+                self.assertEqual(list(rows), [(i, () if tuples else {}) for i in range(3)])
+
     def test_record_labels_must_be_unambiguous_even_without_rows(self):
         table = pa.table({"a": [1], "b": [2]})
         for count in (0, 1):
