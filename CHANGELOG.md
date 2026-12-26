@@ -11,6 +11,25 @@ pick up the new values: they add child rows and fill cells that were null.
 Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#whole-codebase-passes-107-109).
 
+### Verification and publication
+
+- The workspace selects 1332 Rust tests (Linux), 1321 Rust tests (Windows)
+  and 1330 Rust tests (other Unix). CI runs the five Rust example tests
+  separately. The tools suite has 4367 Python tests.
+- `inspect --json --redact-identifiers` clears the friendly name, session
+  GUID and timestamp ticks. Terminal reports escape control characters in
+  replay text. Review local paths before sharing diagnostics.
+- Export checks a nonempty destination for an existing export manifest,
+  preserves Unix directory permissions and syncs each table and the manifest.
+  On Unix it syncs directory entries before removing a prior copy. Windows
+  retries transient rename failures. A failed final rename reports the
+  completed stage for recovery. See [interrupted exports](docs/USAGE.md#if-an-export-is-interrupted).
+- The component extractor refuses output in the input Paks tree. Report
+  writers reject links and special files. Bundle publication checks that
+  source files stayed unchanged.
+- Bound decompression depth, pending network data and schema growth. The
+  export summary records skipped movement properties and fast-forward flags.
+
 ### Typed output
 
 - Type `PersonalizationComponent.SelectedV2[].{A,B,C,D}` (`Int32`),
@@ -40,9 +59,14 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
   `ReclaimStateMachine`, `EquippableStateMachine_FireLaser` and
   `EquipmentChargeComp` (#105). `MapTargetingState` stays unmapped: the Blueprint
   and native classes share its name.
+- Decode measured armor RPC parameters by declaration and retain markers for
+  zero-bit calls. The armor reader checks the named and raw forms.
 
 ### Array routes
 
+- Match measured `ServerActiveEffects` members by handle and name. Decode
+  `EffectID`, `SourceID`, `Socket` and `249`. The `array_leaf_refusals` counter
+  appears for both main and checkpoint fields, including at zero.
 - 18 measured routes, up from 12. New: `SoundTheAlarm.SpottedCharactersOnDeath`
   and the nested `AbilityCastsThisRound[].EffectLocations` (#102),
   `ActorListTransitionContext.Actors` (1,037,606 children) and
@@ -188,6 +212,11 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   cancels queued replays in the corpus audits and summaries.
 
 ### Performance
+
+Blind, smoke, patch, ability and recovered RPC reports share field scans
+with bounded buffers and independent fallback reads. Smoke and cellular
+reports retain the movement samples around their queries. Movement-level
+checks store compact numeric arrays for corpus statistics.
 
 Each figure compares one pull request with its own base on the 13.01 reference
 replay, so the rows do not add up ([method](docs/PERFORMANCE_NOTES.md)).

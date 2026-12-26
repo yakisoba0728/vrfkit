@@ -245,8 +245,9 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   ([schema limits](docs/SCHEMA_LIMITS.md)).
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1287 Rust tests (Windows)** / **1286 Rust tests (non-Windows)** plus
-  a layered validation suite (framing / bytes / decode errors / semantics).
+- **1332 Rust tests (Linux)**, **1321 Rust tests (Windows)** and
+  **1330 Rust tests (other Unix)** plus validation of framing, byte counts,
+  decode errors and semantics.
 
 ## Output
 
@@ -277,11 +278,11 @@ The current release is **0.9.0**: see its [changelog](CHANGELOG.md#090---2026-12
 [Rust API migration](docs/RUST_API.md#migrating-from-082-to-090). Work merged since
 then is under [Unreleased](CHANGELOG.md#unreleased).
 
-**Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**1286 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **1287 Rust tests (Windows)**. The full Python suite has
-**4259 Python tests**. The documentation guard measures the executing platform's
-suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
+**Test suites.** A local `cargo +1.86.0 test --workspace --locked` run passed
+**1332 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
+select **1321 Rust tests (Windows)** and **1330 Rust tests (other Unix)**.
+The full Python suite has **4367 Python tests**. The documentation guard
+measures the executing platform's suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)
 has its own validation; its [private-corpus revalidation](docs/BUILD_VERIFICATION.md#060-revalidation)

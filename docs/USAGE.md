@@ -1435,7 +1435,9 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1287 Rust tests (Windows), 1286 Rust tests (non-Windows), and 4259 Python tests.
+1332 Rust tests (Linux), 1321 Rust tests (Windows), 1330 Rust tests (other Unix)
+and 4367 Python tests. Run the example tests separately with
+`cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
