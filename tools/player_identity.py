@@ -86,9 +86,10 @@ def actor_references(export, *extra, channel=False):
     columns = [*_COLUMNS, "channel_index"] if channel else _COLUMNS
     optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
     names = pa.array(["SpawnedCharacter", "Owner", "Instigator", *extra])
+    # Owner writes are dense. Stream once in half-sized batches to bound the raw windows.
     return iter_selected(export / "fields.parquet", [*columns, *optional],
                          lambda batch: text_mask(batch, "field_name", pc.is_in, names),
-                         probe_columns=["field_name"], require_columns=columns, fill_missing=optional)
+                         batch_size=32768, require_columns=columns, fill_missing=optional)
 
 
 def pending_bodies(limit_bytes=None):
