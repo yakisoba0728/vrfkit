@@ -402,6 +402,55 @@ class CliTests(GunfightFixture):
         self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
         self.assert_rejects_float_keys(gunfight, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
 
+    def test_invalid_selected_coordinates_and_typed_values_cannot_claim_a_holder(self):
+        self.write([owner(1100, 5, A["pawn"]), ammo(1200, 8, MAG, 25)])
+        self.assert_rejects_float_keys(gunfight, *(("fields", k) for k in (
+            "time_ms", "packet_id", "actor_net_guid", "object_net_guid", "value_i64")))
+        for bad in (owner(1100, 5, -1), owner(1100, 5, 2**32),
+                    dict(ammo(1100, 5, MAG, 20), value_bool=False),
+                    dict(ammo(1100, 5, MAG, 22), value_f64=1.0),
+                    ammo(1100, 5, MAG, 2**31),
+                    machine(1100, 5, "CurrentState", value_i64=-1, bit_count=16)):
+            with self.subTest(row=bad):
+                self.write([bad])
+                self.assert_export_refused(gunfight.main, self.export, self.root / "out", prior=b"saved")
+
+    def test_absent_components_and_disagreeing_owner_ammo_and_state_values_fail_closed(self):
+        for bad in (ammo(1100, 5, None, 22), zoom(1100, 5, "SourceFov", component=0, value_f64=0.),
+                    dict(owner(1100, 5, 100), value_bool=False),
+                    dict(owner(1100, 5, 100), bit_count=8, raw_bits=packed(101)),
+                    dict(ammo(1100, 5, MAG, 22), raw_bits=struct.pack("<i", 23)),
+                    zoom(1100, 5, "TargetFov", value_f64=-0.0, bit_count=32, raw_bits=bytes(4)),
+                    zoom(1100, 5, "TransitionState", value_i64=1, bit_count=2, raw_bits=b"\x02"),
+                    machine(1100, 5, "CurrentState", value_i64=IDLE, bit_count=16, raw_bits=packed(FIRING)),
+                    machine(1100, 5, "CurrentState", value_i64=IDLE, bit_count=16, raw_bits=packed(1))):
+            with self.subTest(row=bad):
+                self.write([bad])
+                self.assert_export_refused(gunfight.main, self.export, self.root / "out", prior=b"saved")
+
+    def test_matching_raw_and_typed_scalars_preserve_zero_and_the_typed_source(self):
+        doc = self.build([dict(ammo(1100, 5, MAG, 0), raw_bits=bytes(4)),
+                          zoom(1100, 5, "TargetFov", value_f64=-0.0, bit_count=32,
+                               raw_bits=struct.pack("<f", -0.0)),
+                          machine(1100, 5, "CurrentState", value_i64=IDLE, bit_count=16,
+                                  raw_bits=packed(IDLE))])
+        self.assertEqual(doc["ammo"][0]["amount"], 0)
+        self.assertEqual(struct.pack("<d", doc["zoom"][0]["target_fov"]), struct.pack("<d", -0.0))
+        self.assertEqual(doc["state_transitions"][0]["state"], "IdleState")
+        self.assertFalse(any(v for k, v in doc["counts"].items() if "read from raw bits" in k))
+
+    def test_a_conflicting_or_late_component_path_is_not_resolved_by_file_order(self):
+        for paths, expected in (["MagazineAmmo", "ReserveAmmo", "MagazineAmmo"], None), (
+                [None, "MagazineAmmo"], "MagazineAmmo"):
+            with self.subTest(paths=paths):
+                self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
+                pq.write_table(pa.table({"net_guid": [MAG] * len(paths), "path": paths}),
+                               self.export / "net_guids.parquet")
+                document = gunfight.build(self.export)
+                self.assertEqual(document["ammo"][0]["resource"], expected)
+                self.assertEqual(document["counts"]["ammo components without a resolvable name"],
+                                 int(expected is None))
+
     def test_non_finite_members_are_counted_and_written_as_json_null(self):
         variants = [dict(value_f64=value) for value in (float("inf"), float("-inf"), float("nan"))]
         # Both infinities, quiet NaN and signaling NaN on the wire.

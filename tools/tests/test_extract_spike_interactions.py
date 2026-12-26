@@ -166,6 +166,32 @@ class PlantTests(SpikeFixture):
         self.assertIsNone(plant["site_index"])
         self.assertEqual(document["counts"]["plant site sources disagree"], 1)
 
+    def test_ambiguous_destination_paths_cannot_name_an_actor(self):
+        self.write([*self.base_rows(), effect(6000, 30), *planted(6000, 31, A["pawn"])])
+        pq.write_table(pa.table({"net_guid": [SITE_A] * 3,
+                                 "path": ["BombDestination_B", "BombDestination_A", "BombDestination_B"]}),
+                       self.export / "net_guids.parquet")
+        doc = spike.build(self.export)
+        plant, = doc["plant_attempts"]
+        self.assertEqual((plant["site"], plant["destination_net_guid"], plant["destination_path"]),
+                         ("A", SITE_A, None))
+        self.assertEqual(doc["counts"]["BombDestination GUIDs named two paths"], 1)
+        self.assertEqual(doc["counts"]["BombDestination name disagrees with plant_site"], 0)
+
+    def test_a_bomb_and_an_effect_cannot_be_claimed_by_two_plants(self):
+        doc = self.build(effect(6000, 30), planted(6000, 31, A["pawn"]), planted(6000, 32, B["pawn"]))
+        self.assertEqual([(p["bomb_net_guid"], p["destination_net_guid"]) for p in doc["plant_attempts"]],
+                         [(None, None)] * 2)
+        counts = doc["counts"]
+        self.assertEqual((counts["plants without a site effect"], counts["plants without a bomb actor"],
+                          counts["site effects not matched to a plant"]), (2, 2, 1))
+
+    def test_a_new_round_never_completes_an_earlier_plant_attempt(self):
+        doc = self.build(start(2000, 10, A["pawn"]), planted(56000, 120, B["pawn"]))
+        self.assertEqual([(p["round_number"], p["outcome"], p["duration_ms"])
+                          for p in doc["plant_attempts"]], [(0, "open_at_end", None), (1, "planted", None)])
+        self.assertEqual(doc["counts"]["plants without an open start"], 1)
+
     def test_an_effect_at_the_same_time_but_another_location_is_not_matched(self):
         document = self.build(start(2000, 10, A["pawn"]),
                               effect(6000, 30, location=(1.0, 2.0, 3.0)), planted(6000, 31, A["pawn"]))
@@ -365,7 +391,7 @@ class DefuseTests(SpikeFixture):
             bomb(6100, 51, BOMB_1, "DefuseProgress", value_f64=0.25, bit_count=64),
             bomb(6200, 52, BOMB_1, "DefuseProgress", value_f64=0.75, bit_count=64),
             bomb(6300, 53, BOMB_1, "TimeRemainingToExplode", value_f64=39.0, bit_count=64),
-            defuse_state(6400, 54, 0, defuser=0))
+            defuse_state(6400, 54, 0, defuser=0), spawns={BOMB_1: 5800})
         attempt = document["defuse_attempts"][0]
         self.assertEqual((attempt["outcome"], attempt["duration_ms"], attempt["defuser_net_guid"]),
                          ("cancelled", 400, A["pawn"]))
@@ -517,6 +543,24 @@ class DefuseTests(SpikeFixture):
                          ("open_at_end", None, None))
         self.assertEqual(document["counts"]["defuse attempts still open at the end"], 1)
 
+    def test_same_packet_clears_invalidate_a_pending_defuser(self):
+        for state in (1, 2):
+            with self.subTest(state=state):
+                doc = self.build(bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=A["pawn"]),
+                                 bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=0),
+                                 defuse_state(6000, 50, state))
+                attempt, = doc["defuse_attempts"]
+                self.assertEqual((attempt["defuser_net_guid"], attempt["subject"]), (None, None))
+                self.assertEqual(doc["counts"]["defuse attempts without a defuser"], 1)
+
+    def test_one_current_defuser_write_cannot_name_two_attempts_in_a_packet(self):
+        for first in (defuse_state(6000, 50, 1, defuser=A["pawn"]),
+                      [bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=A["pawn"]),
+                       defuse_state(6000, 50, 1)]):
+            with self.subTest(first=first):
+                doc = self.build(first, defuse_state(6000, 50, 0), defuse_state(6000, 50, 1))
+                self.assertEqual([a["subject"] for a in doc["defuse_attempts"]], [A["subject"], None])
+
     def test_a_defuser_written_before_the_state_in_the_same_packet_is_used(self):
         document = self.build(bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=A["pawn"], bit_count=16),
                               defuse_state(6000, 50, 1), defuse_state(6500, 52, 0))
@@ -582,6 +626,68 @@ class BombCloseTests(SpikeFixture):
             "time_ms": pa.array(columns[2], pa.uint32()), "packet_id": pa.array(columns[3], pa.uint32()),
             "class_path": list(columns[4])}), self.export / "actors.parquet")
 
+    def test_an_initial_open_does_not_inherit_an_earlier_unscoped_write(self):
+        doc = self.build(bomb(5900, 49, BOMB_1, "TimeRemainingToExplode", value_f64=40.0),
+                         defuse_state(6000, 50, 1, defuser=A["pawn"]))
+        self.assertIsNone(doc["defuse_attempts"][0]["time_remaining_at_start"])
+
+    def test_reused_guid_has_independent_spawns_sites_and_attempts(self):
+        self.write([*self.base_rows(), *flat(
+            planted(5000, 38, A["pawn"]), bomb(5000, 40, BOMB_1, "PlantedAtSite", value_i64=1),
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6100, 56, BOMB_1, "CurrentDefuseSection", value_i64=1),
+            bomb(6100, 56, BOMB_1, "TimeRemainingToExplode", value_f64=0.25),
+            planted(56000, 68, B["pawn"]), bomb(56000, 70, BOMB_1, "PlantedAtSite", value_i64=2),
+            defuse_state(57000, 80, 1, defuser=B["pawn"]), defuse_state(60000, 83, 2))])
+        self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS),
+                        (BOMB_1, "close", 6500, 60, TIMED_CLASS),
+                        (BOMB_1, "open", 56000, 70, TIMED_CLASS))
+        doc = spike.build(self.export)
+        self.assertEqual([(p["bomb_net_guid"], p["site"]) for p in doc["plant_attempts"]],
+                         [(BOMB_1, "B"), (BOMB_1, "C")])
+        old, new = doc["defuse_attempts"]
+        self.assertEqual((old["outcome"], old["duration_ms"], old["sections_written"]),
+                         ("bomb_closed", 500, [1]))
+        self.assertEqual((new["outcome"], new["section_at_start"], new["time_remaining_at_start"]),
+                         ("completed", None, None))
+
+    def test_dormancy_preserves_the_open_attempt_and_its_section(self):
+        self.write([*self.base_rows(), *flat(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6100, 56, BOMB_1, "CurrentDefuseSection", value_i64=1),
+            defuse_state(7000, 80, 2))])
+        self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS),
+                        (BOMB_1, "dormant", 6500, 60, TIMED_CLASS),
+                        (BOMB_1, "open", 6900, 70, TIMED_CLASS))
+        attempt, = spike.build(self.export)["defuse_attempts"]
+        self.assertEqual((attempt["outcome"], attempt["duration_ms"], attempt["section_at_end"]),
+                         ("completed", 1000, 1))
+
+    def test_a_close_in_the_same_packet_follows_its_fields(self):
+        self.write([*self.base_rows(), *flat(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6500, 60, BOMB_1, "CurrentDefuseSection", value_i64=1),
+            defuse_state(6500, 61, 2))])
+        self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS),
+                        (BOMB_1, "close", 6500, 60, TIMED_CLASS))
+        old, orphan = spike.build(self.export)["defuse_attempts"]
+        self.assertEqual((old["outcome"], old["duration_ms"], old["section_at_end"]),
+                         ("bomb_closed", 500, 1))
+        self.assertEqual((orphan["start_time_ms"], orphan["subject"], orphan["section_at_end"]),
+                         (None, None, None))
+
+    def test_bad_typed_overlays_cannot_substitute_for_replication_evidence(self):
+        for bad in (bomb(6100, 50, BOMB_1, "BombHasBeenDefused", value_bool=True, bit_count=1,
+                         raw_bits=b"\x00"),
+                    bomb(6100, 50, BOMB_1, "TimeRemainingToExplode", value_f64=0.5, bit_count=64,
+                         raw_bits=bytes(8)),
+                    bomb(6100, 50, BOMB_1, "BombDefuseState", value_i64=1, bit_count=2,
+                         raw_bits=b"\x02"),
+                    dict(ref(1000, 1, "BombPlantStartRPC.Planter", A["pawn"]), value_i64=B["pawn"])):
+            with self.subTest(row=bad):
+                self.write([bad])
+                self.assert_export_refused(spike.main, self.export, self.root / "out", prior=b"saved")
+
     def test_a_defuse_the_explosion_cut_off_ends_at_the_bomb_actors_close(self):
         self.write([*self.base_rows(), *flat(defuse_state(6000, 50, 1, defuser=A["pawn"]))])
         self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS), (BOMB_1, "close", 6900, 61, TIMED_CLASS))
@@ -626,6 +732,28 @@ class ProxyPlanterTests(SpikeFixture):
         plant, = spike.build(self.export)["plant_attempts"]
         self.assertEqual(plant["subject"], "subject-b")
         self.assertEqual(plant["via_proxy_class"], "Pawn_Aggrobot_SeekerNade_C")
+
+    def test_the_proxy_class_belongs_to_the_active_open_only(self):
+        for opens, expected in (([(6400, "Future")], None),
+                                ([(1000, "Old"), (1400, "Active")], "Active")):
+            with self.subTest(opens=opens):
+                self.write([*self.base_rows(), self.instigator(1500, 5, B["pawn"]),
+                            *planted(6000, 31, self.WINGMAN)])
+                pq.write_table(pa.table({"actor_net_guid": [self.WINGMAN] * len(opens),
+                                         "time_ms": [t for t, _ in opens], "event": ["open"] * len(opens),
+                                         "class_path": [name for _, name in opens]}),
+                               self.export / "actors.parquet")
+                plant, = spike.build(self.export)["plant_attempts"]
+                self.assertEqual((plant["subject"], plant["via_proxy_class"]), ("subject-b", expected))
+
+    def test_a_different_proxy_at_completion_uses_its_current_instigator(self):
+        doc = self.build(self.instigator(1500, 5, A["pawn"]), start(2000, 10, A["pawn"]),
+                         self.instigator(5000, 22, B["pawn"]), planted(6000, 31, self.WINGMAN))
+        self.assertEqual(doc["plant_attempts"][0]["subject"], "subject-b")
+
+    def test_no_future_instigator_in_the_plant_packet(self):
+        doc = self.build(planted(6000, 31, self.WINGMAN), self.instigator(6000, 31, B["pawn"]))
+        self.assertIsNone(doc["plant_attempts"][0]["subject"])
 
     def test_an_instigator_from_before_the_actor_reopened_credits_nobody(self):
         self.write([*self.base_rows(), *flat(self.instigator(1500, 5, B["pawn"]),
@@ -750,6 +878,20 @@ class DefuseRpcTests(SpikeFixture):
         self.assertEqual(document["defuse_attempts"][0]["checkpoint_numbers"], [1])
         self.assertEqual(document["counts"]["defuse checkpoint RPCs matched to one attempt"], 1)
 
+    def test_a_checkpoint_requires_a_number_and_confirmed_shared_defuser(self):
+        checkpoint = self.checkpoint(6500)
+        for attempt, rpc_rows in (
+                (self.completed(), checkpoint[1:]),
+                (self.completed(), checkpoint[:1]),
+                (self.completed(), [dict(checkpoint[0], raw_bits=None), *checkpoint[1:]]),
+                (self.completed(), [checkpoint[0], dict(checkpoint[1], raw_bits=None)]),
+                (defuse_state(6000, 50, 1), checkpoint)):
+            with self.subTest(rpc=rpc_rows):
+                doc = self.build(attempt, rpc_rows)
+                self.assertEqual(doc["defuse_attempts"][0]["checkpoint_numbers"], [])
+                self.assertEqual(doc["counts"]["defuse checkpoint RPCs not matched to one attempt"], 1)
+                self.assertEqual(doc["counts"]["defuse checkpoint RPCs matched to one attempt"], 0)
+
     def test_a_checkpoint_outside_every_attempt_is_counted_not_attached(self):
         document = self.build(self.completed(), self.checkpoint(9000))
         self.assertEqual(document["defuse_attempts"][0]["checkpoint_numbers"], [])
@@ -828,6 +970,35 @@ class CliTests(SpikeFixture):
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(spike, "fields.parquet", "manifest.json")
+
+    def test_invalid_selected_keys_and_damaged_counts_leave_the_prior_report_intact(self):
+        self.write([effect(6000, 30), *planted(6000, 31, A["pawn"])])
+        self.assert_rejects_float_keys(spike, *(("fields", k) for k in (
+            "time_ms", "packet_id", "actor_net_guid", "object_net_guid", "value_i64")))
+        for row in (bomb(7000, 4, BOMB_1, "CurrentDefuser", value_i64=-1),
+                    bomb(7000, 4, BOMB_1, "CurrentDefuser", value_i64=2**32),
+                    bomb(7000, 4, BOMB_1, "BombDefuseState", value_i64=1, value_bool=True),
+                    bomb(7000, 4, BOMB_1, "PlantedAtSite", value_i64=3),
+                    rpc(7000, 4, "BombPlantedRPC.PlantSite", value_i64=-1)):
+            with self.subTest(name=row["field_name"], value=row["value_i64"]):
+                self.write([row])
+                self.assert_export_refused(spike.main, self.export, self.root / "out", prior=b"saved")
+
+    def test_regressing_clocks_cannot_publish_negative_durations(self):
+        for parts in ((start(2000, 10, A["pawn"]), cancel(1900, 11)),
+                      (defuse_state(6900, 50, 1), defuse_state(6500, 52, 2))):
+            with self.subTest(parts=parts):
+                self.write(self.base_rows())
+                pq.write_table(pa.Table.from_pylist(flat(*parts), schema=FIELD_SCHEMA),
+                               self.export / "fields.parquet")
+                self.assert_export_refused(spike.main, self.export, self.root / "out", prior=b"saved")
+
+    def test_invalid_actor_packet_cannot_end_a_defuse(self):
+        self.write([*self.base_rows(), *defuse_state(6000, 50, 1, defuser=A["pawn"])])
+        pq.write_table(pa.table({"actor_net_guid": [BOMB_1], "time_ms": [6400], "event": ["close"],
+                                 "class_path": [TIMED_CLASS], "packet_id": [51.0]}),
+                       self.export / "actors.parquet")
+        self.assert_export_refused(spike.main, self.export, self.root / "out", prior=b"saved")
 
     def test_float_selected_guids_and_spawn_clocks_are_refused(self):
         self.write([*self.base_rows(), *flat(start(2000, 10, A["pawn"]), effect(6000, 30),

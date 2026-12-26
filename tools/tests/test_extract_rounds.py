@@ -289,6 +289,16 @@ class ExtractRoundsTests(ExportTestCase):
         self.assertEqual((counts["round_number before the first round"],
                           counts["max |roundStarted - start_ms| ms"]), (0, 1))
 
+    def test_switch_event_totals_preserve_repeats_within_one_round(self):
+        fields = [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
+                  (1600, "Multicast Side Switch Event", None, None), *phase_rows(2000)]
+        _, counts, problems = rounds.build(self.write(
+            fields, [("roundStarted", 1010, 5), ("roundStarted", 2010, 6),
+                     ("switchTeams", 1600, None), ("switchTeams", 1601, None)]))
+        self.assertEqual(problems, [])
+        self.assertEqual((counts["switchTeams events"], counts["switchTeams events on a side-switch round"]),
+                         (2, 2))
+
     def test_switch_teams_word0_is_not_a_round_number(self):
         fields = [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
                   (1600, "Multicast Side Switch Event", None, None), *phase_rows(2000)]
@@ -586,6 +596,34 @@ class BombColumnsTests(ExportTestCase):
         rows, _, _ = rounds.build(self.export)
         self.assertEqual((rows[0]["defuse_taps"], rows[0]["defuser_guid"]), (1, None))
 
+    def test_a_cleared_or_preplant_defuser_is_not_credited(self):
+        for writes in ([(1200, 20, 88, "CurrentDefuser", 770, None)],
+                       [(1400, 30, 88, "CurrentDefuser", 770, None), (1500, 31, 88, "CurrentDefuser", 0, None)]):
+            with self.subTest(writes=writes):
+                self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)), *writes], self.EVENTS[:3])
+                rows, _, _ = rounds.build(self.export)
+                self.assertIsNone(rows[0]["defuser_guid"])
+
+    def test_plant_calls_use_an_exact_name_and_count_repeated_parameters(self):
+        fields = [(1200, 20, 46, "BombPlantStartRPC.Planter", 1, None),
+                  (1200, 20, 46, "BombPlantStartRPC.PlantSite", 1, None),
+                  (1200, 20, 46, "BombPlantStartRPC.Planter", 2, None),
+                  (1300, 40, 46, "BombPlantStartRPCExtra", None, None)]
+        for subset, expected in ((fields[:-1], 2), (fields[-1:], None)):
+            with self.subTest(expected=expected):
+                self.write(subset, self.EVENTS[:1])
+                rows, counts, _ = rounds.build(self.export)
+                self.assertEqual(rows[0]["plant_attempts"], expected)
+                self.assertEqual(counts["BombPlantStartRPC invocations"], expected or 0)
+
+    def test_unknown_plant_sites_cannot_reach_the_public_site_column(self):
+        for name in (rounds.PLANTED_AT_SITE, rounds.RPC_PLANT_SITE):
+            for value in (-1, 3):
+                with self.subTest(name=name, value=value):
+                    self.write([(1300, 20, 46, name, value, None)], self.EVENTS[:2])
+                    self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet",
+                                               prior=b"saved")
+
     def test_same_time_defuser_writes_keep_file_order_even_when_guid_decreases(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     (1400, 30, 88, "BombDefuseState", 1, None),
@@ -684,6 +722,50 @@ class BombColumnsTests(ExportTestCase):
         rows = read_parquet(out).to_pylist()
         self.assertEqual([(r["round_number"], r["plant_x"], r["plant_site"], r["plant_attempts"])
                           for r in rows], [(None, 1.0, 0, 1), (None, None, None, 0)])
+
+    def test_unverified_team_pairs_cannot_pass_the_winner_check(self):
+        winner = {"TeamName": "Blue", "TeamRole": "defender"}
+        loser = {"TeamName": "Red", "TeamRole": "attacker"}
+        for rows in ((winner, winner), (loser, loser), (loser,), (winner, {}),
+                     (winner, dict(loser, TeamName="Other")), (winner, dict(loser, TeamRole="unknown"))):
+            with self.subTest(rows=rows):
+                entry = {f"TeamResults[{i}].{k}": v for i, pair in enumerate(rows)
+                         for k, v in {**pair, "TeamOutcome": 2}.items()}
+                counts = dict.fromkeys(rounds.COUNT_KEYS, 0)
+                problems = []
+                rounds._check_team_results(entry, "Blue", "defender", counts, problems)
+                self.assertTrue(problems)
+                self.assertGreater(counts["TeamResults disagreeing with the winner"], 0)
+                self.assertLessEqual(counts["TeamResults disagreeing with the winner"], len(rows))
+
+    def test_noncanonical_round_result_indices_must_not_merge_with_the_winner(self):
+        for index in ("00", " 0", "-0", "4096"):
+            with self.subTest(index=index):
+                self.write([(1400, 30, 88, f"RoundResults[{index}].RoundNumber", 0, None),
+                            (1400, 30, 88, f"RoundResults[{index}].WinningTeam", None, "Blue")],
+                           self.EVENTS[:1])
+                self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet",
+                                           prior=b"saved")
+
+    def test_noncanonical_team_indices_and_missing_required_projections_fail_closed(self):
+        out = self.export.parent / "rounds.parquet"
+        for index in ("00", "-1", "1 ", "4096", "٢"):
+            with self.subTest(index=index):
+                fields = [(1400, 30, 88, f"RoundResults[0].{name}", val, label)
+                          for name, val, label in [("RoundNumber", 0, None),
+                                                   ("WinningTeam", None, "Blue"),
+                                                   ("WinningTeamRole", None, "defender"),
+                                                   (f"TeamResults[{index}].TeamName", None, "Blue"),
+                                                   (f"TeamResults[{index}].TeamRole", None, "defender")]]
+                self.write(fields, self.EVENTS[:1])
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"saved")
+        self.write([], self.EVENTS[:1])
+        path = self.export / "fields.parquet"
+        table = read_parquet(path).slice(0, 0)
+        for key in ("time_ms", "field_name", "value_i64", "value_str"):
+            with self.subTest(column=key):
+                pq.write_table(table.drop([key]), path)
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"saved")
 
     def test_team_results_must_repeat_the_winner(self):
         winner = result_rows(1500, 0, "Blue", "defender", "defuse")

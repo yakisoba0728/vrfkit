@@ -10,8 +10,9 @@ defaulting to site A; the `BombDestination` actor that played
 `MulticastActivateBombSiteEffects` is matched on the same `time_ms` and exact
 `(x, y, z)` for its location and path evidence only, never for its name's
 letter). A start that is followed by another start with no cancel or plant
-between them is `superseded`; one still open when the replay ends is
-`open_at_end`. A cancel with no open start, or a plant with none, is counted
+between them is `superseded`. An unmatched start is `open_at_end` when the
+round or recording ends. Pair only calls from the same actor and component.
+A cancel with no open start, or a plant with none, is counted
 and kept (a plant keeps its own fields and a null start). A replicated site
 value that differs from the destination name is counted, not used to name the
 site or treated as a failure. Site A is never assumed for a plant call the
@@ -19,7 +20,7 @@ exporter cut short (a bare `BombPlantedRPC` row, counted) or whose `PlantSite`
 could not be read: the site is then null unless a replicated value names it.
 
 **Defuse attempts** come from `TimedBomb_C` property writes, replayed in packet
-order per bomb actor: `BombDefuseState` 1 opens an attempt, 0 closes it as
+order per bomb lifetime (a dormant wake continues it): `BombDefuseState` 1 opens an attempt, 0 closes it as
 `cancelled`, 2 as `completed` (a start while one is open `supersedes` it). One
 with no closing write ends at the bomb actor's close as `bomb_closed` (the
 spike exploded mid-defuse) and is `open_at_end` only when the actor never closes.
@@ -35,8 +36,8 @@ a cancel's packet writes the reset to the checkpoint, which does not.
 game wrote (first, last and max inside the attempt; the value last written at
 or before the start and the end), with no unit assumed. The `Comp_BombEvents`
 defuse RPCs are matched to the resulting attempts (start and defused on the
-same `time_ms` and defuser, stop on an attempt's end `time_ms`, checkpoints by
-the attempt whose time span holds them); the agreements and every miss are
+same `time_ms` and defuser, stop on an attempt's end `time_ms`, numbered checkpoints by
+the one attempt with the same defuser whose time span holds them); the agreements and every miss are
 counted. A short cancelled attempt is what players call a tap or a fake; the
 extractor reports duration and the sections written and does not label intent.
 
@@ -53,7 +54,6 @@ from __future__ import annotations
 import bisect
 import math
 import re
-import struct
 from collections import Counter, defaultdict
 from itertools import groupby
 from operator import itemgetter
@@ -64,11 +64,13 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
+from domain_lifetimes import Dormancy
 from domain_report import closed_counts
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import (Bits, InputError, iter_selected, read_selected, string_codes,
-                       string_flags, vector_double)
+from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, iter_selected, optional_scalar,
+                       read_selected, require_field_keys, string_codes, string_flags, text_mask,
+                       unique_names, vector_double)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -96,10 +98,8 @@ BOMB_FIELDS = {"BombDefuseState": "enum", "CurrentDefuser": "ref", "CurrentDefus
                "DefuseProgress": "float", "TimeRemainingToExplode": "float",
                "BombHasBeenDefused": "bool", "PlantedAtSite": "enum"}
 _BOMB_FIELD_SET = frozenset(BOMB_FIELDS)
-_SCALAR_TYPED_COLUMNS = {"float": "value_f64", "bool": "value_bool",
-                         "int": "value_i64", "enum": "value_i64", "ref": "value_i64"}
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
+            "bit_count", "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "plant RPC calls", "defuse RPC calls", "bomb RPC calls sharing a packet",
     "bomb RPC unrecognised calls", "bomb RPC unrecognised members",
@@ -176,41 +176,21 @@ def _mask(batch):
 
 def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None."""
-    typed = _SCALAR_TYPED_COLUMNS.get(kind, "value_i64")
-    if row[typed] is not None:
-        value = row[typed]
-        if kind == "float" and not math.isfinite(value):
-            counts[f"{prefix} rows with a non-finite value"] += 1
-            return None
-        return value
-    width = row["bit_count"]
-    try:
-        bits = Bits(row["raw_bits"], width)
-        if kind == "float" and width in (32, 64):
-            value = struct.unpack("<f" if width == 32 else "<d", bits.take_bytes(width))[0]
-            if not math.isfinite(value):
-                counts[f"{prefix} rows with a non-finite value"] += 1
-                return None
-        elif kind == "int" and width == 32:
-            value = bits.i32()
-        elif kind in ("enum", "bool") and 0 < width <= 8:
-            value = bits.read(width)
-            value = bool(value) if kind == "bool" else value
-        elif kind == "ref":
-            value = bits.packed()
-            if bits.remaining():
-                raise InputError("object reference did not fill its window")
-            counts[f"{prefix} object references read from raw bits"] += 1
-            return value
-        else:
-            raise InputError("unreadable width")
-    except (InputError, TypeError, struct.error):
+    value, raw = optional_scalar(row, kind, allow_double=True)
+    if value is None:
         counts[f"{prefix} rows without a usable value"] += 1
+    elif kind == "float" and not math.isfinite(value):
+        counts[f"{prefix} rows with a non-finite value"] += 1
         return None
+    elif kind == "ref" and raw:
+        counts[f"{prefix} object references read from raw bits"] += 1
+    elif row["field_name"] in ("PlantedAtSite", "BombPlantedRPC.PlantSite") and value not in SITE_LETTERS:
+        raise InputError("unknown replicated plant site")
     return value
 
 
 def _vector(row, counts):
+    check_typed_column(row, "value_str", "invalid spike vector projection")
     point, status = vector_double(row["value_str"], row["raw_bits"], row["bit_count"])
     if status == "nonfinite":
         counts["vector rows with a non-finite value"] += 1
@@ -228,34 +208,44 @@ def _site_letters(export: Path, counts) -> dict:
                               b.column("path"),
                               lambda path: path is not None and path.startswith("BombDestination_")),
                           u32_keys=("net_guid",))
-    out = {}
-    for guid, path in zip(table["net_guid"], table["path"]):
-        if guid in out and out[guid][1] != path:
-            counts["BombDestination GUIDs named two paths"] += 1
-            continue
-        named = SITE_NAME.match(path)
-        out.setdefault(guid, (named.group(1) if named else None, path))
-    letters = defaultdict(set)
-    for guid, (letter, _) in out.items():
-        if letter:
-            letters[letter].add(guid)
-    counts["site letters named by more than one destination"] = sum(len(g) > 1 for g in letters.values())
+    names, conflicts = unique_names(zip(table["net_guid"], table["path"], strict=True))
+    counts["BombDestination GUIDs named two paths"] = len(conflicts)
+    out = {guid: (match[1] if (match := SITE_NAME.match(path)) else None, path)
+           for guid, path in names.items() if path}
+    letters = Counter(letter for letter, _ in out.values() if letter)
+    counts["site letters named by more than one destination"] = sum(n > 1 for n in letters.values())
     return out
 
 
-def _bomb_spawns(export: Path) -> dict:
-    """{TimedBomb actor: time_ms of its first open} from actors.parquet."""
-    table = read_selected(export / "actors.parquet", ["actor_net_guid", "event", "time_ms", "class_path"],
-                          lambda b: pc.and_(
-                              string_flags(b.column("event"), lambda event: event == "open"),
-                              string_flags(b.column("class_path"),
-                                           lambda path: path is not None
-                                           and path.endswith(TIMED_BOMB_SUFFIX))),
-                          u32_keys=("actor_net_guid", "time_ms"))
+def _actor_events(export: Path):
+    """One timeline of lifetime boundaries per GUID. A wake continues its open.
+
+    Opens precede the fields of a packet and closes follow them. On a legacy
+    export without actor packet IDs the same rule covers the whole millisecond.
+    """
+    path = export / "actors.parquet"
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        packets = "packet_id" in source.schema_arrow.names
+    columns = ["actor_net_guid", "event", "time_ms", "class_path", *(["packet_id"] if packets else [])]
+    wanted = pa.array(["open", "dormant", "close"])
+    table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
+                          u32_keys=("actor_net_guid", "time_ms"), nullable_u32=("packet_id",),
+                          text_columns=("event", "class_path"))
+    events, dormancy = defaultdict(list), Dormancy()
+    for guid, event, time, name, packet in zip(
+            table["actor_net_guid"], table["event"], table["time_ms"], table["class_path"],
+            table.get("packet_id", [None] * len(table["event"])), strict=True):
+        if dormancy.continues(guid, event) or event == "dormant":
+            continue
+        order = -1 if event == "open" else _END_OF_PACKET
+        events[guid].append(((time, order if packet is None else packet, order), event, name))
     spawns = {}
-    for guid, time_ms in zip(table["actor_net_guid"], table["time_ms"]):
-        spawns[guid] = min(time_ms, spawns.get(guid, time_ms))
-    return spawns
+    for guid, history in events.items():
+        history.sort(key=itemgetter(0))
+        for index, (position, event, path) in enumerate(history, 1):
+            if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX):
+                spawns[guid, index] = position[0]
+    return events, spawns
 
 
 def _new_defuse(time_ms, packet, bomb, defuser):
@@ -273,16 +263,17 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
                    section_at_end=bomb["section"], time_remaining_at_end=bomb["remaining"])
 
 
-def _scan(export: Path, counts: Counter) -> tuple:
+def _scan(export: Path, counts: Counter, events) -> tuple:
     """`(calls, effects, bombs, defuses, planted_at_site, instigators)` of fields.parquet."""
     calls, open_calls, effects = [], {}, []
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask)
+    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True)
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
         first_call, writes = len(calls), []
         for ordinal, row in frame:
+            require_field_keys(ordinal, row)
             packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
             if packet < last_packet:
                 counts["rows out of packet order"] += 1
@@ -296,6 +287,9 @@ def _scan(export: Path, counts: Counter) -> tuple:
                 effects.append({"time_ms": time_ms, "packet_id": packet,
                                 "destination_net_guid": row["actor_net_guid"], "location": location})
             else:
+                guid = row["actor_net_guid"]
+                index = bisect.bisect_right(events.get(guid, ()), (time_ms, packet, ordinal), key=itemgetter(0))
+                row["lifetime"] = guid, index
                 writes.append((ordinal, row))
         if first_call < len(calls):
             _restart(calls[first_call:], writes, bombs, defuses, counts)
@@ -304,64 +298,34 @@ def _scan(export: Path, counts: Counter) -> tuple:
     return calls, effects, bombs, defuses, planted_at_site, instigators
 
 
-def _actor_events(export: Path, guids) -> dict:
-    """{actor: [(position, event, class_path)]} of the opens and closes of `guids`,
-    in order. An export without actors `packet_id` puts a close after its whole
-    millisecond and an open before it."""
-    if not guids:
-        return {}
-    path = export / "actors.parquet"
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        packets = "packet_id" in source.schema_arrow.names
-    columns = ["actor_net_guid", "event", "time_ms", "class_path", *(["packet_id"] if packets else [])]
-    wanted = pa.array(sorted(guids), pa.uint32())
-    table = read_selected(path, columns,
-                          lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted),
-                          u32_keys=("actor_net_guid", "time_ms"))
-    events = defaultdict(list)
-    for guid, event, time_ms, class_path, packet in zip(
-            table["actor_net_guid"], table["event"], table["time_ms"], table["class_path"],
-            table.get("packet_id", [None] * len(table["event"]))):
-        if event not in ("open", "close"):
-            continue
-        if packet is None:
-            packet = -1 if event == "open" else _END_OF_PACKET
-        events[guid].append(((time_ms, packet), event, class_path))
-    for history in events.values():
-        history.sort(key=itemgetter(0))
-    return events
-
-
-def _proxy_body(guid, at: tuple, writes: list, events: list, bodies: dict, counts: Counter):
-    """`(body, class leaf)` when `guid`'s `Instigator` as of `at` = (time_ms,
-    packet_id) is a player body, else None. A close or a new open of the actor
-    clears what an earlier write said."""
-    history = [(position, row) for position, row in writes]
-    history += [((*position, -1 if event == "open" else _END_OF_PACKET), None)
-                for position, event, _ in events]
-    history.sort(key=itemgetter(0))
-    held = bisect.bisect_left(history, (*at, _END_OF_PACKET), key=itemgetter(0))
-    row = history[held - 1][1] if held else None
-    if row is None:
+def _proxy_body(at: tuple, writes: list, events: list, bodies: dict, counts: Counter):
+    """Resolve the last Instigator and its actor lifetime at the planter RPC."""
+    write = max((item for item in writes if item[0] <= at), key=itemgetter(0), default=None)
+    if write is None:
         return None
-    source = _scalar(row, "ref", counts, "Instigator")
-    if source not in bodies:
-        return None
-    path = next((path for _, _, path in events if path), None)
-    return source, path.rsplit("/", 1)[-1] if path else None
+    # Actor opens precede their packet's fields. Closes follow all of them.
+    path = None
+    for position, event, name in reversed(events):
+        if position <= at:
+            if event == "close" or position > write[0]:
+                return None
+            path = name
+            break
+    source = _scalar(write[1], "ref", counts, "Instigator")
+    if source in bodies:
+        return source, path.rsplit("/", 1)[-1] if path else None
+    return None
 
 
 def _close_open_defuses(bombs: dict, events: dict, counts: Counter) -> None:
     """End each attempt no state write closed: at its bomb actor's close, else open."""
-    for bomb in bombs.values():
+    for (guid, index), bomb in bombs.items():
         attempt = bomb["open"]
         if attempt is None:
             continue
-        start = attempt["start_time_ms"], attempt["start_packet_id"]
-        closes = [position for position, event, _ in events.get(bomb["guid"], ())
-                  if event == "close" and position >= start]
-        if closes:
-            time_ms, packet = closes[0]
+        history = events.get(guid, ())
+        if index < len(history) and history[index][1] == "close":
+            time_ms, packet, _ = history[index][0]
             counts["defuse attempts ended by the bomb actor closing"] += 1
             _close_defuse(attempt, bomb, time_ms, None if packet == _END_OF_PACKET else packet,
                           "bomb_closed")
@@ -380,15 +344,14 @@ def _anchor(record, what: str):
     return record[f"start_{what}"] if record[f"start_{what}"] is not None else record[f"end_{what}"]
 
 
-def _attribute(plants: list, export: Path, instigators: dict, bodies: dict, counts: Counter) -> None:
+def _attribute(plants: list, events: dict, instigators: dict, bodies: dict, counts: Counter) -> None:
     """Set each plant's `subject` and `via_proxy_class`."""
     proxies = {guid for guid in map(_planter, plants) if guid and guid not in bodies}
-    events = _actor_events(export, proxies & instigators.keys())
     for record in plants:
         guid, via = _planter(record), None
+        at = record.pop("_credit_at", None)
         if guid in proxies and guid in instigators:
-            at = _anchor(record, "time_ms"), _anchor(record, "packet_id")
-            found = _proxy_body(guid, at, instigators[guid], events.get(guid, []), bodies, counts)
+            found = _proxy_body(at, instigators[guid], events.get(guid, []), bodies, counts)
             if found:
                 guid, via = found
                 counts["plant attempts credited through a proxy Instigator"] += 1
@@ -411,20 +374,27 @@ def build(export: Path) -> dict:
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     starts, round_numbers = read_round_starts(export)
 
-    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts)
-    open_bombs = {guid for guid, bomb in bombs.items() if bomb["open"] is not None}
-    _close_open_defuses(bombs, _actor_events(export, open_bombs), counts)
+    events, spawns = _actor_events(export)
+    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events)
+    _close_open_defuses(bombs, events, counts)
     sites = _site_letters(export, counts)
-    plants = _plants(calls, effects, sites, _bomb_spawns(export), planted_at_site, counts)
+    streams = defaultdict(list)
+    for call in calls:
+        if call["rpc"].startswith("BombPlant"):
+            streams[bisect.bisect_right(starts, call["time_ms"]), *call["key"][:2]].append(call)
+    plants = [plant for stream in streams.values() for plant in _pair_plants(stream, counts)]
+    _join_sites(plants, effects, sites, spawns, planted_at_site, counts)
     _match_defuse_rpcs(calls, defuses, counts)
 
-    _attribute(plants, export, instigators, bodies, counts)
+    _attribute(plants, events, instigators, bodies, counts)
     for record in defuses:
         counts["defuse attempts without a defuser"] += record["defuser_net_guid"] is None
         record["subject"] = (bodies.get(record["defuser_net_guid"])
                              if record["defuser_net_guid"] else None)
         counts["defuse attempts without a player body"] += record["subject"] is None
     for record in (*plants, *defuses):
+        if record["duration_ms"] is not None and record["duration_ms"] < 0:
+            raise InputError("attempt end precedes its start")
         _place(record, starts, round_numbers, counts)
     plants.sort(key=_order)
     defuses.sort(key=_order)
@@ -459,32 +429,22 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
         return
     key = (row["actor_net_guid"], row["object_net_guid"], row["packet_id"], row["time_ms"])
     current = open_calls.get(base)
-    if not member:
-        # A bare function-name row is the exporter's raw fallback after a
-        # truncated/unexplained RPC, or the whole row of a zero-parameter RPC.
-        # Merge it into the current call instead of opening a duplicate.
-        if current is not None and current["key"] == key and "" not in current["params"]:
-            current["params"][""] = row
-            return
-        call = {"rpc": base, "order": ordinal, "time_ms": row["time_ms"],
-                "packet_id": row["packet_id"], "params": {"": row}, "key": key}
-        open_calls[base] = call
-        calls.append(call)
-        counts["plant RPC calls" if base.startswith("BombPlant") else "defuse RPC calls"] += 1
-        return
-    if member not in RPC_MEMBERS[base]:
+    if member and member not in RPC_MEMBERS[base]:
         counts["bomb RPC unrecognised members"] += 1
         return
     if current is not None and current["key"] == key and member not in current["params"]:
         call = current
     else:
-        if current is not None and current["key"] == key:
+        if member and current is not None and current["key"] == key:
             counts["bomb RPC calls sharing a packet"] += 1
         call = {"rpc": base, "order": ordinal, "time_ms": row["time_ms"], "packet_id": row["packet_id"],
                 "params": {}, "key": key}
         open_calls[base] = call
         calls.append(call)
         counts["plant RPC calls" if base.startswith("BombPlant") else "defuse RPC calls"] += 1
+    if not member:  # truncated fallback after parameter rows, or zero-parameter RPC
+        call["params"][""] = row
+        return
     kind = RPC_MEMBERS[base][member]
     call["params"][member] = (_vector(row, counts) if kind == "vector"
                               else _scalar(row, kind, counts, "bomb RPC"))
@@ -502,12 +462,13 @@ def _restart(calls, writes, bombs, defuses, counts):
         return
     # Actor closes are joined after this scan. An earlier bomb may still
     # have a pending attempt, so require a unique bomb in this frame.
-    bomb = bombs.get(writes[0][1]["actor_net_guid"])
+    key = writes[0][1]["lifetime"]
+    bomb = bombs.get(key)
     if not bomb or not bomb["open"] or bomb["open"]["defuser_net_guid"] != who:
         return
     time = start["time_ms"]
     if (bomb["open"]["start_time_ms"] >= time
-            or any(row["actor_net_guid"] != bomb["guid"] for _, row in writes)
+            or any(row["lifetime"] != key for _, row in writes)
             or {row["field_name"] for _, row in writes} - {"TimeRemainingToExplode", "DefuseProgress"}
             or not any(row["field_name"] == "DefuseProgress" for _, row in writes)):
         return
@@ -518,14 +479,16 @@ def _restart(calls, writes, bombs, defuses, counts):
 
 
 def _bomb_row(row, bombs, defuses, planted_at_site, counts):
-    actor, name, packet = row["actor_net_guid"], row["field_name"], row["packet_id"]
+    actor, name, packet = row["lifetime"], row["field_name"], row["packet_id"]
     bomb = bombs.get(actor)
     if bomb is None:
-        bomb = {"guid": actor, "open": None, "section": None, "remaining": None,
+        bomb = {"guid": actor[0], "open": None, "section": None, "remaining": None,
                 "last_defuser": None, "completed": None}
         bombs[actor] = bomb
     value = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
     if value is None:
+        if name == "CurrentDefuser":
+            bomb["last_defuser"] = None
         if name == "PlantedAtSite":
             planted_at_site.setdefault(actor, []).append(None)
         return
@@ -535,6 +498,7 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
         attempt = completed[1]
     if name == "BombDefuseState":
         _defuse_state(bomb, value, row, defuses, counts)
+        bomb["last_defuser"] = None  # a single write cannot identify two starts
     elif name == "CurrentDefuser":
         _defuser(bomb, value, packet, counts)
     elif name == "CurrentDefuseSection":
@@ -597,6 +561,7 @@ def _defuse_state(bomb, value, row, defuses, counts):
 def _defuser(bomb, value, packet, counts):
     """Apply one `CurrentDefuser` write; 0 names nobody."""
     if not value:
+        bomb["last_defuser"] = None
         return
     bomb["last_defuser"] = (packet, value)
     attempt, completed = bomb["open"], bomb["completed"]
@@ -631,16 +596,15 @@ def _pair_plants(calls, counts) -> list:
     """Plant attempts from the plant RPC calls, in order."""
     plants, current = [], None
     for call in calls:
-        if call["rpc"] not in (PLANT_START, PLANT_CANCEL, PLANTED):
-            continue
         params = call["params"]
+        at = call["time_ms"], call["packet_id"], call["order"]
         if call["rpc"] == PLANT_START:
             if current is not None:
                 counts["plant starts superseded by another start"] += 1
                 _close_plant(current, "superseded", call)
             current = _blank_plant()
             plants.append(current)
-            current.update(start_time_ms=call["time_ms"], start_packet_id=call["packet_id"],
+            current.update(start_time_ms=call["time_ms"], start_packet_id=call["packet_id"], _credit_at=at,
                            planter_net_guid=params.get("Planter"), start_site_param=params.get("PlantSite"))
         elif call["rpc"] == PLANT_CANCEL:
             if current is None:
@@ -657,6 +621,8 @@ def _pair_plants(calls, counts) -> list:
             elif (params.get("BombPlanter") and current["planter_net_guid"]
                   and params["BombPlanter"] != current["planter_net_guid"]):
                 counts["plants by another player than the open start"] += 1
+            if params.get("BombPlanter"):
+                current["_credit_at"] = at
             location = params.get("PlantLocation") or (None, None, None)
             current.update(bomb_planter_net_guid=params.get("BombPlanter"), plant_x=location[0],
                            plant_y=location[1], plant_z=location[2],
@@ -698,19 +664,23 @@ def _site_index(prop_values: list, param, unreadable: bool, counts) -> int | Non
 
 def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None:
     """Join each planted attempt to its site effect and bomb actor, and name its site."""
-    by_time = defaultdict(list)
+    def key(plant):
+        return plant["end_time_ms"], (plant["plant_x"], plant["plant_y"], plant["plant_z"])
+
+    finished = [p for p in plants if p["outcome"] == "planted"]
+    locations = Counter(map(key, finished))
+    times = Counter(p["end_time_ms"] for p in finished)
+    by_location = defaultdict(list)
     for effect in effects:
-        by_time[effect["time_ms"]].append(effect)
+        by_location[effect["time_ms"], effect["location"]].append(effect)
     used = set()
     bomb_by_time = defaultdict(list)
-    for guid, time_ms in sorted(spawns.items()):
+    for guid, time_ms in spawns.items():
         bomb_by_time[time_ms].append(guid)
-    for plant in plants:
-        if plant["outcome"] != "planted":
-            continue
+    for plant in finished:
         unreadable = plant.pop("site_unreadable", False)
-        location = (plant["plant_x"], plant["plant_y"], plant["plant_z"])
-        match = [e for e in by_time.get(plant["end_time_ms"], ()) if e["location"] == location]
+        location = key(plant)
+        match = by_location.get(location, ()) if locations[location] == 1 else ()
         letter = None
         if len(match) == 1:
             guid = match[0]["destination_net_guid"]
@@ -724,10 +694,10 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
             counts["plants without a site effect"] += 1
         spawned = bomb_by_time.get(plant["end_time_ms"], [])
         prop_values = []
-        if len(spawned) == 1:
+        if len(spawned) == 1 and times[plant["end_time_ms"]] == 1:
             prop_values = planted_at_site.get(spawned[0], [])
             usable = [v for v in prop_values if v is not None]
-            plant["bomb_net_guid"] = spawned[0]
+            plant["bomb_net_guid"] = spawned[0][0]
             plant["planted_at_site_property"] = usable[0] if len(usable) == 1 else None
         else:
             counts["plants without a bomb actor"] += 1
@@ -736,14 +706,6 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
         if letter is not None and plant["site"] is not None and letter != plant["site"]:
             counts["BombDestination name disagrees with plant_site"] += 1
     counts["site effects not matched to a plant"] = sum(id(e) not in used for e in effects)
-
-
-def _plants(calls, effects, sites, spawns, planted_at_site, counts):
-    """Plant attempts from the plant RPC calls, joined to the site effect and bomb
-    actor of each plant."""
-    plants = _pair_plants(calls, counts)
-    _join_sites(plants, effects, sites, spawns, planted_at_site, counts)
-    return plants
 
 
 def _match_defuse_rpcs(calls, defuses, counts):
@@ -799,9 +761,10 @@ def _match_defuse_rpcs(calls, defuses, counts):
         held = [a for a in defuses if a["start_time_ms"] is not None
                 and a["start_time_ms"] <= call["time_ms"]
                 and (a["end_time_ms"] is None or call["time_ms"] <= a["end_time_ms"])
-                and (defuser is None or a["defuser_net_guid"] in (None, defuser))]
-        if len(held) == 1:
-            held[0]["checkpoint_numbers"].append(call["params"].get("CheckpointNumber"))
+                and defuser and a["defuser_net_guid"] == defuser]
+        number = call["params"].get("CheckpointNumber")
+        if len(held) == 1 and number is not None:
+            held[0]["checkpoint_numbers"].append(number)
             counts["defuse checkpoint RPCs matched to one attempt"] += 1
         else:
             counts["defuse checkpoint RPCs not matched to one attempt"] += 1

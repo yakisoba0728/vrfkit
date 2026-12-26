@@ -1357,6 +1357,22 @@ A later write cannot assign an earlier plant to a player. Ambiguous boundary
 ties report `NO UNAMBIGUOUS CARRIER`. See `carrier_identity_provenance` for
 an interval owned through an earlier pawn.
 
+### Spike attempts and round outcomes
+
+Pair plant RPCs within the same played round, actor and component. Join a
+destination effect only when both the planted location and the matching
+effect are unique at that time. The defuse state, defuser, timer and
+checkpoint history belong to one bomb lifetime. Waking from dormancy
+continues that history. A fresh open starts a new one even if the GUID
+has appeared before. A checkpoint number requires a unique overlapping
+attempt and a confirmed matching defuser.
+
+In 1,073 exports every one of the 3,490 `spikeDefused` events had a single
+completion write. `BombDefuseState` 2 followed its event by 7 to 9 ms.
+`CurrentDefuser` 0 clears the reference. A cleared reference gives the
+round no defuser until another nonzero write names one. These are separate
+clocks, so an event and its corresponding state write can differ in time.
+
 ## Actor / GUID / structure
 
 | Data | Source | Status |

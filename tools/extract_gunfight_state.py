@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import bisect
 import math
-import struct
 from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
@@ -50,7 +49,8 @@ from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, selected_guid_names, text_mask
+from wire_bits import (VALUE_COLUMNS, InputError, iter_selected, optional_scalar, require_field_keys,
+                       selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -71,7 +71,7 @@ STATE_MEMBERS = {"CurrentState": "state_net_guid", "TransitionContext": "transit
                  "AuthStartWorldTime": "auth_start_world_time"}
 STATE_FIELDS = tuple(STATE_MEMBERS.values())
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", "value_i64", "value_f64"]
+            "bit_count", "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "ammo rows", "ammo unrecognised members", "ammo rows without a usable value", "ammo integer rows read from raw bits",
     "ammo first writes", "ammo writes after an unreadable one", "ammo writes sharing a packet",
@@ -92,43 +92,17 @@ COUNT_KEYS = (
 )
 
 
-def _finite_float(value):
-    if not math.isfinite(value):
-        raise InputError("non-finite float")
-    return value
+_RAW_LABEL = {"float": "float rows", "int": "integer rows", "enum": "enum rows",
+              "ref": "object references"}
 
 
 def _scalar(row, kind, counts, prefix):
-    """The row's value: typed, else read from its raw bits (counted), else None.
-    `kind` is "float" (32-bit float), "int" (32-bit signed), "enum" (the whole
-    window as an unsigned integer) or "ref" (a packed object reference). A
-    non-finite float is not a usable value and is never returned."""
-    if kind in ("int", "enum", "ref") and row["value_i64"] is not None:
-        return row["value_i64"]
-    try:
-        if kind == "float" and row["value_f64"] is not None:
-            return _finite_float(row["value_f64"])
-        width = row["bit_count"]
-        bits = Bits(row["raw_bits"], width)
-        if kind == "float" and width == 32:
-            value = _finite_float(struct.unpack("<f", bits.take_bytes(32))[0])
-        elif kind == "int" and width == 32:
-            value = bits.i32()
-        elif kind == "enum" and 0 < width <= 8:
-            value = bits.read(width)
-        elif kind == "ref":
-            value = bits.packed()
-            if bits.remaining():
-                raise InputError("object reference did not fill its window")
-        else:
-            raise InputError("unreadable width")
-    except (InputError, TypeError):
+    value, raw = optional_scalar(row, kind)
+    if value is None or kind == "float" and not math.isfinite(value):
         counts[f"{prefix} rows without a usable value"] += 1
         return None
-    counts[{"float": f"{prefix} float rows read from raw bits",
-            "int": f"{prefix} integer rows read from raw bits",
-            "enum": f"{prefix} enum rows read from raw bits",
-            "ref": f"{prefix} object references read from raw bits"}[kind]] += 1
+    if raw:
+        counts[f"{prefix} {_RAW_LABEL[kind]} read from raw bits"] += 1
     return value
 
 
@@ -219,13 +193,18 @@ def _add_state(scan: _Scan, ordinal: int, row: dict, counts: Counter) -> None:
 
 def _scan(export: Path, counts: Counter) -> _Scan:
     scan, last_packet = _Scan(), -1
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384):
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384,
+                                      require_columns=True):
+        require_field_keys(ordinal, row)
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
-        if name == "Owner":
+        if name == "Owner" and row["object_net_guid"] is None:
+            optional_scalar(row, "ref")  # a null typed Owner remains unknown
             scan.owner_writes[row["actor_net_guid"]].append((packet, row["value_i64"]))
+        elif not row["object_net_guid"]:
+            raise InputError(f"fields row {ordinal} lacks a component GUID")
         elif group == AMMO_GROUP:
             _add_ammo(scan, ordinal, row, counts)
         elif group == STATE_RPC_GROUP:
@@ -359,22 +338,16 @@ def _add_member(open_records, out, member, value, row, ordinal, counts, shared_c
 
 
 def _equippable_classes(export, guids, reset_guids, counts) -> dict:
-    seen = defaultdict(set)
-    for guid, path in selected_guid_names(export, guids | reset_guids, actors=True):
-        if path is not None:
-            seen[guid].add(path)
-    counts["equippable actors without an actors row"] = len((guids | reset_guids) - set(seen))
-    counts["equippable actors with more than one class path"] = sum(len(p) > 1 for p in seen.values())
-    return {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
+    wanted = guids | reset_guids
+    names, conflicts = unique_names(selected_guid_names(export, wanted, actors=True))
+    counts["equippable actors without an actors row"] = sum(
+        names.get(guid) is None and guid not in conflicts for guid in wanted)
+    counts["equippable actors with more than one class path"] = len(conflicts)
+    return names
 
 
 def _guid_names(export, guids) -> dict:
-    if not guids:
-        return {}
-    names = {}
-    for guid, path in selected_guid_names(export, guids):
-        names.setdefault(guid, path)
-    return names
+    return unique_names(selected_guid_names(export, guids))[0] if guids else {}
 
 
 def _blank_player() -> dict:

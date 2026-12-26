@@ -69,9 +69,25 @@ def require_u32_keys(ordinal, row, source, *keys):
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
+def indexed_member(name, root):
+    """Split a replicated array leaf. The wire index is canonical ASCII decimal."""
+    index, _, member = name[len(root) + 1:].partition("].")
+    if (not member or len(index) > len(str(MAX_ELEMENTS)) or not index.isascii()
+            or not index.isdecimal() or index != str(int(index)) or int(index) >= MAX_ELEMENTS):
+        raise InputError(f"invalid {root} index or member")
+    return int(index), member
+
+
 def require_field_clock(ordinal, row):
     """A selected field must have both clocks before entering a history."""
     require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id")
+
+
+def require_field_keys(ordinal, row):
+    """Check coordinates used to group property writes and RPC parameters."""
+    require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id", "actor_net_guid")
+    if row["object_net_guid"] is not None:
+        require_u32_keys(ordinal, row, "fields", "object_net_guid")
 
 
 def packed_guid(value: int) -> bytes:
@@ -324,6 +340,56 @@ class ExactBits(Bits):
     def finish(self):
         if self.remaining():
             raise WireError("residual_bits")
+
+
+_SCALAR_COLUMN = {"float": "value_f64", "bool": "value_bool", "int": "value_i64",
+                  "ref": "value_i64", "enum": "value_i64"}
+_SCALAR_BOUNDS = {"ref": (0, 1 << 32), "int": (-(1 << 31), 1 << 31), "enum": (0, 256)}
+
+
+def optional_scalar(row, kind, *, allow_double=False):
+    """A typed value or an exact raw fallback for the gunfight and spike views.
+
+    Invalid projections are input errors. A missing or unreadable raw
+    fallback returns None. Callers account for non-finite values separately.
+    """
+    column = _SCALAR_COLUMN[kind]
+    check_typed_column(row, column, f"invalid projection for {column}")
+    typed = row[column]
+    if typed is not None and kind in _SCALAR_BOUNDS:
+        low, high = _SCALAR_BOUNDS[kind]
+        if not low <= typed < high:
+            raise InputError(f"{column} outside the {kind} range")
+    raw, width = row["raw_bits"], row["bit_count"]
+    if raw is None:
+        return typed, False
+    value = None
+    if valid_window(raw, width):
+        if kind == "ref":
+            if typed is not None:
+                if raw == packed_guid(typed) and width == len(raw) * 8:
+                    return typed, False
+            else:
+                try:
+                    bits = ExactBits(raw, width)
+                    value = bits.packed()
+                    bits.finish()
+                except WireError:
+                    return None, False
+        elif kind == "int" and width == 32:
+            value, = struct.unpack("<i", raw)
+        elif kind == "enum" and 0 < width <= 8:
+            value = raw[0] & ((1 << width) - 1)
+        elif kind == "bool" and width == 1:
+            value = bool(raw[0] & 1)
+        elif kind == "float" and (width == 32 or allow_double and width == 64):
+            value, = struct.unpack("<f" if width == 32 else "<d", raw)
+    if typed is not None:
+        if (value is None or not same_number(typed, value)
+                and not (kind == "float" and math.isnan(typed) and math.isnan(value))):
+            raise InputError(f"{column} disagrees with the raw {kind} window")
+        return typed, False
+    return value, value is not None
 
 
 class ArrayBits(Bits):
@@ -843,6 +909,24 @@ def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_col
                         raise InputError(f"{path.name} has a null {name}")
                 out[name].extend(column_values(column))
     return out
+
+
+def unique_names(pairs):
+    """Keep the sole non-null label per GUID and report every conflict once."""
+    names, conflicts = {}, set()
+    for guid, name in pairs:
+        if name is None:
+            names.setdefault(guid, None)
+        elif not isinstance(name, str):
+            raise InputError("invalid actor or registry path")
+        elif guid not in conflicts:
+            old = names.get(guid)
+            if old is not None and old != name:
+                conflicts.add(guid)
+                names[guid] = None
+            else:
+                names[guid] = name
+    return names, conflicts
 
 
 def selected_guid_names(export, guids, *, actors=False):
