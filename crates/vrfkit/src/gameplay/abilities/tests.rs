@@ -7,6 +7,7 @@ mod snapshots;
 mod windows;
 
 use super::*;
+use crate::ReplayReader;
 use crate::gameplay::tests::{batch, declaration, group, subject};
 use crate::groups::{ARES_INVENTORY, BOMB_PLAYER_STATE as STATE};
 use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};

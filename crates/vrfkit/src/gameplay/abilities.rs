@@ -41,7 +41,7 @@ use vrf_decode::replicated::ModifierLayout;
 
 use super::{GameplayKind, RecordProvenance, RoundStart, health, native_event};
 use crate::wire::Route;
-use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayRecords, ReplaySummary};
 
 /// One field and the zero-based field ordinal of its last write in this population.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -537,14 +537,6 @@ impl Builder {
 pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> std::result::Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::default();
-    let replay = ReplayReader.read_path_with_options(
-        path,
-        ReadOptions::default()
-            .with_movement_rows(false)
-            .with_wire_routes(Builder::WIRE_ROUTES),
-        |event| builder.observe(&event),
-    )?;
-    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
-    Ok((history, replay))
+    let options = ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES);
+    super::read_history(path, options, Builder::observe, Builder::finish)
 }

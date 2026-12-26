@@ -61,9 +61,27 @@ pub use records::{
     round_result_events, team_economy_events,
 };
 
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};
 use thiserror::Error;
 use vrf_container::{EventChunk, EventValidation, EventValidationError, validate_known_event};
 use vrf_export::FieldRecord;
+
+// Keep the event sequence and the summary paired, and publish a history
+// only after both the reader and its builder have finished successfully.
+fn read_history<B: Default, H, E>(
+    path: impl AsRef<std::path::Path>,
+    options: ReadOptions,
+    mut observe: impl FnMut(&mut B, &ReplayEvent<'_>) -> Result<(), E>,
+    finish: impl FnOnce(B, &ReplaySummary) -> Result<H, E>,
+) -> Result<(H, ReplaySummary), ReadError<E>> {
+    let mut builder = B::default();
+    let replay =
+        ReplayReader.read_path_with_options(path, options.with_movement_rows(false), |event| {
+            observe(&mut builder, &event)
+        })?;
+    let history = finish(builder, &replay).map_err(ReadError::Consumer)?;
+    Ok((history, replay))
+}
 
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
 const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";

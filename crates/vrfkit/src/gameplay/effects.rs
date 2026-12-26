@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use super::RecordProvenance;
 use crate::wire::{self, GameplayEffectSource, Route, RouteCounts, Value};
-use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayRecords, ReplaySummary};
 use component::Component;
 
 /// One observed change or deletion. Ordinals count every main field
@@ -312,14 +312,6 @@ impl Builder {
 pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::default();
-    let replay = ReplayReader.read_path_with_options(
-        path,
-        ReadOptions::default()
-            .with_movement_rows(false)
-            .with_wire_routes(Builder::WIRE_ROUTES),
-        |event| builder.observe(&event),
-    )?;
-    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
-    Ok((history, replay))
+    let options = ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES);
+    super::read_history(path, options, Builder::observe, Builder::finish)
 }

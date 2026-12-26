@@ -1,5 +1,6 @@
 use super::source::{CHILD, CHILDREN, FLAG, ID, PARENT, POINT, POINTS, SEEKER, SKELETAL};
 use super::*;
+use crate::ReplayReader;
 use crate::gameplay::tests::{batch, declaration, group, packed};
 use crate::{
     ActorRecord, CheckpointSummary, FieldRecord, FieldValue, NetGuidRecord, PacketSchema,

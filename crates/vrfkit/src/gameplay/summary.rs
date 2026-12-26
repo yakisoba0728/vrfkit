@@ -15,7 +15,7 @@ use super::{
 };
 use crate::sink::ArrayRoutePlan;
 use crate::wire::Route;
-use crate::{EventChunk, ReplayEvent, ReplaySummary};
+use crate::{EventChunk, ReadOptions, ReplayEvent, ReplaySummary};
 
 pub use custody::{CustodyInterval, CustodySource, SpikeCarrier, SpikeCustody, SpikeHolder};
 pub use ledger::{
@@ -277,18 +277,8 @@ impl MatchBuilder {
 pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(MatchSummary, ReplaySummary), crate::ReadError<MatchError>> {
-    let mut builder = MatchBuilder::default();
-    let replay = crate::ReplayReader.read_path_with_options(
-        path,
-        crate::ReadOptions::default()
-            .with_wire_routes(MatchBuilder::WIRE_ROUTES)
-            .with_movement_rows(false),
-        |event| builder.observe(&event),
-    )?;
-    let game = builder
-        .finish(&replay)
-        .map_err(crate::ReadError::Consumer)?;
-    Ok((game, replay))
+    let options = ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES);
+    super::read_history(path, options, MatchBuilder::observe, MatchBuilder::finish)
 }
 
 #[cfg(test)]

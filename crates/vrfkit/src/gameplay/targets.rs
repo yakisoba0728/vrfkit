@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::RecordProvenance;
-use crate::{CheckpointEvent, ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};
+use crate::{CheckpointEvent, ReadError, ReadOptions, ReplayEvent, ReplaySummary};
 use population::Population;
 use source::Layout;
 
@@ -346,16 +346,6 @@ pub fn read_path(
     path: impl AsRef<std::path::Path>,
     with_checkpoints: bool,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::default();
-    let replay = ReplayReader.read_path_with_options(
-        path,
-        ReadOptions::default()
-            .with_checkpoints(with_checkpoints)
-            .with_movement_rows(false),
-        |event| builder.observe(&event),
-    )?;
-    Ok((
-        builder.finish(&replay).map_err(ReadError::Consumer)?,
-        replay,
-    ))
+    let options = ReadOptions::default().with_checkpoints(with_checkpoints);
+    super::read_history(path, options, Builder::observe, Builder::finish)
 }

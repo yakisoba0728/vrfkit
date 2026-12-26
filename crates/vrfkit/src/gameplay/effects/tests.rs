@@ -1,4 +1,5 @@
 use super::*;
+use crate::ReplayReader;
 use crate::gameplay::tests::{batch, declaration};
 use crate::wire::{GameplayEffectDelta, GameplayEffectSource::*, Observation, Routes};
 use crate::{

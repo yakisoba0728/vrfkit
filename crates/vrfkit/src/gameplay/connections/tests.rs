@@ -1,5 +1,6 @@
 use super::source::MEMBERS;
 use super::*;
+use crate::ReplayReader;
 use crate::gameplay::tests::{batch, declaration, group, packed, subject};
 use crate::groups::{BOMB_PLAYER_STATE as PLAYER, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
 use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};

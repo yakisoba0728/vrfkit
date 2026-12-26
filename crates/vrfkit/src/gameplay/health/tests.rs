@@ -1,4 +1,5 @@
 use super::*;
+use crate::ReplayReader;
 use crate::gameplay::tests::{batch, declaration, group};
 use crate::groups::BOMB_PLAYER_STATE;
 use crate::{ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema};

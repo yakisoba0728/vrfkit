@@ -1333,7 +1333,7 @@ fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
     }
 }
 
-fn match_replay(phase_crc: u32) -> Vec<u8> {
+fn match_replay(phase_crc: u32, first_round: u32) -> Vec<u8> {
     const GAME: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
     let mut phase = BitWriter::new();
     phase
@@ -1388,7 +1388,7 @@ fn match_replay(phase_crc: u32) -> Vec<u8> {
     replay.extend(chunk(1, &replay_data(&f, f.len())));
     replay.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&f), 0)));
     for (group, tag, words, name) in [
-        ("roundStarted", 2, &[17][..], "RoundStart"),
+        ("roundStarted", 2, &[first_round][..], "RoundStart"),
         ("spikePlanted", 4, &[], "SpikePlanted"),
         ("characterUltimateUsed", 11, &[91], "CharacterUltimateUsed"),
         ("switchTeams", 3, &[0], "SwitchTeams"),
@@ -1409,13 +1409,77 @@ fn match_replay(phase_crc: u32) -> Vec<u8> {
 }
 
 #[test]
+fn history_readers_preserve_their_routes_checkpoints_and_error_sources() {
+    use vrfkit::gameplay::{MatchBuilder, abilities, connections, effects, health, targets};
+    use vrfkit::wire::Routes;
+
+    let dir = scratch("gameplay", "history");
+    let path = dir.join("synthetic.vrf");
+    assert!(matches!(
+        abilities::read_path(&path),
+        Err(ReadError::Replay(_))
+    ));
+    std::fs::write(&path, replay_preamble()).unwrap();
+    assert!(matches!(
+        abilities::read_path(&path),
+        Err(ReadError::Consumer(abilities::Error::Round))
+    ));
+
+    std::fs::write(&path, match_replay(3_954_716_686, 0)).unwrap();
+    for (replay, routes) in [
+        (
+            vrfkit::gameplay::read_path(&path).unwrap().1,
+            MatchBuilder::WIRE_ROUTES,
+        ),
+        (
+            effects::read_path(&path).unwrap().1,
+            effects::Builder::WIRE_ROUTES,
+        ),
+        (
+            health::read_path(&path).unwrap().1,
+            health::Builder::WIRE_ROUTES,
+        ),
+        (
+            abilities::read_path(&path).unwrap().1,
+            abilities::Builder::WIRE_ROUTES,
+        ),
+        (
+            abilities::contexts::read_path(&path).unwrap().1,
+            abilities::contexts::Builder::WIRE_ROUTES,
+        ),
+    ] {
+        assert_eq!(replay.skipped_checkpoint_chunks, 1);
+        assert_eq!(replay.wire_counts.unwrap().routes, Routes::only(routes));
+    }
+    // This fixture has a round start but no PlayerState identity pair.
+    assert!(matches!(
+        connections::read_path(&path),
+        Err(ReadError::Consumer(connections::Error::Identity))
+    ));
+    for enabled in [false, true] {
+        let (_, replay) = targets::read_path(&path, enabled).unwrap();
+        assert!(replay.wire_counts.is_none());
+        assert_eq!(replay.checkpoints.chunks, u64::from(enabled));
+        assert_eq!(replay.skipped_checkpoint_chunks, u64::from(!enabled));
+    }
+}
+
+#[test]
 fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
     use vrfkit::gameplay::{DeathRound, IdentityStatus, KillMatch, MatchBuilder, MatchError};
-    let bytes = match_replay(3_954_716_686);
+    let bytes = match_replay(3_954_716_686, 17);
     let dir = scratch("gameplay", "match");
     let path = dir.join("synthetic.vrf");
     std::fs::write(&path, &bytes).unwrap();
     let (game, file) = vrfkit::gameplay::read_path(&path).unwrap();
+    // The summary can retain a late first round. The cast comparisons
+    // require a complete sequence of original round numbers.
+    assert!(matches!(
+        vrfkit::gameplay::abilities::read_path(&path),
+        Err(ReadError::Consumer(
+            vrfkit::gameplay::abilities::Error::Round
+        ))
+    ));
     assert_eq!(file.skipped_checkpoint_chunks, 1);
     assert_eq!(game.unknown_events, 1);
     assert_eq!(game.rewards, Some(Default::default()));
@@ -1470,7 +1534,7 @@ fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
 fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() {
     let scratch = scratch("gameplay", "cli");
     let input = scratch.join("synthetic-name.vrf");
-    let bytes = match_replay(3_954_716_686);
+    let bytes = match_replay(3_954_716_686, 17);
     std::fs::write(&input, &bytes).unwrap();
     let run = vrfkit(&["gameplay", "--json", "--", path_arg(&input)]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -1527,7 +1591,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     assert_eq!(line_value(&text.stdout, "Spike intervals"), "0");
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
     for data in [
-        match_replay(12),
+        match_replay(12, 17),
         [&bytes[..], &native_chunk("roundStarted", &[])].concat(),
     ] {
         std::fs::write(&input, data).unwrap();
@@ -1546,7 +1610,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
 #[test]
 fn a_match_builder_cannot_publish_after_an_ignored_error() {
     use vrfkit::gameplay::{MatchBuilder, MatchError};
-    let bytes = match_replay(12);
+    let bytes = match_replay(12, 17);
     let mut builder = MatchBuilder::default();
     let mut refusal = None;
     let mut later = 0;

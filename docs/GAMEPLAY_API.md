@@ -581,8 +581,10 @@ for subsequent comparisons. Use `h.unresolved(reason)` to count each reason.
 For an existing pass, select `abilities::Builder::WIRE_ROUTES` or a
 superset. Pass every callback to a fresh builder and call `finish` with the
 successful summary. The builder checks the [health history](#damage-and-health-histories),
-multi-item inventory, ordered round starts and physical counts. It refuses
-invalid evidence or a missing baseline. Checkpoint callbacks are independent.
+multi-item inventory and physical counts. Cast comparisons require at least
+one round start, consecutive round numbers beginning at zero and strictly
+increasing start times. A partial sequence can still be useful in the
+[match summary](#read-a-match). Checkpoint callbacks are independent.
 
 ### Saved cast positions
 

@@ -33,7 +33,7 @@ pub use sources::{
 use super::{RecordProvenance, actors::Actors, identity::spawn_slot};
 pub use crate::wire::health::{Change, Update};
 use crate::wire::{self, Route, Routes, Value, health};
-use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayRecords, ReplaySummary};
 use std::ops::Range;
 
 /// Absolute tolerance used only when counting differences. Residuals
@@ -402,14 +402,6 @@ fn route(update: &Update) -> Route {
 pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::default();
-    let replay = ReplayReader.read_path_with_options(
-        path,
-        ReadOptions::default()
-            .with_movement_rows(false)
-            .with_wire_routes(Builder::WIRE_ROUTES),
-        |event| builder.observe(&event),
-    )?;
-    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
-    Ok((history, replay))
+    let options = ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES);
+    super::read_history(path, options, Builder::observe, Builder::finish)
 }

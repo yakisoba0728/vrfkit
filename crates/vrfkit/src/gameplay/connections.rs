@@ -24,7 +24,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use super::RecordProvenance;
-use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplaySummary};
 use arrays::View;
 use source::Source;
 
@@ -309,12 +309,6 @@ impl Builder {
 pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::default();
-    let replay = ReplayReader.read_path_with_options(
-        path,
-        ReadOptions::default().with_movement_rows(false),
-        |event| builder.observe(&event),
-    )?;
-    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
-    Ok((history, replay))
+    let options = ReadOptions::default();
+    super::read_history(path, options, Builder::observe, Builder::finish)
 }
