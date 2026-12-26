@@ -375,6 +375,32 @@ class AbilityLifecycleTests(TempDirTestCase):
             for column, value in (("actor_net_guid", 100.0), ("channel_index", 7.0)):
                 self.assert_rejected(filename, column, value)
 
+    def test_lifecycle_links_require_one_verified_typed_reference(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        state = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+        for name in ("Owner", "Instigator", "SpawnedCharacter"):
+            for column, value in (("raw_bits", b"\x00"), ("value_bool", False), ("bit_count", 7)):
+                with self.subTest(field=name, column=column):
+                    row = self.field(20, 2, 7, 100, name, 50, state if name == "SpawnedCharacter" else path)
+                    self.write([self.actor(10, 1, 7, 100, "open", path)], [row])
+                    fields = self.root / "fields.parquet"
+                    with pq.ParquetFile(fields) as table:
+                        source = table.read()
+                    extra = {"raw_bits": b"\x64", "bit_count": 8, column: value}
+                    for key, item in extra.items():
+                        source = source.append_column(key, pa.array([item]))
+                    pq.write_table(source, fields)
+                    with self.assertRaises(ValueError):
+                        lifecycle.build(self.root)
+
+    def test_self_owner_is_not_an_instigator(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        actors = [self.actor(10, 1, 7, 100, "open", path)]
+        doc = self.write(actors, [self.field(20, 2, 7, 100, "Instigator", 100)])
+        self.assertEqual(doc["records"][0]["replicated_instigator"]["net_guid"], 100)
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            self.write(actors, [self.field(20, 2, 7, 100, "Owner", 100)])
+
     def test_rejects_malformed_value_i64_on_linked_reference(self):
         for value in (50.5, 50.0, "50", True, -1, 2**32):
             self.assert_rejected("fields.parquet", "value_i64", value)

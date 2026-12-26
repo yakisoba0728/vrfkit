@@ -21,11 +21,12 @@ from dataclasses import dataclass
 from operator import itemgetter
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest
 from export_scan import is_u32
-from wire_bits import PendingTuples, iter_selected, text_mask
+from wire_bits import VALUE_COLUMNS, PendingTuples, iter_selected, optional_scalar, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -78,6 +79,16 @@ class PlayerBodies:
 
 def _mask(batch):
     return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
+
+
+def actor_references(export, *extra, channel=False):
+    """Read player, owner and instigator writes in physical order with any raw evidence."""
+    columns = [*_COLUMNS, "channel_index"] if channel else _COLUMNS
+    optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
+    names = pa.array(["SpawnedCharacter", "Owner", "Instigator", *extra])
+    return iter_selected(export / "fields.parquet", [*columns, *optional],
+                         lambda batch: text_mask(batch, "field_name", pc.is_in, names),
+                         probe_columns=["field_name"], require_columns=columns, fill_missing=optional)
 
 
 def pending_bodies(limit_bytes=None):
@@ -151,11 +162,13 @@ def _spawn_history(rows, counts):
             counts["spawned_character_rows_nested"] += 1
             continue
         value = row["value_i64"]
+        if value is not None and not is_u32(value):
+            raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
+        if "raw_bits" in row:  # actor_references carries a full projection
+            optional_scalar(row, "ref")
         if value is None:
             counts["untyped_spawned_character_rows"] += 1
             continue
-        if not is_u32(value):
-            raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
         for key in ("actor_net_guid", "packet_id", "time_ms"):
             if not is_u32(row[key]):
                 raise ValueError(f"SpawnedCharacter {key} must be a u32")

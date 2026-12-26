@@ -37,16 +37,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
                        refuse_input_path, run_file_cli)
 from domain_lifetimes import ACTOR_COLUMNS as ACTOR_COLUMNS, actor_boundaries, lifetime_index
 from export_scan import is_u32, ordered_round_starts
-from player_identity import EARLIER_PROVENANCE, PLAYER_STATE_GROUPS, player_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, column_values, iter_selected, optional_scalar, owner_reference,
-                       remember_component, require_field_keys, require_projection, require_text_columns, text_mask)
+from player_identity import EARLIER_PROVENANCE, actor_references, player_bodies
+from wire_bits import (InputError, column_values, optional_scalar, owner_reference, remember_component,
+                       require_field_keys, require_projection, require_text_columns)
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -57,14 +56,6 @@ HOLDER_KINDS = ("player", "proxy", "loose", "unknown")
 #: Owner classes that mean nobody carries it, matched on the leaf name.
 LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
 
-#: The only field rows `build()` reads: the proxy `Instigator` walk, the
-#: `Owner` custody log and the AresInventory in-hand writes.
-FIELD_NAMES = ("Instigator", "Owner", "CurrentEquippable", "NewCurrentEquippable")
-FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
-                 "group_path", "field_name", "value_i64")
-#: `player_identity` needs its rows from the same projected field scan.
-PLAYER_FIELD = "SpawnedCharacter"
-SELECTED_FIELD_NAMES = (*FIELD_NAMES, PLAYER_FIELD)
 EVENT_COLUMNS = ("group", "time1", "metadata")
 
 
@@ -143,15 +134,7 @@ def load(out_dir: Path):
         if not path_exists(out_dir / name):
             raise ValueError(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
-    # Batches are filtered in order, which keeps physical order within a
-    # timestamp/packet tie. Probe on the one dictionary column and stream so
-    # the selected rows are never all held as Python objects.
-    wanted = pa.array(SELECTED_FIELD_NAMES)
-    optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
-    fields = iter_selected(out_dir / "fields.parquet", [*FIELD_COLUMNS, *optional],
-                           lambda batch: text_mask(batch, "field_name", pc.is_in, wanted),
-                           probe_columns=["field_name"], require_columns=FIELD_COLUMNS, fill_missing=optional)
-
+    fields = actor_references(out_dir, "CurrentEquippable", "NewCurrentEquippable")
     actors = actor_boundaries(out_dir / "actors.parquet")
     manifest = load_manifest(out_dir)
 
@@ -236,10 +219,9 @@ def _read_custody(fields) -> _Custody:
         for ordinal, row in fields:
             actor, obj = row["actor_net_guid"], row["object_net_guid"]
             grp, name, value = row["group_path"], row["field_name"], row["value_i64"]
-            if name == PLAYER_FIELD:
+            if name == "SpawnedCharacter":
                 spawned_rows.append(row)
-                if obj is not None or grp not in PLAYER_STATE_GROUPS:
-                    continue
+                continue
             if error is not None:
                 continue
             try:
@@ -253,7 +235,7 @@ def _read_custody(fields) -> _Custody:
                     if obj is not None or leaf(grp) != BOMB_CLASS:
                         continue
                     owner_reference(row)
-                elif name in (PLAYER_FIELD, "Instigator") or grp.rsplit(".", 1)[-1] == "AresInventory":
+                elif name == "Instigator" or grp.rsplit(".", 1)[-1] == "AresInventory":
                     optional_scalar(row, "ref")
                 else:
                     continue
@@ -262,7 +244,7 @@ def _read_custody(fields) -> _Custody:
                         raise InputError(f"{name} row at {position[0]} ms has no typed value; re-export")
                     target = owner_log if name == "Owner" else histories
                     target[actor].append((position, value))
-                elif name != PLAYER_FIELD:
+                else:
                     remember_component(components, row)
                     inventory[actor].append((position, value))
             except InputError as exc:

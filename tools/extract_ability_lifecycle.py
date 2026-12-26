@@ -19,20 +19,14 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import load_manifest, run_json_cli
 from domain_lifetimes import Dormancy, channel_opening
-from export_scan import is_u32
-from player_identity import FINAL_PROVENANCE, player_bodies
-from wire_bits import (InputError, column_records, iter_selected, read_parquet,
-                       require_u32_keys, text_mask)
+from player_identity import FINAL_PROVENANCE, actor_references, player_bodies
+from wire_bits import column_records, optional_scalar, owner_reference, read_parquet, require_u32_keys
 
 
 JOIN_KEYS = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 ACTOR_COLUMNS = (*JOIN_KEYS, "event", "class_path")
-FIELD_COLUMNS = (*JOIN_KEYS, "object_net_guid", "group_path", "field_name", "value_i64")
 ACTOR_EVENTS = ("open", "close", "dormant")
 UNRESOLVED_REASONS = (
     "channel_reused_without_close", "same_packet_channel_reopen_ambiguous",
@@ -74,12 +68,13 @@ def _position(row: dict) -> tuple[int, int]:
 def _reference(rows: list[dict], field: str) -> dict:
     evidence = []
     for row in rows:
-        if row.get("field_name") != field or row.get("value_i64") is None:
-            continue
-        guid = row["value_i64"]
-        if not is_u32(guid):
-            raise InputError(f"invalid {field} value_i64 reference")
-        evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
+        if row["field_name"] == field:
+            if field == "Owner":
+                owner_reference(row)
+            else:
+                optional_scalar(row, "ref")
+            if (guid := row["value_i64"]) is not None:
+                evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
     values = sorted({row["net_guid"] for row in evidence if row["net_guid"] != 0})
     only_null = bool(evidence) and not values
     return {
@@ -94,10 +89,8 @@ def _reference(rows: list[dict], field: str) -> dict:
 def _sources(export_dir):
     """Share the field projection while resolving identity before actor joins."""
     manifest = load_manifest(export_dir)
-    names = pa.array(["Owner", "Instigator", "SpawnedCharacter"])
     spawned, references = [], []
-    for ordinal, row in iter_selected(export_dir / "fields.parquet", list(FIELD_COLUMNS),
-                                      lambda b: text_mask(b, "field_name", pc.is_in, names)):
+    for ordinal, row in actor_references(export_dir, channel=True):
         if row["field_name"] == "SpawnedCharacter":
             spawned.append(row)
         else:
