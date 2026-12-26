@@ -960,6 +960,14 @@ pub(super) fn copy_raw_bits(
     if bit_count == 0 {
         return None;
     }
+    // One exact read also clears the final byte's unused high bits.
+    if bit_count <= 64 {
+        let word = u128::from(reader.read_bits(bit_count).ok()?);
+        return Some(SmallVec::from_buf_and_len(
+            word.to_le_bytes(),
+            (bit_count as usize).div_ceil(8),
+        ));
+    }
     // Before the buffer is sized: a declared width the reader cannot supply
     // would allocate up to 512 MiB only to fail the copy.
     if u64::from(bit_count) > reader.bits_remaining() {
@@ -1254,6 +1262,32 @@ mod tests {
         );
         assert_eq!(copy_raw_bits(reader(), 17), None);
         assert_eq!(copy_raw_bits(reader(), u32::MAX), None);
+    }
+
+    #[test]
+    fn raw_copies_match_individual_bits_at_every_alignment() {
+        let mut data = [0u8; 33];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(157).wrapping_add(73);
+        }
+        for offset in 0..8usize {
+            for width in 1..=data.len() * 8 - offset {
+                let end = offset + width;
+                let mut source =
+                    vrf_bitio::BitReader::with_bit_len(&data[..end.div_ceil(8)], end as u64)
+                        .unwrap();
+                source.skip_bits(offset as u64).unwrap();
+                let mut expected = vec![0; width.div_ceil(8)];
+                for i in 0..width {
+                    let at = offset + i;
+                    expected[i / 8] |= ((data[at / 8] >> (at % 8)) & 1) << (i % 8);
+                }
+                let raw = copy_raw_bits(source.clone(), width as u32).unwrap();
+                assert_eq!(raw.as_slice(), expected, "offset {offset}, width {width}");
+                assert_eq!(raw.spilled(), width > 128);
+                assert!(copy_raw_bits(source, width as u32 + 1).is_none());
+            }
+        }
     }
 
     #[test]
