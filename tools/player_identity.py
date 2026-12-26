@@ -15,8 +15,10 @@ export. Not time-scoped: 347 effect rows on 24 pawns share the naming write's
 
 from __future__ import annotations
 
+import bisect
 from collections import defaultdict
 from dataclasses import dataclass
+from operator import itemgetter
 from pathlib import Path
 
 import pyarrow.compute as pc
@@ -54,6 +56,7 @@ COUNT_KEYS = (
     "manifest_characters_without_history",
 )
 
+PENDING_LIMIT = 1 << 20
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid",
             "group_path", "field_name", "value_i64"]
 
@@ -77,9 +80,10 @@ def _mask(batch):
     return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
 
 
-def _spawned_pending(limit_bytes):
+def pending_bodies(limit_bytes=None):
     """The standalone SpawnedCharacter selection, for a wider shared scan."""
-    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit_bytes)
+    limit = PENDING_LIMIT if limit_bytes is None else limit_bytes
+    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit)
 
 
 def spawned_character_rows(fields_path: Path) -> list[dict]:
@@ -237,8 +241,37 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     return PlayerBodies(bodies, provenance, conflicts, history, counts)
 
 
-def load_player_bodies(export_dir: Path, manifest: dict | None = None) -> PlayerBodies:
+def load_player_bodies(export_dir: Path, manifest: dict | None = None, *, pending=None) -> PlayerBodies:
     """`player_bodies` for one export directory."""
     if manifest is None:
         manifest = load_manifest(export_dir)
-    return player_bodies(manifest, spawned_character_rows(export_dir / "fields.parquet"))
+    path = export_dir / "fields.parquet"
+    rows = (spawned_character_rows(path) if pending is None else
+            [row for _, row in pending.dict_rows(path)])
+    return player_bodies(manifest, rows)
+
+
+def owner_history(writes, bodies):
+    """Look up an actor's owner through a packet or a (packet, ordinal) key.
+
+    Equal keys keep file order. A clear or a null supersedes the last owner.
+    """
+    position_of = itemgetter(0)
+    for history in writes.values():
+        history.sort(key=position_of)
+
+    def holder(actor, position, counts):
+        history = writes.get(actor, ())
+        at = bisect.bisect_right(history, position, key=position_of) - 1
+        if at < 0:
+            counts["records without an owner write"] += 1
+            return None, None
+        owner = history[at][1]
+        if not owner:
+            counts["records whose owner is null" if owner is None else "records whose owner is zero"] += 1
+            return None, None
+        subject = bodies.get(owner)
+        counts["records whose owner is not a player body"] += subject is None
+        return owner, subject
+
+    return holder

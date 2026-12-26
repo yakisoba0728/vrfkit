@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from io import BytesIO
 import math
 import re
@@ -85,9 +86,12 @@ def require_field_clock(ordinal, row):
 
 def require_field_keys(ordinal, row):
     """Check coordinates used to group property writes and RPC parameters."""
-    require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id", "actor_net_guid")
-    if row["object_net_guid"] is not None:
-        require_u32_keys(ordinal, row, "fields", "object_net_guid")
+    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid"):
+        value = row[key]
+        if value is None and key == "object_net_guid":
+            continue
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            raise InputError(f"fields row {ordinal} has invalid {key}")
 
 
 def packed_guid(value: int) -> bytes:
@@ -188,6 +192,18 @@ def vector_double(text, raw, bit_count):
     if decoded is not None:
         return decoded, "raw"
     return None, "missing"
+
+
+def counted_vector(text, raw, bit_count, counts, nonfinite):
+    """Decode one VectorDouble and account for an alternate source or disagreement."""
+    point, status = vector_double(text, raw, bit_count)
+    if status == "nonfinite":
+        counts[nonfinite] += 1
+    elif status == "disagree":
+        counts["vector rows where typed and raw disagree"] += 1
+    elif status == "raw":
+        counts["vector rows read from raw bits"] += 1
+    return point
 
 
 def require_vector_double(raw, bit_count, width_error, value_error):
@@ -345,6 +361,9 @@ class ExactBits(Bits):
 _SCALAR_COLUMN = {"float": "value_f64", "bool": "value_bool", "int": "value_i64",
                   "ref": "value_i64", "enum": "value_i64"}
 _SCALAR_BOUNDS = {"ref": (0, 1 << 32), "int": (-(1 << 31), 1 << 31), "enum": (0, 256)}
+_SCALAR_PROJECTIONS = {kind: (column, _VALUE_TYPES[column], *(k for k in VALUE_COLUMNS if k != column))
+                       for kind, column in _SCALAR_COLUMN.items()}
+_packed_reference = lru_cache(maxsize=4096)(packed_guid)
 
 
 def optional_scalar(row, kind, *, allow_double=False):
@@ -353,9 +372,11 @@ def optional_scalar(row, kind, *, allow_double=False):
     Invalid projections are input errors. A missing or unreadable raw
     fallback returns None. Callers account for non-finite values separately.
     """
-    column = _SCALAR_COLUMN[kind]
-    check_typed_column(row, column, f"invalid projection for {column}")
+    column, expected, a, b, c = _SCALAR_PROJECTIONS[kind]
     typed = row[column]
+    if (typed is not None and type(typed) is not expected
+            or row[a] is not None or row[b] is not None or row[c] is not None):
+        raise WireError(f"invalid projection for {column}")
     if typed is not None and kind in _SCALAR_BOUNDS:
         low, high = _SCALAR_BOUNDS[kind]
         if not low <= typed < high:
@@ -367,7 +388,7 @@ def optional_scalar(row, kind, *, allow_double=False):
     if valid_window(raw, width):
         if kind == "ref":
             if typed is not None:
-                if raw == packed_guid(typed) and width == len(raw) * 8:
+                if width == len(raw) * 8 and raw == _packed_reference(typed):
                     return typed, False
             else:
                 try:
@@ -652,6 +673,13 @@ def text_mask(batch, name, predicate, *args):
         return pa.chunked_array([_dictionary_mask(chunk, predicate, args) for chunk in column.chunks],
                                 type=pa.bool_())
     return _dictionary_mask(column, predicate, args)
+
+
+def owner_or_group(batch, groups):
+    """Actor-level Owner writes plus the requested component groups, even unnamed fields."""
+    owners = text_mask(batch, "field_name", pc.equal, "Owner")
+    owner = pc.and_(pc.fill_null(owners, False), pc.is_null(batch.column("object_net_guid")))
+    return pc.or_(owner, text_mask(batch, "group_path", pc.is_in, groups))
 
 
 def _dictionary_mask(column, predicate, args):

@@ -38,19 +38,17 @@ from __future__ import annotations
 import bisect
 import math
 from collections import Counter, defaultdict
-from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
-from player_identity import load_player_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, iter_selected, optional_scalar, require_field_keys,
-                       selected_guid_names, text_mask, unique_names)
+from player_identity import load_player_bodies, owner_history, pending_bodies
+from wire_bits import (VALUE_COLUMNS, InputError, iter_selected, optional_scalar, owner_or_group,
+                       require_field_keys, selected_guid_names, unique_names)
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -110,11 +108,7 @@ _GROUPS = pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP])
 
 
 def _mask(batch):
-    # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    is_owner = text_mask(batch, "field_name", pc.equal, "Owner")
-    owner = pc.and_(pc.fill_null(is_owner, False), pc.is_null(batch.column("object_net_guid")))
-    groups = text_mask(batch, "group_path", pc.is_in, _GROUPS)
-    return pc.or_(owner, groups)
+    return owner_or_group(batch, _GROUPS)
 
 
 def _tally(values) -> dict:
@@ -191,10 +185,10 @@ def _add_state(scan: _Scan, ordinal: int, row: dict, counts: Counter) -> None:
                 "state machine writes sharing a packet", STATE_FIELDS)
 
 
-def _scan(export: Path, counts: Counter) -> _Scan:
+def _scan(export: Path, counts: Counter, pending) -> _Scan:
     scan, last_packet = _Scan(), -1
     for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384,
-                                      require_columns=True):
+                                      require_columns=True, collect=(pending,)):
         require_field_keys(ordinal, row)
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
@@ -217,6 +211,9 @@ def _scan(export: Path, counts: Counter) -> _Scan:
             _add_zoom(scan, ordinal, row, counts)
         else:
             _add_state(scan, ordinal, row, counts)
+    scan.open_zoom.clear()
+    scan.open_state.clear()
+    scan.ammo_packets.clear()
     for records, fields in ((scan.zoom, _ZOOM_FIELDS), (scan.state, STATE_FIELDS)):
         for record in records:
             for field in fields:
@@ -242,26 +239,6 @@ def _name_records(export: Path, scan: _Scan, counts: Counter) -> dict:
                             ("transition_context_net_guid", "transition_context")):
             record[label] = names.get(record.get(guid)) if record.get(guid) else None
     return actors
-
-
-def _holder(histories: dict, bodies: dict, actor: int, packet: int, counts: Counter) -> tuple:
-    """`(owner GUID, subject)` of an equippable as written at or before `packet`;
-    either is None when unknown, and why is counted."""
-    packets, owners = histories.get(actor, ((), ()))
-    at = bisect.bisect_right(packets, packet) - 1
-    if at < 0:
-        counts["records without an owner write"] += 1
-        return None, None
-    owner = owners[at]
-    if owner is None:
-        counts["records whose owner is null"] += 1
-        return None, None
-    if owner == 0:
-        counts["records whose owner is zero"] += 1
-        return None, None
-    subject = bodies.get(owner)
-    counts["records whose owner is not a player body"] += subject is None
-    return owner, subject
 
 
 def _place(record: dict, actors: dict, holder, rounds: tuple, counts: Counter) -> None:
@@ -297,16 +274,13 @@ def _summary(players: int, ammo: list, zoom: list, state: list) -> dict:
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    bodies = load_player_bodies(export, manifest).subjects
-    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
+    pending = pending_bodies()
     rounds = read_round_starts(export)
-    scan = _scan(export, counts)
+    scan = _scan(export, counts, pending)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     actors = _name_records(export, scan, counts)
-    histories = {}
-    for actor, writes in scan.owner_writes.items():
-        ordered = sorted(writes, key=lambda x: x[0])
-        histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
-    holder = partial(_holder, histories, bodies)
+    holder = owner_history(scan.owner_writes, bodies)
     records = scan.ammo, scan.zoom, scan.state
     for items in records:
         items.sort(key=_order)
@@ -393,7 +367,7 @@ def _players(subjects, records, resets, holder, counts) -> list:
             continue
         for key in ("zoom_transition_states", "zoom_cooldown_options", "zoom_target_zoom_levels",
                     "states", "equippables"):
-            entry[key] = _tally(entry[key].elements())
+            entry[key] = _tally(entry[key])
         rows.append({"subject": subject, **entry})
     rows.sort(key=lambda r: (r["subject"] is None, r["subject"] or ""))
     return rows

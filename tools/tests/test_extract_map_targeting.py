@@ -432,6 +432,10 @@ class ClickTests(TargetingFixture):
 
 
 class CasterTests(TargetingFixture):
+    def test_player_history_shares_the_scan_with_a_bounded_fallback(self):
+        source = self.write([*self.base_rows(), single(1100, 5, P1)])
+        self.assert_shared_bodies(targeting.build, source)
+
     def test_the_caster_is_the_owner_written_at_or_before_the_row(self):
         document = self.build(single(2000, 5, P1), owner(2500, 10, B["pawn"]), single(3000, 15, P2),
                               owner(3500, 20, 0), single(4000, 25, P3))

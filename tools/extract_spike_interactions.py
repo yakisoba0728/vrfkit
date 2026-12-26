@@ -66,10 +66,10 @@ from atomic_io import load_manifest, run_json_cli
 from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import read_round_starts
-from player_identity import load_player_bodies
-from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, iter_selected, optional_scalar,
-                       read_selected, require_field_keys, string_codes, string_flags, unique_names,
-                       vector_double)
+from player_identity import load_player_bodies, pending_bodies
+from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
+                       optional_scalar, read_selected, require_field_keys, string_codes, text_mask,
+                       unique_names)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -138,6 +138,8 @@ COUNT_KEYS = (
 
 
 def _field_code(value):
+    if value == "Instigator":
+        return 8
     code = 0
     if value is None or value.startswith(UNRESOLVED) or value.startswith(RPC_PREFIXES):
         code |= 1
@@ -165,9 +167,7 @@ def _mask(batch):
     fields = string_codes(batch.column("field_name"), _field_code)
     groups = string_codes(batch.column("group_path"), _group_code)
     bomb = pc.not_equal(pc.bit_wise_and(fields, groups), pa.scalar(0, type=pa.int32()))
-    instigator = pc.and_(
-        string_flags(batch.column("field_name"), lambda name: name == "Instigator"),
-        pc.is_null(batch.column("object_net_guid")))
+    instigator = pc.and_(pc.equal(fields, 8), pc.is_null(batch.column("object_net_guid")))
     return pc.or_(bomb, instigator)
 
 
@@ -188,22 +188,14 @@ def _scalar(row, kind, counts, prefix):
 
 def _vector(row, counts):
     check_typed_column(row, "value_str", "invalid spike vector projection")
-    point, status = vector_double(row["value_str"], row["raw_bits"], row["bit_count"])
-    if status == "nonfinite":
-        counts["vector rows with a non-finite value"] += 1
-    elif status == "disagree":
-        counts["vector rows where typed and raw disagree"] += 1
-    elif status == "raw":
-        counts["vector rows read from raw bits"] += 1
-    return point
+    return counted_vector(row["value_str"], row["raw_bits"], row["bit_count"], counts,
+                          "vector rows with a non-finite value")
 
 
 def _site_letters(export: Path, counts) -> dict:
     """{destination net GUID: (letter, path)} of every `BombDestination_<letter>` in net_guids."""
     table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                          lambda b: string_flags(
-                              b.column("path"),
-                              lambda path: path is not None and path.startswith("BombDestination_")),
+                          lambda b: text_mask(b, "path", pc.starts_with, "BombDestination_"),
                           u32_keys=("net_guid",))
     names, conflicts = unique_names(zip(table["net_guid"], table["path"], strict=True))
     counts["BombDestination GUIDs named two paths"] = len(conflicts)
@@ -229,13 +221,13 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
                    section_at_end=bomb["section"], time_remaining_at_end=bomb["remaining"])
 
 
-def _scan(export: Path, counts: Counter, events) -> tuple:
+def _scan(export: Path, counts: Counter, events, pending) -> tuple:
     """`(calls, effects, bombs, defuses, planted_at_site, instigators)` of fields.parquet."""
     calls, open_calls, effects = [], {}, []
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True)
+    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True, collect=(pending,))
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
         first_call, writes = len(calls), []
         for ordinal, row in frame:
@@ -336,15 +328,16 @@ def _place(record: dict, starts: list, round_numbers: list, counts: Counter) -> 
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    bodies = load_player_bodies(export, manifest).subjects
-    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
+    pending = pending_bodies()
     starts, round_numbers = read_round_starts(export)
 
     events = actor_boundaries(export / "actors.parquet")
     spawns = {(guid, index): position[0] for guid, history in events.items()
               for index, (position, event, path) in enumerate(history, 1)
               if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX)}
-    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events)
+    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events, pending)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     _close_open_defuses(bombs, events, counts)
     sites = _site_letters(export, counts)
     streams = defaultdict(list)

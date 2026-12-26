@@ -387,6 +387,29 @@ class ParseArrayTests(unittest.TestCase):
 
 
 class LeafDecoderTests(unittest.TestCase):
+    def test_cached_reference_never_licenses_an_equal_value_of_a_different_type(self):
+        for guid in (0, 1, 128, 0xffffffff):
+            data = packed(guid)
+            source = dict(value_i64=guid, value_bool=None, value_str=None, value_f64=None,
+                          raw_bits=data, bit_count=len(data) * 8)
+            self.assertEqual(wire.optional_scalar(source, "ref"), (guid, False))
+            self.assertEqual(wire.optional_scalar(dict(source, value_i64=None), "ref"), (guid, True))
+            for edit in (dict(value_i64=float(guid)), dict(value_i64=bool(guid)),
+                         dict(bit_count=float(len(data) * 8)), dict(value_bool=False),
+                         dict(value_str=""), dict(value_f64=0.)):
+                with self.subTest(guid=guid, edit=edit), self.assertRaises(wire.InputError):
+                    wire.optional_scalar(dict(source, **edit), "ref")
+
+    def test_all_field_coordinates_are_unsigned_and_only_object_can_be_missing(self):
+        valid = dict(time_ms=0, actor_net_guid=1, object_net_guid=None, packet_id=0xffffffff)
+        wire.require_field_keys(11, valid)
+        for key in valid:
+            for value in (None, -1, 1 << 32, True, 0.):
+                if key != "object_net_guid" or value is not None:
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                            wire.InputError, f"fields row 11 has invalid {key}"):
+                        wire.require_field_keys(11, dict(valid, **{key: value}))
+
     def test_required_and_optional_vectors_preserve_zero_sign_and_failure_reasons(self):
         raw = struct.pack("<3d", -0., 2., 3.)
         point = wire.require_vector_double(raw, 192, "width", "value")

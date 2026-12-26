@@ -146,6 +146,10 @@ class AmmoTests(GunfightFixture):
 
 
 class HolderTests(GunfightFixture):
+    def test_player_history_shares_the_scan_with_a_bounded_fallback(self):
+        source = self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
+        self.assert_shared_bodies(gunfight.build, source)
+
     def test_the_holder_is_the_owner_written_at_or_before_the_row(self):
         document = self.build([ammo(1100, 5, MAG, 25), owner(1500, 20, B["pawn"]), ammo(1600, 25, MAG, 24),
                                owner(1700, 30, A["pawn"]), ammo(1800, 35, MAG, 23)])

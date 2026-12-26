@@ -41,18 +41,19 @@ from functools import partial
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from domain_report import closed_counts, source_files
 from export_scan import read_round_starts
 from extract_recovered_rpcs import observation, schema_for
-from player_identity import _spawned_pending, load_player_bodies, player_bodies
+from player_identity import load_player_bodies, owner_history, pending_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
-from wire_bits import (VALUE_COLUMNS, InputError, PendingTuples, check_typed_column, indexed_member,
-                       iter_selected, packed_guid, parse_array, require_field_keys, require_u32_keys,
-                       same_number, selected_guid_names, string_flags, unique_names, vector_double)
+from wire_bits import (VALUE_COLUMNS, InputError, PendingTuples, check_typed_column, counted_vector, indexed_member,
+                       iter_selected, owner_or_group, packed_guid, parse_array, require_field_keys,
+                       require_u32_keys, same_number, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -89,20 +90,15 @@ COUNT_KEYS = (
 )
 
 
-_GROUPS = frozenset((COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP))
+_GROUPS = pa.array([COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP])
 
 
 def _mask(batch, recover=False):
-    # A null field name (an unnamed handle) must not turn the whole test null.
-    owner = pc.and_(
-        string_flags(batch.column("field_name"), lambda name: name == "Owner"),
-        pc.is_null(batch.column("object_net_guid")))
-    groups = string_flags(batch.column("group_path"), lambda group: group in _GROUPS)
-    keep = pc.or_(owner, groups)
+    keep = owner_or_group(batch, _GROUPS)
     if recover:
-        teleport = pc.and_(string_flags(batch.column("group_path"), lambda g: g == TELEPORT),
-                           string_flags(batch.column("field_name"), lambda n: n == UNRESOLVED_PAYLOAD))
-        keep = pc.or_(keep, teleport)
+        teleport = pc.and_(text_mask(batch, "group_path", pc.equal, TELEPORT),
+                           text_mask(batch, "field_name", pc.equal, UNRESOLVED_PAYLOAD))
+        keep = pc.or_kleene(keep, teleport)
     return keep
 
 
@@ -113,18 +109,11 @@ def _columns(recover=False):
 def _cast_pending(limit_bytes):
     """The player and map secondary projections for extract_cast_effects."""
     maps = PendingTuples(partial(_mask, recover=True), _columns(True), limit_bytes=limit_bytes)
-    return _spawned_pending(limit_bytes), maps
+    return pending_bodies(limit_bytes), maps
 
 
 def _vector(value_str, raw, width, counts):
-    point, status = vector_double(value_str, raw, width)
-    if status == "nonfinite":
-        counts["vector rows that are not finite"] += 1
-    elif status == "disagree":
-        counts["vector rows where typed and raw disagree"] += 1
-    elif status == "raw":
-        counts["vector rows read from raw bits"] += 1
-    return point
+    return counted_vector(value_str, raw, width, counts, "vector rows that are not finite")
 
 
 def _point(value):
@@ -243,7 +232,7 @@ class _Records:
         self.singles.append({**base, "kind": "single", "locations": [_point(value)], "locations_source": source})
 
 
-def _read_records(export: Path, counts: Counter, recover: bool, pending: tuple) -> _Records:
+def _read_records(export: Path, counts: Counter, recover: bool, pending, collect) -> _Records:
     recovery = None
     if recover:
         schema = schema_for(export)
@@ -251,48 +240,20 @@ def _read_records(export: Path, counts: Counter, recover: bool, pending: tuple) 
         recovery = (schema, guids[None], classes[None])
     records = _Records(counts, recovery)
     path = export / "fields.parquet"
-    rows = (pending[1].dict_rows(path) if pending else
-            iter_selected(path, _columns(recover), partial(_mask, recover=recover), require_columns=True))
+    rows = (pending.dict_rows(path) if pending else
+            iter_selected(path, _columns(recover), partial(_mask, recover=recover),
+                          require_columns=True, collect=collect))
     with closing(rows):
         for ordinal, row in rows:
             records.add(ordinal, row)
     return records
 
 
-def _subjects_by_body(export: Path, manifest: dict, pending: tuple) -> dict:
-    if not pending:
-        return load_player_bodies(export, manifest).subjects
-    with closing(pending[0].dict_rows(export / "fields.parquet")) as rows:
-        return player_bodies(manifest, [row for _, row in rows]).subjects
-
-
-def _owner_histories(owner_writes: dict) -> dict:
-    """{actor: (positions, owners)} in packet then file order."""
-    histories = {}
-    for actor, writes in owner_writes.items():
-        ordered = sorted(writes, key=lambda x: x[0])
-        histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
-    return histories
-
-
-def _place(record: dict, actors: dict, histories: dict, bodies: dict, rounds: tuple,
-           counts: Counter) -> None:
+def _place(record: dict, actors: dict, holder, rounds: tuple, counts: Counter) -> None:
     """Add the round, ability, owner and subject as of the record's packet."""
     starts, round_numbers = rounds
     path = actors.get(record["actor_net_guid"])
-    packets, owners = histories.get(record["actor_net_guid"], ((), ()))
-    at = bisect.bisect_right(packets, (record["packet_id"], record["_order"])) - 1
-    owner = subject = None
-    if at < 0:
-        counts["records without an owner write"] += 1
-    elif owners[at] is None:
-        counts["records whose owner is null"] += 1
-    elif owners[at] == 0:
-        counts["records whose owner is zero"] += 1
-    else:
-        owner = owners[at]
-        subject = bodies.get(owner)
-        counts["records whose owner is not a player body"] += int(subject is None)
+    owner, subject = holder(record["actor_net_guid"], (record["packet_id"], record["_order"]), counts)
     index = bisect.bisect_right(starts, record["time_ms"]) - 1
     counts["records before the first round"] += index < 0
     record.update(round_number=round_numbers[index] if index >= 0 else None,
@@ -315,20 +276,26 @@ def _build(export: Path, *, recover_unresolved=False, include_ordinals=False,
            pending=()) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    bodies = _subjects_by_body(export, manifest, pending)
+    # Cast effects already collected both selections. Drain them in dependency order.
+    if pending:
+        bodies = load_player_bodies(export, manifest, pending=pending[0]).subjects
+        found = _read_records(export, counts, recover_unresolved, pending[1], ())
+    else:
+        spawned = pending_bodies()
+        found = _read_records(export, counts, recover_unresolved, None, (spawned,))
+        bodies = load_player_bodies(export, manifest, pending=spawned).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     rounds = read_round_starts(export)
-    found = _read_records(export, counts, recover_unresolved, pending)
     cursor, rpcs = found.cursor, found.rpcs
     clicks = found.singles
     clicks.extend(_finish_call(call, counts) for call in found.calls)
     clicks.extend(found.recovered)
     actors = _classes(export, {r["actor_net_guid"] for r in (*cursor, *clicks, *rpcs)}, counts)
-    histories = _owner_histories(found.owner_writes)
+    holder = owner_history(found.owner_writes, bodies)
     for records in (cursor, clicks, rpcs):
         records.sort(key=lambda r: (r["time_ms"], r["packet_id"], r["actor_net_guid"], r["_order"]))
         for record in records:
-            _place(record, actors, histories, bodies, rounds, counts)
+            _place(record, actors, holder, rounds, counts)
             ordinal = record.pop("_order")
             if include_ordinals:
                 record["source_row_ordinal"] = ordinal

@@ -117,6 +117,10 @@ class SpikeFixture(ExportTestCase):
 
 
 class PlantTests(SpikeFixture):
+    def test_player_history_shares_the_scan_with_a_bounded_fallback(self):
+        source = self.write([*self.base_rows(), start(2000, 10, A["pawn"])])
+        self.assert_shared_bodies(spike.build, source)
+
     def test_a_start_closed_by_a_cancel_is_a_cancelled_attempt_with_its_duration(self):
         document = self.build(start(2000, 10, A["pawn"]), cancel(2450, 20))
         plant = document["plant_attempts"][0]
