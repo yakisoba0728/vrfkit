@@ -1489,8 +1489,17 @@ min(9000, E + credits of elements with `RewardGrantStrategy` 1):
 
 The figures above describe the original audit. The current check uses time,
 packet and physical row order at the round-end write. Missing windows and
-unobserved slots are counted separately. Truncating an unseen slot emits no
-reward life. Connection state expires when its viewer slot changes or disappears.
+unobserved slots are counted separately. An element whose name or grant
+strategy has yet to arrive also leaves its slot unobserved for this check.
+Truncating an unseen slot emits no reward life. Connection state expires when
+its viewer slot changes or disappears. A malformed account window increments
+`SubjectUniqueId leaves not read` and cannot establish a disconnect.
+
+The reader checks actor scope, clocks, declaration handles, member widths
+and canonical array framing. Each consulted child must agree with one leaf
+on the same actor and channel in that packet. Duplicate children and a typed
+balance or owner that contradicts its raw bits stop publication. Legacy
+exports may omit the channel column or omit children altogether.
 When a save grant and a missing-player grant straddle the balance write,
 the separate split-grant category requires both observed balance steps.
 
