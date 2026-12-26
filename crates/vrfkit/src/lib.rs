@@ -47,6 +47,7 @@ mod reader_input;
 mod report;
 mod sink;
 mod terminal;
+pub mod wire;
 
 pub use checkpoints::{CheckpointEvent, CheckpointMetadata, CheckpointSummary, CheckpointTotals};
 pub use error::CliError as ReplayError;

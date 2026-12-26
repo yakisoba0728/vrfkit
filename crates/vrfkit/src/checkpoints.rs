@@ -78,6 +78,8 @@ pub struct CheckpointSummary {
     pub frame_skips: FrameSkips,
     pub non_finite_frame_times: u64,
     pub network: NetStats,
+    /// Independent counts for this snapshot only, when enabled.
+    pub wire_counts: Option<crate::wire::Counts>,
     pub decode_counters: BTreeMap<&'static str, u64>,
     pub decode_error_count: u64,
     pub decode_errors: Vec<OverlayErrorRow>,
@@ -157,6 +159,7 @@ impl DecodedCheckpoint<'_> {
             frame_skips: self.pass.frame_skips,
             non_finite_frame_times: self.pass.non_finite_frame_times,
             network: self.pass.reader.into_stats(),
+            wire_counts: self.pass.buffers.wire.map(|wire| wire.counts),
             decode_counters: stats.counters().into_iter().collect(),
             decode_error_count: stats.overlay.error_report.total_errors(),
             decode_errors: stats.overlay.error_report.top_n(32),
@@ -268,6 +271,7 @@ pub(crate) struct CheckpointDecode<'s> {
 pub(crate) enum CheckpointMode {
     Records {
         movement_capture: MovementCapture,
+        wire_values: bool,
         field_row_offset: u64,
     },
     Diagnostics {
@@ -335,9 +339,11 @@ pub(crate) fn decode_checkpoint<'a>(
         }
         CheckpointMode::Records {
             movement_capture,
+            wire_values,
             field_row_offset,
         } => {
             pass.buffers.movement_capture = movement_capture;
+            pass.buffers.set_wire_capture(wire_values, replay.branch);
             decode_records(
                 plain,
                 &metadata,

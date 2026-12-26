@@ -1,0 +1,291 @@
+use super::*;
+use crate::FieldValue;
+use smallvec::SmallVec;
+use vrf_schema::{NetFieldExport, NetFieldExportGroup};
+use vrf_testkit::{BitWrite, BitWriter};
+
+const BUILD: &str = "++Ares-Core+release-13.11";
+const GUN: &str = "/Game/Equippables/Guns/Synthetic.Synthetic_C";
+const SKIN: [u32; 4] = [2532819111, 2485766016, 2510043805, 2442512846];
+const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
+
+fn field(path: &str, handle: u32, name: &str, crc: u32, bytes: &[u8]) -> FieldRecord {
+    FieldRecord {
+        time_ms: 1,
+        packet_id: 2,
+        channel_index: 3,
+        actor_net_guid: 4,
+        object_net_guid: Some(6),
+        group_path: path.into(),
+        handle,
+        field_name: Some(name.into()),
+        compatible_checksum: Some(crc),
+        bit_count: bytes.len() as u32 * 8,
+        raw_bits: Some(SmallVec::from_slice(bytes)),
+        value: FieldValue::None,
+    }
+}
+
+fn declare(cache: &mut NetGuidCache, index: u32, path: &str, first: u32, members: &[(&str, u32)]) {
+    cache
+        .add_export_group(NetFieldExportGroup::new(
+            path.into(),
+            index,
+            first + members.len() as u32,
+        ))
+        .unwrap();
+    for (i, &(name, compatible_checksum)) in members.iter().enumerate() {
+        assert!(
+            cache
+                .set_field_on_group(
+                    index,
+                    NetFieldExport {
+                        handle: first + i as u32,
+                        name: name.into(),
+                        compatible_checksum,
+                    }
+                )
+                .unwrap()
+        );
+    }
+}
+
+fn words(cache: &mut NetGuidCache, path: &str, start: u32) -> Vec<FieldRecord> {
+    let members = [
+        ("A", SKIN[0]),
+        ("B", SKIN[1]),
+        ("C", SKIN[2]),
+        ("D", SKIN[3]),
+    ];
+    declare(cache, 1, path, start, &members);
+    members
+        .into_iter()
+        .zip([i32::MIN, -1, 0, i32::MAX])
+        .enumerate()
+        .map(|(i, ((name, crc), word))| {
+            field(path, start + i as u32, name, crc, &word.to_le_bytes())
+        })
+        .collect()
+}
+
+#[test]
+fn asset_offsets_require_the_exact_branch_and_property_declarations() {
+    for (branch, offset) in [
+        ("11.10", 32),
+        ("12.08", 31),
+        ("12.09", 25),
+        ("china-13.11", 25),
+    ] {
+        let mut cache = NetGuidCache::new();
+        let fields = words(&mut cache, GUN, offset);
+        let mut capture = Capture::new(&format!("++Ares-Core+release-{branch}"));
+        capture.block(&cache, &fields);
+        assert_eq!(
+            capture.rows,
+            [Observation {
+                fields: 0..4,
+                route: Route::Skin,
+                value: Ok(Value::Asset(AssetId([i32::MIN, -1, 0, i32::MAX])))
+            }]
+        );
+        let totals = capture.counts.get(Route::Skin);
+        assert_eq!(
+            (
+                totals.decoded,
+                totals.consumed_bits,
+                totals.elements,
+                totals.leaves
+            ),
+            (1, 128, 1, 4)
+        );
+        capture.clear_packet();
+        assert!(capture.rows.is_empty());
+        assert!(
+            cache
+                .set_field_on_group(
+                    1,
+                    NetFieldExport {
+                        handle: offset + 2,
+                        name: "C".into(),
+                        compatible_checksum: 1
+                    }
+                )
+                .unwrap()
+        );
+        capture.block(&cache, &fields);
+        assert_eq!(capture.rows[0].value, Err(Error::Declaration));
+        let totals = capture.counts.get(Route::Skin);
+        assert_eq!(
+            (totals.observed, totals.decoded, totals.declaration_refusals),
+            (2, 1, 1)
+        );
+    }
+    for (path, slot) in [
+        (GUN, 31),
+        ("/Game/Unrelated_C", 25),
+        ("/Game/Equippables/Guns/A_C:Other_C", 25),
+    ] {
+        let mut cache = NetGuidCache::new();
+        let fields = words(&mut cache, path, slot);
+        let mut capture = Capture::new(BUILD);
+        capture.block(&cache, &fields);
+        assert_eq!(capture.rows[0].value, Err(Error::Declaration));
+    }
+}
+
+#[test]
+fn adjacent_assets_never_cross_block_or_actor_boundaries() {
+    let mut cache = NetGuidCache::new();
+    let fields = words(&mut cache, GUN, 25);
+    for split in 1..4 {
+        let mut capture = Capture::new(BUILD);
+        capture.block(&cache, &fields[..split]);
+        capture.block(&cache, &fields);
+        assert_eq!(capture.rows.len(), 2);
+        assert_eq!(capture.rows[0].fields, 0..split);
+        assert_eq!(capture.rows[1].fields, split..4);
+        assert!(capture.rows.iter().all(|v| v.value == Err(Error::Asset)));
+        let totals = capture.counts.get(Route::Skin);
+        assert_eq!((totals.wire_errors, totals.consumed_bits), (2, 0));
+    }
+    for change in 0..11 {
+        let mut capture = Capture::new(BUILD);
+        let mut broken = fields.clone();
+        let row = &mut broken[2];
+        match change {
+            0 => row.actor_net_guid += 2,
+            1 => row.object_net_guid = None,
+            2 => row.channel_index += 1,
+            3 => row.packet_id += 1,
+            4 => row.time_ms += 1,
+            5 => row.group_path = "Other".into(),
+            6 => row.bit_count = 31,
+            7 => row.raw_bits = None,
+            8 => row.handle += 1,
+            9 => row.field_name = Some("B".into()),
+            _ => row.compatible_checksum = None,
+        }
+        broken.extend_from_slice(&fields);
+        capture.block(&cache, &broken);
+        let (last, earlier) = capture.rows.split_last().unwrap();
+        assert_eq!(last.fields, 4..8);
+        assert!(last.value.is_ok());
+        assert!(!earlier.is_empty() && earlier.iter().all(|v| v.value.is_err()));
+        assert_eq!(capture.counts.get(Route::Skin).decoded, 1);
+    }
+}
+
+#[test]
+fn sparse_updates_have_independent_refusals_and_explicit_empty_values() {
+    let mut cache = NetGuidCache::new();
+    declare(
+        &mut cache,
+        1,
+        MULTI,
+        1,
+        &[("MultiContents", 3216223256), ("MultiContents", 31807053)],
+    );
+    let valid = field(MULTI, 1, "MultiContents", 3216223256, &[0, 0]);
+    for branch in [
+        "13.11",
+        "++Ares-Core+release-12.10",
+        "++Ares-Core+release-13.03",
+    ] {
+        let mut capture = Capture::new(branch);
+        capture.block(&cache, std::slice::from_ref(&valid));
+        assert_eq!(capture.rows[0].value, Err(Error::Unmeasured));
+        assert_eq!(capture.counts.get(Route::MultiContents).unmeasured, 1);
+    }
+    let mut bad_crc = valid.clone();
+    bad_crc.compatible_checksum = None;
+    let mut bad_raw = valid.clone();
+    bad_raw.raw_bits = None;
+    let mut capture = Capture::new(BUILD);
+    capture.block(
+        &cache,
+        &[field(MULTI, 0, "Other", 0, &[]), bad_crc, bad_raw, valid],
+    );
+    assert_eq!(capture.rows[0].value, Err(Error::Declaration));
+    assert_eq!(capture.rows[1].value, Err(Error::Array(ArrayError::Window)));
+    assert_eq!(
+        capture.rows[2],
+        Observation {
+            fields: 3..4,
+            route: Route::MultiContents,
+            value: Ok(Value::MultiContents(MultiContents {
+                capacity: 0,
+                writes: vec![]
+            }))
+        }
+    );
+    let c = capture.counts.get(Route::MultiContents);
+    assert_eq!(
+        (c.observed, c.decoded, c.declaration_refusals, c.wire_errors),
+        (3, 1, 1, 1)
+    );
+    assert_eq!((c.consumed_bits, c.elements, c.leaves), (16, 0, 0));
+}
+
+#[test]
+fn parameter_handles_are_checked_separately_from_the_function_slot() {
+    let mut cache = NetGuidCache::new();
+    let cnc = "/Game/Audio/VOComponent/Test.Test_C_ClassNetCache";
+    let params = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam";
+    declare(
+        &mut cache,
+        3,
+        cnc,
+        2,
+        &[("TriggerVOLineToTeam", 2373596187)],
+    );
+    declare(
+        &mut cache,
+        2,
+        params,
+        17,
+        &[("SpecificAllies", 2068114329), ("SpecificAllies", 32891797)],
+    );
+    let mut bits = BitWriter::new();
+    bits.int_packed(2);
+    for i in 1..=2 {
+        bits.int_packed(i)
+            .int_packed(19)
+            .int_packed(16)
+            .int_packed(128 + 2 * i)
+            .int_packed(0);
+    }
+    bits.int_packed(0);
+    let rpc = field(
+        cnc,
+        2,
+        "TriggerVOLineToTeam.SpecificAllies",
+        2068114329,
+        &bits.finish().0,
+    );
+    let mut rows = words(&mut cache, GUN, 25);
+    let mut capture = Capture::new(BUILD);
+    rows.push(rpc.clone());
+    capture.rpc(&cache, &rows, params, 17);
+    for (group, idx) in [(params, 16), (cnc, 17)] {
+        rows.push(rpc.clone());
+        capture.rpc(&cache, &rows, group, idx);
+    }
+    capture.block(&cache, &rows);
+    assert_eq!(capture.rows.len(), 4);
+    assert_eq!(capture.rows[0].route, Route::Skin);
+    assert_eq!(
+        capture.rows[1],
+        Observation {
+            fields: 4..5,
+            route: Route::SpecificAllies,
+            value: Ok(Value::SpecificAllies([130, 132]))
+        }
+    );
+    assert_eq!(
+        capture
+            .counts
+            .get(Route::SpecificAllies)
+            .declaration_refusals,
+        2
+    );
+}

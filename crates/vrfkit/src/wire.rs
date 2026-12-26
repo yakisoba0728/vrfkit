@@ -1,0 +1,242 @@
+//! Opt-in, declaration-checked values alongside the reader's raw field rows.
+//!
+//! Enable [`crate::ReadOptions::with_wire_values`]. For each observation,
+//! `&batch.fields[observation.fields.clone()]` is the complete source in that
+//! callback. Indices start over with each packet. Main-stream observations
+//! and each checkpoint have independent counters and NetGUID namespaces.
+//! No inferred item names, asset catalogue or audio playback are involved.
+
+mod declarations;
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+
+use vrf_schema::NetGuidCache;
+
+use crate::FieldRecord;
+use declarations::{Plan, asset, parameter, property};
+
+pub use vrf_decode::replicated::{
+    AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, SlotModifier,
+    SlotModifiers, VoiceSwitch,
+};
+
+/// An observed wire identity. Each variant has a separate zero-inclusive
+/// counter even when multiple variants use the same value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Route {
+    SlotModifiers,
+    MultiContents,
+    AttachmentDataAssetIds,
+    TeamSwitches,
+    AllSwitches,
+    SpecificAllies,
+    PredictedForceModules,
+    ForceCleanup,
+    Skin,
+    SkinLevel,
+    Charm,
+    CharmLevel,
+    Chroma,
+}
+
+impl Route {
+    /// All supported routes, in the order returned by [`Counts::iter`].
+    pub const ALL: [Self; 13] = [
+        Self::SlotModifiers,
+        Self::MultiContents,
+        Self::AttachmentDataAssetIds,
+        Self::TeamSwitches,
+        Self::AllSwitches,
+        Self::SpecificAllies,
+        Self::PredictedForceModules,
+        Self::ForceCleanup,
+        Self::Skin,
+        Self::SkinLevel,
+        Self::Charm,
+        Self::CharmLevel,
+        Self::Chroma,
+    ];
+}
+
+/// A value copied only when the entire observation is supported.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Value {
+    SlotModifiers(SlotModifiers),
+    MultiContents(MultiContents),
+    Attachments(Vec<AssetId>),
+    /// One explicit empty pair or two group/state pairs, in wire order.
+    VoiceSwitches(Vec<VoiceSwitch>),
+    /// Two distinct actor references from the team voice request.
+    SpecificAllies([u32; 2]),
+    /// `None` is an explicitly empty array.
+    PredictedForceModule(Option<PredictedForceModule>),
+    ForceCleanup(Vec<ForceHandle>),
+    /// Four adjacent, same-block words. [`Observation::route`] identifies
+    /// the asset property to which the words belong.
+    Asset(AssetId),
+}
+
+impl Value {
+    fn dimensions(&self) -> (u64, u64) {
+        let (elements, width) = match self {
+            Self::SlotModifiers(SlotModifiers::Components(_)) | Self::SpecificAllies(_) => (2, 1),
+            Self::SlotModifiers(SlotModifiers::Inline(_)) => (2, 2),
+            Self::MultiContents(items) => (items.writes.len(), 1),
+            Self::Attachments(ids) => (ids.len(), 4),
+            Self::VoiceSwitches(switches) => (switches.len(), 2),
+            Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
+            Self::ForceCleanup(handles) => (handles.len(), 2),
+            Self::Asset(_) => (1, 4),
+        };
+        (elements as u64, (elements * width) as u64)
+    }
+}
+
+/// The original fields remain available for every refusal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("route not measured on this branch")]
+    Unmeasured,
+    #[error("group, handle, checksum or live member declaration mismatch")]
+    Declaration,
+    #[error("missing, split or malformed asset words")]
+    Asset,
+    #[error(transparent)]
+    Array(#[from] ArrayError),
+}
+
+/// A packet-local range and its exact decode or refusal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observation {
+    /// Half-open range in [`crate::ReplayRecords::fields`].
+    pub fields: Range<usize>,
+    pub route: Route,
+    pub value: Result<Value, Error>,
+}
+
+/// One route's totals. `observed` equals `decoded` plus the three refusal
+/// counters. Counts of bits, elements and leaves cover successful values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RouteCounts {
+    pub observed: u64,
+    pub decoded: u64,
+    pub unmeasured: u64,
+    pub declaration_refusals: u64,
+    pub wire_errors: u64,
+    pub consumed_bits: u64,
+    /// Explicit writes, including one per four-word asset.
+    pub elements: u64,
+    /// Individual member windows, including four per asset.
+    pub leaves: u64,
+}
+
+/// All route counters in one stream or checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counts(Box<[RouteCounts; Route::ALL.len()]>);
+
+impl Counts {
+    #[must_use]
+    pub fn get(&self, route: Route) -> &RouteCounts {
+        &self.0[route as usize]
+    }
+
+    /// Fixed order, including routes with no observations.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Route, &RouteCounts)> {
+        Route::ALL.into_iter().map(|route| (route, self.get(route)))
+    }
+}
+
+/// One instance per enabled pass. Retain the vector across packet callbacks
+/// but never let an asset straddle a content block, a packet or a checkpoint.
+#[derive(Debug)]
+pub(crate) struct Capture {
+    plan: Option<Plan>,
+    start: usize,
+    pub rows: Vec<Observation>,
+    pub counts: Counts,
+}
+
+impl Capture {
+    pub fn new(branch: &str) -> Self {
+        Self {
+            plan: Plan::new(branch),
+            start: 0,
+            rows: Vec::new(),
+            counts: Counts::default(),
+        }
+    }
+
+    pub fn clear_packet(&mut self) {
+        self.start = 0;
+        self.rows.clear();
+    }
+
+    fn record(&mut self, source: &[FieldRecord], route: Route, value: Result<Value, Error>) {
+        let totals = &mut self.counts.0[route as usize];
+        totals.observed += 1;
+        match &value {
+            Ok(v) => {
+                totals.decoded += 1;
+                totals.consumed_bits += source
+                    .iter()
+                    .map(|row| u64::from(row.bit_count))
+                    .sum::<u64>();
+                let (elements, leaves) = v.dimensions();
+                totals.elements += elements;
+                totals.leaves += leaves;
+            }
+            Err(Error::Unmeasured) => totals.unmeasured += 1,
+            Err(Error::Declaration) => totals.declaration_refusals += 1,
+            Err(Error::Array(_) | Error::Asset) => totals.wire_errors += 1,
+        }
+        let fields = self.start..self.start + source.len();
+        self.start = fields.end;
+        self.rows.push(Observation {
+            fields,
+            route,
+            value,
+        });
+    }
+
+    /// Close the preceding block while its schema is still live.
+    pub fn block(&mut self, cache: &NetGuidCache, fields: &[FieldRecord]) {
+        while let Some(row) = fields.get(self.start) {
+            if let Some(route) = property(row) {
+                let value = self
+                    .plan
+                    .ok_or(Error::Unmeasured)
+                    .and_then(|plan| plan.property(cache, route, row));
+                self.record(std::slice::from_ref(row), route, value);
+            } else if let Some((spec, source)) = asset(&fields[self.start..]) {
+                let value = self
+                    .plan
+                    .ok_or(Error::Unmeasured)
+                    .and_then(|plan| plan.asset(cache, spec, source));
+                self.record(source, spec.route, value);
+            } else {
+                self.start += 1;
+            }
+        }
+    }
+
+    /// The exported row carries the function handle. Check the parameter's
+    /// own handle and its exact group here before that context is lost.
+    pub fn rpc(&mut self, cache: &NetGuidCache, fields: &[FieldRecord], group: &str, handle: u32) {
+        let Some((row, earlier)) = fields.split_last() else {
+            return;
+        };
+        let Some(route) = parameter(row) else { return };
+        self.block(cache, earlier);
+        let value = self
+            .plan
+            .ok_or(Error::Unmeasured)
+            .and_then(|plan| plan.rpc(cache, route, row, group, handle));
+        self.record(std::slice::from_ref(row), route, value);
+    }
+}

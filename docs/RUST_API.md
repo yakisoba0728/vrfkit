@@ -328,6 +328,75 @@ Lower-level integrations can continue using
 `vrf_schema::NetGuidCache::with_limits` directly. Creating a separate cache
 does not configure a `ReplayReader` call.
 
+## Declaration-checked wire values
+
+Enable `ReadOptions::with_wire_values(true)` to receive typed observations
+alongside the original field rows. The reader checks the full replay
+branch, the current object or function group, the parameter handle, and
+the names and checksums of the live declarations. Each array must consume
+its entire declared window. Asset words must be contiguous in one content
+block on the same channel, actor and object. This option leaves the raw
+rows, overlay, field ordinals, Parquet schemas and existing counters intact.
+
+```rust
+use std::convert::Infallible;
+use vrfkit::{ReadOptions, ReplayEvent, ReplayReader, wire::{Route, Value}};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut writes = 0_u64;
+    let summary = ReplayReader.read_path_with_options(
+        "match.vrf",
+        ReadOptions::default().with_wire_values(true),
+        |event| {
+            if let ReplayEvent::Records(batch) = event {
+                for observation in batch.wire_values.unwrap() {
+                    let source = &batch.fields[observation.fields.clone()];
+                    if let Ok(Value::MultiContents(delta)) = &observation.value {
+                        assert_eq!(source.len(), 1);
+                        writes += delta.writes.len() as u64;
+                    }
+                }
+            }
+            Ok::<(), Infallible>(())
+        },
+    )?;
+    let counts = summary.wire_counts.unwrap();
+    let items = counts.get(Route::MultiContents);
+    assert_eq!(writes, items.elements);
+    println!("{} updates, {writes} item writes", items.decoded);
+    Ok(())
+}
+```
+
+| Route | What the observation contains |
+|---|---|
+| `SlotModifiers` | Two component references on earlier builds or two inline slot and compatibility byte pairs. |
+| `MultiContents` | The new capacity and explicit zero-based writes. Capacity zero clears the list. An absent index carries no new reference. |
+| `AttachmentDataAssetIds` | One or two complete asset IDs, each four signed words in A, B, C, D order. |
+| `Skin`, `SkinLevel`, `Charm`, `CharmLevel`, `Chroma` | One complete four-field asset ID. The route comes from the chained member checksums. No catalogue names are inferred. |
+| `TeamSwitches`, `AllSwitches` | The voice request's switch pairs, including the explicit empty pair. Only team requests have carried two pairs. |
+| `SpecificAllies` | Two actor references in a team voice request. Playback is unknown. |
+| `PredictedForceModules` | An explicitly empty array or one module with source, module, character, duration, replicated timestamp, respawn number and context actor. |
+| `ForceCleanup` | Unique handle numbers and three-bit module codes in wire order. |
+
+An enabled batch with no matches has `Some(&[])`. Disabled capture uses
+`None` for both `wire_values` and `wire_counts`. Observation ranges index the
+current packet's `fields` slice and restart with each callback. A parameter
+observation covers just its parameter, even if another part of that RPC
+requires a raw fallback. Check the enclosing read's quality counters too.
+
+`Counts::iter()` covers every supported route, including zeros. Each
+`observed` is either `decoded`, `unmeasured` on this branch, a declaration
+refusal, or a wire error. Refusals keep their source range and typed error.
+Successful `consumed_bits` counts the full windows including framing,
+`elements` counts explicit writes, and `leaves` counts their members.
+Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
+Keep references in the scope that supplied them.
+
+For a lower-level caller, `vrf_decode::replicated` exposes the standalone
+window decoders. That caller must check the branch, group, parent and
+member declarations before invoking them.
+
 ## Movement source identities
 
 Each `ReplayEvent::Records` batch supplies `movement_provenance` in the same
@@ -661,6 +730,17 @@ children and counts one `array_leaf_decode_errors` refusal for a duplicate
 in an otherwise clean walk. The single-object routes count repeated
 indices with other preflight failures in `array.errors`. The existing
 low-level walks continue to return repeated entries.
+
+Use `StructArrayDecoder::decode_checked` with a known schema when projecting
+members against live declarations. The supplied predicate sees an
+`ArrayMember` for every encountered field before descent, including nested
+containers. Return false for any unsupported declaration. The walk also
+requires unique keys, exact byte storage, zero padding, minimal packed
+headers and explicit terminators. Only a nonempty array with no updates
+may carry one extra zero byte. A refusal or malformed window returns
+`None`, even if some fields were already encountered. Keep the raw parent
+and defer side effects until the walk succeeds. The existing salvage
+methods retain their original behavior.
 
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage

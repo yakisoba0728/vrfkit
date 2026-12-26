@@ -245,6 +245,9 @@ impl<'a> Pass<'a> {
                 return;
             }
             *packets += 1;
+            if retain_rows {
+                buffers.finish_wire_block(cache);
+            }
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;
                 *blocks += buffers.checkpoint_blocks.len() as u32;

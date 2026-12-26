@@ -506,6 +506,11 @@ impl ExportSink<'_> {
             raw_bits,
             value,
         });
+        if let Some(wire) = &mut self.records.wire {
+            if self.schema_error.is_none() {
+                wire.rpc(self.cache, &self.records.fields, &call.group, handle);
+            }
+        }
     }
 
     /// The parameter at `handle` of `call`, named "Function.Param", or

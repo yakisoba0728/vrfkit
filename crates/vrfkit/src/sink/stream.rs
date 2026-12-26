@@ -633,6 +633,7 @@ impl ReplicationSink for ExportSink<'_> {
     ) -> u32 {
         let function_count = self.on_content_block(channel_index, actor_net_guid, header);
         if self.records.movement_capture != MovementCapture::Rows {
+            self.records.finish_wire_block(self.cache);
             self.current_movement_context = Some(*context);
         }
         function_count

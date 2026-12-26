@@ -53,6 +53,8 @@ pub struct ReadOptions {
     pub checkpoints: bool,
     /// Include the extra per-move fields in [`ReplayRecords::movement_wire`].
     pub movement_wire: bool,
+    /// Include declaration-checked [`crate::wire`] values and counters.
+    pub wire_values: bool,
 }
 
 impl ReadOptions {
@@ -78,6 +80,14 @@ impl ReadOptions {
         self
     }
 
+    /// Decode measured inventory, asset, voice and force-module values
+    /// alongside main and enabled checkpoint rows. Off by default.
+    #[must_use]
+    pub const fn with_wire_values(mut self, enabled: bool) -> Self {
+        self.wire_values = enabled;
+        self
+    }
+
     fn movement_capture(self) -> MovementCapture {
         if self.movement_wire {
             MovementCapture::Wire
@@ -97,6 +107,9 @@ impl ReadOptions {
 #[non_exhaustive]
 pub struct ReplayRecords<'a> {
     pub fields: &'a [FieldRecord],
+    /// Packet-local source ranges and typed results. When enabled,
+    /// a packet with no matching fields carries an empty slice.
+    pub wire_values: Option<&'a [crate::wire::Observation]>,
     pub movement: &'a [MovementRecord],
     /// One source context for each movement row, in exactly the same order.
     /// Captured by every Reader call; ordinary CLI Parquet output is unchanged.
@@ -115,6 +128,7 @@ impl<'a> ReplayRecords<'a> {
     fn from_buffers(buffers: &'a RecordBuffers) -> Self {
         Self {
             fields: &buffers.fields,
+            wire_values: buffers.wire.as_ref().map(|wire| wire.rows.as_slice()),
             movement: &buffers.movement,
             movement_provenance: &buffers.movement_provenance,
             movement_wire: (buffers.movement_capture == MovementCapture::Wire)
@@ -185,6 +199,8 @@ pub struct ReplaySummary {
     pub non_finite_frame_times: u64,
     /// Complete replication counters and the parser's capped diagnostic list.
     pub network: NetStats,
+    /// Main-stream totals when [`ReadOptions::with_wire_values`] is enabled.
+    pub wire_counts: Option<crate::wire::Counts>,
     /// Every sink counter by its existing published name, including zeros.
     /// Future counters may be added; absence must not be interpreted as zero.
     pub decode_counters: BTreeMap<&'static str, u64>,
@@ -489,6 +505,7 @@ fn read_checkpoint(
             schema_limits: options.schema_limits,
             mode: CheckpointMode::Records {
                 movement_capture: options.movement_capture(),
+                wire_values: options.wire_values,
                 field_row_offset: seen.field_rows,
             },
             scratch: snapshot,
@@ -532,6 +549,8 @@ fn read_main_stream(
     let replay = Replay::new(&metadata);
     let mut pass = Pass::with_schema_limits(&replay, options.schema_limits)?;
     pass.buffers.movement_capture = options.movement_capture();
+    pass.buffers
+        .set_wire_capture(options.wire_values, replay.branch);
     consumer(ReplayEvent::Metadata(&metadata))?;
 
     let mut stats = ExportStats::default();
@@ -596,6 +615,7 @@ fn read_main_stream(
         frame_skips: pass.frame_skips,
         non_finite_frame_times: pass.non_finite_frame_times,
         network: pass.reader.into_stats(),
+        wire_counts: pass.buffers.wire.map(|wire| wire.counts),
         decode_counters: stats.counters().into_iter().collect(),
         decode_error_count: stats.overlay.error_report.total_errors(),
         decode_errors: stats.overlay.error_report.top_n(32),

@@ -654,6 +654,7 @@ pub(crate) enum MovementCapture {
 #[derive(Debug, Default)]
 pub struct RecordBuffers {
     pub fields: Vec<FieldRecord>,
+    pub wire: Option<Box<crate::wire::Capture>>,
     pub movement: Vec<MovementRecord>,
     /// Companion rows are collected only for consumers that request them.
     pub movement_provenance: Vec<MovementProvenance>,
@@ -662,6 +663,18 @@ pub struct RecordBuffers {
     pub actors: Vec<ActorRecord>,
     pub partials: Vec<PartialRecord>,
     pub checkpoint_blocks: Vec<CheckpointBlockRecord>,
+}
+
+impl RecordBuffers {
+    pub fn set_wire_capture(&mut self, enabled: bool, branch: &str) {
+        self.wire = enabled.then(|| Box::new(crate::wire::Capture::new(branch)));
+    }
+
+    pub fn finish_wire_block(&mut self, cache: &NetGuidCache) {
+        if let Some(wire) = &mut self.wire {
+            wire.block(cache, &self.fields);
+        }
+    }
 }
 
 // One packet can deliver several independently reassembled bunches. Bound
@@ -725,6 +738,9 @@ impl<'a> ExportSink<'a> {
         stats: &'a mut ExportStats,
     ) -> Self {
         records.fields.clear();
+        if let Some(wire) = &mut records.wire {
+            wire.clear_packet();
+        }
         records.movement.clear();
         records.movement_provenance.clear();
         records.movement_wire.clear();
