@@ -6,7 +6,7 @@ use crate::overlay::{OverlayEntry, OverlayHandleEntry};
 use crate::types::{RotatorQuantization, VectorQuantization};
 
 #[rustfmt::skip]
-pub static OVERLAY_TABLE: [OverlayEntry; 1234] = [
+pub static OVERLAY_TABLE: [OverlayEntry; 1235] = [
     OverlayEntry { group_path: "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C:MulticastTriggerExplodeIndicator", field_name: "IndicatorLocation", field_type: FieldType::VectorDouble },
     OverlayEntry { group_path: "/Game/Audio/Core/AmbientAudio.AmbientAudio_C:MulticastPlayAmbientAudio", field_name: "RandomInt", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll", field_name: "Must Be in Range to Start", field_type: FieldType::Double },
@@ -945,6 +945,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1234] = [
     OverlayEntry { group_path: "/Script/ShooterGame.AresWorldSettings", field_name: "TimeDilation", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.AresWorldSettings", field_name: "WorldGravityZ", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.AttachedDamageSectionComponent", field_name: "bAlive", field_type: FieldType::Bool },
+    OverlayEntry { group_path: "/Script/ShooterGame.AttachedDamageSectionComponent:MulticastSetNewDamageOwner", field_name: "NewDamageOwner", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Script/ShooterGame.AttachedDamageSectionComponent_ClassNetCache", field_name: "MulticastNotifySetLife", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Script/ShooterGame.AutoEquipTransitionContext", field_name: "AutoEquipSpeed", field_type: FieldType::EnumByte },
     OverlayEntry { group_path: "/Script/ShooterGame.AutoEquipTransitionContext", field_name: "EquipSource", field_type: FieldType::EnumByte },

@@ -16,10 +16,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
-from recovered_rpcs import Schema, decode
+from recovered_rpcs import ARMOR_CACHE, Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
@@ -152,7 +153,7 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
     return record
 
 
-def observations(export, schema, registry, actors):
+def observations(export, schema, registry, actors, *, counts=None):
     leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
     evidence = LevelEvidence.read(export, registry)
     evidence.objects = ObjectEvidence.read(export, registry, COLUMNS)
@@ -169,14 +170,20 @@ def observations(export, schema, registry, actors):
                             text_mask(batch, "group_path", routes))
         state = pc.and_(text_mask(batch, "group_path", pc.equal, sig.STATE),
                         text_mask(batch, "field_name", pc.equal, "CurrentState"))
-        return pc.or_(candidate, state)
+        # Resolved armour parameters belong to extract_armor. Report how many
+        # such rows were present without decoding them as full RPC envelopes.
+        armor = text_mask(batch, "group_path", pc.equal, ARMOR_CACHE)
+        return pc.or_(pc.or_(candidate, state), armor)
 
     with closing(iter_selected(export / "fields.parquet", COLUMNS, mask)) as rows:
         for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
             calls = []
             states = {}
             for ordinal, row in frame:
-                if row["field_name"] == "CurrentState":
+                if row["group_path"] == ARMOR_CACHE:
+                    if counts is not None:
+                        counts["armor_cache_rows"] += 1
+                elif row["field_name"] == "CurrentState":
                     states.setdefault(_state_key(row), []).append((ordinal, row))
                 else:
                     calls.append((ordinal, row))
@@ -191,12 +198,12 @@ def observations(export, schema, registry, actors):
 def write(export, stage):
     schema = schema_for(export)
     registry, actors = registries(export, False)
-    counts = Counter(dict.fromkeys(("windows", "decoded", "rejected", "raw_bits", "parameters",
+    counts = Counter(dict.fromkeys(("windows", "decoded", "rejected", "raw_bits", "parameters", "armor_cache_rows",
                                     "empty_bodies", "empty_parameter_lists", "state_observations"), 0))
     reasons, functions, leaves, levels, slots, children, relations = (Counter() for _ in range(7))
     path = stage / "calls.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as output:
-        for record in observations(export, schema, registry[None], actors[None]):
+        for record in observations(export, schema, registry[None], actors[None], counts=counts):
             write_line(output, record)
             counts["windows"] += 1
             counts["raw_bits"] += record["identity"]["bit_count"]
@@ -226,12 +233,7 @@ def write(export, stage):
         "rejection_reasons": reasons, "functions": functions, "components": leaves, "level_actors": levels,
         "child_actors": children, "machine_relations": relations,
         "slot_evidence": slots, "calls_sha256": sha(path),
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
-            "extract_recovered_rpcs.py", "rpc_signatures.py", "recovered_rpcs.py",
-            "replication_schema.py", "level_evidence.py", "level_panels.py", "level_objects.py",
-            "state_rpc_evidence.py", "state_rpc_signatures.py", "extract_input_actions.py",
-            "extract_input_events.py", "input_event.py", "inventory_slots.py", "hold_interactions.py",
-            "wire_bits.py")},
+        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "scope": "Selected unresolved ClassNetCache rows in fields.parquet. No deduplication or kill credit.",
     }
 

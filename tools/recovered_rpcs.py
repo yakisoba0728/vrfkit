@@ -34,6 +34,20 @@ class Schema:
             raise WireError("declaration_mismatch")
 
 
+# Recent exports bind these calls directly to the Blueprint. Only older
+# unresolved rows carry the outer envelope that decode() expects.
+ARMOR_CACHE = sig.DAMAGE_CLASSES[sig.ARMOR] + sig.CNC
+
+
+def armor_function(schema, handle):
+    """Check the Blueprint declaration before reading a split call or an old body."""
+    if handle not in sig.DAMAGE:
+        raise WireError("armor_function")
+    fn = sig.DAMAGE[handle]
+    schema.require(ARMOR_CACHE, handle, fn.name, fn.checksum)
+    return fn
+
+
 _ARRAY_LIMITS = {"WorldLocation": 2, "DamageResponseList": 3, "AkSwitchArray": 1}
 _DAGGER_PATHS = frozenset(f"Projectile_Wushu_X_Dagger{i}_C" for i in range(1, 6))
 _BURST_DAGGER_PATHS = frozenset(f"Projectile_Wushu_X_Dagger{i}_BurstFalloff_C" for i in range(1, 6))

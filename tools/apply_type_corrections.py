@@ -532,6 +532,10 @@ ADDITIONS = pins([
     ("/Script/ShooterGame.AresGameStateBase:MulticastResetForRespawn", "ObjectNetGuid", "ShooterCharacter"),
     ("/Script/ShooterGame.ShooterGameState:MulticastEnterPlayspace", "ObjectNetGuid", "PlayspaceComponent"),
     ("/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C", "ObjectNetGuid", "LastKnownDamageOwner"),
+    # The inherited setter uses the same UDamageableComponent* as the
+    # property. Its parameter checksum is 860202361 (test_armor_wire.py).
+    ("/Script/ShooterGame.AttachedDamageSectionComponent:MulticastSetNewDamageOwner",
+     "ObjectNetGuid", "NewDamageOwner"),
     ("/Script/ShooterGame.OwnerExclusivePlayerInfo", "Int32", "StartOfRoundMoneyCache"),
     ("/Game/Audio/Core/AmbientAudio.AmbientAudio_C:MulticastPlayAmbientAudio", "Int32", "RandomInt"),
     ("/Script/ShooterGame.OwnerExclusivePlayerInfo", "Int32", "StartOfRoundLoadoutValueCache"),

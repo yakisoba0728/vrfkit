@@ -811,7 +811,7 @@ metadata` ([`CONTRIBUTING.md`](../CONTRIBUTING.md#before-you-open-a-pr)).
 ### Generators
 
 **Never hand-edit the output.** The overlay table `crates/vrf-decode/src/table.rs`
-(1,234 + 96 handles) and `equippable_table.py` are not generated: they are
+(1,235 + 96 handles) and `equippable_table.py` are not generated: they are
 maintained in the repository.
 
 | Script | Produces |
@@ -826,13 +826,13 @@ applying would change `table.rs` at all (a type, a missing entry, the order or
 the declared length) and prints the difference. CI runs the `--check` line.
 
 ```bash
-python tools/apply_type_corrections.py           # apply (346 corrections)
+python tools/apply_type_corrections.py           # apply (347 corrections)
 python tools/apply_type_corrections.py --check   # fail unless applying changes nothing
 ```
 
-Those 346 corrections are the live expectation set the script re-verifies.
+Those 347 corrections are the live expectation set the script re-verifies.
 `ADDITIONS` pins types nothing else declares:
-currently 269 of them, each on complete wire evidence (one width on every row
+currently 270 of them, each on complete wire evidence (one width on every row
 and a value distribution a wrong type cannot produce) or a checksum or
 sibling that fixes the type, recorded at its entry under the bar stated above
 the list. `check_docs.py` checks both figures.

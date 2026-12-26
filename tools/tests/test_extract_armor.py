@@ -87,6 +87,20 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(json.loads((out / "receipt.json").read_text(encoding="utf-8")), doc)
         return out, doc
 
+    def test_blueprint_owner_and_life_call_share_no_parameter_rows(self):
+        path = BASIC + CNC
+        fields = [source(path, 0, "MulticastClearDamageOwner"),
+                  source(path, 1, "MulticastSetNewDamageOwner.NewDamageOwner", 860202361,
+                         packed(200), value_i64=200),
+                  *(dict(r, group_path=path) for r in lives(12.5))]
+        out, receipt = self.report(fields=fields)
+        self.assertEqual(receipt["counts"]["main_rows"], 4)
+        self.assertEqual(receipt["counts"]["blueprint_parameters"], 3)
+        self.assertEqual(receipt["counts"]["rejected"], 0)
+        events = read(out, "observations")[:3]
+        self.assertEqual([r["event"]["value"] for r in events], [0, 200, 12.5])
+        self.assertEqual([len(r["parameters"]) for r in events], [1, 1, 2])
+
     def test_distinct_populations_and_raw_coordinates_across_row_groups(self):
         out, doc = self.report()
         self.assertEqual(doc["rejection_reasons"], {})

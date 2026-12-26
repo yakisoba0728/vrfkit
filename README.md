@@ -359,7 +359,7 @@ identified: it emits one preservation row (`handle` = `u32::MAX`, full payload
 in `raw_bits`) and an explicit unresolved/raw diagnostic rather than pretending
 the properties were decoded.
 
-The overlay table (`crates/vrf-decode/src/table.rs`) -- 282 groups, 1,234
+The overlay table (`crates/vrf-decode/src/table.rs`) -- 283 groups, 1,235
 entries, 96 handles -- is maintained in the repository, and
 `tools/apply_type_corrections.py --check` keeps every measured type in it.
 Four names resolve without a table entry: `Owner`, `Instigator`,

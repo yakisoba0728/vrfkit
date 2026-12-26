@@ -40,17 +40,14 @@ use super::{ChannelState, ExportSink};
 /// the block kind each applies to: the fallback when no `class_net_guid` names
 /// the class.
 ///
-/// The first four pairs are the ClassNetCache effect entries. The rest are
-/// RepLayout-only: VALORANT replicates components under bare instance names but
-/// declares their layouts under the class (native, or the `/Game/` Blueprint
-/// class the replay declares), and the AbilitySystem `_ClassNetCache` group is
-/// declared with an incomplete function table, so its RPC stream stays
-/// unresolved and is brute-forced at fc=34. The table never binds those
-/// components' RPC blocks, but `resolve_cnc_for_instance_name` can, by name
-/// alone: where a replay declares the native
-/// `AttachedDamageSectionComponent_ClassNetCache`, `AttachedDamageSection` binds
-/// to it, and handles 0 and 1, which only the Blueprint class declares, stay
-/// unnamed. The armour tools read both shapes.
+/// A bare instance can have independent RepLayout and ClassNetCache targets.
+/// Only the listed ClassNetCache pairs can route RPCs through this table.
+/// In particular, the AbilitySystem cache has an incomplete function table,
+/// so its RPC stream stays unresolved. The armour Blueprint declares two
+/// functions that its native parent lacks, as well as the inherited life RPC.
+///
+/// The resolver uses the replay's declaration for the function count. A bare
+/// armour section with no Blueprint declaration must keep its raw envelope.
 ///
 /// The pairs are read from the shipped game by `tools/extract_component_classes`
 /// (docs/DATA.md, "Reading component classes out of the game", has the
@@ -62,6 +59,7 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("EffectManager", "/Script/ShooterGame.EffectManagerComponent", GroupKind::ClassNetCache),
     ("LocationalEffectManager", "/Script/ShooterGame.LocationalEffectManagerComponent", GroupKind::ClassNetCache),
     ("DamageHandlerComponent", "/Script/ShooterGame.DamageableComponent", GroupKind::ClassNetCache),
+    ("AttachedDamageSection", "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C", GroupKind::ClassNetCache),
     ("InventoryComponent", "/Script/ShooterGame.AresInventory", GroupKind::RepLayout),
     ("AbilitiesAndBuffsComponent", "/Script/ShooterGame.AresAbilitySystemComponent", GroupKind::RepLayout),
     ("ZoomStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
@@ -540,7 +538,11 @@ impl ExportSink<'_> {
         // GUID on the wire: match it against the replay's own `_ClassNetCache`
         // groups by Unreal naming conventions and rebind the block to that
         // group, or its RPCs are named by handle.
-        if is_bare_instance_name(&self.current_group_path) {
+        // The inherited cache can appear before the armour Blueprint. Its
+        // slot count cannot frame the Blueprint's own calls.
+        if &*self.current_group_path != "AttachedDamageSection"
+            && is_bare_instance_name(&self.current_group_path)
+        {
             if let Some(group) = self
                 .cache
                 .resolve_cnc_for_instance_name(&self.current_group_path)
@@ -748,12 +750,9 @@ mod tests {
         );
     }
 
-    /// Every RepLayout pair reaches its target from a RepLayout block and stays
-    /// bare on a ClassNetCache block (fails if the remap stops asking the block
-    /// kind). Only the four effect entries remap a ClassNetCache block: another
-    /// would bind that leaf's RPC stream to `<target>_ClassNetCache`, the
-    /// AbilitySystem mis-parse. The row count pins deletions, which
-    /// `tools/check_component_remaps.py` only reports.
+    /// A RepLayout declaration alone cannot frame an RPC. The armour section
+    /// also has an independent ClassNetCache mapping. Pin the permitted list to
+    /// catch accidental remaps such as the incomplete AbilitySystem table.
     #[test]
     fn every_rep_layout_remap_reaches_its_group_and_only_from_rep_layout() {
         let mut rep_layout = 0;
@@ -770,8 +769,8 @@ mod tests {
             );
             assert_eq!(
                 resolve_known_subobject_class_path(leaf, GroupKind::ClassNetCache),
-                None,
-                "{leaf} is RepLayout-only",
+                (*leaf == "AttachedDamageSection").then_some(*target),
+                "{leaf} ClassNetCache mapping",
             );
         }
         assert_eq!(rep_layout, 55);
@@ -787,8 +786,41 @@ mod tests {
                 "EffectManager",
                 "LocationalEffectManager",
                 "DamageHandlerComponent",
+                "AttachedDamageSection",
             ],
         );
+    }
+
+    #[test]
+    fn armor_rpcs_wait_for_the_blueprint_and_use_its_declared_width() {
+        const NATIVE: &str = "/Script/ShooterGame.AttachedDamageSectionComponent_ClassNetCache";
+        const BLUEPRINT: &str = "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C_ClassNetCache";
+        let mut rig = Rig::default();
+        rig.cache
+            .set_net_guid_path(12, "AttachedDamageSection", None)
+            .unwrap();
+        let block = ContentBlockHeader {
+            object_net_guid: NetworkGuid(12),
+            ..ContentBlockHeader::default()
+        };
+        rig.cache
+            .add_export_group(NetFieldExportGroup::new(NATIVE.into(), 1, 3))
+            .unwrap();
+        {
+            let mut sink = rig.sink();
+            assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 0);
+            assert_eq!(&*sink.current_group_path, "AttachedDamageSection");
+        }
+        // A later Blueprint revision can have more slots than its parent.
+        rig.cache
+            .add_export_group(NetFieldExportGroup::new(BLUEPRINT.into(), 2, 5))
+            .unwrap();
+        let mut sink = rig.sink();
+        for cached in [false, true] {
+            assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 5);
+            assert_eq!(&*sink.current_group_path, BLUEPRINT);
+            assert_eq!(sink.current_resolution_memo_hit, cached);
+        }
     }
 
     /// A component the table does not list keeps its bare path rather than

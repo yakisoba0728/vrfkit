@@ -3,14 +3,14 @@
 
 `KNOWN_SUBOBJECT_CLASS_PATHS` in `crates/vrfkit/src/sink/paths.rs` maps bare
 component instance names to the class groups a replay declares -- usually a
-native `/Script/...` class, for four pairs a Blueprint `/Game/..._C` class.
+native `/Script/...` class, sometimes a Blueprint `/Game/..._C` class.
 A later build can break a pair without any test failing, and the export
 baseline covers one replay; this works on any export, so run it on a replay
 from a new build before trusting the output.
 
 Each pair is judged on the kind of block it remaps. A RepLayout pair counts
-RepLayout rows only (`CNC_MARKERS` rows are dropped: every RepLayout remap
-leaves its component's RPC stream bare by design). A ClassNetCache pair
+RepLayout rows only. It drops `CNC_MARKERS` rows even when the same leaf
+also has its own ClassNetCache mapping. A ClassNetCache pair
 counts the leaf's ClassNetCache rows against the class's `_ClassNetCache`
 group:
 
@@ -24,8 +24,8 @@ Healthy is exactly zero bare rows, so nothing is tolerated. RepLayout rows
 under a ClassNetCache-only leaf are not the pair's to route: they are counted
 and printed on every run, never failed on.
 
-Only `DamageHandlerComponent` -> `DamageableComponent` depends on the table;
-the other three ClassNetCache pairs are also routed by instance name
+`DamageHandlerComponent` and `AttachedDamageSection` rely on the table.
+The other three ClassNetCache pairs are also routed by instance name
 (`resolve_cnc_for_instance_name`), so their verdict fires only when a build
 renames the class out from under both routes.
 
@@ -220,11 +220,11 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
 
 
 def class_net_cache_leaf_rep_layout_rows(rows_by_group, entries) -> int:
-    """RepLayout rows under the leaves of ClassNetCache pairs: not a failure
-    (those pairs do not remap RepLayout blocks), but printed on every run,
-    zero included, so the rows stay visible."""
-    return sum(rows_by_group.get(leaf, 0)
-               for leaf, _, kind in entries if kind == "ClassNetCache")
+    """Count only ClassNetCache-only leaves. Dual mappings have a verdict
+    of their own for RepLayout rows."""
+    layouts = {leaf for leaf, _, kind in entries if kind == "RepLayout"}
+    return sum(rows_by_group.get(leaf, 0) for leaf, _, kind in entries
+               if kind == "ClassNetCache" and leaf not in layouts)
 
 
 def main(argv=None) -> int:

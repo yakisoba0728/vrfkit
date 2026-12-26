@@ -2,8 +2,9 @@
 
 The native group also serves PreventDeathDamageSection. The actor open,
 the exact subobject path and its outer select the concrete armor class.
-Unresolved calls retain a class-cache envelope. The native fallback has
-already consumed that header and may also have split the parameters.
+Blueprint cache rows carry named parameters or a zero-bit marker. Older
+exports can instead carry a whole unresolved envelope or a native fallback
+that has already consumed its header and may have split the parameters.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from wire_bits import ExactBits, WireError
 BASIC = sig.DAMAGE_CLASSES[sig.ARMOR]
 NATIVE = sig.DAMAGE_CLASSES[sig.PREVENT]
 CNC = sig.CNC
+SECTION_CACHES = {NATIVE + CNC, recovered_rpcs.ARMOR_CACHE}
 PLASMA = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C"
 HEAVY = "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C"
 LIGHT = "/Game/Gear/LightArmorItem.LightArmorItem_C"
@@ -51,7 +53,7 @@ def grouped(rows):
                 continue
             yield [first]
             first = None
-        if row["group_path"] == NATIVE + CNC and row["field_name"] == LIFE:
+        if row["group_path"] in SECTION_CACHES and row["field_name"] == LIFE:
             first = i, row
         else:
             yield [(i, row)]
@@ -156,25 +158,33 @@ class Decoder:
         return {**result, "kind": "last_owner", "value": value,
                 "character_net_guid": self._handler(value) if value else 0}
 
-    def _native(self, rows):
+    def _section_rows(self, rows):
         row = rows[0][1]
         path, h = row["group_path"], row["handle"]
-        self.slots(path, 3)
         self.slots(BASIC + CNC, 3)
-        self.schema.require(path, 2, sig.LIFE.name, sig.LIFE.checksum)
-        if h not in sig.DAMAGE or (h != 2 and h in self.schema.declarations[path]):
-            raise WireError("armor_native_function")
-        fn = sig.DAMAGE[h]
-        self.schema.require(BASIC + CNC, h, fn.name, fn.checksum)
+        fn = recovered_rpcs.armor_function(self.schema, h)
+        native = path == NATIVE + CNC
+        if native:
+            self.slots(path, 3)
+            self.schema.require(path, 2, sig.LIFE.name, sig.LIFE.checksum)
+            if h != 2 and h in self.schema.declarations[path]:
+                raise WireError("armor_native_function")
         if h == 0:
-            _marker(row, None)
+            _marker(row, None if native else fn.name)
             return h, 0, None
         if h == 1:
             self.slots(fn.path, 2)
             self.schema.require(fn.path, *fn.fields[0])
-            _identity(row, None)
-            ref, offset = _owner_body(row)
-            return h, ref, offset
+            if native:
+                _identity(row, None)
+                ref, offset = _owner_body(row)
+                return h, ref, offset
+            _, param, checksum = fn.fields[0]
+            _identity(row, f"{fn.name}.{param}", checksum)
+            typed(row, int)
+            if row["bit_count"] not in (16, 24):
+                raise WireError("armor_owner_width")
+            return h, reference(row["raw_bits"], row["bit_count"], row["value_i64"]), 0
         self.slots(fn.path, 3)
         value = None
         if len(rows) == 2:
@@ -192,9 +202,11 @@ class Decoder:
 
     def _section_call(self, rows):
         row = rows[0][1]
-        if row["group_path"] == NATIVE + CNC:
-            h, value, offset = self._native(rows)
-            source = "native_parameters" if h == 2 else "native_body"
+        if row["group_path"] in SECTION_CACHES:
+            h, value, offset = self._section_rows(rows)
+            source = "blueprint_parameters"
+            if row["group_path"] == NATIVE + CNC:
+                source = "native_parameters" if h == 2 else "native_body"
         else:
             _identity(row, sig.UNRESOLVED)
             typed(row, None)
@@ -262,9 +274,9 @@ class Decoder:
                 "declaration_group": path, "function_handle": h, "value": value}
 
     def _plasma_reset(self, previous, i, flag):
-        # These native bodies ended after bNewAlive, immediately following
+        # These calls ended after bNewAlive, immediately following
         # a full-pool call on the item. Never fill in NewLife from the pool.
-        if (self.version not in ("13.01", "13.02", "13.05") or flag["group_path"] != NATIVE + CNC
+        if (self.version not in ("13.01", "13.02", "13.05") or flag["group_path"] not in SECTION_CACHES
                 or previous is None):
             return False
         j, row = previous
@@ -286,7 +298,7 @@ class Decoder:
         group, obj, actor = (first[k] for k in ("group_path", "object_net_guid", "actor_net_guid"))
         if len(rows) == 2:
             j, other = rows[1]
-            if (group != NATIVE + CNC or first["handle"] != 2 or j != i + 1
+            if (group not in SECTION_CACHES or first["handle"] != 2 or j != i + 1
                     or any(first.get(k) != other.get(k) for k in SAME_CALL)):
                 raise WireError("armor_pair")
         opened = self.actors.at(actor, first)

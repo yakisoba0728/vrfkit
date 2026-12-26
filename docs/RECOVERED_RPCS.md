@@ -197,9 +197,17 @@ The timed component uses that cache. The two other measured components
 use the child. Five ambient instances similarly use the MultiPosition
 cache and a base parameter group. For armor, the first calls across
 3,170 declarations of the three handles line up with the basic armor
-cache even when the default export exposes native attached-section
-fields. Use `extract_armor.py` for the separate native, preserved and
-checkpoint representations.
+cache. Exports now bind the section's RPCs to that Blueprint cache.
+`armor_cache_rows` counts its rows separately from preserved windows.
+`extract_recovered_rpcs.py` reads only whole unresolved calls, so
+already split parameters do not appear a second time in its output.
+
+Use `extract_armor.py` for the named Blueprint parameters, the native
+and whole-envelope forms in older exports, and checkpoint properties.
+Its `blueprint_parameters` counter counts calls, including the zero-bit
+clear marker. Parameter bit offsets refer to the source row, so a split
+owner GUID starts at zero. The amount and flag of a life update must be
+adjacent rows of the same call.
 
 The original raw windows remain the authority. Exact framing proves the
 limits of a call. The selected declaration, reference checks and adjacent

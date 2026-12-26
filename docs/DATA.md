@@ -1521,8 +1521,8 @@ checkpoint's rows:
 - **widths agree** wherever the target group also has rows of its own in the
   same replay, handle for handle.
 
-All are RepLayout-only, like every pair before them, so their ClassNetCache rows
-stay bare by design.
+The table records the original RepLayout measurements. The armour section
+now also has a separate ClassNetCache mapping, described below.
 
 | leaves | class | RepLayout rows, main | checkpoint | ClassNetCache rows left bare |
 |---|---|---:|---:|---:|
@@ -1594,8 +1594,8 @@ across the 92 re-exported replays not one of the 48 RepLayout pairs left a
 single row bare, so healthy is exactly zero. ClassNetCache rows are excluded,
 because the RepLayout-only remaps leave their RPC stream bare by design.
 
-The four ClassNetCache effect pairs are judged on the rows they route -- the
-leaf's ClassNetCache rows against `<class>_ClassNetCache`, any bare row
+Each ClassNetCache pair is judged on the rows it routes against the
+`<class>_ClassNetCache` group. Any bare ClassNetCache row is
 `broken`; RepLayout rows under a ClassNetCache-only leaf are a printed count,
 not a failure.
 
@@ -1619,9 +1619,17 @@ table (every damage-section class declares that checksum).
 0, or the `DamageHandlerComponent` whose outer is the armour item's
 `Instigator` -- and is typed `ObjectNetGuid`. `Life` is now typed `Float`
 through its checksum 962760191 (224,044 rows on five groups and 26 builds,
-finite 0.0..99999.0). The leaf's ClassNetCache rows stay bare by design.
+finite 0.0..99999.0).
 
-It does not reach every armour block. In the 486 replays that also declare the
+RPCs bind to the declared `BasicArmorAttachedDamageSection_C_ClassNetCache`.
+Until that cache is available, the reader preserves the entire call. The
+native parent's slot count cannot establish the Blueprint's handle width.
+Clear-owner calls have a zero-bit marker. Set-owner calls expose
+`MulticastSetNewDamageOwner.NewDamageOwner` as a packed object GUID.
+The life RPC exposes `NewLife` when present, followed by `bNewAlive`.
+A missing amount remains absent. Each parameter keeps its own raw window.
+
+The RepLayout remap does not reach every armour block. In the 486 replays that also declare the
 native `/Script/ShooterGame.AttachedDamageSectionComponent` group (exactly those
 with Phoenix's `PreventDeathDamageSection` rows), `unique_leaf_match` resolves
 the armour blocks to the native parent first, which declares `bAlive` only, so

@@ -15,6 +15,7 @@ from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
 from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from domain_report import source_files
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
 from extract_section_observations import CP_FIELDS, FIELDS
@@ -25,13 +26,10 @@ import rpc_signatures as sig
 from wire_bits import WireError, iter_selected, load_net_guids, text_mask
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")
-SOURCES = ("extract_armor.py", "armor_wire.py", "armor_history.py", "armor_sections.py", "force_damage.py",
-           "extract_section_observations.py", "extract_gameplay_effects.py", "movement_evidence.py",
-           "continuous_values.py", "effect_links.py", "inventory_slots.py", "replication_schema.py",
-           "rpc_signatures.py", "state_rpc_signatures.py", "recovered_rpcs.py", "atomic_io.py", "wire_bits.py")
 COUNTS = (
     "main_rows", "snapshot_rows", "prevent_death_rows", "observations", "decoded", "rejected",
-    "preserved", "native_body", "native_parameters", "native_property", "property", "item_call",
+    "preserved", "blueprint_parameters", "native_body", "native_parameters", "native_property",
+    "property", "item_call",
     "clear_owner", "set_owner", "set_life", "omitted_life", "owner", "instigator", "alive", "last_owner",
     "pool", "regen_start", "regen_end", "pool_depleted", "shield_depleted", "break", "force_pool",
     "omitted_force_pool", "snapshot_life", "snapshot_native_property",
@@ -216,7 +214,7 @@ def write(export, stage):
         _report(history, files, counts)
     return {"schema_version": 1, "replay_build": manifest["replay_build"], "counts": counts,
             "rejection_reasons": reasons,
-            **report_hashes(stage, SOURCES)}
+            **report_hashes(stage, source_files(__file__))}
 
 
 def extract(export, out):

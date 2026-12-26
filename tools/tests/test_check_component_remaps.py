@@ -155,6 +155,19 @@ class ClassNetCachePairTests(TempDirTestCase):
         entries = self.ENTRY + ENTRIES + [("EffectManager", "/X", "ClassNetCache")]
         self.assertEqual(guard.class_net_cache_leaf_rep_layout_rows(rows, entries), 5)
 
+    def test_dual_mapping_checks_each_stream_independently(self):
+        leaf = "AttachedDamageSection"
+        entries = [e for e in guard.remap_entries() if e[0] == leaf]
+        self.assertEqual(sorted(e[2] for e in entries), ["ClassNetCache", "RepLayout"])
+        self.assertEqual(len({e[1] for e in entries}), 1)
+        target = entries[0][1]
+        counts = {leaf: 1, target: 2, target + "_ClassNetCache": 3}
+        self.assertEqual(guard.class_net_cache_leaf_rep_layout_rows(counts, entries), 0)
+        self.assertEqual(sorted(v.state for v in guard.verdicts(entries, counts)), ["broken", "ok"])
+        counts[leaf] = 0
+        self.assertEqual(sorted(v.state for v in guard.verdicts(entries, counts, {leaf: 1})),
+                         ["broken", "ok"])
+
 
 class RenameSignalTests(unittest.TestCase):
     """A rename never reads `broken`: the old leaf stops being declared, so the
