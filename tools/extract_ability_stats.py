@@ -43,6 +43,7 @@ import math
 import re
 import struct
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import pyarrow.compute as pc
@@ -354,14 +355,21 @@ def _apply_window(state: ActorState, row: dict, handles: dict, counts: Counter) 
     return True
 
 
+@lru_cache(maxsize=512)
+def _member_path(name):
+    """Only the declaration path repeats. A match never retains a cast value."""
+    match = _PATH.fullmatch(name)
+    if match and any(not valid_array_index(i) for i in match.group(1, 2, 3, 5) if i is not None):
+        raise InputError("invalid AbilityCastsThisRound member index")
+    return match
+
+
 def _apply_member(state: ActorState, row: dict, handles: dict, counts: Counter) -> bool:
     """Replay one named member row; True when it is a changed member (a child row)."""
-    match = _PATH.fullmatch(row["field_name"])
+    match = _member_path(row["field_name"])
     if match is None:
         counts["unrecognised member rows"] += 1
         return False
-    if any(not valid_array_index(i) for i in match.group(1, 2, 3, 5) if i is not None):
-        raise InputError("invalid AbilityCastsThisRound member index")
     if match.group(5) is not None:
         # A typed element of an EffectLocations window (never a scalar member).
         if match.group(4) != "EffectLocations" or match.group(2) is not None:
