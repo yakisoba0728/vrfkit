@@ -270,7 +270,7 @@ fn process_chunk<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use vrf_container::{ChunkType, parse_preamble};
+    use vrf_container::parse_preamble;
     use vrf_testkit::replay::{checkpoint, checkpoint_tables, frame, unfinished_partial_packet};
     use vrf_testkit::{chunk, replay_preamble};
 
@@ -290,11 +290,12 @@ mod tests {
         let writers = CheckpointWriters::new(|_| Ok(Vec::new()), false).unwrap();
         let replay = Replay::new(&preamble);
         let out = run(&replay, writers, |on_checkpoint| {
-            for chunk in replay.chunks(&data) {
-                if let (ChunkType::Checkpoint, payload) = chunk? {
+            crate::reader_input::for_each_chunk(&data, &replay, |chunk| {
+                if let crate::pass::Chunk::Checkpoint(payload) = chunk {
                     on_checkpoint(payload)?;
                 }
-            }
+                Ok(())
+            })?;
             Ok(())
         })
         .unwrap();

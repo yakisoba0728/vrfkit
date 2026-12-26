@@ -1,14 +1,14 @@
-//! File-backed chunk sources shared by the Reader and CLI decode passes.
+//! Slice and file chunk sources shared by the Reader and CLI decode passes.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 
 use vrf_container::{
-    ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble,
-    read_chunk_header, read_preamble, read_replay_data, read_replay_data_into,
+    ChunkIterator, ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble,
+    decompress_replay_data_into, read_chunk_header, read_preamble, read_replay_data_into,
 };
 
 use crate::error::{CliError, io_at, open_input};
@@ -114,142 +114,172 @@ impl FileInput {
         progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
         on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError> {
-        let (compressed, encrypted) = (replay.compressed, replay.encrypted);
         let Self { path, main } = self;
-        if serial {
-            return walk_chunks(
-                main,
-                checkpoints,
-                Prefetched::Inline {
-                    compressed,
-                    encrypted,
-                },
-                progress,
-                on_chunk,
-            );
-        }
-        // Like the slice path, both cursors scan small chunk headers, but
-        // each payload is read by one cursor only. A helper serving Event
-        // chunks on this rendezvous would stop looking ahead at every
-        // event, serializing decompression with the packet decode pass.
-        let ahead = main.reopen(&path)?;
-        thread::scope(|scope| {
-            let (tx, rx) = sync_channel(0);
-            scope.spawn(move || prefetch(ahead, compressed, encrypted, &tx));
-            walk_chunks(
-                main,
-                checkpoints,
-                Prefetched::Helper { chunks: &rx },
-                progress,
-                on_chunk,
-            )
-        })
+        let ahead = if serial {
+            None
+        } else {
+            Some(Cursor::File(main.reopen(&path)?))
+        };
+        Cursor::File(main).walk(ahead, replay, checkpoints, progress, on_chunk)
     }
 }
 
-/// Where ReplayData plaintext comes from.
-enum Prefetched<'a> {
-    /// Read and decompressed in the walk itself.
-    Inline { compressed: bool, encrypted: bool },
-    /// Decompressed by the helper thread into a buffer of its own for each
-    /// chunk. Recycling two buffers instead kept both fully resident, which
-    /// raised `validate`'s peak on a 48 MB replay from 31 to 35 MiB: a fresh
-    /// zeroed allocation is resident only as far as the codec has filled it.
-    Helper { chunks: &'a Receiver<Decompressed> },
+/// The slice walk lends Event and Checkpoint payloads without copying.
+pub(crate) fn for_each_chunk(
+    data: &[u8],
+    replay: &Replay<'_>,
+    mut on_chunk: impl FnMut(Chunk<'_>) -> Result<(), CliError>,
+) -> Result<u64, CliError> {
+    let cursor = || Cursor::Slice(ChunkIterator::new(data, replay.first_chunk), data);
+    cursor().walk(
+        Some(cursor()),
+        replay,
+        true,
+        &mut |_, _| Ok(()),
+        &mut on_chunk,
+    )
 }
 
-/// The helper thread's loop: every ReplayData chunk, decompressed in file
-/// order. It ends at the end of the file, at its first error (sent in
-/// order) or when the walk stops listening.
-fn prefetch(
-    mut ahead: FileChunks,
-    compressed: bool,
-    encrypted: bool,
-    tx: &SyncSender<Decompressed>,
-) {
-    loop {
-        let next = (|| {
-            while let Some((kind, size)) = ahead.next_header()? {
-                if kind == ChunkType::ReplayData {
-                    return read_replay_data(&mut ahead.file, size, compressed, encrypted)
-                        .map(Some)
-                        .map_err(read_error);
-                }
-                ahead.skip_payload(size)?;
+enum Cursor<'a> {
+    File(FileChunks),
+    Slice(ChunkIterator<'a>, &'a [u8]),
+}
+
+/// A borrowed slice or a file cursor positioned at a validated body. Finish
+/// reading or skipping it before asking that cursor for another header.
+enum Body<'a> {
+    File(&'a mut FileChunks, usize),
+    Slice(&'a [u8]),
+}
+
+impl<'a> Body<'a> {
+    fn skip(self) -> Result<(), CliError> {
+        if let Self::File(file, size) = self {
+            file.skip_payload(size)?;
+        }
+        Ok(())
+    }
+
+    fn read(self, buf: &'a mut Vec<u8>) -> Result<&'a [u8], CliError> {
+        match self {
+            Self::File(file, size) => file.read_payload(size, buf),
+            Self::Slice(bytes) => Ok(bytes),
+        }
+    }
+
+    fn inflate(self, replay: &Replay<'_>, buf: &mut Vec<u8>) -> Result<usize, CliError> {
+        let (compressed, encrypted) = (replay.compressed, replay.encrypted);
+        match self {
+            Self::File(file, size) => {
+                read_replay_data_into(&mut file.file, size, compressed, encrypted, buf)
+                    .map_err(read_error)
             }
-            Ok::<_, CliError>(None)
-        })();
-        match next {
-            Ok(Some(plain)) => {
-                if tx.send(Ok(plain)).is_err() {
-                    break;
-                }
+            Self::Slice(bytes) => Ok(decompress_replay_data_into(
+                bytes, compressed, encrypted, buf,
+            )?),
+        }
+    }
+}
+
+impl Cursor<'_> {
+    fn next(&mut self) -> Result<Option<(ChunkType, Body<'_>)>, CliError> {
+        Ok(match self {
+            Self::File(file) => file
+                .next_header()?
+                .map(|(kind, size)| (kind, Body::File(file, size))),
+            Self::Slice(chunks, data) => chunks.next_chunk()?.map(|c| {
+                (
+                    c.chunk_type,
+                    Body::Slice(&data[c.data_offset..chunks.position()]),
+                )
+            }),
+        })
+    }
+
+    /// Both cursors scan headers. Only the helper reads ReplayData bodies,
+    /// and only the main cursor reads all other required bodies. The sender
+    /// stops on its first error or when the borrower stops listening.
+    fn prefetch(
+        mut self,
+        replay: &Replay<'_>,
+        tx: &SyncSender<Decompressed>,
+    ) -> Result<(), CliError> {
+        while let Some((kind, body)) = self.next()? {
+            if kind != ChunkType::ReplayData {
+                body.skip()?;
+                continue;
             }
-            Ok(None) => break,
-            Err(error) => {
-                let _ = tx.send(Err(error));
+            // A fresh allocation keeps untouched output pages nonresident.
+            // Recycling two complete buffers raised peak RSS in validation.
+            let mut plain = Vec::new();
+            let unused = body.inflate(replay, &mut plain)?;
+            if tx.send(Ok((plain, unused))).is_err() {
                 break;
             }
         }
+        Ok(())
     }
-}
 
-fn walk_chunks(
-    mut main: FileChunks,
-    checkpoints: bool,
-    replay_data: Prefetched<'_>,
-    progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
-    on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
-) -> Result<u64, CliError> {
-    let mut unknown = 0;
-    let mut payload = Vec::new();
-    while let Some((kind, size)) = main.next_header()? {
-        match kind {
-            ChunkType::ReplayData => match &replay_data {
-                // The callback borrows the data only until it returns, so a
-                // serial walk can use the same buffer for every chunk type.
-                Prefetched::Inline {
-                    compressed,
-                    encrypted,
-                } => {
-                    let unread = read_replay_data_into(
-                        &mut main.file,
-                        size,
-                        *compressed,
-                        *encrypted,
-                        &mut payload,
-                    )
-                    .map_err(read_error)?;
-                    on_chunk(Chunk::ReplayData(&payload, unread))?;
+    /// All three paths process headers and deliver errors in file order.
+    /// A rendezvous keeps the helper at most one decoded chunk ahead. The
+    /// receiver must drop inside the scope even on consumer failure.
+    fn walk(
+        mut self,
+        ahead: Option<Self>,
+        replay: &Replay<'_>,
+        checkpoints: bool,
+        progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
+        on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
+    ) -> Result<u64, CliError> {
+        thread::scope(|scope| {
+            let rx = if let Some(ahead) = ahead {
+                let (tx, rx) = sync_channel(0);
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    if let Err(error) = ahead.prefetch(replay, &tx) {
+                        let _ = tx.send(Err(error));
+                    }
+                })?;
+                Some(rx)
+            } else {
+                None
+            };
+            let mut unknown = 0;
+            let mut buf = Vec::new();
+            while let Some((kind, body)) = self.next()? {
+                match kind {
+                    ChunkType::ReplayData => {
+                        if let Some(chunks) = &rx {
+                            body.skip()?;
+                            let (plain, unused) = chunks.recv().map_err(|_| {
+                                CliError::Usage("the decompression thread stopped".into())
+                            })??;
+                            on_chunk(Chunk::ReplayData(&plain, unused))?;
+                        } else {
+                            let unused = body.inflate(replay, &mut buf)?;
+                            on_chunk(Chunk::ReplayData(&buf, unused))?;
+                        }
+                    }
+                    ChunkType::Event => on_chunk(Chunk::Event(body.read(&mut buf)?))?,
+                    ChunkType::Checkpoint if checkpoints => {
+                        on_chunk(Chunk::Checkpoint(body.read(&mut buf)?))?
+                    }
+                    ChunkType::Checkpoint => {
+                        body.skip()?;
+                        on_chunk(Chunk::Checkpoint(&[]))?;
+                    }
+                    ChunkType::Unknown(_) => {
+                        body.skip()?;
+                        unknown += 1;
+                    }
+                    ChunkType::Header => body.skip()?,
                 }
-                Prefetched::Helper { chunks } => {
-                    main.skip_payload(size)?;
-                    let (plain, unread) = chunks.recv().map_err(|_| {
-                        CliError::Usage("the decompression thread stopped".to_owned())
-                    })??;
-                    on_chunk(Chunk::ReplayData(&plain, unread))?;
+                if let Self::File(file) = &self {
+                    progress(file.position, file.len)?;
                 }
-            },
-            ChunkType::Event => {
-                on_chunk(Chunk::Event(main.read_payload(size, &mut payload)?))?;
             }
-            ChunkType::Checkpoint if checkpoints => {
-                on_chunk(Chunk::Checkpoint(main.read_payload(size, &mut payload)?))?;
-            }
-            ChunkType::Checkpoint => {
-                // Main-only callers count snapshots without buffering.
-                main.skip_payload(size)?;
-                on_chunk(Chunk::Checkpoint(&[]))?;
-            }
-            ChunkType::Unknown(_) => {
-                main.skip_payload(size)?;
-                unknown += 1;
-            }
-            ChunkType::Header => main.skip_payload(size)?,
-        }
-        progress(main.position, main.len)?;
+            Ok(unknown)
+        })
     }
-    Ok(unknown)
 }
 
 #[cfg(feature = "export")]

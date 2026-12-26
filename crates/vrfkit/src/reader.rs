@@ -20,8 +20,8 @@ use crate::checkpoints::{
 };
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
-use crate::pass::{Chunk, Pass, Replay, for_each_chunk, net_guid_rows};
-use crate::reader_input::FileInput;
+use crate::pass::{Chunk, Pass, Replay, net_guid_rows};
+use crate::reader_input::{FileInput, for_each_chunk};
 use crate::sink::{ExportStats, MovementCapture, RecordBuffers};
 
 /// An input limit, parser/I/O failure, or original consumer callback error.

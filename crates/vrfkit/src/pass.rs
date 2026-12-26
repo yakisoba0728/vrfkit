@@ -3,12 +3,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
-use std::thread;
-
-use vrf_container::{
-    ChunkIterator, ChunkType, ContainerError, Preamble, decompress_replay_data_with_trailing,
-};
+use vrf_container::Preamble;
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
 use vrf_frame::{FrameError, FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
@@ -23,7 +18,7 @@ pub(crate) struct Replay<'a> {
     pub flags: u32,
     pub compressed: bool,
     pub encrypted: bool,
-    first_chunk: usize,
+    pub first_chunk: usize,
 }
 
 impl<'a> Replay<'a> {
@@ -36,30 +31,9 @@ impl<'a> Replay<'a> {
             first_chunk: preamble.remaining_offset,
         }
     }
-
-    /// Each chunk's type and payload in file order, ending after the first
-    /// error. `next_chunk` refuses a size that runs past the file, so the
-    /// slice is in bounds.
-    pub fn chunks<'d>(
-        &self,
-        data: &'d [u8],
-    ) -> impl Iterator<Item = Result<(ChunkType, &'d [u8]), ContainerError>> + 'd {
-        let mut chunks = Some(ChunkIterator::new(data, self.first_chunk));
-        std::iter::from_fn(move || {
-            let next = chunks.as_mut()?.next_chunk();
-            let Ok(Some(c)) = next else {
-                chunks = None;
-                return next.err().map(Err);
-            };
-            Some(Ok((
-                c.chunk_type,
-                &data[c.data_offset..][..c.size_in_bytes as usize],
-            )))
-        })
-    }
 }
 
-/// One chunk as [`for_each_chunk`] hands it over.
+/// One chunk as the shared input walk hands it over.
 pub(crate) enum Chunk<'d> {
     /// Decompressed frames, borrowed from a buffer the walk reuses for the next
     /// chunk, and the payload bytes no reader consumed
@@ -67,58 +41,6 @@ pub(crate) enum Chunk<'d> {
     ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
     Event(&'d [u8]),
-}
-
-/// Call `on_chunk` for every ReplayData, Checkpoint and Event chunk in file
-/// order, and return how many chunks had a type no reader knows: counted, zero
-/// included, so a build that adds one cannot pass unseen. A Header chunk after
-/// the preamble's is skipped (`inspect` counts it). A helper thread
-/// decompresses the next ReplayData chunk while `on_chunk` handles the ones
-/// before it (Oodle is ~20% of `validate` and order-free); errors still reach
-/// the caller at their own chunk, and an early return stops the helper.
-pub(crate) fn for_each_chunk(
-    data: &[u8],
-    replay: &Replay<'_>,
-    mut on_chunk: impl FnMut(Chunk<'_>) -> Result<(), CliError>,
-) -> Result<u64, CliError> {
-    let (compressed, encrypted) = (replay.compressed, replay.encrypted);
-    thread::scope(|scope| {
-        // Rendezvous: the helper holds at most one decompressed chunk ahead.
-        let (tx, rx) = sync_channel(0);
-        let chunks = replay.chunks(data).map_while(Result::ok);
-        scope.spawn(move || {
-            for (_, payload) in chunks.filter(|(kind, _)| *kind == ChunkType::ReplayData) {
-                let plain = decompress_replay_data_with_trailing(payload, compressed, encrypted);
-                if tx.send(plain).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut unknown = 0;
-        for chunk in replay.chunks(data) {
-            let (kind, payload) = chunk?;
-            let plain;
-            on_chunk(match kind {
-                ChunkType::ReplayData => {
-                    // Closed early only by a panic, which the scope re-raises.
-                    let decompressed = rx.recv().map_err(|_| {
-                        CliError::Usage("the decompression thread stopped".to_owned())
-                    })?;
-                    let unread;
-                    (plain, unread) = decompressed?;
-                    Chunk::ReplayData(&plain, unread)
-                }
-                ChunkType::Checkpoint => Chunk::Checkpoint(payload),
-                ChunkType::Event => Chunk::Event(payload),
-                ChunkType::Header => continue,
-                ChunkType::Unknown(_) => {
-                    unknown += 1;
-                    continue;
-                }
-            })?;
-        }
-        Ok(unknown)
-    })
 }
 
 /// One replication stream -- the ReplayData stream, or one checkpoint
@@ -351,6 +273,7 @@ pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
 
 #[cfg(test)]
 mod tests {
+    use crate::reader_input::for_each_chunk;
     use vrf_container::parse_preamble;
     use vrf_testkit::replay::{frame, replay_data, unresolved_packet_with};
     use vrf_testkit::{chunk, header_payload, replay_preamble, unpack};
