@@ -258,7 +258,8 @@ impl Builder {
         match (&self.branch, event) {
             (None, ReplayEvent::Metadata(m)) => {
                 let branch = &m.header.replay_version.branch;
-                self.spawn = spawn_slot(health::measured(branch).ok_or(Error::Unsupported)?);
+                self.spawn =
+                    spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
                 self.branch = Some(branch.clone());
                 self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
                 Ok(())

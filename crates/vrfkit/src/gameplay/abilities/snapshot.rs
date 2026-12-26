@@ -81,7 +81,7 @@ pub(super) struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(branch: &'a str, index: u32) -> Result<Self> {
-        let version = crate::wire::health::measured(branch).ok_or(Error::Declaration)?;
+        let version = vrf_decode::measured_version(branch).ok_or(Error::Declaration)?;
         Ok(Self {
             branch,
             spawn: spawn_slot(version),

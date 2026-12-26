@@ -17,10 +17,6 @@ use super::{
 use cursor::Cursor;
 pub(crate) use cursor::{float as field_float, reference as field_guid};
 
-pub(crate) fn measured(branch: &str) -> Option<&str> {
-    super::Plan::new(branch)?;
-    branch.strip_prefix("++Ares-Core+release-")
-}
 use std::sync::Arc;
 use vrf_bitio::BitReader;
 pub use vrf_decode::FVector;

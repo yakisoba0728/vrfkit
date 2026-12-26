@@ -47,9 +47,7 @@ struct Layout {
 impl Layout {
     fn new(branch: &str) -> Result<Self, Error> {
         let view = ArrayRoutePlan::connection_parent(branch).ok_or(Error::Unsupported)?;
-        let version = branch
-            .strip_prefix("++Ares-Core+release-")
-            .ok_or(Error::Unsupported)?;
+        let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
         let base = match version {
             "12.10" | "12.11" | "13.00" => None,
             "12.06" => Some((JANUS, 29)),

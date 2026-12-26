@@ -104,9 +104,7 @@ impl Layout {
     pub(super) fn new(branch: &str) -> Result<Self, Error> {
         let points =
             crate::sink::ArrayRoutePlan::target_points(branch).ok_or(Error::Unsupported)?;
-        let version = branch
-            .strip_prefix("++Ares-Core+release-")
-            .ok_or(Error::Unsupported)?;
+        let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
         Ok(Self {
             points,
             seeker: matches!(

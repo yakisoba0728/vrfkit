@@ -66,6 +66,7 @@ mod format;
 mod ftext;
 mod types;
 mod wire;
+pub use wire::{is_zero_padded, measured_version};
 
 pub mod cnc;
 

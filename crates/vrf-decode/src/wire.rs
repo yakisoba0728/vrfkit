@@ -5,7 +5,8 @@
 use vrf_bitio::{BitError, BitReader};
 
 /// Check both the exact storage length and unused high bits in the last byte.
-pub(crate) fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
+#[must_use]
+pub fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
     raw.len() == (bits as usize).div_ceil(8)
         && (bits % 8 == 0 || raw[raw.len() - 1] >> (bits % 8) == 0)
 }
@@ -45,9 +46,11 @@ pub(crate) fn field_width<E: From<BitError> + Clone>(
     r.read_minimal_int_packed()?.ok_or(overlong)
 }
 
-/// The full branch is required. Keep the list finite even for a layout
-/// observed on every measured build.
-pub(crate) fn measured_version(branch: &str) -> Option<&str> {
+/// The measured version suffix of an exact full replay branch. Known
+/// regional prefixes remain in the result. Individual routes can have
+/// narrower coverage and still require their own declaration checks.
+#[must_use]
+pub fn measured_version(branch: &str) -> Option<&str> {
     let v = branch.strip_prefix("++Ares-Core+release-")?;
     match v {
         "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01" | "12.02"
@@ -129,6 +132,18 @@ pub(crate) fn small_array_reader<T, E: From<BitError> + Clone>(
 mod tests {
     use super::*;
     use vrf_testkit::{BitWrite, BitWriter};
+
+    #[test]
+    fn branch_identity_requires_the_entire_measured_name() {
+        for version in ["11.06", "12.03", "12.04", "13.11", "china-13.11"] {
+            let branch = format!("++Ares-Core+release-{version}");
+            assert_eq!(measured_version(&branch), Some(version));
+            assert_eq!(measured_version(version), None);
+            assert_eq!(measured_version(&format!("{branch}.0")), None);
+        }
+        assert_eq!(measured_version("++Ares-Core+release-13.03"), None);
+        assert_eq!(measured_version("++Ares-Core+release-China-13.11"), None);
+    }
 
     #[test]
     fn ordered_headers_distinguish_wrong_slots_overlong_keys_and_missing_widths() {
