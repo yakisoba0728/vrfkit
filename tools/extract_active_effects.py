@@ -6,7 +6,9 @@ and explosive patches, recon and reveal bolts, ult orbs) spawn an actor with a c
 open/close lifetime, all in actors.parquet. This filters the effect actors,
 pairs each open with its close into a lifetime, classifies the effect and
 writes one row per effect instance. A `close` with no open before it, and every
-`GameObject_` or `Patch_` actor the filter leaves out, are counted and printed.
+unmapped game object, patch, projectile or zone class, are counted and
+printed. A trapwire's second endpoint is counted separately. A sonar pulse
+and the bolt that emitted it are different actors.
 
 `spawn_x/y/z` is the spawn transform: a placed effect's world location.
 `--tracks` also writes actor_tracks.parquet, one row per `ReplicatedMovement`
@@ -59,6 +61,10 @@ EFFECT_KEYWORDS = (
     "alarmbot",
     "tripwire",
     "sonarbolt",
+    "sonarping",
+    "patch_nox_barbedwire",
+    "patch_cable_4_nettoss",
+    "patch_nettoss",
     "revealbolt",
     # Not "explodeypatch": `Reclaim_Orb_ExplodeyPatch` is an orb.
     "c_explodeypatch",
@@ -89,16 +95,16 @@ def classify(class_path: str) -> str:
         return "smoke"
     if "wall" in c or "barrier" in c or "toxicscreen" in c:
         return "wall"
-    if "slow" in c:
+    if "slow" in c or "patch_cable_4_nettoss" in c or "patch_nettoss" in c:
         return "slow"
     if "trap" in c or "cage" in c or "tripwire" in c:
         return "trap"
     if ("molotov" in c or "fire" in c or "decay" in c or "nanoswarm" in c
-            or "orbitalstrike" in c or "c_explodeypatch" in c):
+            or "orbitalstrike" in c or "c_explodeypatch" in c or "patch_nox_barbedwire" in c):
         return "damage_zone"
     if "orb" in c:
         return "orb"
-    if any(k in c for k in ("drone", "scout", "recon", "alarmbot", "sonarbolt", "revealbolt")):
+    if any(k in c for k in ("drone", "scout", "recon", "alarmbot", "sonarbolt", "sonarping", "revealbolt")):
         return "recon"
     return "other"
 
@@ -143,7 +149,7 @@ def is_effect_class(class_path: str) -> bool:
 
 
 #: Leaf prefixes an effect could hide behind: what the filter leaves out is tallied.
-SKIPPED_PREFIXES = ("GameObject_", "Patch_")
+SKIPPED_PREFIXES = ("GameObject_", "Patch_", "Projectile_", "Zone_")
 
 
 def _read_events(actors_path: Path, tally: dict) -> dict:
@@ -152,15 +158,18 @@ def _read_events(actors_path: Path, tally: dict) -> dict:
     with pq.ParquetFile(actors_path, pre_buffer=False) as source:
         table = source.read(columns=wanted, use_threads=False)
     columns = [table.column(c).to_pylist() for c in wanted]
-    events, skipped = {}, {}
+    events, skipped, endpoints = {}, {}, set()
     for time_ms, guid, event, cp, x, y, z in zip(*columns):
         if is_effect_class(cp):
             events.setdefault(guid, []).append((time_ms, event, x, y, z, cp))
             continue
         leaf = cp.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if cp else ""
-        if leaf.startswith(SKIPPED_PREFIXES):
+        if "tripwire_secondwire" in leaf.lower():
+            endpoints.add(guid)
+        elif leaf.startswith(SKIPPED_PREFIXES):
             skipped.setdefault(leaf, set()).add(guid)
     tally["skipped"] = {leaf: len(guids) for leaf, guids in skipped.items()}
+    tally["companion_ends"] = len(endpoints)
     return events
 
 
@@ -380,6 +389,8 @@ def main(argv=None) -> int:
           f"some point, open-ended or not)")
     print(f"  closes without an open, dropped: {tally['closes_without_open']}")
     skipped = tally["skipped"]
+    print(f"  unmapped effect candidate classes: {len(skipped)}")
+    print(f"  companion tripwire ends: {tally['companion_ends']}")
     for prefix in SKIPPED_PREFIXES:
         print(f"  {prefix} actors left out: {sum(n for leaf, n in skipped.items() if leaf.startswith(prefix))}")
     for leaf, count in sorted(skipped.items(), key=lambda kv: (-kv[1], kv[0])):

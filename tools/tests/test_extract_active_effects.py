@@ -152,6 +152,11 @@ class MissedClassTests(unittest.TestCase):
                 (_character("Ability_4", "GameObject_Gumshoe_4_TripWire"), "trap"),
                 (_character("Ability_Q", "GameObject_Hunter_Q_SonarBolt"), "recon"),
                 (_character("Ability_Q", "Projectile_Hunter_Q_RevealBolt"), "recon"),
+                (_character("Ability_Q", "GameObject_Hunter_Q_SonarPing"), "recon"),
+                (_character("Ability_4", "GameObject_Cashew_4_SonarPing"), "recon"),
+                (_character("Ability_4", "Patch_Nox_BarbedWire"), "damage_zone"),
+                (_character("Ability_4", "Patch_Cable_4_NetToss"), "slow"),
+                (_character("Ability_4", "Patch_NetToss"), "slow"),
                 (_character("Ability_C", "Patch_Aggrobot_C_ExplodeyPatch"), "damage_zone"),
                 (_character("Ability_X", "Patch_Pandemic_X_Circular"), "smoke")):
             with self.subTest(path=path):
@@ -173,19 +178,37 @@ class TallyTests(TempDirTestCase):
     def test_left_out_game_objects_and_orphan_closes_are_counted_and_printed(self):
         export = _export(self.tmp(), [(7, "close", 100), (8, "open", 200), (8, "close", 300), (9, "open", 400)])
         table = read_parquet(export / "actors.parquet")
-        ping = _character("Ability_Q", "GameObject_Hunter_Q_SonarPing")
+        ping = _character("Ability_Q", "GameObject_Hunter_Q_Unclassified")
         classes = pa.array([CLASS, ping, ping, ping])
         pq.write_table(table.set_column(table.schema.get_field_index("class_path"), "class_path", classes),
                        export / "actors.parquet")
         rows, tally = effects.build_with_tally(export)
         self.assertEqual((rows, tally["closes_without_open"]), ([], 1))
-        self.assertEqual(tally["skipped"], {"GameObject_Hunter_Q_SonarPing_C": 2})
+        self.assertEqual(tally["skipped"], {"GameObject_Hunter_Q_Unclassified_C": 2})
         out = export.parent / "effects.parquet"
         code, stdout, _ = run_cli(effects.main, "--export", export, "--out", out)
         self.assertEqual(code, 0)
         for line in ("closes without an open, dropped: 1", "GameObject_ actors left out: 2",
-                     "Patch_ actors left out: 0", "GameObject_Hunter_Q_SonarPing_C: 2"):
+                     "Patch_ actors left out: 0", "GameObject_Hunter_Q_Unclassified_C: 2"):
             self.assertIn(line, stdout)
+
+
+    def test_companion_wire_ends_are_reported_separately_from_unmapped_classes(self):
+        export = _export(self.tmp(), [(1, "open", 1), (2, "open", 2), (2, "close", 3)])
+        second = _character("Ability_E", "GameObject_Gumshoe_E_TripWire_SecondWire")
+        table = read_parquet(export / "actors.parquet")
+        for path, count in ((_character("Ability_Q", "Projectile_Hunter_Q_New"), 1),
+                            (_character("Ability_4", "Patch_Nox_BarbedWire"), 0)):
+            pq.write_table(table.set_column(table.schema.get_field_index("class_path"), "class_path",
+                                            pa.array([path, second, second])),
+                           export / "actors.parquet")
+            out = export.parent / "effects.parquet"
+            code, stdout, _ = run_cli(effects.main, "--export", export, "--out", out)
+            self.assertEqual(code, 0)
+            self.assertIn(f"unmapped effect candidate classes: {count}", stdout)
+            self.assertIn(f"Projectile_ actors left out: {count}", stdout)
+            self.assertIn("companion tripwire ends: 1", stdout)
+            self.assertEqual(read_parquet(out).num_rows, 1 - count)
 
 
 class ActorKindTests(TempDirTestCase):
