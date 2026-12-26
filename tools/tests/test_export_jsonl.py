@@ -114,39 +114,29 @@ class ExportJsonlTests(TempDirTestCase):
 
     def test_batches_are_written_before_requesting_more_and_readers_close(self):
         _, export, output = self.fixture(row_group_size=2)
-        real_reader = pq.ParquetFile
-        readers, steps, batch_sizes = [], [], []
+        readers, steps, batch_sizes, options = [], [], [], []
         buffer = io.BytesIO()
 
-        class Reader:
+        class Reader(pq.ParquetFile):
             def __init__(self, *args, **kwargs):
-                self.reader = real_reader(*args, **kwargs)
-                readers.append(self.reader)
-                self.schema_arrow = self.reader.schema_arrow
-                self.metadata = self.reader.metadata
+                super().__init__(*args, **kwargs)
+                readers.append(self)
                 self.pre_buffer = kwargs["pre_buffer"]
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.reader.close()
 
             def read(self, *args, **kwargs):
                 raise AssertionError("whole-table read is forbidden")
 
             def iter_batches(self, **kwargs):
-                self_kwargs = kwargs
-                for batch in self.reader.iter_batches(**kwargs):
+                options.append((self.pre_buffer, kwargs))
+                for batch in super().iter_batches(**kwargs):
                     steps.append(len(buffer.getvalue().splitlines()))
                     batch_sizes.append(batch.num_rows)
                     yield batch
-                assert self_kwargs == {"batch_size": 2, "columns": ["ordinal"], "use_threads": False}
-                assert self.pre_buffer is False
 
         with mock.patch.object(pq, "ParquetFile", Reader), mock.patch.object(
                 atomic_io, "atomic_write_file", side_effect=lambda path, write: write(buffer)):
             export_jsonl.export_jsonl(export, output, batch_size=2)
+        self.assertEqual(options, [(False, {"batch_size": 2, "columns": ["ordinal"], "use_threads": False})])
         self.assertEqual(steps, [1, 3, 5])
         self.assertEqual(batch_sizes, [2, 2, 1])
         self.assertTrue(all(reader.closed for reader in readers))

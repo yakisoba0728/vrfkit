@@ -4,8 +4,8 @@ Without `encoding=`, Python decodes with the locale's code page (cp949 on a Kore
 Windows host), and CI cannot see it: every job sets PYTHONUTF8=1. So this reads the source.
 
 Checks cover Path.read_text/write_text, builtin/io open, os.fdopen, Path.open and
-temporary files in text mode. Other module openers such as tarfile.open have
-different signatures and are skipped.
+text-mode temporary files, codecs and compressed streams. Other module
+openers such as tarfile.open have different signatures and are skipped.
 Text-mode subprocess calls decode a child's output with the locale too, so each must name
 `encoding=` and an explicit `errors=`. The same applies to TextIOWrapper,
 which decodes file-backed child output.

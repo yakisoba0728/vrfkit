@@ -11,10 +11,15 @@ from functools import cache
 from pathlib import Path
 
 #: The subprocess functions that decode a child's output in text mode.
-SUBPROCESS_CALLS = {"run", "check_output", "Popen", "call", "check_call"}
+SUBPROCESS_CALLS = {f"subprocess.{name}" for name in ("run", "check_output", "Popen", "call", "check_call")}
+TEXT_STREAMS = {"io.TextIOWrapper", "subprocess.getoutput", "subprocess.getstatusoutput", "os.popen"}
 #: Fully qualified readers that hold a file open until the caller closes them.
 READERS = {
     "pyarrow.parquet.read_table",
+    "pyarrow.parquet.read_pandas",
+    "pyarrow.parquet.ParquetDataset",
+    "pyarrow.ipc.open_file",
+    "pyarrow.ipc.open_stream",
     "pyarrow.parquet.read_schema",
     "pyarrow.parquet.read_metadata",
     "pyarrow.parquet.ParquetFile",
@@ -25,12 +30,12 @@ READERS = {
 #: A `with` item whose last name segment is one of these opens the file the
 #: body then reads, so the body's readers are owned by that handle.
 HANDLE_OPENERS = {
-    "open", "fdopen", "OSFile", "memory_map", "ParquetFile",
+    "open", "fdopen", "OSFile", "memory_map", "ParquetFile", "open_file", "open_stream",
     "SpooledTemporaryFile", "NamedTemporaryFile", "TemporaryFile",
 }
 # Even a static alias has to spell the imported name somewhere in this file.
 _SCAN_TOKEN = re.compile(r"\b(?:" + "|".join(sorted(
-    HANDLE_OPENERS | {"read_text", "write_text", "subprocess", "TextIOWrapper"}
+    HANDLE_OPENERS | {"read_text", "write_text", "subprocess", "TextIOWrapper", "popen"}
     | {name.rpartition(".")[2] for name in READERS}
 )) + r")\b", re.ASCII)
 
@@ -65,7 +70,12 @@ def _is_text_io(node: ast.Call, modules: set[str], target: str | None) -> bool:
     func = node.func
     if isinstance(func, ast.Attribute) and func.attr in ("read_text", "write_text"):
         return True
-    if target in ("open", "builtins.open", "io.open", "os.fdopen"):
+    if target in ("gzip.open", "bz2.open", "lzma.open"):
+        mode = _mode(node, 1)
+        # For compressed files even "r" means binary. Only "rt" selects text.
+        return mode is not None and not (isinstance(mode, ast.Constant)
+                                         and isinstance(mode.value, str) and "t" not in mode.value)
+    if target in ("open", "builtins.open", "io.open", "os.fdopen", "codecs.open", "pathlib.Path.open"):
         mode = _mode(node, 1)
     elif target in ("tempfile.SpooledTemporaryFile", "tempfile.NamedTemporaryFile", "tempfile.TemporaryFile"):
         mode = _mode(node, 1 if target == "tempfile.SpooledTemporaryFile" else 0)
@@ -80,8 +90,35 @@ def _is_text_io(node: ast.Call, modules: set[str], target: str | None) -> bool:
     return not (isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "b" in mode.value)
 
 
-def _is_none(node: ast.expr) -> bool:
-    return isinstance(node, ast.Constant) and node.value is None
+def _unspecified(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value in (None, "locale")
+
+
+def _expand_call(call, assignments, imports):
+    """Follow simple aliases and functools.partial without executing the source.
+
+    Leave reassigned names alone. Keep the original Call node so reader
+    ownership and diagnostics still refer to the invocation in its scope.
+    """
+    func = call.func
+    seen = set()
+    while func not in seen:
+        seen.add(func)
+        if isinstance(func, ast.Name):
+            alias = assignments.get(func.id)
+            if alias is None or (alias.lineno, alias.col_offset) >= (func.lineno, func.col_offset):
+                break
+            func = alias
+        elif (isinstance(func, ast.Call) and func.args
+              and _target(func.func, imports) == "functools.partial"):
+            call.args[:0] = func.args[1:]
+            bound = {kw.arg for kw in call.keywords}
+            call.keywords[:0] = [kw for kw in func.keywords if kw.arg not in bound]
+            func = func.args[0]
+        else:
+            break
+    if isinstance(func, (ast.Name, ast.Attribute)):
+        call.func = func
 
 
 def _references_handle(call: ast.Call, handles: set[str]) -> bool:
@@ -155,8 +192,7 @@ def _scan(source: str, filename: str) -> dict:
     # Collect all module names before classifying calls, including those in
     # functions defined before an import. Keep ast.walk's diagnostic order.
     modules: set[str] = set()
-    subprocess_modules: set[str] = set()
-    subprocess_functions: set[str] = set()
+    assignments = {}
     imports: dict[str, str] = {}
     contexts = []
     calls: list[ast.Call] = []
@@ -170,8 +206,6 @@ def _scan(source: str, filename: str) -> dict:
         if node_type is ast.Import:
             for alias in node.names:
                 modules.add(alias.asname or alias.name.split(".")[0])
-                if alias.name == "subprocess":
-                    subprocess_modules.add(alias.asname or alias.name)
                 if alias.asname:
                     imports[alias.asname] = alias.name
                 else:
@@ -181,10 +215,10 @@ def _scan(source: str, filename: str) -> dict:
             if node.module and node.level == 0:
                 for alias in node.names:
                     imports[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-            if node.module == "subprocess":
-                for alias in node.names:
-                    if alias.name in SUBPROCESS_CALLS:
-                        subprocess_functions.add(alias.asname or alias.name)
+        elif node_type is ast.Assign or node_type is ast.AnnAssign:
+            for target in node.targets if node_type is ast.Assign else (node.target,):
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = None if target.id in assignments else node.value
         elif node_type is ast.With or node_type is ast.AsyncWith:
             contexts.append(node)
         elif node_type is ast.Call:
@@ -202,23 +236,20 @@ def _scan(source: str, filename: str) -> dict:
     flagged_subprocess, checked_subprocess = [], 0
     readers = []
     for node in calls:
-        func = node.func
-
-        target = _target(func, imports)
+        if isinstance(node.func, (ast.Name, ast.Call)):
+            _expand_call(node, assignments, imports)
+        target = _target(node.func, imports)
         if _is_text_io(node, modules, target):
             checked_text += 1
             encodings = [keyword.value for keyword in node.keywords if keyword.arg == "encoding"]
-            if not encodings or any(_is_none(value) for value in encodings):
+            if not encodings or any(_unspecified(value) for value in encodings):
                 flagged_text.append(node.lineno)
 
-        is_module_call = (isinstance(func, ast.Attribute) and func.attr in SUBPROCESS_CALLS
-                          and isinstance(func.value, ast.Name) and func.value.id in subprocess_modules)
-        wrapper = target == "io.TextIOWrapper"
-        if wrapper or is_module_call or (isinstance(func, ast.Name) and func.id in subprocess_functions):
+        if target in TEXT_STREAMS or target in SUBPROCESS_CALLS:
             keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
-            if wrapper or _uses_text(keywords):
+            if target in TEXT_STREAMS or _uses_text(keywords):
                 checked_subprocess += 1
-                if any(name not in keywords or _is_none(keywords[name]) for name in ("encoding", "errors")):
+                if any(name not in keywords or _unspecified(keywords[name]) for name in ("encoding", "errors")):
                     flagged_subprocess.append(node.lineno)
 
         if target in READERS:
