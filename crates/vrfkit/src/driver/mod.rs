@@ -611,7 +611,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let file = fs::File::create(dir.join("events_interop.parquet")).unwrap();
             let mut writer = vrf_export::EventWriter::new(file).unwrap();
-            writer.push_batch(rows.into_iter()).unwrap();
+            writer.push_batch(rows).unwrap();
             writer.finish().unwrap();
         }
     }
