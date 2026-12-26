@@ -78,9 +78,9 @@ where
         }
         match self {
             Self::Inline(name, writer) => writer
-                .push_batch(rows.drain(..))
+                .push_buffer(rows)
                 .map_err(|error| in_table(name, error)),
-            Self::Worker(worker) => worker.append(rows),
+            Self::Worker(worker) => worker.append(rows, T::MAX_BUFFERED_BYTES, T::retained_bytes),
         }
     }
 
@@ -90,7 +90,7 @@ where
             Self::Inline(name, writer) => writer
                 .push_batch(rows)
                 .map_err(|error| in_table(name, error)),
-            Self::Worker(worker) => worker.extend(rows),
+            Self::Worker(worker) => worker.extend(rows, T::MAX_BUFFERED_BYTES, T::retained_bytes),
         }
     }
 
@@ -116,8 +116,6 @@ pub(super) struct WriterThread<T> {
     // Apply the table's byte cap before records can accumulate in the
     // producer or the queue. The consumer enforces it across messages.
     batch_bytes: usize,
-    byte_limit: usize,
-    row_bytes: fn(&T) -> usize,
     /// Names the failing table in an error message.
     table: &'static str,
     /// Why the writer stopped, once `ship` joined it. The error went to that
@@ -147,8 +145,6 @@ impl<T: Send + 'static> WriterThread<T> {
             handle: Some(handle),
             batch: Vec::with_capacity(WRITER_BATCH_ROWS),
             batch_bytes: 0,
-            byte_limit: 0,
-            row_bytes: |_| 0,
             table,
             failure: None,
         })
@@ -163,42 +159,61 @@ impl<T: Send + 'static> WriterThread<T> {
         Tb: Table<Row = T> + 'static,
         W: Write + Send + 'static,
     {
-        let mut worker = Self::spawn(table, move |batches, give_back| {
+        Self::spawn(table, move |batches, give_back| {
             for mut batch in batches {
                 writer.push_buffer(&mut batch)?;
                 let _ = give_back.try_send(batch);
             }
             writer.finish()
-        })?;
-        worker.byte_limit = Tb::MAX_BUFFERED_BYTES;
-        worker.row_bytes = Tb::retained_bytes;
-        Ok(worker)
+        })
     }
 
     /// Move `records` into the pending batch, shipping it once it is full.
     /// Never grows the batch past [`WRITER_BATCH_ROWS`].
-    pub(super) fn append(&mut self, records: &mut Vec<T>) -> Result<(), CliError> {
-        if self.byte_limit == 0 && records.len() < WRITER_BATCH_ROWS - self.batch.len() {
-            self.batch.append(records);
-            return Ok(());
+    fn append(
+        &mut self,
+        records: &mut Vec<T>,
+        limit: usize,
+        bytes: impl Fn(&T) -> usize,
+    ) -> Result<(), CliError> {
+        // Keep the table's byte calculation visible to the compiler. Move
+        // the packet once if it fits. Equality can require an earlier split
+        // when the budget is followed by zero-byte rows.
+        if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
+            let total = if limit == 0 {
+                0
+            } else {
+                records
+                    .iter()
+                    .map(&bytes)
+                    .fold(self.batch_bytes, usize::saturating_add)
+            };
+            if limit == 0 || total < limit {
+                self.batch_bytes = total;
+                self.batch.append(records);
+                return Ok(());
+            }
         }
         // Split only packets crossing a boundary. A single extra row would
         // otherwise double the allocation of a nearly full message.
-        self.extend(records.drain(..))
+        self.extend(records.drain(..), limit, bytes)
     }
 
-    fn extend(&mut self, mut rows: impl Iterator<Item = T>) -> Result<(), CliError> {
-        if self.byte_limit != 0 {
+    fn extend(
+        &mut self,
+        mut rows: impl Iterator<Item = T>,
+        limit: usize,
+        bytes: impl Fn(&T) -> usize,
+    ) -> Result<(), CliError> {
+        if limit != 0 {
             for row in rows {
-                let charge = (self.row_bytes)(&row);
-                if !self.batch.is_empty()
-                    && self.batch_bytes.saturating_add(charge) > self.byte_limit
-                {
+                let charge = bytes(&row);
+                if !self.batch.is_empty() && self.batch_bytes.saturating_add(charge) > limit {
                     self.ship_and_recycle()?;
                 }
                 self.batch_bytes = self.batch_bytes.saturating_add(charge);
                 self.batch.push(row);
-                if self.batch_bytes >= self.byte_limit || self.batch.len() == WRITER_BATCH_ROWS {
+                if self.batch_bytes >= limit || self.batch.len() == WRITER_BATCH_ROWS {
                     self.ship_and_recycle()?;
                 }
             }
@@ -316,14 +331,16 @@ mod tests {
         .unwrap();
         let n = WRITER_BATCH_ROWS;
         let mut head: Vec<_> = (0..n - 1).collect();
-        writer.append(&mut head).unwrap();
+        writer.append(&mut head, 0, |_| 0).unwrap();
         assert!(head.is_empty());
         let mut packet: Vec<_> = (n - 1..3 * n + 4).collect();
         let capacity = packet.capacity();
-        writer.append(&mut packet).unwrap();
+        writer.append(&mut packet, 0, |_| 0).unwrap();
         assert!(packet.is_empty());
         assert_eq!(packet.capacity(), capacity);
-        writer.extend((4..n + 5).map(|i| 3 * n + i)).unwrap();
+        writer
+            .extend((4..n + 5).map(|i| 3 * n + i), 0, |_| 0)
+            .unwrap();
         writer.finish().unwrap();
         let (sizes, rows) = rx.recv().unwrap();
         assert_eq!(sizes, [n, n, n, n, 5]);
@@ -338,11 +355,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        writer.byte_limit = 10;
-        writer.row_bytes = |n| *n;
-        writer.append(&mut vec![2, 3]).unwrap();
+        writer.append(&mut vec![2, 3], 10, |n| *n).unwrap();
         assert_eq!(writer.batch_bytes, 5);
-        writer.extend([5, 0, 9, 2, 11, 1].into_iter()).unwrap();
+        writer.append(&mut vec![5, 0], 10, |n| *n).unwrap();
+        assert_eq!(writer.batch, [0]);
+        assert_eq!(writer.batch_bytes, 0);
+        writer.append(&mut vec![9, 2], 10, |n| *n).unwrap();
+        writer.extend([11, 1].into_iter(), 10, |n| *n).unwrap();
         assert_eq!(writer.batch_bytes, 1);
         writer.finish().unwrap();
         assert_eq!(
@@ -438,7 +457,7 @@ mod tests {
             Err(ExportError::Usage("footer failed".into()))
         })
         .unwrap();
-        writer.append(&mut vec![0u8; 3]).unwrap();
+        writer.append(&mut vec![0u8; 3], 0, |_| 0).unwrap();
         let error = writer
             .finish()
             .expect_err("a writer whose footer failed must not finish");
@@ -452,7 +471,7 @@ mod tests {
     fn append_until_refused(writer: &mut WriterThread<u8>) -> CliError {
         for _ in 0..(WRITER_QUEUE_DEPTH + 2) {
             let mut batch = vec![0u8; WRITER_BATCH_ROWS];
-            if let Err(error) = writer.append(&mut batch) {
+            if let Err(error) = writer.append(&mut batch, 0, |_| 0) {
                 return error;
             }
         }

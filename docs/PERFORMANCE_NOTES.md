@@ -312,13 +312,18 @@ thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 `--checkpoints` -499 ms, `validate` -149 ms, at +7 to +16 MiB peak working set
 (one chunk held ahead, plus the concurrent checkpoint pass).
 
-The current worker splits packets at the 8,192-row Arrow batch boundary
-and queues at most one full buffer per table. Its consumer builds a batch
-directly from a matching buffer and offers it back for reuse. For tables
-with a byte budget the full batch must fit strictly below the remaining
-budget. At equality, trailing rows with empty values belong to the next
-group. A possible cut, a short batch or pending rows use the ordinary
-push path so threaded and serial writes share the same row-group cuts.
+The producer moves a packet into its queued batch in one operation when
+it fits below both the 8,192-row limit and any byte budget. It splits
+packets that reach either limit and queues at most one full buffer per
+table. The consumer builds a batch directly from a matching buffer and
+offers it back for reuse. The inline writer can also move a short packet
+into a partially filled batch at once.
+
+Both writers check individual rows when a packet could reach a byte
+budget. The table writer also checks each row when a row-group boundary
+could reset the charge inside the packet. At equality, trailing rows with
+empty values belong to the next group. This preserves the cuts for custom
+row-group sizes too.
 The snapshot pass adds the identity as it appends each field, avoiding
 a second packet-sized vector.
 

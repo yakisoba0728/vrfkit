@@ -186,19 +186,21 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Drain a recyclable row buffer in stream order. An aligned full batch
     /// can be converted in place, without copying rows into another buffer.
-    /// Pending rows, a batch-size mismatch or a possible byte-budget cut
-    /// take the same path as individual pushes.
+    /// Smaller packets that fit the current batch can move together. A
+    /// possible row-group or byte-budget cut falls back to individual pushes.
     pub fn push_buffer(&mut self, rows: &mut Vec<T::Row>) -> Result<(), ExportError> {
-        if !self.buffer.is_empty() || rows.len() != self.batch_rows {
+        if self.buffer.len() >= self.batch_rows || rows.len() > self.batch_rows - self.buffer.len()
+        {
             return self.push_batch(rows.drain(..));
         }
         if T::MAX_BUFFERED_BYTES != 0 {
             // A group boundary inside the batch resets the byte charge
             // before the next row. Let the ordinary path track that cut.
-            if self.row_group_size - self.writer.in_progress_rows() < rows.len() {
+            if self.row_group_size - self.writer.in_progress_rows() < self.buffer.len() + rows.len()
+            {
                 return self.push_batch(rows.drain(..));
             }
-            // Swap only if the whole batch fits strictly below the budget.
+            // Move together only if the packet fits strictly below the budget.
             // At equality, trailing empty rows belong to the next group.
             let mut total = self.pending_bytes;
             for row in rows.iter() {
@@ -208,6 +210,10 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
                 }
             }
             self.pending_bytes = total;
+        }
+        if rows.len() < self.batch_rows {
+            self.buffer.append(rows);
+            return self.flush_if_full_or_oversized();
         }
         std::mem::swap(rows, &mut self.buffer);
         let result = self.flush_buffer();
@@ -526,7 +532,7 @@ mod tests {
             // rows, even inside an aligned batch. Then mix packets crossing
             // multiple cuts with a six-byte row over the small budget.
             let mut next = 0_u8;
-            let packets = [4, 1, 4, 0, 11, 3].into_iter().map(|count| {
+            let packets = [4, 1, 2, 1, 3, 0, 1, 4, 11, 3].into_iter().map(|count| {
                 let rows = (next..next + count)
                     .map(|i| vec![i; usize::from(i % 6 + 1)])
                     .collect();
@@ -553,7 +559,7 @@ mod tests {
             writer.finish().unwrap();
             file
         }
-        for group in [4, 7, 12] {
+        for group in [4, 5, 7, 12] {
             assert_eq!(encode::<0>(true, group), encode::<0>(false, group));
             assert_eq!(encode::<5>(true, group), encode::<5>(false, group));
         }
@@ -655,24 +661,27 @@ mod tests {
     }
 
     #[test]
-    fn an_aligned_push_buffer_still_charges_the_suffix_after_a_row_limit() {
-        let mut writer = TableWriter::<Payload<10>, _>::with_row_group_size(Vec::new(), 5).unwrap();
-        writer.batch_rows = 4;
-        for _ in 0..2 {
+    fn packets_charge_only_the_suffix_after_a_row_limit() {
+        for prefix in 0..=4 {
+            let mut writer =
+                TableWriter::<Payload<10>, _>::with_row_group_size(Vec::new(), 5).unwrap();
+            writer.batch_rows = 4;
             writer.push_buffer(&mut vec![vec![1]; 4]).unwrap();
+            writer.push_buffer(&mut vec![vec![1]; prefix]).unwrap();
+            writer.push_buffer(&mut vec![vec![1]; 4 - prefix]).unwrap();
+            // Five bytes went to the first group. The three remaining bytes
+            // allow the next five-byte row, but not the three-byte one too.
+            assert_eq!(writer.pending_bytes, 3);
+            writer.push_batch([vec![2; 5], vec![3; 3]]).unwrap();
+            writer.close_row_group().unwrap();
+            let counts: Vec<_> = writer
+                .writer
+                .flushed_row_groups()
+                .iter()
+                .map(|g| g.num_rows())
+                .collect();
+            assert_eq!(counts, [5, 4, 1]);
         }
-        // Five bytes went to the first group. The three remaining bytes
-        // allow the next five-byte row, but not the three-byte one too.
-        assert_eq!(writer.pending_bytes, 3);
-        writer.push_batch([vec![2; 5], vec![3; 3]]).unwrap();
-        writer.close_row_group().unwrap();
-        let counts: Vec<_> = writer
-            .writer
-            .flushed_row_groups()
-            .iter()
-            .map(|g| g.num_rows())
-            .collect();
-        assert_eq!(counts, [5, 4, 1]);
     }
 
     #[test]
