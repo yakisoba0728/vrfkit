@@ -15,7 +15,7 @@ use std::ops::Range;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
-pub(crate) use declarations::INPUT_RPC;
+pub(crate) use declarations::{INPUT_RPC, input_rows};
 use declarations::{Plan, asset, parameter, property};
 
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};

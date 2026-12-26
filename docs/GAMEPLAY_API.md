@@ -4,6 +4,7 @@ Use `vrfkit gameplay` for a main-stream match summary or
 `vrfkit::gameplay::read_path` for the corresponding Rust values. Both read
 the replay directly. Neither requires an export directory, Python, Arrow or
 Parquet. The low-level [Event helpers](#contract),
+[input and inventory tracker](#controller-inputs-and-inventory),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
 independently. Ordinary Reader and export calls skip gameplay analysis.
@@ -220,6 +221,48 @@ A missing optional value is JSON `null`. References are local to the replay.
 The report is staged until the read and joins finish. A successful command
 means the report was produced. Check `coverage.block_verdict` separately.
 Treat replay-controlled text and local identifiers as sensitive when sharing.
+
+## Controller inputs and inventory
+
+Use `InputTimeline` to ask which item a slot button could select at the
+instant of the recorded input. This example prints aggregate coverage and
+keeps player IDs, item references and raw windows private.
+
+```bash
+cargo run --release -p vrfkit --no-default-features --example gameplay_inputs -- match.vrf
+```
+
+The tracker consumes each Reader notification once in file order. It needs
+`ReadOptions::with_wire_values(true)`. Each call to `observe(&event)` returns
+a slice of `RecordedInput` for that callback. Non-record callbacks, including
+all checkpoints, return an empty slice. Copy the records you need. Publish
+only after the Reader succeeds and `finish(&replay)` verifies the branch,
+field count, controller calls and multi-item updates. A refused call,
+invalid state or inventory write, or missing base for a sparse update
+invalidates the tracker. The replay's transport counters still matter.
+
+| Evidence | Interpretation |
+|---|---|
+| `source`, `player_row_ordinal` | Controller coordinates and zero-based physical main field ordinal of PlayerID. InputEventData follows immediately in the same RPC. |
+| `capture.player_id`, `capture.event` | A signed replay-local ID and one of the six measured [input variants](INPUT_EVENTS.md). A call can be repeated, ignored or released. |
+| `association` | Look up the last preceding PlayerId on each Bomb or Swiftplay PlayerState. An unknown or contested ID stays unresolved. A unique state retains its source row and any preceding SpawnedCharacter write, including zero. |
+| `slot` | On a slot button with a nonzero body reference and an observed ItemSlots binding, the inventory object, slot object, binding ordinal and selected contents. |
+| `SlotContents` | `Unknown` means no contents write. `IndexUnavailable` retains the last list update. `Item` gives the exact write for this index. A zero item records an explicit empty slot. |
+
+Earlier writes in the same packet count even at identical timestamps. A
+later write never changes a saved `RecordedInput`. A player ID alone does
+not establish a PlayerState or character NetGUID. The association describes
+preceding fields. For opens, closes and lifetime conflicts at a packet
+boundary, use [MainIdentityTimeline](#packet-scoped-body-identity-and-movement).
+
+`timeline.inventory()?` gives the bindings after the most recent callback.
+`InputSummary::inventory` retains the final bindings, including on older
+measured branches with no controller layout (`supported == false`). Iterate
+`slots()` in actor and slot order or call `lookup(actor, slot, item_index)`.
+An unknown binding returns `None`. Each contents lookup uses the slot object
+on that same actor. A sparse update preserves untouched indices and their
+write ordinals. Shrinking a list drops the removed entries. Neither a slot
+selection nor a tag-4 equip request establishes what the character equipped.
 
 ## Observe individual Events
 

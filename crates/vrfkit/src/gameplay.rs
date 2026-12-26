@@ -8,13 +8,20 @@
 //! Use [`read_path`] or [`MatchBuilder`] to collect a main-stream roster,
 //! round table, spike observations, reward lives and a corroborated death ledger. For
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
-//! lifecycle evidence. All observations remain provisional until the read
+//! lifecycle evidence. [`InputTimeline`] associates controller inputs with
+//! preceding field writes. All observations remain provisional until the read
 //! ends successfully. File order need not be timestamp order.
 
 mod identity;
+mod inputs;
 mod records;
 mod roster;
 mod summary;
+
+pub use inputs::{
+    InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
+    RecordedInput, SlotContents, SlotSelection,
+};
 
 pub use summary::{
     AresRoundOutcome, AresTeamRole, Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus,

@@ -262,30 +262,9 @@ impl Plan {
         )?;
         let bits = payload.bits_remaining();
         let input = layout.decode_rpc(payload)?;
-        let [player, data] = rows else {
-            return Err(InputError::Framing.into());
-        };
-        require(
-            player.actor_net_guid != 0
-                && player.actor_net_guid & 1 == 0
-                && player.object_net_guid.is_none()
-                && same_source(player, data)
-                && rows.iter().zip(INPUT_FIELDS).all(|(row, &(name, crc))| {
-                    row.group_path.as_ref() == CONTROLLER
-                        && row.handle == 0
-                        && row.field_name.as_deref().and_then(|s| s.split_once('.'))
-                            == Some((INPUT_RPC, name))
-                        && row.compatible_checksum == Some(crc)
-                }),
-        )?;
-        if player.bit_count != 32
-            || player.value_i64() != Some(i64::from(input.player_id))
-            || player.raw_bits.as_deref() != Some(input.player_id.to_le_bytes().as_slice())
-            || !data.value.is_none()
-            // Prefix, two one-byte handle/width pairs, ID and terminator.
-            || bits != 1 + 32 + 32 + 8 + u64::from(data.bit_count)
-            || data.raw_bits.as_deref().map(<[u8]>::len) != Some((data.bit_count / 8) as usize)
-        {
+        let (_, data) = input_rows(rows, input.player_id)?;
+        // Prefix, two one-byte handle/width pairs, ID and terminator.
+        if bits != 1 + 32 + 32 + 8 + u64::from(data.bit_count) {
             return Err(InputError::Framing.into());
         }
         Ok(Value::InputCapture(input))
@@ -388,6 +367,39 @@ const ASSETS: &[Asset] = &[
         checksums: [3254042276, 3274357123, 3265217694, 3331766221],
     },
 ];
+
+/// The two exported controller parameter rows in call order.
+pub(crate) fn input_rows(
+    rows: &[FieldRecord],
+    id: i32,
+) -> Result<(&FieldRecord, &FieldRecord), Error> {
+    let [player, data] = rows else {
+        return Err(InputError::Framing.into());
+    };
+    require(
+        player.actor_net_guid != 0
+            && player.actor_net_guid & 1 == 0
+            && player.object_net_guid.is_none()
+            && same_source(player, data)
+            && rows.iter().zip(INPUT_FIELDS).all(|(row, &(name, crc))| {
+                row.group_path.as_ref() == CONTROLLER
+                    && row.handle == 0
+                    && row.field_name.as_deref().and_then(|s| s.split_once('.'))
+                        == Some((INPUT_RPC, name))
+                    && row.compatible_checksum == Some(crc)
+            }),
+    )?;
+    if player.bit_count != 32
+        || player.value_i64() != Some(i64::from(id))
+        || player.raw_bits.as_deref() != Some(id.to_le_bytes().as_slice())
+        || !data.value.is_none()
+        || data.bit_count % 8 != 0
+        || data.raw_bits.as_deref().map(<[u8]>::len) != Some((data.bit_count / 8) as usize)
+    {
+        return Err(InputError::Framing.into());
+    }
+    Ok((player, data))
+}
 
 fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
     r.group_path == first.group_path

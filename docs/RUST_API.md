@@ -421,7 +421,9 @@ branch yields no decoded controller input. The standalone
 for `decode_rpc` and the single-parameter `decode`. See
 [Input events](INPUT_EVENTS.md) for the six variants and their limits.
 A controller ID is independent of a NetGUID. The equip trailer remains
-a separate flag. No input alone proves a completed action.
+a separate flag. No input alone proves a completed action. For preceding
+state, character and item writes, see
+[`gameplay::InputTimeline`](GAMEPLAY_API.md#controller-inputs-and-inventory).
 
 For `TrackedRewards`, resize the list first and apply each write at its
 zero-based index. An omitted member retains its prior value, which may be
