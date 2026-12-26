@@ -76,14 +76,10 @@ def _reference(rows: list[dict], field: str) -> dict:
             if (guid := row["value_i64"]) is not None:
                 evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
     values = sorted({row["net_guid"] for row in evidence if row["net_guid"] != 0})
-    only_null = bool(evidence) and not values
-    return {
-        "net_guid": values[0] if len(values) == 1 else None,
-        "status": "resolved" if len(values) == 1 else
-                  ("null_reference" if only_null else
-                   ("missing" if not values else "conflicting_updates")),
-        "evidence": evidence,
-    }
+    if len(values) == 1:
+        return {"net_guid": values[0], "status": "resolved", "evidence": evidence}
+    status = "conflicting_updates" if values else "null_reference" if evidence else "missing"
+    return {"net_guid": None, "status": status, "evidence": evidence}
 
 
 def _sources(export_dir):
@@ -151,21 +147,15 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
     events = instance["following_events"]
     return {
         **instance["classification"],
-        "actor_net_guid": instance["actor_net_guid"],
-        "channel_index": instance["channel_index"],
-        "class_path": instance["class_path"],
-        "opened_time_ms": instance["time_ms"],
-        "opened_packet_id": instance["packet_id"],
-        "closed_time_ms": close_row["time_ms"] if close_row else None,
-        "closed_packet_id": close_row["packet_id"] if close_row else None,
+        **{k: instance[k] for k in ("actor_net_guid", "channel_index", "class_path")},
+        "opened_time_ms": instance["time_ms"], "opened_packet_id": instance["packet_id"],
+        **{f"closed_{k}": close_row[k] if close_row else None for k in ("time_ms", "packet_id")},
         "lifecycle_status": "closed" if close_row else "right_censored",
         "last_seen_event_time_ms": max([instance["time_ms"]] + [row["time_ms"] for row in events]),
         "dormant_observations": [{"time_ms": row["time_ms"], "packet_id": row["packet_id"]}
                                  for row in events if row["event"] == "dormant"],
-        "replicated_owner": owner,
-        "replicated_instigator": instigator,
-        "linked_player_net_guid": link,
-        "linked_player_subject": bodies.subjects.get(link),
+        "replicated_owner": owner, "replicated_instigator": instigator,
+        "linked_player_net_guid": link, "linked_player_subject": bodies.subjects.get(link),
         "player_reference_provenance": (
             None if not link else
             "manifest_character_net_guid_reference"
@@ -177,13 +167,9 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
 
 def _unlink_ambiguous(record: dict) -> None:
     """Its channel reopened in the packet that closed it: keep no player link."""
-    record["linked_player_net_guid"] = None
-    record["linked_player_subject"] = None
-    record["player_reference_provenance"] = None
-    record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"] + [
-        "same_packet_channel_reopen_ambiguous",
-        "no_unambiguous_manifest_player_reference",
-    ]))
+    record.update(linked_player_net_guid=None, linked_player_subject=None, player_reference_provenance=None)
+    record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"]) | {
+        "same_packet_channel_reopen_ambiguous", "no_unambiguous_manifest_player_reference"})
 
 
 class _Lifetimes:
@@ -304,8 +290,8 @@ def build(export_dir: Path) -> dict:
         else:
             lifetimes.followed(row)
     lifetimes.finish_open()
-    records = sorted(lifetimes.records, key=lambda r: (r["opened_time_ms"], r["opened_packet_id"],
-                                                       r["channel_index"], r["actor_net_guid"]))
+    records = sorted(lifetimes.records, key=itemgetter(
+        "opened_time_ms", "opened_packet_id", "channel_index", "actor_net_guid"))
     return {
         "schema_version": 1,
         "semantics": "candidate actor lifecycles; not an ability cast ledger",
@@ -324,10 +310,8 @@ def summary(document, out):
     yield "  linked via an earlier SpawnedCharacter pawn: {}; player identity: {}".format(
         totals["linked_via_non_final_spawned_character"],
         json.dumps(totals["player_identity"], sort_keys=True))
-    yield "  unresolved reasons: {}".format(
-        json.dumps(totals["unresolved_reasons"], sort_keys=True))
-    yield "  actor events seen: {}".format(
-        json.dumps(totals["actor_events_seen"], sort_keys=True))
+    for key in ("unresolved_reasons", "actor_events_seen"):
+        yield f"  {key.replace('_', ' ')}: {json.dumps(totals[key], sort_keys=True)}"
     yield "  went dormant: {}; conflicting manifest character guids: {}".format(
         totals["went_dormant"], totals["conflicting_manifest_character_guids"])
     yield "  lifetimes continued by a wake: {}".format(totals["woke_from_dormancy"])

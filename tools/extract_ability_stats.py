@@ -448,8 +448,8 @@ def _effect_record(effect: dict, subjects: dict, counts: Counter) -> dict:
         subject = subjects.get(guid)
         counts["affected players without a subject"] += subject is None
         targets.append({"player_state_net_guid": guid, "subject": subject, "value": target.get("value")})
-    return {"statistic": effect.get("statistic"), "localized_stat": effect.get("localized_stat"),
-            "value": effect.get("value"), "time": effect.get("time"), "affected_targets": targets}
+    return {**{key: effect.get(key) for key in ("statistic", "localized_stat", "value", "time")},
+            "affected_targets": targets}
 
 
 def _cast_record(actor: int, entry: dict, subjects: dict, counts: Counter) -> dict:
@@ -460,9 +460,8 @@ def _cast_record(actor: int, entry: dict, subjects: dict, counts: Counter) -> di
     effects = [_effect_record(effect, subjects, counts) for effect in cast["effects"]]
     return {
         "component_actor_net_guid": actor, "player_uuid": cast["player"],
-        "slot": cast["slot"], "round": cast["round"], "round_phase": cast["round_phase"],
-        "cast_time": cast["cast_time"], "cast_x": where[0] if where else None,
-        "cast_y": where[1] if where else None, "cast_z": where[2] if where else None,
+        **{key: cast[key] for key in ("slot", "round", "round_phase", "cast_time")},
+        **{f"cast_{axis}": where[i] if where else None for i, axis in enumerate("xyz")},
         "destroyed_count": cast["destroyed_count"], "effects": effects,
         "effect_locations": [None if v is None else {"x": v[0], "y": v[1], "z": v[2]}
                              for v in cast["locations"]],

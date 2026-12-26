@@ -44,16 +44,11 @@ FINAL_PROVENANCE = "manifest.players.character_net_guid (SpawnedCharacter)"
 EARLIER_PROVENANCE = "fields.SpawnedCharacter history (earlier pawn of a manifest player)"
 
 COUNT_KEYS = (
-    "spawned_character_rows",
-    "spawned_character_rows_other_groups",
-    "spawned_character_rows_nested",
-    "untyped_spawned_character_rows",
-    "player_body_pawns",
-    "non_final_spawned_character_pawns",
-    "pawns_claimed_by_multiple_player_states",
-    "conflicting_subject_pawns",
-    "spawned_character_player_states_not_in_manifest",
-    "manifest_history_disagreements",
+    "spawned_character_rows", "spawned_character_rows_other_groups",
+    "spawned_character_rows_nested", "untyped_spawned_character_rows",
+    "player_body_pawns", "non_final_spawned_character_pawns",
+    "pawns_claimed_by_multiple_player_states", "conflicting_subject_pawns",
+    "spawned_character_player_states_not_in_manifest", "manifest_history_disagreements",
     "manifest_characters_without_history",
 )
 

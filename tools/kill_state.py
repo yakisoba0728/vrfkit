@@ -21,22 +21,11 @@ _EXPECTED_HANDLES = {DECL[h][0]: h for h in (*MEMBERS, 6)}
 _REFERENCE_RESOLUTION = {DECL[h][0]: MEMBERS[h] + "_resolution" for h in (3, 4, 9)}
 _MEMBER_FIELDS = frozenset(_RAW_TO_MEMBER.values()) | frozenset(_REFERENCE_RESOLUTION.values())
 _COUNT_KEYS = (
-    "input_observations",
-    "entities",
-    "main_complete",
-    "main_partial",
-    "main_revisions",
-    "main_revisions_changed",
-    "main_revisions_unchanged",
-    "checkpoint_observations",
-    "checkpoint_matches",
-    "checkpoint_unresolved",
+    "input_observations", "entities", "main_complete", "main_partial",
+    "main_revisions", "main_revisions_changed", "main_revisions_unchanged",
+    "checkpoint_observations", "checkpoint_matches", "checkpoint_unresolved",
 )
-_UNRESOLVED_REASONS = (
-    "incomplete_checkpoint",
-    "no_main_entity",
-    "state_signature_unmatched",
-)
+_UNRESOLVED_REASONS = ("incomplete_checkpoint", "no_main_entity", "state_signature_unmatched")
 
 
 class KillStateError(ValueError):

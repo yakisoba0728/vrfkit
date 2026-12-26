@@ -311,27 +311,19 @@ def extract(export, *, hashes=None):
         input_before = {f"{t}.parquet": hashes[0][f"{t}.parquet"] for t in INPUT_TABLES}
         manifest_before = hashes[1]
     manifest, declared = declarations(export)
-    tables = {}
-    counts = {}
+    tables, counts = {}, {}
     for table in ("fields", "checkpoint_fields"):
-        tables[table], counts[table] = extract_table(
-            export, table, declared, scoped_refs(export, table)
-        )
+        tables[table], counts[table] = extract_table(export, table, declared, scoped_refs(export, table))
     if hashes is None and (input_before, manifest_before) != input_hashes(export, sha):
         raise InputError("source export changed while it was being read")
     sources = {p.name: sha(p) for p in SOURCES}
     return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "vrfkit_killdata_observation_export",
+        "schema_version": SCHEMA_VERSION, "kind": "vrfkit_killdata_observation_export",
         "provenance": {
-            "export_id": export.name,
-            "replay_build": manifest["replay_build"],
-            "manifest_sha256": manifest_before,
-            "input_sha256": input_before,
-            "source_sha256": sources,
-            "extractor_sha256": sources[Path(__file__).name],
-            "wire_bits_sha256": sources["wire_bits.py"],
-        },
+            "export_id": export.name, "replay_build": manifest["replay_build"],
+            "manifest_sha256": manifest_before, "input_sha256": input_before,
+            "source_sha256": sources, "extractor_sha256": sources[Path(__file__).name],
+            "wire_bits_sha256": sources["wire_bits.py"]},
         "counts": counts,
         "observations": tables["fields"] + tables["checkpoint_fields"],
     }
@@ -343,8 +335,7 @@ def summarize(document, out):
 
 
 def main(argv=None):
-    return run_json_cli(__doc__, extract, summarize,
-        argv, sources=SOURCES, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    return run_json_cli(__doc__, extract, summarize, argv, sources=SOURCES, separators=(",", ":"))
 
 
 if __name__ == "__main__":
