@@ -8,18 +8,6 @@ pub enum NetError {
     #[error("bit read error: {0}")]
     Bit(#[from] BitError),
 
-    #[error("malformed packet: last byte is zero (no sentinel)")]
-    MalformedPacket,
-
-    #[error("partial bunch sequence error on channel {channel}: {kind}")]
-    PartialSequence {
-        channel: u32,
-        kind: PartialSequenceKind,
-    },
-
-    #[error("content block payload overrun: declared {declared} bits, only {available} remain")]
-    PayloadOverrun { declared: u64, available: u64 },
-
     #[error("net GUID recursion depth exceeded {depth}")]
     GuidRecursionLimit { depth: u32 },
 

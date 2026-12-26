@@ -1,7 +1,7 @@
 //! Primitives shared by every build's payload transform, identical across
 //! every registered build, release-11.06 through release-13.11 and
-//! release-china-13.11: the PRNG, its seed mixing, the bit
-//! permutations the steps use and little-endian word IO.
+//! release-china-13.11: the PRNG, its seed mixing and the bit
+//! permutations the steps use.
 
 /// Multiplier used by both PRNG seeds.
 pub const MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
@@ -125,56 +125,6 @@ pub fn substitute_bytes_u32(v: u32, table: &[u8; 256]) -> u32 {
         i += 1;
     }
     out
-}
-
-/// Read a little-endian `u64` at `offset`.
-///
-/// # Panics
-///
-/// Panics unless `buf` contains eight bytes starting at `offset`.
-#[inline]
-#[must_use]
-pub fn read_u64(buf: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(
-        buf[offset..offset + 8]
-            .try_into()
-            .expect("8 bytes in range"),
-    )
-}
-
-/// Read a little-endian `u32` at `offset`.
-///
-/// # Panics
-///
-/// Panics unless `buf` contains four bytes starting at `offset`.
-#[inline]
-#[must_use]
-pub fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        buf[offset..offset + 4]
-            .try_into()
-            .expect("4 bytes in range"),
-    )
-}
-
-/// Write a little-endian `u64` at `offset`.
-///
-/// # Panics
-///
-/// Panics unless `buf` contains eight bytes starting at `offset`.
-#[inline]
-pub fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
-    buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-/// Write a little-endian `u32` at `offset`.
-///
-/// # Panics
-///
-/// Panics unless `buf` contains four bytes starting at `offset`.
-#[inline]
-pub fn write_u32(buf: &mut [u8], offset: usize, value: u32) {
-    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 #[cfg(test)]

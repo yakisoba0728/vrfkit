@@ -39,11 +39,14 @@ pub struct PacketReadResult {
 /// global counter diverges when channels interleave reliable bunches); it
 /// reaches the pipeline's reassembly accumulator as `ch_sequence`.
 ///
-/// The partial tracker is advisory: the pipeline strips its outputs
-/// (`has_partial_error`, `partial_error_kind`, `is_partial_completed`,
-/// [`PacketReadResult::partial_error_count`]) and its accumulator is the one
-/// partial authority. It stays because `read_packet` is public; without it
-/// that count would be a permanent 0.
+/// The sequence is counted locally, so a reliable fragment lost in a malformed
+/// packet's tail leaves no gap. Both reassembly trackers therefore refuse to
+/// continue an assembly that was pending across a malformed packet.
+///
+/// The partial tracker is advisory: the pipeline reads with
+/// `read_packet_untracked`, which never runs it, and its accumulator is the one
+/// partial authority. The tracker stays because `read_packet` is public;
+/// without it [`PacketReadResult::partial_error_count`] would be a permanent 0.
 pub struct RawPacketReader {
     partial_bunches: FxHashMap<u32, PartialSequence>,
     in_reliable_sequence: ChannelMap<i32>,
@@ -76,15 +79,20 @@ impl RawPacketReader {
     where
         F: FnMut(&mut RawBunchHeader, BitReader<'_>),
     {
-        self.read_packet_impl::<true, F>(packet_data, packet_id, callback)
+        let result = self.read_packet_impl::<true, F>(packet_data, packet_id, callback);
+        if result.is_malformed {
+            for sequence in self.partial_bunches.values_mut() {
+                sequence.interrupt();
+            }
+        }
+        result
     }
 
-    /// [`Self::read_packet`] without the advisory partial tracker: the
-    /// pipeline's accumulator is the one reassembly authority and discards the
-    /// tracker's verdicts (`has_partial_error`, `is_partial_completed`,
-    /// `partial_error_count`), so [`crate::ReplicationReader`] does not pay for
-    /// them. Everything else, the reliable sequence and the channel limits
-    /// included, is the same.
+    /// [`Self::read_packet`] without the advisory partial tracker, so
+    /// `has_partial_error`, `partial_error_kind`, `is_partial_completed` and
+    /// `partial_error_count` stay unset: the pipeline's accumulator is the one
+    /// reassembly authority. Everything else, the reliable sequence and the
+    /// channel limits included, is the same.
     pub(crate) fn read_packet_untracked<F>(
         &mut self,
         packet_data: &[u8],
@@ -417,9 +425,20 @@ mod tests {
     use super::*;
     use crate::bunch::RawBunchHeader;
     use crate::test_bits::{
-        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, write_bunch,
+        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, packet_of,
         write_bunch_header,
     };
+
+    /// Read `packet`, keeping every parsed header.
+    fn read_headers(
+        reader: &mut RawPacketReader,
+        packet: &[u8],
+        packet_id: i32,
+    ) -> (PacketReadResult, Vec<RawBunchHeader>) {
+        let mut headers = Vec::new();
+        let result = reader.read_packet(packet, packet_id, |h, _| headers.push(h.clone()));
+        (result, headers)
+    }
 
     #[test]
     fn packet_bit_size_keeps_wide_lengths_and_exact_sentinel_positions() {
@@ -480,11 +499,7 @@ mod tests {
     fn single_bunch_parses_header_fields() {
         let packet = build_bunch_packet(&unreliable(7), &[]);
 
-        let mut reader = RawPacketReader::new();
-        let mut captured: Option<RawBunchHeader> = None;
-        reader.read_packet(&packet, 2, |h, _| captured = Some(h.clone()));
-
-        let h = captured.unwrap();
+        let h = &read_headers(&mut RawPacketReader::new(), &packet, 2).1[0];
         assert_eq!(h.packet_id, 2);
         assert_eq!(h.ch_index, 7);
         assert!(!h.b_open);
@@ -503,11 +518,7 @@ mod tests {
         };
         let packet = build_bunch_packet(&close, &[]);
 
-        let mut reader = RawPacketReader::new();
-        let mut captured: Option<RawBunchHeader> = None;
-        reader.read_packet(&packet, 1, |h, _| captured = Some(h.clone()));
-
-        let h = captured.unwrap();
+        let h = &read_headers(&mut RawPacketReader::new(), &packet, 1).1[0];
         assert!(!h.b_open);
         assert!(h.b_close);
         assert!(h.b_dormant);
@@ -525,9 +536,7 @@ mod tests {
                 ..unreliable(3)
             };
             let packet = build_bunch_packet(&close, &[]);
-            let mut captured = None;
-            RawPacketReader::new().read_packet(&packet, 1, |h, _| captured = Some(h.clone()));
-            let h = captured.unwrap();
+            let h = &read_headers(&mut RawPacketReader::new(), &packet, 1).1[0];
             assert!(h.b_close, "{raw}");
             assert_eq!(u32::from(h.raw_close_reason), raw);
             assert_eq!(h.b_dormant, raw == 1, "{raw}");
@@ -544,9 +553,7 @@ mod tests {
             ..unreliable(3)
         };
         let packet = build_bunch_packet(&open, &[]);
-        let mut captured = None;
-        RawPacketReader::new().read_packet(&packet, 1, |h, _| captured = Some(h.clone()));
-        let h = captured.unwrap();
+        let h = &read_headers(&mut RawPacketReader::new(), &packet, 1).1[0];
         assert!(!h.b_close);
         assert_eq!(h.raw_close_reason, 0);
     }
@@ -613,10 +620,7 @@ mod tests {
     #[test]
     fn multiple_bunches_parsed() {
         // A 17-bit first payload: the next header starts off a byte boundary.
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &unreliable(0), &[false; 17]);
-        write_bunch(&mut bits, &unreliable(1), &[]);
-        let packet = build_packet(&bits);
+        let packet = packet_of(&[(unreliable(0), &[false; 17]), (unreliable(1), &[])]);
 
         let mut reader = RawPacketReader::new();
         let mut indices = Vec::new();
@@ -657,14 +661,13 @@ mod tests {
 
     #[test]
     fn partial_initial_then_final_completes() {
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
-        write_bunch(&mut bits, &fragment(2, false, true), &[false; 4]);
-        let packet = build_packet(&bits);
+        let packet = packet_of(&[
+            (fragment(2, true, false), &[false; 8]),
+            (fragment(2, false, true), &[false; 4]),
+        ]);
 
         let mut reader = RawPacketReader::new();
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&packet, 0, |h, _| headers.push(h.clone()));
+        let (result, headers) = read_headers(&mut reader, &packet, 0);
 
         assert_eq!(headers.len(), 2);
         assert_eq!(result.partial_error_count, 0);
@@ -683,15 +686,11 @@ mod tests {
     /// tracker state, so the next one on the channel is not an overlap.
     #[test]
     fn an_initial_final_partial_leaves_no_tracker_state() {
-        let mut bits = Vec::new();
-        for _ in 0..2 {
-            write_bunch(&mut bits, &fragment(2, true, true), &[false; 8]);
-        }
-        let packet = build_packet(&bits);
+        let whole = || (fragment(2, true, true), &[false; 8][..]);
+        let packet = packet_of(&[whole(), whole()]);
 
         let mut reader = RawPacketReader::new();
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&packet, 0, |h, _| headers.push(h.clone()));
+        let (result, headers) = read_headers(&mut reader, &packet, 0);
 
         assert_eq!(headers.len(), 2);
         assert_eq!(result.partial_error_count, 0);
@@ -706,14 +705,13 @@ mod tests {
     #[test]
     fn an_initial_over_one_in_flight_is_an_overlapping_initial() {
         for last in [false, true] {
-            let mut bits = Vec::new();
-            write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
-            write_bunch(&mut bits, &fragment(2, true, last), &[false; 8]);
-            let packet = build_packet(&bits);
+            let packet = packet_of(&[
+                (fragment(2, true, false), &[false; 8]),
+                (fragment(2, true, last), &[false; 8]),
+            ]);
 
             let mut reader = RawPacketReader::new();
-            let mut headers = Vec::new();
-            let result = reader.read_packet(&packet, 0, |h, _| headers.push(h.clone()));
+            let (result, headers) = read_headers(&mut reader, &packet, 0);
 
             assert_eq!(headers.len(), 2);
             assert_eq!(result.partial_error_count, 1, "last: {last}");
@@ -729,12 +727,26 @@ mod tests {
     }
 
     #[test]
+    fn a_continuation_across_a_malformed_packet_is_mismatched() {
+        let mut reader = RawPacketReader::new();
+        let opening = build_bunch_packet(&fragment(2, true, false), &[false; 8]);
+        let last = build_bunch_packet(&fragment(2, false, true), &[false; 8]);
+        read_headers(&mut reader, &opening, 0);
+        assert!(reader.read_packet(&[0], 1, |_, _| {}).is_malformed);
+
+        let (result, headers) = read_headers(&mut reader, &last, 2);
+        assert_eq!(result.partial_error_count, 1);
+        assert_eq!(
+            headers[0].partial_error_kind,
+            Some(PartialSequenceKind::MismatchedContinuation)
+        );
+    }
+
+    #[test]
     fn continuation_without_initial_reports_error() {
         let packet = build_bunch_packet(&fragment(5, false, true), &[]);
 
-        let mut reader = RawPacketReader::new();
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&packet, 2, |h, _| headers.push(h.clone()));
+        let (result, headers) = read_headers(&mut RawPacketReader::new(), &packet, 2);
         assert_eq!(result.partial_error_count, 1);
         assert!(headers[0].has_partial_error);
         assert_eq!(
@@ -745,18 +757,13 @@ mod tests {
 
     #[test]
     fn reliability_mismatch_reports_error() {
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &fragment(2, true, false), &[]);
         let unreliable_final = BunchSpec {
             unreliable: true,
             ..fragment(2, false, true)
         };
-        write_bunch(&mut bits, &unreliable_final, &[]);
-        let packet = build_packet(&bits);
+        let packet = packet_of(&[(fragment(2, true, false), &[]), (unreliable_final, &[])]);
 
-        let mut reader = RawPacketReader::new();
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&packet, 2, |h, _| headers.push(h.clone()));
+        let (result, headers) = read_headers(&mut RawPacketReader::new(), &packet, 2);
         assert_eq!(result.partial_error_count, 1);
         assert!(headers[1].has_partial_error);
         assert_eq!(
@@ -769,16 +776,15 @@ mod tests {
     /// unreliable partial's sequence is its packet id.
     #[test]
     fn a_continuation_at_the_largest_packet_id_does_not_overflow() {
-        let mut bits = Vec::new();
-        for (initial, last) in [(true, false), (false, true)] {
+        let half = |initial, last| {
             let spec = BunchSpec {
                 unreliable: true,
                 ..fragment(2, initial, last)
             };
-            write_bunch(&mut bits, &spec, &[false; 8]);
-        }
-        let mut reader = RawPacketReader::new();
-        let result = reader.read_packet(&build_packet(&bits), i32::MAX, |_, _| {});
+            (spec, &[false; 8][..])
+        };
+        let packet = packet_of(&[half(true, false), half(false, true)]);
+        let result = RawPacketReader::new().read_packet(&packet, i32::MAX, |_, _| {});
         assert_eq!((result.bunch_count, result.partial_error_count), (2, 0));
     }
 
@@ -786,12 +792,7 @@ mod tests {
     fn reliable_sequence_advances_per_channel_not_globally() {
         // Two channels interleaving reliable bunches each number their own 1
         // then 2; a global counter would hand out 1..4 and fail continuations.
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &reliable(2), &[]);
-        write_bunch(&mut bits, &reliable(5), &[]);
-        write_bunch(&mut bits, &reliable(2), &[]);
-        write_bunch(&mut bits, &reliable(5), &[]);
-        let packet = build_packet(&bits);
+        let packet = packet_of(&[2, 5, 2, 5].map(|ch| (reliable(ch), &[][..])));
 
         let mut reader = RawPacketReader::new();
         let mut seen = Vec::new();
@@ -803,12 +804,8 @@ mod tests {
     #[test]
     fn reliable_sequence_state_refuses_new_channel_keys_past_its_budget() {
         let mut reader = RawPacketReader::with_max_channels(1);
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &reliable(2), &[]);
-        write_bunch(&mut bits, &reliable(5), &[]);
-        let packet = build_packet(&bits);
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&packet, 0, |header, _| headers.push(header.clone()));
+        let packet = packet_of(&[(reliable(2), &[]), (reliable(5), &[])]);
+        let (result, headers) = read_headers(&mut reader, &packet, 0);
 
         assert_eq!(reader.in_reliable_sequence.len(), 1);
         assert_eq!(result.channel_limit_count, 1);
@@ -820,10 +817,8 @@ mod tests {
     fn reliable_sequence_overflow_fails_closed_without_panicking() {
         let mut reader = RawPacketReader::new();
         reader.in_reliable_sequence.insert(2, i32::MAX);
-        let mut headers = Vec::new();
-        let result = reader.read_packet(&build_bunch_packet(&reliable(2), &[]), 0, |header, _| {
-            headers.push(header.clone())
-        });
+        let packet = build_bunch_packet(&reliable(2), &[]);
+        let (result, headers) = read_headers(&mut reader, &packet, 0);
 
         assert_eq!(result.channel_limit_count, 1);
         assert!(headers[0].has_channel_limit_error);
@@ -866,22 +861,17 @@ mod tests {
             ..fragment(2, initial, last)
         };
 
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &unreliable_fragment(true, false), &[false; 8]);
-        write_bunch(&mut bits, &reliable(2), &[]);
-        write_bunch(&mut bits, &dormant_close, &[]);
+        let packet = packet_of(&[
+            (unreliable_fragment(true, false), &[false; 8]),
+            (reliable(2), &[]),
+            (dormant_close, &[]),
+        ]);
         let mut reader = RawPacketReader::new();
         let mut seen = Vec::new();
-        let first = reader.read_packet(&build_packet(&bits), 0, |header, _| {
-            seen.push(header.ch_sequence)
-        });
+        let first = reader.read_packet(&packet, 0, |header, _| seen.push(header.ch_sequence));
 
-        let mut headers = Vec::new();
-        let second = reader.read_packet(
-            &build_bunch_packet(&unreliable_fragment(false, true), &[false; 8]),
-            1,
-            |header, _| headers.push(header.clone()),
-        );
+        let packet = build_bunch_packet(&unreliable_fragment(false, true), &[false; 8]);
+        let (second, headers) = read_headers(&mut reader, &packet, 1);
         reader.read_packet(&build_bunch_packet(&reliable(2), &[]), 2, |header, _| {
             seen.push(header.ch_sequence)
         });
@@ -963,13 +953,13 @@ mod tests {
     /// The pipeline's reader skips the advisory tracker and nothing else.
     #[test]
     fn the_untracked_read_matches_the_tracked_one_but_for_the_partial_verdicts() {
-        let mut bits = Vec::new();
-        write_bunch(&mut bits, &reliable(2), &[false; 3]);
-        write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
-        write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
-        write_bunch(&mut bits, &reliable(5), &[]);
-        write_bunch(&mut bits, &fragment(2, false, true), &[false; 4]);
-        let packet = build_packet(&bits);
+        let packet = packet_of(&[
+            (reliable(2), &[false; 3]),
+            (fragment(2, true, false), &[false; 8]),
+            (fragment(2, true, false), &[false; 8]),
+            (reliable(5), &[]),
+            (fragment(2, false, true), &[false; 4]),
+        ]);
         let record = |h: &RawBunchHeader| {
             (
                 h.ch_index,

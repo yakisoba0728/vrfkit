@@ -169,6 +169,38 @@ fn alias_and_index_changes_merge_without_double_charging_slots() {
     assert_eq!(cache.get_group_by_index(2).unwrap().len(), 4);
 }
 
+/// A new spelling and a replaced group rebuild every lookup, milliseconds of
+/// work for a command of a few bytes, so a stream gets only so many.
+#[test]
+fn declarations_that_rebuild_every_lookup_are_budgeted() {
+    for paths in [["A", "Default__A"], ["B", "C"]] {
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group(paths[1].into(), 1, 2).unwrap();
+        for step in 0..256 {
+            cache
+                .declare_export_group(paths[step % 2].into(), 1, 2)
+                .unwrap();
+        }
+        let generation = cache.schema_generation();
+        assert_eq!(
+            cache.declare_export_group(paths[0].into(), 1, 2),
+            Err(SchemaError::ResourceLimit {
+                resource: "group lookup rebuilds",
+                requested: 257,
+                limit: 256,
+            })
+        );
+        assert_eq!(cache.get_group_by_index(1).unwrap().path, paths[1]);
+        assert_eq!(cache.schema_generation(), generation);
+        // What rebuilds nothing is still accepted, and `clear` starts over.
+        cache.declare_export_group(paths[1].into(), 1, 3).unwrap();
+        cache.declare_export_group("New".into(), 2, 1).unwrap();
+        cache.clear();
+        cache.declare_export_group(paths[1].into(), 1, 2).unwrap();
+        cache.declare_export_group(paths[0].into(), 1, 2).unwrap();
+    }
+}
+
 #[test]
 fn crossed_identity_errors_still_precede_resource_refusals() {
     let mut cache = cache(2, 2);
@@ -212,37 +244,15 @@ fn owned_group_merge_overwrites_only_populated_slots() {
     assert!(incoming.set_field(field(0, "New")));
     assert!(incoming.set_field(field(4, "Grown")));
 
-    let mut expected = cache.groups()[0].clone();
-    expected.merge_from(&incoming);
-    assert_eq!(expected.get_field(0), Some(&field(0, "New")));
-    assert_eq!(expected.get_field(1), Some(&field(1, "Kept")));
-    assert_eq!(expected.get_field(4), Some(&field(4, "Grown")));
     let generation = cache.schema_generation();
     assert_eq!(cache.add_export_group(incoming), Ok(0));
     let actual = cache.get_group_by_index(1).unwrap();
-    assert_eq!(actual.fields, expected.fields);
+    assert_eq!(actual.get_field(0), Some(&field(0, "New")));
+    assert_eq!(actual.get_field(1), Some(&field(1, "Kept")));
+    assert_eq!(actual.get_field(4), Some(&field(4, "Grown")));
+    assert_eq!(actual.populated_fields().count(), 3);
     assert_eq!(cache.field_slot_count(), 5);
     assert_eq!(cache.schema_generation(), generation + 1);
-}
-
-#[test]
-fn public_mutable_fields_do_not_leave_stale_budget_accounting() {
-    let mut cache = cache(2, 7);
-    cache.declare_export_group("A".into(), 1, 2).unwrap();
-    cache
-        .get_group_by_index_mut(1)
-        .unwrap()
-        .fields
-        .resize(5, None);
-    assert_eq!(cache.field_slot_count(), 5);
-    assert_eq!(
-        cache.declare_export_group("B".into(), 2, 3),
-        Err(slot_limit(8, 7))
-    );
-    cache.get_group_by_index_mut(1).unwrap().fields.truncate(2);
-    assert_eq!(cache.field_slot_count(), 2);
-    cache.declare_export_group("B".into(), 2, 3).unwrap();
-    assert_eq!(cache.field_slot_count(), 5);
 }
 
 #[test]
@@ -250,7 +260,6 @@ fn clear_resets_usage_and_preserves_configured_limits() {
     let mut cache = cache(1, 4);
     let limits = cache.limits();
     cache.declare_export_group("A".into(), 1, 4).unwrap();
-    cache.get_group_by_index_mut(1).unwrap().fields.truncate(1);
     cache.clear();
     assert_eq!(cache.group_count(), 0);
     assert_eq!(cache.field_slot_count(), 0);

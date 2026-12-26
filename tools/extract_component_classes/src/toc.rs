@@ -79,8 +79,73 @@ impl Toc {
     }
 }
 
+/// The header fields the tables after it are read by.
+struct Header {
+    entry_count: usize,
+    block_count: usize,
+    method_count: usize,
+    method_length: u32,
+    block_size: u32,
+    directory_index_size: usize,
+    container_id: u64,
+    flags: u8,
+    perfect_hash_seed_count: usize,
+    chunks_without_perfect_hash: usize,
+}
+
 pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
     let mut c = Cursor::new(bytes, "utoc");
+    let header = read_header(&mut c)?;
+    let n = header.entry_count;
+    let (chunk_ids, chunks) = read_chunk_table(&mut c, n)?;
+    c.skip(header.perfect_hash_seed_count.saturating_mul(4))?;
+    c.skip(header.chunks_without_perfect_hash.saturating_mul(4))?;
+    let blocks = read_blocks(&mut c, header.block_count)?;
+    let methods = read_methods(&mut c, header.method_count, header.method_length)?;
+
+    if header.flags & FLAG_SIGNED != 0 {
+        let hash_size = c.i32()?;
+        if hash_size < 0 {
+            return fail(format!("utoc: negative signature size {hash_size}"));
+        }
+        // TOC signature, block signature, then one SHA-1 per block.
+        c.skip((hash_size as usize).saturating_mul(2))?;
+        c.skip(blocks.len().saturating_mul(20))?;
+    }
+
+    // An index present but not flagged still occupies its bytes.
+    let index = c.take(header.directory_index_size)?;
+    let directory_index = if header.flags & FLAG_INDEXED != 0 {
+        index.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let meta = n.saturating_mul(META_SIZE);
+    if c.remaining() != meta {
+        return fail(format!(
+            "utoc: {} bytes after the directory index, expected {} ({} chunks x {META_SIZE}-byte meta); the layout does not match",
+            c.remaining(),
+            meta,
+            n
+        ));
+    }
+
+    let toc = Toc {
+        container_id: header.container_id,
+        block_size: header.block_size,
+        chunk_ids,
+        chunks,
+        blocks,
+        methods,
+        directory_index,
+    };
+    check_references(&toc)?;
+    Ok(toc)
+}
+
+/// Read all 144 bytes, then refuse whatever this tool does not read.
+fn read_header(c: &mut Cursor<'_>) -> Result<Header> {
     let magic = c.take(16)?;
     if magic != TOC_MAGIC {
         return fail("utoc: bad magic");
@@ -138,8 +203,22 @@ pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
             "utoc: compression block size {compression_block_size} exceeds the {MAX_COMPRESSION_BLOCK_SIZE}-byte limit of a 24-bit block size"
         ));
     }
+    Ok(Header {
+        entry_count: entry_count as usize,
+        block_count: compressed_block_count as usize,
+        method_count: compression_method_count as usize,
+        method_length: compression_method_length,
+        block_size: compression_block_size,
+        directory_index_size: directory_index_size as usize,
+        container_id,
+        flags: container_flags,
+        perfect_hash_seed_count: perfect_hash_seed_count as usize,
+        chunks_without_perfect_hash: chunks_without_perfect_hash as usize,
+    })
+}
 
-    let n = entry_count as usize;
+/// All `n` chunk ids, then all `n` offsets and lengths.
+fn read_chunk_table(c: &mut Cursor<'_>, n: usize) -> Result<(Vec<ChunkId>, Vec<OffsetLength>)> {
     let mut chunk_ids = Vec::with_capacity(n.min(c.remaining() / 12));
     for _ in 0..n {
         let id = c.u64()?;
@@ -154,12 +233,12 @@ pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
         let length = c.be_uint(5)?;
         chunks.push(OffsetLength { offset, length });
     }
-    c.skip((perfect_hash_seed_count as usize).saturating_mul(4))?;
-    c.skip((chunks_without_perfect_hash as usize).saturating_mul(4))?;
+    Ok((chunk_ids, chunks))
+}
 
-    let nb = compressed_block_count as usize;
-    let mut blocks = Vec::with_capacity(nb.min(c.remaining() / 12));
-    for _ in 0..nb {
+fn read_blocks(c: &mut Cursor<'_>, n: usize) -> Result<Vec<CompressedBlock>> {
+    let mut blocks = Vec::with_capacity(n.min(c.remaining() / 12));
+    for _ in 0..n {
         let offset = c.le_uint(5)?;
         let compressed_size = c.le_uint(3)? as u32;
         let uncompressed_size = c.le_uint(3)? as u32;
@@ -171,70 +250,39 @@ pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
             method,
         });
     }
+    Ok(blocks)
+}
 
-    if compression_method_count != 0 && compression_method_length != 32 {
+/// `count` method names in NUL-padded 32-byte slots.
+fn read_methods(c: &mut Cursor<'_>, count: usize, width: u32) -> Result<Vec<String>> {
+    if count != 0 && width != 32 {
         return fail(format!(
-            "utoc: method name width {compression_method_length}, expected 32 for a nonempty table"
+            "utoc: method name width {width}, expected 32 for a nonempty table"
         ));
     }
-    let method_count = usize::try_from(compression_method_count)
-        .map_err(|_| crate::reader::Error("utoc: method count exceeds address space".to_owned()))?;
     // Division bounds both allocation and multiplication by physical input.
-    if method_count > c.remaining() / 32 {
+    if count > c.remaining() / 32 {
         return fail(format!(
-            "utoc: {method_count} method names need 32 bytes each, only {} bytes left",
+            "utoc: {count} method names need 32 bytes each, only {} bytes left",
             c.remaining()
         ));
     }
-    let method_bytes = c.take(method_count * 32)?;
-    let mut methods = Vec::with_capacity(method_count);
-    for raw in method_bytes.chunks_exact(32) {
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        methods.push(String::from_utf8_lossy(&raw[..end]).into_owned());
-    }
+    let names = c.take(count * 32)?.chunks_exact(32);
+    Ok(names
+        .map(|raw| {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        })
+        .collect())
+}
 
-    if container_flags & FLAG_SIGNED != 0 {
-        let hash_size = c.i32()?;
-        if hash_size < 0 {
-            return fail(format!("utoc: negative signature size {hash_size}"));
-        }
-        // TOC signature, block signature, then one SHA-1 per block.
-        c.skip((hash_size as usize).saturating_mul(2))?;
-        c.skip(nb.saturating_mul(20))?;
-    }
-
-    let mut directory_index = Vec::new();
-    if container_flags & FLAG_INDEXED != 0 && directory_index_size > 0 {
-        directory_index = c.take(directory_index_size as usize)?.to_vec();
-    } else if directory_index_size > 0 {
-        // Present but not flagged: still occupies its bytes.
-        c.skip(directory_index_size as usize)?;
-    }
-
-    let meta = n.saturating_mul(META_SIZE);
-    if c.remaining() != meta {
-        return fail(format!(
-            "utoc: {} bytes after the directory index, expected {} ({} chunks x {META_SIZE}-byte meta); the layout does not match",
-            c.remaining(),
-            meta,
-            n
-        ));
-    }
-
-    let toc = Toc {
-        container_id,
-        block_size: compression_block_size,
-        chunk_ids,
-        chunks,
-        blocks,
-        methods,
-        directory_index,
-    };
+/// Every block names a declared method and every chunk ends in a declared block.
+fn check_references(toc: &Toc) -> Result<()> {
     for (i, b) in toc.blocks.iter().enumerate() {
         toc.method_name(b.method)
             .map_err(|e| crate::reader::Error(format!("utoc: block {i}: {e}")))?;
     }
-    let cbs = u64::from(compression_block_size);
+    let cbs = u64::from(toc.block_size);
     for (i, ch) in toc.chunks.iter().enumerate() {
         if ch.length == 0 {
             continue;
@@ -247,7 +295,7 @@ pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
             ));
         }
     }
-    Ok(toc)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -512,22 +560,27 @@ pub(crate) mod tests {
         assert!(parse_toc(&build_toc(&spec)).is_err());
     }
 
-    #[test]
-    fn nonempty_zero_width_method_tables_are_rejected() {
-        // Given the recorded 148-byte unsigned empty TOC.
-        let spec = TocSpec {
+    /// An unsigned TOC with no chunk and an empty method table.
+    fn no_methods() -> Vec<u8> {
+        build_toc(&TocSpec {
             flags: 0,
             methods: vec![],
             ..TocSpec::default()
-        };
-        let mut bytes = build_toc(&spec);
+        })
+    }
+
+    #[test]
+    fn nonempty_zero_width_method_tables_are_rejected() {
+        // Given the recorded 148-byte unsigned empty TOC.
+        let mut bytes = no_methods();
         assert_eq!(bytes.len(), 148);
         bytes[36..40].copy_from_slice(&4096u32.to_le_bytes());
         bytes[40..44].copy_from_slice(&0u32.to_le_bytes());
         // When parsing the nonempty table that consumes no input.
         let result = parse_toc(&bytes);
         // Then a bounded input cannot manufacture 4096 empty method names.
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("method name width"), "{error}");
     }
 
     #[test]
@@ -543,18 +596,14 @@ pub(crate) mod tests {
         // When parsing this unsupported layout.
         let result = parse_toc(&bytes);
         // Then it is rejected rather than inferred from the available bytes.
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("method name width"), "{error}");
     }
 
     #[test]
     fn method_counts_exceeding_available_bytes_are_rejected() {
         // Given a supported width with no physical method-name bytes.
-        let spec = TocSpec {
-            flags: 0,
-            methods: vec![],
-            ..TocSpec::default()
-        };
-        let mut bytes = build_toc(&spec);
+        let mut bytes = no_methods();
         bytes[36..40].copy_from_slice(&4096u32.to_le_bytes());
         // When parsing a count that exceeds the input-bound table capacity.
         let result = parse_toc(&bytes);
@@ -566,12 +615,7 @@ pub(crate) mod tests {
     fn empty_method_tables_accept_zero_or_supported_width() {
         // Given empty tables with no names to decode.
         for width in [0u32, 32] {
-            let spec = TocSpec {
-                flags: 0,
-                methods: vec![],
-                ..TocSpec::default()
-            };
-            let mut bytes = build_toc(&spec);
+            let mut bytes = no_methods();
             bytes[40..44].copy_from_slice(&width.to_le_bytes());
             // When parsing either empty representation.
             let toc = parse_toc(&bytes).unwrap();

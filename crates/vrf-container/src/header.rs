@@ -36,7 +36,10 @@
 use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
-use crate::io::{read_f32, read_fstring, read_guid, read_i32, read_u16, read_u32};
+use crate::io::{
+    bit_io, read_bytes, read_count, read_custom_version, read_f32, read_fstring, read_guid,
+    read_u16, read_u32,
+};
 use crate::limits::{
     CUSTOM_VERSION_ENTRY_BYTES, EXPECTED_ENGINE_NET_PROTO_VERSION, EXPECTED_NETWORK_VERSION,
     MAX_CUSTOM_VERSION_COUNT, MAX_GAME_SPECIFIC_DATA, MAX_LEVEL_NAMES_AND_TIMES, NETWORK_MAGIC,
@@ -128,28 +131,7 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
         });
     }
 
-    let custom_version_count = read_i32(&mut reader, "custom version count")?;
-    if !(0..=MAX_CUSTOM_VERSION_COUNT).contains(&custom_version_count) {
-        return Err(ContainerError::CountOverflow {
-            field: "header custom version count",
-            count: custom_version_count,
-            max: MAX_CUSTOM_VERSION_COUNT,
-        });
-    }
-    // The count was range-checked above and each entry is a fixed
-    // `CUSTOM_VERSION_ENTRY_BYTES`, so a short payload is refused before any
-    // entry is read, as skipping the table was.
-    let skip_bits =
-        u64::from(custom_version_count as u32) * u64::from(CUSTOM_VERSION_ENTRY_BYTES) * 8;
-    let mut table = reader
-        .sub_reader(skip_bits)
-        .map_err(|e| ContainerError::BitIo(e.to_string()))?;
-    let mut custom_versions = Vec::with_capacity(custom_version_count as usize);
-    for _ in 0..custom_version_count {
-        let guid = read_guid(&mut table)?;
-        let version = read_i32(&mut table, "custom version")?;
-        custom_versions.push((guid, version));
-    }
+    let custom_versions = read_custom_versions(&mut reader)?;
 
     let network_checksum = read_u32(&mut reader, "network checksum")?;
 
@@ -182,81 +164,21 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
         branch,
     };
 
-    // 11.06-12.05 put UE4Version (522) right after Branch; the length-prefixed
-    // extension starts at 12.06. A malformed modern header is not retried as
-    // legacy, which would read its length as a package version; a legacy build
-    // missing here fails on the modern path (BitIo EOF or CountOverflow).
-    let legacy_header = matches!(
-        replay_version.branch.as_str(),
-        "++Ares-Core+release-11.06"
-            | "++Ares-Core+release-11.07"
-            | "++Ares-Core+release-11.08"
-            | "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03"
-            | "++Ares-Core+release-12.04"
-            | "++Ares-Core+release-12.05"
-    );
-    let mut valorant_header_extension_raw = None;
-    let mut valorant_header_extension = None;
-    if !legacy_header {
-        let valorant_skip_count = read_u32(&mut reader, "valorant skip byte count")?;
-        let mut extension = reader
-            .sub_reader(u64::from(valorant_skip_count) * 8)
-            .map_err(|e| ContainerError::BitIo(e.to_string()))?;
-        let mut bytes = Vec::with_capacity(valorant_skip_count.min(4096) as usize);
-        while !extension.at_end() {
-            bytes.push(
-                extension
-                    .read_u8()
-                    .map_err(|e| ContainerError::BitIo(e.to_string()))?,
-            );
-        }
-        valorant_header_extension = extension_text(&bytes).map(str::to_owned);
-        valorant_header_extension_raw = Some(bytes);
-    }
+    let valorant_header_extension_raw = read_extension(&mut reader, &replay_version.branch)?;
+    let valorant_header_extension = valorant_header_extension_raw
+        .as_deref()
+        .and_then(extension_text)
+        .map(str::to_owned);
 
     let ue4_version = read_u32(&mut reader, "UE4 version")?;
     let ue5_version = read_u32(&mut reader, "UE5 version")?;
     let package_version_license = read_u32(&mut reader, "package version license")?;
 
-    let level_count = read_i32(&mut reader, "level names count")?;
-    if !(0..=MAX_LEVEL_NAMES_AND_TIMES).contains(&level_count) {
-        return Err(ContainerError::CountOverflow {
-            field: "level names and times",
-            count: level_count,
-            max: MAX_LEVEL_NAMES_AND_TIMES,
-        });
-    }
-    let mut level_names_and_times = Vec::with_capacity(level_count as usize);
-    for _ in 0..level_count {
-        let name = read_fstring(&mut reader, "level name", MAX_ARCHIVE_FSTRING_BYTES)?;
-        let time = read_u32(&mut reader, "level time")?;
-        level_names_and_times.push((name, time));
-    }
+    let level_names_and_times = read_level_names(&mut reader)?;
 
     let flags = read_u32(&mut reader, "flags")?;
 
-    let gsd_count = read_i32(&mut reader, "game specific data count")?;
-    if !(0..=MAX_GAME_SPECIFIC_DATA).contains(&gsd_count) {
-        return Err(ContainerError::CountOverflow {
-            field: "game specific data",
-            count: gsd_count,
-            max: MAX_GAME_SPECIFIC_DATA,
-        });
-    }
-    let mut game_specific_data = Vec::with_capacity(gsd_count as usize);
-    for _ in 0..gsd_count {
-        game_specific_data.push(read_fstring(
-            &mut reader,
-            "game specific data entry",
-            MAX_ARCHIVE_FSTRING_BYTES,
-        )?);
-    }
+    let game_specific_data = read_game_specific_data(&mut reader)?;
 
     let min_record_hz = read_f32(&mut reader, "min record hz")?;
     let max_record_hz = read_f32(&mut reader, "max record hz")?;
@@ -264,12 +186,8 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
     let checkpoint_limit_in_ms = read_f32(&mut reader, "checkpoint limit")?;
 
     let platform = read_fstring(&mut reader, "platform", MAX_ARCHIVE_FSTRING_BYTES)?;
-    let build_config = reader
-        .read_u8()
-        .map_err(|e| ContainerError::BitIo(e.to_string()))?;
-    let build_target_type = reader
-        .read_u8()
-        .map_err(|e| ContainerError::BitIo(e.to_string()))?;
+    let build_config = reader.read_u8().map_err(bit_io)?;
+    let build_target_type = reader.read_u8().map_err(bit_io)?;
 
     // Every read above is byte-granular, so this division loses nothing.
     let trailing_bytes = (reader.bits_remaining() / 8) as usize;
@@ -299,4 +217,90 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
         build_target_type,
         trailing_bytes,
     })
+}
+
+/// The custom-version table. The count is in range and each entry is
+/// `CUSTOM_VERSION_ENTRY_BYTES`, so a short table is refused before any entry.
+fn read_custom_versions(
+    reader: &mut BitReader<'_>,
+) -> Result<Vec<([u32; 4], i32)>, ContainerError> {
+    let count = read_count(
+        reader,
+        "custom version count",
+        "header custom version count",
+        MAX_CUSTOM_VERSION_COUNT,
+    )?;
+    let bits = count as u64 * u64::from(CUSTOM_VERSION_ENTRY_BYTES) * 8;
+    let mut table = reader.sub_reader(bits).map_err(bit_io)?;
+    (0..count)
+        .map(|_| read_custom_version(&mut table))
+        .collect()
+}
+
+/// The length-prefixed extension after `branch`, `None` on a legacy build,
+/// which has no such field and consumes nothing.
+///
+/// 11.06-12.05 put UE4Version (522) right after Branch; the extension starts
+/// at 12.06. A malformed modern header is not retried as legacy, which would
+/// read its length as a package version; a legacy build missing here fails on
+/// the modern path (BitIo EOF or CountOverflow).
+fn read_extension(
+    reader: &mut BitReader<'_>,
+    branch: &str,
+) -> Result<Option<Vec<u8>>, ContainerError> {
+    if matches!(
+        branch,
+        "++Ares-Core+release-11.06"
+            | "++Ares-Core+release-11.07"
+            | "++Ares-Core+release-11.08"
+            | "++Ares-Core+release-11.09"
+            | "++Ares-Core+release-11.10"
+            | "++Ares-Core+release-11.11"
+            | "++Ares-Core+release-12.00"
+            | "++Ares-Core+release-12.01"
+            | "++Ares-Core+release-12.02"
+            | "++Ares-Core+release-12.03"
+            | "++Ares-Core+release-12.04"
+            | "++Ares-Core+release-12.05"
+    ) {
+        return Ok(None);
+    }
+    let len = read_u32(reader, "valorant skip byte count")?;
+    // Bounded by the payload before `len` sizes an allocation.
+    let mut extension = reader.sub_reader(u64::from(len) * 8).map_err(bit_io)?;
+    read_bytes(&mut extension, len as usize).map(Some)
+}
+
+fn read_level_names(reader: &mut BitReader<'_>) -> Result<Vec<(String, u32)>, ContainerError> {
+    let count = read_count(
+        reader,
+        "level names count",
+        "level names and times",
+        MAX_LEVEL_NAMES_AND_TIMES,
+    )?;
+    let mut levels = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_fstring(reader, "level name", MAX_ARCHIVE_FSTRING_BYTES)?;
+        let time = read_u32(reader, "level time")?;
+        levels.push((name, time));
+    }
+    Ok(levels)
+}
+
+fn read_game_specific_data(reader: &mut BitReader<'_>) -> Result<Vec<String>, ContainerError> {
+    let count = read_count(
+        reader,
+        "game specific data count",
+        "game specific data",
+        MAX_GAME_SPECIFIC_DATA,
+    )?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        entries.push(read_fstring(
+            reader,
+            "game specific data entry",
+            MAX_ARCHIVE_FSTRING_BYTES,
+        )?);
+    }
+    Ok(entries)
 }

@@ -119,52 +119,21 @@ impl DirectoryIndex {
         let mut dirs_seen = 0usize;
         let mut stack: Vec<(u32, String)> = vec![(0, self.mount_point.clone())];
         while let Some((d, prefix)) = stack.pop() {
+            // The range first: a table with no directory is not a cycle.
+            let dir = self.dir(d)?;
             dirs_seen += 1;
             if dirs_seen > self.dirs.len() {
                 return fail("directory index: directory links form a cycle");
             }
-            let dir = match self.dirs.get(d as usize) {
-                Some(e) => *e,
-                None => return fail(format!("directory index: directory {d} out of range")),
-            };
-            let mut f = dir.first_file;
-            while f != NONE {
-                let file = match self.files.get(f as usize) {
-                    Some(e) => *e,
-                    None => return fail(format!("directory index: file {f} out of range")),
-                };
-                if !files_seen.insert(f) {
-                    return fail(format!("directory index: file {f} visited more than once"));
-                }
-                let name = self.name(file.name)?;
-                spend(prefix.len() + name.len())?;
-                out.push((format!("{prefix}{name}"), file.user_data));
-                f = file.next_file;
-            }
+            self.push_files(
+                dir.first_file,
+                &prefix,
+                &mut files_seen,
+                &mut out,
+                &mut spend,
+            )?;
             // Children are pushed in reverse so they pop in list order.
-            let mut children = Vec::new();
-            let mut child = dir.first_child;
-            while child != NONE {
-                if children.len() >= self.dirs.len() {
-                    return fail("directory index: sibling links form a cycle");
-                }
-                let entry = match self.dirs.get(child as usize) {
-                    Some(e) => *e,
-                    None => {
-                        return fail(format!("directory index: directory {child} out of range"));
-                    }
-                };
-                let name = if entry.name == NONE {
-                    return fail(format!(
-                        "directory index: child directory {child} has no name"
-                    ));
-                } else {
-                    self.name(entry.name)?
-                };
-                spend(prefix.len() + name.len() + 1)?;
-                children.push((child, format!("{prefix}{name}/")));
-                child = entry.next_sibling;
-            }
+            let children = self.child_dirs(dir.first_child, &prefix, &mut spend)?;
             stack.extend(children.into_iter().rev());
         }
         if out.len() != self.files.len() {
@@ -175,6 +144,65 @@ impl DirectoryIndex {
             ));
         }
         Ok(out)
+    }
+
+    fn dir(&self, index: u32) -> Result<DirEntry> {
+        match self.dirs.get(index as usize) {
+            Some(e) => Ok(*e),
+            None => fail(format!("directory index: directory {index} out of range")),
+        }
+    }
+
+    /// Append the file list starting at `f`, charging each path to `spend`.
+    fn push_files(
+        &self,
+        mut f: u32,
+        prefix: &str,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<(String, u32)>,
+        spend: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        while f != NONE {
+            let file = match self.files.get(f as usize) {
+                Some(e) => *e,
+                None => return fail(format!("directory index: file {f} out of range")),
+            };
+            if !seen.insert(f) {
+                return fail(format!("directory index: file {f} visited more than once"));
+            }
+            let name = self.name(file.name)?;
+            spend(prefix.len() + name.len())?;
+            out.push((format!("{prefix}{name}"), file.user_data));
+            f = file.next_file;
+        }
+        Ok(())
+    }
+
+    /// The sibling list starting at `child` as `(index, prefix)`, in list
+    /// order, charging each kept prefix to `spend`.
+    fn child_dirs(
+        &self,
+        mut child: u32,
+        prefix: &str,
+        spend: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<Vec<(u32, String)>> {
+        let mut children = Vec::new();
+        while child != NONE {
+            if children.len() >= self.dirs.len() {
+                return fail("directory index: sibling links form a cycle");
+            }
+            let entry = self.dir(child)?;
+            if entry.name == NONE {
+                return fail(format!(
+                    "directory index: child directory {child} has no name"
+                ));
+            }
+            let name = self.name(entry.name)?;
+            spend(prefix.len() + name.len() + 1)?;
+            children.push((child, format!("{prefix}{name}/")));
+            child = entry.next_sibling;
+        }
+        Ok(children)
     }
 }
 
@@ -374,6 +402,8 @@ pub(crate) mod tests {
         let result = idx.files();
         // Then the nonempty file table cannot produce a complete empty listing.
         assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.0.contains("directory 0 out of range"), "{err}");
     }
 
     #[test]

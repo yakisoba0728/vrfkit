@@ -101,7 +101,8 @@ pub struct RpcDecodeResult {
     /// of its updates array. Also counted, as each would otherwise look like
     /// empty updates: an index past the declared count, a field longer than its
     /// window, a shooter-GUID field not 32 bits wide, a stream with no GUID,
-    /// a missing array zero index, and bits after it other than one IntPacked byte.
+    /// a missing array zero index, bits after it other than one IntPacked byte,
+    /// and bits after the RPC's own zero handle.
     pub error_count: u32,
     /// Component decodes attempted with a known character GUID. Every attempt
     /// is either complete or an error; orphaned components count in error_count.

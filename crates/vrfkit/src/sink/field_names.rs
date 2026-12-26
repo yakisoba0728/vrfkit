@@ -918,10 +918,10 @@ mod tests {
 
     #[test]
     fn an_alias_takeover_and_replacement_refresh_the_live_group() {
-        let path: Arc<str> = Arc::from("/Game/Characters/Jett/Jett.Jett_C");
-        let takeover = "/Game/_Core/Characters/Jett/Jett.Jett_C";
+        let path: Arc<str> = Arc::from("/X/T");
+        let takeover = "Default__/X/T";
         let mut memo = FieldNameMemo::default();
-        let mut cache = cache_with(&path, 1, &[(0, "Old")]);
+        let mut cache = cache_with("/X/_Core/T", 1, &[(0, "Old")]);
         assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
         for (name, position) in [(takeover, Some(1)), ("/Script/G.New", Some(0))] {
             cache
