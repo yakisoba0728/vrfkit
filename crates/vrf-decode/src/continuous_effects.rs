@@ -1,0 +1,180 @@
+//! Complete `EffectManagerComponent.MulticastStopContinuousEffect` calls.
+//!
+//! The caller verifies the function, manager and live parameter declarations.
+//! The stop need not have a matching play. Preserve repeated stops, omitted
+//! fields and the source's two distinct FName forms.
+
+use crate::wire;
+use vrf_bitio::{BitError, BitReader};
+
+#[cfg(test)]
+mod tests;
+
+const SERVER: &str = "DedicatedServerWorldSourceID";
+
+/// The two observed FName representations of SourceID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EffectSource {
+    /// Hardcoded FName index zero.
+    IndexedZero,
+    /// Unnumbered inline name `DedicatedServerWorldSourceID`.
+    DedicatedServerWorld,
+}
+
+impl EffectSource {
+    /// Entire FName window, including the representation bit and number.
+    #[must_use]
+    pub const fn bit_count(self) -> u32 {
+        match self {
+            Self::IndexedZero => 9,
+            Self::DedicatedServerWorld => 297,
+        }
+    }
+
+    /// Spelling used in typed field rows.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IndexedZero => "0",
+            Self::DedicatedServerWorld => SERVER,
+        }
+    }
+}
+
+/// The four ID members and two optional arguments of one stop command.
+/// Use the manager NetGUID and all four ID members when comparing commands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct EffectStop {
+    pub effect_id: i64,
+    pub source_id: EffectSource,
+    pub local: bool,
+    pub transient: bool,
+    /// The only transmitted two-bit code observed is 1. No label is known.
+    pub stop_effect_type: Option<u8>,
+    /// Raw f32 clock, including the observed -1.0. Omission stays absent.
+    pub stop_movement_time: Option<f32>,
+}
+
+/// Reject the entire RPC when its envelope or any parameter is unsupported.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error(transparent)]
+    Bits(#[from] BitError),
+    #[error("invalid continuous-effect stop framing")]
+    Framing,
+    #[error("unmeasured continuous-effect stop value")]
+    Value,
+}
+
+/// Measured order and FName representation on one exact replay branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopLayout {
+    source_first: bool,
+    source: EffectSource,
+    has_type: bool,
+}
+
+impl StopLayout {
+    /// `None` unless a complete stop call was observed on this branch.
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        let version = wire::measured_version(branch)?;
+        let (source_first, source) = match version {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
+            | "12.02" | "12.03" | "12.04" => (true, EffectSource::IndexedZero),
+            "12.05" | "12.06" | "12.07" | "12.08" | "12.09" | "12.10" | "12.11" | "13.00" => {
+                (false, EffectSource::IndexedZero)
+            }
+            _ => (false, EffectSource::DedicatedServerWorld),
+        };
+        Some(Self {
+            source_first,
+            source,
+            has_type: !matches!(version, "12.10" | "13.00"),
+        })
+    }
+
+    /// Whether SourceID occupies slot 0 and EffectID slot 1.
+    #[must_use]
+    pub fn source_first(self) -> bool {
+        self.source_first
+    }
+
+    fn source(self, r: &mut BitReader<'_>, index: u32) -> Result<(), Error> {
+        fixed(r, index, self.source.bit_count())?;
+        let valid = match self.source {
+            EffectSource::IndexedZero => r.read_bits(9)? == 1,
+            EffectSource::DedicatedServerWorld => {
+                let mut name = [0; SERVER.len()];
+                if r.read_bit()? || r.read_i32()? != SERVER.len() as i32 + 1 {
+                    return Err(Error::Value);
+                }
+                r.copy_bits_to(&mut name, SERVER.len() as u64 * 8)?;
+                name == SERVER.as_bytes() && r.read_u8()? == 0 && r.read_i32()? == 0
+            }
+        };
+        valid.then_some(()).ok_or(Error::Value)
+    }
+
+    /// Decode exactly one RPC, from the clear checksum flag through the
+    /// zero handle. The reader must be bounded to this call's declared bits.
+    pub fn decode_rpc(self, mut r: BitReader<'_>) -> Result<EffectStop, Error> {
+        if r.read_bit()? {
+            return Err(Error::Framing);
+        }
+        if self.source_first {
+            self.source(&mut r, 0)?;
+        }
+        fixed(&mut r, u32::from(self.source_first), 64)?;
+        let effect_id = r.read_u64()? as i64;
+        if !self.source_first {
+            self.source(&mut r, 1)?;
+        }
+        fixed(&mut r, 2, 1)?;
+        let local = r.read_bit()?;
+        fixed(&mut r, 3, 1)?;
+        let transient = r.read_bit()?;
+        if effect_id <= 0 || local {
+            return Err(Error::Value);
+        }
+
+        // Slot 4 has no measured write. A type always preceded a clock.
+        let stop_effect_type = if let Some(width) = wire::short_field_width(&mut r, 5) {
+            if width != 2 || !self.has_type || r.read_bits(2)? != 1 {
+                return Err(Error::Value);
+            }
+            Some(1)
+        } else {
+            None
+        };
+        let stop_movement_time = if stop_effect_type.is_none() && r.bits_remaining() == 8 {
+            None
+        } else {
+            fixed(&mut r, 6, 32)?;
+            let clock = r.read_f32()?;
+            if !clock.is_finite() || (clock < 0.0 && clock != -1.0) {
+                return Err(Error::Value);
+            }
+            Some(clock)
+        };
+        if r.read_u8()? != 0 || !r.at_end() {
+            return Err(Error::Framing);
+        }
+        Ok(EffectStop {
+            effect_id,
+            source_id: self.source,
+            local,
+            transient,
+            stop_effect_type,
+            stop_movement_time,
+        })
+    }
+}
+
+fn fixed(r: &mut BitReader<'_>, handle: u32, width: u32) -> Result<(), Error> {
+    let actual = wire::field_width(r, handle, Error::Framing, |_| Error::Framing)?;
+    (actual == width).then_some(()).ok_or(Error::Framing)
+}

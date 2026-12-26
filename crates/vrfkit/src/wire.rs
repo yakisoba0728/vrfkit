@@ -12,12 +12,14 @@ mod tests;
 
 use std::ops::Range;
 
+use vrf_bitio::BitReader;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
-pub(crate) use declarations::{INPUT_RPC, input_rows};
+pub(crate) use declarations::{INPUT_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, asset, parameter, property};
 
+pub use vrf_decode::continuous_effects::{EffectSource, EffectStop, Error as StopError};
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::replicated::{
     AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, RewardWrite,
@@ -45,11 +47,12 @@ pub enum Route {
     Chroma,
     TrackedRewards,
     InputCapture,
+    EffectStop,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -65,6 +68,7 @@ impl Route {
         Self::Chroma,
         Self::TrackedRewards,
         Self::InputCapture,
+        Self::EffectStop,
     ];
 }
 
@@ -90,6 +94,9 @@ pub enum Value {
     /// One main-stream controller RPC. The two parameter rows are the
     /// PlayerID and InputEventData of that call, in wire order.
     InputCapture(InputCapture),
+    /// One main-stream EffectManager stop. The parameter rows carry the
+    /// manager (object NetGUID) and the target (actor NetGUID).
+    EffectStop(EffectStop),
 }
 
 impl Value {
@@ -104,6 +111,11 @@ impl Value {
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
             Self::InputCapture(_) => (1, 2),
+            Self::EffectStop(stop) => (
+                1,
+                4 + usize::from(stop.stop_effect_type.is_some())
+                    + usize::from(stop.stop_movement_time.is_some()),
+            ),
             Self::TrackedRewards(delta) => {
                 let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();
                 return (delta.writes.len() as u64, leaves);
@@ -127,6 +139,8 @@ pub enum Error {
     Array(#[from] ArrayError),
     #[error(transparent)]
     Input(#[from] InputError),
+    #[error(transparent)]
+    EffectStop(#[from] StopError),
 }
 
 /// A packet-local range and its exact decode or refusal.
@@ -149,9 +163,9 @@ pub struct RouteCounts {
     pub declaration_refusals: u64,
     pub wire_errors: u64,
     pub consumed_bits: u64,
-    /// Explicit writes, including one per four-word asset or input call.
+    /// Explicit writes, including one per four-word asset or complete call.
     pub elements: u64,
-    /// Individual member windows, including four per asset and two per input.
+    /// Individual member windows, including optional arguments when present.
     pub leaves: u64,
 }
 
@@ -168,6 +182,23 @@ impl Counts {
     /// Fixed order, including routes with no observations.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Route, &RouteCounts)> {
         Route::ALL.into_iter().map(|route| (route, self.get(route)))
+    }
+}
+
+/// Only these functions consume a complete call. All other RPC routes
+/// retain individual arguments as they arrive, with disjoint function names.
+pub(crate) enum Call<'a> {
+    Input(BitReader<'a>),
+    Stop(BitReader<'a>),
+}
+
+impl<'a> Call<'a> {
+    pub fn capture(name: &str, payload: &BitReader<'a>) -> Option<Self> {
+        match name {
+            INPUT_RPC => Some(Self::Input(payload.clone())),
+            STOP_RPC => Some(Self::Stop(payload.clone())),
+            _ => None,
+        }
     }
 }
 
@@ -212,7 +243,9 @@ impl Capture {
             }
             Err(Error::Unmeasured) => totals.unmeasured += 1,
             Err(Error::Declaration) => totals.declaration_refusals += 1,
-            Err(Error::Array(_) | Error::Input(_) | Error::Asset) => totals.wire_errors += 1,
+            Err(Error::Array(_) | Error::Input(_) | Error::EffectStop(_) | Error::Asset) => {
+                totals.wire_errors += 1
+            }
         }
         let fields = self.start..self.start + source.len();
         self.start = fields.end;
@@ -246,23 +279,29 @@ impl Capture {
 
     /// Finalize the entire call at its own boundary. Pairing adjacent rows
     /// without the original RPC would let two incomplete calls form a pair.
-    pub fn input(
+    pub fn call(
         &mut self,
         cache: &NetGuidCache,
         fields: &[FieldRecord],
         start: usize,
         parameters: Option<&str>,
-        payload: vrf_bitio::BitReader<'_>,
+        call: Call<'_>,
         checkpoint: bool,
     ) {
         let (earlier, rows) = fields.split_at(start);
         self.block(cache, earlier);
-        let value = self
-            .plan
-            .filter(|_| !checkpoint)
-            .ok_or(Error::Unmeasured)
-            .and_then(|p| p.input(cache, rows, parameters, payload));
-        self.record(rows, Route::InputCapture, value);
+        let plan = self.plan.filter(|_| !checkpoint).ok_or(Error::Unmeasured);
+        let (route, value) = match call {
+            Call::Input(bits) => (
+                Route::InputCapture,
+                plan.and_then(|p| p.input(cache, rows, parameters, bits)),
+            ),
+            Call::Stop(bits) => (
+                Route::EffectStop,
+                plan.and_then(|p| p.stop(cache, rows, parameters, bits)),
+            ),
+        };
+        self.record(rows, route, value);
     }
 
     /// The exported row carries the function handle. Check the parameter's

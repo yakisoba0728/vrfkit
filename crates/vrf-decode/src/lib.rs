@@ -33,6 +33,7 @@
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
+//! | `continuous_effects` | Opt-in continuous-effect stop decoder |
 //! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
@@ -69,6 +70,8 @@ pub mod cnc;
 pub mod cellular_patch;
 
 pub mod connection_status;
+
+pub mod continuous_effects;
 
 pub mod damage_assists;
 

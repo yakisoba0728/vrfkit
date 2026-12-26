@@ -1,8 +1,9 @@
 //! Group and member signatures for the opt-in companion values. Always
 //! consult this pass's live cache, including for explicitly empty arrays.
 
-use super::{AssetId, Error, InputError, Route, Value};
+use super::{AssetId, EffectStop, Error, InputError, Route, StopError, Value};
 use crate::FieldRecord;
+use vrf_decode::continuous_effects::StopLayout;
 use vrf_decode::input_event::Layout as InputLayout;
 use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
@@ -16,6 +17,11 @@ const INPUT_FIELDS: &[Signature] = &[
     ("PlayerID", 2_396_673_102),
     ("InputEventData", 2_690_731_358),
 ];
+
+pub(crate) const STOP_RPC: &str = "MulticastStopContinuousEffect";
+const MANAGER: &str = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache";
+const STOP_PARAMS: &str =
+    "/Script/ShooterGame.EffectManagerComponent:MulticastStopContinuousEffect";
 
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
@@ -73,6 +79,7 @@ const SWITCH: &[Signature] = &[
 pub(super) struct Plan {
     modifiers: ModifierLayout,
     input: Option<InputLayout>,
+    stop: StopLayout,
     rewards: u32,
     skin: u32,
     characters: bool,
@@ -91,6 +98,7 @@ impl Plan {
         Some(Self {
             modifiers,
             input: InputLayout::for_branch(branch),
+            stop: StopLayout::for_branch(branch)?,
             rewards: match version {
                 "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
                 | "12.02" | "12.03" => 21,
@@ -159,6 +167,26 @@ fn words(group: &NetFieldExportGroup, first: u32, checksums: &[u32; 4]) -> bool 
 
 fn require(valid: bool) -> Result<(), Error> {
     valid.then_some(()).ok_or(Error::Declaration)
+}
+
+fn call_group<'a>(
+    cache: &'a NetGuidCache,
+    parameters: Option<&str>,
+    path: &str,
+    slot: u32,
+    function: Signature,
+    expected: &str,
+) -> Result<&'a NetFieldExportGroup, Error> {
+    require(
+        parameters == Some(expected)
+            && cache
+                .get_group_by_path(path)
+                .is_some_and(|group| group.path == path && declares(group, slot, &[function])),
+    )?;
+    cache
+        .get_group_by_path(expected)
+        .filter(|group| group.path == expected)
+        .ok_or(Error::Declaration)
 }
 
 fn payload(row: &FieldRecord) -> Result<(&[u8], u32), Error> {
@@ -251,15 +279,15 @@ impl Plan {
         payload: vrf_bitio::BitReader<'_>,
     ) -> Result<Value, Error> {
         let layout = self.input.ok_or(Error::Unmeasured)?;
-        require(
-            parameters == Some(INPUT_PARAMS)
-                && cache.get_group_by_path(CONTROLLER).is_some_and(|group| {
-                    group.path == CONTROLLER && declares(group, 0, &[(INPUT_RPC, 1_158_893_449)])
-                })
-                && cache.get_group_by_path(INPUT_PARAMS).is_some_and(|group| {
-                    group.path == INPUT_PARAMS && declares(group, 0, INPUT_FIELDS)
-                }),
+        let group = call_group(
+            cache,
+            parameters,
+            CONTROLLER,
+            0,
+            (INPUT_RPC, 1_158_893_449),
+            INPUT_PARAMS,
         )?;
+        require(declares(group, 0, INPUT_FIELDS))?;
         let bits = payload.bits_remaining();
         let input = layout.decode_rpc(payload)?;
         let (_, data) = input_rows(rows, input.player_id)?;
@@ -268,6 +296,37 @@ impl Plan {
             return Err(InputError::Framing.into());
         }
         Ok(Value::InputCapture(input))
+    }
+
+    pub fn stop(
+        self,
+        cache: &NetGuidCache,
+        rows: &[FieldRecord],
+        parameters: Option<&str>,
+        payload: vrf_bitio::BitReader<'_>,
+    ) -> Result<Value, Error> {
+        let group = call_group(
+            cache,
+            parameters,
+            MANAGER,
+            2,
+            (STOP_RPC, 3_464_519_559),
+            STOP_PARAMS,
+        )?;
+        let stop = self.stop.decode_rpc(payload)?;
+        let first = rows.first().ok_or(StopError::Framing)?;
+        let actor = first.actor_net_guid;
+        let manager = first.object_net_guid.ok_or(Error::Declaration)?;
+        require(
+            actor != 0
+                && manager != 0
+                && (actor ^ manager) & 1 == 0
+                && first.group_path.as_ref() == MANAGER
+                && cache.get_path_by_guid(manager) == Some("EffectManager")
+                && cache.get_outer_guid(manager).map(|g| g.0) == Some(actor),
+        )?;
+        check_stop_members(group, self.stop.source_first(), first, rows, stop)?;
+        Ok(Value::EffectStop(stop))
     }
 
     pub fn rpc(
@@ -330,6 +389,69 @@ impl Plan {
             raw, bits, h, team,
         )?))
     }
+}
+
+fn check_stop_members(
+    group: &NetFieldExportGroup,
+    source_first: bool,
+    first: &FieldRecord,
+    rows: &[FieldRecord],
+    stop: EffectStop,
+) -> Result<(), Error> {
+    // Check each transmitted member, including the optional slots only
+    // when present. Early calls can precede a later slot's declaration.
+    let mut iter = rows.iter();
+    let mut member = |slot, sig: Signature, bits| {
+        let row = iter.next().ok_or(StopError::Framing)?;
+        require(
+            same_source(first, row)
+                && row.handle == 2
+                && row.field_name.as_deref().and_then(|s| s.split_once('.'))
+                    == Some((STOP_RPC, sig.0))
+                && row.compatible_checksum == Some(sig.1)
+                && declares(group, slot, &[sig]),
+        )?;
+        if row.bit_count != bits {
+            return Err(StopError::Framing.into());
+        }
+        Ok::<_, Error>(row)
+    };
+    const ID: Signature = ("EffectID", 2_340_855_891);
+    const SOURCE: Signature = ("SourceID", 3_091_751_246);
+    let width = stop.source_id.bit_count();
+    let (id, source) = if source_first {
+        let source = member(0, SOURCE, width)?;
+        (member(1, ID, 64)?, source)
+    } else {
+        (member(0, ID, 64)?, member(1, SOURCE, width)?)
+    };
+    let local = member(2, ("bLocalEffect", 3_706_366_729), 1)?;
+    let transient = member(3, ("bTransient", 2_114_604_817), 1)?;
+    if id.value_i64() != Some(stop.effect_id)
+        || source.value_str() != Some(stop.source_id.as_str())
+        || local.value_bool() != Some(stop.local)
+        || transient.value_bool() != Some(stop.transient)
+    {
+        return Err(StopError::Value.into());
+    }
+    if let Some(code) = stop.stop_effect_type {
+        let row = member(5, ("StopEffectType", 2_591_136_279), 2)?;
+        if row.raw_bits.as_deref() != Some(&[code][..])
+            || (!row.value.is_none() && row.value_i64() != Some(i64::from(code)))
+        {
+            return Err(StopError::Value.into());
+        }
+    }
+    if let Some(clock) = stop.stop_movement_time {
+        let row = member(6, ("StopMovementTime", 244_888_268), 32)?;
+        if row.value_f64().map(f64::to_bits) != Some(f64::from(clock).to_bits()) {
+            return Err(StopError::Value.into());
+        }
+    }
+    if iter.next().is_some() {
+        return Err(StopError::Framing.into());
+    }
+    Ok(())
 }
 
 /// These are the chained property checksums for each FGuid's signed A..D

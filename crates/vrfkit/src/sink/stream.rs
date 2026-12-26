@@ -229,15 +229,16 @@ impl FieldSink for ExportSink<'_> {
             ..
         } = self.resolve_field_info(handle);
 
-        let input = field_name
+        let call = field_name
             .as_ref()
-            .filter(|name| self.records.wire.is_some() && name.as_ref() == crate::wire::INPUT_RPC)
-            .map(|name| {
-                (
+            .filter(|_| self.records.wire.is_some())
+            .and_then(|name| {
+                let captured = crate::wire::Call::capture(name, &reader)?;
+                Some((
                     self.records.fields.len(),
                     self.find_rpc_param_group_path(handle, name),
-                    reader.clone(),
-                )
+                    captured,
+                ))
             });
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
@@ -283,15 +284,15 @@ impl FieldSink for ExportSink<'_> {
                 ..FieldValues::default()
             });
         }
-        if let (Some((start, group, payload)), Some(wire), None) =
-            (input, &mut self.records.wire, &self.schema_error)
+        if let (Some((start, group, call)), Some(wire), None) =
+            (call, &mut self.records.wire, &self.schema_error)
         {
-            wire.input(
+            wire.call(
                 self.cache,
                 &self.records.fields,
                 start,
                 group.as_deref(),
-                payload,
+                call,
                 self.checkpoint_block_scope.is_some(),
             );
         }
@@ -798,6 +799,8 @@ impl ReplicationSink for ExportSink<'_> {
 
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {

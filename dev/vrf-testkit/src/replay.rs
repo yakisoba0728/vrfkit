@@ -2,6 +2,36 @@
 
 use super::*;
 
+/// A complete continuous-effect stop RPC, including the leading flag and
+/// terminal zero. The order and FName form are independent test inputs so
+/// callers can exercise layout mismatches as well as the observed builds.
+pub fn effect_stop(first: bool, indexed: bool, code: Option<u64>, clock: Option<f32>) -> BitWriter {
+    let mut bits = vec![false];
+    for i in 0..2 {
+        bits.int_packed(i + 1);
+        if i == u32::from(first) {
+            bits.int_packed(64).bits(123, 64);
+        } else if indexed {
+            bits.int_packed(9).bit(true).int_packed(0);
+        } else {
+            bits.int_packed(297)
+                .bit(false)
+                .fstring("DedicatedServerWorldSourceID")
+                .i32(0);
+        }
+    }
+    bits.int_packed(3).int_packed(1).bit(false);
+    bits.int_packed(4).int_packed(1).bit(true);
+    if let Some(code) = code {
+        bits.int_packed(6).int_packed(2).bits(code, 2);
+    }
+    if let Some(clock) = clock {
+        bits.int_packed(7).int_packed(32).f32(clock);
+    }
+    bits.int_packed(0);
+    bits
+}
+
 /// One DemoFrame under `header_payload`'s flags: no exports or streaming
 /// levels, the ExternalData blobs `(numBits, netGuid)` -- each followed by
 /// `ceil(numBits / 8)` payload bytes -- a GameSpecificFrameData block of

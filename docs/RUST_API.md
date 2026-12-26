@@ -394,14 +394,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `ForceCleanup` | Unique handle numbers and three-bit module codes in wire order. |
 | `TrackedRewards` | New capacity and sparse writes to the nine reward words, name, localized text history, instances, grant strategy and source. |
 | `InputCapture` | A main-stream controller call with a signed player ID and a typed `InputEvent`. The two consecutive parameter rows belong to this single RPC. |
+| `EffectStop` | One main-stream continuous-effect stop with its ID, source, local and transient flags, optional numeric stop code and optional movement clock. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
 current packet's `fields` slice and restart with each callback. A single
 parameter observation covers just its parameter, even if another part of
-that RPC requires a raw fallback. `InputCapture` checks the complete call
-and covers both parameters or the refused call's retained rows. Check the
-enclosing read's quality counters too.
+that RPC requires a raw fallback. `InputCapture` and `EffectStop` check a
+complete call and cover its parameters or the refused call's retained
+rows. Check the enclosing read's quality counters too.
 
 `Counts::iter()` covers every supported route, including zeros. Each
 `observed` is either `decoded`, `unmeasured` on this branch, a declaration
@@ -424,6 +425,19 @@ A controller ID is independent of a NetGUID. The equip trailer remains
 a separate flag. No input alone proves a completed action. For preceding
 state, character and item writes, see
 [`gameplay::InputTimeline`](GAMEPLAY_API.md#controller-inputs-and-inventory).
+
+For `EffectStop`, the first row's object NetGUID names the
+`EffectManager`. Its outer must match the row's actor NetGUID. Keep the
+manager and all four ID members together. A stop may repeat or have no
+corresponding play. The two source forms are FName index zero and the
+unnumbered inline name `DedicatedServerWorldSourceID`. The only measured
+two-bit `stop_effect_type` is `Some(1)`. No label is established.
+An omitted code or clock stays `None`, and the transmitted clock value
+`-1.0` stays `Some(-1.0)`. Each call counts as one element with four
+to six parameter windows. `consumed_bits` sums those windows. The
+standalone `vrf_decode::continuous_effects::StopLayout` checks the whole
+RPC, including its clear prefix, parameter order and exact terminator.
+Its caller must verify the declarations and manager identity.
 
 For `TrackedRewards`, resize the list first and apply each write at its
 zero-based index. An omitted member retains its prior value, which may be
