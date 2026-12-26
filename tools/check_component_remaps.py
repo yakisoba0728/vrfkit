@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from atomic_io import console, is_file
-from overlay_mirror import STR, ParseError, array_items, require_unique, unescape
+from overlay_mirror import STR, ParseError, array_items, declaration, require_unique, unescape
 
 REPO = Path(__file__).resolve().parents[1]
 PATHS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "paths.rs"
@@ -98,7 +98,7 @@ class Verdict(NamedTuple):
 def table_source() -> str:
     """The body of the Rust remap table, as text; empty if its markers are absent."""
     src = PATHS_RS.read_text(encoding="utf-8")
-    header = re.search(r"(?m)^[ \t]*const KNOWN_SUBOBJECT_CLASS_PATHS\b", src)
+    header = declaration(src, r"const KNOWN_SUBOBJECT_CLASS_PATHS\b", PATHS_RS.name, missing=None)
     if header is None:
         return ""
     end = src.find("\n];", header.end())

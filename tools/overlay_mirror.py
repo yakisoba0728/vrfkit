@@ -97,12 +97,12 @@ def unescape(raw: str) -> str:
     return _ESCAPE.sub(substitute, raw)
 
 
-def _declaration(src, pattern, what, missing="not found"):
+def declaration(src, pattern, what, missing="not found"):
     """Generated declarations begin a line. Never take an example in a // comment."""
     matches = (m for m in re.finditer(pattern, src)
                if not src[src.rfind("\n", 0, m.start()) + 1:m.start()].strip())
     match = next(matches, None)
-    if match is None:
+    if match is None and missing is not None:
         raise ParseError(f"{what}: {missing}")
     if next(matches, None):
         raise ParseError(f"{what}: multiple declarations")
@@ -120,7 +120,7 @@ def _body(src, start, what):
 
 def array_body(src: str, header: str | re.Pattern, what: str) -> tuple[int, str]:
     """Declared length and body of a Rust array including rustfmt's one-line empty form."""
-    match = _declaration(src, header, what, "array header not found")
+    match = declaration(src, header, what, "array header not found")
     return u32_literal(match[1]), _body(src, match.end(), what)
 
 
@@ -153,16 +153,20 @@ def u32_literal(value):
     return int(value)
 
 
+def check_literals(what, declared, body, token, parsed):
+    literals = body.count(token) if token else parsed
+    if literals != parsed:
+        literals = _STRING.sub("", body).count(token)
+    check_count(what, declared, literals, parsed)
+
+
 def array_items(what, body, pattern, declared=None, token=None):
     """Check the gaps as well as the number of matches. An item can use no literals."""
     if "//" in body:
         body = re.sub(STR + r"|//[^\n]*", lambda m: m[0] if m[1] is not None else "", body, flags=re.S)
     matches = list(pattern.finditer(body))
     if declared is not None:
-        literals = body.count(token) if token else len(matches)
-        if literals != len(matches):
-            literals = _STRING.sub("", body).count(token)
-        check_count(what, declared, literals, len(matches))
+        check_literals(what, declared, body, token, len(matches))
     end = 0
     for match in matches:
         gap = body[end:match.start()].strip()
@@ -211,7 +215,7 @@ def checksum_entries(src: str) -> list[tuple[int, str]]:
 def group_aliases(src: str) -> list[tuple[str, str]]:
     """Source group and canonical group."""
     name = "GROUP_ALIASES"
-    body = _body(src, _declaration(src, _ALIAS_HEADER, name).end(), name)
+    body = _body(src, declaration(src, _ALIAS_HEADER, name).end(), name)
     pairs = [(unescape(a), unescape(b)) for a, b in array_items(name, body, _PAIR_PATTERN)]
     if not pairs:
         raise ParseError(f"{name}: parsed no pair")
@@ -222,7 +226,7 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
 def engine_object_refs(src: str) -> list[str]:
     """The field names ENGINE_OBJECT_REFS types as object references."""
     name = "ENGINE_OBJECT_REFS"
-    m = _declaration(src, _ENGINE_PATTERN, name)
+    m = declaration(src, _ENGINE_PATTERN, name)
     names = [unescape(n) for n, in array_items(name, m[2], _STRING, u32_literal(m[1]))]
     require_unique(name, names)
     return names

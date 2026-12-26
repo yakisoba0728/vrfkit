@@ -550,6 +550,17 @@ class ParseTests(unittest.TestCase):
     }
 """
 
+    def test_route_arrow_in_a_rust_string_is_not_a_declaration(self):
+        parsed = guard.parse_routes(self.ROUTES.replace('"P"', '"P=>Q"'))
+        self.assertEqual(parsed[0].name, "P=>Q")
+
+    def test_route_length_must_also_be_a_rust_decimal(self):
+        for value in ("\u0663", "1" * 5000):
+            with self.subTest(value=value[:5]), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace("3;", value + ";", 1))
+        self.assertEqual(guard.parse_routes(self.ROUTES.replace("3;", "0" * 5000 + "3;", 1)),
+                         guard.parse_routes(self.ROUTES))
+
     def test_routes_require_a_nonempty_wire_identity_and_a_u32_checksum(self):
         parsed = guard.parse_routes(self.ROUTES.replace("1_2", "4_294_967_295"))
         self.assertEqual(parsed[0].checksum, 0xFFFFFFFF)

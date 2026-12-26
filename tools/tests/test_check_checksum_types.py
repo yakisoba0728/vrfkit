@@ -224,6 +224,14 @@ class ParseTests(unittest.TestCase):
                     ValueError, "unparsable FieldType"):
                 cct.parse_field_type(text)
 
+    def test_field_type_enum_cannot_be_supplied_by_an_example_or_redeclared(self):
+        enum = "pub enum FieldType {\n Raw,\n Skip,\n}\n"
+        for source in ("// " + enum, enum * 2):
+            with self.subTest(source=source), self.assertRaises(cct.TableError):
+                cct.parse_field_type_variants(source)
+        self.assertEqual(cct.parse_field_type_variants(" // " + enum + enum.replace("Raw", "Raw, New")),
+                         ("Raw", "New", "Skip"))
+
     def test_field_type_enumeration_cannot_skip_new_variants(self):
         def source(middle):
             return "pub enum FieldType {\n Raw,\n " + middle + "\n Skip,\n}\n"

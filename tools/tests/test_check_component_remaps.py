@@ -309,6 +309,14 @@ class MainTests(TempDirTestCase):
         self.assertEqual(code, 1, out + err)
         self.assertIn("broken  ZoomStateMachine", out)
 
+    def test_multiple_remap_tables_cannot_hide_unchecked_entries(self):
+        paths = self.tmp() / "paths.rs"
+        table = ("const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[\n"
+                 '    ("ZoomStateMachine", "/Script/X.Y", GroupKind::RepLayout),\n];\n')
+        paths.write_text(table * 2, encoding="utf-8")
+        with mock.patch.object(guard, "PATHS_RS", paths), self.assertRaises(guard.ParseError):
+            guard.checked_remaps(guard.table_source())
+
     def test_missing_table_markers_fail_cleanly(self):
         """A paths.rs without the table must fail, not raise through main."""
         paths = self.tmp() / "paths.rs"

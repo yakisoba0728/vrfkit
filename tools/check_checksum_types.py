@@ -83,21 +83,14 @@ def parse_resolution_constants(src: str):
 
 def parse_field_type_variants(src: str) -> tuple:
     """The variant names of `pub enum FieldType` in `decode.rs`."""
-    m = re.search(r"pub enum FieldType \{(.*?)\n\}", src, re.S)
-    if not m:
-        raise TableError("decode.rs: `pub enum FieldType` not found")
-    body = re.sub(r"//[^\n]*", "", m.group(1))
-    declaration = re.compile(r"\s*([^\W\d]\w*)(?:\s*(?:\{[^{}]*\}|\([^()]*\)))?\s*(?:,|$)")
-    names = []
-    cursor = 0
-    body = body.rstrip()
-    while cursor < len(body):
-        item = declaration.match(body, cursor)
-        if item is None or item[1] in names:
-            raise TableError("decode.rs: ambiguous or unsupported FieldType declaration")
-        names.append(item[1])
-        cursor = item.end()
-    variants = tuple(names)
+    what = "decode.rs FieldType"
+    match = overlay_mirror.declaration(src, r"pub enum FieldType \{", what)
+    body, end, _ = src[match.end():].partition("\n}")
+    if not end:
+        raise TableError(f"{what}: missing enum end")
+    item = re.compile(r"([^\W\d]\w*)(?:\s*(?:\{[^{}]*\}|\([^()]*\)))?")
+    variants = tuple(name for name, in overlay_mirror.array_items(what, body, item))
+    overlay_mirror.require_unique(what, variants)
     if not set(UNTYPED_VARIANTS) <= set(variants):
         # An empty or partial read would make "every variant is classified"
         # true of nothing.

@@ -114,7 +114,7 @@ def parse_routes(routes: str) -> list[Entry]:
             seen.add((key, value))
         entries.append(Entry("route", group, name, crc))
         cursor = match.end()
-    mirror.check_count("measured_routes!", int(declared), body.count("=>"), len(entries))
+    mirror.check_literals("measured_routes!", mirror.u32_literal(declared), body, "=>", len(entries))
     return entries
 
 
