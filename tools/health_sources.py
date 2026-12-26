@@ -109,9 +109,9 @@ class Sources:
 
     def _value(self, row):
         a, key = row["actor_net_guid"], row["field_name"]
-        opened = self.actors.at(a, row)
+        opened = self.actors.on_channel(row)
         if (self.roster.build not in BUILDS or not opened or a & 1 or not self.relevant(row)
-                or opened["channel_index"] != row["channel_index"] or opened["class_path"] != row["group_path"]):
+                or opened["class_path"] != row["group_path"]):
             raise WireError("health_evidence_actor")
         if key == TIME:
             check_column(row, "value_f64")

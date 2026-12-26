@@ -8,7 +8,7 @@ import struct
 from combat_reports import _typed
 from continuous_values import scalar
 from effect_links import witness
-from inventory_slots import BUILDS
+from phase_clocks import phase_actor
 from team_state import GAME
 from wire_bits import WireError
 
@@ -48,11 +48,9 @@ class Samples:
         return row["field_name"] in CLOCKS or (row["group_path"], row["handle"]) in self.routes
 
     def _read(self, row):
-        a, group, h = row["actor_net_guid"], row["group_path"], row["handle"]
-        actor = self.roster.actors.at(a, row)
+        group, h = row["group_path"], row["handle"]
         name = self.routes.get((group, h))
-        if (not name or self.roster.build not in BUILDS or not actor or a & 1 or actor["class_path"] != group
-                or row["channel_index"] != actor["channel_index"] or row["object_net_guid"] is not None):
+        if not name or not phase_actor(self.roster, row):
             raise WireError("game_clock_actor")
         crc, fmt = CLOCKS[name]
         if (row["field_name"] != name or row["compatible_checksum"] != crc

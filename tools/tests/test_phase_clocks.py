@@ -104,6 +104,17 @@ class PhaseWireTests(unittest.TestCase):
         with self.assertRaisesRegex(WireError, "phase_value"):
             decoder._read({**row, "bit_count": 8.0})
 
+    def test_phase_proof_needs_exact_coordinates_and_one_wire_byte(self):
+        roster, make, _ = phase_fixture()
+        decoder = Decoder(roster)
+        for i, row in enumerate(sequence(make)[:4]):
+            for key in ("handle", "compatible_checksum", "channel_index", "actor_net_guid", "time_ms", "packet_id"):
+                with self.subTest(key=key, index=i):
+                    self.assertIsNone(decoder.read(i, dict(row, **{key: float(row[key])}))["value"])
+            with self.subTest(index=i):
+                self.assertIsNone(decoder.read(i, dict(row, raw_bits=bytearray(row["raw_bits"])))["value"])
+        self.assertIsNone(decoder.read(0, dict(sequence(make)[1], channel_index=True))["value"])
+
     def test_lifecycle_columns_checksum_payload_and_name_or_slot_selection(self):
         for i in range(4):
             roster, row, _ = phase_fixture()

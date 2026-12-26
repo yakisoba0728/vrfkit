@@ -75,6 +75,14 @@ class SampleTests(unittest.TestCase):
         with self.assertRaises(WireError):
             r.compare(12, 220, None, 1.)
 
+    def test_game_clock_route_rejects_numeric_aliases_before_comparison(self):
+        for h in (21, 60):
+            sample = row(h=h)
+            for key in ("handle", "compatible_checksum", "channel_index", "actor_net_guid", "time_ms", "packet_id"):
+                with self.subTest(key=key, handle=h):
+                    altered = dict(sample, **{key: float(sample[key])})
+                    self.assertIsNone(reader().observe(10, altered)["value"])
+
     def test_route_without_name_name_without_route_and_column_drift(self):
         q = row()
         r = reader()
