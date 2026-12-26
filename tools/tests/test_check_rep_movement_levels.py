@@ -195,13 +195,29 @@ class LevelTests(TempDirTestCase):
         with mock.patch.object(levels, "declared_types", return_value=declared):
             code, _table, out = self.run_tool([], rows)
             self.assertEqual(code, 0, out)
-            self.assertIn("typed classes with no row: 1; failed: 0", out)
+            self.assertIn("typed classes with no row: 1", out)
+            self.assertIn("typed classes with no join: 1", out)
             code, _table, out = self.run_tool([], rows, "--require-all")
             self.assertEqual(code, 1, out)
             self.assertIn("1 typed classes with no row: Pawn_Aggrobot_SeekerNade_C", out)
             del declared[SEEKER]
             code, _table, out = self.run_tool([], rows, "--require-all")
+            self.assertEqual(code, 1, out)
+            self.assertIn("1 typed classes with no join: EquippablePickupProjectile_C", out)
+            code, _table, out = self.run_tool(
+                [(100, 1, 10, PICKUP, (1500, -700, 200))], rows, "--require-all")
             self.assertEqual(code, 0, out)
+            self.assertIn("typed classes with no join: 0", out)
+
+    def test_paprika_classes_are_explicitly_deferred_to_their_own_coordinate_check(self):
+        from check_paprika_movement import CLASSES
+        rows = [(100, i, 50 + i, group, movement((200, -20, 0)), "{}")
+                for i, group in enumerate(CLASSES)]
+        declared = {group: ("ByteComponents", "RoundWholeNumber") for group in CLASSES}
+        with mock.patch.object(levels, "declared_types", return_value=declared):
+            code, _, out = self.run_tool([], rows, "--require-all")
+        self.assertEqual(code, 0, out)
+        self.assertIn("3 require check_paprika_movement.py", out)
 
     def test_no_export_or_no_row_exits_2(self):
         self.assertEqual(run_cli(levels.main, self.tmp())[0], 2)

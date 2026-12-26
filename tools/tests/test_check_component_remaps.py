@@ -277,6 +277,20 @@ class MainTests(TempDirTestCase):
         self.assertIn("1 RepLayout row(s) under the leaves of the ClassNetCache "
                       "pairs", out)
 
+    def test_unclaimed_class_net_cache_rows_have_a_separate_rename_signal(self):
+        routed = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
+        # A layout-only top ten would hide both the empty and the tiny layout.
+        for layout in ([], [("RenamedHandler", None)]):
+            rows = [(routed, "MulticastNotifyHeal.HealTaken")]
+            rows += [(f"Other{n}", "X") for n in range(12)] * 10
+            rows += [("RenamedHandler", CNC_PAYLOAD)] * 7 + layout
+            rows += [("ZoomStateMachine", CNC_PAYLOAD)] * 25
+            code, out, err = self.run_main(rows)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("1 unclaimed ClassNetCache group(s)", out)
+            self.assertRegex(out, r"(?m)^ +7  RenamedHandler$")
+            self.assertNotIn("  ZoomStateMachine", out)
+
     def test_main_fails_a_class_net_cache_remap_that_did_not_fire(self):
         """`main` must hand the leaf's ClassNetCache rows to `verdicts`: whole
         payloads bare and nothing routed."""

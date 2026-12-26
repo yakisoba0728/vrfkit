@@ -19,10 +19,11 @@ validate_type_evidence's reader:
 
 A class the overlay types (`table.rs`, `scoped_types.rs`) must measure clean
 at its declared level, with no row only the other rotator width consumes and
-a typed value (`value_str`) on every row. A typed class with no row in the
-input is counted, not failed -- one replay holds few of them -- unless
-`--require-all` is given. Exit 1 otherwise, 2 when there is no export or no
-`ReplicatedMovement` row.
+a typed value (`value_str`) on every row. `--require-all` also fails on
+missing classes and on typed classes with no usable spawn join. The three
+Paprika classes use world-space evidence from check_paprika_movement.py
+when they have no join. Exit 1 on a failed check and 2 when there is no
+export or no `ReplicatedMovement` row.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
+from check_paprika_movement import CLASSES as PAPRIKA_CLASSES
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
 from validate_type_evidence import decode_exact
@@ -213,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--require-all", action="store_true",
-                        help="fail when a class the overlay types has no row in the input")
+                        help="require every typed class and a usable spawn join except for Paprika")
     args = parser.parse_args(argv)
     try:
         exports = discover_exports(args.roots)
@@ -245,12 +247,18 @@ def main(argv: list[str] | None = None) -> int:
               f"({len(s.join_builds)}) | {unjoined[group]} | {s.unscaled} | {ratio} | "
               f"{fmt(m['worst'], '.4f')} | {fmt(m['speed'], '.2f')} ({len(s.steps)}) | {rot} | "
               f"{sums} | {text} | {group}")
-    missing = sorted(g for g, d in declared.items() if isinstance(d, tuple) and g not in stats)
-    print(f"typed classes with no row: {len(missing)}; failed: {failed}")
-    if args.require_all and missing:
-        print(f"FAILED: --require-all, {len(missing)} typed classes with no row: "
-              + ", ".join(g.rsplit(".", 1)[-1] for g in missing), file=sys.stderr)
-        return 1
+    typed = {group for group, d in declared.items() if isinstance(d, tuple)}
+    missing = typed - stats.keys()
+    no_join = {group for group in typed & stats.keys() if not stats[group].joins}
+    independent = no_join.intersection(PAPRIKA_CLASSES)
+    print(f"typed classes with no row: {len(missing)}; typed classes with no join: {len(no_join)} "
+          f"({len(independent)} require check_paprika_movement.py); failed: {failed}")
+    if args.require_all:
+        for reason, groups in (("no row", missing), ("no join", no_join - independent)):
+            if groups:
+                console(f"FAILED: --require-all, {len(groups)} typed classes with {reason}: "
+                        + ", ".join(g.rsplit(".", 1)[-1] for g in sorted(groups)), file=sys.stderr)
+                failed += len(groups)
     return 1 if failed else 0
 
 

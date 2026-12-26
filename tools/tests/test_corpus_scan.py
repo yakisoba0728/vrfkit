@@ -1,6 +1,7 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -124,6 +125,26 @@ class DiscoverTests(TempDirTestCase):
               mock.patch.object(Path, "rglob", side_effect=AssertionError)):
             scan = corpus_scan.discover(root, recursive=True)
         self.assertEqual(scan.files, sorted([lower, upper]))
+
+    def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
+        # mklink /J works without symbolic-link privileges on Windows runners.
+        # The in-root target exercises the explicit removal guard independently
+        # of the separate out-of-root containment check.
+        link = self.root / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
+                           cwd=self.root, check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to("old", target_is_directory=True)
+        self.assertTrue(atomic_io.is_link(link))
+        for recursive in (False, True):
+            scan = corpus_scan.discover(self.root, recursive)
+            self.assertEqual(scan.linked_dirs, 1)
+            self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
+        with self.assertRaisesRegex(ValueError, "linked directory"):
+            atomic_io.remove_tree(link, self.root)
+        self.assertTrue((self.root / "old/c.vrf").is_file())
 
     def test_windows_junctions_are_not_traversed_including_on_python_311(self):
         for modern in (False, True):

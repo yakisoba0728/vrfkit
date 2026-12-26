@@ -32,9 +32,10 @@ renames the class out from under both routes.
 A renamed component cannot produce `broken`: the replay stops declaring the
 old leaf, so the pair reads `ok` (other leaves keep the target busy) or
 `absent`. The rename appears under its NEW name as a bare group no pair
-claims: `unmapped_bare_groups` lists those, worst first, reported rather than
-failed on (a replay legitimately carries bare Blueprint components with no
-remap). Read the list against the previous build's.
+claims. RepLayout and ClassNetCache have separate rankings so a renamed
+component that carries only RPCs still appears. A replay can legitimately
+carry unmapped Blueprint components. Compare both lists with the previous
+build and use --verbose to see every group.
 
 Exit 2 when `--export` holds no fields.parquet; exit 1 on a broken pair, a
 table entry that did not parse, or an export in which not one pair appears
@@ -172,8 +173,8 @@ def verdicts(entries, rows_by_group, cnc_bare=None) -> list[Verdict]:
 def unmapped_bare_groups(rows_by_group, entries, min_rows: int = 1) -> list:
     """`(group, rows)` for bare groups no pair claims, worst first: where a
     renamed component appears. Native `/Script/...` paths are the targets,
-    so they are excluded; so are groups at zero, which keeps the RepLayout-only
-    remaps out (`row_counts` already dropped their ClassNetCache rows).
+    so they are excluded. Pass each of the two maps from `row_counts`
+    separately to keep both kinds of traffic visible.
     """
     leaves = {entry[0] for entry in entries}
     return sorted(
@@ -232,7 +233,7 @@ def main(argv=None) -> int:
     ap.add_argument("--export", type=Path, required=True,
                     help="directory written by `vrfkit export`")
     ap.add_argument("--verbose", action="store_true",
-                    help="list every pair, not just the problems")
+                    help="list every pair and every unclaimed group")
     args = ap.parse_args(argv)
 
     fields = args.export / "fields.parquet"
@@ -273,13 +274,13 @@ def main(argv=None) -> int:
           f"RepLayout blocks (reported, not a failure)")
 
     # Where a rename shows up (no verdict can see one), printed pass or fail.
-    suspects = unmapped_bare_groups(rows, entries)
-    print(f"\n{len(suspects)} bare group(s) no remap claims"
-          + (" (a renamed component appears here, not above):" if suspects else ""))
-    for group, n in suspects[:10]:
-        console(f"  {n:>8,}  {group}")
-    if len(suspects) > 10:
-        print(f"  ... and {len(suspects) - 10} more")
+    for kind, counts in (("RepLayout", rows), ("ClassNetCache", cnc_bare)):
+        suspects = unmapped_bare_groups(counts, entries)
+        print(f"\n{len(suspects)} unclaimed {kind} group(s)")
+        for group, n in suspects if args.verbose else suspects[:10]:
+            console(f"  {n:>8,}  {group}")
+        if len(suspects) > 10 and not args.verbose:
+            print(f"  ... and {len(suspects) - 10} more (--verbose lists all)")
 
     if tally["broken"]:
         print("\nFAILED: a remap stopped matching -- its rows are still "
