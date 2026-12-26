@@ -893,6 +893,47 @@ mod tests {
     }
 
     #[test]
+    fn packet_extent_checks_precede_reading_or_delivering_the_payload() {
+        let flags = FLAG_HAS_STREAMING_FIXES | FLAG_GAME_SPECIFIC_FRAME_DATA;
+        let data = build_frame(flags, 1.0, &[0, 0], &[], &[], &[&[0; 2048]]);
+        let mut sizes = Vec::new();
+        iter_demo_frames(&data, flags, &mut NetGuidCache::new(), |p, _| {
+            sizes.push(p.data.len())
+        })
+        .unwrap();
+        assert_eq!(sizes, [2048]);
+
+        let prefix = build_frame(flags, 1.0, &[0, 0], &[], &[], &[]);
+        for size in [2048i32, 2049] {
+            let mut frame = prefix[..prefix.len() - 4].to_vec();
+            frame.extend_from_slice(&size.to_le_bytes());
+            frame.extend_from_slice(&[0; 5]);
+            let error = iter_demo_frames(&frame, flags, &mut NetGuidCache::new(), |_, _| {
+                panic!("invalid packet delivered")
+            })
+            .unwrap_err();
+            if size == 2048 {
+                assert!(matches!(
+                    error,
+                    FrameError::Truncated {
+                        context: "packet data",
+                        needed: 2048,
+                        available: 5
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    FrameError::PacketTooLarge {
+                        size: 2049,
+                        max: 2048
+                    }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn negative_packet_size_is_error() {
         let flags = FLAG_HAS_STREAMING_FIXES | FLAG_GAME_SPECIFIC_FRAME_DATA;
         let mut data = build_frame(flags, 1.0, &[0, 0], &[], &[], &[]);

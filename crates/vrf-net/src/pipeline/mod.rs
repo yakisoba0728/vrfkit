@@ -964,7 +964,7 @@ mod tests {
         /// already be there.
         failures_before_payload: Vec<usize>,
         opens: Vec<u32>,
-        closes: Vec<u32>,
+        closes: Vec<(u32, NetworkGuid, bool)>,
         paths: Vec<(u32, String)>,
         /// GUID-to-path map for `path_for_guid`; empty by default, so every
         /// lookup is `None`.
@@ -1030,8 +1030,8 @@ mod tests {
                     cause: StreamFailureCause::UnverifiedRepLayoutTail,
                 })
         }
-        fn on_actor_close(&mut self, channel_index: u32, _: NetworkGuid, _: bool) {
-            self.closes.push(channel_index);
+        fn on_actor_close(&mut self, channel_index: u32, actor: NetworkGuid, dormant: bool) {
+            self.closes.push((channel_index, actor, dormant));
         }
         fn on_content_block(
             &mut self,
@@ -1257,7 +1257,14 @@ mod tests {
             assert_eq!(stats.skipped_bits, 0, "nothing may be abandoned");
             assert_eq!(sink.opens, vec![2]);
             assert_eq!(stats.actor_closes, u64::from(b_close));
-            assert_eq!(sink.closes, if b_close { vec![2] } else { vec![] });
+            assert_eq!(
+                sink.closes,
+                if b_close {
+                    vec![(2, NetworkGuid(3), false)]
+                } else {
+                    vec![]
+                }
+            );
             // A clean pass records and drops no diagnostic event.
             assert!(
                 stats.diagnostics.is_empty(),
@@ -1540,7 +1547,7 @@ mod tests {
         assert_eq!(stats.actor_opens, 2);
         assert_eq!(stats.channel_reopens_while_open, 0, "dormant is not open");
         assert_eq!(stats.content_blocks, 2);
-        assert_eq!(sink.closes, vec![2]);
+        assert_eq!(sink.closes, vec![(2, NetworkGuid(3), true)]);
         assert_eq!(sink.content_blocks[0].outer_net_guid, NetworkGuid(3));
         assert_eq!(sink.content_blocks[1].outer_net_guid, NetworkGuid(5));
     }
@@ -1827,7 +1834,7 @@ mod tests {
         let (reader, sink) = run_packets(&packets);
 
         // Then: the close succeeds without a header failure or failed reopen.
-        assert_eq!(sink.closes, vec![2]);
+        assert_eq!(sink.closes, vec![(2, NetworkGuid(3), false)]);
         assert_eq!(reader.stats().actor_closes, 1);
         assert_eq!(reader.stats().bunch_header_failures, 0);
         assert_eq!(reader.stats().failed_reopens_while_open, 0);

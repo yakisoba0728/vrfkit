@@ -1170,16 +1170,20 @@ mod tests {
             &[("/Script/G.Thing", 7, 2, &[(0, "A", 0)])],
             &[0u8; 16],
         );
-        // Move the declared frame offset one byte on: the tables still parse,
-        // and only the end-to-end check can tell.
+        // The tables still parse one byte on either side of the true offset.
         let w0 = u32::from_le_bytes(archive[0..4].try_into().unwrap());
-        archive[0..4].copy_from_slice(&(w0 + 1).to_le_bytes());
-        let mut cache = NetGuidCache::new();
-        let err = read_checkpoint_tables(&archive, &mut cache).unwrap_err();
-        assert!(
-            matches!(err, SchemaError::CheckpointFrameOffsetMismatch { .. }),
-            "expected a frame-offset mismatch, got {err}"
-        );
+        let end = archive.len() - 16;
+        for (word, expected) in [(w0 - 1, end - 1), (w0 + 1, end + 1)] {
+            archive[0..4].copy_from_slice(&word.to_le_bytes());
+            let mut cache = NetGuidCache::new();
+            assert_eq!(
+                read_checkpoint_tables(&archive, &mut cache).unwrap_err(),
+                SchemaError::CheckpointFrameOffsetMismatch {
+                    map_end: end,
+                    expected
+                }
+            );
+        }
     }
 
     /// Within one checkpoint (a fresh cache), two paths at one index are a

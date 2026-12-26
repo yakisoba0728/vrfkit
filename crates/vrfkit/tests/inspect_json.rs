@@ -34,6 +34,8 @@ fn inspect_json(name: &str, bytes: &[u8], extra: &[&str]) -> String {
 #[test]
 fn the_json_carries_every_header_and_info_field() {
     let info = Info {
+        network_version: 7,
+        timestamp: 0x0123_4567_89AB_CDEF,
         custom_versions: vec![(LOCAL_REPLAY, 7), ([1, 2, 3, 4], 9)],
         ..Info::default()
     };
@@ -46,7 +48,9 @@ fn the_json_carries_every_header_and_info_field() {
     let [a, b, c, d] = LOCAL_REPLAY;
     let local_replay = format!("{{ \"guid\": [{a}, {b}, {c}, {d}], \"version\": 7 }}");
     for expected in [
+        "\"network_version\": 7",
         "\"network_version\": 19",
+        "\"timestamp_ticks\": 81985529216486895",
         "\"network_checksum\": 287454020",
         "\"engine_network_protocol_version\": 32",
         "\"game_network_protocol_version\": 1432778632",
@@ -169,6 +173,8 @@ fn the_manifest_carries_the_header_versions_and_extension_text() {
     };
     // Three info entries against the header's two, so a swapped source shows.
     let info = Info {
+        network_version: 7,
+        timestamp: 0x0123_4567_89AB_CDEF,
         custom_versions: vec![(LOCAL_REPLAY, 7), ([1, 2, 3, 4], 9), ([5, 6, 7, 8], 1)],
         ..Info::default()
     };
@@ -177,7 +183,9 @@ fn the_manifest_carries_the_header_versions_and_extension_text() {
         &replay(BRANCH, &[3, 0, 0, 0, b'1', b'9', 0], &info),
     );
     for expected in [
+        "\"info_network_version\": 7",
         "\"header_network_version\": 19",
+        "\"timestamp_ticks\": 81985529216486895",
         "\"engine_network_protocol_version\": 32",
         "\"custom_version_count\": 2",
         "\"info_custom_version_count\": 3",

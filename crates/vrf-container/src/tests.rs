@@ -87,16 +87,17 @@ fn info_accepts_unknown_custom_version_guids() {
 fn info_valid_parses_summary() {
     let data = replay_info(&Info {
         friendly_name: "Match  ",
-        timestamp: 123456789,
+        network_version: 7,
+        timestamp: 0x0123_4567_89AB_CDEF,
         ..Default::default()
     });
     let (info, _offset) = info::parse_replay_info(&data).unwrap();
     assert_eq!(info.length_in_ms, 60000);
-    assert_eq!(info.network_version, 19);
+    assert_eq!(info.network_version, 7);
     assert_eq!(info.changelist, 1234);
     assert_eq!(info.friendly_name, "Match"); // trimmed
     assert!(!info.is_live);
-    assert_eq!(info.timestamp, 123456789);
+    assert_eq!(info.timestamp, 0x0123_4567_89AB_CDEF);
     assert!(!info.compressed);
     assert!(!info.encrypted);
     assert!(info.encryption_key.is_empty());
@@ -273,6 +274,22 @@ fn header_keeps_every_custom_version_entry_in_wire_order() {
     assert_eq!(
         header.custom_versions,
         vec![([0xAABB_CCDD, 2, 3, 4], -7), ([0; 4], 32)]
+    );
+}
+
+#[test]
+fn header_requires_both_supported_network_versions() {
+    let mut payload = header_payload();
+    payload[4..8].copy_from_slice(&20u32.to_le_bytes());
+    assert_err!(
+        header::parse_replay_header(&payload),
+        ContainerError::UnexpectedNetworkVersion { actual: 20 }
+    );
+    let mut payload = header_payload();
+    payload[16..20].copy_from_slice(&33u32.to_le_bytes());
+    assert_err!(
+        header::parse_replay_header(&payload),
+        ContainerError::UnexpectedEngineNetProtoVersion { actual: 33 }
     );
 }
 
@@ -493,6 +510,20 @@ fn replay_data(size: i32, memory: i32, body: &[u8]) -> Vec<u8> {
 /// not a codec stream.
 fn compressed_replay_data_needing_64_bytes() -> Vec<u8> {
     replay_data(12, 64, &[64, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn compressed_size_must_match_the_enclosing_archive_before_decode() {
+    let archive = archive_with_unread_input(&[3, 5, 8], 4);
+    let size = archive.len() as i32;
+    for delta in [-1, 1] {
+        let input = replay_data(size + delta, 3, &archive);
+        assert!(matches!(
+            decompress_replay_data(&input, true, false),
+            Err(ContainerError::OodleCompressedSizeMismatch { archive_size, expected })
+            if (archive_size, expected) == (size - 8, size + delta - 8)
+        ));
+    }
 }
 
 #[test]

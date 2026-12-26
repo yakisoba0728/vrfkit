@@ -207,6 +207,8 @@ pub struct Info {
     pub custom_versions: Vec<([u32; 4], i32)>,
     /// The friendly name.
     pub friendly_name: &'static str,
+    /// The info section's independent network version.
+    pub network_version: u32,
     /// The recording time stamp.
     pub timestamp: i64,
     /// The compression flag.
@@ -222,6 +224,7 @@ impl Default for Info {
             magic: 0x43F4_EFDD,
             custom_versions: vec![(LOCAL_REPLAY, 7)],
             friendly_name: "Match",
+            network_version: 19,
             timestamp: 42,
             compressed: false,
             encrypted: false,
@@ -240,7 +243,7 @@ pub fn replay_info(info: &Info) -> Vec<u8> {
         add_i32(&mut buf, version);
     }
     add_i32(&mut buf, 60_000); // length in ms
-    add_u32(&mut buf, 19); // network version
+    add_u32(&mut buf, info.network_version);
     add_u32(&mut buf, 1234); // changelist
     add_fstring(&mut buf, info.friendly_name);
     add_u32(&mut buf, 0); // is live
