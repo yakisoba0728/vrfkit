@@ -401,7 +401,7 @@ def summarize(document, out):
 def main(argv=None):
     return run_json_cli(__doc__, extract, summarize,
         argv, sources=[Path(__file__).with_name(name) for name in SOURCE_NAMES],
-        ensure_ascii=True, separators=(',', ':'), allow_nan=False)
+        separators=(',', ':'))
 
 
 if __name__=='__main__':

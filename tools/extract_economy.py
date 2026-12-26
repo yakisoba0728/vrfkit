@@ -645,8 +645,7 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
-                        indent=None, sort_keys=False)
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
 
 
 if __name__ == "__main__":

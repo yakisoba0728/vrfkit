@@ -34,9 +34,6 @@ By default the document holds distributions and per-player counts only.
 
 from __future__ import annotations
 
-import argparse
-import functools
-import sys
 from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -333,11 +330,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    extra = argparse.ArgumentParser(add_help=False)
-    extra.add_argument("--include-events", action="store_true")
-    options, rest = extra.parse_known_args(sys.argv[1:] if argv is None else argv)
-    return run_json_cli(__doc__, functools.partial(build, include_events=options.include_events),
-                        summarize, rest, sources=[Path(__file__)], spool_arrays=options.include_events)
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)], spool_arrays=True,
+                        switches={"include_events": "Include individual events alongside the counts."})
 
 
 if __name__ == "__main__":

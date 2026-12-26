@@ -1238,6 +1238,22 @@ class JsonStreamingTests(TempDirTestCase):
                 "rows": [[i, [i] * (i % 4)] for i in range(40)],
                 "mapping": {f"k{i}": {"x": [i] * (i % 5)} for i in range(30)}}
 
+    def test_extractor_switches_are_listed_by_the_parser_and_require_full_names(self):
+        import extract_input_events
+        import extract_map_targeting
+
+        for module, flag in ((extract_input_events, "--include-events"),
+                             (extract_map_targeting, "--recover-unresolved")):
+            with self.subTest(flag=flag):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as stop:
+                    module.main(["--help"])
+                self.assertEqual(stop.exception.code, 0)
+                self.assertIn(f"[{flag}]", output.getvalue())
+                with self.assertRaises(SystemExit) as stop:
+                    run_cli(module.main, "--export", self.tmp(), "--out", self.tmp() / "file", flag[:-1])
+                self.assertEqual(stop.exception.code, 2)
+
     def test_pieces_join_to_exactly_what_json_dumps_returns(self):
         doc = self.document()
         for limit in (1, 2, 5, 7, 4096):

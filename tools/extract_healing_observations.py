@@ -490,7 +490,7 @@ def summary(d, out):
 
 def main(argv=None):
     return run_json_cli(__doc__, extract, summary, argv, sources=SOURCES, spool_arrays=True,
-                        indent=2, sort_keys=True, allow_nan=False)
+                        indent=2, sort_keys=True)
 
 
 if __name__ == "__main__":

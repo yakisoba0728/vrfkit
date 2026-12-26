@@ -264,12 +264,14 @@ def run_file_cli(main, *, error_code=1) -> int:
 
 
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
-                 spool_arrays=False, **dumps) -> int:
+                 spool_arrays=False, switches=None, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`
     atomically unless --out is an export table, the manifest or one of
     `sources`, then print the lines `summary(document, out)` yields. Bad input
     prints FAILED and returns 1.
 
+    switches maps boolean keyword names to CLI help. Require complete
+    spellings when an extractor adds options to the shared parser.
     With spool_arrays, extract receives an array factory for append-only
     arrays in the document's top-level object. Each uses up to 1 MiB before
     spilling to a temporary file. Extraction, input checks and publication
@@ -277,10 +279,13 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     """
     import pyarrow as pa
 
-    parser = argparse.ArgumentParser(description=description)
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=not switches)
     parser.add_argument("--export", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    for name, help_text in (switches or {}).items():
+        parser.add_argument("--" + name.replace("_", "-"), action="store_true", help=help_text)
     args = parser.parse_args(argv)
+    kwargs = {name: getattr(args, name) for name in switches or ()}
     try:
         refuse_input_path(args.out, [*sources, Path(__file__), *protected_tables(args.export)])
         options = {"indent": None, "ensure_ascii": True, "allow_nan": False, **dumps}
@@ -290,7 +295,9 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
                     max_size=1 << 20, mode="w+", encoding="utf-8", newline=""))
                 return _Spool(file, options)
 
-            document = extract(args.export, array=array) if spool_arrays else extract(args.export)
+            if spool_arrays:
+                kwargs["array"] = array
+            document = extract(args.export, **kwargs)
             atomic_write_json(args.out, document, **options)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)

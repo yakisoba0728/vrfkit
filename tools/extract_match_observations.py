@@ -873,8 +873,7 @@ def extract(export_dir):
 
 def main(argv=None) -> int:
     sources = [Path(__file__).with_name(name) for name in source_files(__file__)]
-    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2,
-                        allow_nan=False)
+    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2)
 
 
 if __name__ == "__main__":

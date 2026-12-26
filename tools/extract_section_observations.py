@@ -601,7 +601,7 @@ def diagnostics(counts):
 
 def main(argv=None):
     return run_json_cli(__doc__, extract, lambda d, out: [f"wrote {out}", *diagnostics(d["counts"])],
-                        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True, allow_nan=False)
+                        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True)
 
 
 if __name__ == "__main__": raise SystemExit(main())

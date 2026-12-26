@@ -237,9 +237,7 @@ def main(argv: list[str] | None = None) -> int:
                   "Re-export before interpreting blind counts.", file=sys.stderr)
         return [json.dumps(totals, sort_keys=True)]
 
-    return run_json_cli(__doc__, build, summary,
-                        argv, sources=[Path(__file__)], spool_arrays=True,
-                        indent=2, allow_nan=False)
+    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], spool_arrays=True, indent=2)
 
 
 if __name__ == "__main__":

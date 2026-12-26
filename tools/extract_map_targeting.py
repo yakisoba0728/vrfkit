@@ -34,7 +34,6 @@ records under recovery (schema version 2). See docs/RECOVERED_RPCS.md.
 
 from __future__ import annotations
 
-import argparse
 import bisect
 from contextlib import closing
 from functools import partial
@@ -458,12 +457,9 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--recover-unresolved", action="store_true")
-    args, argv = parser.parse_known_args(argv)
-    extract = partial(build, recover_unresolved=args.recover_unresolved)
     sources = [Path(__file__).with_name(name) for name in source_files(__file__)]
-    return run_json_cli(__doc__, extract, summarize, argv, sources=sources)
+    return run_json_cli(__doc__, build, summarize, argv, sources=sources,
+                        switches={"recover_unresolved": "Recover confirmed clicks using checkpoint exports."})
 
 
 if __name__ == "__main__":

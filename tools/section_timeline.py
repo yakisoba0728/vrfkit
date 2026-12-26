@@ -432,7 +432,7 @@ def main(argv=None):
         f"wrote {out} ({d['packet_counts']['eligible']} packet-eligible, "
         f"{d['packet_counts']['resolved_from_strict_ineligible']} resolved)",
         *extract_section_observations.diagnostics(d["provenance"]["raw_observation_counts"])],
-        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True, allow_nan=False)
+        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True)
 
 
 if __name__ == "__main__":
