@@ -76,7 +76,7 @@ from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, check_typed_column,
                        checkpoint_groups, indexed_member, iter_selected, optional_scalar, parse_array,
-                       read_parquet, selected_guid_names, text_mask, unique_names)
+                       read_parquet, require_field_keys, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -226,9 +226,7 @@ def _read(export: Path, counts: Counter, pending) -> _Reads:
     for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
                                       require_columns=True, collect=(pending,)):
         name, actor, group = row["field_name"], row["actor_net_guid"], row["group_path"]
-        for key in ("actor_net_guid", "time_ms", "packet_id", "object_net_guid"):
-            if (row[key] is not None or key == "actor_net_guid") and not is_u32(row[key]):
-                raise InputError(f"fields row {ordinal} has invalid {key}")
+        require_field_keys(ordinal, row, optional_clocks=True)
         # Require the projection to agree with any raw evidence. Missing typed
         # values remain missing, including writes that interrupt a money history.
         if name == "Owner":

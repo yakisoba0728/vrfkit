@@ -226,6 +226,11 @@ class PairingTests(EventsFixture):
             self.assertEqual(len(readers), 2)
             self.assertTrue(all(reader.closed for reader in readers))
 
+    def test_no_capture_call_on_a_controller_that_is_its_own_component(self):
+        pair = call(10, 9, 256, seq_event(1))
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.build([dict(r, object_net_guid=CONTROLLER) for r in pair])
+
     def test_equal_invalid_coordinates_cannot_pair_two_capture_rows(self):
         for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid"):
             for value in (True, 3.0, -1, 1 << 32, None):

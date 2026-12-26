@@ -104,6 +104,13 @@ class RoundSnapshotTests(EconomyFixture):
         document = economy.build(self.write(rows, **kw))
         return document, {r["subject"]: r for r in document["round_snapshots"]}
 
+    def test_money_requires_a_component_distinct_from_its_actor(self):
+        rows = self.rows()
+        money = next(r for r in rows if r["field_name"] == "Money")
+        money["object_net_guid"] = money["actor_net_guid"]
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.snapshots(rows)
+
     def test_a_subobject_owner_cannot_authorize_a_snapshot(self):
         rows = self.rows()
         next(r for r in rows if r["actor_net_guid"] == A["info"])["object_net_guid"] = 12

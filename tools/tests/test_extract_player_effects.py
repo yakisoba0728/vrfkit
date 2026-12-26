@@ -151,6 +151,10 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["player_blind_update"], 0)
         self.assertEqual(doc["records"][0]["values"]["CausingActor"], 100)
 
+    def test_active_blinds_reject_a_self_owned_component(self):
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.export([dict(r, object_net_guid=20) for r in self.blind(20)])
+
     def test_invalid_coordinates_in_other_groups_cannot_affect_an_observation(self):
         row = self.row(20, "MulticastPlayContinuousEffect.EffectID", 51, rpc=True)
         unrelated = dict(row, group_path="Other", time_ms=None, actor_net_guid=None)

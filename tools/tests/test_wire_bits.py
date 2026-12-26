@@ -991,6 +991,18 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(KeyError, "missing"):
             wire.read_selected(path, ["t", "missing"], mask)
 
+    def test_selected_coordinates_never_accept_an_actor_as_its_own_subobject(self):
+        for kind in (pa.uint32(), pa.int64(), pa.uint64()):
+            actor = pa.array([6, 4, 0, 2, 8], pa.uint32())
+            obj = pa.array([6, None, 0, 4, 8], kind)
+            for values in (obj, obj.dictionary_encode()):
+                with self.subTest(kind=values.type):
+                    batch = pa.record_batch([actor, values], names=["actor_net_guid", "object_net_guid"])
+                    args = ("actor_net_guid",), ("object_net_guid",)
+                    wire.require_selected_keys(batch, pa.array([False, True, True, True, None]), *args)
+                    with self.assertRaisesRegex(ValueError, "object_net_guid"):
+                        wire.require_selected_keys(batch, pa.array([False, True, True, True, True]), *args)
+
     def test_field_coordinates_are_validated_only_for_the_selected_rows(self):
         selected = pa.array([True, False, None])
         for dtype in (pa.uint32(), pa.int64(), pa.uint64()):

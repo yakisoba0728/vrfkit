@@ -108,6 +108,10 @@ class PlayerStateTests(ProfileFixture):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "game_specific_data"):
                 self.build([], game_specific=value)
 
+    def test_a_callout_component_cannot_be_the_pawn_itself(self):
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.build([row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", object_net_guid=A["pawn"], value_i64=7)])
+
     def test_float_profile_join_keys_are_not_coerced(self):
         self.write([row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", value_i64=7)])
         self.assert_rejects_float_keys(profiles, ("actors", "actor_net_guid"),

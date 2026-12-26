@@ -109,12 +109,12 @@ _FIELD_KEYS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid")
 _CHANNEL_KEYS = (*_FIELD_KEYS, "channel_index")
 
 
-def _invalid_field_key(row, first, keys):
+def _invalid_field_key(row, first, keys, optional_clocks=False):
     for key in keys:
         value = row[key]
         if value != first[key]:
             return key
-        if value is None and key == "object_net_guid":
+        if value is None and (key == "object_net_guid" or optional_clocks and key in ("time_ms", "packet_id")):
             continue
         if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
             return key
@@ -182,9 +182,9 @@ def require_field_clock(ordinal, row):
     require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id")
 
 
-def require_field_keys(ordinal, row):
+def require_field_keys(ordinal, row, *, optional_clocks=False):
     """Check coordinates used to group property writes and RPC parameters."""
-    if key := _invalid_field_key(row, row, _FIELD_KEYS):
+    if key := _invalid_field_key(row, row, _FIELD_KEYS, optional_clocks):
         raise InputError(f"fields row {ordinal} has invalid {key}")
 
 
@@ -940,15 +940,25 @@ def require_selected_keys(batch, selected, required, nullable=()):
     Native uint32 columns already establish the range. For older exports,
     select before casting so even a negative foreign value is irrelevant.
     """
-    for key in (*required, *nullable):
+    keys = (*required, *nullable)
+    pair = "actor_net_guid" in keys and "object_net_guid" in keys
+    guids = {}
+    for key in keys:
         values = batch.column(key)
-        if values.type == pa.uint32() and (not values.null_count or key in nullable):
+        identity = pair and key in ("actor_net_guid", "object_net_guid")
+        if not identity and values.type == pa.uint32() and (not values.null_count or key in nullable):
             continue
         hits = values.filter(selected)
         if key in required and hits.null_count:
             raise InputError(f"fields.parquet has a null {key}")
         if len(hits) > hits.null_count:
-            uint32_column(hits, key, "fields")
+            checked = uint32_column(hits, key, "fields")
+            if identity:
+                guids[key] = checked
+    if len(guids) == 2:
+        actor, obj = guids["actor_net_guid"], guids["object_net_guid"]
+        if pc.any(pc.and_(pc.not_equal(obj, 0), pc.equal(actor, obj))).as_py():
+            raise InputError("fields.parquet has a self-referential object_net_guid")
 
 
 def movement_key(batch, name):

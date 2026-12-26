@@ -337,7 +337,7 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
             if not obj:
                 streams.missing_component_guid += 1
                 continue
-            if owners.setdefault((group, obj), actor) != actor:
+            if owners.setdefault(obj, actor) != actor:
                 raise InputError(f"conflicting actor for component {obj}")
             if name == "AuthResourceAmount" and path_of.get(obj) != MAGAZINE_PATH:
                 continue

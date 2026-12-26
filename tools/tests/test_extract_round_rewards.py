@@ -114,6 +114,14 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def build(self, rows, **kw):
         return rr.build(self.write(rows, **kw))
 
+    def test_a_reward_balance_cannot_come_from_a_self_owned_component(self):
+        path = self.write(won_round()) / "fields.parquet"
+        table = read_parquet(path)
+        components = [STATE_GUID if name == MONEY else None for name in table["group_path"].to_pylist()]
+        pq.write_table(table.append_column("object_net_guid", pa.array(components, pa.uint32())), path)
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            rr.build(self.export)
+
     def test_credits_are_the_little_endian_second_window_and_the_round_end_agrees(self):
         rows, counts, problems = self.build(won_round(values={1: 3000, 4: 2, 5: -1}))
         self.assertEqual(problems, [])
