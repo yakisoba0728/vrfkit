@@ -7,36 +7,64 @@ use std::sync::Arc;
 use super::RecordProvenance;
 use crate::{ActorRecord, FieldRecord};
 
+/// Physical actor ordinal and the two independent replay coordinates.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stamp {
+    pub ordinal: u64,
+    pub packet: u32,
+    pub time: u32,
+}
+
+impl Stamp {
+    pub fn by(self, at: RecordProvenance) -> bool {
+        self.packet <= at.packet_id && self.time <= at.time_ms
+    }
+}
+
 #[derive(Debug)]
-struct Actor {
-    class: Arc<str>,
+pub(super) struct Actor {
+    pub class: Arc<str>,
+    pub opened: Stamp,
     packet: u32,
     time: u32,
     channel: u32,
     dormant: bool,
-    closed: Option<(u32, u32)>,
+    pub closed: Option<Stamp>,
 }
 
 impl Actor {
+    pub fn active(&self, at: RecordProvenance) -> bool {
+        self.opened.by(at) && self.before_close(at.packet_id, at.time_ms)
+    }
+
     // A close in the same packet can follow the observation.
     fn before_close(&self, packet: u32, time: u32) -> bool {
         self.closed
-            .is_none_or(|(end, ms)| packet <= end && time <= ms)
+            .is_none_or(|end| packet <= end.packet && time <= end.time)
     }
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Actors(BTreeMap<u32, Option<Actor>>);
+pub(super) struct Actors {
+    entries: BTreeMap<u32, Option<Actor>>,
+    pub rows: u64,
+}
 
 impl Actors {
     // Remember rejected GUIDs so an incompatible re-open cannot erase the
     // earlier evidence. Only a same-class wake may change the channel.
     pub fn observe(&mut self, row: &ActorRecord, accept: impl FnOnce(&str) -> bool) {
+        let at = Stamp {
+            ordinal: self.rows,
+            packet: row.packet_id,
+            time: row.time_ms,
+        };
+        self.rows += 1;
         let guid = row.actor_net_guid;
         if guid == 0 || guid & 1 != 0 {
             return;
         }
-        let entry = match self.0.entry(guid) {
+        let entry = match self.entries.entry(guid) {
             Entry::Vacant(slot) => {
                 let class = row
                     .class_path
@@ -44,6 +72,7 @@ impl Actors {
                     .filter(|s| row.event == "open" && accept(s));
                 slot.insert(class.map(|name| Actor {
                     class: Arc::clone(name),
+                    opened: at,
                     packet: row.packet_id,
                     time: row.time_ms,
                     channel: row.channel_index,
@@ -70,14 +99,18 @@ impl Actors {
                 actor.dormant = false;
             }
             "close" if actor.closed.is_none() && actor.channel == row.channel_index => {
-                actor.closed = Some((row.packet_id, row.time_ms));
+                actor.closed = Some(at);
             }
             _ => *entry = None,
         }
     }
 
+    pub fn get(&self, guid: u32) -> Option<&Actor> {
+        self.entries.get(&guid)?.as_ref()
+    }
+
     pub fn class_at(&self, row: &FieldRecord) -> Option<&str> {
-        let actor = self.0.get(&row.actor_net_guid)?.as_ref()?;
+        let actor = self.get(row.actor_net_guid)?;
         (actor.packet <= row.packet_id
             && actor.time <= row.time_ms
             && actor.channel == row.channel_index
@@ -87,9 +120,7 @@ impl Actors {
 
     /// Check again on completion for a later contradictory open or close.
     pub fn consistent(&self, source: RecordProvenance) -> bool {
-        self.0
-            .get(&source.actor_net_guid)
-            .and_then(Option::as_ref)
-            .is_some_and(|actor| actor.before_close(source.packet_id, source.time_ms))
+        self.get(source.actor_net_guid)
+            .is_some_and(|a| a.active(source))
     }
 }

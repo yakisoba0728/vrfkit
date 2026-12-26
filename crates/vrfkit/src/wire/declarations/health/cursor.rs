@@ -241,7 +241,7 @@ fn word(row: &FieldRecord) -> Result<[u8; 4], Error> {
     raw.try_into().map_err(|_| Error::Code)
 }
 
-fn float(row: &FieldRecord) -> Result<f32, Error> {
+pub(crate) fn float(row: &FieldRecord) -> Result<f32, Error> {
     let value = f32::from_le_bytes(word(row)?);
     (value.is_finite()
         && (row.value.is_none()
@@ -260,13 +260,9 @@ fn window(raw: &[u8], bits: u32) -> Result<BitReader<'_>, Error> {
     BitReader::with_bit_len(raw, u64::from(bits)).map_err(|_| Error::Code)
 }
 
-fn reference(row: &FieldRecord) -> Result<u32, Error> {
+pub(crate) fn reference(row: &FieldRecord) -> Result<u32, Error> {
     let (raw, bits) = payload(row)?;
-    let mut reader = window(raw, bits)?;
-    let value = packed(&mut reader)?;
-    if !reader.at_end() || raw.len() != (bits as usize) / 8 {
-        return Err(Error::Code);
-    }
+    let value = vrf_decode::replicated::net_guid(raw, bits).map_err(|_| Error::Code)?;
     integer(row, value)
 }
 

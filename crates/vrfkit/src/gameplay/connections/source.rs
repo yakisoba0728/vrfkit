@@ -52,11 +52,6 @@ impl Layout {
             _ if view == 50 => Some((JANUS, 26)),
             _ => Some((BASE, 29)),
         };
-        let spawn = match version {
-            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" => 210,
-            _ if base == Some((JANUS, 26)) => 195,
-            _ => 198,
-        };
         Ok(Self {
             build: branch.into(),
             view,
@@ -66,7 +61,7 @@ impl Layout {
             } else {
                 2
             },
-            spawn,
+            spawn: crate::gameplay::identity::spawn_slot(version),
         })
     }
 

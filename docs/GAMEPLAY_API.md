@@ -7,6 +7,7 @@ Parquet. The low-level [Event helpers](#contract),
 [input and inventory tracker](#controller-inputs-and-inventory),
 [connection history](#connection-history),
 [gameplay effect histories](#gameplay-effect-histories),
+[damage and health histories](#damage-and-health-histories),
 [target registrations](#target-registrations),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
@@ -432,6 +433,81 @@ snapshots. To inspect the original changed items, context or either nested
 array, read `wire::Value::GameplayEffects` in the same callback. Snapshot
 observations use their own registry. These updates do not establish an
 ability cast or identify a player to credit.
+
+## Damage and health histories
+
+Use `gameplay::health::read_path` for the main-stream calls and the earlier
+observations that support each comparison. The [wire reader](RUST_API.md#damage-and-health-calls)
+also exposes individual calls while their original rows are still available.
+
+```rust
+use vrfkit::gameplay::health::{self, TOLERANCE, Update};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = health::read_path("match.vrf")?;
+    for link in history.links() {
+        let call = &history.calls()[link.call];
+        if let Ok(value) = &call.result {
+            if let Update::Heal(heal) = &value.update {
+                let recipient = link.recipient.map(|b| b.player_state_net_guid);
+                println!("{} ms, recipient {:?}, heal {}",
+                         call.source.time_ms, recipient, heal.heal_taken);
+            }
+        }
+    }
+    for section in history.balances() {
+        if let Some(diff) = section.residual.filter(|d| d.abs() > TOLERANCE) {
+            let call = &history.calls()[section.call];
+            println!("row {}, section {}, difference {diff}",
+                     call.fields.start, section.section.component_net_guid);
+        }
+    }
+    println!("{} rejected calls, transport {:?}",
+             history.coverage.rejected_calls, replay.block_verdict());
+    Ok(())
+}
+```
+
+For an existing pass, select `health::Builder::WIRE_ROUTES` or a superset.
+Pass every callback to a fresh `health::Builder::default()` with
+`builder.observe(&event)`, then call `builder.finish(&summary)` after a
+successful read. Completion verifies the branch, main actor and field
+totals, actor continuity and all five route counts. A failed callback
+invalidates that builder. A malformed call stays in `calls()` with its
+error and range and interrupts the affected actor's section comparisons.
+Checkpoint callbacks never enter the history.
+
+| History | Interpretation |
+|---|---|
+| `calls()` | Physical main field ranges, the route and typed result. `amount_residual` compares damage taken plus signed deltas or the restoration amount minus its delta. It is absent for omitted lists and independent section broadcasts. |
+| `balances()` | One entry per transmitted section in wire order. `previous` and `prior_to_previous` index the same slice. A missing registry path leaves the reference intact. A null or repeated reference never starts a comparison. |
+| `sweeps()` | Consecutive section broadcasts in the same millisecond with the same handler, respawn number and distinct section set. Each has a different leading section and the next event index. A complete sweep has every section in the lead once. `changed_sections` lists any balance differences within it. |
+| `assists()` | One entry per assist. Use `call` and `element_index` to find the original values. PlayerState and dynamic equipment openings are actor ordinals. A class reference has a declared class and package and no actor opening. |
+| `evidence()` | Relevant body, owner, instigator and transform writes. An invalid later reference shadows an earlier assignment. A zero reference stays explicit. |
+| `links()` | One record per decoded heal, decay or section broadcast. Each recipient or sender requires reciprocal earlier PlayerState and SpawnedCharacter references in live actors. A controller needs both matching Owner writes. An ability origin carries the full measured owner chain and independent instigator writes. |
+| `intervals()` | Two adjacent observations of the same leading section and source. Each interval keeps the balance difference and comparison change separately. Rates divide that change by a strictly positive elapsed clock only. |
+
+A section comparison requires the same actor, handler and channel, earlier
+physical rows, and nondecreasing packet numbers and replay times. The
+comparison adds the signed delta for damage and healing, and subtracts it
+for decay and independent section broadcasts. `opposite_residual` checks
+the other sign. `prior_to_previous_residual` checks an older observation.
+`TOLERANCE` is 0.00002 and affects counts only. All three comparisons keep
+the reported result, even when none of them balance.
+
+Transform times belong to an actor and replay millisecond. A single
+matching-channel write can corroborate several calls. Two or three writes
+require as many heal or decay calls of one kind, alternating strictly in
+both packet and field order with increasing transform times. If that
+check fails, `clock.rows` retains the candidates and `clock.reading` is
+absent. Network time comes from the section broadcast. Replay time
+comes from the packet. Each rate uses only its own clock.
+
+Memory grows with actor lifetimes, relevant writes and calls, including
+candidate clock rows retained until matching. To process just the original
+calls with packet-local storage, select `vrfkit::wire::health::ROUTES` and
+consume `Value::Health` in the Reader callback. The existing match CLI and
+`gameplay::damage_events` projection keep their original scope.
 
 ## Target registrations
 

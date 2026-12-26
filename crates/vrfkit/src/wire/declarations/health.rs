@@ -15,6 +15,12 @@ use super::{
     source_component,
 };
 use cursor::Cursor;
+pub(crate) use cursor::{float as field_float, reference as field_guid};
+
+pub(crate) fn measured(branch: &str) -> Option<&str> {
+    super::Plan::new(branch)?;
+    branch.strip_prefix("++Ares-Core+release-")
+}
 use std::sync::Arc;
 use vrf_bitio::BitReader;
 pub use vrf_decode::FVector;
@@ -127,15 +133,26 @@ pub struct Point {
 #[non_exhaustive]
 pub struct Assist {
     pub values: AssistValues,
+    /// Class name and package, populated only for a nonzero class reference.
+    pub equippable_class: Option<Arc<str>>,
     pub equippable_package: Option<Arc<str>>,
     /// A missing tag member and a transmitted 65535 both have no name.
     /// The raw tag index in the values distinguishes them.
     pub tag_name: Option<String>,
 }
 
+/// The placed object, world and section names in the live registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlacedActor {
+    pub actor_path: Arc<str>,
+    pub level_path: Arc<str>,
+    pub section_path: Arc<str>,
+}
+
 /// A healing update with its one transmitted section. Placed actors and
 /// two measured character forms omit some or all source parameters.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Heal {
     pub heal_taken: f32,
@@ -143,6 +160,7 @@ pub struct Heal {
     pub event_instigator: Option<u32>,
     pub event_instigator_pawn: Option<u32>,
     pub heal_causer: Option<u32>,
+    pub placed_actor: Option<Box<PlacedActor>>,
 }
 
 /// Overheal decay. Preserve the wire sign of each amount.

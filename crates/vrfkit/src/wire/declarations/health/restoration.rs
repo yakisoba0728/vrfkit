@@ -2,8 +2,8 @@
 //! broadcasts have measured actor, build and registry constraints.
 
 use super::{
-    Change, Cursor, Error, Heal, NetGuidCache, OverhealDecay, Route, SectionLifeChange, Update,
-    require,
+    Change, Cursor, Error, Heal, NetGuidCache, OverhealDecay, PlacedActor, Route,
+    SectionLifeChange, Update, require,
 };
 use vrf_decode::life_changes;
 
@@ -124,14 +124,15 @@ impl Layout {
             event_instigator: None,
             event_instigator_pawn: None,
             heal_causer: None,
+            placed_actor: None,
         };
         if placed {
-            check_placed(
+            heal.placed_actor = Some(Box::new(check_placed(
                 cache,
                 actor,
                 args.first.object_net_guid.ok_or(Error::Declaration)?,
                 change.component_net_guid,
-            )?;
+            )?));
         } else if args.has(7)? {
             let (instigator, pawn) = source(args)?;
             heal.event_instigator = Some(instigator);
@@ -175,7 +176,7 @@ fn check_placed(
     actor: u32,
     component: u32,
     section: u32,
-) -> Result<(), Error> {
+) -> Result<PlacedActor, Error> {
     let outer = |id| {
         cache
             .get_outer_guid(id)
@@ -210,7 +211,13 @@ fn check_placed(
             && outer(section)? == actor
             && path(section)? == label
             && placed_actor(map, name),
-    )
+    )?;
+    let named = |id| cache.get_path_arc_by_guid(id).ok_or(Error::Declaration);
+    Ok(PlacedActor {
+        actor_path: named(actor)?,
+        level_path: named(world)?,
+        section_path: named(section)?,
+    })
 }
 
 fn placed_actor(map: &str, name: &str) -> bool {

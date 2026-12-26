@@ -10,7 +10,16 @@ use crate::{ActorRecord, FieldRecord, MovementProvenance, MovementRecord, Replay
 
 use super::ActorReference;
 
-const SPAWNED_CHARACTER_CHECKSUM: u32 = 1_413_303_948;
+pub(super) const SPAWNED_CHARACTER_CHECKSUM: u32 = 1_413_303_948;
+
+/// Slot after checking the full replay branch against the measured set.
+pub(super) fn spawn_slot(version: &str) -> u32 {
+    match version {
+        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" => 210,
+        "11.11" | "12.00" | "12.01" | "12.02" | "12.03" | "12.04" | "12.05" => 195,
+        _ => 198,
+    }
+}
 
 /// A validated body reference, borrowing the complete unmodified field row.
 /// This does not resolve an account or establish a kill credit.

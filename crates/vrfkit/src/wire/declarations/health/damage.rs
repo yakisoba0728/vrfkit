@@ -217,6 +217,7 @@ fn assists(
     let items = layout.decode(raw, bits, kind)?;
     let mut result = Vec::with_capacity(items.len());
     for values in items {
+        let mut equippable_class = None;
         let mut equippable_package = None;
         match values.equippable {
             None => (),
@@ -233,6 +234,7 @@ fn assists(
                 ))?;
                 if guid != 0 {
                     require(game_class(cache, guid))?;
+                    equippable_class = cache.get_path_arc_by_guid(guid);
                     equippable_package = cache.get_outer_path_arc(guid);
                 }
             }
@@ -258,6 +260,7 @@ fn assists(
         };
         result.push(Assist {
             values,
+            equippable_class,
             equippable_package,
             tag_name,
         });

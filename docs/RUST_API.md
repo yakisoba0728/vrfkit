@@ -604,6 +604,7 @@ member declarations before invoking them.
 
 ### Damage and health calls
 
+For a full history, see [damage and health histories](GAMEPLAY_API.md#damage-and-health-histories).
 Pass `vrfkit::wire::health::ROUTES` to `ReadOptions::with_wire_routes` for
 the five broadcasts. Match `Value::Health(call)` and then `call.update`.
 The reader checks one original RPC at a time, including its prefix, packed
@@ -630,7 +631,8 @@ and counts the list only once.
   same main stream before attributing an assist.
 - `Update::Heal` distinguishes an omitted instigator, pawn or causer from
   an explicit null. The shorter forms require a matching placed actor or
-  a measured character, section and branch.
+  a measured character, section and branch. For a placed actor, `placed_actor`
+  preserves the object, world and section names from the live registry.
 - `Update::OverhealDecay` and `Update::SectionLifeChange` retain section
   signs exactly. Treat the section result and delta as separate observations.
   Summing the deltas does not establish a character's total health.
