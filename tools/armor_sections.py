@@ -180,7 +180,7 @@ def decode(reader, rows):
     previous, amount, array_row = -1, None, None
     elements = dict.fromkeys(("element_count", "unresolved_references", "delta_sum", "armor", "null_element"))
     for (i, row), suffix in zip(rows, expected):
-        if (i <= previous or not same_coordinates(row, first)
+        if (type(i) is not int or i <= previous or not same_coordinates(row, first)
                 or row.get("checkpoint_index") is not None or row.get("checkpoint_id") is not None
                 or row["field_name"] != fn + "." + suffix):
             raise WireError("armor_damage_coordinates")

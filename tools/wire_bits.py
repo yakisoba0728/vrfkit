@@ -955,7 +955,7 @@ def _selected_checkpoint_groups(groups, keys, select, slots):
     return selected, conflicts
 
 
-def checkpoint_labels(table, labels):
+def checkpoint_labels(table, labels, selected=None):
     """A single label per index. Legacy tables can omit the label entirely."""
     indices = checkpoint_coordinate(table, "checkpoint_index")
     if indices.null_count:
@@ -964,6 +964,8 @@ def checkpoint_labels(table, labels):
         return
     require_text_columns(table.schema, "checkpoint_id")
     identities = pa.table({"index": indices, "label": pc.cast(table["checkpoint_id"], pa.string())})
+    if selected is not None:
+        identities = identities.filter(selected)
     for index, label in column_rows(identities.group_by(["index", "label"], use_threads=False).aggregate([])):
         if not label or labels.setdefault(index, label) != label:
             raise InputError("invalid or conflicting checkpoint_id")

@@ -13,7 +13,7 @@ from effect_links import actor_ref
 from inventory_slots import reference
 import recovered_rpcs
 import rpc_signatures as sig
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, check_typed_column, field_scope, same_coordinates
 
 BASIC = sig.DAMAGE_CLASSES[sig.ARMOR]
 NATIVE = sig.DAMAGE_CLASSES[sig.PREVENT]
@@ -66,14 +66,11 @@ def _identity(row, name, checksum=None):
         raise WireError("armor_member_identity")
 
 
+_PROJECTIONS = {bool: "value_bool", int: "value_i64", float: "value_f64", None: None}
+
+
 def typed(row, kind):
-    """Only the named leaf may also carry a matching scalar projection."""
-    if row.get("value_str") is not None:
-        raise WireError("armor_typed_value")
-    for col, dtype in (("value_bool", bool), ("value_i64", int), ("value_f64", float)):
-        value = row.get(col)
-        if value is not None and (kind is not dtype or type(value) is not dtype):
-            raise WireError("armor_typed_value")
+    check_typed_column(row, _PROJECTIONS[kind], "armor_typed_value")
 
 
 def _marker(row, name, *, terminated=False):
@@ -293,13 +290,15 @@ class Decoder:
         if len(rows) not in (1, 2):
             raise WireError("armor_group")
         i, first = rows[0]
-        if not self.checkpoint and (first.get("checkpoint_index") is not None or first.get("checkpoint_id") is not None):
+        if not field_scope(first, first.get("checkpoint_index") if self.checkpoint else None):
             raise WireError("armor_population")
+        if any(type(k) is not int or k < 0 or not same_coordinates(r, first) for k, r in rows):
+            raise WireError("armor_coordinates")
         group, obj, actor = (first[k] for k in ("group_path", "object_net_guid", "actor_net_guid"))
         if len(rows) == 2:
             j, other = rows[1]
             if (group not in SECTION_CACHES or first["handle"] != 2 or j != i + 1
-                    or any(first.get(k) != other.get(k) for k in SAME_CALL)):
+                    or not field_scope(other, None)):
                 raise WireError("armor_pair")
         opened = self.actors.at(actor, first)
         if (not opened or opened["class_path"] not in ITEMS

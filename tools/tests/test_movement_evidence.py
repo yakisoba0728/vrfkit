@@ -190,6 +190,22 @@ class CheckpointActors(TempDirTestCase):
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                     checkpoint_registries(root, {2})
 
+    def test_only_requested_labels_are_checked_even_in_a_shared_row_group(self):
+        for size in (1, 2):
+            root = self.tmp()
+            states = [{"checkpoint_index": 0, "checkpoint_id": None}, {"checkpoint_index": 1, "checkpoint_id": "a"}]
+            pq.write_table(pa.Table.from_pylist([dict(row, net_guid=8, path="p", outer_net_guid=2) for row in states]),
+                           root / "checkpoint_net_guids.parquet", row_group_size=size)
+            pq.write_table(pa.Table.from_pylist([dict(lifecycle("open", 4, 1), **row) for row in states]),
+                           root / "checkpoint_actors.parquet", row_group_size=size)
+            with self.subTest(size=size):
+                labels = {}
+                guids, _ = checkpoint_registries(root, {1}, labels=labels)
+                self.assertEqual(labels, {1: "a"})
+                self.assertEqual(guids, {1: {8: ("p", 2)}})
+                with self.assertRaisesRegex(ValueError, "checkpoint_id"):
+                    checkpoint_registries(root, {1}, labels={1: "b"})
+
     def test_invalid_requested_scope_is_refused_before_opening_either_table(self):
         for scope in (-1, False, 2., 2**32):
             with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "checkpoint_index"):

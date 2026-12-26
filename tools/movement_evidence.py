@@ -11,8 +11,9 @@ import pyarrow.parquet as pq
 
 from domain_lifetimes import Dormancy
 from export_scan import is_u32
-from wire_bits import (InputError, column_records, iter_selected, movement_key, read_parquet,
-                       require_checkpoint_keys, require_projection, require_u32_keys, uint32_column)
+from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
+                       read_parquet, require_checkpoint_keys, require_projection, require_u32_keys,
+                       rows_at, selected_batches, uint32_column)
 
 
 class Actors:
@@ -94,7 +95,7 @@ class Actors:
         return found
 
 
-def checkpoint_registries(export, scopes, *, include_static=False):
+def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     """Load selected snapshots, retaining global actor row ordinals."""
     guids = {i: {} for i in scopes}
     if not guids:
@@ -102,14 +103,22 @@ def checkpoint_registries(export, scopes, *, include_static=False):
     if not all(map(is_u32, guids)):
         raise InputError("invalid checkpoint_index in requested snapshots")
     wanted = pa.array(sorted(guids), pa.uint32())
+    labels = {} if labels is None else labels
 
     def mask(batch):
         require_checkpoint_keys(batch, "checkpoint_index")
         return pc.is_in(uint32_column(batch["checkpoint_index"], "checkpoint_index", "checkpoint"), wanted)
 
     def selected(name, columns, *, as_tuple=False):
-        return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
-                             mask, probe_columns=["checkpoint_index"], as_tuple=as_tuple)
+        path = export / ("checkpoint_" + name + ".parquet")
+        keys = ["checkpoint_index", *columns]
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            require_projection(source, keys)
+            for ordinal, batch, keep in selected_batches(
+                    source, [*keys, "checkpoint_id"], mask, probe_columns=["checkpoint_index"]):
+                checkpoint_labels(batch, labels, keep)
+                yield from rows_at(batch.select(keys), pc.indices_nonzero(keep), ordinal,
+                                   tuple_columns=keys if as_tuple else None)
 
     for _, (index, guid, path, outer) in selected("net_guids", ["net_guid", "path", "outer_net_guid"],
                                                  as_tuple=True):

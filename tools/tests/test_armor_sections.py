@@ -91,6 +91,14 @@ def swap(rows, at=-2, **changes):
 
 
 class SectionTests(unittest.TestCase):
+    def test_non_integer_ordinals_cannot_form_a_damage_projection(self):
+        for position in range(3):
+            rows = call()
+            i, row = rows[position]
+            rows[position] = (float(i), row)
+            with self.subTest(position=position), self.assertRaises(WireError):
+                sections.decode(environment(), rows)
+
     def test_coordinate_types_are_checked_before_a_section_join(self):
         indices, source = zip(*call())
         for key, changed in rpc_key_aliases(source):
