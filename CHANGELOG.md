@@ -147,6 +147,9 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   shared readers. A member with an out-of-range handle or a different
   exported slot invalidates its own checkpoint scope.
 
+- Tie spike custody to one actor lifetime and retain the order of inventory
+  changes within a frame. Map clicks use the ability actor's owner through
+  the click row. Multi-click vector checks require exact finite coordinates.
 - Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
   `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
   for opening contacts, trades and last-player windows. `match_report.py`

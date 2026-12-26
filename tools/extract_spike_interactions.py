@@ -61,16 +61,15 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
-from domain_lifetimes import Dormancy
+from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
 from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, iter_selected, optional_scalar,
-                       read_selected, require_field_keys, string_codes, string_flags, text_mask,
-                       unique_names, vector_double)
+                       read_selected, require_field_keys, string_codes, string_flags, unique_names,
+                       vector_double)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -136,8 +135,6 @@ COUNT_KEYS = (
     "Instigator object references read from raw bits", "Instigator rows without a usable value",
     "defuse attempts ended by the bomb actor closing",
 )
-#: Sorts after every packet-order position of its own (time_ms, packet_id).
-_END_OF_PACKET = float("inf")
 
 
 def _field_code(value):
@@ -217,37 +214,6 @@ def _site_letters(export: Path, counts) -> dict:
     return out
 
 
-def _actor_events(export: Path):
-    """One timeline of lifetime boundaries per GUID. A wake continues its open.
-
-    Opens precede the fields of a packet and closes follow them. On a legacy
-    export without actor packet IDs the same rule covers the whole millisecond.
-    """
-    path = export / "actors.parquet"
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        packets = "packet_id" in source.schema_arrow.names
-    columns = ["actor_net_guid", "event", "time_ms", "class_path", *(["packet_id"] if packets else [])]
-    wanted = pa.array(["open", "dormant", "close"])
-    table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
-                          u32_keys=("actor_net_guid", "time_ms"), nullable_u32=("packet_id",),
-                          text_columns=("event", "class_path"))
-    events, dormancy = defaultdict(list), Dormancy()
-    for guid, event, time, name, packet in zip(
-            table["actor_net_guid"], table["event"], table["time_ms"], table["class_path"],
-            table.get("packet_id", [None] * len(table["event"])), strict=True):
-        if dormancy.continues(guid, event) or event == "dormant":
-            continue
-        order = -1 if event == "open" else _END_OF_PACKET
-        events[guid].append(((time, order if packet is None else packet, order), event, name))
-    spawns = {}
-    for guid, history in events.items():
-        history.sort(key=itemgetter(0))
-        for index, (position, event, path) in enumerate(history, 1):
-            if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX):
-                spawns[guid, index] = position[0]
-    return events, spawns
-
-
 def _new_defuse(time_ms, packet, bomb, defuser):
     return {"bomb_net_guid": bomb["guid"], "start_time_ms": time_ms, "start_packet_id": packet,
             "end_time_ms": None, "end_packet_id": None, "duration_ms": None, "outcome": None,
@@ -288,7 +254,7 @@ def _scan(export: Path, counts: Counter, events) -> tuple:
                                 "destination_net_guid": row["actor_net_guid"], "location": location})
             else:
                 guid = row["actor_net_guid"]
-                index = bisect.bisect_right(events.get(guid, ()), (time_ms, packet, ordinal), key=itemgetter(0))
+                index = lifetime_index(events.get(guid, ()), (time_ms, packet, ordinal))
                 row["lifetime"] = guid, index
                 writes.append((ordinal, row))
         if first_call < len(calls):
@@ -327,7 +293,7 @@ def _close_open_defuses(bombs: dict, events: dict, counts: Counter) -> None:
         if index < len(history) and history[index][1] == "close":
             time_ms, packet, _ = history[index][0]
             counts["defuse attempts ended by the bomb actor closing"] += 1
-            _close_defuse(attempt, bomb, time_ms, None if packet == _END_OF_PACKET else packet,
+            _close_defuse(attempt, bomb, time_ms, None if packet == END_OF_PACKET else packet,
                           "bomb_closed")
         else:
             counts["defuse attempts still open at the end"] += 1
@@ -374,7 +340,10 @@ def build(export: Path) -> dict:
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     starts, round_numbers = read_round_starts(export)
 
-    events, spawns = _actor_events(export)
+    events = actor_boundaries(export / "actors.parquet")
+    spawns = {(guid, index): position[0] for guid, history in events.items()
+              for index, (position, event, path) in enumerate(history, 1)
+              if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX)}
     calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events)
     _close_open_defuses(bombs, events, counts)
     sites = _site_letters(export, counts)

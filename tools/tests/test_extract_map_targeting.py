@@ -301,6 +301,34 @@ class ClickTests(TargetingFixture):
         self.assertEqual((click["locations"], click["locations_source"]), ([xyz(P1)], "child rows only"))
         self.assertEqual(document["counts"]["multi click calls read from child rows only"], 1)
 
+    def test_a_missing_coordinate_or_the_opposite_sign_of_zero_cannot_verify_a_window(self):
+        for child, parent in (((-0., 2., 3.), (0., 2., 3.)),
+                              ((float("nan"), 2., 3.), (float("inf"), 2., 3.))):
+            with self.subTest(point=child):
+                doc = self.build(multi(2000, 5, [child], window=False),
+                                 multi(2000, 5, [parent], children=False))
+                self.assertEqual(doc["clicks"][0]["locations_source"], "child rows (window disagrees)")
+                self.assertEqual(doc["counts"]["multi click calls with child rows and a window (agreeing)"], 0)
+                self.assertEqual(doc["counts"]["multi click calls with child rows and a window (disagreeing)"], 1)
+
+    def test_a_click_window_needs_canonical_framing_and_one_vector_per_changed_index(self):
+        exact = multi(2000, 5, [P1], children=False)[0]
+        payload = struct.pack("<3d", *P1)
+        for data, n in (array([(0, [(1, 192, payload)]), (1, [])]),
+                        (b"\x03\x00" + exact["raw_bits"][1:], exact["bit_count"] + 8)):
+            with self.subTest(width=n):
+                doc = self.build(dict(exact, raw_bits=data, bit_count=n))
+                self.assertEqual(doc["clicks"][0]["locations_source"], "unreadable")
+                self.assertEqual(doc["counts"]["multi click windows that did not decode"], 1)
+                self.assertEqual(doc["counts"]["vector rows read from raw bits"], 0)
+
+    def test_a_single_click_reports_its_actual_coordinate_source(self):
+        for change, source in (({"value_str": None}, "raw bits"),
+                               ({"value_str": None, "raw_bits": None}, "unreadable")):
+            with self.subTest(source=source):
+                doc = self.build(dict(single(2000, 5, P1), **change))
+                self.assertEqual(doc["clicks"][0]["locations_source"], source)
+
     def test_a_window_that_disagrees_with_its_child_rows_is_counted_and_the_children_kept(self):
         children = multi(2000, 5, [P1, P2], window=False)
         window = multi(2000, 5, [P1, P3], children=False)
@@ -381,6 +409,15 @@ class ClickTests(TargetingFixture):
         self.assertEqual(document["clicks"], [])
         self.assertEqual(document["counts"]["map targeting unrecognised rows"], 1)
 
+    def test_noncanonical_click_indices_are_unrecognised_rows(self):
+        for index in ("-0", "00", "²", "２", "0 ", "4096", "9" * 5000):
+            with self.subTest(index=index[:10]):
+                bad = row(2000, 5, ABILITY, targeting.RPC_GROUP,
+                          f"{targeting.MULTI}[{index}].WorldLocation", **vector(P1))
+                doc = self.build(bad)
+                self.assertEqual(doc["clicks"], [])
+                self.assertEqual(doc["counts"]["map targeting unrecognised rows"], 1)
+
     def test_the_clear_stop_and_close_rpcs_are_counted_per_player(self):
         document = self.build(
             row(2000, 5, ABILITY, targeting.RPC_GROUP, "MulticastClearClickedLocations", bit_count=9),
@@ -423,6 +460,18 @@ class CasterTests(TargetingFixture):
                     self.assertEqual([r["subject"] for r in plain[key]], [expected])
                     self.assertEqual(plain[key], recovered[key])
                     self.assertNotIn("_order", plain[key][0])
+
+    def test_a_disagreeing_owner_projection_breaks_the_previous_link(self):
+        doc = self.build(dict(owner(2000, 5, B["pawn"]), raw_bits=b"\x00", bit_count=8),
+                         cursor(2500, 8, P1))
+        self.assertIsNone(doc["cursor_samples"][0]["subject"])
+        self.assertEqual(doc["counts"]["records whose owner is null"], 1)
+
+    def test_a_component_owner_does_not_overwrite_the_ability_owner(self):
+        doc = self.build(row(2200, 7, ABILITY, targeting.COMPONENT_GROUP, "Owner", value_i64=B["pawn"]),
+                         cursor(2500, 8, P1))
+        self.assertEqual(doc["cursor_samples"][0]["subject"], A["subject"])
+        self.assertEqual(doc["counts"]["map targeting unrecognised rows"], 1)
 
     def test_a_null_owner_write_is_counted_separately_and_sorts_beside_an_int_owner(self):
         document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, None),
@@ -504,6 +553,21 @@ class CliTests(TargetingFixture):
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(targeting, "fields.parquet", "manifest.json")
+
+    def test_selected_clock_keys_and_values_cannot_alias_player_or_component_ids(self):
+        self.write([dict(owner(1100, 4, A["pawn"]), channel_index=3),
+                    dict(cursor(2000, 5, P1), channel_index=3)])
+        self.assert_rejects_float_keys(targeting, *(("fields", k) for k in (
+            "time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index", "value_i64")))
+        for bad in (dict(owner(1100, 4, -1)), owner(1100, 4, 2**32),
+                    dict(owner(1100, 4, A["pawn"]), value_bool=False),
+                    dict(single(2000, 5, P1), value_f64=0.0),
+                    dict(cursor(2000, 5, P1), object_net_guid=None),
+                    dict(cursor(2000, 5, P1), object_net_guid=0),
+                    dict(cursor(2000, 5, P1), value_i64=100)):
+            with self.subTest(name=bad["field_name"]):
+                self.write([bad])
+                self.assert_export_refused(targeting.main, self.export, self.root / "out", prior=b"saved")
 
     def test_float_selected_actor_guids_are_refused(self):
         self.write([*self.base_rows(), cursor(2000, 5, P1)])

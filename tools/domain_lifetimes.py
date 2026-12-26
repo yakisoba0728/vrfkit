@@ -7,6 +7,18 @@ one is still a conflicting reopen (docs/GAMEPLAY_API.md).
 """
 from __future__ import annotations
 
+import bisect
+from collections import defaultdict
+from operator import itemgetter
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+from wire_bits import read_selected, text_mask
+
+END_OF_PACKET = float("inf")
+
 
 class Dormancy:
     """Follow the lifecycle rows in physical order. `wakes` counts continued lifetimes."""
@@ -72,3 +84,34 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False)
     if not allow_open_packet and active[1]["packet_id"] == row["packet_id"]:
         return None
     return active
+
+
+def actor_boundaries(path):
+    """One timeline of lifetime boundaries per GUID. A wake continues its open.
+
+    Opens precede the fields of a packet and closes follow them. On a legacy
+    export without actor packet IDs the same rule covers the whole millisecond.
+    """
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        packets = "packet_id" in source.schema_arrow.names
+    columns = ["actor_net_guid", "event", "time_ms", "class_path", *(["packet_id"] if packets else [])]
+    wanted = pa.array(["open", "dormant", "close"])
+    table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
+                          u32_keys=("actor_net_guid", "time_ms"), nullable_u32=("packet_id",),
+                          text_columns=("event", "class_path"))
+    events, dormancy = defaultdict(list), Dormancy()
+    for guid, event, time, name, packet in zip(
+            table["actor_net_guid"], table["event"], table["time_ms"], table["class_path"],
+            table.get("packet_id", [None] * len(table["event"])), strict=True):
+        if dormancy.continues(guid, event) or event == "dormant":
+            continue
+        order = -1 if event == "open" else END_OF_PACKET
+        events[guid].append(((time, order if packet is None else packet, order), event, name))
+    for history in events.values():
+        history.sort(key=itemgetter(0))
+    return events
+
+
+def lifetime_index(history, position):
+    """Number of actor boundaries through a field's (time, packet, ordinal)."""
+    return bisect.bisect_right(history, position, key=itemgetter(0))

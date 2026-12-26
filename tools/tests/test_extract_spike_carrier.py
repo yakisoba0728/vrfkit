@@ -33,6 +33,10 @@ class ClassifyOwnerTests(unittest.TestCase):
         self.assertEqual(
             spike.classify_owner(999, GROUND, PAWNS, {}), ("loose", None, ""))
 
+    def test_a_similarly_named_owner_is_not_classified_as_a_drop(self):
+        self.assertEqual(spike.classify_owner(999, GROUND + "_Preview", PAWNS, {}),
+                         ("unknown", None, ""))
+
     def test_a_drop_projectile_also_means_nobody_has_it(self):
         self.assertEqual(
             spike.classify_owner(999, PROJECTILE, PAWNS, {}),
@@ -243,8 +247,9 @@ class ReconnectedCarrierTests(TempDirTestCase):
     def test_late_same_packet_proxy_write_cannot_rewrite_the_previous_owner(self):
         log = [((100, 1, 3), 950), ((200, 2, 7), 870)]
         histories = {950: [((100, 1, 4), 576), ((200, 2, 8), 870)]}
-        changes = list(spike._custody_changes(log, histories, None, {950: WINGMAN}, PAWNS))
-        self.assertEqual([(t, owner, pawn) for t, owner, _, pawn, _ in changes],
+        actors = {950: [((50, 0, -1), "open", WINGMAN)]}
+        changes = list(spike._custody_changes(log, histories, None, actors, PAWNS))
+        self.assertEqual([(pos[0], owner, pawn) for pos, owner, _, pawn, _, _ in changes],
                          [(100, 950, None), (100, 950, 576), (200, 870, 870)])
 
     def test_owner_after_bomb_close_does_not_publish_negative_duration(self):
@@ -355,6 +360,127 @@ class ReconnectedCarrierTests(TempDirTestCase):
         pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
         with self.assertRaisesRegex(ValueError, "no typed value"):
             spike.build(root)
+
+    def test_float_and_out_of_range_coordinates_cannot_create_ownership(self):
+        for table, column in (("fields", "value_i64"), ("fields", "time_ms"), ("fields", "packet_id"),
+                              ("fields", "actor_net_guid"), ("actors", "actor_net_guid"),
+                              ("actors", "time_ms"), ("events", "time1")):
+            with self.subTest(table=table, column=column):
+                root = self.export()
+                path = root / (table + ".parquet")
+                rows = read_parquet(path)
+                if table == "fields":
+                    rows = rows.slice(1, 2)  # no unrelated SpawnedCharacter failure
+                pq.write_table(rows.set_column(rows.column_names.index(column), column,
+                                               rows[column].cast(pa.float64())), path)
+                self.assert_export_refused(spike.main, root, root / "custody", prior=b"previous",
+                                           prog="extract_spike_carrier.py")
+        for name in ("Instigator", "Owner"):
+            for value in (-1, 2**32):
+                with self.subTest(name=name, value=value):
+                    root = self.export()
+                    path = root / "fields.parquet"
+                    table = read_parquet(path)
+                    rows = table.to_pylist()
+                    rows.append(dict(rows[1], time_ms=160, field_name=name, value_i64=value))
+                    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+                    self.assert_export_refused(spike.main, root, root / "custody", prior=b"previous",
+                                               prog="extract_spike_carrier.py")
+
+    def test_missing_input_returns_failure_without_clobbering_previous_output(self):
+        for name in ("manifest.json", "actors.parquet", "fields.parquet"):
+            with self.subTest(name=name):
+                root = self.export()
+                (root / name).unlink()
+                self.assert_export_refused(spike.main, root, root / "custody", prior=b"previous",
+                                           prog="extract_spike_carrier.py")
+
+    def test_invalid_event_times_and_noncanonical_legacy_round_numbers_do_not_alias(self):
+        for time in (-1, 2**32):
+            with self.subTest(time=time):
+                root = self.export()
+                pq.write_table(pa.table({"time1": [time], "group": ["roundStarted"], "metadata": ["1"]}),
+                               root / "events.parquet")
+                self.assert_export_refused(spike.main, root, root / "custody", prior=b"saved",
+                                           prog="extract_spike_carrier.py")
+        for value in ("+5", " 5", "0_5", "٥", "05", 5.0, True):
+            with self.subTest(value=value):
+                starts, malformed = spike._round_starts({"group": ["roundStarted"], "time1": [50],
+                                                           "metadata": [value]})
+                self.assertEqual((starts, malformed), ([(50, None)], 1))
+
+    def test_a_reopened_bomb_starts_a_fresh_interval_after_the_gap(self):
+        root = self.export()
+        table = read_parquet(root / "actors.parquet")
+        rows = table.to_pylist()
+        rows += [dict(rows[1], event="close", time_ms=500), dict(rows[1], time_ms=1948200)]
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "actors.parquet")
+        result = spike.build(root)[0]
+        self.assertEqual([(r["from_ms"], r["to_ms"]) for r in result],
+                         [(100, 300), (300, 500), (1948300, None)])
+        self.assertIsNone(spike.carrier_at(result, 1000))
+
+    def test_proxy_wake_keeps_its_instigator_and_a_new_lifetime_does_not(self):
+        for event, expected in [("dormant", 1510), ("close", None)]:
+            with self.subTest(event=event):
+                root = self.export()
+                table = read_parquet(root / "actors.parquet")
+                rows = table.to_pylist()
+                rows[2]["class_path"] = WINGMAN
+                rows += [dict(rows[2], event=event, time_ms=450), dict(rows[2], time_ms=500)]
+                pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "actors.parquet")
+                table = read_parquet(root / "fields.parquet")
+                rows = table.to_pylist()
+                rows += [dict(rows[2], time_ms=350, packet_id=350, actor_net_guid=950, group_path=WINGMAN,
+                              field_name="Instigator", value_i64=1510)]
+                pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+                result = spike.build(root)[0]
+                self.assertEqual(spike.carrier_at(result, 400)["carrier_pawn_guid"], 1510)
+                self.assertEqual((spike.carrier_at(result, 600) or {}).get("carrier_pawn_guid"), expected)
+
+    def test_in_hand_respects_packet_and_row_order_on_a_handoff(self):
+        for packet, insert_at, expected in ((299, 3, True), (300, 2, True), (300, 3, False), (301, 3, False)):
+            with self.subTest(packet=packet, insert_at=insert_at):
+                root = self.export()
+                table = read_parquet(root / "fields.parquet")
+                rows = table.to_pylist()
+                rows.insert(insert_at, dict(rows[2], packet_id=packet, actor_net_guid=1510, value_i64=900,
+                                            field_name="NewCurrentEquippable",
+                                            group_path="/Script/ShooterGame.AresInventory"))
+                pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+                self.assertEqual([r["in_hand"] for r in spike.build(root)[0]], [expected, False, False])
+
+    def test_an_open_later_in_the_same_frame_can_name_a_loose_pickup_only(self):
+        for time, expected in ((300, "loose"), (301, "unknown")):
+            with self.subTest(time=time):
+                root = self.export()
+                path = root / "actors.parquet"
+                actors = read_parquet(path).to_pylist()
+                for r in actors:
+                    r["packet_id"] = r["time_ms"]
+                actors[2].update(time_ms=time, packet_id=301)
+                pq.write_table(pa.Table.from_pylist(actors), path)
+                self.assertEqual(spike.build(root)[0][1]["holder_kind"], expected)
+
+    def test_equipping_before_ownership_in_the_same_frame_counts_until_cleared(self):
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                root = self.export()
+                table = read_parquet(root / "fields.parquet")
+                rows = table.to_pylist()
+                equip = dict(rows[1], packet_id=98, actor_net_guid=1510, value_i64=900,
+                             field_name="NewCurrentEquippable", group_path="/Script/ShooterGame.AresInventory")
+                rows[1:1] = [equip, dict(equip, packet_id=99, value_i64=0)] if cleared else [equip]
+                pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+                self.assertEqual(spike.build(root)[0][0]["in_hand"], not cleared)
+
+    def test_a_bomb_owner_requires_the_exact_group_not_a_substring(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows.insert(2, dict(rows[1], time_ms=150, group_path=BOMB + "_Preview", value_i64=0))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        self.assertEqual([r["from_ms"] for r in spike.build(root)[0]], [100, 300, 1948300])
 
     def test_a_selected_field_without_group_path_closes_the_input_when_it_fails(self):
         root = self.export()

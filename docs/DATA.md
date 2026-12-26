@@ -272,6 +272,13 @@ against raw windows) and `extract_input_events.py` (input-event capture framing
 checks, tag-0 sequence tallies and `--include-events`); see
 [USAGE.md](USAGE.md#analysis-helpers).
 
+For map targeting, the caster comes from the ability actor. A component's
+`Owner` cannot assign the click. A conflicting typed and raw owner leaves
+the caster unresolved. When both a multi-click window and its children
+supply coordinates, agreement requires the same element indexes and exact
+finite doubles, including the sign of zero. A malformed window contributes
+to the decode failure count. A missing coordinate stays null.
+
 ---
 
 ## What's new in this branch
@@ -1353,6 +1360,12 @@ exactly.
 The earlier 1,018-export audit resolved all plants using the full
 `SpawnedCharacter` history. The current `extract_spike_carrier.py` also
 splits proxy custody on actor-level `Instigator` changes, clears and closes.
+A proxy wake keeps its last instigator, and reopening after a close
+clears it. The `in_hand` flag requires an inventory write in the custody
+interval, or the last inventory selection in its opening frame. At a
+handoff the packet and physical row determine which interval owns a
+write. A pickup can be referenced before its channel opens in the same
+frame. Its class can identify a loose spike without identifying a player.
 A later write cannot assign an earlier plant to a player. Ambiguous boundary
 ties report `NO UNAMBIGUOUS CARRIER`. See `carrier_identity_provenance` for
 an interval owned through an earlier pawn.
