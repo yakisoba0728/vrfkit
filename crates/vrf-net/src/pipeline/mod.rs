@@ -608,9 +608,9 @@ impl ReplicationReader {
                 let assembled = assembled_header(initial, header, total_bits);
                 Self::process_complete_payload(&assembled, &mut payload_reader, stage, sink, ids);
             }
-        } else if bit_count != 0 || header.b_open {
-            // Even an empty open must fail its actor GUID read and retire the
-            // actor it displaced; payload-less closes need no payload walk.
+        } else {
+            // Empty payloads still have to satisfy any preamble or open
+            // declared in the header. An ordinary empty close reads nothing.
             let mut payload = payload;
             Self::process_complete_payload(header, &mut payload, stage, sink, ids);
         }
@@ -1020,6 +1020,10 @@ mod tests {
             bit_count: u32,
             mut reader: BitReader<'_>,
         ) -> RepLayoutTailOutcome {
+            assert_eq!(
+                (reader.position(), reader.len_bits()),
+                (0, bit_count.into())
+            );
             let mut bytes = vec![0; (bit_count as usize).div_ceil(8)];
             reader
                 .copy_bits_to(&mut bytes, u64::from(bit_count))
@@ -1079,7 +1083,15 @@ mod tests {
                 .push(self.stream_failures.len());
         }
 
-        fn on_rep_layout_tail_failure_payload(&mut self, _: StreamFailure, _: BitReader<'_>) {
+        fn on_rep_layout_tail_failure_payload(
+            &mut self,
+            failure: StreamFailure,
+            reader: BitReader<'_>,
+        ) {
+            assert_eq!(
+                (reader.position(), reader.len_bits()),
+                (0, failure.bit_count.into())
+            );
             self.failures_before_payload
                 .push(self.stream_failures.len());
         }
@@ -1405,6 +1417,27 @@ mod tests {
         assert_eq!(rejected.header.ch_index, 2);
         assert_eq!(rejected.rejection_packet_id, Some(0));
         assert_eq!(stats.skipped_bits, 8, "the rejected payload stays in loss");
+    }
+
+    #[test]
+    fn empty_bunches_still_require_every_flagged_preamble() {
+        for flags in 0..4 {
+            for b_close in [false, true] {
+                let spec = BunchSpec {
+                    ch_index: 2,
+                    b_close,
+                    b_has_package_map_exports: flags & 1 != 0,
+                    b_has_must_be_mapped_guids: flags & 2 != 0,
+                    ..Default::default()
+                };
+                let (reader, _) = run_packets(&[open_on_two(3), build_bunch_packet(&spec, &[])]);
+                let stats = reader.stats();
+                assert_eq!(stats.bunch_header_failures, u64::from(flags != 0));
+                assert_eq!(stats.actor_closes, u64::from(b_close));
+                assert_eq!(stats.package_map_exports, 0);
+                assert_eq!(stats.skipped_bits, 0);
+            }
+        }
     }
 
     /// An out-of-range GUID count drops every path declaration in the bunch:

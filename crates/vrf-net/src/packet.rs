@@ -70,6 +70,7 @@ impl RawPacketReader {
 
     /// Parse all bunches from one packet's bytes, handing `callback` each
     /// parsed header and an owned sub-reader over exactly its payload bits.
+    /// Edits to that header do not affect this reader's channel state.
     pub fn read_packet<F>(
         &mut self,
         packet_data: &[u8],
@@ -143,28 +144,30 @@ impl RawPacketReader {
                 packet_id,
                 ..Default::default()
             };
-            if self.parse_bunch_header(&mut reader, &mut header).is_err() {
+            if Self::parse_bunch_header(&mut reader, &mut header).is_err() {
                 result.is_malformed = true;
                 return result;
             }
-            if header.has_channel_limit_error {
-                result.channel_limit_count += 1;
-            }
-
             let Ok(payload) = reader.sub_reader(header.payload_bit_count as u64) else {
                 result.is_malformed = true;
                 return result;
             };
 
-            if TRACK_PARTIALS && !header.has_channel_limit_error {
+            // Commit state only for complete bunches, and only from wire
+            // fields. The callback is free to modify its copy of the header.
+            if header.b_reliable {
+                self.advance_reliable_sequence(&mut header);
+            }
+            if header.has_channel_limit_error {
+                result.channel_limit_count += 1;
+            } else if TRACK_PARTIALS {
                 self.track_partial_bunch(&mut header, &mut result.partial_error_count);
             }
-
-            callback(&mut header, payload);
-            result.bunch_count += 1;
             if header.b_close && !header.b_dormant {
                 self.retire_channel(header.ch_index);
             }
+            callback(&mut header, payload);
+            result.bunch_count += 1;
         }
 
         result
@@ -202,18 +205,11 @@ impl RawPacketReader {
     /// returning one: returned by value, its flag bytes were stored singly and
     /// re-read as one wide load, a store-forwarding stall that was ~1% of
     /// `validate`'s main-thread samples.
-    fn parse_bunch_header(
-        &mut self,
-        reader: &mut BitReader<'_>,
-        header: &mut RawBunchHeader,
-    ) -> Result<()> {
+    fn parse_bunch_header(reader: &mut BitReader<'_>, header: &mut RawBunchHeader) -> Result<()> {
         if !Self::simple_header(reader, header) {
             Self::read_header_fields(reader, header)?;
         }
         header.payload_bit_offset = reader.position() as i64;
-        if header.b_reliable {
-            self.advance_reliable_sequence(header);
-        }
         Ok(())
     }
 
@@ -596,12 +592,10 @@ mod tests {
                         probe.position(),
                         if matched { header_end } else { offset as u64 }
                     );
-                    RawPacketReader::new()
-                        .parse_bunch_header(&mut reader, &mut header)
-                        .unwrap();
+                    RawPacketReader::parse_bunch_header(&mut reader, &mut header).unwrap();
                     assert_eq!((header.packet_id, header.ch_index), (9, ch_index));
                     assert_eq!(header.b_reliable, reliable);
-                    assert_eq!(header.ch_sequence, i32::from(reliable));
+                    assert_eq!(header.ch_sequence, 0, "payload not yet checked");
                     assert!(!header.b_open && !header.b_close);
                     assert!(!header.b_partial && !header.b_dormant);
                     assert_eq!(header.b_is_replication_paused, flags & 1 != 0);
@@ -643,14 +637,11 @@ mod tests {
             (790..).zip(fixtures.into_iter())
         {
             let mut bits = BitReader::with_bit_len(bytes, 31).unwrap();
-            let mut packet_reader = RawPacketReader::new();
             let mut header = RawBunchHeader {
                 packet_id,
                 ..Default::default()
             };
-            packet_reader
-                .parse_bunch_header(&mut bits, &mut header)
-                .unwrap();
+            RawPacketReader::parse_bunch_header(&mut bits, &mut header).unwrap();
             assert!(header.b_partial);
             assert_eq!(header.b_partial_initial, initial);
             assert_eq!(header.b_partial_final, is_final);
@@ -1005,5 +996,44 @@ mod tests {
         let result = reader.read_packet(&packet, 0, |_, _| count += 1);
         assert!(result.is_malformed);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn an_overrun_never_reserves_or_advances_a_reliable_channel() {
+        let mut reader = RawPacketReader::with_max_channels(1);
+        for (packet_id, ch_index) in [(0, 7), (1, 9), (2, 9)] {
+            let mut bits = Vec::new();
+            write_bunch_header(&mut bits, &reliable(ch_index), 1);
+            let (result, headers) = read_headers(&mut reader, &build_packet(&bits), packet_id);
+            assert!(result.is_malformed && headers.is_empty());
+            assert_eq!(result.channel_limit_count, 0);
+            let complete = build_bunch_packet(&reliable(9), &[]);
+            let (result, headers) = read_headers(&mut reader, &complete, packet_id);
+            assert_eq!(result.channel_limit_count, 0);
+            assert_eq!(headers[0].ch_sequence, packet_id + 1);
+        }
+    }
+
+    #[test]
+    fn channel_retirement_uses_wire_flags_even_if_a_callback_edits_its_header() {
+        let mut reader = RawPacketReader::new();
+        let close = BunchSpec {
+            b_close: true,
+            ..reliable(2)
+        };
+        let packet = packet_of(&[
+            (reliable(5), &[]),
+            (reliable(2), &[]),
+            (close, &[]),
+            (reliable(2), &[]),
+            (reliable(5), &[]),
+        ]);
+        let mut seen = Vec::new();
+        reader.read_packet(&packet, 0, |header, _| {
+            seen.push(header.ch_sequence);
+            header.ch_index = 5;
+            header.b_dormant = true;
+        });
+        assert_eq!(seen, [1, 1, 2, 1, 2]);
     }
 }
