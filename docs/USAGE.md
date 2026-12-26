@@ -1347,6 +1347,12 @@ handle zero starts a new call. Legacy exports without checksums use names
 alone. The export has no call ordinal, so adjacent calls with disjoint
 parameters and no known first parameter can still appear as one.
 
+The adapter uses the packet and channel to group calls, then omits them
+from `rpc_received`. Use the original CliReader export as the reference
+for `compare_rpc_params.py`. Substituting the bundle can yield matching
+parameter totals and a record mismatch because both coordinates are
+required for the record check.
+
 The `losses` counters distinguish several kinds of information loss.
 
 - `rpc_param_collisions` counts overwritten keys within a call, including
