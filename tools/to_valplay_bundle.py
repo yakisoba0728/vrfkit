@@ -76,50 +76,34 @@ class _Tally(dict):
 
     #: counter -> the wording its summary line uses.
     REASONS = {
-        "unnamed_property_rows":
-            "property rows with no field name (value dropped)",
-        "empty_property_rows":
-            "named property rows with neither a value nor raw bits",
-        "empty_rpc_parameters":
-            "named RPC parameters with neither a value nor raw bits",
-        "untyped_shot_booleans":
-            "shot flags still represented by a raw blob",
+        "unnamed_property_rows": "property rows with no field name (value dropped)",
+        "empty_property_rows": "named property rows with neither a value nor raw bits",
+        "empty_rpc_parameters": "named RPC parameters with neither a value nor raw bits",
+        "untyped_shot_booleans": "shot flags still represented by a raw blob",
         "effect_framing_deviations":
             "shot effect arrays with invalid framing or unreadable declared members",
-        "unnamed_rpc_rows":
-            "RPC rows with no field name (parameter dropped)",
-        "unnamed_rpc_invocations":
-            "RPC invocations dropped whole (no row supplied a name)",
-        "rpc_param_collisions":
-            "RPC parameters overwritten inside one invocation group",
-        "property_key_collisions":
-            "property values overwritten by a same-named row in one event",
-        "unparsable_path_segments":
-            "field-path segments kept as literal object keys",
-        "payload_shape_conflicts":
-            "payload values destroyed by a row of an incompatible shape",
-        "multi_typed_rows":
-            "rows with more than one typed column set (extras discarded)",
-        "fabricated_shot_locations":
-            "shot locations fabricated as the world origin",
+        "unnamed_rpc_rows": "RPC rows with no field name (parameter dropped)",
+        "unnamed_rpc_invocations": "RPC invocations dropped whole (no row supplied a name)",
+        "rpc_param_collisions": "RPC parameters overwritten inside one invocation group",
+        "property_key_collisions": "property values overwritten by a same-named row in one event",
+        "unparsable_path_segments": "field-path segments kept as literal object keys",
+        "payload_shape_conflicts": "payload values destroyed by a row of an incompatible shape",
+        "multi_typed_rows": "rows with more than one typed column set (extras discarded)",
+        "fabricated_shot_locations": "shot locations fabricated as the world origin",
         "fabricated_shot_rotations":
-            "shot rotations fabricated as (0,0,0), indistinguishable from a "
-            "real aim of world +X",
+            "shot rotations fabricated as (0,0,0), indistinguishable from a real aim of world +X",
         "effect_half_read_pairs":
             "shot effect (tag, value) pairs with one half unreadable "
             "(pair dropped, e.g. a missing FiringState.AttackVector.N)",
         "effect_array_residual_bits":
             "shot effect blobs with bits left over after decoding "
             "(framing did not end where this parse expected)",
-        "empty_gameplay_tag_table":
-            "shots decoded with no gameplay-tag table (fields keyed by index)",
+        "empty_gameplay_tag_table": "shots decoded with no gameplay-tag table (fields keyed by index)",
         "events_time_ms_regressions":
             "events whose time_ms is lower than the line before (tie-break unsound)",
-        "upstream_row_count_disagreement":
-            "row counts the export declared that its own tables contradict",
+        "upstream_row_count_disagreement": "row counts the export declared that its own tables contradict",
         "unknown_actor_lifecycle_events":
-            "actors.event values this adapter has no event type for "
-            "(published as actor_lifecycle_unknown)",
+            "actors.event values this adapter has no event type for (published as actor_lifecycle_unknown)",
         "non_finite_movement_rows":
             "movement rows written with a non-finite value (spelled "
             "Infinity/NaN; strict JSON parsers reject the line)",
@@ -131,12 +115,9 @@ class _Tally(dict):
             "DamagedBone values the parser could not decode (published as "
             "null, never guessed from the raw bytes)",
         "non_finite_event_values":
-            "NaN/Infinity numbers written to events.ndjson (strict JSON "
-            "parsers reject their lines)",
-        "effect_duplicate_tags":
-            "shot effect values replaced by a later value of the same tag",
-        "shot_attack_vectors_unpublished":
-            "shot attack vectors numbered outside 1 to 15 (not published)",
+            "NaN/Infinity numbers written to events.ndjson (strict JSON parsers reject their lines)",
+        "effect_duplicate_tags": "shot effect values replaced by a later value of the same tag",
+        "shot_attack_vectors_unpublished": "shot attack vectors numbered outside 1 to 15 (not published)",
     }
 
     def __init__(self):

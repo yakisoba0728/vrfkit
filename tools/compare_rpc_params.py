@@ -54,20 +54,12 @@ DEFAULT_REFERENCE = REFERENCE_DIR + r"\rpc_params.ndjson"
 # (param_name, value_type) per function, value_type being how the C# JSON
 # stores it; 'enum_byte' is a C# string that vrfkit stores as i64.
 RPCS_TO_CHECK = {
-    "MulticastNotifyKilledEnemy": [
-        ("KillerCharacter", "int"),
-        ("KilledCharacter", "int"),
-        ("MultikillLevel", "int"),
-    ],
+    "MulticastNotifyKilledEnemy": [("KillerCharacter", "int"), ("KilledCharacter", "int"), ("MultikillLevel", "int")],
     "MulticastNotifyDamage_Point": [
-        ("DamageDealt", "float"),
-        ("DamageTaken", "float"),
-        ("RegionalDamage", "enum_byte"),
-        ("bDamageKilledTarget", "bool"),
+        ("DamageDealt", "float"), ("DamageTaken", "float"),
+        ("RegionalDamage", "enum_byte"), ("bDamageKilledTarget", "bool"),
     ],
-    "MulticastEndRound": [
-        ("NewRoundNumber", "int"),
-    ],
+    "MulticastEndRound": [("NewRoundNumber", "int")],
 }
 
 #: C# EAresRegionalDamage names -> the byte vrfkit stores (the adapter's table).
@@ -77,12 +69,7 @@ REGIONAL_DAMAGE_MAP = {name: n for n, name in REGIONAL_DAMAGE_NAMES.items()}
 CS_FIELD_ALIASES = {"bDamageKilledTarget": "DamageKilledTarget"}
 
 #: The vrfkit value column each C# value type is read from.
-RUST_VALUE_COLUMN = {
-    "int": "value_i64",
-    "enum_byte": "value_i64",
-    "float": "value_f64",
-    "bool": "value_bool",
-}
+RUST_VALUE_COLUMN = {"int": "value_i64", "enum_byte": "value_i64", "float": "value_f64", "bool": "value_bool"}
 
 
 #: Decimal places float parameters are rounded to before comparison; `MATCH`

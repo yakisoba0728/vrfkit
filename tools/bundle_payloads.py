@@ -19,15 +19,9 @@ from wire_bits import MAX_ELEMENTS
 # (CombatReport's `Rounds` needs them). The raw-blob rule, here and in
 # `RAW_SOURCED_RPC_PARAMS`: built from raw_bits whenever the row has them,
 # typed or not (`_get_value` reports raw only when every typed column is null).
-RAW_BLOB_PREFERRED = {
-    "RoundInfos": "TArray<FAresPlayerRoundInfo>",
-}
+RAW_BLOB_PREFERRED = {"RoundInfos": "TArray<FAresPlayerRoundInfo>"}
 
-# The two damage RPCs by function name.
-DAMAGE_RPC_NAMES = frozenset({
-    "MulticastNotifyDamage_Point",
-    "MulticastNotifyDamage_Base",
-})
+DAMAGE_RPC_NAMES = frozenset({"MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base"})
 
 # Damage RPC parameters the reference bundle emits as labelled blobs, and
 # rpc_received keeps as blobs, although the parser types them (ObjectNetGuid).
@@ -43,38 +37,29 @@ DEATH_MONTAGE_BLOB_PARAMS = frozenset({
 # and the death-montage pair. valplay reads either shape of its other
 # RETAINED_RAW_BLOB_KEYS.
 RAW_SOURCED_RPC_PARAMS = {
-    "ReplayPlayContinuousEffectAtLocation":
-        frozenset({"FloatValues", "ObjectValues", "VectorValues"}),
-    **dict.fromkeys(DAMAGE_RPC_NAMES,
-                    DEATH_MONTAGE_BLOB_PARAMS | {"LifeChangeEvents"}),
+    "ReplayPlayContinuousEffectAtLocation": frozenset({"FloatValues", "ObjectValues", "VectorValues"}),
+    **dict.fromkeys(DAMAGE_RPC_NAMES, DEATH_MONTAGE_BLOB_PARAMS | {"LifeChangeEvents"}),
 }
 
 
 # Replicated properties whose "(x,y,z)" value_str the reference emits as
 # {x, y, z}. Listed by name, never sniffed: a value
 # that merely looks like a vector is not evidence that it is one.
-VECTOR_PROPERTIES = frozenset({
-    "ReplicatedGravityDirection",
-})
+VECTOR_PROPERTIES = frozenset({"ReplicatedGravityDirection"})
 
 
 # Replicated properties the parser writes as a JSON object in value_str
 # (FRepMovement fits no single column), listed by name: the overlay's only
 # RepMovement name. Passed through untouched; `location` is in world units,
 # and an export carrying location/100 is regenerated, never rescaled.
-JSON_OBJECT_PROPERTIES = frozenset({
-    "ReplicatedMovement",
-})
+JSON_OBJECT_PROPERTIES = frozenset({"ReplicatedMovement"})
 
 
 # Damage RPC parameters carrying an FVector_NetQuantize* payload: DamageOrigin
 # on the shared damage base, the four impact fields on point damage only.
 DAMAGE_VECTOR_PARAMS = frozenset({
-    "DamageOrigin",
-    "DamageImpactLocation",
-    "DamageImpactBoneRelativeLocation",
-    "DamageDirection",
-    "DamageImpactNormal",
+    "DamageOrigin", "DamageImpactLocation", "DamageImpactBoneRelativeLocation",
+    "DamageDirection", "DamageImpactNormal",
 })
 
 
@@ -111,35 +96,15 @@ TAG_GROUP = "NetworkGameplayTagNodeIndex"
 # Legacy handle -> the member name the reference format uses. Leaf handles only: the
 # containers (4 Reports, 10 Interactions, 26 DealtInteractions,
 # 61 ReceivedInteractions, 44/79 Regions) keep the parser's schema names.
+_REGION_FIELDS = ("Region", "Hits", "Damage", "IsWallPen", "IsKill", "DestroyedArmor")
 COMBAT_REPORT_REFERENCE_NAMES = {
-    3: "RoundNumber",              # wire: RoundNum
-    5: "RoundNumber",
-    11: "Subject",                 # wire: ParticipantSubject
-    12: "Team",                    # wire: ParticipantTeamName
-    13: "CharacterIcon",           # wire: ParticipantCharacterIcon
-    18: "DamageDealt",
-    19: "HitsDealt",
-    20: "DamageReceived",          # wire: DamageRecieved (Riot's typo)
-    21: "HitsReceived",            # wire: HitsRecieved (Riot's typo)
-    22: "DidKill",                 # wire: bDidKill
-    23: "AssistType",
-    24: "KillerPlayerState",       # wire: ParticipantsKillerState
-    25: "WasKiller",               # wire: bWasKiller
-    45: "Region",
-    46: "Hits",
-    47: "Damage",
-    48: "IsWallPen",               # wire: bIsWallPen
-    49: "IsKill",                  # wire: bIsKill
-    50: "DestroyedArmor",
-    80: "Region",
-    81: "Hits",
-    82: "Damage",
-    83: "IsWallPen",               # wire: bIsWallPen
-    84: "IsKill",                  # wire: bIsKill
-    85: "DestroyedArmor",
-    96: "CombatReportIndex",
-    98: "ResurrectorPlayerState",
-    103: "Died",                   # wire: bDied
+    3: "RoundNumber", 5: "RoundNumber",
+    11: "Subject", 12: "Team", 13: "CharacterIcon",
+    18: "DamageDealt", 19: "HitsDealt", 20: "DamageReceived", 21: "HitsReceived",
+    22: "DidKill", 23: "AssistType", 24: "KillerPlayerState", 25: "WasKiller",
+    # Dealt and received regions have identical leaves after their array handles.
+    **{handle: name for first in (45, 80) for handle, name in enumerate(_REGION_FIELDS, first)},
+    96: "CombatReportIndex", 98: "ResurrectorPlayerState", 103: "Died",
 }
 
 
@@ -408,13 +373,10 @@ def to_package_path(class_path: str) -> str:
 
 # RPC parameter normalization
 #: Damage RPC booleans the reference format spells without vrfkit's 'b' prefix.
-_DAMAGE_PARAM_RENAMES = {
-    "bDamageKilledTarget": "DamageKilledTarget",
-    "bAliveAfterDamage": "AliveAfterDamage",
-    "bIsWallPenetration": "IsWallPenetration",
-    "bEquippableUsedZoomed": "EquippableUsedZoomed",
-    "bEquippableUsedInFocusMode": "EquippableUsedInFocusMode",
-}
+_DAMAGE_PARAM_RENAMES = {name: name[1:] for name in (
+    "bDamageKilledTarget", "bAliveAfterDamage", "bIsWallPenetration",
+    "bEquippableUsedZoomed", "bEquippableUsedInFocusMode",
+)}
 
 
 def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
