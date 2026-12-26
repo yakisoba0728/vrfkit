@@ -21,7 +21,7 @@ from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations
-from wire_bits import Bits, WireError, iter_selected, raw_hex, text
+from wire_bits import Bits, WireError, iter_selected, raw_hex, require_u32_keys, text
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -62,6 +62,8 @@ def _component(rows, inventory, index):
         if name in values or COMPONENTS.get(h) != (name, row["compatible_checksum"]):
             raise WireError("component_member")
         raw, width = row["raw_bits"], row["bit_count"]
+        if row.get("other_typed") or name != "Inventory" and row["value_i64"] is not None:
+            raise WireError("component_overlay")
         if name == "Inventory":
             values[name] = reference(raw, width, row["value_i64"])
         elif width == 8:
@@ -96,6 +98,10 @@ def _packet(rows, stream, build, declarations):
     bindings, components = defaultdict(list), defaultdict(list)
     parents = []
     for ordinal, row in rows:
+        if stream == "checkpoint_fields":
+            require_u32_keys(ordinal, row, stream, "checkpoint_index")
+        require_u32_keys(ordinal, row, stream, "time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                         "channel_index", "handle", "compatible_checksum")
         key = row["actor_net_guid"], row["channel_index"], row["object_net_guid"]
         if row["group_path"] == MODIFIER:
             components[key].append((ordinal, row))
@@ -104,13 +110,13 @@ def _packet(rows, stream, build, declarations):
         else:
             parents.append((ordinal, row, key))
     for ordinal, row, key in parents:
-        identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64")}
+        identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64", "other_typed")}
         record = {"population": stream, "physical_row_ordinal": ordinal, "identity": identity,
                   "raw_bits_hex": raw_hex(row["raw_bits"]), "elements": None}
         try:
             declared = declarations.get(row.get("checkpoint_index"))
             _validate_layout(declared, build)
-            if not row["object_net_guid"]:
+            if not row["actor_net_guid"] or not row["object_net_guid"]:
                 raise WireError("missing_inventory")
             elements = slot_modifiers(row, build)
             for index, element in enumerate(elements):
@@ -142,7 +148,8 @@ def observations(export, stream, build, declarations):
         return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    with closing(iter_selected(export / f"{stream}.parquet", columns, mask)) as rows:
+    presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
+    with closing(iter_selected(export / f"{stream}.parquet", columns, mask, presence=presence)) as rows:
         for _, entries in groupby(rows, packet):
             yield from _packet(entries, stream, build, declarations)
 

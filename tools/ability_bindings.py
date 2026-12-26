@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from combat_reports import _typed
 from effect_links import witness
+from export_scan import is_u32
 from extract_kill_ledger import validate_event_payload
 from inventory_slots import INVENTORY, MULTI, InventoryState
 from reload_evidence import ORDER, _prior
@@ -61,7 +62,8 @@ class Loadout:
         a, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
         opened = self.roster.actors.at(a, row)
         if (not opened or a & 1 or not opened["class_path"].endswith("_PC_C")
-                or row["channel_index"] != opened["channel_index"] or not obj or obj & 1 or obj == a):
+                or not is_u32(row["channel_index"]) or row["channel_index"] != opened["channel_index"]
+                or not is_u32(obj) or not obj or obj & 1 or obj == a):
             raise WireError("loadout_actor")
         if group == INVENTORY and self.roster.registry.get(obj) != ("InventoryComponent", a):
             raise WireError("loadout_component")
@@ -75,6 +77,12 @@ class Loadout:
         a, obj = row["actor_net_guid"], row["object_net_guid"]
         slot = row["group_path"] == INVENTORY
         if slot:
+            if not is_u32(row["handle"]):
+                self.current.discard(row)
+                record = dict(witness(row, i, None), status="slot_identity")
+                for history in self.slots.get(a, {}).values():
+                    history.append(record)
+                return record
             key = a, row["handle"] - 2
             stream, state = self.slots[a][key[1]], self.current.slots
         else:
@@ -92,7 +100,7 @@ class Loadout:
         return record
 
     def find(self, actor, item, row, i):
-        if not item or item & 1 or not self.roster.actors.at(actor, row):
+        if not is_u32(item) or not item or item & 1 or not self.roster.actors.at(actor, row):
             return None
         at = {"physical_row_ordinal": i, "time_ms": row["time_ms"], "packet_id": row["packet_id"]}
         result = None

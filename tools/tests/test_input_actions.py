@@ -223,6 +223,31 @@ class ExtractionTests(TempDirTestCase):
                          ["unknown_player_id", "mapped", "cleared", "mapped", "ambiguous_player_id"])
         self.assertEqual(actions(root / "result")[3]["association"]["character_net_guid"], 804)
 
+    def test_associations_cannot_use_later_timestamps_even_with_a_lower_physical_ordinal(self):
+        binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)
+        value = row(slots.SINGLE, "Contents", 0, 914122246, packed(666), 802, 900)
+        for key, n in (("time_ms", 101), ("packet_id", 12)):
+            for i in range(4):
+                with self.subTest(column=key, row=i):
+                    root = self.tmp()
+                    rows = [*state(), dict(binding), dict(value), *call(select(0))]
+                    rows[i][key] = n
+                    tool.extract(generate(root, rows), root / "result")
+                    action, = actions(root / "result")
+                    self.assertEqual(action["status"], "decoded")
+                    self.assertNotIn("item_net_guid", action["slot_observation"] or {})
+                    if i < 2:
+                        self.assertNotEqual(action["association"]["status"], "mapped")
+
+    def test_a_state_on_another_object_never_supplies_a_character(self):
+        for key, bad in (("object_net_guid", 710), ("time_ms", None), ("actor_net_guid", 0)):
+            with self.subTest(column=key):
+                root = self.tmp()
+                rows = [dict(write, **{key: bad}) for write in state()]
+                result = tool.extract(generate(root, [*rows, *call(select(0))]), root / "result")
+                self.assertEqual(result["counts"]["resolved_characters"], 0)
+                self.assertEqual(result["counts"]["invalid_state_rows"], 2)
+
     def test_damaged_state_and_inventory_do_not_reuse_previous_values(self):
         root = self.tmp()
         binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)

@@ -94,35 +94,44 @@ class Characters:
 
     def observe(self, ordinal, row):
         actor = row.actor_net_guid
-        if row.field_name == "PlayerId":
+        player_id = row.field_name == "PlayerId"
+        if player_id:
             if actor in self.ids:
                 del self.states[self.ids.pop(actor)][actor]
-            if row.handle != 14:
+        else:
+            self.characters.pop(actor, None)
+        if (not is_u32(actor) or not actor or row.object_net_guid is not None
+                or not is_u32(row.time_ms) or not is_u32(row.packet_id) or not is_u32(row.channel_index)):
+            raise WireError("state_coordinates")
+        if player_id:
+            if not is_u32(row.handle) or row.handle != 14:
                 raise WireError("state_id_handle")
             pid = _id(row)
             self.ids[actor] = pid
-            self.states[pid][actor] = ordinal
+            self.states[pid][actor] = ordinal, row.time_ms, row.packet_id
         else:
-            self.characters.pop(actor, None)
-            if row.handle != 198 or row.compatible_checksum != 1413303948:
+            if (not is_u32(row.handle) or row.handle != 198
+                    or not is_u32(row.compatible_checksum) or row.compatible_checksum != 1413303948):
                 raise WireError("spawn_identity")
             if row.other_typed:
                 raise WireError("reference_disagreement")
             pawn = reference(row.raw_bits, row.bit_count, row.value_i64)
-            self.characters[actor] = (ordinal, pawn)
+            self.characters[actor] = ordinal, pawn, row.time_ms, row.packet_id
 
-    def lookup(self, pid):
+    def lookup(self, pid, at):
         states = self.states.get(pid)
         if not states:
             return {"status": "unknown_player_id"}
         if len(states) != 1:
             return {"status": "ambiguous_player_id"}
-        (actor, state_ordinal), = states.items()
+        (actor, (state_ordinal, time, packet)), = states.items()
+        if time > at.time_ms or packet > at.packet_id:
+            return {"status": "unknown_player_id"}
         spawn = self.characters.get(actor)
-        if spawn is None:
+        if spawn is None or spawn[2] > at.time_ms or spawn[3] > at.packet_id:
             return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
                     "status": "no_character_observed"}
-        ordinal, pawn = spawn
+        ordinal, pawn, _, _ = spawn
         return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
                 "status": "mapped" if pawn else "cleared",
                 "character_net_guid": pawn, "spawn_row_ordinal": ordinal}
@@ -163,12 +172,13 @@ def _record(player, data, build, declared, characters, inventory, classes, want)
         # Consumers joining one button still see every rejected call.
         if want is not None and not want(value):
             return None
-        association = characters.lookup(pid)
+        association = characters.lookup(pid, p)
         if value["tag"] in (4, 8):
             ref = value["item_net_guid"]
             value["item_class"] = classes.get(ref) if ref else None
         if value["tag"] == 1 and association["status"] == "mapped":
-            slot = inventory.lookup(association["character_net_guid"], value["slot"], value["item_index"])
+            slot = inventory.lookup(association["character_net_guid"], value["slot"], value["item_index"],
+                                    at=(p.time_ms, p.packet_id))
             slot["item_class"] = classes.get(slot.get("item_net_guid")) if slot.get("item_net_guid") else None
         status = "decoded"
     except WireError as error:

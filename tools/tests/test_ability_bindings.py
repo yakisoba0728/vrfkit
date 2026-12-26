@@ -143,6 +143,17 @@ class LoadoutTests(unittest.TestCase):
         inv.observe(4, single(obj=18))
         self.assertEqual(find(inv)["slot_net_guid"], 18)
 
+    def test_bad_handle_invalidates_current_loadout_without_destroying_earlier_history(self):
+        for key, value in (("handle", None), ("handle", 5.), ("object_net_guid", 14.), ("channel_index", 3.)):
+            inv = loadout()
+            inv.observe(1, row())
+            inv.observe(2, single())
+            with self.subTest(key=key):
+                self.assertNotEqual(inv.observe(3, dict(row(), **{key: value}))["status"], "decoded")
+                self.assertIsNone(find(inv, item=26.))
+                self.assertIsNone(find(inv))
+                self.assertIsNotNone(find(inv, 3))
+
     def test_invalid_updates_invalidate_prior_binding(self):
         for patch in (dict(value_i64=3), dict(compatible_checksum=0), dict(raw_bits=b"\x01\0", bit_count=16),
                       dict(bit_count=7), dict(channel_index=4), dict(value_str="extra"), dict(value_bool=True)):
