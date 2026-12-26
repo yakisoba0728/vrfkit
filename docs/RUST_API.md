@@ -429,6 +429,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `ZoomTransition`, `ZoomCooldown` | Two-bit `TransitionState` and `CooldownOption` codes with the source component identity. |
 | `VoiceEvent` | Wwise event NetGUID, name and outer package within a team or all-player voice request. |
 | `VoicePriority` | The request kind and transmitted three-bit priority code. |
+| `GameplayEffects` | One `ActiveGameplayEffects` FastArray delta with signed keys, deletion IDs and all changed items, including both nested arrays and context references. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -516,6 +517,28 @@ For an isolated parent, use `vrf_decode::continuous_effects::Layout::for_branch`
 and `decode_active` with the original `SnapshotScope`. This decoder checks the
 array bytes and layout. Its caller must check the declarations and references.
 A snapshot alone establishes neither a play nor a stop.
+
+For `GameplayEffects`, `GameplayEffectSource` distinguishes six retained
+windows. The reader checks the owning actor and component, the replay
+branch, the stream, the 37-slot ClassNetCache declaration and the 63-slot
+component group. Changed items require all fifteen direct member signatures,
+the nested signatures actually transmitted, and live definition and attribute
+owner paths. The wall trap routes also require its current actor class.
+
+| Source | Window charged to `consumed_bits` |
+|---|---|
+| `AbilitiesAndBuffs`, `Chained` | The handle-1 body only. The reader also checks the original enclosing header, exact end and body equality. |
+| `Named` | The retained `ActiveGameplayEffects` parent. Parameter fragments alone produce a refusal. |
+| `RepLayoutTail`, `WallTrap`, `WallTrapTail` | The complete preserved window including the handle and length prefix. |
+
+Only `Chained` and `RepLayoutTail` have measured checkpoint layouts.
+`elements` counts each deletion and change. `leaves` counts one ID per
+deletion and fifteen direct member windows per change. The modified
+attributes and evaluated magnitudes are independent lists. Keep source,
+causer and associated NetGUIDs local to the same stream. A reference
+alone does not establish player credit. The original stand-alone decoder
+also accepts unaligned windows via `gameplay_effects::decode_reader`.
+Use `class_net_cache_body` to check and strip one exact envelope.
 
 For `AbilityTunings`, each `AbilityTuning` has a `tag_name` resolved in the
 current pass, the six original `values` and the outer `class_package` of

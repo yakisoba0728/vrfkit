@@ -17,13 +17,21 @@ use vrf_bitio::BitReader;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
+pub use declarations::gameplay::GameplayEffectSource;
+pub(crate) use declarations::gameplay::{
+    ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
+};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
-use declarations::{Plan, asset, parameter, property};
+use declarations::{Plan, asset, gameplay, parameter, property};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
     ActiveEffect, EffectSocket, EffectSource, EffectStop, Error as EffectError, Tagged,
+};
+pub use vrf_decode::gameplay_effects::{
+    ActiveGameplayEffect, Delta as GameplayEffectDelta, EffectContext,
+    Error as GameplayEffectError, ModifiedAttribute,
 };
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
@@ -64,11 +72,12 @@ pub enum Route {
     ZoomCooldown,
     VoiceEvent,
     VoicePriority,
+    GameplayEffects,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -94,6 +103,7 @@ impl Route {
         Self::ZoomCooldown,
         Self::VoiceEvent,
         Self::VoicePriority,
+        Self::GameplayEffects,
     ];
 }
 
@@ -199,6 +209,12 @@ pub enum Value {
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
+    /// One ActiveGameplayEffects delta on the source component. Each
+    /// replication ID belongs to that component, including on deletions.
+    GameplayEffects {
+        source: GameplayEffectSource,
+        delta: Box<GameplayEffectDelta>,
+    },
     /// A complete ReplicatedAbilityTunings array in wire order.
     AbilityTunings(Vec<AbilityTuning>),
     /// One UpdateHalosEvent. The action code is absent on an empty call.
@@ -238,6 +254,13 @@ impl Value {
             Self::HaloAction(code) | Self::BombBeep(code) => (1, usize::from(code.is_some())),
             Self::ZoomCode(_) | Self::VoiceEvent(_) | Self::VoicePriority { .. } => (1, 1),
             Self::AbilityTunings(items) => (items.len(), 6),
+            Self::GameplayEffects { delta, .. } => {
+                // Deletions carry an ID. Changes carry fifteen direct
+                // members, including their two nested array windows.
+                let deleted = delta.deleted_replication_ids.len() as u64;
+                let changed = delta.changed_items.len() as u64;
+                return (deleted + changed, deleted + 15 * changed);
+            }
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
                 return (items.len() as u64, leaves);
@@ -269,6 +292,8 @@ pub enum Error {
     Input(#[from] InputError),
     #[error(transparent)]
     ContinuousEffect(#[from] EffectError),
+    #[error(transparent)]
+    GameplayEffect(#[from] GameplayEffectError),
     #[error(transparent)]
     Melee(#[from] MeleeError),
     #[error(transparent)]
@@ -324,6 +349,7 @@ impl Counts {
 /// Only these functions consume a complete call. All other RPC routes
 /// retain individual arguments as they arrive, with disjoint function names.
 pub(crate) enum Call<'a> {
+    GameplayEffects,
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
     Melee(BitReader<'a>),
@@ -333,6 +359,9 @@ pub(crate) enum Call<'a> {
 impl<'a> Call<'a> {
     pub fn capture(name: &str, payload: &BitReader<'a>, routes: Routes) -> Option<Self> {
         match name {
+            gameplay::ACTIVE_GAMEPLAY_EFFECTS if routes.contains(Route::GameplayEffects) => {
+                Some(Self::GameplayEffects)
+            }
             INPUT_RPC if routes.contains(Route::InputCapture) => Some(Self::Input(payload.clone())),
             STOP_RPC if routes.contains(Route::EffectStop) => Some(Self::Stop(payload.clone())),
             MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Self::Melee(payload.clone())),
@@ -403,6 +432,7 @@ impl Capture {
                 Error::Array(_)
                 | Error::Input(_)
                 | Error::ContinuousEffect(_)
+                | Error::GameplayEffect(_)
                 | Error::Melee(_)
                 | Error::Notification(_)
                 | Error::Code
@@ -447,6 +477,27 @@ impl Capture {
         }
     }
 
+    /// Observe the complete parent or the one body just emitted by the
+    /// sink, while the original framing and channel identity are available.
+    pub fn gameplay_effect(
+        &mut self,
+        cache: &NetGuidCache,
+        fields: &[FieldRecord],
+        source: GameplayEffectSource,
+        envelope: Option<BitReader<'_>>,
+        trap_class: Option<&str>,
+    ) {
+        let Some((row, earlier)) = fields.split_last() else {
+            return;
+        };
+        self.block(cache, earlier);
+        let value = self.plan.ok_or(Error::Unmeasured).and_then(|plan| {
+            plan.gameplay
+                .decode(cache, self.scope, row, source, envelope, trap_class)
+        });
+        self.record(std::slice::from_ref(row), Route::GameplayEffects, value);
+    }
+
     /// Finalize the entire call at its own boundary. Pairing adjacent rows
     /// without the original RPC would let two incomplete calls form a pair.
     pub fn call(
@@ -464,6 +515,26 @@ impl Capture {
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
+            Call::GameplayEffects => {
+                let Some(row) = rows
+                    .last()
+                    .filter(|r| r.group_path.as_ref() == gameplay::CNC)
+                else {
+                    return;
+                };
+                if row.field_name.as_deref() == Some(gameplay::ACTIVE_GAMEPLAY_EFFECTS) {
+                    return self.gameplay_effect(
+                        cache,
+                        fields,
+                        GameplayEffectSource::Named,
+                        None,
+                        None,
+                    );
+                }
+                // The legacy parameter walk can consume a malformed body
+                // completely. Its fragments cannot replace the original.
+                (Route::GameplayEffects, Err(Error::Declaration))
+            }
             Call::Notification(spec, bits) => (
                 spec.route,
                 plan.and_then(|p| spec.decode(p, cache, rows, parameters, bits)),

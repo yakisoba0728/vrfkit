@@ -28,6 +28,10 @@ use super::intern::push_u32;
 use super::paths::{channel_archetype, retire_channel_archetype, set_channel_archetype};
 use super::rpc::copy_raw_bits;
 use super::{ExportSink, FieldValues, MovementCapture, SinkMode};
+use crate::wire::{
+    ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, GameplayEffectSource, Route,
+    UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
+};
 
 /// The RPC whose payload is a movement batch rather than a parameter list.
 const MOVEMENT_RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
@@ -54,10 +58,6 @@ fn movement_params_match(group: &vrf_schema::NetFieldExportGroup) -> bool {
         && group.get_field(4).is_none()
         && group.get_field(5).is_none()
 }
-
-const ABILITIES_AND_BUFFS_COMPONENT: &str = "AbilitiesAndBuffsComponent";
-const CHAINED_CNC_H1_FIELD_NAME: &str = "__vrfkit_chained_cnc_h1__";
-const UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME: &str = "__vrfkit_unparsed_rep_layout_tail__";
 
 impl ExportSink<'_> {
     fn record_checkpoint_block(
@@ -483,7 +483,48 @@ impl ExportSink<'_> {
                 },
                 ..FieldValues::default()
             });
+            if self.records.wire.is_some() && rpc.handle == 1 {
+                self.offer_gameplay_effect(BitReader::with_bit_len(payload, bit_count.into()).ok());
+            }
             self.stats.cnc_rpcs_emitted += 1;
+        }
+    }
+
+    /// Only the complete retained field identifies an effect update. A
+    /// ClassNetCache walk can also emit unrelated zero-width fragments.
+    fn offer_gameplay_effect(&mut self, envelope: Option<BitReader<'_>>) {
+        let Some(wire) = &self.records.wire else {
+            return;
+        };
+        if self.schema_error.is_some() || !wire.counts.routes.contains(Route::GameplayEffects) {
+            return;
+        }
+        let Some(source) = self
+            .records
+            .fields
+            .last()
+            .and_then(GameplayEffectSource::identify)
+        else {
+            return;
+        };
+        let trap_class = if source.is_trap() {
+            let archetype = channel_archetype(
+                self.channel_state,
+                self.current_channel,
+                NetworkGuid(self.current_actor_guid),
+            );
+            self.actor_paths(archetype).0
+        } else {
+            None
+        };
+        if let Some(wire) = &mut self.records.wire {
+            wire.gameplay_effect(
+                self.cache,
+                &self.records.fields,
+                source,
+                envelope,
+                trap_class.as_deref(),
+            );
         }
     }
 }
@@ -699,6 +740,7 @@ impl ReplicationSink for ExportSink<'_> {
                     });
                     self.stats.rpcs_emitted += 1;
                     self.stats.cnc_rpcs_emitted += 1;
+                    self.offer_gameplay_effect(Some(tail));
                     self.stats.rep_layout_cnc_tails_decoded += 1;
                     return RepLayoutTailOutcome::Decoded { rpc_count: 1 };
                 }
@@ -711,6 +753,7 @@ impl ReplicationSink for ExportSink<'_> {
             raw_bits: copy_raw_bits(tail, bit_count),
             ..FieldValues::default()
         });
+        self.offer_gameplay_effect(None);
         self.stats.rep_layout_cnc_tails_preserved += 1;
         RepLayoutTailOutcome::Preserved {
             cause: StreamFailureCause::UnverifiedRepLayoutTail,
@@ -753,6 +796,7 @@ impl ReplicationSink for ExportSink<'_> {
             ..FieldValues::default()
         });
 
+        self.offer_gameplay_effect(None);
         // Additive: the fc=34 walk adds RPC rows; the row above stays.
         self.emit_brute_forced_cnc_rpcs(payload, failure.bit_count);
     }
@@ -796,6 +840,8 @@ impl ReplicationSink for ExportSink<'_> {
 
 #[cfg(test)]
 mod active_tests;
+#[cfg(test)]
+mod gameplay_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
@@ -989,7 +1035,7 @@ mod tests {
 
     /// The failure framing reports for an unresolved ClassNetCache block of
     /// `bit_count` bits: nothing consumed, the whole payload preserved.
-    fn unresolved_failure(actor: u32, bit_count: u32) -> StreamFailure {
+    pub(super) fn unresolved_failure(actor: u32, bit_count: u32) -> StreamFailure {
         StreamFailure {
             kind: vrf_net::pipeline::StreamKind::Rpc,
             actor_net_guid: NetworkGuid(actor),

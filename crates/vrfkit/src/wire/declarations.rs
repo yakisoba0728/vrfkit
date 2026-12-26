@@ -12,6 +12,7 @@ use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
+pub(super) mod gameplay;
 pub(super) mod notifications;
 mod voice;
 mod zoom;
@@ -95,6 +96,7 @@ pub(super) struct Plan {
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
+    pub(super) gameplay: gameplay::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
@@ -117,6 +119,7 @@ impl Plan {
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
+            gameplay: gameplay::Layout::new(version, characters),
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
@@ -510,6 +513,14 @@ fn source_component(
     group: &str,
     name: impl FnOnce(&str) -> bool,
 ) -> bool {
+    row.group_path.as_ref() == group && owned_component(cache, row, name)
+}
+
+fn owned_component(
+    cache: &NetGuidCache,
+    row: &FieldRecord,
+    name: impl FnOnce(&str) -> bool,
+) -> bool {
     let actor = row.actor_net_guid;
     let Some(component) = row.object_net_guid else {
         return false;
@@ -518,7 +529,6 @@ fn source_component(
         && component != 0
         && component != actor
         && (actor ^ component) & 1 == 0
-        && row.group_path.as_ref() == group
         && cache.get_path_by_guid(component).is_some_and(name)
         && cache.get_outer_guid(component).map(|g| g.0) == Some(actor)
 }
