@@ -2,6 +2,32 @@
 
 use crate::groups::BOMB_PLAYER_STATE;
 use crate::{FieldRecord, FieldValue, MovementProvenance, MovementRecord, ReplayRecords};
+use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache};
+
+pub(super) fn group(
+    cache: &mut NetGuidCache,
+    index: u32,
+    path: &str,
+    handles: &[(u32, &str, u32)],
+) {
+    cache
+        .add_export_group(NetFieldExportGroup::new(path.into(), index, 256))
+        .unwrap();
+    for &(handle, name, compatible_checksum) in handles {
+        assert!(
+            cache
+                .set_field_on_group(
+                    index,
+                    NetFieldExport {
+                        handle,
+                        name: name.into(),
+                        compatible_checksum
+                    }
+                )
+                .unwrap()
+        );
+    }
+}
 
 pub(super) fn packed(mut value: u32) -> Vec<u8> {
     let mut raw = Vec::new();

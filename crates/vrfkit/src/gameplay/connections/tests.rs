@@ -1,9 +1,9 @@
 use super::source::MEMBERS;
 use super::*;
-use crate::gameplay::tests::{batch, declaration, packed, subject};
+use crate::gameplay::tests::{batch, declaration, group, packed, subject};
 use crate::groups::{BOMB_PLAYER_STATE as PLAYER, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
 use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
-use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache, NetworkGuid};
+use vrf_schema::{NetFieldExport, NetGuidCache, NetworkGuid};
 use vrf_testkit::{BitWrite, BitWriter, pack, replay_preamble};
 
 const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
@@ -15,26 +15,6 @@ const FIRST: u32 = 100;
 const SECOND: u32 = 300;
 const RED: (Option<&str>, Option<bool>, Option<u8>) = (Some("a"), Some(false), Some(4));
 const OTHER: (Option<&str>, Option<bool>, Option<u8>) = (Some("b"), Some(false), Some(2));
-
-fn group(cache: &mut NetGuidCache, index: u32, path: &str, handles: &[(u32, &str, u32)]) {
-    cache
-        .add_export_group(NetFieldExportGroup::new(path.into(), index, 256))
-        .unwrap();
-    for &(handle, name, compatible_checksum) in handles {
-        assert!(
-            cache
-                .set_field_on_group(
-                    index,
-                    NetFieldExport {
-                        handle,
-                        name: name.into(),
-                        compatible_checksum
-                    }
-                )
-                .unwrap()
-        );
-    }
-}
 
 fn unique(digit: &str) -> Vec<u8> {
     let mut raw = vec![248, 5, 0, 0, 0];

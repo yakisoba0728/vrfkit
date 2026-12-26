@@ -6,6 +6,7 @@ the replay directly. Neither requires an export directory, Python, Arrow or
 Parquet. The low-level [Event helpers](#contract),
 [input and inventory tracker](#controller-inputs-and-inventory),
 [connection history](#connection-history),
+[target registrations](#target-registrations),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
 independently. Ordinary Reader and export calls skip gameplay analysis.
@@ -378,6 +379,60 @@ The measured status range is 1 through 4. These numbers carry no asserted
 engine labels. A clear of a controller reference does not establish why it
 cleared. The result excludes account strings. Treat local actor histories
 and AFK observations as sensitive.
+
+## Target registrations
+
+The aim-tooling `TargetID` is a reusable byte. Look it up in the main
+stream by packet number. A byte alone cannot identify one actor over
+the whole replay.
+
+```rust
+use vrfkit::gameplay::targets;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = targets::read_path("match.vrf", true)?;
+    println!("{} reuses in {} packets", history.reuse_count(), replay.packets);
+    for row in history.uses(0) {
+        let first = row.source.packet_id;
+        assert_eq!(history.at_packet(0, first), Some(row));
+        println!("Target 0 opens on actor {} in packet {first}", row.source.actor_net_guid);
+    }
+    for snapshot in history.snapshots() {
+        let main = &history.registrations()[snapshot.main_index];
+        assert_eq!(snapshot.registration.target_id, main.target_id);
+    }
+    Ok(())
+}
+```
+
+Pass `false` for main-only reading. To share a read, forward all callbacks
+to a fresh `targets::Builder::default()` with `observe(&event)`. After the
+read succeeds, call `finish(&replay)` with its summary. Ordinary actor and
+field rows suffice. Inspect the replay summary for transport losses.
+
+* `registrations()` preserves physical order, including byte zero. Each
+  registration checks the actor open, channel, live declarations, enclosing
+  actor of every component, attachment flag and original byte. A points
+  attachment also checks its projected reference against the complete
+  one-element array. The main-only Seeker component has its own layout.
+* `at_packet(id, packet)` includes both opening and closing packets. It
+  establishes no order within a packet. A missing close leaves a registration
+  open through the last recorded packet. A reused ID needs a strictly
+  earlier close packet. Unknown IDs, gaps and out-of-range packets return
+  `None`. The reader never predicts a skipped ID.
+* With checkpoints enabled, `snapshots()` preserves each independent
+  registration and its main index. Matching requires the actor, class,
+  target component, attachment, lifetime and byte to agree. Checkpoints
+  use their own packet numbers, channels and GUID registries. The checkpoint
+  index distinguishes repeated checkpoint names.
+* `history.main` and `history.checkpoints` report shape counts, field rows,
+  source bits and actor closes. A projected child counts as a row. Its bits
+  count once in the original parent. Field ranges and actor ordinals start
+  at zero in the corresponding main or checkpoint table.
+
+See [the target ID comparison](REPLAY_EVIDENCE.md#follow-a-reusable-id)
+for the limits of sequence predictions. This analysis does not establish
+whether a player aimed at a specific actor.
 
 ## Observe individual Events
 

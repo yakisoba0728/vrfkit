@@ -282,6 +282,16 @@ impl ArrayRoutePlan {
         self.routes.admits(MeasuredArrayRoute::KillData)
     }
 
+    /// A known branch can carry skeletal registrations without any
+    /// measured points attachments. Unknown branches supply neither.
+    pub(crate) fn target_points(branch: &str) -> Option<bool> {
+        Some(
+            Self::pinned(branch)?
+                .routes
+                .admits(MeasuredArrayRoute::AttachChildren),
+        )
+    }
+
     pub(super) const fn routes(self) -> MeasuredArrayRoutes {
         self.routes
     }
