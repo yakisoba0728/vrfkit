@@ -19,17 +19,18 @@ import pyarrow.parquet as pq
 from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as sha
 from domain_report import source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
-from wire_bits import (InputError, exact_ref, indexed_member, iter_selected, load_net_guids, parse_array,
+from wire_bits import (InputError, declaration_index, exact_ref, indexed_member, iter_selected, load_net_guids, parse_array,
                        raw_hex, require_text_columns, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
+_MEMBERS = ("ChangedComponent", "LifeResult", "DeltaLife", "bAliveAfterChange")
 ROUTES = {
-    "MulticastNotifyDamage_Point": (1, 457657198, "LifeChangeEvents", 9, "DamageTaken", 0, {10: "ChangedComponent", 11: "LifeResult", 12: "DeltaLife", 13: "bAliveAfterChange"}, "damage"),
-    "MulticastNotifyDamage_Base": (0, 3601293819, "LifeChangeEvents", 9, "DamageTaken", 0, {10: "ChangedComponent", 11: "LifeResult", 12: "DeltaLife", 13: "bAliveAfterChange"}, "damage"),
-    "MulticastNotifyHeal": (6, 791426194, "LifeChangeBySection", 1, "HealTaken", 0, {2: "ChangedComponent", 3: "LifeResult", 4: "DeltaLife", 5: "bAliveAfterChange"}, "positive"),
-    "MulticastNotifyOverhealDecay": (7, 1072798296, "LifeChangeBySection", 1, "DecayApplied", 0, {2: "ChangedComponent", 3: "LifeResult", 4: "DeltaLife", 5: "bAliveAfterChange"}, "positive"),
-    "MulticastSectionLifeChange": (8, 1280092974, "LifeChangeEvents", 0, None, None, {1: "ChangedComponent", 2: "LifeResult", 3: "DeltaLife", 4: "bAliveAfterChange"}, "reset"),
+    "MulticastNotifyDamage_Point": (1, 457657198, "LifeChangeEvents", 9, "DamageTaken", 0, dict(enumerate(_MEMBERS, 10)), "damage"),
+    "MulticastNotifyDamage_Base": (0, 3601293819, "LifeChangeEvents", 9, "DamageTaken", 0, dict(enumerate(_MEMBERS, 10)), "damage"),
+    "MulticastNotifyHeal": (6, 791426194, "LifeChangeBySection", 1, "HealTaken", 0, dict(enumerate(_MEMBERS, 2)), "positive"),
+    "MulticastNotifyOverhealDecay": (7, 1072798296, "LifeChangeBySection", 1, "DecayApplied", 0, dict(enumerate(_MEMBERS, 2)), "positive"),
+    "MulticastSectionLifeChange": (8, 1280092974, "LifeChangeEvents", 0, None, None, dict(enumerate(_MEMBERS, 1)), "reset"),
 }
 # Measured main declaration identities (13.01-13.05): a matching name in a
 # changed schema does not authorize reading a member as f32/ref, and parameters
@@ -173,13 +174,21 @@ def array_layout(route, replay_build):
     return parent, members, checksums
 
 
+def top_parameters(route):
+    """The scalar and parent identities stay fixed even where handles move."""
+    _, _, parent, h, scalar, k, _, _ = ROUTES[route]
+    checksums = VALUE_CHECKSUMS[route]
+    values = {h: (parent, checksums[h])}
+    if scalar is not None:
+        values[k] = (scalar, checksums[k])
+    return values
+
+
 def declarations(manifest, routes=ROUTES):
     groups = grouped_declarations(manifest)
     if len(groups[OUTER_GROUP]) != 1: raise InputError("outer declaration missing or duplicate")
-    outer = {}
-    for h, name, checksum in declaration_members(groups[OUTER_GROUP][0], partial=True):
-        if h in outer: raise InputError("duplicate outer declaration handle")
-        outer[h] = (name, checksum)
+    outer = declaration_index(declaration_members(groups[OUTER_GROUP][0], partial=True),
+                              "duplicate outer declaration handle")
     result = {}
     for route in routes:
         # A route, or its parameter group, can be absent from an export: an
@@ -193,11 +202,11 @@ def declarations(manifest, routes=ROUTES):
         handle, outer_entry = matches[0] if matches else (None, None)
         path = "/Script/ShooterGame.DamageableComponent:" + route
         if len(groups[path]) > 1: raise InputError("duplicate route declaration group: " + route)
-        fields = None if not groups[path] else {}
-        if fields is not None:
-            for h, name, checksum in declaration_members(groups[path][0], partial=True):
-                if h in fields: raise InputError("duplicate route declaration handle: " + route)
-                fields[h] = (name, checksum)
+        fields = None
+        if groups[path]:
+            fields = declaration_index(declaration_members(groups[path][0], partial=True),
+                                       "duplicate route declaration handle: " + route,
+                                       unique=top_parameters(route).values())
             if len(fields) > 1 and None in fields:
                 raise InputError("cannot order route parameters without handles: " + route)
         result[route] = {

@@ -17,7 +17,7 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
-from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, field_scope, iter_selected,
+from wire_bits import (InputError, checkpoint_groups, column_values, declaration_index, exact_ref, field_scope, iter_selected,
                        parse_array, read_parquet, remember_checkpoint, text_mask, uint32_column, valid_window,
                        weapon_theme)
 
@@ -73,13 +73,8 @@ def declarations(export):
     groups = grouped_declarations(manifest)[GROUP]
     if len(groups) != 1:
         raise InputError("expected exactly one main KillData declaration group")
-    main = {}
-    for handle, name, checksum in declaration_members(groups[0], partial=True):
-        if handle is None:
-            raise InputError("missing main declaration handle")
-        if handle in main:
-            raise InputError("duplicate main declaration handle")
-        main[handle] = (name, checksum)
+    main = declaration_index(declaration_members(groups[0], partial=True), "duplicate main declaration handle",
+                             missing="missing main declaration handle")
     if PARENT not in main.values() or any(
         main.get(h) != identity for h, identity in DECL.items()
     ):
@@ -92,11 +87,7 @@ def declarations(export):
     for group in groups:
         if group.scope in out:
             raise InputError("duplicate checkpoint declaration group")
-        target = out[group.scope] = {}
-        for handle, name, checksum in group.fields:
-            if handle in target:
-                raise InputError("duplicate checkpoint declaration handle")
-            target[handle] = (name, checksum)
+        out[group.scope] = declaration_index(group.fields, "duplicate checkpoint declaration handle")
     return manifest, out
 
 

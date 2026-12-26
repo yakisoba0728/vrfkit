@@ -510,6 +510,25 @@ class SectionObservationTests(support.TempDirTestCase):
         two = fixture(sections=[(1, 10.0, 1.0, True), (2, 20.0, 1.0, True)])
         self.assertEqual(parse_fixture(two, {1: "HealthDamageSection", 2: "HealthDamageSection"})["section_state"]["health_section_status"], "multiple_exact_health_sections")
 
+    def test_two_slots_cannot_claim_one_interpreted_top_level_parameter(self):
+        for route in RULES:
+            for name in RULES[route][2:4]:
+                if name is None:
+                    continue
+                _, _, manifest = fixture(route)
+                fields = manifest["net_field_export_groups"][1]["fields"]
+                fields.append(dict(next(f for f in fields if f["name"] == name), handle=80))
+                with self.subTest(route=route, name=name), self.assertRaisesRegex(tool.InputError, "duplicate"):
+                    tool.declarations(manifest)
+
+    def test_unrelated_repeated_parameter_identities_are_preserved(self):
+        route, rows, manifest = fixture()
+        fields = manifest["net_field_export_groups"][1]["fields"]
+        for handle in (70, 71):
+            fields.append({"handle": handle, "name": "Opaque", "compatible_checksum": 1234})
+        self.assertEqual(len(tool.declarations(manifest)[route]["parameters"]), 8)
+        self.assertTrue(parse_fixture((route, rows, manifest))["section_state"]["eligible_for_state_comparison"])
+
     def test_duplicate_outer_handle_is_rejected(self):
         data = fixture()
         fields = data[2]["net_field_export_groups"][0]["fields"]

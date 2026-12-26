@@ -79,6 +79,9 @@ references are distinguished, and `RespawnNumber`, `VictimRespawnNumber` and
 bucket. Array windows require minimal packed integers and zero padding.
 Child indexes use canonical ASCII decimal. Malformed coordinates, conflicting
 outer declarations and child names cannot authorize a state comparison.
+Each interpreted top-level name and checksum must identify one parameter.
+Two handles claiming the same pair make the export ambiguous because the
+flattened parameter row carries only its enclosing function handle.
 Both the sections and timeline commands print counts of invalid
 arrays and groups with schema errors. Each entry in `counts.invalid_reasons`
 counts a group once per distinct reason, so these counts can overlap.

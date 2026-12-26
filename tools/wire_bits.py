@@ -51,6 +51,26 @@ class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
 
 
+def declaration_index(members, duplicate, *, missing=None, unique=()):
+    """Index a scope by handle, retaining legacy omissions where permitted.
+
+    Flattened RPC parameters have only the function's handle. A name and
+    checksum used to select such a parameter must identify a single slot.
+    Other identities, including nested array members, may legitimately recur.
+    """
+    fields = {}
+    for handle, name, crc in members:
+        if handle is None and missing:
+            raise InputError(missing)
+        if handle in fields:
+            raise InputError(duplicate)
+        identity = name, crc
+        if identity in unique and identity in fields.values():
+            raise InputError("duplicate top-level parameter declaration")
+        fields[handle] = identity
+    return fields
+
+
 def has_other_typed(row):
     """A non-integer projection, as individual values or the OTHER_TYPED scan flag."""
     return (row.get("other_typed", False) is not False or row.get("value_f64") is not None

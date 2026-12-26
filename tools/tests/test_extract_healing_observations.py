@@ -383,6 +383,14 @@ class Tests(TempDirTestCase):
         with self.assertRaisesRegex(tool.InputError, "required heal parameter declarations differ"):
             tool.declarations(data)
 
+    def test_two_parameter_handles_cannot_claim_the_same_observed_heal_label_and_checksum(self):
+        for h in (0, 1, 7, 8, 9):
+            doc = manifest()
+            fields = doc["net_field_export_groups"][1]["fields"]
+            fields.append(dict(next(f for f in fields if f["handle"] == h), handle=90))
+            with self.subTest(handle=h), self.assertRaisesRegex(tool.InputError, "duplicate"):
+                tool.declarations(doc)
+
     def test_a_replay_with_no_heal_declaration_and_no_rows_has_zero_observations(self):
         p = self.make(rows=[])
         data = manifest()

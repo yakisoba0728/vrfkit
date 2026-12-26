@@ -18,7 +18,8 @@ from domain_lifetimes import actor_rows, lifecycle_clocks, replay_openings
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
-from wire_bits import InputError, iter_selected, load_net_guids, require_text_columns, require_u32_keys, text_mask
+from wire_bits import (InputError, declaration_index, iter_selected, load_net_guids,
+                       require_text_columns, require_u32_keys, text_mask)
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 _clock = itemgetter("time_ms", "packet_id")
@@ -27,12 +28,8 @@ OUTER_GROUP = sections.OUTER_GROUP
 PARAM_GROUP = "/Script/ShooterGame.DamageableComponent:MulticastNotifyHeal"
 OUTER = (6, ROUTE, 791426194)
 DECL = {
-    0: ("HealTaken", 1894010429),
-    1: ("LifeChangeBySection", 163390906),
-    2: ("ChangedComponent", 432306714),
-    3: ("LifeResult", 1180204994),
-    4: ("DeltaLife", 3211876783),
-    5: ("bAliveAfterChange", 2136162893),
+    **sections.top_parameters(ROUTE),
+    **{h: (name, sections.VALUE_CHECKSUMS[ROUTE][h]) for h, name in sections.ROUTES[ROUTE][6].items()},
     7: ("EventInstigator", 3087885251),
     8: ("EventInstigatorPawn", 3901949544),
     9: ("HealCauser", 546618027),
@@ -111,11 +108,8 @@ def declarations(manifest):
     if len(matches) != 1:
         raise InputError("outer heal declaration differs")
     outer_handle = matches[0]
-    got = {}
-    for h, name, crc in declaration_members(groups[PARAM_GROUP][0], partial=True):
-        if h in got:
-            raise InputError("duplicate heal parameter declaration")
-        got[h] = (name, crc)
+    got = declaration_index(declaration_members(groups[PARAM_GROUP][0], partial=True),
+                            "duplicate heal parameter declaration", unique={DECL[h] for h, _ in TOP.values()})
     for h, identity in DECL.items():
         if h <= 5 and got.get(h) != identity:
             raise InputError("required heal parameter declarations differ")
