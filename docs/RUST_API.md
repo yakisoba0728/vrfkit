@@ -411,14 +411,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `MeleeImpact` | One main-stream hit result with trace, impact, references, bone name and optional backstab flag. |
 | `ActiveEffects` | One complete `ServerActiveEffects` array with source, class, flags, transform members, clock and tagged float, vector and object lists. |
 | `AbilityTunings` | One complete `ReplicatedAbilityTunings` array with the live tag name, numeric type code, four explicit value fields and the class package when present. |
+| `HaloAction` | A character's complete `UpdateHalosEvent` with an optional numeric communication action. |
+| `BombBeep` | A timed bomb's complete `MulticastBeep` with an optional numeric tick state. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
 current packet's `fields` slice and restart with each callback. A single
 parameter observation covers just its parameter, even if another part of
-that RPC requires a raw fallback. `InputCapture`, `EffectStop` and
-`MeleeImpact` check a complete call and cover its parameters or the
-refused call's retained rows. Check the enclosing read's quality counters too.
+that RPC requires a raw fallback. `InputCapture`, `EffectStop`,
+`MeleeImpact`, `HaloAction` and `BombBeep` check a complete call and
+cover its parameters or the refused call's retained rows. Check the enclosing read's quality counters too.
 
 `Counts::iter()` covers every supported route, including zeros. Each
 `observed` is either `decoded`, `unmeasured` on this branch, a declaration
@@ -427,6 +429,16 @@ Successful `consumed_bits` counts the full windows including framing,
 `elements` counts explicit writes, and `leaves` counts their members.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
+
+For `HaloAction` and `BombBeep`, `None` means an exact nine-bit call without
+an argument. A value requires the correct live parameter group. An empty
+call may precede that group, but a conflicting declaration still fails.
+Each call contributes one element. For a present argument, count one leaf
+and its seven or three bits. For an empty call, count zero leaves and the
+nine bits of the complete source row. On 13.09 only empty beeps were
+observed. The standalone decoder is
+`vrf_decode::notifications::Notification::decode_rpc`. No action labels
+or audible playback are inferred.
 
 For `InputCapture`, the exact RPC includes a clear prefix, canonical
 headers for `PlayerID` then `InputEventData` and a final zero handle.

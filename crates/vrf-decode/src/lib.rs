@@ -38,8 +38,9 @@
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
 //! | `melee` | Complete melee impact calls and individual HitResult windows |
+//! | `notifications` | Complete halo and timed-bomb notification calls |
 //! | `reset_pose` | Opt-in reader for character reset transforms |
-//! | `replicated` | Strict inventory, reward, asset, voice and force-module array decoders |
+//! | `replicated` | Inventory, reward, asset, voice, ability tuning and force-module arrays |
 //! | `temporary_death` | Opt-in reader for temporary-death section changes |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
@@ -83,6 +84,7 @@ pub mod gameplay_effects;
 
 pub mod input_event;
 pub mod melee;
+pub mod notifications;
 
 pub mod replicated;
 pub mod reset_pose;

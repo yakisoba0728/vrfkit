@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 use vrf_testkit::{BitWrite, BitWriter};
 
+mod notification_calls;
 const BUILD: &str = "++Ares-Core+release-13.11";
 const GUN: &str = "/Game/Equippables/Guns/Synthetic.Synthetic_C";
 const SKIN: [u32; 4] = [2532819111, 2485766016, 2510043805, 2442512846];
@@ -427,6 +428,8 @@ fn every_selection_matches_a_filtered_full_pass_even_for_bad_and_split_rows() {
 fn complete_call_capture_requires_the_matching_route() {
     let bits = BitReader::new(&[0]);
     for (name, required) in [
+        (BEEP_RPC, Route::BombBeep),
+        (HALO_RPC, Route::HaloAction),
         (INPUT_RPC, Route::InputCapture),
         (MELEE_RPC, Route::MeleeImpact),
         (STOP_RPC, Route::EffectStop),

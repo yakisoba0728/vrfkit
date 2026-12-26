@@ -12,6 +12,7 @@ use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
+pub(super) mod notifications;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
 const CONTROLLER: &str =
@@ -105,6 +106,7 @@ pub(super) struct Plan {
     skin: u32,
     characters: bool,
     tunings: bool,
+    bomb_tick: bool,
     contents: bool,
     predicted: bool,
     cleanup: bool,
@@ -137,6 +139,7 @@ impl Plan {
                 _ => 25,
             },
             characters,
+            bomb_tick: version != "13.09",
             tunings: matches!(
                 version,
                 "12.09"
@@ -237,11 +240,13 @@ fn argument(
     row: &FieldRecord,
     handle: u32,
     function: &str,
-    (name, crc): Signature,
+    signature: Signature,
 ) -> bool {
-    same_source(first, row)
-        && row.handle == handle
-        && row.field_name.as_deref().and_then(|s| s.split_once('.')) == Some((function, name))
+    same_source(first, row) && row.handle == handle && matches_parameter(row, function, signature)
+}
+
+fn matches_parameter(row: &FieldRecord, function: &str, (name, crc): Signature) -> bool {
+    row.field_name.as_deref().and_then(|s| s.split_once('.')) == Some((function, name))
         && row.compatible_checksum == Some(crc)
 }
 

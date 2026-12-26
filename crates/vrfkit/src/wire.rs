@@ -17,6 +17,7 @@ use vrf_bitio::BitReader;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
+use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, asset, parameter, property};
 
@@ -26,6 +27,7 @@ pub use vrf_decode::continuous_effects::{
 };
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
+pub use vrf_decode::notifications::Error as NotificationError;
 pub use vrf_decode::replicated::{
     AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
     PredictedForceModule, RewardWrite, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
@@ -56,11 +58,13 @@ pub enum Route {
     MeleeImpact,
     ActiveEffects,
     AbilityTunings,
+    HaloAction,
+    BombBeep,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -80,6 +84,8 @@ impl Route {
         Self::MeleeImpact,
         Self::ActiveEffects,
         Self::AbilityTunings,
+        Self::HaloAction,
+        Self::BombBeep,
     ];
 }
 
@@ -168,6 +174,10 @@ pub enum Value {
     ActiveEffects(Vec<ActiveEffect>),
     /// A complete ReplicatedAbilityTunings array in wire order.
     AbilityTunings(Vec<AbilityTuning>),
+    /// One UpdateHalosEvent. The action code is absent on an empty call.
+    HaloAction(Option<u8>),
+    /// One MulticastBeep. The tick state is absent on an empty call.
+    BombBeep(Option<u8>),
 }
 
 impl Value {
@@ -188,6 +198,7 @@ impl Value {
                 4 + usize::from(stop.stop_effect_type.is_some())
                     + usize::from(stop.stop_movement_time.is_some()),
             ),
+            Self::HaloAction(code) | Self::BombBeep(code) => (1, usize::from(code.is_some())),
             Self::AbilityTunings(items) => (items.len(), 6),
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
@@ -220,6 +231,8 @@ pub enum Error {
     ContinuousEffect(#[from] EffectError),
     #[error(transparent)]
     Melee(#[from] MeleeError),
+    #[error(transparent)]
+    Notification(#[from] NotificationError),
 }
 
 /// A packet-local range and its exact decode or refusal.
@@ -274,6 +287,7 @@ pub(crate) enum Call<'a> {
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
     Melee(BitReader<'a>),
+    Notification(&'static notifications::Spec, BitReader<'a>),
 }
 
 impl<'a> Call<'a> {
@@ -282,6 +296,12 @@ impl<'a> Call<'a> {
             INPUT_RPC if routes.contains(Route::InputCapture) => Some(Self::Input(payload.clone())),
             STOP_RPC if routes.contains(Route::EffectStop) => Some(Self::Stop(payload.clone())),
             MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Self::Melee(payload.clone())),
+            BEEP_RPC if routes.contains(Route::BombBeep) => {
+                Some(Self::Notification(&notifications::BEEP, payload.clone()))
+            }
+            HALO_RPC if routes.contains(Route::HaloAction) => {
+                Some(Self::Notification(&notifications::HALO, payload.clone()))
+            }
             _ => None,
         }
     }
@@ -344,6 +364,7 @@ impl Capture {
                 | Error::Input(_)
                 | Error::ContinuousEffect(_)
                 | Error::Melee(_)
+                | Error::Notification(_)
                 | Error::Asset,
             ) => totals.wire_errors += 1,
         }
@@ -402,6 +423,10 @@ impl Capture {
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
+            Call::Notification(spec, bits) => (
+                spec.route,
+                plan.and_then(|p| spec.decode(p, cache, rows, parameters, bits)),
+            ),
             Call::Input(bits) => (
                 Route::InputCapture,
                 plan.and_then(|p| p.input(cache, rows, parameters, bits)),
