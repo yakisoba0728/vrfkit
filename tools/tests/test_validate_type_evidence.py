@@ -179,6 +179,41 @@ class BitLevelTypeTests(TempDirTestCase):
             decoded = decode_exact(bytes.fromhex(hex_bits), bits, type_name)
             self.assertEqual(rep_movement_matches(text, decoded, type_name), (True, "/100"), type_name)
 
+    def test_both_movement_layouts_match_independent_reads_and_every_truncation(self):
+        def both(raw, width):
+            expected = {}
+            for name in ("RepMovementByte", "RepMovementShort"):
+                try:
+                    expected[name] = decode_exact(raw, width, name)
+                except ValueError:
+                    continue
+            actual = validate_type_evidence.movement_layouts(raw, width)
+            self.assertEqual(list(actual), list(expected))
+            self.assertEqual(actual, expected)
+            return actual
+
+        start = [(15, 4), (71, 7), (-23, 7), (34, 7), (0, 7)]
+        end = [(65, 7), (0, 3), (65, 7), (0, 3), (10, 8), (6, 8)]
+        rotations = (
+            [(0, 3)], [(1, 1), (0, 8), (0, 2)], [(0, 2), (1, 1), (0, 16)],
+            [(1, 1), (16, 8), (1, 1), (60, 8), (0, 1)],
+        )
+        for rotation in rotations:
+            raw, width = pack_bits(*start, *rotation, *end)
+            with self.subTest(rotation=rotation):
+                layouts = both(raw, width)
+                self.assertTrue(layouts)
+                self.assertTrue(all(v["server_physics_handle"] == 3 for v in layouts.values()))
+                if rotation is rotations[-1]:
+                    self.assertEqual(len({v["rotation"] for v in layouts.values()}), 2)
+                for k in range(width):
+                    word = int.from_bytes(raw, "little") & ((1 << k) - 1)
+                    both(word.to_bytes((k + 7) // 8, "little"), k)
+                self.assertFalse(both(raw + b"\0", width + 8))
+        self.assertFalse(both(None, 0))
+        self.assertFalse(both(b"\x80", 7))
+        self.assertFalse(both(b"\x00", True))
+
     def test_stationary_movement_checks_presence_bits_before_assigning_zero(self):
         t = "RepMovementStationary"
         loc = [(64 + 12, 7), (-530, 12), (1538, 12), (370, 12)]

@@ -79,7 +79,7 @@ class Bits(wire_bits.Bits):
             raise ValueError("expected a non-negative integer bit_count")
         if len(raw) != (bit_count + 7) // 8:
             raise ValueError(f"raw_bits holds {len(raw)} bytes, bit_count {bit_count} needs {(bit_count + 7) // 8}")
-        if int.from_bytes(raw, "little") >> bit_count:
+        if bit_count % 8 and raw[-1] >> (bit_count % 8):
             raise ValueError("nonzero padding above bit_count")
         super().__init__(raw, bit_count)
 
@@ -201,7 +201,7 @@ def _packed_vector(reader: Bits) -> dict:
     three floats, doubles when scaled. Returned unscaled (``{"packed": ints,
     "scaled": flag}`` or ``{"floats": values}``): the scale is the reader's.
     """
-    header = reader.serialized_int(1 << 7)
+    header = reader.bits(7)  # SerializeInt(128) always consumes exactly seven bits.
     width, scaled = header & 63, bool(header >> 6)
     if width:  # one read for all three components: they are the hot path
         word = reader.bits(3 * width)
@@ -218,7 +218,7 @@ def _unit_scale(vector: dict) -> tuple[float, float, float]:
     """A packed vector in whole units."""
     if "floats" in vector:
         return vector["floats"]
-    return tuple(float(p) for p in vector["packed"])
+    return tuple(map(float, vector["packed"]))
 
 
 def _vector_net_quantize100(reader: Bits) -> tuple[float, float, float]:
@@ -237,22 +237,49 @@ def _rotator(reader: Bits, width: int) -> tuple[float, float, float]:
     )
 
 
-def _rep_movement(reader: Bits, rotation_bits: int) -> dict:
+def _rep_movement(reader: Bits, rotation_bits: int, prefix=None) -> dict:
     """``FRepMovement::NetSerialize``, in wire order."""
-    sleep, physics, frame, handle = (reader.bit() for _ in range(4))
-    location = _packed_vector(reader)
-    rotation = tuple(map(_f32, _rotator(reader, rotation_bits)))
+    flags, location = prefix or (reader.bits(4), _packed_vector(reader))
+    # The largest numerator after cancelling powers of two is 45 * 65535.
+    # Both angle grids are represented exactly even at f32 precision.
+    rotation = _rotator(reader, rotation_bits)
     velocity = _unit_scale(_packed_vector(reader))
     return {
         "linear_velocity": velocity,
-        "angular_velocity": _unit_scale(_packed_vector(reader)) if physics else None,
+        "angular_velocity": _unit_scale(_packed_vector(reader)) if flags & 2 else None,
         "location": location,
         "rotation": rotation,
-        "simulated_physics_sleep": sleep,
-        "rep_physics": physics,
-        "server_frame": reader.int_packed() if frame else None,
-        "server_physics_handle": reader.int_packed() if handle else None,
+        "simulated_physics_sleep": bool(flags & 1),
+        "rep_physics": bool(flags & 2),
+        "server_frame": reader.int_packed() if flags & 4 else None,
+        "server_physics_handle": reader.int_packed() if flags & 8 else None,
     }
+
+
+def movement_layouts(raw, bit_count):
+    """Read-only exact movement interpretations, byte first. Share only common bits."""
+    try:
+        reader = Bits(b"" if raw is None else raw, bit_count)
+        prefix = reader.bits(4), _packed_vector(reader)
+        start = reader.pos
+        # Three zero presence bits consume no angles. An explicitly sent
+        # angle of zero still consumes its width and must try both readers.
+        absent = reader.bits(3) == 0
+    except ValueError:
+        return {}
+    exact = {}
+    for name, width in (("RepMovementByte", 8), ("RepMovementShort", 16)):
+        reader.pos = start
+        try:
+            value = _rep_movement(reader, width, prefix)
+        except ValueError:
+            continue
+        if not reader.remaining():
+            exact[name] = value
+            if absent:
+                exact["RepMovementShort"] = value
+                break
+    return exact
 
 
 def _stationary_movement(reader: Bits) -> dict:

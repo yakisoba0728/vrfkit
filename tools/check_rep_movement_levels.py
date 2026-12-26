@@ -43,7 +43,7 @@ from atomic_io import console, load_manifest
 from check_paprika_movement import CLASSES as PAPRIKA_CLASSES
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
-from validate_type_evidence import decode_exact
+from validate_type_evidence import decode_exact, movement_layouts
 from wire_bits import (VALUE_COLUMNS, finite_measurements, iter_selected, iter_text_matches,
                        require_selected_keys, require_u32_keys, text_mask)
 
@@ -97,12 +97,7 @@ class ClassStats:
 def decode(raw: bytes | None, bits: int):
     """(location, velocity, width) or None; width is "either" when both
     rotator widths consume the payload exactly."""
-    results = {}
-    for name in WIDTHS.values():
-        try:
-            results[name] = decode_exact(raw, bits, name)
-        except ValueError:
-            pass
+    results = movement_layouts(raw, bits)
     if not results:
         return None
     width = "either" if len(results) == 2 else next(iter(results))
