@@ -9,9 +9,9 @@ from functools import lru_cache, partial
 import math
 import struct
 
-from atomic_io import strict_json_loads
+from continuous_values import check_values
 from inventory_slots import BUILDS, reference
-from wire_bits import (InputError, WireError, check_effect_pairs, check_typed_column, parse_array,
+from wire_bits import (InputError, WireError, check_typed_column, parse_array,
                        require_vector_double, valid_window)
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
@@ -90,15 +90,6 @@ def _yaw(row):
     return yaw
 
 
-def _check_array(text, pairs):
-    if text is None:
-        return
-    try:
-        check_effect_pairs(strict_json_loads(text, preserve_negative_zero=True), pairs)
-    except (ValueError, OverflowError, RecursionError, struct.error) as error:
-        raise WireError("effect_array_text") from error
-
-
 def _array(tags, handle, raw, width, text):
     """Each array has a distinct pair of nested handles in this function."""
     if width is None or width > 512:
@@ -137,7 +128,7 @@ def _array(tags, handle, raw, width, text):
             value = reference(b[3], b[2])
         values[name] = value
         pairs.append((tag, value))
-    _check_array(text, pairs)
+    check_values(text, pairs, "effect_array_text")
     return values
 
 

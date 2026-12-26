@@ -122,6 +122,26 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_typed_array_projection_must_be_text(self):
+        for text in (b"[]", 0):
+            with self.subTest(text=text), self.assertRaisesRegex(WireError, "effect_values_text"):
+                continuous_values.pairs("FloatValues", packed(0) * 2, 16, text, head=3, limit=8, allow_empty=True)
+
+    def test_projected_scalar_types_must_match_their_wire_readers(self):
+        for fmt, name, typed in (("<f", "value_f64", 1), ("<d", "value_f64", True),
+                                 ("<i", "value_i64", True), ("<q", "value_i64", 1.0)):
+            raw = struct.pack(fmt, 1)
+            row = field_row(raw_bits=raw, bit_count=8 * len(raw), **{name: typed})
+            with self.subTest(fmt=fmt), self.assertRaisesRegex(WireError, "effect_scalar_value"):
+                continuous_values.scalar(row, fmt, name)
+        for name, value in (("value_i64", True), ("value_i64", 1.0), ("value_bool", 1), ("value_bool", 1.0)):
+            row = field_row(raw_bits=b"\x01", bit_count=1, **{name: value})
+            with self.subTest(name=name, kind=type(value)), self.assertRaisesRegex(WireError, "effect_small_value"):
+                continuous_values.small(row, 1, name)
+        for name, value in (("value_i64", 1), ("value_bool", True), ("value_bool", None)):
+            row = field_row(raw_bits=b"\x01", bit_count=1, **{name: value})
+            self.assertEqual(continuous_values.small(row, 1, name), 1)
+
     def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
         for key, changed in rpc_key_aliases(rows()):
             with self.subTest(key=key), self.assertRaises(WireError):

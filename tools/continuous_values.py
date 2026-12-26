@@ -67,6 +67,8 @@ def scalar(row, fmt, typed, *, zero_error="effect_scalar_value"):
     if not math.isfinite(value):
         raise WireError("effect_scalar_value")
     shown = row[typed]
+    if shown is not None and type(shown) is not type(value):
+        raise WireError("effect_scalar_value")
     if shown is not None and not same_number(shown, value):
         # Some reports distinguish opposite signs of an otherwise equal zero.
         raise WireError(zero_error if shown == value else "effect_scalar_value")
@@ -77,7 +79,9 @@ def small(row, width, typed):
     bits = _bits(row)
     value = bits.read(width)
     bits.finish()
-    if row[typed] is not None and row[typed] != value:
+    shown = row[typed]
+    expected = bool if typed == "value_bool" else int
+    if shown is not None and (type(shown) is not expected or shown != value):
         raise WireError("effect_small_value")
     return value
 
@@ -97,13 +101,16 @@ def checked_vector(row, xyz):
     return xyz
 
 
-def _check_values(text, pairs):
+def check_values(text, pairs, reason):
+    """Validate the optional JSON projection of an ordered list of wire pairs."""
     if text is None:
         return
+    if not isinstance(text, str):
+        raise WireError(reason)
     try:
         check_effect_pairs(strict_json_loads(text, preserve_negative_zero=True), pairs)
     except (ValueError, OverflowError, RecursionError, struct.error) as error:
-        raise WireError("effect_values_text") from error
+        raise WireError(reason) from error
 
 
 def _leaf(bits, handle):
@@ -143,7 +150,7 @@ def pairs(kind, raw, width, text, *, head, limit, allow_empty=False):
     if bits.packed():
         raise WireError("effect_values_extra_item")
     bits.finish()
-    _check_values(text, data_pairs)
+    check_values(text, data_pairs, "effect_values_text")
     return data_pairs
 
 

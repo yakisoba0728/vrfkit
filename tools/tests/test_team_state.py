@@ -121,6 +121,20 @@ class TeamTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 eng.decode(code(0))
 
+    def test_measurements_require_exact_coordinates_and_an_independent_component(self):
+        record = code(1)
+        for key in ("handle", "compatible_checksum", "object_net_guid"):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                reader().decode(record | {key: float(record[key])})
+        with self.subTest(case="self component"), self.assertRaises(WireError):
+            reader(reg={**REG, 20: ("BombTeam", 20)}).decode(dict(record, object_net_guid=20))
+        with self.subTest(case="self registry"), self.assertRaises(WireError):
+            reader(reg={**REG, 100: ("RedTeam", 100)}).component(100)
+        with self.subTest(case="self state"), self.assertRaises(WireError):
+            reader().decode(cell(STATE, 26, 20, guid(20)))
+        with self.subTest(case="self member"), self.assertRaises(WireError):
+            reader().decode(cell(BOMB, 53, 100, refs(54, [100, 124])))
+
     def test_inline_team_members_and_sparse_changes(self):
         for build, h in ((EARLY, 57), (OLD, 60)):
             eng = reader(build)
