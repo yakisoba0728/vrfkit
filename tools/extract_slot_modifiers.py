@@ -12,16 +12,13 @@ from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations
-from wire_bits import Bits, WireError, iter_selected, raw_hex, require_u32_keys, text
+from wire_bits import Bits, WireError, field_pairs, iter_selected, raw_hex, require_u32_keys
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -133,23 +130,17 @@ def _packet(rows, stream, build, declarations):
         yield record
 
 
+_mask = field_pairs(MODIFIER_FIELDS | {(INVENTORY, "ItemSlots")})
+
+
 def observations(export, stream, build, declarations):
-    selected = MODIFIER_FIELDS | {(INVENTORY, "ItemSlots")}
-    inventory_names = pa.array(sorted(n for g, n in selected if g == INVENTORY))
-    component_names = pa.array(sorted(n for g, n in selected if g == MODIFIER))
-
-    def mask(batch):
-        groups, names = text(batch, "group_path"), text(batch, "field_name")
-        return pc.or_(pc.and_(pc.equal(groups, INVENTORY), pc.is_in(names, inventory_names)),
-                      pc.and_(pc.equal(groups, MODIFIER), pc.is_in(names, component_names)))
-
     def packet(pair):
         row = pair[1]
         return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
-    with closing(iter_selected(export / f"{stream}.parquet", columns, mask, presence=presence)) as rows:
+    with closing(iter_selected(export / f"{stream}.parquet", columns, _mask, presence=presence)) as rows:
         for _, entries in groupby(rows, packet):
             yield from _packet(entries, stream, build, declarations)
 

@@ -971,6 +971,38 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(wire.iter_selected(path, ["flag"], mask, probe_columns=["flag"])),
                          [(2, {"flag": True}), (5, {"flag": True})])
 
+    def test_field_pairs_distinguish_cross_products_dictionary_nulls_and_local_codes(self):
+        wanted = {("A", "p"), ("A", "q"), ("B", "p"), ("C", "r")}
+        mask = wire.field_pairs(wanted)
+        keys = [0, 0, 1, 2, 3, 4, 2, None, 2]
+        labels = [0, 1, 0, 0, 2, 1, 3, 0, None]
+        groups = pa.DictionaryArray.from_arrays(pa.array(keys, pa.int8()), pa.array(["A", "B", "C", None, "D"]))
+        names = pa.DictionaryArray.from_arrays(pa.array(labels, pa.int8()), pa.array(["p", "q", "r", None]))
+        for left in (groups, groups.dictionary_decode()):
+            for right in (names, names.dictionary_decode()):
+                table = pa.table({"group_path": left, "field_name": right}).slice(1)
+                sets = [table, *table.to_batches()]
+                for batch in sets:
+                    self.assertEqual(mask(batch).to_pylist(), [True, True, False, False, False, False, False, False])
+        # New chunks can encode the same pair with disjoint indices.
+        a, b = pa.array(["A", "C", "B"]), pa.array(["C", "B", "A"])
+        table = pa.table({"group_path": pa.chunked_array([a.dictionary_encode(), b.dictionary_encode()]),
+                          "field_name": pa.chunked_array([pa.array(["q", "r", "q"]).dictionary_encode(),
+                                                          pa.array(["r", "p", "r"]).dictionary_encode()])})
+        self.assertEqual(mask(table).to_pylist(), [True, True, False, True, True, False])
+
+    def test_field_pairs_support_large_strings_null_columns_and_more_than_eight_groups(self):
+        with self.assertRaisesRegex(ValueError, "64"):
+            wire.field_pairs((str(i), "same") for i in range(65))
+        mask = wire.field_pairs((str(i), "same") for i in range(64))
+        values = pa.array(["63", "0", "64"], pa.large_string())
+        names = pa.array(["same", "other", "same"], pa.large_string())
+        for column in (values, values.dictionary_encode()):
+            batch = pa.record_batch([column, names], names=["group_path", "field_name"])
+            self.assertEqual(mask(batch).to_pylist(), [True, False, False])
+            empty = pa.record_batch([column, pa.nulls(3)], names=batch.schema.names)
+            self.assertEqual(mask(empty).to_pylist(), [False] * 3)
+
     def test_value_masks_handle_both_kinds_of_dictionary_null(self):
         strings = pa.DictionaryArray.from_arrays(
             pa.array([1, 0, None, 1, 0], pa.int8()), pa.array(["", None]))

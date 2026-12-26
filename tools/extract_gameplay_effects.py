@@ -11,15 +11,13 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-import pyarrow.compute as pc
-
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from export_scan import is_u32
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
-from wire_bits import VALUE_COLUMNS, InputError, PendingTuples, WireError, iter_selected, raw_hex, text
+from wire_bits import VALUE_COLUMNS, InputError, PendingTuples, WireError, field_pairs, iter_selected, raw_hex
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
@@ -121,13 +119,7 @@ def attribute_bindings(declared, observed):
                        "attribute_name": name, "leaves": leaves}
 
 
-def _mask(batch):
-    groups, names = text(batch, "group_path"), text(batch, "field_name")
-    result = None
-    for group, name in ROUTES:
-        pair = pc.and_(pc.equal(groups, group), pc.equal(names, name))
-        result = pair if result is None else pc.or_(result, pair)
-    return result
+_mask = field_pairs(ROUTES)
 
 
 def _columns(stream):

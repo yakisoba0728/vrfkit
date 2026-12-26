@@ -675,6 +675,34 @@ def text_mask(batch, name, predicate, *args):
     return _dictionary_mask(column, predicate, args)
 
 
+def field_pairs(pairs):
+    """Match exact non-null (group_path, field_name) pairs.
+
+    Give each group a bit. A name can be valid in several groups.
+    Evaluate both on the local dictionary, preserving each row's alignment.
+    """
+    groups, names = {}, {}
+    for group, name in pairs:
+        flag = groups.setdefault(group, 1 << len(groups))
+        names[name] = names.get(name, 0) | flag
+    if len(groups) > 64:
+        raise ValueError("field_pairs supports at most 64 distinct groups")
+    dtype = pa.uint8() if len(groups) <= 8 else pa.uint64()
+
+    def flags(column, lookup):
+        if _string_dictionary(column):
+            return string_codes(column, lambda word: lookup.get(word, 0), dtype)
+        keys = pa.array(list(lookup), pa.string())
+        return pa.array(list(lookup.values()), dtype).take(pc.index_in(pc.cast(column, pa.string()), keys))
+
+    def mask(batch):
+        left = flags(batch.column("group_path"), groups)
+        right = flags(batch.column("field_name"), names)
+        return pc.fill_null(pc.not_equal(pc.bit_wise_and(left, right), pa.scalar(0, dtype)), False)
+
+    return mask
+
+
 def owner_or_group(batch, groups):
     """Actor-level Owner writes plus the requested component groups, even unnamed fields."""
     owners = text_mask(batch, "field_name", pc.equal, "Owner")
