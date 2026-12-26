@@ -270,11 +270,11 @@ wrote no files. Five interleaved runs on 02d4d478 against the binary before the
 memo and the name pool gave a median 1.395 s -> 1.062 s, and peak working set
 64.5 MB -> 65.0 MB (the two together held under a megabyte).
 
-Today validation walks the same payloads and counts the rows without retaining
-the field and movement records. Plain fields use their bounded bit reader and
-the same exact-consumption and geometry checks as an export. Display text that
-would be discarded is skipped. Use an actual export to measure record
-construction.
+Today `diag` runs the value decoders and counts rows without retaining
+field or movement records. `validate` stops at network framing. It still
+resolves groups, classifies post-RepLayout tails and reports network
+diagnostics. An export measures the additional cost of building rows and
+writing the tables.
 
 ### RecordBuffers are lent, not owned
 
@@ -644,10 +644,11 @@ In the baseline checkpoint export, 44% of 7,893 stacks included the
 table writer's batch flush and 34% included the Parquet Arrow writer.
 The latter appeared in 36% of the 6,644 candidate checkpoint stacks.
 
-- Validation checks ordinary field windows with the same exact-consumption
-  and finite-value rules as a full decode. It skips staging raw bytes,
-  rendering discarded geometry and retaining completed field and movement
-  rows. The record callbacks and Parquet writers still receive full rows.
+- The validator in this measurement checked ordinary field windows with
+  the same exact-consumption and finite-value rules as a full decode.
+  It skipped staging raw bytes, rendering discarded geometry and retaining
+  completed field and movement rows. This remains the diagnostic path.
+  The record callbacks and Parquet writers receive full rows.
 - A packed field header, a short quantized vector or a known movement
   envelope can be read together when all required bits are present.
   Longer or incomplete forms keep the original cursor and error rules.

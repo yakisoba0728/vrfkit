@@ -942,7 +942,7 @@ fn stats_only_children_preserve_counts_without_interning_their_paths() {
             &[(30, "InstancesOfReward", 2_922_243_316)],
         );
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(OWNER));
         sink.enable_measured_array_routes(MEASURED_BUILD);
         for width in [32, 8] {
@@ -990,7 +990,7 @@ fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
         let run = |retain| {
             let mut rig = array_rig(0, identity, &[leaf]);
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             sink.set_current_group_path(Arc::from(identity.0));
             sink.enable_measured_array_routes(MEASURED_BUILD);
             let raw = pack(&bits);
@@ -3089,7 +3089,7 @@ fn refused_effect_leaves_stay_raw_and_count_separately_from_unmeasured_handles()
     let run = |retain| {
         let mut rig = array_rig(0, identity, &members);
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(identity.0));
         sink.enable_measured_array_routes(MEASURED_BUILD);
         let raw = pack(&bits);
@@ -3336,7 +3336,7 @@ fn multi_contents_requires_its_array_terminator_and_keeps_sparse_index() {
     let run = |retain| {
         let mut rig = array_rig(0, identity, &[]);
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(identity.0));
         // A bad walk must not suppress a later well-framed delta.
         for bits in [&missing, &sparse] {

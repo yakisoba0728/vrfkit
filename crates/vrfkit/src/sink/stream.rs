@@ -26,7 +26,7 @@ use super::field_names::FieldPlan;
 use super::intern::push_u32;
 use super::paths::{channel_archetype, retire_channel_archetype, set_channel_archetype};
 use super::rpc::copy_raw_bits;
-use super::{ExportSink, FieldValues, MovementCapture};
+use super::{ExportSink, FieldValues, MovementCapture, SinkMode};
 
 /// The RPC whose payload is a movement batch rather than a parameter list.
 const MOVEMENT_RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
@@ -161,6 +161,9 @@ impl ExportSink<'_> {
 
 impl FieldSink for ExportSink<'_> {
     fn on_field(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
+        if self.mode == SinkMode::Framing {
+            return;
+        }
         let FieldPlan {
             name: field_name,
             checksum: field_checksum,
@@ -168,7 +171,7 @@ impl FieldSink for ExportSink<'_> {
             overlay,
         } = self.resolve_field_info(handle);
         // A plain property has no other consumer, including player tracking.
-        if !self.retain_rows && route == FieldRoute::PLAIN {
+        if !self.mode.retain_rows() && route == FieldRoute::PLAIN {
             self.stats.check_plain_field(
                 overlay,
                 &self.current_group_path,
@@ -211,6 +214,9 @@ impl FieldSink for ExportSink<'_> {
     }
 
     fn on_rpc(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
+        if self.mode == SinkMode::Framing {
+            return;
+        }
         let rpc_index = self.next_rpc_index;
         if self.records.movement_capture != MovementCapture::Rows {
             self.next_rpc_index += 1;
@@ -319,7 +325,7 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let result = if !self.retain_rows {
+        let result = if !self.mode.retain_rows() {
             // A hard framing error discards the decoder's result after it
             // may already have emitted moves. Count the callbacks themselves.
             if let Some(count) = &mut self.channel_state.discarded_movement_rows {
@@ -479,7 +485,7 @@ fn cnc_body<'p>(mut reader: BitReader<'p>, rpc: &CncRpc) -> Option<BitReader<'p>
 impl ReplicationSink for ExportSink<'_> {
     fn on_rejected_partial(&mut self, p: RejectedPartialFragment<'_>) {
         // The replication reader has already counted this rejection.
-        if !self.retain_rows {
+        if !self.mode.retain_rows() {
             return;
         }
         let reason = match p.reason {
@@ -540,7 +546,7 @@ impl ReplicationSink for ExportSink<'_> {
                 state.archetype_net_guid,
             );
         }
-        if !self.retain_rows {
+        if !self.mode.retain_rows() {
             return;
         }
 
@@ -578,7 +584,7 @@ impl ReplicationSink for ExportSink<'_> {
     fn on_actor_close(&mut self, channel_index: u32, actor_net_guid: NetworkGuid, dormant: bool) {
         self.stats.actor_closes += 1;
 
-        if self.retain_rows {
+        if self.mode.retain_rows() {
             // As on open, a static actor gets no class path.
             let archetype = channel_archetype(self.channel_state, channel_index, actor_net_guid);
             let (class_path, archetype_path) = self.actor_paths(archetype);
@@ -715,6 +721,9 @@ impl ReplicationSink for ExportSink<'_> {
     }
 
     fn on_unresolved_class_net_cache_payload(&mut self, failure: StreamFailure, payload: &[u8]) {
+        if self.mode == SinkMode::Framing {
+            return;
+        }
         if let Some(failures) = self.channel_state.failures.as_mut() {
             failures.note_payload(&failure, &self.current_group_path, payload);
         }
@@ -826,7 +835,7 @@ mod tests {
         let mut rig = Rig::default();
         for retain in [false, true] {
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             let header = vrf_net::bunch::RawBunchHeader {
                 packet_id: 41,
                 ch_index: 7,
@@ -1053,6 +1062,34 @@ mod tests {
     }
 
     #[test]
+    fn framing_skips_value_decoders_but_classifies_the_complete_tail() {
+        let mut rig = Rig::default();
+        let mut sink = abilities_block(&mut rig, true);
+        sink.mode = SinkMode::Framing;
+        sink.on_field(0, 8, BitReader::new(&[2]));
+        sink.on_rpc(0, 8, BitReader::new(&[0xff]));
+        sink.on_unresolved_class_net_cache_payload(unresolved_failure(89, 7), &[0x55]);
+        assert_eq!(sink.stats.fields_emitted, 0);
+        assert_eq!(sink.stats.rpcs_emitted, 0);
+        assert_eq!(sink.stats.cnc_bruteforce_payloads_attempted, 0);
+        for flag in [false, true] {
+            let bits = one_h1_cnc_tail(&[flag]);
+            let data = pack(&bits);
+            let tail = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
+            let result = sink.on_rep_layout_tail(NetworkGuid(89), bits.len() as u32, tail);
+            let expected = if flag {
+                RepLayoutTailOutcome::Decoded { rpc_count: 1 }
+            } else {
+                RepLayoutTailOutcome::Preserved {
+                    cause: StreamFailureCause::UnverifiedRepLayoutTail,
+                }
+            };
+            assert_eq!(result, expected);
+        }
+        assert_eq!(sink.records.fields.capacity(), 0);
+    }
+
+    #[test]
     fn verified_abilities_tail_emits_one_raw_structural_h1_row() {
         let body = [true, false, true, false, true, false, true, false, true];
         let tail = one_h1_cnc_tail(&body);
@@ -1226,7 +1263,7 @@ mod tests {
         );
         let (raw, width) = rpc_parameter(parent_handle, array_bits);
         let mut sink = rig.sink();
-        sink.retain_rows = retain_rows;
+        sink.set_retain_rows(retain_rows);
         assert!(sink.try_parse_rpc_params(
             3,
             BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
@@ -1495,7 +1532,7 @@ mod tests {
         rig.declare_group(1, BOMB_PLAYER_STATE, 1, [(0, "SpawnedCharacter", 0)]);
         rig.declare_group(2, AMMO, 1, [(0, "AuthResourceAmount", 0)]);
         let mut sink = rig.sink();
-        sink.retain_rows = false;
+        sink.set_retain_rows(false);
         sink.current_actor_guid = 50;
         sink.set_current_group_path(Arc::from(BOMB_PLAYER_STATE));
         sink.on_field(0, 8, BitReader::new(&[84]));
@@ -1729,7 +1766,7 @@ mod tests {
             let mut rig = movement_test_rig();
             rig.state.discarded_movement_rows = count.then_some(0);
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
             let mut truncated = movement_rpc_fixture(1, false);
             truncated.pop(); // Short outer terminator after one complete move.
@@ -2650,7 +2687,7 @@ mod tests {
         for retain in [true, false] {
             let mut rig = Rig::default();
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             sink.on_actor_open(&channel_open(3, 42, 8));
             sink.on_actor_open(&channel_open(4, 43, 9));
             sink.on_actor_close(3, NetworkGuid(42), false);

@@ -1,9 +1,9 @@
 # Rust reader
 
-The `vrfkit` crate exposes `ReplayReader` alongside its CLI. It runs the same
-main-stream parser, raw preservation and typed overlay as `validate` and
-`export`, with synchronous callbacks instead of output files. There is no
-second decoder to keep in sync.
+`ReplayReader` runs the same main-stream parser, raw preservation and
+typed overlay as `vrfkit export`. It lends records to synchronous callbacks.
+The `validate` command shares its network framing and block verdict. Use
+the Reader or `diag` for value-decoder counters.
 
 Available from source only: the workspace crates are not published to
 crates.io, and API compatibility follows the source revision you pin (this
@@ -90,8 +90,9 @@ bounded info prefix and the declared Header payload, then releases them.
 
 If you already have the bytes, `reader.read(&bytes, callback)` borrows them
 without another whole-file copy. Both input paths use the same decode pass,
-callback ordering and quality counters. The CLI commands (`inspect`, `validate`, `diag`, `export`) use the same file
-input source; `export --checkpoints` adds an independent checkpoint cursor. See
+callback ordering and quality counters. The CLI commands (`inspect`,
+`validate`, `gameplay`, `diag` and `export`) share the file input source.
+`export --checkpoints` adds an independent checkpoint cursor. See
 [CLI file input](CLI_INPUT_STREAMING.md).
 
 File-input memory scales with buffered Event and optional Checkpoint bodies,

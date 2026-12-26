@@ -326,7 +326,7 @@ impl ResolvedParam {
 
 impl ExportStats {
     /// Effect arrays use the overlay's error channel, including when the
-    /// original field had no type. Validation and export count them alike.
+    /// original field had no type. Diagnostics and export count them alike.
     fn record_effect<T>(
         &mut self,
         result: Result<T, EffectBlobError>,
@@ -478,7 +478,7 @@ impl ExportSink<'_> {
         let route = param.info.route;
         // No child rows need these bits. A typed overlay takes priority over
         // the effect pass, so keep that case on the full path.
-        if !self.retain_rows
+        if !self.mode.retain_rows()
             && !route.has_children()
             && (route.effect.is_none() || !param.info.overlay.is_typed())
         {
@@ -745,7 +745,7 @@ impl ExportSink<'_> {
                         ft,
                         field,
                         &mut sink.stats.array_leaf_decode_errors,
-                        sink.retain_rows,
+                        sink.mode.retain_rows(),
                     ),
                     None => FieldValue::None,
                 };
@@ -801,13 +801,14 @@ impl ExportSink<'_> {
             let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
                 return 0;
             };
-            let Some(values) = exact_array_values(flattened, &isolated, members, sink.retain_rows)
+            let Some(values) =
+                exact_array_values(flattened, &isolated, members, sink.mode.retain_rows())
             else {
                 let errors = &mut sink.stats.array_leaf_decode_errors;
                 *errors = errors.saturating_add(1);
                 return 0;
             };
-            if sink.retain_rows {
+            if sink.mode.retain_rows() {
                 for (field, value) in flattened.iter().zip(values) {
                     sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
                 }
@@ -1287,7 +1288,7 @@ mod tests {
                 );
                 let (raw, width) = rpc_parameter(10, &array);
                 let mut sink = rig.sink();
-                sink.retain_rows = retain;
+                sink.set_retain_rows(retain);
                 sink.enable_measured_array_routes(&format!("++Ares-Core+release-{branch}"));
                 sink.set_current_group_path(Arc::from(
                     "/Script/ShooterGame.DamageableComponent_ClassNetCache",
@@ -1363,7 +1364,7 @@ mod tests {
         let (raw, width) = rpc_parameter(12, array);
         let stats = {
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             sink.enable_measured_array_routes(branch);
             sink.set_current_group_path(Arc::from(
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",

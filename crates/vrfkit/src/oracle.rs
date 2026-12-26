@@ -30,7 +30,6 @@ use crate::error::CliError;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::report;
-use crate::sink::ExportStats;
 use crate::terminal::safe;
 
 /// What a validation run concluded, and the exit code it earns.
@@ -144,8 +143,6 @@ struct Walk<'a> {
 /// Walk every ReplayData chunk, counting only, then close the stream.
 fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a>, CliError> {
     let mut pass = Pass::new(replay)?;
-    // Counted as every pass does, never printed.
-    let mut sink = ExportStats::default();
     let mut checkpoint_chunks: u64 = 0;
     let mut trailing_bytes = 0u64;
     let unknown_chunks = input.for_each_chunk(replay, &mut |chunk| {
@@ -153,7 +150,7 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
             Chunk::Checkpoint(_) => checkpoint_chunks += 1,
             Chunk::ReplayData(frames, unread) => {
                 trailing_bytes += unread as u64;
-                pass.walk_for_stats(frames, &mut sink)?;
+                pass.validate(frames)?;
             }
             Chunk::Event(_) => {}
         }

@@ -13,9 +13,9 @@
 //! gets no raw row for the rest, and framing failures drop bits too. Read the
 //! stream-failure and framing counters.
 //!
-//! Validation performs the same walks and counts the same rows. Where no
-//! other pass consumes a field, it checks the original bits in place and
-//! omits the row and its display text.
+//! Diagnostics count the same rows, checking plain fields in place.
+//! Validation needs only network framing, including block resolution and
+//! the disposition of any post-RepLayout tail.
 
 mod blobs;
 mod failure_stats;
@@ -424,7 +424,7 @@ impl ExportStats {
         rows
     }
 
-    /// Count a plain field during validation or diagnostics. There is no
+    /// Count a plain field during diagnostics. There is no
     /// additive pass, identity lookup or output row that needs its value.
     fn check_plain_field(
         &mut self,
@@ -681,6 +681,21 @@ impl RecordBuffers {
 // the rows retained until the pass can call the drain, including their text.
 const MAX_PACKET_FIELD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Only the network reader counts framed fields and RPCs. A grammar-only
+/// pass can omit their value decoders and still get those exact counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkMode {
+    Rows,
+    Counts,
+    Framing,
+}
+
+impl SinkMode {
+    fn retain_rows(self) -> bool {
+        self == Self::Rows
+    }
+}
+
 /// The export sink: turns `vrf-net` events into records for the Parquet
 /// writers. It borrows the `NetGuidCache` mutably because `vrf-net` calls
 /// `GuidPathSink::register_path` mid-packet, for package-map export bunches
@@ -695,9 +710,7 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
-    /// Only the validation and diagnostic passes turn this off.
-    /// Both still run every decoder, including overlay error reporting.
-    pub(crate) retain_rows: bool,
+    pub(crate) mode: SinkMode,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -755,7 +768,7 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
-            retain_rows: true,
+            mode: SinkMode::Rows,
             schema_error: None,
             packet_field_bytes: 0,
             measured_array_routes: MeasuredArrayRoutes::NONE,
@@ -837,7 +850,7 @@ impl<'a> ExportSink<'a> {
     /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_rows || self.schema_error.is_some() {
+        if !self.mode.retain_rows() || self.schema_error.is_some() {
             return;
         }
         let row = build(&mut self.channel_state.names);
@@ -935,6 +948,14 @@ mod test_fixtures {
     use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 
     impl ExportSink<'_> {
+        pub(in crate::sink) fn set_retain_rows(&mut self, retain: bool) {
+            self.mode = if retain {
+                super::SinkMode::Rows
+            } else {
+                super::SinkMode::Counts
+            };
+        }
+
         /// Admit the structured-array routes measured for `branch`.
         pub(in crate::sink) fn enable_measured_array_routes(&mut self, branch: &str) {
             self.set_array_routes(ArrayRoutePlan::for_branch(branch));

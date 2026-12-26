@@ -1,6 +1,6 @@
 # CLI file input
 
-`vrfkit validate`, `export`, `inspect` and `diag` read container chunks from
+`vrfkit validate`, `export`, `inspect`, `gameplay` and `diag` read chunks from
 read-only file handles. They share the file input source of
 `ReplayReader::read_path` ([Reader file input](archive/READER_INPUT_STREAMING.md)),
 along with the existing decode pass. They do not retain an owned copy of the
@@ -46,7 +46,11 @@ required counters, a separate 0.6.0 change, do change output; see
 [the output migration](archive/PHASE_C_MIGRATION.md#export-and-counter-migration).
 `source_size_bytes` is the input file's observed length, including skipped
 payloads. `validate` still counts checkpoints as skipped and its verdict
-covers the main ReplayData stream only. Reader checkpoint callbacks and
+covers the main ReplayData stream only. It stops at the field and RPC
+boundaries after checking the enclosing grammar. `diag` also runs the value
+decoders. [Gameplay](GAMEPLAY_API.md#read-a-match) uses the default file
+Reader and retains selected match evidence until the pass succeeds.
+Reader checkpoint callbacks and
 nonseekable input are separate, explicit library options; [the Reader contract](RUST_API.md) distinguishes
 chunk-buffered paths from finite whole-input buffering with a required cap.
 

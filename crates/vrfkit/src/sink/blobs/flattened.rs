@@ -171,13 +171,13 @@ impl ExportSink<'_> {
             let value = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
                 leaf.map_or(FieldValue::None, |leaf| {
-                    decode_leaf(leaf, f, errors, self.retain_rows)
+                    decode_leaf(leaf, f, errors, self.mode.retain_rows())
                 })
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
             self.push_child(f.handle, &[parent, &f.path], f, value);
             let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY {
-                decode_effect_locations(nested, f, self.stats, self.retain_rows)
+                decode_effect_locations(nested, f, self.stats, self.mode.retain_rows())
             } else if let (Some(Leaf::Nested), ArrayKind::Measured(route)) = (leaf, kind) {
                 decode_nested(
                     nested,

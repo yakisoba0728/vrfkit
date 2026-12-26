@@ -1,5 +1,5 @@
-//! The decode pass every subcommand runs: `validate`, `diag` and `export`, over
-//! the ReplayData stream and over each Checkpoint snapshot.
+//! Shared network framing and optional row decoding for a ReplayData stream
+//! or an independent Checkpoint snapshot.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use vrf_net::pipeline::ReplicationReader;
 use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
 use crate::error::{CliError, replication_reader};
-use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers, SinkMode};
 
 /// What every pass needs from the preamble.
 pub(crate) struct Replay<'a> {
@@ -100,11 +100,21 @@ impl<'a> Pass<'a> {
         stats: &mut ExportStats,
         drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
-        self.walk_inner(frames, stats, true, drain)
+        self.walk_inner(frames, stats, SinkMode::Rows, drain)
     }
 
-    /// Validation and diagnostics consume every decode and counter without
-    /// retaining output rows.
+    /// Only the block oracle stops after the network framing walk. Group
+    /// resolution and tail handling can affect NetStats and still run.
+    pub fn validate(&mut self, frames: &[u8]) -> Result<(), CliError> {
+        self.walk_inner(
+            frames,
+            &mut ExportStats::default(),
+            SinkMode::Framing,
+            |_| Ok(()),
+        )
+    }
+
+    /// Diagnostics consume every decode and counter without retaining rows.
     pub fn walk_for_stats(
         &mut self,
         frames: &[u8],
@@ -115,14 +125,14 @@ impl<'a> Pass<'a> {
             self.buffers.movement_capture,
             crate::sink::MovementCapture::Rows
         );
-        self.walk_inner(frames, stats, false, |_| Ok(()))
+        self.walk_inner(frames, stats, SinkMode::Counts, |_| Ok(()))
     }
 
     fn walk_inner(
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        retain_rows: bool,
+        mode: SinkMode,
         mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
@@ -155,7 +165,7 @@ impl<'a> Pass<'a> {
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
-            packet.retain_rows = retain_rows;
+            packet.mode = mode;
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }
@@ -167,7 +177,7 @@ impl<'a> Pass<'a> {
                 return;
             }
             *packets += 1;
-            if retain_rows {
+            if mode == SinkMode::Rows {
                 buffers.finish_wire_block(cache);
             }
             if let Some((_, fields, blocks)) = block_scope {
@@ -316,6 +326,41 @@ mod tests {
 
     fn test_preamble() -> Preamble {
         parse_preamble(&replay_preamble()).unwrap()
+    }
+
+    #[test]
+    fn framing_keeps_network_counts_and_diagnostics_across_failures() {
+        use vrf_testkit::replay::{reliable_packet, unfinished_partial_packet};
+        use vrf_testkit::{BitWrite, BitWriter};
+        let preamble = test_preamble();
+        let replay = Replay::new(&preamble);
+        let mut oracle = Pass::new(&replay).unwrap();
+        let mut full = Pass::new(&replay).unwrap();
+        let mut stats = ExportStats::default();
+        let broken = reliable_packet(4, BitWriter::new().int_packed(3).bit(true), true, None);
+        let first = open_packet(3);
+        let partial = unfinished_partial_packet();
+        for packets in [[first.as_slice(), &broken], [&[0], &partial]] {
+            let frames = frame(1.0, &[], 0, &packets);
+            oracle.validate(&frames).unwrap();
+            full.walk_for_stats(&frames, &mut stats).unwrap();
+        }
+        full.reader.finish();
+        oracle.reader.finish();
+        assert_eq!(oracle.buffers.fields.capacity(), 0);
+        assert_eq!(
+            oracle.channels.stream_failures(),
+            full.channels.stream_failures()
+        );
+        let measured = full.reader.stats();
+        assert_eq!(measured.unresolved_rpc_payloads_preserved, 1);
+        assert_eq!(measured.malformed_packets, 1);
+        assert_eq!(measured.unfinished_partials, 1);
+        assert_eq!(measured.diagnostics.len(), 1);
+        assert_eq!(
+            format!("{:?}", oracle.reader.stats()),
+            format!("{measured:?}")
+        );
     }
 
     #[test]
