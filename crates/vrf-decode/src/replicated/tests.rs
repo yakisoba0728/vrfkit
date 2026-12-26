@@ -50,6 +50,19 @@ fn exact<T>(w: &BitWriter, read: impl Fn(&[u8], u32) -> Result<T>) -> T {
 }
 
 #[test]
+fn guid_uses_the_exact_minimal_number_of_groups() {
+    for value in [0, 1, 126, 127, 128, 16383, 16384, 1 << 21, u32::MAX] {
+        let mut w = BitWriter::new();
+        w.int_packed(value);
+        assert_eq!(exact(&w, net_guid), value);
+        let last = w.len() - 8;
+        w[last] = true;
+        let (raw, bits) = w.u8(0).finish();
+        assert!(net_guid(&raw, bits).is_err());
+    }
+}
+
+#[test]
 fn asset_words_are_signed_and_require_each_member_in_order() {
     let words = [i32::MIN, i32::MAX, 0, -1];
     for parent in [41, 47, 48] {

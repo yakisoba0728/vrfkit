@@ -211,6 +211,8 @@ fn packed_guid_negative_controls_require_exact_value_width_and_termination() {
         vec![0],
         vec![102, 0],
         vec![103],
+        vec![103, 0], // Same GUID in a non-minimal two-group encoding.
+        vec![103, 1, 1, 1, 0],
         vec![255; 5],
         vec![255, 255, 255, 255, 32],
     ] {

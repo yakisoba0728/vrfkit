@@ -1,4 +1,4 @@
-//! Complete measured inventory, reward, voice and force-module array windows.
+//! Exact NetGUID windows and measured inventory, reward, voice and force-module arrays.
 //!
 //! The caller verifies the enclosing property or RPC, branch and live
 //! declarations before decoding. Handles here are zero-based. A refusal
@@ -73,6 +73,13 @@ fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
 fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
     expect(r, handle + 1)?;
     expect(r, bits)
+}
+
+/// One complete, minimally packed NetGUID. The caller must first establish
+/// the field's type. A null reference and a static reference remain distinct
+/// from a dynamic one. This function does not look up the referenced object.
+pub fn net_guid(raw: &[u8], bits: u32) -> Result<u32> {
+    wire::exact_packed(wire::window(raw, bits, Error::Window)?, Error::Window)
 }
 
 /// The dynamic inventory and ally references use two or three groups.

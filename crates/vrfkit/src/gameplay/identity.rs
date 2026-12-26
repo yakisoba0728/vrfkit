@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use thiserror::Error;
-use vrf_bitio::BitReader;
 
 use crate::groups::BOMB_PLAYER_STATE;
 use crate::{ActorRecord, FieldRecord, MovementProvenance, MovementRecord, ReplayRecords};
@@ -29,7 +28,7 @@ pub struct SpawnedCharacterObservation<'a> {
 /// `Owner`, `PossessedCharacter` and a pawn's `PlayerState` do not establish it.
 /// This helper accepts BombPlayerState and its canonical Swiftplay alias, the
 /// measured checksum, an actor field, one u32 integer overlay and a completely
-/// consumed packed GUID equal to that overlay. Other names return `Ok(None)`.
+/// consumed, minimally packed GUID equal to that overlay. Other names return `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -66,14 +65,7 @@ pub(super) fn checked_guid(field: &FieldRecord) -> Result<u32, IdentityError> {
         .raw_bits
         .as_deref()
         .ok_or(IdentityError::FieldRawValue)?;
-    if field.bit_count == 0 || field.bit_count % 8 != 0 || raw.len() != field.bit_count as usize / 8
-    {
-        return Err(IdentityError::FieldRawValue);
-    }
-    let mut reader = BitReader::new(raw);
-    if reader.read_int_packed().ok() != Some(value)
-        || reader.position() != u64::from(field.bit_count)
-    {
+    if vrf_decode::replicated::net_guid(raw, field.bit_count).ok() != Some(value) {
         return Err(IdentityError::FieldRawValue);
     }
     Ok(value)

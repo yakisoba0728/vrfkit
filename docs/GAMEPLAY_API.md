@@ -318,10 +318,10 @@ python tools/extract_damage_events.py --export out/match --out out/damage.parque
 `spawned_character_observation(&FieldRecord)` projects only the measured
 BombPlayerState `SpawnedCharacter` identity and its canonical Swiftplay alias,
 checksum `1413303948`, on the actor itself. The sole integer overlay must be a
-u32 and equal a completely consumed packed NetGUID raw window. Zero remains
+u32 and equal a completely consumed, minimally packed NetGUID. Zero remains
 an explicit null declaration. An unknown group, checksum, nested object,
-conflicting overlay, truncated GUID or extra raw tail is an error; other field
-names return `None`. The exact borrowed row is available as `source`.
+conflicting overlay, truncated or overlong GUID or extra raw tail is an error.
+Other field names return `None`. The exact borrowed row is available as `source`.
 
 The body criterion comes from `tools/player_identity.py` and the existing
 typed overlay. A pawn's `PlayerState`, `Owner` or `PossessedCharacter` is not
