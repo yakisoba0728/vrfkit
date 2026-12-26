@@ -748,6 +748,51 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         pq.write_table(pa.table({"time_ms": i64, "character_net_guid": i64}), root / "movement.parquet")
         self.assertEqual(timeline.build(root, 20, 21, pawn=1)["movement"], [])
 
+    def test_bad_bookmark_keys_cannot_create_round_context_or_replace_a_report(self):
+        root = self.tmp()
+        out = root / "report"
+        out.write_bytes(b"previous")
+        for key, value in (("time1", True), ("time1", -1), ("time1", 0.0), ("time1", 1 << 32),
+                           ("word0", False), ("word0", 3.0), ("word1", 1 << 32), ("word1", -1)):
+            with self.subTest(key=key, value=value):
+                row = {"group": "roundStarted", "time1": 0, "word0": 1, "word1": None, key: value}
+                pq.write_table(pa.Table.from_pylist([row]), root / "events.parquet")
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--from-ms", 20)
+                self.assertEqual((code, out.read_bytes()), (1, b"previous"))
+                self.assertIn(key, err)
+                self.assertNotIn("Traceback", err)
+
+    def test_bookmark_words_can_be_null_and_unselected_events_are_skipped(self):
+        root = self.tmp()
+        values = {"group": ["roundStarted", "other", "switchTeams"], "time1": [1, -1, 3],
+                  "word0": [None, -1, 0xFFFFFFFF], "word1": [None, None, None]}
+        pq.write_table(pa.table(values), root / "events.parquet")
+        rows = timeline.build(root, 0, 1 << 32)["timeline"]
+        self.assertEqual([(r["round_number"], r["word0"]) for r in rows], [(None, None), (None, 0xFFFFFFFF)])
+
+    def test_timeline_window_and_pawn_require_integers_in_the_wire_clock(self):
+        root = self.export(["roundStarted"])
+        pq.write_table(pa.table({"time_ms": [1], "character_net_guid": [1], "packet_id": [1]}),
+                       root / "movement.parquet")
+        self.assertEqual(len(timeline.build(root, end=1 << 32, pawn=1)["movement"]), 1)
+        for args in ({"start": False}, {"end": 5.0}, {"pawn": True}, {"pawn": 1.0},
+                     {"start": 1 << 32}, {"end": 1 << 64}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                timeline.build(root, **args)
+        code, _, err = run_cli(timeline.main, "--export", root, "--out", root / "out",
+                               "--pawn", 1, "--to-ms", 1 << 64)
+        self.assertEqual(code, 1)
+        self.assertIn("interval", err)
+
+    def test_a_selected_measurement_cannot_be_a_string_or_boolean(self):
+        root = self.export(["roundStarted"])
+        for name, value in (("pos_z", "10"), ("yaw", True), ("movement_state", "walking")):
+            row = dict.fromkeys(timeline.MOVEMENT, 1) | {name: value}
+            pq.write_table(pa.Table.from_pylist([row]), root / "movement.parquet")
+            self.assertEqual(timeline.build(root, pawn=2)["movement"], [])
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                timeline.build(root, pawn=1)
+
     def test_movement_joins_reject_malformed_integer_columns(self):
         cases = [("time_ms", 20.5, 20, 21), ("time_ms", 20.0, 20, 21),
                  ("time_ms", 2**32 + 20, 20, None), ("character_net_guid", 1.0, 20, 21),

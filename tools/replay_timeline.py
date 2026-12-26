@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import (JsonRows, atomic_write_json, console, export_inputs, protected_tables,
                        refuse_input_path)
+from export_scan import is_u32
 from wire_bits import (column_records, movement_key, read_parquet, require_projection, rows_at,
                        selected_batches, text_mask)
 
@@ -39,16 +40,22 @@ def _bookmarks(export):
         kind = kind.value_type
     if not (pa.types.is_string(kind) or pa.types.is_large_string(kind)):
         # Casting binary payloads to strings could turn them into bookmarks.
-        return [(i, e) for i, e in enumerate(column_records(events)) if e["group"] in BOOKMARKS]
+        return []
     mask = text_mask(events, "group", pc.is_in, pa.array(sorted(BOOKMARKS)))
     return list(rows_at(events, pc.indices_nonzero(mask), 0))
 
 
-def _reject_nonfinite(hits, indices):
-    """Name the first selected physical row, and its first column, that is not finite."""
-    if not any(pa.types.is_dictionary(c.type) or (pa.types.is_floating(c.type) and
-               (c.type.bit_width == 16 or pc.all(pc.is_finite(c)).as_py() is False))
-               for c in hits.columns):
+def _check_measurements(hits, indices):
+    """Allow missing measurements and check only selected rows in physical order."""
+    inspect_rows = False
+    for name, values in zip(hits.column_names, hits.columns, strict=True):
+        kind = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+        if pa.types.is_floating(kind):
+            inspect_rows |= (kind != values.type or kind.bit_width == 16 or
+                             pc.all(pc.is_finite(values)).as_py() is False)
+        elif not pa.types.is_integer(kind) and values.null_count < len(values):
+            raise ValueError(f"expected numeric movement values in {name}")
+    if not inspect_rows:
         return
     for index, row in zip(indices.to_numpy().tolist(), column_records(hits), strict=True):
         for name, value in row.items():
@@ -74,7 +81,7 @@ def _samples(export, start, end, pawn):
             if "packet_id" in hits.column_names:
                 movement_key(hits, "packet_id")
             indices = pc.add(positions, pa.scalar(base, type=positions.type))
-            _reject_nonfinite(hits, indices)  # before sorting, while rows are in file order
+            _check_measurements(hits, indices)  # before sorting, while rows are in file order
             yield pa.RecordBatch.from_arrays([*hits.columns, indices], names=[*hits.column_names, "source_index"])
 
 
@@ -109,14 +116,17 @@ def build(export, start=0, end=None, pawn=None, abilities=False, effects=False):
 
 
 def _build(export, start, end, pawn, abilities, effects, *, stream):
-    if start < 0 or (end is not None and end <= start):
+    if not is_u32(start) or (end is not None and (type(end) is not int or not start < end <= 1 << 32)):
         raise ValueError("expected a nonempty [from-ms, to-ms) interval")
-    if pawn is not None and not 0 < pawn <= 0xFFFFFFFF:
+    if pawn is not None and (not is_u32(pawn) or pawn == 0):
         raise ValueError("expected a nonzero pawn NetGUID")
     # Starts before the window still determine the round of the first sample.
     bookmarks = _bookmarks(export)
     starts = defaultdict(set)
-    for _, event in bookmarks:
+    for index, event in bookmarks:
+        for key in ("time1", "word0", "word1"):
+            if (key == "time1" or event[key] is not None) and not is_u32(event[key]):
+                raise ValueError(f"events row {index} has invalid {key}")
         if event["group"] == "roundStarted":
             starts[event["time1"]].add(event["word0"])
     rounds = sorted(starts)
