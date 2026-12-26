@@ -1140,6 +1140,14 @@ def selected_guid_names(export, guids, *, actors=False):
     return zip(table[key], table[name], strict=True)
 
 
+def _statistic_index(source, name):
+    """Row group metadata indexes Parquet leaves, not top-level Arrow fields."""
+    require_projection(source, (name,))
+    schema = source.schema
+    matches = [i for i, leaf in enumerate(schema.names) if leaf == name and schema.column(i).path == name]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _row_group_outside(group, index, low, high):
     """True when a row group's min/max statistics prove that no value of column
     `index` lies in [low, high). No statistics never prunes."""
@@ -1456,8 +1464,7 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
     if window is None and probe_columns is None:
         plan = [None]  # one stream over every row group
     else:
-        index = (source.schema_arrow.names.index(window[0])
-                 if window is not None else None)
+        index = _statistic_index(source, window[0]) if window is not None else None
         if probe_columns is not None:
             require_projection(source, probe_columns)
         plan = range(source.num_row_groups)

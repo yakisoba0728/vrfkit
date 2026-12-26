@@ -939,6 +939,22 @@ class ParquetHelperTests(TempDirTestCase):
                 list(wire.iter_selected(path, ["t"], every, window=window))
             self.assertEqual(read, groups)
 
+    def test_window_uses_the_parquet_leaf_not_the_arrow_field_position(self):
+        path = self.tmp() / "nested.parquet"
+        table = pa.table({"extra": [{"t": 900, "other": 800}] * 4, "t": [1, 4, 15, 16]})
+        pq.write_table(table, path, row_group_size=2)
+        mask = lambda b: wire.pc.greater_equal(b["t"], 15)
+        expected = [(2, {"t": 15}), (3, {"t": 16})]
+        self.assertEqual(list(wire.iter_selected(path, ["t"], mask, window=("t", 15, 17))), expected)
+
+    def test_window_column_must_be_unambiguous_before_statistics_prune(self):
+        path = self.tmp() / "aliases.parquet"
+        data = [pa.array([100]), pa.array([3]), pa.array([0])]
+        pq.write_table(pa.Table.from_arrays(data, names=["t", "t", "v"]), path)
+        mask = lambda b: wire.pc.equal(b["v"], 0)
+        with self.assertRaisesRegex(KeyError, "ambiguous.*t"):
+            list(wire.iter_selected(path, ["v"], mask, window=("t", 3, 4)))
+
     def test_iter_selected_window_never_prunes_without_statistics(self):
         path = self.window_file(self.tmp(), statistics=False)
         mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
