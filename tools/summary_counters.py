@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
-from atomic_io import atomic_write_text, console, run_file_cli, strict_json_loads
+from atomic_io import atomic_write_text, console, is_dir, is_file, path_exists, run_file_cli, strict_json_loads
 
 DEFAULT_EXE = (Path(__file__).resolve().parents[1] / "target" / "release"
                / ("vrfkit.exe" if os.name == "nt" else "vrfkit"))
@@ -756,6 +756,13 @@ def field_changed(stored: dict, current: dict, key: str) -> bool:
     return isinstance(want, dict) and any(type(want[k]) is not type(got[k]) for k in want)
 
 
+def diff_fields(label: str, want: dict, got: dict, keys=None) -> list[str]:
+    """Name every missing, mistyped or changed field in stable diagnostic order."""
+    keys = sorted(want.keys() | got.keys()) if keys is None else keys
+    return [f"{label} {k}: {got.get(k)} (baseline {want.get(k)})"
+            for k in keys if field_changed(want, got, k)]
+
+
 def _no_baseline(path: Path) -> None:
     console(f"no baseline at {path} -- run with --update", file=sys.stderr)
 
@@ -817,6 +824,45 @@ def missing_input(message: str, require: bool) -> int:
         return 2
     console(f"SKIP: {message}")
     return 0
+
+
+def baseline_parser(description, label, exe):
+    ap = argparse.ArgumentParser(description=description)
+    ap.add_argument("--baseline", type=Path, required=True)
+    ap.add_argument("--exe", type=Path, default=exe)
+    ap.add_argument(f"--{label}", type=input_path, help=f"overrides the {label} path stored in the baseline")
+    return ap
+
+
+def checked_input(args, label, sections, records) -> tuple[dict, Path] | int:
+    """Check the guard's input before measurement, returning a CLI status on failure or skip."""
+    if no_exe(args.exe):
+        return 2
+    try:
+        stored = load_baseline(args.baseline, label=label, sections=sections, records=records)
+        named, given = stored.get(label, ""), getattr(args, label)
+        obsolete = label == "replay" and obsolete_baseline(stored.get("counters", {}))
+        if obsolete and not args.update:
+            print(OBSOLETE_MOVEMENT_CONTRACT, file=sys.stderr)
+            return 1
+        if args.update and (reason := machine_path(given, named, label, args.baseline)):
+            console(reason, file=sys.stderr)
+            return 2
+        if label == "replay" and args.update and given and named and named != given.name:
+            raise ValueError(f"{args.baseline.name} pins {named}; --update would store "
+                             f"{given.name}'s figures under that name. Use a new --baseline.")
+        source = baseline_input(given, named)
+        if source is None or not path_exists(source):
+            message = (f"no {label} named (pass --{label} or store one in the baseline)"
+                       if source is None else f"{label} not present ({source})")
+            return missing_input(message, args.require_input or obsolete)
+        check, kind = (is_file, "file") if label == "replay" else (is_dir, "directory")
+        if not check(source):
+            raise ValueError(f"{label} is not a {kind}: {source}")
+        return stored, source
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
 
 
 def pin_or_diff(baseline: Path, stored: dict, current: dict, update: bool,

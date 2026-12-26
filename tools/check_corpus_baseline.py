@@ -13,13 +13,12 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from atomic_io import console, is_dir, is_file, path_exists  # noqa: E402
+from atomic_io import is_file  # noqa: E402
 from validate_corpus import COUNTERS, oracle_entry  # noqa: E402
 from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
@@ -75,11 +74,8 @@ BASELINE_SECTIONS = ("branches", "totals", "per_file")
 
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the two disagree, as human-readable lines."""
-    out = []
     want, got = baseline["totals"], current["totals"]
-    for key in want | got:
-        if sc.field_changed(want, got, key):
-            out.append(f"total {key}: {got.get(key)} (baseline {want.get(key)})")
+    out = sc.diff_fields("total", want, got, want | got)
     want, got = baseline["branches"], current["branches"]
     if any(sc.field_changed(want, got, key) for key in want.keys() | got.keys()):
         out.append(f"branches: {got} (baseline {want})")
@@ -90,19 +86,12 @@ def diff(baseline: dict, current: dict) -> list[str]:
     for name in sorted(c_files - b_files):
         out.append(f"replay not in baseline: {name}")
     for name in sorted(b_files & c_files):
-        want, got = baseline["per_file"][name], current["per_file"][name]
-        for key in sorted(set(want) | set(got)):
-            if sc.field_changed(want, got, key):
-                out.append(f"{name} {key}: {got.get(key)} (baseline {want.get(key)})")
+        out.extend(sc.diff_fields(name, baseline["per_file"][name], current["per_file"][name]))
     return out
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--baseline", type=Path, required=True)
-    ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--corpus", type=sc.input_path, default=None,
-                    help="overrides the corpus path stored in the baseline")
+    ap = sc.baseline_parser(__doc__, "corpus", DEFAULT_EXE)
     ap.add_argument("--jobs", type=int, default=1,
                     help="oracle processes to run at once (default 1); the result does not depend on it")
     ap.add_argument("--update", action="store_true",
@@ -113,27 +102,10 @@ def main() -> int:
 
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
-    if sc.no_exe(args.exe):
-        return 2
-    try:
-        stored = sc.load_baseline(args.baseline, label="corpus",
-                                  sections=BASELINE_SECTIONS, records="per_file")
-    except ValueError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 2
-    refusal = args.update and sc.machine_path(args.corpus, stored.get("corpus"), "corpus",
-                                              args.baseline)
-    if refusal:
-        console(refusal, file=sys.stderr)
-        return 2
-    corpus = sc.baseline_input(args.corpus, stored.get("corpus", ""))
-    if corpus is None or not path_exists(corpus):
-        return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
-                                if corpus is None else f"corpus not present ({corpus})",
-                                args.require_input)
-    if not is_dir(corpus):
-        console(f"FAILED: corpus is not a directory: {corpus}", file=sys.stderr)
-        return 2
+    request = sc.checked_input(args, "corpus", BASELINE_SECTIONS, "per_file")
+    if isinstance(request, int):
+        return request
+    stored, corpus = request
     if not args.update:
         # With no reference, preserve the empty-corpus skip without running any oracles.
         if not stored and not is_file(args.baseline) and not find_replays(corpus, recursive=True):

@@ -28,16 +28,13 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
-import sys
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, load_manifest, path_exists,
-                       sha256_file)
+from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, load_manifest, sha256_file
 from wire_bits import column_rows, read_parquet, require_projection, uint32_column
 
 REPO = Path(__file__).resolve().parent.parent
@@ -510,29 +507,21 @@ def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the pinned numbers and the current ones disagree."""
     if sc.obsolete_baseline(baseline["counters"]):
         return [sc.OBSOLETE_MOVEMENT_CONTRACT]
-    out = []
-    want, got = baseline["counters"], current["counters"]
-    for key in sorted(want.keys() | got.keys()):
-        if sc.field_changed(want, got, key):
-            out.append(f"counter {key}: {got.get(key)} (baseline {want.get(key)})")
-    for name in sorted(set(baseline["parquet"]) | set(current["parquet"])):
-        want = baseline["parquet"].get(name, {})
-        got = current["parquet"].get(name, {})
-        for field in ("rows", "bytes", "sha256"):
-            if sc.field_changed(want, got, field):
-                out.append(
-                    f"{name}.parquet {field}: {got.get(field)} "
-                    f"(baseline {want.get(field)})"
-                )
+    out = sc.diff_fields("counter", baseline["counters"], current["counters"])
+    before, after = baseline["parquet"], current["parquet"]
+    for name in sorted(before.keys() | after.keys()):
+        want, got = before.get(name, {}), after.get(name, {})
+        if name not in before or name not in after:
+            out.append(f"{name}.parquet: missing from {'baseline' if name not in before else 'export'}")
+        else:
+            keys = ("rows", "bytes", "sha256")
+            extra = sorted((want.keys() | got.keys()).difference(keys))
+            out.extend(sc.diff_fields(f"{name}.parquet", want, got, (*keys, *extra)))
     return out
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--baseline", type=Path, required=True)
-    ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--replay", type=sc.input_path, default=None,
-                    help="overrides the replay path stored in the baseline")
+    ap = sc.baseline_parser(__doc__, "replay", DEFAULT_EXE)
     ap.add_argument("--out", type=Path, default=None,
                     help="transactionally replaced export directory "
                          "(default: out/export_check)")
@@ -548,32 +537,10 @@ def main() -> int:
                     help="fail instead of skipping when the replay is absent")
     args = ap.parse_args()
 
-    if sc.no_exe(args.exe):
-        return 2
-    try:
-        stored = sc.load_baseline(args.baseline, label="replay",
-                                  sections=BASELINE_SECTIONS, records="parquet")
-    except ValueError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 2
-    obsolete = sc.obsolete_baseline(stored.get("counters", {}))
-    if not args.update and obsolete:
-        print(sc.OBSOLETE_MOVEMENT_CONTRACT, file=sys.stderr)
-        return 1
-    refusal = args.update and sc.machine_path(args.replay, stored.get("replay"), "replay",
-                                              args.baseline)
-    if refusal:
-        console(refusal, file=sys.stderr)
-        return 2
-    if args.update and args.replay and stored.get("replay") not in (None, "", args.replay.name):
-        console(f"FAILED: {args.baseline.name} pins {stored['replay']}; --update would store "
-                f"{args.replay.name}'s figures under that name. Use a new --baseline.", file=sys.stderr)
-        return 2
-    replay = sc.baseline_input(args.replay, stored.get("replay", ""))
-    if replay is None or not path_exists(replay):
-        return sc.missing_input("no replay named (pass --replay or store one in the baseline)"
-                                if replay is None else f"replay not present ({replay})",
-                                args.require_input or obsolete)
+    request = sc.checked_input(args, "replay", BASELINE_SECTIONS, "parquet")
+    if isinstance(request, int):
+        return request
+    stored, replay = request
     if not args.update and sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
         return 2
 

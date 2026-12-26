@@ -927,6 +927,32 @@ class MainTests(TempDirTestCase):
                                       merged=True, encoding=encoding)
         return code, output, measured
 
+    def test_unknown_parquet_records_and_columns_cannot_escape_the_diff(self):
+        root = self.tmp()
+        (root / "match.vrf").touch()
+        for table, field in (("obsolete", None), ("fields", "unexpected")):
+            stored = dict(measurement(actor_closes=0), replay="match.vrf")
+            if field:
+                stored["parquet"][table][field] = 0
+            else:
+                stored["parquet"][table] = {}
+            (root / "baseline.json").write_text(json.dumps(stored), encoding="utf-8")
+            with self.subTest(table=table, field=field):
+                code, output, _ = self.run_main(root, corpus_dir=str(root))
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"{table}.parquet", output)
+                if field:
+                    self.assertIn(field, output)
+
+    def test_directory_input_cannot_pin_a_replay_baseline(self):
+        root = self.tmp()
+        (root / "match.vrf").mkdir()
+        code, output, measured = self.run_main(root, "--replay", "match.vrf", "--update", corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn("not a file", output)
+        measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
+
     def test_bool_or_float_pinned_counters_are_drift_through_the_cli(self):
         root = self.tmp()
         (root / "match.vrf").write_bytes(b"replay")
