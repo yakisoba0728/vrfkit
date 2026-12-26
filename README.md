@@ -84,6 +84,7 @@ cargo +1.86.0 build --release -p vrfkit --locked
 
 ./target/release/vrfkit inspect match.vrf          # add --json for machine-readable output
 ./target/release/vrfkit validate match.vrf --diagnostics
+./target/release/vrfkit gameplay match.vrf --json  # source-branch match summary without export
 ./target/release/vrfkit export match.vrf --out match-export --checkpoints
 ```
 
@@ -119,6 +120,7 @@ cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example s
 cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_events -- match.vrf
 cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example stream_checkpoints -- match.vrf
 cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_identity -- match.vrf
+cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_inputs -- match.vrf
 ```
 
 The optional [gameplay helpers](docs/GAMEPLAY_API.md) project validated native
@@ -246,14 +248,19 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   the server-written Event chunk independently confirms the kill log (132/132
   in order on one 13.01 replay, 9,677/9,677 over 71 replays on 13.02).
 - **Rust reader API** -- synchronous borrowed record batches, native Event
-  payloads, opt-in isolated checkpoint snapshots and explicit quality counters
-  ([library guide](docs/RUST_API.md)); encoded chunk sizes, schema declarations
-  and bunch headers are capped before allocation
-  ([schema limits](docs/SCHEMA_LIMITS.md)).
+  payloads, opt-in isolated checkpoint snapshots, indexed `CheckpointReader`,
+  opt-in `ReadOptions::with_wire_values(true)` wire observations, and explicit
+  quality counters ([library guide](docs/RUST_API.md)); encoded chunk sizes,
+  schema declarations and bunch headers are capped before allocation
+  ([schema limits](docs/SCHEMA_LIMITS.md)). Source-branch
+  [gameplay helpers](docs/GAMEPLAY_API.md) add `vrfkit::gameplay::read_path`,
+  `MatchBuilder`, `InputTimeline`, `economy`, `connections`, `targets`,
+  `abilities`, `effects` and `health` directly on the main stream without an
+  export directory.
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1332 Rust tests (Linux)**, **1321 Rust tests (Windows)** and
-  **1330 Rust tests (other Unix)** plus validation of framing, byte counts,
+- **1677 Rust tests (Linux)**, **1658 Rust tests (Windows)** and
+  **1671 Rust tests (other Unix)** plus validation of framing, byte counts,
   decode errors and semantics.
 
 ## Output
@@ -286,8 +293,8 @@ The current release is **0.9.0**: see its [changelog](CHANGELOG.md#090---2026-12
 then is under [Unreleased](CHANGELOG.md#unreleased).
 
 **Test suites.** A local `cargo +1.86.0 test --workspace --locked` run passed
-**1332 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
-select **1321 Rust tests (Windows)** and **1330 Rust tests (other Unix)**.
+**1677 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
+select **1658 Rust tests (Windows)** and **1671 Rust tests (other Unix)**.
 The full Python suite has **5168 Python tests**. The documentation guard
 measures the executing platform's suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported

@@ -2,20 +2,30 @@
 
 ## [Unreleased]
 
-Changes after 0.9.0 (#101-#109 and a Python tooling follow-up): more typed
-fields and array routes, readers for the RPC windows an export preserves raw, a
-large set of Python evidence tools, and two whole-codebase correctness and
-performance passes.
-No Parquet column, `vrfkit` command or flag was added or removed. Re-export to
-pick up the new values: they add child rows and fill cells that were null.
+Changes after 0.9.0 (#101-#111): more typed fields and array routes, readers for
+the RPC windows an export preserves raw, native Rust gameplay/match summary CLI
+and checkpoint indexing, a large set of Python tactical & evidence tools, and
+whole-codebase correctness and performance passes.
+No Parquet column was removed; `vrfkit gameplay [--json]` adds a new match
+summary subcommand. Re-export to pick up the new values: they add child rows and
+fill cells that were null.
 Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#whole-codebase-passes-107-109).
 
 ### Verification and publication
 
-- The workspace selects 1332 Rust tests (Linux), 1321 Rust tests (Windows)
-  and 1330 Rust tests (other Unix). CI runs the five Rust example tests
+- The workspace selects 1677 Rust tests (Linux), 1658 Rust tests (Windows)
+  and 1671 Rust tests (other Unix). CI runs the Rust example tests
   separately. The tools suite has 5168 Python tests.
+- Added `vrfkit gameplay <file.vrf> [--json]` for identifier-free native match
+  summaries without Parquet export, `CheckpointReader` for indexed per-snapshot
+  seeking, opt-in declaration-checked wire routes (`ReadOptions::with_wire_values`),
+  count-only movement mode, and native Rust `gameplay` modules (`economy`,
+  `connections`, `targets`, `abilities`, `effects`, `health`, `inputs`).
+- Hardened vendored `oozextract` codecs (Mermaid, Kraken, Leviathan, tANS,
+  Huffman, 32-bit bounds) and optimized Mermaid short copies, bitio overlapping
+  word copies, nullable Arrow column building, grammar-only `validate`, and
+  `vrf-schema` incremental alias accounting.
 - `verify_build_corpus.py --executor process` can run the per-replay checks
   in parallel interpreters. The verifier checks oracle rates against the
   printed block counts and uses one manifest snapshot for all checks.

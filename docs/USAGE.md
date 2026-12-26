@@ -14,7 +14,7 @@ and the [error, network and publication changes](archive/FINAL_CONSOLIDATION_MIG
 | I want to... | Go to |
 |---|---|
 | Build the CLI and choose its features | [1. Build](#1-build) |
-| Check a replay's container or framing, or export it | [`inspect`](#inspect), [`validate`](#validate), [`export`](#export) |
+| Check a replay's container or framing, summarize a match, or export it | [`inspect`](#inspect), [`validate`](#validate), [`gameplay`](#gameplay), [`export`](#export) |
 | Recover from an interrupted export | [If an export is interrupted](#if-an-export-is-interrupted) |
 | Process a folder of replays incrementally | [Incremental folders and replay timelines](#incremental-folders-and-replay-timelines) |
 | Look up a table, column or manifest key | [3. Output](#3-output), [`manifest.json`](#manifestjson) |
@@ -28,7 +28,7 @@ and the [error, network and publication changes](archive/FINAL_CONSOLIDATION_MIG
 ## Table of contents
 
 1. [Build](#1-build)
-2. [CLI](#2-cli) -- [`inspect`](#inspect) / [`validate`](#validate) / [`diag`](#diag) / [`export`](#export)
+2. [CLI](#2-cli) -- [`inspect`](#inspect) / [`validate`](#validate) / [`diag`](#diag) / [`gameplay`](#gameplay) / [`export`](#export)
 3. [Output](#3-output) -- [`fields`](#fieldsparquet) / [`movement`](#movementparquet) / [`actors`](#actorsparquet) / [`net_guids`](#net_guidsparquet) / [`events`](#eventsparquet) / [`partials`](#partialsparquet) / [`checkpoint_fields`](#checkpoint_fieldsparquet) / [`manifest.json`](#manifestjson)
 4. [Using it as a library](#4-using-it-as-a-library)
 5. [`tools/` reference](#5-tools-reference) -- [Generators](#generators) / [Validation](#validation) / [Reading the installed game](#reading-the-installed-game) / [Downstream conversion](#downstream-conversion-tools) / [Analysis helpers](#analysis-helpers)
@@ -62,6 +62,7 @@ nothing.
 vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
 vrfkit validate <file.vrf> [--diagnostics]
 vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+vrfkit gameplay <file.vrf> [--json]
 vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
 vrfkit --version | -V    # also `vrfkit <subcommand> --version`
@@ -82,14 +83,14 @@ that matches an option needs `./`: `--out ./--progress` names a directory,
 while `--out --progress` reports a missing output path. `--help`/`-h` and
 `--version`/`-V` count where an option may stand, and any replay path starting
 with `-` needs `./` or `--` (for example `./-x.vrf` or `-- -x.vrf`). Note
-`--json` is a path for `diag` and a plain flag for `inspect`.
+`--json` is a path for `diag` and a plain flag for `inspect` and `gameplay`.
 
 `--help` and `--version` print to stdout and exit 0. An input or output that
 cannot be opened is reported with its path (`error: I/O error: <path>: ...`),
 and a directory given as the replay says `is a directory`.
 
-**File input.** All four commands read the replay through the same read-only,
-chunk-buffered file input: `validate`, `export` and `diag` retain no owned copy
+**File input.** All five commands read the replay through the same read-only,
+chunk-buffered file input: `validate`, `gameplay`, `export` and `diag` retain no owned copy
 of the replay, and `inspect` reads only the preamble and chunk headers, seeking
 over every body (the measurements are in [CLI input](CLI_INPUT_STREAMING.md);
 `export --checkpoints` adds a separate checkpoint cursor). Keep the input file
@@ -149,6 +150,19 @@ and unmeasured files. Use
 `check_checksum_types.py --require-complete` to reject orphan checkpoint fields
 or a sample with no testable identities; a lone checkpoint declaration table is
 always an error.
+
+### `gameplay`
+
+Run `vrfkit gameplay match.vrf` for a main-stream summary or
+`vrfkit gameplay match.vrf --json > match.json` for schema version 1 (source-branch
+feature). The report includes replay-local players, teams when evidenced, played
+rounds and surrender awards, spike evidence and custody at each plant, deaths,
+KillData, reward lifetimes and coverage counters. It omits player names and
+account identifiers; keep the report private because local references and replay
+text can still be sensitive. Missing optional values are JSON `null`. Success
+means the command produced a report; check `coverage.block_verdict` separately.
+See [the gameplay API](GAMEPLAY_API.md#cli-output) for evidence rules and field
+definitions.
 
 ### `inspect`
 
@@ -1633,7 +1647,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1332 Rust tests (Linux), 1321 Rust tests (Windows), 1330 Rust tests (other Unix)
+1677 Rust tests (Linux), 1658 Rust tests (Windows), 1671 Rust tests (other Unix)
 and 5168 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
