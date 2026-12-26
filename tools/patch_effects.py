@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from domain_lifetimes import replay_openings
 from effect_links import witness
 from export_scan import is_u32
-from inventory_slots import reference
+from inventory_slots import row_reference
 from wire_bits import (OBJECT_COORDINATES, WireError, check_typed_column, finite_measurements, iter_selected,
                        movement_key, pack_u32_keys, require_u32_keys, same_coordinates, valid_window)
 
@@ -272,7 +272,7 @@ def damage_causer(row, declared, guids):
             or guids.get(obj) not in (("DamageHandlerComponent", actor), ("Damageable", actor))):
         raise WireError("damage_identity")
     check_typed_column(row, "value_i64", "damage_overlay")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    return row_reference(row)
 
 
 def prefix_component(row, guids):

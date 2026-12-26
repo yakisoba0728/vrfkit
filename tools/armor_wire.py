@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from continuous_values import scalar, small
 from effect_links import actor_ref
-from inventory_slots import reference
+from inventory_slots import row_reference
 import recovered_rpcs
 import rpc_signatures as sig
 from wire_bits import COORDINATE_COLUMNS, ExactBits, WireError, check_typed_column, field_scope, same_coordinates
@@ -150,7 +150,7 @@ class Decoder:
             typed(row, None if hidden else float)
             return {**result, "kind": "life", "value": scalar(row, "<f", "value_f64")}
         typed(row, None if hidden else int)
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        value = row_reference(row)
         return {**result, "kind": "last_owner", "value": value,
                 "character_net_guid": self._handler(value) if value else 0}
 
@@ -180,7 +180,7 @@ class Decoder:
             typed(row, int)
             if row["bit_count"] not in (16, 24):
                 raise WireError("armor_owner_width")
-            return h, reference(row["raw_bits"], row["bit_count"], row["value_i64"]), 0
+            return h, row_reference(row), 0
         self.slots(fn.path, 3)
         value = None
         if len(rows) == 2:

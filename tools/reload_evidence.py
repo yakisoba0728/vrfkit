@@ -11,7 +11,7 @@ from operator import itemgetter
 
 from continuous_values import scalar
 from effect_links import actor_ref, witness
-from inventory_slots import BUILDS, INVENTORY, SHIFTED, reference
+from inventory_slots import BUILDS, INVENTORY, SHIFTED, row_reference
 from wire_bits import WireError, check_typed_column, require_u32_keys, same_coordinates
 
 MACHINE = "/Script/ShooterGame.EquippableStateMachineComponent"
@@ -103,7 +103,7 @@ class Equipment:
             raise WireError("equipment_member")
         if name == AMOUNT:
             return scalar(row, "<i", "value_i64")
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        value = row_reference(row)
         if name == CURRENT and value:
             path, parent = self.decoder.registry.get(value, (None, None))
             if not path or parent != actor or value & 1:

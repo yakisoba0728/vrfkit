@@ -9,7 +9,7 @@ import math
 import struct
 
 from continuous_values import scalar, small, transform
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from levitation_force import APPLY, BASE, CNC, REMOVE, SIGNATURES
 from wire_bits import (COORDINATE_COLUMNS, ExactBits, MAX_ELEMENTS, WireError,
                        check_typed_column, same_coordinates)
@@ -157,7 +157,7 @@ def _parameter(name, row):
               "value_f64" if name in ("Duration", "NetTimestamp") else "value_i64")
     check_typed_column(row, column, "force_overlay")
     if name in ("Character", "Source", "ContextActor", "Module"):
-        return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        return row_reference(row)
     if name == "SourceLocation":
         return transform(row)
     if name == "ModuleType":

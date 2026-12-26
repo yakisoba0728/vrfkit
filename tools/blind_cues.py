@@ -16,6 +16,7 @@ from blind_populations import COLUMNS as FIELD_COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
 import continuous_values as payload
+from inventory_slots import row_reference
 from location_effects import rotation
 import movement_effects
 import phase_clocks
@@ -132,7 +133,7 @@ def decode(roster, rows):
         raise WireError("cue_asset")
     start = payload.scalar(members["StartMovementTime"], "<f", "value_f64")
     if (not 0 < start * 128 <= 0xFFFFFFFF or fn == PLAY and start * 128 % 1
-            or fx._ref(members["WaitOnReplicationActor"]) != 0
+            or row_reference(members["WaitOnReplicationActor"]) != 0
             or payload.small(members["AllianceFilter"], 3, "value_i64") != 3):
         raise WireError("cue_values")
     tag = location = xyz = yaw = confirmed = None

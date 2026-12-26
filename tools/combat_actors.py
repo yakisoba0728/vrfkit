@@ -14,7 +14,7 @@ from combat_reports import OWNER
 from continuous_values import scalar
 from effect_links import actor_ref, witness
 from hold_interactions import SPAWN, state_value
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from player_identity import PLAYER_STATE_GROUPS
 from wire_bits import WireError, check_typed_column, same_coordinates
 
@@ -67,7 +67,7 @@ class Roster:
                 or self.declared.get(group, {}).get(h) != (name, crc)):
             raise WireError("combat_declaration")
         if name == "PlayerState":
-            return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            return row_reference(row)
         if name == "UniqueId":
             return accounts.decode_checked(row["raw_bits"], row["bit_count"], row["value_str"])
         return scalar(row, "<i", "value_i64")

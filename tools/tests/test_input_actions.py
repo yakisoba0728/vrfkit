@@ -53,6 +53,11 @@ class PayloadTests(unittest.TestCase):
                 self.assertEqual(slots.reference(raw, len(raw) * 8, guid), guid)
                 with self.assertRaisesRegex(WireError, "reference_disagreement"):
                     slots.reference(raw, len(raw) * 8, alias)
+                row = {"raw_bits": raw, "bit_count": len(raw) * 8, "value_i64": guid}
+                self.assertEqual(slots.row_reference(row), guid)
+                self.assertEqual(slots.row_reference(dict(row, value_i64=None)), guid)
+                with self.assertRaisesRegex(WireError, "reference_disagreement"):
+                    slots.row_reference(dict(row, value_i64=alias))
 
     def test_sequence_steps_are_button_changes_at_the_same_time(self):
         words = []

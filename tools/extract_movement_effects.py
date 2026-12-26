@@ -15,7 +15,7 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 import extract_input_actions as actions
-from inventory_slots import INVENTORY, SHIFTED, reference
+from inventory_slots import INVENTORY, SHIFTED, row_reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
@@ -54,7 +54,7 @@ def _equipment(row, index, build, declared, registry):
             or registry.get(row["object_net_guid"]) != ("InventoryComponent", actor)):
         raise WireError("inventory_identity")
     check_typed_column(row, "value_i64", "inventory_projection")
-    item = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    item = row_reference(row)
     return {"physical_row_ordinal": index, "actor_net_guid": actor, "component_net_guid": row["object_net_guid"],
             "item_net_guid": item, "packet_id": row["packet_id"], "time_ms": row["time_ms"],
             "raw_bits_hex": row["raw_bits"].hex(), "bit_count": row["bit_count"]}

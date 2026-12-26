@@ -9,7 +9,7 @@ import continuous_effects as effects
 import continuous_values as payload
 from effect_updates import BOMB
 from hold_interactions import USER
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from team_state import GAME
 from wire_bits import WireError, check_typed_column, empty_payload, same_coordinates
 
@@ -56,10 +56,6 @@ def grouped(rows):
     return effects.split_calls(rows, HEADS)
 
 
-def _ref(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-
-
 def _site(row):
     code = payload.small(row, 2, "value_i64")
     if code not in (1, 2):
@@ -97,7 +93,7 @@ class Decoder:
             return {"function": STOP}
         needed = {k for k, _ in ARGS[fn]} - {"PlantSite"}
         args = effects.command_parameters(rows, self.layouts[fn], needed, PROJECTIONS, reason="spike_projection")
-        who = _ref(args[{PLANT: "BombPlanter", DONE: "DefusingCharacter"}.get(fn, "Defuser")])
+        who = row_reference(args[{PLANT: "BombPlanter", DONE: "DefusingCharacter"}.get(fn, "Defuser")])
         pawn = self._pawn(who, first)
         info = {"function": fn, "character_net_guid": who, "character_class": pawn["class_path"],
                 "character_open_ordinal": pawn["physical_row_ordinal"]}
@@ -129,7 +125,7 @@ class Decoder:
             return value
         if name in (PROGRESS, CLOCK):
             return payload.scalar(row, "<d" if name == PROGRESS else "<f", "value_f64")
-        guid = _ref(row)
+        guid = row_reference(row)
         if guid and name == DEFUSER:
             self._pawn(guid, row)
         if guid and name == USING:

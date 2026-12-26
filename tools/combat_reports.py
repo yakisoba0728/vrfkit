@@ -14,7 +14,7 @@ import continuous_values as payload
 from export_scan import SAMPLED_12_10_TO_13_00
 from extract_kill_observations import MEASURED_BUILDS
 from force_damage import LATE
-from inventory_slots import reference
+from inventory_slots import row_reference
 from wire_bits import (GROUP_COORDINATES, InputError, WireError, check_typed_column, field_scope,
                        parse_array, same_array_source, valid_window)
 
@@ -176,7 +176,7 @@ def _value(name, row, ordinal, resolve):
         _typed(row, "value_str")
         return payload.transform(row)
     _typed(row, "value_i64")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    return row_reference(row)
 
 
 class Decoder:

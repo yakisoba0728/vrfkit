@@ -23,7 +23,7 @@ from domain_report import artifact_hashes
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
 from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, text_mask
@@ -99,7 +99,7 @@ class Links:
         actor, name = row["actor_net_guid"], row["field_name"]
         patch = self.actors.get(actor)
         if name == patches.DAMAGE:
-            causer = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            causer = row_reference(row)
             if causer in self.actors:
                 patches.damage_causer(row, self.declared, self.guids)
                 self.observations.append(self.actors[causer].observation(row, ordinal))

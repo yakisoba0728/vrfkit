@@ -10,7 +10,7 @@ import math
 import struct
 
 from continuous_values import check_values
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, reference, row_reference
 from wire_bits import (InputError, WireError, check_typed_column, parse_array,
                        require_vector_double, valid_window)
 
@@ -44,10 +44,6 @@ CONTAINERS = {
 DECOY = "/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C"
 ALLY_ONLY = "FootstepsStealthTheme_AlllyOnly"
 WRAPPED = ("WrappedNoiseEventData", "Default__FootstepsComponent", "/Script/ShooterGame")
-
-
-def _ref(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
 
 
 def _check_text(row, prefix, exact, fmt):
@@ -216,9 +212,9 @@ class Decoder:
     def decode(self, rows):
         controller = self._identity(rows)
         first, wait, floats, objects, position, rotation, clock = (row for _, row in rows)
-        container = _ref(first)
+        container = row_reference(first)
         name, kind = self._container(container)
-        if (_ref(wait) != 0 or not valid_window(clock["raw_bits"], clock["bit_count"], 32)
+        if (row_reference(wait) != 0 or not valid_window(clock["raw_bits"], clock["bit_count"], 32)
                 or clock["raw_bits"] != struct.pack("<f", -1.)
                 or clock["value_f64"] not in (None, -1.)):
             raise WireError("effect_sentinels")

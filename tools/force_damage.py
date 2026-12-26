@@ -11,7 +11,7 @@ from collections import defaultdict
 from atomic_io import write_line
 from continuous_values import scalar, small
 from effect_links import witness, witness_mask
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from wire_bits import (COORDINATE_COLUMNS as ID, VALUE_COLUMNS, WireError, check_typed_column,
                        iter_selected, same_coordinates)
 
@@ -60,7 +60,7 @@ def read_scalar(row, key):
         return scalar(row, "<i", "value_i64")
     if key == "RegionalDamage":
         return small(row, 8, "value_i64")
-    value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    value = row_reference(row)
     if key == "DamageIconOverride" and value:
         raise WireError("damage_icon")
     return value

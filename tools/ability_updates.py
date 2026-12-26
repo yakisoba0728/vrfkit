@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from combat_reports import Write, _subject, _typed, main_children, physical_child
 import continuous_values as payload
 from extract_ability_stats import ARRAY, GROUP, nested_window
-from inventory_slots import BUILDS, LEGACY, reference
+from inventory_slots import BUILDS, LEGACY, row_reference
 from wire_bits import ExactBits, InputError, WireError, parse_array
 
 COMPONENT = "Comp_AbilityStatisticsReplicator"
@@ -102,7 +102,7 @@ def _value(h, row, i, resolve):
     if h in (4, 6, 14):
         return payload.small(row, 7 if h == 14 else 8, "value_i64")
     if h == 19:
-        return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        return row_reference(row)
     return payload.scalar(row, "<i", "value_i64")
 
 

@@ -11,7 +11,7 @@ from atomic_io import strict_json_loads
 from combat_reports import _typed
 from continuous_values import scalar, small
 from effect_links import REFERENCES, actor_ref, witness
-from inventory_slots import reference
+from inventory_slots import row_reference
 from reload_evidence import CURRENT, MACHINE, STATE_MACHINE
 from wire_bits import ExactBits, WireError, empty_payload, same_coordinates
 
@@ -110,7 +110,7 @@ def _state(registry, actor, item, component, row):
             raise WireError("smoke_time")
         return seconds, None
     _typed(row, "value_i64")
-    value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    value = row_reference(row)
     if not value:
         return 0, None
     path, outer = registry.get(value, (None, None))

@@ -7,7 +7,7 @@ import pyarrow.compute as pc
 # Retain this import for callers using effect_links.write_line.
 from atomic_io import write_line as write_line
 from export_scan import is_u32
-from inventory_slots import reference
+from inventory_slots import row_reference
 from wire_bits import (FIELD_IDENTITY, InputError, WireError, has_other_typed, pack_u32_keys,
                        raw_hex, same_coordinates, text_mask, uint32_column)
 
@@ -57,7 +57,7 @@ def actor_ref(row, declared):
             or row["handle"] != h or row["compatible_checksum"] != checksum
             or declared.get(row["group_path"], {}).get(h) != (name, checksum)):
         raise WireError("actor_reference_identity")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    return row_reference(row)
 
 
 def witness(row, ordinal, value):

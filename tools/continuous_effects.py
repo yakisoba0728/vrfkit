@@ -8,7 +8,7 @@ from __future__ import annotations
 from functools import lru_cache, partial
 
 import continuous_values as payload
-from inventory_slots import BUILDS, LEGACY, reference
+from inventory_slots import BUILDS, LEGACY, row_reference
 from movement_evidence import Actors
 from wire_bits import WireError, check_typed_column, same_coordinates, valid_window
 
@@ -77,10 +77,6 @@ def signature(fn, slots, params):
             and all(params.get(i + j) == entry for j, entry in enumerate(INNER.get(key, ()), 1))}
 
 
-def _ref(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-
-
 def grouped(fields, build):
     """Split consecutive RPCs even when identical commands share one packet."""
     heads = {PLAY + ".EffectContainer", CLIENT + ".EffectManagerComponent",
@@ -129,7 +125,7 @@ def command_parameters(rows, sig, needed, columns=PROJECTIONS, *, reason="effect
 
 
 def container(registry, row):
-    guid = _ref(row)
+    guid = row_reference(row)
     name, package = class_package(registry, guid)
     return {"container_net_guid": guid, "container_path": name, "container_package": package}
 
@@ -172,7 +168,7 @@ class Decoder:
         if client:
             if obj is not None or actor & 1 or opened["class_path"] + SUFFIX != first["group_path"]:
                 raise WireError("effect_gun")
-            obj = _ref(members["EffectManagerComponent"])
+            obj = row_reference(members["EffectManagerComponent"])
         label, target = self.registry.get(obj, (None, None))
         if (not obj or not target or obj in (actor, target) or label != "EffectManager"
                 or obj % 2 != target % 2 or (not client and target != actor)):
@@ -198,8 +194,9 @@ class Decoder:
             raise WireError("effect_gun_context")
         return {**container(self.registry, members["EffectContainer"]), "context_net_guid": context, "context_path": path,
                 "context_outer_net_guid": outer, "objects": objects, "floats": array("FloatValues"),
-                "vectors": array("VectorValues"), "wait_on_actor_net_guid": _ref(members["WaitOnReplicationActor"]),
-                "controller_net_guid": _ref(members["ClientControllerThatTriggered"])
+                "vectors": array("VectorValues"),
+                "wait_on_actor_net_guid": row_reference(members["WaitOnReplicationActor"]),
+                "controller_net_guid": row_reference(members["ClientControllerThatTriggered"])
                 if "ClientControllerThatTriggered" in members else None,
                 "alliance_filter": payload.small(members["AllianceFilter"], 3, "value_i64")
                 if "AllianceFilter" in members else None,

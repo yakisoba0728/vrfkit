@@ -11,7 +11,7 @@ import cellular_grid as cg
 import cellular_neighbors as cn
 import continuous_effects as effects
 import continuous_values as values
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from wire_bits import WireError, check_typed_column, valid_window
 
 PULSE = "CallPlayerMovingInSlowField"
@@ -81,7 +81,7 @@ def footstep(rows, build, declared, actors, registry):
     if container["container_path"] != FOOT or container["container_package"] != PACKAGE:
         raise WireError("cellular_footstep_container")
     wait = fields["WaitOnReplicationActor"]
-    if reference(wait["raw_bits"], wait["bit_count"], wait["value_i64"]) != 0:
+    if row_reference(wait) != 0:
         raise WireError("cellular_footstep_wait")
     obj = fields["ObjectValues"]
     pairs = values.pairs("ObjectValues", obj["raw_bits"], obj["bit_count"], obj["value_str"], head=11, limit=1)

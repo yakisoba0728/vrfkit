@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import continuous_effects as effects
 import continuous_values as payload
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from wire_bits import (InputError, WireError, check_typed_column, field_scope, parse_array,
                        same_array_source, same_coordinates, valid_window)
 
@@ -120,7 +120,7 @@ class Decoder:
             source = payload.source(row, indexed)
         wait = None
         if row := members.get("WaitOnReplicationActor"):
-            wait = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            wait = row_reference(row)
         local = bool(payload.small(members["bLocalEffect"], 1, "value_bool")) if "bLocalEffect" in members else None
         transient = bool(payload.small(members["bTransient"], 1, "value_bool")) if "bTransient" in members else None
         alliance = payload.small(members["AllianceFilter"], 3, "value_i64") if "AllianceFilter" in members else None

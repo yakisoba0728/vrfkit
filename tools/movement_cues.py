@@ -8,7 +8,7 @@ import pyarrow.compute as pc
 
 import continuous_effects as effects
 import continuous_values as values
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
 from wire_bits import FIELDS as COLUMNS, WireError, iter_selected, packed_guid, text_mask
@@ -105,7 +105,7 @@ class Decoder:
         for arg in ("WaitOnReplicationActor", "ClientControllerThatTriggered"):
             if arg in fields:
                 r = fields[arg]
-                reference(r["raw_bits"], r["bit_count"], r["value_i64"])
+                row_reference(r)
         values.small(fields["AllianceFilter"], 3, "value_i64")
         return values.scalar(fields["StartMovementTime"], "<f", "value_f64")
 

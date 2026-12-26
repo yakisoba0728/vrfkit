@@ -8,7 +8,7 @@ from __future__ import annotations
 import continuous_effects as effects
 import continuous_values as payload
 from effect_snapshots import manager, tagged
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 import location_effects as location
 from wire_bits import WireError
 
@@ -120,7 +120,7 @@ class Decoder:
         loc = group == LOCATION
         target = manager(first, self.registry, self.actors, "LocationalEffectManager" if loc else "EffectManager")
         wait = args["WaitOnReplicationActor"]
-        guid = reference(wait["raw_bits"], wait["bit_count"], wait["value_i64"])
+        guid = row_reference(wait)
         if guid:
             raise WireError("effect_update_wait")
 

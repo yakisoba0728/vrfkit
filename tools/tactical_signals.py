@@ -12,7 +12,7 @@ from combat_reports import _typed
 from continuous_effects import SUFFIX, parameters, same_coordinates, signature
 from continuous_values import scalar, small, transform
 from controlled_pawns import PAWNS
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from life_calls import EARLY, route
 from player_identity import PLAYER_STATE_GROUPS
 from resource_respawns import DIRECT, OBSERVED
@@ -68,7 +68,7 @@ def calls(rows):
 
 def _ref(row):
     _typed(row, "value_i64")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    return row_reference(row)
 
 
 def _number(row):

@@ -38,6 +38,11 @@ def reference(raw, width, typed=None):
     return guid
 
 
+def row_reference(row):
+    """Read a canonical GUID and check any exported integer against the same wire window."""
+    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+
+
 def _array(raw, width, handles, previous_count=0):
     try:
         count, elements, leaves = parse_array(raw, width, set(handles))

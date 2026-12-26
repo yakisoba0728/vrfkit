@@ -13,7 +13,7 @@ import struct
 import continuous_effects as effects
 import continuous_values as payload
 from extract_input_actions import STATES
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from wire_bits import ExactBits, WireError
 
 BASE = "/Script/ShooterGame.ReplayEffectComponent"
@@ -197,7 +197,7 @@ class Decoder:
 
         wait = args["WaitOnReplicationActor"]
         event.update(effects.container(self.registry, args["EffectContainer"]),
-                     wait_on_actor_net_guid=reference(wait["raw_bits"], wait["bit_count"], wait["value_i64"]),
+                     wait_on_actor_net_guid=row_reference(wait),
                      position=payload.transform(args["248"]), rotation=rotation(args["249"]),
                      alliance_filter=payload.small(args["AllianceFilter"], 3, "value_i64")
                      if "AllianceFilter" in args else None,

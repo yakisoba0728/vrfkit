@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import continuous_effects as effects
 import continuous_values as payload
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, reference, row_reference
 from wire_bits import InputError, WireError, check_typed_column, parse_array, same_coordinates
 
 ALL, TEAM, HALO = "TriggerVOLineToAll", "TriggerVOLineToTeam", "UpdateHalosEvent"
@@ -99,10 +99,6 @@ def _switches(row, slot):
     return [fields[:2], fields[2:]]
 
 
-def _guid(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-
-
 def _random_seed(row):
     # _layout verifies the RandomSeed checksum. The optional Int32
     # projection is signed, but the report preserves the unsigned word.
@@ -130,7 +126,7 @@ class Decoder:
         return label, actor
 
     def _event(self, row, fn, character):
-        guid = _guid(row)
+        guid = row_reference(row)
         name, pkg = self.registry.get(guid, (None, None))
         path, outer = self.registry.get(pkg, (None, None))
         chat = (self.build in BOUNTY_BUILDS and fn == TEAM and character == BOUNTY_PC
@@ -178,7 +174,7 @@ class Decoder:
 
         wait = other = allies = None
         if "WaitOnCharacter" in args:
-            wait = _guid(args["WaitOnCharacter"])
+            wait = row_reference(args["WaitOnCharacter"])
             _, other = self._component(wait)
             self._actor(other, first)
             if other == actor:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from continuous_values import scalar, small
 from export_scan import is_u32
-from inventory_slots import BUILDS, LEGACY, reference
+from inventory_slots import BUILDS, LEGACY, row_reference
 from player_identity import PLAYER_STATE_GROUPS
 from wire_bits import InputError, WireError, check_typed_column, parse_array, same_coordinates
 
@@ -119,7 +119,7 @@ class Decoder:
             if value not in ((0, 1) if code else (1, 2)):
                 raise WireError("team_code")
             return value
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        value = row_reference(row)
         if value & 1 or value == row["actor_net_guid"]:
             raise WireError("team_reference")
         if name in ("TeamComponent", "WinningTeam"):

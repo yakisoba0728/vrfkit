@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from effect_links import actor_ref, witness
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from player_identity import PLAYER_STATE_GROUPS
 from reload_evidence import ORDER, _prior
 from wire_bits import WireError, check_typed_column, same_coordinates
@@ -63,7 +63,7 @@ class Possession:
             if (decl.get(14) != STATE or row["handle"] != 14 or row["object_net_guid"] is not None
                     or row["compatible_checksum"] != STATE[1]):
                 raise WireError("pawn_state")
-            guid = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            guid = row_reference(row)
         else:
             guid = actor_ref(row, self.roster.declared)
         if guid & 1:
