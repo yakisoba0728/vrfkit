@@ -328,11 +328,13 @@ fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
 
     let mut created = None;
     for attempt in 0..64u32 {
-        let temp = parent.join(format!(
-            ".{}.vrfkit-{}-{attempt}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        // The requested name can already fill its filesystem component.
+        // A caller can also choose a staging name as the final destination.
+        let candidate = format!(".vrfkit-diag-{}-{attempt}.tmp", std::process::id());
+        if name.eq_ignore_ascii_case(OsStr::new(&candidate)) {
+            continue;
+        }
+        let temp = parent.join(candidate);
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => {
                 created = Some((file, temp));
@@ -594,6 +596,30 @@ mod tests {
 
         assert_eq!(std::fs::read(&source).unwrap(), b"original replay bytes");
         assert_eq!(std::fs::read(&output).unwrap(), b"{\"ok\":true}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_does_not_need_space_in_the_destination_component() {
+        let dir = vrf_testkit::TestDir::temp();
+        let output = dir.join(format!("{}.json", "a".repeat(250)));
+        std::fs::write(&output, b"old").unwrap();
+        write_json_file(&output, "new").unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn diagnostic_staging_leaves_prior_temporary_names_alone() {
+        let dir = vrf_testkit::TestDir::temp();
+        let pid = std::process::id();
+        let sibling = dir.join(format!(".vrfkit-diag-{pid}-0.tmp"));
+        let output = dir.join(format!(".vrfkit-diag-{pid}-1.tmp"));
+        std::fs::write(&sibling, b"prior").unwrap();
+        write_json_file(&output, "new").unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"prior");
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[test]
