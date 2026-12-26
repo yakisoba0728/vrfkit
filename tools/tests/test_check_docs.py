@@ -442,6 +442,16 @@ class Utf8BomTests(TempDirTestCase):
 
 
 class TableSizeTests(unittest.TestCase):
+    def test_only_complete_unique_live_tables_can_supply_the_doc_counts(self):
+        tables = ("pub static OVERLAY_TABLE: [OverlayEntry; 0] = [];\n"
+                  "pub static OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 0] = [];\n")
+        comment = "// pub static OVERLAY_TABLE: [OverlayEntry; 999] = [];\n"
+        with patch.object(guard, "read", return_value=comment + tables):
+            self.assertEqual(guard.table_lengths(), ("0", "0"))
+        for source in (tables * 2, tables.replace("Entry; 0", "Entry; 1"), "// " + tables):
+            with self.subTest(source=source), patch.object(guard, "read", return_value=source):
+                self.assertIsNone(guard.table_lengths())
+
     def test_a_stale_table_size_is_reported(self):
         docs = {"README.md": "the table has 999 entries",
                 "USAGE.md": "the table has 999 entries"}

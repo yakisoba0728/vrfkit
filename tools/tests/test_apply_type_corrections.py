@@ -225,6 +225,16 @@ class MainTests(TempDirTestCase):
                         self.assertIn("pinned as FieldType::Double and as FieldType::Float", err)
                         self.assert_unchanged(source)
 
+    def test_pins_cannot_validate_an_example_or_skip_a_second_live_table(self):
+        table = whole_table()
+        example = table.replace("pub static OVERLAY_TABLE:", "// pub static OVERLAY_TABLE:")
+        for source in (example, table * 2):
+            with self.subTest(count=source.count("pub static OVERLAY_TABLE:")), self.assertRaises(SystemExit):
+                atc.parse_table(source)
+        before = "// pub static OVERLAY_TABLE: [OverlayEntry; 0] = [\n// ];\n"
+        parsed, entries = atc.parse_table(before + table)
+        self.assertEqual(atc.render_table(parsed, entries), before + table)
+
     def test_the_layout_is_enforced(self):
         """Only one entry per line parses, and each key once; an unsorted table
         or a stale length fails --check though every pin holds."""

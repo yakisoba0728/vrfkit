@@ -605,8 +605,9 @@ EXPECTED = CORRECTIONS + ADDITIONS
 
 #: The OVERLAY_TABLE literal: text before the length, text up to the body, the
 #: body, and the rest of the file, which applying leaves untouched.
-TABLE_RE = re.compile(r"(.*?pub static OVERLAY_TABLE: \[OverlayEntry; )\d+(\] = \[\n)(.*?)"
-                      r"(\n\];\n.*)", re.S)
+TABLE_HEADER = r"^[ \t]*pub static OVERLAY_TABLE:"
+TABLE_RE = re.compile(r"(.*?" + TABLE_HEADER + r" \[OverlayEntry; )[0-9]+(\] = \[\n)(.*?)"
+                      r"(\n\];\n.*)", re.S | re.M)
 ENTRY_RE = re.compile(r'    OverlayEntry \{ group_path: "([^"\\]+)", field_name: "([^"\\]+)", '
                       r"field_type: (FieldType::\w+(?: \{ [^{}]+ \})?) \},")
 
@@ -615,7 +616,7 @@ def parse_table(content: str):
     """`(match, {(group, field): type})`. Anything but one entry per line, each
     key once, exits naming the line."""
     table = TABLE_RE.fullmatch(content)
-    if table is None:
+    if table is None or len(re.findall(TABLE_HEADER, content, re.M)) != 1:
         raise SystemExit(f"{TABLE_RS}: no `pub static OVERLAY_TABLE: [OverlayEntry; N] = [` "
                          f"... `];` literal")
     entries = {}

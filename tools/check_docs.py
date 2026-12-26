@@ -64,6 +64,7 @@ from urllib.parse import unquote
 
 from atomic_io import console, is_file, strict_json_loads, walk_directories
 from package_release import workspace_version
+import overlay_mirror
 import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 from doc_claims import (BUILD_METHOD as BUILD_METHOD, INTEGER_CLAIM as INTEGER_CLAIM, MEASURED_CLAIM,
@@ -225,9 +226,10 @@ def unresolved_links(path: Path, links: list[tuple[int, str]]) -> list[str]:
 
 def table_lengths() -> tuple[str, str] | None:
     table = read(REPO / "crates" / "vrf-decode" / "src" / "table.rs")
-    entries = re.search(r"OVERLAY_TABLE: \[OverlayEntry; (\d+)\]", table)
-    handles = re.search(r"OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\]", table)
-    return (entries.group(1), handles.group(1)) if entries and handles else None
+    try:
+        return str(len(overlay_mirror.overlay_entries(table))), str(len(overlay_mirror.handle_entries(table)))
+    except overlay_mirror.ParseError:
+        return None
 
 
 def check_table_sizes(docs: dict[str, str]) -> list[str]:
