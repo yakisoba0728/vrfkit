@@ -24,9 +24,10 @@ def _advance(prior, array, parent=2):
     for j, patch in array.items.items():
         old = saved.get(j, {})
         if parent == 2 and INITIAL_WIDTHS.keys() <= patch.keys():
-            # A complete initializer can reuse an occupied position. An
-            # omitted nested array starts empty even at a nonzero index.
-            old = {k: v for k, v in old.items() if k in patch}
+            # This slot can now hold a different cast. Rebuild even the
+            # supplied arrays from empty so an omitted grandchild cannot
+            # inherit the previous effect's targets.
+            old = {}
         updated = old.copy()
         for h, write in patch.items():
             updated[h] = _advance(old.get(h, {}), write, h) if isinstance(write, Array) else write

@@ -14,7 +14,8 @@ elements) from each raw window with the member handles the export declares.
 An empty AffectedTargetsArray update can carry a second zero byte after
 the capacity. Its length still bounds the previously observed targets.
 On a complete cast initializer an occupied index can still hold the
-previous round's effects and locations. An omitted array starts empty.
+previous round's effects and locations. An omitted array starts empty,
+including a target list omitted from a newly supplied effect.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -100,11 +101,13 @@ def _finite(value):
 class ActorState:
     """The AbilityCastsThisRound array of one component, as replayed."""
 
-    __slots__ = ("casts", "last_ms")
+    __slots__ = ("casts", "last_ms", "effect_writes")
 
     def __init__(self):
         self.casts: list[dict] = []
         self.last_ms = None
+        # Children arrive before the parent tells us which slots are new.
+        self.effect_writes = defaultdict(list)
 
     def cast(self, index):
         while len(self.casts) <= index:
@@ -195,10 +198,12 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
     for index, widths in initializers.items():
         if index >= len(state.casts) or widths != INITIAL_WIDTHS:
             continue
-        if index not in explicit:
-            state.casts[index]["effects"].clear()
+        # Rebuild the entire branch from this window's children. A target
+        # capacity on its own supplies neither a player nor a value.
+        state.casts[index]["effects"] = state.effect_writes[index] if index in explicit else []
         if index not in located:
             state.casts[index]["locations"].clear()
+    state.effect_writes.clear()
     del state.casts[capacity:]
     for index, effects, targets in nested:
         if index < len(state.casts):
@@ -281,6 +286,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
             cast[key] = _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"]
         return
     effect = ActorState.element(cast["effects"], int(effect_i), lambda: {"targets": []})
+    fresh = ActorState.element(state.effect_writes[int(cast_i)], int(effect_i), lambda: {"targets": []})
     if target_i is None:
         key = EFFECT_MEMBERS.get(member)
         if key is None:
@@ -290,6 +296,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
             effect[key] = _finite(row["value_f64"])
         else:
             effect[key] = row["value_i64"] if key == "statistic" else row["value_str"]
+        fresh[key] = effect[key]
         return
     key = TARGET_MEMBERS.get(member)
     if key is None:
@@ -297,6 +304,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         return
     target = ActorState.element(effect["targets"], int(target_i), dict)
     target[key] = row["value_i64"] if key == "affected_player" else _finite(row["value_f64"])
+    ActorState.element(fresh["targets"], int(target_i), dict)[key] = target[key]
 
 
 def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> None:
@@ -387,6 +395,7 @@ def _replay(export: Path, handles: dict, counts: Counter, collect) -> dict:
     def close(key):
         if key is not None:
             _snapshot(key[0], states[key[0]], seen, counts)
+            states[key[0]].effect_writes.clear()
 
     for _, row in iter_selected(export / "fields.parquet", [*_COLUMNS, "group_path"], _mask, collect=collect):
         if handles is None:
@@ -406,6 +415,7 @@ def _replay(export: Path, handles: dict, counts: Counter, collect) -> dict:
             children += _apply_member(state, row, handles, counts)
             continue
         counts["array windows with no child rows"] += children == 0 and row["bit_count"] > 16
+        children = 0
         if not _apply_window(state, row, handles, counts):
             del states[actor]
     close(current)

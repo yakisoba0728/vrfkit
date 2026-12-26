@@ -307,6 +307,17 @@ class CastReplacementTests(support.TempDirTestCase):
         self.assertEqual([], new["effects"])
         self.assertEqual([{"x": 2., "y": 3., "z": 4.}], new["effect_locations"])
 
+    def test_an_explicit_effect_without_a_target_array_clears_prior_targets(self):
+        old, new = self.utility(fixture(round_number=3, slot=9, target=False, amount=6.0))
+        self.assertEqual(old["effects"][0]["affected_targets"][0]["value"], 12.5)
+        self.assertEqual(new["effects"][0]["value"], 6.0)
+        self.assertEqual(new["effects"][0]["affected_targets"], [])
+
+    def test_fresh_target_capacity_without_writes_does_not_restore_an_older_player(self):
+        old, new = self.utility(fixture(round_number=3, slot=9, target_empty=True))
+        self.assertEqual(old["effects"][0]["affected_targets"][0]["player_state_net_guid"], 82)
+        self.assertEqual(new["effects"][0]["affected_targets"], [])
+
     def test_complete_initializer_without_a_location_window_clears_only_that_position(self):
         fields = {3, 4, 5, 6, 7, 8, 12}
         data = fixture(round_number=3, slot=5, amount=5.5)
