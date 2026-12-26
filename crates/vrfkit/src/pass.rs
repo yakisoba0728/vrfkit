@@ -1,21 +1,16 @@
-//! The decode pass every subcommand runs: `validate`, `diag` and `export`, over
-//! the ReplayData stream and over each Checkpoint snapshot.
+//! Shared network framing and optional row decoding for a ReplayData stream
+//! or an independent Checkpoint snapshot.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
-use std::thread;
-
-use vrf_container::{
-    ChunkIterator, ChunkType, ContainerError, Preamble, decompress_replay_data_with_trailing,
-};
+use vrf_container::Preamble;
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
 use vrf_frame::{FrameError, FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
 use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
 use crate::error::{CliError, replication_reader};
-use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers, SinkMode};
 
 /// What every pass needs from the preamble.
 pub(crate) struct Replay<'a> {
@@ -23,7 +18,7 @@ pub(crate) struct Replay<'a> {
     pub flags: u32,
     pub compressed: bool,
     pub encrypted: bool,
-    first_chunk: usize,
+    pub first_chunk: usize,
 }
 
 impl<'a> Replay<'a> {
@@ -36,30 +31,9 @@ impl<'a> Replay<'a> {
             first_chunk: preamble.remaining_offset,
         }
     }
-
-    /// Each chunk's type and payload in file order, ending after the first
-    /// error. `next_chunk` refuses a size that runs past the file, so the
-    /// slice is in bounds.
-    pub fn chunks<'d>(
-        &self,
-        data: &'d [u8],
-    ) -> impl Iterator<Item = Result<(ChunkType, &'d [u8]), ContainerError>> + 'd {
-        let mut chunks = Some(ChunkIterator::new(data, self.first_chunk));
-        std::iter::from_fn(move || {
-            let next = chunks.as_mut()?.next_chunk();
-            let Ok(Some(c)) = next else {
-                chunks = None;
-                return next.err().map(Err);
-            };
-            Some(Ok((
-                c.chunk_type,
-                &data[c.data_offset..][..c.size_in_bytes as usize],
-            )))
-        })
-    }
 }
 
-/// One chunk as [`for_each_chunk`] hands it over.
+/// One chunk as the shared input walk hands it over.
 pub(crate) enum Chunk<'d> {
     /// Decompressed frames, borrowed from a buffer the walk reuses for the next
     /// chunk, and the payload bytes no reader consumed
@@ -67,58 +41,6 @@ pub(crate) enum Chunk<'d> {
     ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
     Event(&'d [u8]),
-}
-
-/// Call `on_chunk` for every ReplayData, Checkpoint and Event chunk in file
-/// order, and return how many chunks had a type no reader knows: counted, zero
-/// included, so a build that adds one cannot pass unseen. A Header chunk after
-/// the preamble's is skipped (`inspect` counts it). A helper thread
-/// decompresses the next ReplayData chunk while `on_chunk` handles the ones
-/// before it (Oodle is ~20% of `validate` and order-free); errors still reach
-/// the caller at their own chunk, and an early return stops the helper.
-pub(crate) fn for_each_chunk(
-    data: &[u8],
-    replay: &Replay<'_>,
-    mut on_chunk: impl FnMut(Chunk<'_>) -> Result<(), CliError>,
-) -> Result<u64, CliError> {
-    let (compressed, encrypted) = (replay.compressed, replay.encrypted);
-    thread::scope(|scope| {
-        // Rendezvous: the helper holds at most one decompressed chunk ahead.
-        let (tx, rx) = sync_channel(0);
-        let chunks = replay.chunks(data).map_while(Result::ok);
-        scope.spawn(move || {
-            for (_, payload) in chunks.filter(|(kind, _)| *kind == ChunkType::ReplayData) {
-                let plain = decompress_replay_data_with_trailing(payload, compressed, encrypted);
-                if tx.send(plain).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut unknown = 0;
-        for chunk in replay.chunks(data) {
-            let (kind, payload) = chunk?;
-            let plain;
-            on_chunk(match kind {
-                ChunkType::ReplayData => {
-                    // Closed early only by a panic, which the scope re-raises.
-                    let decompressed = rx.recv().map_err(|_| {
-                        CliError::Usage("the decompression thread stopped".to_owned())
-                    })?;
-                    let unread;
-                    (plain, unread) = decompressed?;
-                    Chunk::ReplayData(&plain, unread)
-                }
-                ChunkType::Checkpoint => Chunk::Checkpoint(payload),
-                ChunkType::Event => Chunk::Event(payload),
-                ChunkType::Header => continue,
-                ChunkType::Unknown(_) => {
-                    unknown += 1;
-                    continue;
-                }
-            })?;
-        }
-        Ok(unknown)
-    })
 }
 
 /// One replication stream -- the ReplayData stream, or one checkpoint
@@ -176,32 +98,48 @@ impl<'a> Pass<'a> {
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
+        drain: impl FnMut(&mut RecordBuffers, &NetGuidCache) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
-        self.walk_inner(frames, stats, true, drain)
+        self.walk_inner(frames, stats, SinkMode::Rows, drain)
     }
 
-    /// Validation and diagnostics consume every decode and counter without
-    /// retaining output rows.
+    /// Only the block oracle stops after the network framing walk. Group
+    /// resolution and tail handling can affect NetStats and still run.
+    pub fn validate(&mut self, frames: &[u8]) -> Result<(), CliError> {
+        self.walk_inner(
+            frames,
+            &mut ExportStats::default(),
+            SinkMode::Framing,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Diagnostics consume every decode and counter without retaining rows.
+    /// Return the number of decoded movements for the checkpoint totals.
     pub fn walk_for_stats(
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-    ) -> Result<(), CliError> {
+    ) -> Result<u64, CliError> {
         debug_assert!(self.block_scope.is_none());
         debug_assert_eq!(
             self.buffers.movement_capture,
             crate::sink::MovementCapture::Rows
         );
-        self.walk_inner(frames, stats, false, |_| Ok(()))
+        let mut movement = 0;
+        self.walk_inner(frames, stats, SinkMode::Counts, |buffers, _| {
+            movement += buffers.movement_count();
+            Ok(())
+        })?;
+        Ok(movement)
     }
 
     fn walk_inner(
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        retain_rows: bool,
-        mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
+        mode: SinkMode,
+        mut drain: impl FnMut(&mut RecordBuffers, &NetGuidCache) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
         let Self {
@@ -233,7 +171,7 @@ impl<'a> Pass<'a> {
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
-            packet.retain_rows = retain_rows;
+            packet.mode = mode;
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }
@@ -245,11 +183,14 @@ impl<'a> Pass<'a> {
                 return;
             }
             *packets += 1;
+            if mode == SinkMode::Rows {
+                buffers.finish_wire_block(cache);
+            }
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;
                 *blocks += buffers.checkpoint_blocks.len() as u32;
             }
-            if let Err(error) = drain(buffers) {
+            if let Err(error) = drain(buffers, cache) {
                 failed = Some(error);
             }
         })?;
@@ -303,9 +244,11 @@ impl Pass<'_> {
     /// Drop the decode state and keep the [`PassSummary`]. Call after
     /// [`Self::finish`] and after the last buffered row was written.
     pub fn into_summary(self) -> PassSummary {
-        let mut players: Vec<_> = (self.channels.players().iter())
+        let mut players: Vec<_> = self
+            .channels
+            .into_players()
+            .into_iter()
             .filter(|(_, id)| id.subject.is_some())
-            .map(|(&guid, id)| (guid, id.clone()))
             .collect();
         players.sort_unstable_by_key(|(guid, _)| *guid);
         PassSummary {
@@ -348,6 +291,7 @@ pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
 
 #[cfg(test)]
 mod tests {
+    use crate::reader_input::for_each_chunk;
     use vrf_container::parse_preamble;
     use vrf_testkit::replay::{frame, replay_data, unresolved_packet_with};
     use vrf_testkit::{chunk, header_payload, replay_preamble, unpack};
@@ -373,7 +317,7 @@ mod tests {
         for channels in [[2, 4], [6, 8]] {
             let packets = channels.map(open_packet);
             let frames = frame(1.0, &[], 0, &[&packets[0], &packets[1]]);
-            pass.walk(&frames, &mut stats, |rows| {
+            pass.walk(&frames, &mut stats, |rows, _| {
                 assert_eq!(rows.fields.len(), 1);
                 Ok(())
             })
@@ -393,6 +337,41 @@ mod tests {
     }
 
     #[test]
+    fn framing_keeps_network_counts_and_diagnostics_across_failures() {
+        use vrf_testkit::replay::{reliable_packet, unfinished_partial_packet};
+        use vrf_testkit::{BitWrite, BitWriter};
+        let preamble = test_preamble();
+        let replay = Replay::new(&preamble);
+        let mut oracle = Pass::new(&replay).unwrap();
+        let mut full = Pass::new(&replay).unwrap();
+        let mut stats = ExportStats::default();
+        let broken = reliable_packet(4, BitWriter::new().int_packed(3).bit(true), true, None);
+        let first = open_packet(3);
+        let partial = unfinished_partial_packet();
+        for packets in [[first.as_slice(), &broken], [&[0], &partial]] {
+            let frames = frame(1.0, &[], 0, &packets);
+            oracle.validate(&frames).unwrap();
+            full.walk_for_stats(&frames, &mut stats).unwrap();
+        }
+        full.reader.finish();
+        oracle.reader.finish();
+        assert_eq!(oracle.buffers.fields.capacity(), 0);
+        assert_eq!(
+            oracle.channels.stream_failures(),
+            full.channels.stream_failures()
+        );
+        let measured = full.reader.stats();
+        assert_eq!(measured.unresolved_rpc_payloads_preserved, 1);
+        assert_eq!(measured.malformed_packets, 1);
+        assert_eq!(measured.unfinished_partials, 1);
+        assert_eq!(measured.diagnostics.len(), 1);
+        assert_eq!(
+            format!("{:?}", oracle.reader.stats()),
+            format!("{measured:?}")
+        );
+    }
+
+    #[test]
     fn packet_ids_cannot_wrap_into_negative_provenance() {
         let preamble = test_preamble();
         let mut pass = Pass::new(&Replay::new(&preamble)).unwrap();
@@ -400,7 +379,7 @@ mod tests {
         let mut stats = ExportStats::default();
         let frames = frame(1.0, &[], 0, &[&open_packet(2), &open_packet(4)]);
         let mut seen = Vec::new();
-        let result = pass.walk(&frames, &mut stats, |rows| {
+        let result = pass.walk(&frames, &mut stats, |rows, _| {
             seen.push(rows.fields[0].packet_id);
             Ok(())
         });

@@ -7,9 +7,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import combat_reports as reports
-from extract_section_observations import FIELDS
 from force_damage import LATE
-from wire_bits import InputError, WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, InputError, WireError, iter_selected, require_field_clock, text_mask
 
 KEY = "ResurrectorPlayerState"
 

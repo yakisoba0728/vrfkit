@@ -2,7 +2,7 @@ use crate::decoder::Core;
 use crate::decoder::pointer::Pointer;
 use crate::ooz::error::{ErrorContext, Res, WithContext};
 
-pub struct BitReader<const SRC: u8> {
+pub struct BitReader<const SRC: u8, const BACKWARD: bool = false> {
     /// |p| holds the current u8 and |p_end| the end of the buffer.
     pub p: Pointer<SRC>,
     pub p_end: Pointer<SRC>,
@@ -12,7 +12,7 @@ pub struct BitReader<const SRC: u8> {
     pub bitpos: i32,
 }
 
-impl<const SRC: u8> ErrorContext for BitReader<SRC> {}
+impl<const SRC: u8, const BACKWARD: bool> ErrorContext for BitReader<SRC, BACKWARD> {}
 
 pub struct BitReader2<const SRC: u8> {
     pub p: Pointer<SRC>,
@@ -20,41 +20,63 @@ pub struct BitReader2<const SRC: u8> {
     pub bitpos: u32,
 }
 
-impl<const SRC: u8> BitReader<SRC> {
-    /// Read more bytes to make sure we always have at least 24 bits in |bits|.
+impl<const SRC: u8, const BACKWARD: bool> BitReader<SRC, BACKWARD> {
+    pub fn new(source: &Core, start: Pointer<SRC>, end: Pointer<SRC>) -> Res<Self> {
+        source.get_slice(start, end - start)?;
+        let (p, p_end) = if BACKWARD { (end, start) } else { (start, end) };
+        let mut bits = Self {
+            p,
+            p_end,
+            bits: 0,
+            bitpos: 24,
+        };
+        bits.refill(source)?;
+        Ok(bits)
+    }
+
+    /// Keep at least 24 bits available. Lookahead past the declared
+    /// window is zero-filled. Consumers check where the cursors meet.
     pub fn refill(&mut self, source: &Core) -> Res<()> {
-        assert!(self.bitpos <= 24);
+        self.assert_le(self.bitpos, 24)?;
         while self.bitpos > 0 {
-            if self.p < self.p_end {
-                self.bits |= (source.get_byte(self.p)? as u32) << self.bitpos;
-            }
-            self.bitpos -= 8;
-            self.p += 1;
-        }
-        Ok(())
-    }
-
-    /// Read more bytes to make sure we always have at least 24 bits in |bits|,
-    /// used when reading backwards.
-    pub fn refill_backwards(&mut self, source: &Core) -> Res<()> {
-        assert!(self.bitpos <= 24);
-        while self.bitpos > 0 {
-            self.p -= 1;
-            if self.p >= self.p_end {
-                self.bits |= (source.get_byte(self.p)? as u32) << self.bitpos;
+            if BACKWARD {
+                self.p -= 1;
+                // The logical cursor may be just before byte zero during
+                // lookahead. Real slice offsets always fit in isize.
+                if self.p.index as isize >= self.p_end.index as isize {
+                    self.bits |= u32::from(source.get_byte(self.p)?) << self.bitpos;
+                }
+            } else {
+                if self.p < self.p_end {
+                    self.bits |= u32::from(source.get_byte(self.p)?) << self.bitpos;
+                }
+                self.p += 1;
             }
             self.bitpos -= 8;
         }
         Ok(())
     }
 
-    /// Refill bits then read a single bit.
+    /// Byte boundary after data already consumed, excluding any lookahead.
+    pub(super) fn position(&self) -> Pointer<SRC> {
+        let pending = (24 - self.bitpos) >> 3;
+        if BACKWARD {
+            self.p + pending
+        } else {
+            self.p - pending
+        }
+    }
+
+    /// A multi-array length has an implicit leading one, then 0..=16 bits.
+    pub(super) fn interval_length(&mut self, source: &Core, width: u8) -> Res<usize> {
+        self.assert_le(width, 16)?;
+        self.refill(source)?;
+        Ok((1 << width) | self.read_bits_no_refill_zero(i32::from(width)) as usize)
+    }
+
     pub fn read_bit(&mut self, source: &Core) -> Res<bool> {
         self.refill(source).at(self)?;
-        let r = self.bits >> 31;
-        self.bits <<= 1;
-        self.bitpos += 1;
-        Ok(r != 0)
+        Ok(self.read_bit_no_refill())
     }
 
     pub fn read_bit_no_refill(&mut self) -> bool {
@@ -80,122 +102,49 @@ impl<const SRC: u8> BitReader<SRC> {
         r as _
     }
 
-    pub fn read_more_than24bits(&mut self, source: &Core, n: i32) -> Res<i32> {
-        let mut rv;
-        if n <= 24 {
-            rv = self.read_bits_no_refill_zero(n);
+    /// Return a signed history offset. Scaled offsets may subsequently
+    /// receive low bits from a separate stream.
+    pub fn read_offset(&mut self, source: &Core, cmd: u8, scaled: bool) -> Res<i32> {
+        let cmd = i32::from(cmd);
+        let offset = if scaled {
+            let n = cmd >> 3;
+            self.assert_le(n, 26)?;
+            let mut value = (8 + (cmd & 7)) << n;
+            if n > 24 {
+                value |= self.read_bits_no_refill(24) << (n - 24);
+                self.refill(source)?;
+                value |= self.read_bits_no_refill(n - 24);
+            } else {
+                value |= self.read_bits_no_refill_zero(n);
+            }
+            8 - value
+        } else if cmd < 0xf0 {
+            let n = (cmd >> 4) + 4;
+            let high = (1 << n) | self.read_bits_no_refill(n);
+            248 - (high << 4) - (cmd & 15)
         } else {
-            // no test coverage
-            rv = self.read_bits_no_refill(24) << (n - 24);
-            self.refill(source).at(self)?;
-            rv += self.read_bits_no_refill(n - 24);
-        }
-        self.refill(source).at(self)?;
-        Ok(rv)
+            let n = cmd - 0xf0 + 4;
+            let high = (1 << n) | self.read_bits_no_refill(n);
+            self.refill(source)?;
+            let low = self.read_bits_no_refill(12);
+            let distance = 8_322_816 + (i64::from(high) << 12) + i64::from(low);
+            -i32::try_from(distance).at(self)?
+        };
+        self.refill(source)?;
+        Ok(offset)
     }
 
-    pub fn read_more_than_24_bits_b(&mut self, source: &Core, n: i32) -> Res<i32> {
-        let mut rv;
-        if n <= 24 {
-            rv = self.read_bits_no_refill_zero(n);
-        } else {
-            // no test coverage
-            rv = self.read_bits_no_refill(24) << (n - 24);
-            self.refill_backwards(source).at(self)?;
-            rv += self.read_bits_no_refill(n - 24);
-        }
-        self.refill_backwards(source).at(self)?;
-        Ok(rv)
-    }
-
-    /// Reads an offset code parametrized by |v|.
-    pub fn read_distance(&mut self, source: &Core, v: i32) -> Res<i32> {
-        let w;
-        let m;
-        let n;
-        let mut rv;
-        if v < 0xF0 {
-            n = (v >> 4) + 4;
-            w = (self.bits | 1).rotate_left(n as u32);
-            self.bitpos += n;
-            m = (2 << n) - 1;
-            self.bits = w & !m;
-            rv = ((w & m) << 4) + (v & 0xF) as u32 - 248;
-        } else {
-            n = v - 0xF0 + 4;
-            w = (self.bits | 1).rotate_left(n as u32);
-            self.bitpos += n;
-            m = (2 << n) - 1;
-            self.bits = w & !m;
-            rv = 8322816 + ((w & m) << 12);
-            self.refill(source).at(self)?;
-            rv += self.bits >> 20;
-            self.bitpos += 12;
-            self.bits <<= 12;
-        }
-        self.refill(source).at(self)?;
-        Ok(rv as _)
-    }
-
-    /// Reads an offset code parametrized by |v|, backwards.
-    pub fn read_distance_b(&mut self, source: &Core, v: i32) -> Res<i32> {
-        let w;
-        let m;
-        let n;
-        let mut rv;
-
-        if v < 0xF0 {
-            n = (v >> 4) + 4;
-            w = (self.bits | 1).rotate_left(n as u32);
-            self.bitpos += n;
-            m = (2 << n) - 1;
-            self.bits = w & !m;
-            rv = ((w & m) << 4) + (v & 0xF) as u32 - 248;
-        } else {
-            n = v - 0xF0 + 4;
-            w = (self.bits | 1).rotate_left(n as u32);
-            self.bitpos += n;
-            m = (2 << n) - 1;
-            self.bits = w & !m;
-            rv = 8322816 + ((w & m) << 12);
-            self.refill_backwards(source).at(self)?;
-            rv += self.bits >> (32 - 12);
-            self.bitpos += 12;
-            self.bits <<= 12;
-        }
-        self.refill_backwards(source).at(self)?;
-        Ok(rv as _)
-    }
-
-    /// Reads a length code.
-    pub fn read_length(&mut self, source: &Core) -> Res<i32> {
-        let mut n;
-        n = self.leading_zeros();
-        assert!(n <= 12);
-        self.bitpos += n;
-        self.bits <<= n;
-        self.refill(source).at(self)?;
-        n += 7;
-        self.bitpos += n;
-        let rv = (self.bits >> (32 - n)) - 64;
-        self.bits <<= n;
-        self.refill(source).at(self)?;
-        Ok(rv as _)
-    }
-
-    /// Reads a length code, backwards.
-    pub fn read_length_b(&mut self, source: &Core) -> Res<i32> {
-        let mut n = self.leading_zeros();
-        assert!(n <= 12);
-        self.bitpos += n;
-        self.bits <<= n;
-        self.refill_backwards(source).at(self)?;
-        n += 7;
-        self.bitpos += n;
-        let rv = (self.bits >> (32 - n)) - 64;
-        self.bits <<= n;
-        self.refill_backwards(source).at(self)?;
-        Ok(rv as _)
+    /// The extended-length count and the extensions themselves use
+    /// the same prefix code with zero and six extra bits respectively.
+    pub fn read_excess<const EXTRA: i32>(&mut self, source: &Core) -> Res<i32> {
+        let zeros = self.leading_zeros();
+        self.assert_le(zeros, 18 - EXTRA)?;
+        self.bitpos += zeros;
+        self.bits <<= zeros;
+        self.refill(source)?;
+        let value = self.read_bits_no_refill(zeros + 1 + EXTRA) - (1 << EXTRA);
+        self.refill(source)?;
+        Ok(value)
     }
 
     pub fn read_fluff(&mut self, num_symbols: i32) -> usize {

@@ -11,8 +11,8 @@ from operator import itemgetter
 
 from continuous_values import scalar
 from effect_links import actor_ref, witness
-from inventory_slots import BUILDS, INVENTORY, SHIFTED, reference
-from wire_bits import WireError
+from inventory_slots import BUILDS, INVENTORY, SHIFTED, row_reference
+from wire_bits import WireError, check_typed_column, require_u32_keys, same_coordinates
 
 MACHINE = "/Script/ShooterGame.EquippableStateMachineComponent"
 AMMO = "/Script/ShooterGame.AmmoComponent"
@@ -48,7 +48,8 @@ def _transfers(magazine, reserve, current, end):
     writes = []
     for name, series in ((MAG, magazine), (RES, reserve)):
         for i, row in enumerate(series):
-            if ORDER(row) <= ORDER(current) or not current["time_ms"] <= row["time_ms"] <= end:
+            if (ORDER(row) <= ORDER(current) or row["packet_id"] < current["packet_id"]
+                    or not current["time_ms"] <= row["time_ms"] <= end):
                 continue
             writes.append(ORDER(row))
             key = (row["time_ms"], row["packet_id"])
@@ -80,10 +81,10 @@ class Equipment:
 
     def _value(self, row):
         actor, name, obj = row["actor_net_guid"], row["field_name"], row["object_net_guid"]
-        opened = self.decoder.actors.at(actor, row)
-        if (not opened or actor & 1 or opened["channel_index"] != row["channel_index"]
-                or self.decoder.build not in BUILDS):
+        opened = self.decoder.actors.on_channel(row)
+        if not opened or actor & 1 or not same_coordinates(row, row) or self.decoder.build not in BUILDS:
             raise WireError("equipment_actor")
+        check_typed_column(row, "value_i64", "equipment_projection")
         if name == "Owner":
             if opened["class_path"] != row["group_path"]:
                 raise WireError("equipment_owner")
@@ -102,7 +103,7 @@ class Equipment:
             raise WireError("equipment_member")
         if name == AMOUNT:
             return scalar(row, "<i", "value_i64")
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        value = row_reference(row)
         if name == CURRENT and value:
             path, parent = self.decoder.registry.get(value, (None, None))
             if not path or parent != actor or value & 1:
@@ -163,8 +164,10 @@ class Equipment:
         """Measure successive writes, including passive increases while the gun is stowed."""
         kills = defaultdict(list)
         for i, row in enumerate(events):
-            if row["group"] == "characterDeath" and row["word0"] and row["word1"]:
-                kills[row["word0"]].append((i, row["time1"], row["word1"]))
+            if row["group"] == "characterDeath" and row["word0"] is not None and row["word1"] is not None:
+                require_u32_keys(i, row, "events", "time1", "word0", "word1")
+                if row["word0"] and row["word1"]:
+                    kills[row["word0"]].append((i, row["time1"], row["word1"]))
         machines = defaultdict(list)
         for (item, _), seq in self.states.items():
             machines[item].append(seq)

@@ -5,7 +5,6 @@
 mod common;
 
 use std::convert::Infallible;
-use std::error::Error;
 
 use common::*;
 use vrfkit::{
@@ -16,29 +15,6 @@ fn replay(frames: &[u8]) -> Vec<u8> {
     let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(frames, frames.len())));
     data
-}
-
-fn event_chunk() -> Vec<u8> {
-    let mut event = Vec::new();
-    add_fstring(&mut event, "synthetic-event");
-    add_fstring(&mut event, "unknown-test-group");
-    add_fstring(&mut event, "");
-    add_u32(&mut event, 1500);
-    add_u32(&mut event, 1501);
-    add_i32(&mut event, 3);
-    event.extend([0x12, 0x34, 0x56, 0xff]); // final byte is outside declared payload
-    chunk(3, &event)
-}
-
-fn schema_cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a SchemaError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(schema) = error.downcast_ref::<SchemaError>() {
-            return Some(schema);
-        }
-        current = error.source();
-    }
-    None
 }
 
 #[test]
@@ -65,7 +41,7 @@ fn schema_failures_keep_the_typed_cause_and_existing_display() {
 fn records_and_native_events_preserve_raw_data_and_file_order() {
     let packet = unresolved_packet();
     let mut data = replay(&frame(1.25, &[], 0, &[&packet]));
-    data.extend(event_chunk());
+    data.extend(unknown_event_chunk());
     // This deliberately invalid snapshot must be reported as skipped, not
     // silently counted as a successfully decoded checkpoint.
     data.extend(chunk(2, &[0xde, 0xad]));
@@ -212,7 +188,7 @@ fn consumer_error_is_preserved_even_when_later_frame_data_is_malformed() {
     let mut frames = frame(1.0, &[], 0, &[&packet]);
     frames.push(0xff); // a later frame cannot read its header
     let mut data = replay(&frames);
-    data.extend(event_chunk());
+    data.extend(unknown_event_chunk());
     let marker = Box::new(17);
     let marker_ptr = &*marker as *const i32;
     let mut marker = Some(marker);
@@ -318,30 +294,24 @@ fn metadata_callback_can_stop_without_delivering_records() {
     assert_eq!(callbacks, 1);
 }
 
-/// Replace the fixture's one-byte empty export list after level/time with one
-/// complete declaration. The rest still has no GUID exports and normal packets.
 fn declared_frame(index: u32, path: &str, slots: u32, packets: &[&[u8]]) -> Vec<u8> {
-    let mut exports = BitWriter::new();
-    exports
-        .int_packed(1)
-        .int_packed(index)
-        .int_packed(1)
-        .fstring(path)
-        .int_packed(slots)
-        .u8(0);
-    let mut frames = frame(1.0, &[], 0, packets);
-    frames.splice(8..9, pack(&exports));
-    frames
+    frame_with_exports(
+        1.0,
+        &[declare_export_group(index, path, slots)],
+        &[],
+        0,
+        packets,
+    )
 }
 
 #[test]
 fn group_limits_accumulate_across_chunks_and_reset_for_each_read() {
     let first = replay(&declared_frame(1, "First", 4, &[]));
     let mut both = first.clone();
-    both.extend(event_chunk());
+    both.extend(unknown_event_chunk());
     let second = declared_frame(2, "Second", 4, &[]);
     both.extend(chunk(1, &replay_data(&second, second.len())));
-    both.extend(event_chunk());
+    both.extend(unknown_event_chunk());
     let limits = SchemaLimits::default()
         .with_max_groups(1)
         .with_max_field_slots(8);
@@ -387,17 +357,7 @@ fn group_limits_accumulate_across_chunks_and_reset_for_each_read() {
 
 #[test]
 fn slot_limits_refuse_a_declaration_before_its_truncated_field_flag() {
-    let mut frames = BitWriter::new();
-    frames
-        .i32(0)
-        .f32(1.0)
-        .int_packed(1)
-        .int_packed(1)
-        .int_packed(1)
-        .fstring("TooLarge")
-        .int_packed(8);
-    // The declaration ends here: no isFieldExported byte or frame tail.
-    let data = replay(&pack(&frames));
+    let data = replay(&truncated_group_frame());
     let mut callbacks = 0;
     let error = ReplayReader::new()
         .read_with_schema_limits(
@@ -489,7 +449,7 @@ fn zero_slot_limit_permits_empty_groups_but_refuses_their_growth() {
 fn explicit_default_limits_keep_records_native_events_and_counters() {
     let packet = unresolved_packet();
     let mut data = replay(&declared_frame(1, "Unused", 4, &[&packet]));
-    data.extend(event_chunk());
+    data.extend(unknown_event_chunk());
     data.extend(chunk(2, &[0xde, 0xad])); // both routes still count skipped snapshots
     let reader = ReplayReader::new();
     let mut default_events = Vec::new();
@@ -580,4 +540,39 @@ fn consumer_error_outranks_a_later_schema_refusal_under_custom_limits() {
         other => panic!("original callback error was not preserved: {other:?}"),
     }
     assert_eq!(calls, 2);
+}
+
+#[test]
+fn packet_schema_is_borrowed_before_later_declarations_even_if_time_moves_backwards() {
+    const TAGS: &str = "NetworkGameplayTagNodeIndex";
+    let mut frames = Vec::new();
+    for (channel, commands) in [
+        (2, vec![declare_export_group(1, TAGS, 4)]),
+        (3, vec![export_field_with_checksum(1, 3, "First", 42)]),
+        (4, vec![export_field_with_checksum(1, 3, "Second", 0)]),
+    ] {
+        frames.extend(frame_with_exports(
+            (5 - channel) as f32,
+            &commands,
+            &[],
+            0,
+            &[&unresolved_packet_with(channel, &[true])],
+        ));
+    }
+    let mut seen = Vec::new();
+    ReplayReader
+        .read(&replay(&frames), |event| {
+            if let ReplayEvent::Records(batch) = event {
+                let field = batch.schema.field(TAGS, 3);
+                assert_eq!(batch.schema.gameplay_tag(3), field.map(|(name, _)| name));
+                assert_eq!(batch.schema.field("networkgameplaytagnodeindex", 3), None);
+                seen.push(field.map(|(name, checksum)| (name.to_owned(), checksum)));
+            }
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [None, Some(("First".into(), 42)), Some(("Second".into(), 0))]
+    );
 }

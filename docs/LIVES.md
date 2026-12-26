@@ -57,6 +57,37 @@ observations by replay time and matching inventory identity, leaving
 simultaneous changes unassigned. All 188,384 snapshot counters matched
 the preceding inventory value. The prior reset count agreed in 188,382.
 
+## Compare the character counter at a checkpoint
+
+```bash
+python tools/extract_respawn_counts.py --export-dir export --out-dir respawn-counts
+```
+
+Use this smaller report to check `NumResetsForRespawn` directly. It requires
+a checkpoint-enabled export. The character counter and the inventory counter
+are two distinct properties. Each uses the declaration and actor channel of
+its own checkpoint. The join key is checkpoint index, character NetGUID and
+time. The character reader checks a 32-bit signed integer and, where
+present, its typed projection. An omitted value stays absent.
+
+Each line of `respawn-counts/snapshots.ndjson` gives the physical checkpoint
+field ordinal, character, actor opening ordinal, value, and comparisons with
+the prior main reset count and same-checkpoint inventory. Follow
+`preceding_reset` to `first_row_ordinal` in `resets.ndjson`. Follow
+`inventory_row_ordinal` to `physical_row_ordinal` in `inventory.ndjson`.
+That file also includes the inventory writes without a character counter.
+An absent peer, ambiguous or mismatched actor lifetime, reset at the same
+millisecond or unreliable reset history can leave a comparison null.
+`rejections.ndjson` identifies invalid evidence. Any rejection exits 1.
+Disagreement between two decoded values is reported separately.
+
+All 177,624 character writes matched the number of earlier main reset calls
+on the same character. The same-snapshot inventory agreed 177,622 times.
+On one 13.01 and one 13.04 replay the character counter was 12 and the
+inventory was 11. The twelfth reset occurred 109,071 ms and 113,551 ms
+before those snapshots, respectively. Neither body received another main
+inventory counter write after that reset.
+
 ## Read a reset pose
 
 The first argument is a nonzero even IntPacked body reference. The next
@@ -72,7 +103,9 @@ windows and the full build name.
 after the reset in (millisecond, packet) order, up to 480 ms later.
 `movement.previous` looks back at most 110 ms. Each includes the sample
 ordinal, original position and yaw, angular errors and distances. There
-were 20 resets without a following sample in range.
+were 20 resets without a following sample in range. The reader stops
+on a selected sample with a missing, nonnumeric or nonfinite position
+or yaw. It rejects Boolean values and never substitutes a later sample.
 
 | Heading hypothesis | Within 0.01 degrees | Samples |
 |---|---:|---:|

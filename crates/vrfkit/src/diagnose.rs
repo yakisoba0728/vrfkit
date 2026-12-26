@@ -27,7 +27,7 @@ use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
-use crate::terminal::safe;
+use crate::terminal::{safe, status};
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -80,18 +80,18 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
             resolve_json_destination(Path::new(output))
         })
         .transpose()?;
-    eprintln!("reading {}...", safe(path));
+    status!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
-    eprintln!("branch: {}", safe(branch));
-    eprintln!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
+    status!("branch: {}", safe(branch));
+    status!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
     let run = walk_replay(input, &replay, include_payloads)?;
     let json = render_document(path, branch, &run);
     match destination {
         Some(out) => write_json_file(out, &json)?,
-        None => println!("{json}"),
+        None => writeln!(std::io::stdout().lock(), "{json}")?,
     }
     print_receipt(&run);
     Ok(())
@@ -240,7 +240,7 @@ fn checkpoint_members(cp: &DiagCheckpointStats) -> Vec<(&'static str, u64)> {
 /// reconciliation without parsing JSON.
 fn print_receipt(run: &DiagRun) {
     let (main, cp) = (&run.main_failures, &run.checkpoint.failures);
-    eprintln!(
+    status!(
         "diag: main failures {} (payloads preserved {}, real loss {}, reconciled {}) | \
          checkpoint failures {} (payloads preserved {}, real loss {}, reconciled {})",
         main.total_failures(),
@@ -328,11 +328,13 @@ fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
 
     let mut created = None;
     for attempt in 0..64u32 {
-        let temp = parent.join(format!(
-            ".{}.vrfkit-{}-{attempt}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        // The requested name can already fill its filesystem component.
+        // A caller can also choose a staging name as the final destination.
+        let candidate = format!(".vrfkit-diag-{}-{attempt}.tmp", std::process::id());
+        if name.eq_ignore_ascii_case(OsStr::new(&candidate)) {
+            continue;
+        }
+        let temp = parent.join(candidate);
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => {
                 created = Some((file, temp));
@@ -394,7 +396,7 @@ fn process_checkpoint_chunk(
     // labels are not restated here. Its rows are counted in place.
     let mut scratch = Vec::new();
     let mut decoded = decode_checkpoint(
-        payload,
+        || Ok(payload),
         replay,
         cp.chunks,
         CheckpointDecode {
@@ -434,10 +436,11 @@ fn build_label(branch: &str) -> &str {
         .unwrap_or("unknown")
 }
 
-/// Every counter, then the three `NetStats` derives: the partial-cause
-/// residuals and `content_blocks_lost`.
+/// Export counters and the three derived totals, then the additional
+/// packet and package-map measurements specific to diagnostics.
 fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
     let mut members = s.counters();
+    let extra = s.framing_residuals;
     members.extend([
         (
             "partial_unclassified_errors",
@@ -448,6 +451,10 @@ fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
             s.partial_overclassified_errors(),
         ),
         ("content_blocks_lost", s.lost_content_blocks()),
+        ("malformed_packet_bits", extra.malformed_packet_bits),
+        ("rep_layout_export_bits", extra.rep_layout_export_bits),
+        ("package_map_tails", extra.package_map_tails),
+        ("package_map_tail_bits", extra.package_map_tail_bits),
     ]);
     members
 }
@@ -522,14 +529,18 @@ mod tests {
         write_json_file,
     };
 
-    /// Each counter under its own name with its own value, then the three
-    /// derives, computed from the same stats.
+    /// Ensure the diagnostics append their own counts without changing
+    /// the export keys or the meaning of skipped bits.
     #[test]
-    fn net_members_are_every_counter_then_the_derives() {
+    fn net_members_include_each_framing_counter_after_the_derived_totals() {
         let mut stats = NetStats::default();
         for (i, (_, value)) in stats.counters_mut().into_iter().enumerate() {
             *value = 3 * i as u64 + 1;
         }
+        stats.framing_residuals.malformed_packet_bits = 401;
+        stats.framing_residuals.rep_layout_export_bits = 402;
+        stats.framing_residuals.package_map_tails = 403;
+        stats.framing_residuals.package_map_tail_bits = 404;
         let mut expected = stats.counters();
         expected.extend([
             (
@@ -541,9 +552,13 @@ mod tests {
                 stats.partial_overclassified_errors(),
             ),
             ("content_blocks_lost", stats.lost_content_blocks()),
+            ("malformed_packet_bits", 401),
+            ("rep_layout_export_bits", 402),
+            ("package_map_tails", 403),
+            ("package_map_tail_bits", 404),
         ]);
         assert_eq!(net_members(&stats), expected);
-        assert_eq!(expected.len(), 49);
+        assert_eq!(expected.len(), 53);
     }
 
     #[test]
@@ -581,6 +596,30 @@ mod tests {
 
         assert_eq!(std::fs::read(&source).unwrap(), b"original replay bytes");
         assert_eq!(std::fs::read(&output).unwrap(), b"{\"ok\":true}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_does_not_need_space_in_the_destination_component() {
+        let dir = vrf_testkit::TestDir::temp();
+        let output = dir.join(format!("{}.json", "a".repeat(250)));
+        std::fs::write(&output, b"old").unwrap();
+        write_json_file(&output, "new").unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn diagnostic_staging_leaves_prior_temporary_names_alone() {
+        let dir = vrf_testkit::TestDir::temp();
+        let pid = std::process::id();
+        let sibling = dir.join(format!(".vrfkit-diag-{pid}-0.tmp"));
+        let output = dir.join(format!(".vrfkit-diag-{pid}-1.tmp"));
+        std::fs::write(&sibling, b"prior").unwrap();
+        write_json_file(&output, "new").unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"prior");
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[test]

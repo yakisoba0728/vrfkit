@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from form_fixtures import Scene, actor, owner, write
 from test_resource_respawns import FORM, ultimate
 

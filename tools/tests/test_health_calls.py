@@ -5,11 +5,11 @@ import copy
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import health_calls as wire
 from movement_evidence import Actors
 from wire_bits import WireError
-from wire_fixtures import array, field_row, packed
+from wire_fixtures import array, field_row, packed, rpc_key_aliases
 
 ROOT = "/Script/ShooterGame.DamageableComponent"
 CNC = ROOT + "_ClassNetCache"
@@ -100,6 +100,12 @@ def edit(rows, pos, **updates):
 
 
 class TestHealthCalls(unittest.TestCase):
+    def test_coordinate_types_are_checked_before_a_section_join(self):
+        indices, source = zip(*call())
+        for key, changed in rpc_key_aliases(source):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decoder().decode(list(zip(indices, changed, strict=True)))
+
     def rejected(self, reader, rows):
         with self.assertRaises(WireError):
             reader.decode(rows)

@@ -61,15 +61,16 @@ def _final(write, stats, windows):
     return result
 
 
-def profile(build, patch, opened, windows, guids):
+def profile(build, patch, windows, guids):
     """Do all structural checks before releasing any part of a history."""
+    opened = patch.opening
     version = build.removeprefix("++Ares-Core+release-")
     for window, _ in windows:
         if window["status"] != "decoded_exact":
             raise WireError("component_ground_window")
         row = window["identity"]
         components.layout(build, patch, row, guids)
-        if row["channel_index"] != patch.channel(row, opened) or row["packet_id"] < opened["packet_id"]:
+        if row["channel_index"] != patch.channel(row):
             raise WireError("component_window_channel")
     box, radius, matched = _prefix(patch, version, windows)
     stats, writes = timeline(patch, version, windows)

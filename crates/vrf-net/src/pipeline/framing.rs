@@ -188,7 +188,7 @@ fn record<S: ReplicationSink + ?Sized>(
             Failure::Parse(block, bits) => (SkipReason::ParseFailure, Some(block), Some(bits)),
         };
         let h = ctx.header;
-        let path = |guid: NetworkGuid| sink.path_for_guid(guid.0).map(str::to_owned);
+        let path = |guid| crate::net_guid::object_path(sink, guid).map(str::to_owned);
         DiagnosticEvent {
             reason,
             packet_id: ctx.ids.packet_id,
@@ -280,14 +280,10 @@ pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
             let (count, walked) = field::parse_rep_layout_content_block(&mut reader, sink, context);
             stage.stats.fields += u64::from(count);
             if let Ok(RepLayoutRemainder::ClassNetCache(tail_bits)) = walked {
-                rep_layout_tail(
-                    reader,
-                    tail_bits,
-                    actor_net_guid,
-                    detailed,
-                    stage.stats,
-                    sink,
-                );
+                let tail = reader
+                    .sub_reader(tail_bits)
+                    .expect("the field walk left exactly its reported remainder");
+                rep_layout_tail(tail, actor_net_guid, detailed, stage.stats, sink);
                 return true;
             }
             walked.map(RepLayoutRemainder::bit_count)
@@ -374,12 +370,12 @@ fn report_walk_failure<S: ReplicationSink + ?Sized>(
 /// report it as an RPC stream failure unless the sink decoded it.
 fn rep_layout_tail<S: ReplicationSink + ?Sized>(
     reader: BitReader<'_>,
-    tail_bits: u64,
     actor_net_guid: NetworkGuid,
     detailed: bool,
     stats: &mut NetStats,
     sink: &mut S,
 ) {
+    let tail_bits = reader.len_bits();
     let (cause, payload_preserved) =
         match sink.on_rep_layout_tail(actor_net_guid, tail_bits as u32, reader.clone()) {
             RepLayoutTailOutcome::Decoded { rpc_count } => {

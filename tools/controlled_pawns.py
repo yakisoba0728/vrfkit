@@ -9,10 +9,10 @@ from __future__ import annotations
 from collections import defaultdict
 
 from effect_links import actor_ref, witness
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from player_identity import PLAYER_STATE_GROUPS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, same_coordinates
 
 ROOT = "/Game/Characters/"
 PAWNS = {
@@ -52,16 +52,18 @@ class Possession:
 
     def _value(self, row):
         actor, key = row["actor_net_guid"], row["field_name"]
-        opened = self.roster.actors.at(actor, row)
+        opened = self.roster.actors.on_channel(row)
         if (self.roster.build not in BUILDS or not opened or actor & 1 or not relevant(row)
-                or row["group_path"] != opened["class_path"] or row["channel_index"] != opened["channel_index"]):
+                or not same_coordinates(row, row)
+                or row["group_path"] != opened["class_path"]):
             raise WireError("pawn_actor")
+        check_typed_column(row, "value_i64", "pawn_reference")
         if key == "PlayerState":
             decl = self.roster.declared.get(row["group_path"], {})
             if (decl.get(14) != STATE or row["handle"] != 14 or row["object_net_guid"] is not None
                     or row["compatible_checksum"] != STATE[1]):
                 raise WireError("pawn_state")
-            guid = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            guid = row_reference(row)
         else:
             guid = actor_ref(row, self.roster.declared)
         if guid & 1:

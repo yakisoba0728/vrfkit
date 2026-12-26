@@ -7,32 +7,29 @@ A missing witness or malformed source aborts the report.
 """
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 from contextlib import closing
 from itertools import groupby
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
-from atomic_io import strict_json_loads
+from atomic_io import load_manifest, run_export_check
 import connection_events
 from connection_history import History, counters
 from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
+from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, event_rows, iter_selected, load_net_guids,
+                       remember_checkpoint, require_projection, require_text_columns,
+                       rows_at, text_mask)
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
 COLUMNS = [*PROBE, *COORDS, "object_net_guid", "raw_bits", "bit_count",
            "value_i64", "value_bool", "value_str", "value_f64"]
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 REFERENCES = {"Owner", "UniqueId", "Subject", "SpawnedCharacter"}
 
 
@@ -59,13 +56,21 @@ def _rows(export, build, saved):
         return pc.or_kleene(use, refs)
 
     # Team and identity updates are sparse. Every snapshot repeats the roster.
-    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE)
+    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE,
+                         require_columns=True, text_columns=FIELD_LABELS)
 
 
-def _actors(export, saved):
+def _actors(export, saved, labels=None):
     path = export / ("checkpoint_actors.parquet" if saved else "actors.parquet")
     columns = [*COORDS, "class_path", "event"] + (["checkpoint_index"] if saved else [])
-    table = read_parquet(path, columns=columns)
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, columns)
+        require_text_columns(source.schema_arrow, "class_path", "event")
+        if saved:
+            columns.append("checkpoint_id")
+        table = source.read(columns=columns, use_threads=False)
+    if saved:
+        checkpoint_labels(table, {} if labels is None else labels)
     # Restrict materialization to actors with a relevant open. Include
     # their closes and any conflicting opens, regardless of class.
     selected = table.filter(pc.is_in(table["class_path"], pa.array(GROUPS)))
@@ -105,23 +110,24 @@ def main_history(export, build, players, declared):
 
 
 def check(export):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build, players = manifest["replay_build"], roster(manifest["players"])
-    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
+    labels = {}
+    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM), labels=labels)
     scope, history, counts = main_history(export, build, players, declared)
-    events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = connection_events.summarize(list(column_records(events)), tuple(players), history.first_full_ms,
+    evidence = connection_events.summarize(list(event_rows(export)), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
-    del events
     saved = counters(True)
     seen = set()
-    actors = _actors(export, True)
+    actors = _actors(export, True, labels)
     with closing(_rows(export, build, True)) as source:
         for index, records in groupby(source, key=lambda pair: pair[1]["checkpoint_index"]):
             if index is None or index in seen or index not in actors:
                 raise WireError("connection_checkpoint")
             seen.add(index)
             rows = list(records)
+            if not all(remember_checkpoint(labels, row) for _, row in rows):
+                raise WireError("connection_checkpoint")
             snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
             saved.update(history.read(snapshot, rows))
     if seen != actors.keys() or seen != declared.keys() - {None}:
@@ -130,17 +136,8 @@ def check(export):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        report = check(args.export_dir)
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException):
-        # Paths, values and exception messages may all contain private data.
-        print("Could not verify the connection arrays or their independent evidence.", file=sys.stderr)
-        return 1
-    print(json.dumps(report, sort_keys=True))
-    return 0
+    return run_export_check(__doc__, check, argv, error=lambda _:
+                            "Could not verify the connection arrays or their independent evidence.")
 
 
 if __name__ == "__main__":

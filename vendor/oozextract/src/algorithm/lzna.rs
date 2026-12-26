@@ -1,5 +1,5 @@
-use crate::ooz::error::{ErrorContext, Res, WithContext};
-use bytes::Buf;
+use super::repeat_match;
+use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 use std::array;
 use wide::{CmpGt, i16x8, i16x16};
 
@@ -60,7 +60,7 @@ struct LznaLongLengthModel {
 
 /// Complete LZNA state
 pub struct LznaState {
-    match_history: [u32; 8],
+    match_history: [u32; 4],
     literal: [LznaLiteralModel; 4],
     is_literal: [LznaBitModel; 12 * 8],
     typ: [LznaNibbleModel; 12 * 8],
@@ -128,7 +128,7 @@ impl Default for LznaFarDistModel {
 impl LznaState {
     pub fn new() -> Self {
         Self {
-            match_history: [1; 8],
+            match_history: [1; 4],
             is_literal: [0x1000; 96],
             short_length: [[0x2000; 4]; 12],
 
@@ -144,25 +144,20 @@ impl LznaState {
         }
     }
 
-    #[allow(clippy::indexing_slicing)]
+    fn remember(&mut self, distance: u32) {
+        self.match_history.rotate_right(1);
+        self.match_history[0] = distance;
+    }
+
+    fn promote(&mut self, slot: usize) {
+        self.match_history[..=slot].rotate_right(1);
+    }
+
     fn preprocess_match_history(&mut self) {
-        if self.match_history[4] >= 0xc000 {
-            let mut i = 0;
-            while self.match_history[4 + i] >= 0xC000 {
-                i += 1;
-                if i >= 4 {
-                    self.match_history[7] = self.match_history[6];
-                    self.match_history[6] = self.match_history[5];
-                    self.match_history[5] = self.match_history[4];
-                    self.match_history[4] = 4;
-                    return;
-                }
-            }
-            let t = self.match_history[i + 4];
-            self.match_history[i + 4] = self.match_history[i + 3];
-            self.match_history[i + 3] = self.match_history[i + 2];
-            self.match_history[i + 2] = self.match_history[i + 1];
-            self.match_history[4] = t;
+        if let Some(slot) = self.match_history.iter().position(|&d| d < 0xc000) {
+            self.promote(slot);
+        } else {
+            self.remember(4);
         }
     }
 }
@@ -199,43 +194,30 @@ impl<'a> Lzna<'a> {
     fn init_bits(&mut self) -> Res<u64> {
         let d = self.read_byte()? as i32;
         let n = d >> 4;
-        assert!(n <= 8, "{}", n);
+        self.assert_le(n, 8)?;
         let mut v = 0u64;
         for _ in 0..n {
             v = (v << 8) | self.read_byte()? as u64;
         }
+        self.assert_le(v, u64::MAX >> 4)?;
         Ok((v << 4) | (d & 0xF) as u64)
     }
 
     fn read_byte(&mut self) -> Res<u8> {
-        self.assert_le(1, self.input.len())?;
-        Ok(self.input.get_u8())
+        let (&value, rest) = self.input.split_first().msg_of(&"LZNA byte")?;
+        self.input = rest;
+        Ok(value)
     }
 
     fn read(&mut self) -> Res<u32> {
-        self.assert_le(4, self.input.len())?;
-        Ok(self.input.get_u32_le())
+        let (bytes, rest) = self.input.split_first_chunk().msg_of(&"LZNA word")?;
+        self.input = rest;
+        Ok(u32::from_le_bytes(*bytes))
     }
 
     fn write(&mut self, v: u8) {
         self.output[self.dst] = v;
         self.dst += 1;
-    }
-
-    fn copy_offset(&mut self, dist: usize, length: usize) {
-        let src = self.dst - dist;
-        if dist == 1 {
-            let v = self.output[src];
-            self.output[self.dst..][..length].fill(v);
-        } else if dist > length {
-            self.output.copy_within(src..src + length, self.dst);
-        } else {
-            for i in (0..length).step_by(dist) {
-                self.output
-                    .copy_within(src + i..src + length.min(dist + i), self.dst + i);
-            }
-        }
-        self.dst += length;
     }
 
     /// Renormalize by filling up the RANS state and swapping the two streams
@@ -311,7 +293,7 @@ impl<'a> Lzna<'a> {
 
     /// Read a 1-bit value using an adaptive RANS model
     fn read_1_bit(&mut self, model: &mut LznaBitModel, nbits: i32, shift: i32) -> Res<usize> {
-        assert!(nbits < 32);
+        self.assert_lt(nbits, 32)?;
         let magn = 1u64 << nbits;
         let q = *model as u64 * (self.bits_a >> nbits);
         if (self.bits_a & (magn - 1)) >= *model as u64 {
@@ -327,58 +309,54 @@ impl<'a> Lzna<'a> {
         }
     }
 
-    /// Read a far distance using the far distance model
     fn read_far_distance(&mut self, lut: &mut LznaState) -> Res<usize> {
-        let mut n = self.read_nibble(&mut lut.far_distance.first_lo).at(self)?;
-        let mut hi;
-        if n >= 15 {
-            n = 15 + self.read_nibble(&mut lut.far_distance.first_hi).at(self)?;
+        let model = &mut lut.far_distance;
+        let mut n = self.read_nibble(&mut model.first_lo)?;
+        if n == 15 {
+            n += self.read_nibble(&mut model.first_hi)?;
         }
-        hi = 0;
-        if n != 0 {
-            hi = self
-                .read_1_bit(&mut lut.far_distance.second[n - 1], 14, 6)
-                .at(self)?
-                + 2;
-            if n != 1 {
-                hi = (hi << 1)
-                    + self
-                        .read_1_bit(&mut lut.far_distance.third[hi - 2][n - 1], 14, 6)
-                        .at(self)?;
-                if n != 2 {
-                    hi = (hi << (n - 2)) + self.read_n_bits(n - 2).at(self)?;
-                }
-            }
-            hi -= 1;
-        }
-        let lutd = &mut lut.low_bits_of_distance[if hi == 0 { 1 } else { 0 }];
-        let low_bit = self.read_1_bit(&mut lutd.v, 14, 6).at(self)?;
-        let low_nibble = self.read_nibble(&mut lutd.d[low_bit]).at(self)?;
-        Ok(low_bit + (2 * low_nibble) + (32 * hi) + 1)
+        self.read_distance(
+            n,
+            &mut model.second,
+            &mut model.third,
+            &mut lut.low_bits_of_distance,
+        )
     }
 
-    /// Read a near distance using a near distance model
     fn read_near_distance(&mut self, lut: &mut LznaState, idx: usize) -> Res<usize> {
         let model = &mut lut.near_dist[idx];
-        let nb = self.read_nibble(&mut model.first).at(self)?;
+        let n = self.read_nibble(&mut model.first)?;
+        self.read_distance(
+            n,
+            &mut model.second,
+            &mut model.third,
+            &mut lut.low_bits_of_distance,
+        )
+    }
+
+    fn read_distance<const N: usize>(
+        &mut self,
+        n: usize,
+        second: &mut [LznaBitModel; N],
+        third: &mut [[LznaBitModel; N]; 2],
+        low: &mut [LznaLowBitsDistanceModel; 2],
+    ) -> Res<usize> {
         let mut hi = 0;
-        if nb != 0 {
-            hi = self.read_1_bit(&mut model.second[nb - 1], 14, 6).at(self)? + 2;
-            if nb != 1 {
-                hi = (hi << 1)
-                    + self
-                        .read_1_bit(&mut model.third[hi - 2][nb - 1], 14, 6)
-                        .at(self)?;
-                if nb != 2 {
-                    hi = (hi << (nb - 2)) + self.read_n_bits(nb - 2).at(self)?;
+        if n != 0 {
+            hi = self.read_1_bit(&mut second[n - 1], 14, 6)? + 2;
+            if n >= 2 {
+                hi = (hi << 1) + self.read_1_bit(&mut third[hi - 2][n - 1], 14, 6)?;
+                if n > 2 {
+                    hi = (hi << (n - 2)) + self.read_n_bits(n - 2)?;
                 }
             }
             hi -= 1;
         }
-        let lutd = &mut lut.low_bits_of_distance[if hi == 0 { 1 } else { 0 }];
-        let low_bit = self.read_1_bit(&mut lutd.v, 14, 6).at(self)?;
-        let low_nibble = self.read_nibble(&mut lutd.d[low_bit]).at(self)?;
-        Ok(low_bit + (2 * low_nibble) + (32 * hi) + 1)
+        let model = &mut low[usize::from(hi == 0)];
+        let bit = self.read_1_bit(&mut model.v, 14, 6)?;
+        let nibble = self.read_nibble(&mut model.d[bit])?;
+        let distance = (hi as u64 * 32) + (bit + 2 * nibble + 1) as u64;
+        Ok(u32::try_from(distance).at(self)? as usize)
     }
 
     /// Read a length using the length model.
@@ -400,129 +378,174 @@ impl<'a> Lzna<'a> {
         Ok(length)
     }
 
+    fn literal(&mut self, lut: &mut LznaState, predictor: u8) -> Res<u8> {
+        let model = &mut lut.literal[self.dst & 3];
+        let high = usize::from(predictor >> 4);
+        let x = self.read_nibble(&mut model.upper[high])?;
+        let low = if x == high {
+            &mut model.lower[usize::from(predictor & 15)]
+        } else {
+            &mut model.nomatch[x]
+        };
+        Ok(((x << 4) + self.read_nibble(low)?) as u8)
+    }
+
+    fn match_run(&mut self, lut: &mut LznaState, state: usize, kind: usize) -> Res<(usize, usize)> {
+        if kind == 0 {
+            return Ok((1, if state >= 7 { 11 } else { 9 }));
+        }
+        if kind < 4 {
+            let (distance, len) = if kind == 1 {
+                let extra = self.read_1_bit(&mut lut.short_length[state][self.dst & 3], 14, 4)?;
+                (self.read_near_distance(lut, extra)?, 3 + extra)
+            } else {
+                let len = if kind == 2 {
+                    5 + self.read_3_bits(&mut lut.medium_length)?
+                } else {
+                    13 + self.read_length(&mut lut.long_length)?
+                };
+                (self.read_far_distance(lut)?, len)
+            };
+            lut.remember(distance as u32);
+            return Ok((len, if state >= 7 { 10 } else { 7 }));
+        }
+        let slot = if kind >= 12 {
+            kind - 12
+        } else {
+            (kind - 4) >> 1
+        };
+        lut.promote(slot);
+        let len = if kind >= 12 {
+            2
+        } else if kind & 1 == 1 {
+            11 + self.read_length(&mut lut.long_length_recent)?
+        } else {
+            3 + self.read_3_bits(&mut lut.short_length_recent[slot].a[self.dst & 3])?
+        };
+        Ok((len, if state >= 7 { 11 } else { 8 }))
+    }
+
     pub(crate) fn decode_quantum(&mut self, lut: &mut LznaState) -> Res<usize> {
+        let end = self
+            .output
+            .len()
+            .checked_sub(8)
+            .msg_of(&"LZNA final states")?;
+        self.assert_le(self.dst.max(1), end)?;
         let input_len = self.input.len();
         lut.preprocess_match_history();
-        self.init().at(self)?;
-        let mut dist = lut.match_history[4] as usize;
-
+        self.init()?;
         let mut state = 5;
-        let dst_end = self.output.len() - 8;
-        let mut x;
-
         if self.dst == 0 {
-            if self.read_bool().at(self)? {
-                x = 0;
+            let value = if self.read_bool()? {
+                0
             } else {
-                let model = &mut lut.literal[0];
-                x = self.read_nibble(&mut model.upper[0]).at(self)?;
-                x = (x << 4)
-                    + self
-                        .read_nibble(if x != 0 {
-                            &mut model.nomatch[x]
-                        } else {
-                            &mut model.lower[0]
-                        })
-                        .at(self)?;
-            }
-            self.write(x as u8);
+                self.literal(lut, 0)?
+            };
+            self.write(value);
         }
-        while self.dst < dst_end {
-            let match_val = self.output[self.dst - dist];
-
-            if self
-                .read_1_bit(&mut lut.is_literal[(self.dst & 7) + 8 * state], 13, 5)
-                .at(self)?
-                != 0
-            {
-                x = self
-                    .read_nibble(&mut lut.typ[(self.dst & 7) + 8 * state])
-                    .at(self)?;
-                if x == 0 {
-                    // Copy 1 byte from most recent distance
-                    self.write(match_val);
-                    state = if state >= 7 { 11 } else { 9 };
-                } else if x < 4 {
-                    if x == 1 {
-                        // Copy count 3-4
-                        let length = 3 + self
-                            .read_1_bit(&mut lut.short_length[state][self.dst & 3], 14, 4)
-                            .at(self)?;
-                        dist = self.read_near_distance(lut, length - 3).at(self)?;
-                        self.copy_offset(dist, length);
-                    } else if x == 2 {
-                        // Copy count 5-12
-                        let length = 5 + self.read_3_bits(&mut lut.medium_length).at(self)?;
-                        dist = self.read_far_distance(lut).at(self)?;
-                        self.copy_offset(dist, length);
-                    } else {
-                        // Copy count 13-
-                        let length = self.read_length(&mut lut.long_length).at(self)? + 13;
-                        dist = self.read_far_distance(lut).at(self)?;
-                        self.copy_offset(dist, length);
-                    }
-                    state = if state >= 7 { 10 } else { 7 };
-                    lut.match_history[7] = lut.match_history[6];
-                    lut.match_history[6] = lut.match_history[5];
-                    lut.match_history[5] = lut.match_history[4];
-                    lut.match_history[4] = dist as u32;
-                } else if x >= 12 {
-                    // Copy 2 bytes from a recent distance
-                    let idx = x - 12;
-                    dist = lut.match_history[4 + idx] as usize;
-                    lut.match_history[4 + idx] = lut.match_history[3 + idx];
-                    lut.match_history[3 + idx] = lut.match_history[2 + idx];
-                    lut.match_history[2 + idx] = lut.match_history[1 + idx];
-                    lut.match_history[4] = dist as u32;
-                    self.copy_offset(dist, 2);
-                    state = if state >= 7 { 11 } else { 8 };
-                } else {
-                    let idx = (x - 4) >> 1;
-                    dist = lut.match_history[4 + idx] as usize;
-                    lut.match_history[4 + idx] = lut.match_history[3 + idx];
-                    lut.match_history[3 + idx] = lut.match_history[2 + idx];
-                    lut.match_history[2 + idx] = lut.match_history[1 + idx];
-                    lut.match_history[4] = dist as u32;
-                    if x & 1 == 1 {
-                        // Copy 11- bytes from recent distance
-                        let length = 11 + self.read_length(&mut lut.long_length_recent).at(self)?;
-                        self.copy_offset(dist, length);
-                    } else {
-                        // Copy 3-10 bytes from recent distance
-                        let length = 3 + self
-                            .read_3_bits(&mut lut.short_length_recent[idx].a[self.dst & 3])
-                            .at(self)?;
-                        self.copy_offset(dist, length);
-                    }
-                    state = if state >= 7 { 11 } else { 8 };
-                }
+        while self.dst < end {
+            let index = (self.dst & 7) + 8 * state;
+            if self.read_1_bit(&mut lut.is_literal[index], 13, 5)? != 0 {
+                let kind = self.read_nibble(&mut lut.typ[index])?;
+                let (length, next) = self.match_run(lut, state, kind)?;
+                let distance = lut.match_history[0] as usize;
+                repeat_match(&mut self.output[..end], self.dst, distance, length)?;
+                self.dst += length;
+                state = next;
             } else {
-                // Output a literal
-                let model = &mut lut.literal[self.dst & 3];
-                x = self
-                    .read_nibble(&mut model.upper[match_val as usize >> 4])
-                    .at(self)?;
-                x = (x << 4)
-                    + self
-                        .read_nibble(if (match_val as usize >> 4) != x {
-                            &mut model.nomatch[x]
-                        } else {
-                            &mut model.lower[match_val as usize & 0xF]
-                        })
-                        .at(self)?;
-                self.write(x as u8);
-                state = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]
-                    .get(state)
-                    .copied()
-                    .unwrap_or_default();
+                let from = self
+                    .dst
+                    .checked_sub(lut.match_history[0] as usize)
+                    .msg_of(&"LZNA literal history")?;
+                let value = self.literal(lut, self.output[from])?;
+                self.write(value);
+                state = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5][state];
             }
         }
-
-        self.assert_eq(self.dst, dst_end)?;
-
-        self.output[self.dst..][..4].copy_from_slice(&(self.bits_a as i32).to_le_bytes());
-        self.output[self.dst + 4..].copy_from_slice(&(self.bits_b as i32).to_le_bytes());
-
+        self.output[end..end + 4].copy_from_slice(&(self.bits_a as u32).to_le_bytes());
+        self.output[end + 4..].copy_from_slice(&(self.bits_b as u32).to_le_bytes());
         Ok(input_len - self.input.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distances_larger_than_the_history_slot_do_not_wrap() {
+        let mut state = LznaState::new();
+        let mut reader = Lzna::new(&[255; 32], &mut [], 0);
+        reader.bits_a = u64::MAX;
+        reader.bits_b = u64::MAX;
+        assert!(reader.read_far_distance(&mut state).is_err());
+    }
+
+    #[test]
+    fn preprocessing_promotes_the_first_short_distance_or_inserts_four() {
+        for i in 0..=4 {
+            let mut state = LznaState::new();
+            let mut expected = [0xc000, 0xc001, 0xc002, 0xc003];
+            if i < 4 {
+                expected[i] = 37;
+            }
+            state.match_history = expected;
+            state.preprocess_match_history();
+            if i < 4 {
+                expected[..=i].rotate_right(1);
+            } else {
+                expected = [4, 0xc000, 0xc001, 0xc002];
+            }
+            assert_eq!(state.match_history, expected);
+        }
+    }
+
+    #[test]
+    fn all_match_kinds_keep_history_and_length_selection_in_sync() {
+        for previous in [6, 7] {
+            for kind in 0..16 {
+                let mut state = LznaState::new();
+                state.match_history = [10, 11, 12, 13];
+                let mut decoder = Lzna::new(&[0; 64], &mut [], 0);
+                let (length, next) = decoder.match_run(&mut state, previous, kind).unwrap();
+                let mut history = [10, 11, 12, 13];
+                let (wanted, low, high) = match kind {
+                    0 => (1, 9, 11),
+                    1..=3 => {
+                        history = [1, 10, 11, 12];
+                        ([0, 3, 5, 13][kind], 7, 10)
+                    }
+                    _ => {
+                        let index = if kind < 12 { (kind - 4) / 2 } else { kind - 12 };
+                        history[..=index].rotate_right(1);
+                        let length = if kind >= 12 {
+                            2
+                        } else if kind % 2 == 0 {
+                            3
+                        } else {
+                            11
+                        };
+                        (length, 8, 11)
+                    }
+                };
+                assert_eq!(state.match_history, history);
+                assert_eq!(
+                    (length, next),
+                    (wanted, if previous == 6 { low } else { high })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn literal_quanta_resume_after_previous_history() {
+        let mut state = LznaState::new();
+        let mut output = [1; 48];
+        for (offset, end) in [(0, 24), (24, 48)] {
+            let mut decoder = Lzna::new(&[0; 256], &mut output[..end], offset);
+            decoder.decode_quantum(&mut state).unwrap();
+            assert_eq!(&output[offset..end], &[0; 24]);
+        }
     }
 }

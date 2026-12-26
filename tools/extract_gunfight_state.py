@@ -37,20 +37,18 @@ from __future__ import annotations
 
 import bisect
 import math
-import struct
 from collections import Counter, defaultdict
-from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
-from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, selected_guid_names, text_mask
+from player_identity import load_player_bodies, owner_history, pending_bodies
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, iter_selected, optional_scalar, owner_or_group,
+                       owner_reference, remember_component, require_field_keys, selected_guid_names, unique_names)
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -70,8 +68,6 @@ _UNSET = object()
 STATE_MEMBERS = {"CurrentState": "state_net_guid", "TransitionContext": "transition_context_net_guid",
                  "AuthStartWorldTime": "auth_start_world_time"}
 STATE_FIELDS = tuple(STATE_MEMBERS.values())
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", "value_i64", "value_f64"]
 COUNT_KEYS = (
     "ammo rows", "ammo unrecognised members", "ammo rows without a usable value", "ammo integer rows read from raw bits",
     "ammo first writes", "ammo writes after an unreadable one", "ammo writes sharing a packet",
@@ -92,43 +88,17 @@ COUNT_KEYS = (
 )
 
 
-def _finite_float(value):
-    if not math.isfinite(value):
-        raise InputError("non-finite float")
-    return value
+_RAW_LABEL = {"float": "float rows", "int": "integer rows", "enum": "enum rows",
+              "ref": "object references"}
 
 
 def _scalar(row, kind, counts, prefix):
-    """The row's value: typed, else read from its raw bits (counted), else None.
-    `kind` is "float" (32-bit float), "int" (32-bit signed), "enum" (the whole
-    window as an unsigned integer) or "ref" (a packed object reference). A
-    non-finite float is not a usable value and is never returned."""
-    if kind in ("int", "enum", "ref") and row["value_i64"] is not None:
-        return row["value_i64"]
-    try:
-        if kind == "float" and row["value_f64"] is not None:
-            return _finite_float(row["value_f64"])
-        width = row["bit_count"]
-        bits = Bits(row["raw_bits"], width)
-        if kind == "float" and width == 32:
-            value = _finite_float(struct.unpack("<f", bits.take_bytes(32))[0])
-        elif kind == "int" and width == 32:
-            value = bits.i32()
-        elif kind == "enum" and 0 < width <= 8:
-            value = bits.read(width)
-        elif kind == "ref":
-            value = bits.packed()
-            if bits.remaining():
-                raise InputError("object reference did not fill its window")
-        else:
-            raise InputError("unreadable width")
-    except (InputError, TypeError):
+    value, raw = optional_scalar(row, kind)
+    if value is None or kind == "float" and not math.isfinite(value):
         counts[f"{prefix} rows without a usable value"] += 1
         return None
-    counts[{"float": f"{prefix} float rows read from raw bits",
-            "int": f"{prefix} integer rows read from raw bits",
-            "enum": f"{prefix} enum rows read from raw bits",
-            "ref": f"{prefix} object references read from raw bits"}[kind]] += 1
+    if raw:
+        counts[f"{prefix} {_RAW_LABEL[kind]} read from raw bits"] += 1
     return value
 
 
@@ -136,11 +106,7 @@ _GROUPS = pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP])
 
 
 def _mask(batch):
-    # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    is_owner = text_mask(batch, "field_name", pc.equal, "Owner")
-    owner = pc.and_(pc.fill_null(is_owner, False), pc.is_null(batch.column("object_net_guid")))
-    groups = text_mask(batch, "group_path", pc.is_in, _GROUPS)
-    return pc.or_(owner, groups)
+    return owner_or_group(batch, _GROUPS)
 
 
 def _tally(values) -> dict:
@@ -217,15 +183,20 @@ def _add_state(scan: _Scan, ordinal: int, row: dict, counts: Counter) -> None:
                 "state machine writes sharing a packet", STATE_FIELDS)
 
 
-def _scan(export: Path, counts: Counter) -> _Scan:
-    scan, last_packet = _Scan(), -1
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384):
+def _scan(export: Path, counts: Counter, pending) -> _Scan:
+    scan, last_packet, owners = _Scan(), -1, {}
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384,
+                                      require_columns=True, collect=(pending,)):
+        require_field_keys(ordinal, row)
+        remember_component(owners, row)
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
-        if name == "Owner":
-            scan.owner_writes[row["actor_net_guid"]].append((packet, row["value_i64"]))
+        if name == "Owner" and row["object_net_guid"] is None:
+            scan.owner_writes[row["actor_net_guid"]].append((packet, owner_reference(row)))
+        elif not row["object_net_guid"]:
+            raise InputError(f"fields row {ordinal} lacks a component GUID")
         elif group == AMMO_GROUP:
             _add_ammo(scan, ordinal, row, counts)
         elif group == STATE_RPC_GROUP:
@@ -238,6 +209,9 @@ def _scan(export: Path, counts: Counter) -> _Scan:
             _add_zoom(scan, ordinal, row, counts)
         else:
             _add_state(scan, ordinal, row, counts)
+    scan.open_zoom.clear()
+    scan.open_state.clear()
+    scan.ammo_packets.clear()
     for records, fields in ((scan.zoom, _ZOOM_FIELDS), (scan.state, STATE_FIELDS)):
         for record in records:
             for field in fields:
@@ -263,26 +237,6 @@ def _name_records(export: Path, scan: _Scan, counts: Counter) -> dict:
                             ("transition_context_net_guid", "transition_context")):
             record[label] = names.get(record.get(guid)) if record.get(guid) else None
     return actors
-
-
-def _holder(histories: dict, bodies: dict, actor: int, packet: int, counts: Counter) -> tuple:
-    """`(owner GUID, subject)` of an equippable as written at or before `packet`;
-    either is None when unknown, and why is counted."""
-    packets, owners = histories.get(actor, ((), ()))
-    at = bisect.bisect_right(packets, packet) - 1
-    if at < 0:
-        counts["records without an owner write"] += 1
-        return None, None
-    owner = owners[at]
-    if owner is None:
-        counts["records whose owner is null"] += 1
-        return None, None
-    if owner == 0:
-        counts["records whose owner is zero"] += 1
-        return None, None
-    subject = bodies.get(owner)
-    counts["records whose owner is not a player body"] += subject is None
-    return owner, subject
 
 
 def _place(record: dict, actors: dict, holder, rounds: tuple, counts: Counter) -> None:
@@ -318,16 +272,13 @@ def _summary(players: int, ammo: list, zoom: list, state: list) -> dict:
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    bodies = load_player_bodies(export, manifest).subjects
-    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
+    pending = pending_bodies()
     rounds = read_round_starts(export)
-    scan = _scan(export, counts)
+    scan = _scan(export, counts, pending)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     actors = _name_records(export, scan, counts)
-    histories = {}
-    for actor, writes in scan.owner_writes.items():
-        ordered = sorted(writes, key=lambda x: x[0])
-        histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
-    holder = partial(_holder, histories, bodies)
+    holder = owner_history(scan.owner_writes, bodies)
     records = scan.ammo, scan.zoom, scan.state
     for items in records:
         items.sort(key=_order)
@@ -359,22 +310,16 @@ def _add_member(open_records, out, member, value, row, ordinal, counts, shared_c
 
 
 def _equippable_classes(export, guids, reset_guids, counts) -> dict:
-    seen = defaultdict(set)
-    for guid, path in selected_guid_names(export, guids | reset_guids, actors=True):
-        if path is not None:
-            seen[guid].add(path)
-    counts["equippable actors without an actors row"] = len((guids | reset_guids) - set(seen))
-    counts["equippable actors with more than one class path"] = sum(len(p) > 1 for p in seen.values())
-    return {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
+    wanted = guids | reset_guids
+    names, conflicts = unique_names(selected_guid_names(export, wanted, actors=True))
+    counts["equippable actors without an actors row"] = sum(
+        names.get(guid) is None and guid not in conflicts for guid in wanted)
+    counts["equippable actors with more than one class path"] = len(conflicts)
+    return names
 
 
 def _guid_names(export, guids) -> dict:
-    if not guids:
-        return {}
-    names = {}
-    for guid, path in selected_guid_names(export, guids):
-        names.setdefault(guid, path)
-    return names
+    return unique_names(selected_guid_names(export, guids))[0] if guids else {}
 
 
 def _blank_player() -> dict:
@@ -420,7 +365,7 @@ def _players(subjects, records, resets, holder, counts) -> list:
             continue
         for key in ("zoom_transition_states", "zoom_cooldown_options", "zoom_target_zoom_levels",
                     "states", "equippables"):
-            entry[key] = _tally(entry[key].elements())
+            entry[key] = _tally(entry[key])
         rows.append({"subject": subject, **entry})
     rows.sort(key=lambda r: (r["subject"] is None, r["subject"] or ""))
     return rows
@@ -430,16 +375,14 @@ def summarize(document: dict, out: Path):
     s = document["summary"]
     yield (f"{s['ammo_writes']} ammo write(s), {s['zoom_records']} zoom record(s), "
            f"{s['state_records']} state transition(s) for {s['players']} player(s)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  ammo writes by resource: {s['ammo_resources']}"
     yield f"  zoom TransitionState (raw): {s['zoom_transition_states']}"
     yield f"  zoom CooldownOption (raw): {s['zoom_cooldown_options']}"
     for name, rows, columns in (("ammo", document["ammo"], ("subject", "resource", "delta")),
                                 ("zoom", document["zoom"], ("subject", "target_fov", "transition_state")),
                                 ("state", document["state_transitions"], ("subject", "state"))):
-        yield f"  non-null {name}: " + ", ".join(
-            f"{c} {sum(r[c] is not None for r in rows)}/{len(rows)}" for c in columns)
+        yield non_null_line(rows, columns, name)
     yield f"wrote {out}"
 
 

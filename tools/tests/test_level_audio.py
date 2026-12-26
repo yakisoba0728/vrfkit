@@ -117,6 +117,18 @@ def example(root, *, times=(939,), path="Bonsai_Audio", channel=26, opened=939, 
 
 
 class EvidenceTests(TempDirTestCase):
+    def test_nontext_group_cannot_discard_an_audio_round_start(self):
+        for labels in ([b"roundStarted"], []):
+            root = self.tmp()
+            example(root)
+            src = root / "export"
+            table = pa.table({"group": pa.array(labels, pa.binary()), "time1": [939] * len(labels)})
+            pq.write_table(table, src / "events.parquet")
+            with self.subTest(labels=labels):
+                with self.assertRaisesRegex(ValueError, "group"):
+                    extractor.extract(src, root / "invalid")
+                self.assertFalse((root / "invalid").exists())
+
     def test_only_round_started_and_its_actual_row(self):
         for tick in (939, 940):
             receipt, record = example(self.tmp(), times=(500, tick))

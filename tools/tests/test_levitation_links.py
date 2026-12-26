@@ -2,8 +2,10 @@
 import struct
 
 from support import TempDirTestCase, run_cli
+from levitation_tracks import Scene
+from replication_schema import Declarations
 from wire_bits import WireError
-from wire_fixtures import field_row, malformed_windows, packed
+from wire_fixtures import field_row, malformed_windows, packed, rpc_key_aliases
 import levitation_force as force
 import test_gameplay_effects as gas
 import test_levitation as base
@@ -58,6 +60,52 @@ def forces():
 
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
+
+    def test_force_coordinates_include_the_cache_and_exact_key_types(self):
+        actors, rows = forces()
+        fields = [row for row in rows if row["field_name"].startswith(APPLY)]
+        args = (APPLY, Declarations(DECLARED), {36: ("ForceModuleManager", 20)}, Scene(actors, []))
+        self.assertEqual(force._decode(list(enumerate(fields)), *args)["HandleNumber"], 41)
+        for key, changed in rpc_key_aliases(fields):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                force._decode(list(enumerate(changed)), *args)
+        fields[-1]["group_path"] = "different"
+        with self.assertRaises(WireError):
+            force._decode(list(enumerate(fields)), *args)
+
+    def test_force_center_needs_three_finite_coordinates(self):
+        actors, rows = forces()
+        scene = Scene(actors, [])
+        scene.rows[None, 300, "PlayerLevitatePositions"].append({"packet_id": 63})
+        fields = [row for row in rows if row["field_name"].startswith(APPLY)]
+        fields[3]["raw_bits"] = struct.pack("<ddd", 1., -200., 480.)
+        guids = {guid: (path, outer) for guid, path, outer in REGISTRY}
+
+        def apply(center):
+            zone = {"zone_net_guid": 300, "open": {"packet_id": 61, "position": center}}
+            return force._apply([list(enumerate(fields))], zone, Declarations(DECLARED), guids, scene)
+
+        self.assertEqual(apply([1, -200, 480])["SourceLocation"], (1., -200., 480.))
+        for center in ([], [1, -200], [1, -200, 480, 0], [True, -200, 480], ["1", -200, 480], None):
+            with self.subTest(center=center), self.assertRaisesRegex(WireError, "force_center"):
+                apply(center)
+
+    def test_force_remove_cannot_precede_its_apply_packet(self):
+        actors, rows = forces()
+        for row in rows:
+            if row["field_name"].startswith(REMOVE):
+                row["packet_id"] = 61
+        code, rec, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+        self.assertEqual((code, rec["counts"]["force_removals"]), (1, 0))
+        self.assertEqual(rec["rejection_reasons"], {"force_remove_order": 2})
+        self.assertIsNone(out["zones"][0]["players"][0]["force"]["removed_at_ms"])
+
+    def test_force_death_without_a_clock_is_not_a_nearby_observation(self):
+        code, rec, out = self.read(*forces(), declarations=DECLARED, bindings=REGISTRY,
+                                   deaths=((None, 20), (1799, 20)))
+        self.assertEqual((code, rec["counts"]["force_deaths_within_50"]), (0, 1))
+        observation = out["zones"][0]["players"][0]["force"]
+        self.assertEqual((observation["death_row_ordinals"], observation["death_offsets_ms"]), ([2], [-11]))
 
     def test_death_link_rejects_a_fractional_clock(self):
         root = self.tmp()
@@ -277,6 +325,26 @@ class TransferTests(TempDirTestCase):
         for key, name in (("slot", "ItemSlots"), ("contents", "Contents"), ("owner", "Owner")):
             self.assertEqual(rows[transfer[key + "_row_ordinal"]]["field_name"], name)
         self.assertEqual(len(out["windows"]), len(rows))
+
+    def test_overlay_conflicts_in_slot_owner_or_contents_block_a_transfer(self):
+        for name in ("ItemSlots", "Contents", "Owner"):
+            actors, rows = transfers()
+            row = next(r for r in reversed(rows) if r["field_name"] == name)
+            row["value_bool"] = False
+            with self.subTest(field=name):
+                code, receipt, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                self.assertEqual(code, 1)
+                self.assertEqual(receipt["counts"]["inventory_transfers"], 0)
+                self.assertIsNone(out["pickups"][0]["inventory_transfer"])
+
+    def test_physically_earlier_slot_with_a_future_clock_is_not_a_prior_binding(self):
+        for key, value in (("time_ms", 5001), ("packet_id", 79)):
+            actors, rows = transfers()
+            next(r for r in rows if r["field_name"] == "ItemSlots")[key] = value
+            with self.subTest(key=key):
+                _, receipt, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                self.assertEqual(receipt["counts"]["inventory_transfers"], 0)
+                self.assertIsNone(out["pickups"][0]["inventory_transfer"])
 
     def test_missing_ambiguous_or_stale_slots_remain_unresolved(self):
         for mode in ("missing", "changed", "wrong_inventory", "wrong_character", "earlier", "late", "duplicate"):

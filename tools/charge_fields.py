@@ -11,7 +11,7 @@ import continuous_values as payload
 from effect_links import actor_ref
 from inventory_slots import BUILDS
 from reload_evidence import MACHINE, STATE_MACHINE
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, empty_payload, same_coordinates
 
 CHARACTER = "/Game/Characters/Breach/Breach_PC.Breach_PC_C"
 ROOT = "/Game/Characters/Breach/S0/Ability_E/"
@@ -37,6 +37,11 @@ SCALARS = {
     (COOL, "StartTimeStamp"): (3, 1629969259), (COOL, "CooldownActive"): (4, 1670815227),
 }
 ACTOR = {STATS: CHARACTER, CHARACTER: CHARACTER, ZONE: ZONE, CACHE: ZONE, MACHINE: ITEM, COOL: ITEM, CHARGE: ITEM}
+PROJECTIONS = {
+    **dict.fromkeys(("Owner", "Instigator", "AuthResourceAmount"), "value_i64"),
+    **dict.fromkeys((TIME, "AuthStartWorldTime", "StartTimeStamp", ARG), "value_f64"),
+    LOCATION: "value_str", "CooldownActive": "value_bool",
+}
 COMPONENT = {STATS: "Comp_AbilityStatisticsReplicator", MACHINE: STATE_MACHINE,
              CHARGE: "EquipmentCharge", COOL: "Comp_Ability_CooldownComponent"}
 
@@ -71,7 +76,7 @@ class Decoder:
         if row["compatible_checksum"] is not None or name != target[1]:
             raise WireError("charge_marker")
         if name == DETONATE:
-            if row["bit_count"] != 0 or row["raw_bits"] is not None:
+            if not empty_payload(row):
                 raise WireError("charge_empty")
         elif payload.small(row, 9, "value_i64"):
             raise WireError("charge_omission")
@@ -92,15 +97,19 @@ class Decoder:
     def decode(self, row):
         group, key = row["group_path"], row["field_name"]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        active = self.actors.at(actor, row)
-        if (self.build not in BUILDS or not active or actor & 1 or active["class_path"] != ACTOR.get(group)
-                or active["channel_index"] != row["channel_index"]):
+        active = self.actors.on_channel(row)
+        if (self.build not in BUILDS or not same_coordinates(row, row)
+                or not active or actor & 1 or active["class_path"] != ACTOR.get(group)):
             raise WireError("charge_actor")
         if group in COMPONENT:
             if not obj or obj & 1 or self.registry.get(obj) != (COMPONENT[group], actor):
                 raise WireError("charge_component")
         elif obj is not None:
             raise WireError("charge_object")
+        column = PROJECTIONS.get(key)
+        if group == STATS:
+            column = "value_i64" if row["handle"] == 4 else "value_str"
+        check_typed_column(row, column, "charge_projection")
         if group == CACHE:
             return self._rpc(row)
         if group == STATS:

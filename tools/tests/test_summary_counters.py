@@ -155,6 +155,12 @@ class SpecTests(unittest.TestCase):
                 self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
         self.assertEqual(sc.read(f"\tChunks:\t{2**64-1}\r\n", ["chunks"]), {"chunks": 2**64-1})
 
+    def test_an_exact_label_with_a_malformed_duplicate_is_ambiguous_in_either_order(self):
+        for broken in ("Chunks: -1", "Chunks: 1.5", "Chunks: unknown", "Chunks: " + "9" * 30):
+            for text in ("Chunks: 2\n" + broken, broken + "\nChunks: 2"):
+                with self.subTest(text=text):
+                    self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
+
     def test_diagnostic_tail_counts_only_nonblank_lines(self):
         self.assertEqual(sc.tail("one\n\t\ntwo\r\nthree\n\n \n", 2), "two | three")
 
@@ -179,6 +185,21 @@ class SpecTests(unittest.TestCase):
                     self.assertEqual(key.startswith("cp_"), checkpoint, key)
                     self.assertEqual(RUST_NAMES.get(key, key.removeprefix("cp_")),
                                      rust_name(arg), f"{key} reads {arg}")
+
+    def test_diagnostics_outside_the_counter_table_still_appear_in_rust(self):
+        # Cover the reverse direction too. Named auxiliary lines can carry loss
+        # diagnostics even when the machine-readable guard uses the manifest.
+        # Count only the simple placeholders that printed_lines expands.
+        extras = {"Elapsed": 0, "ReplayData frames": 1, "Partial causes": 9, "Diagnostics": 2,
+                  "ReplayData unread": 1, "Event unread": 1, "Struct blob err": 1, "Movement err": 1,
+                  "Event layout msg": 1, "MultiContents items": 1, "Checkpoint causes": 9,
+                  "Checkpoint raw": 1, "Checkpoint diag": 2, "Dropped": 2, "Checkpoint blob error": 1,
+                  "Checkpoint movement": 1, "Checkpoint movement error": 1, "Checkpoint MultiContents": 1,
+                  "manifest.json": 1, "DROPPED TABLE": 1, "Typed": 1, "Handle conflicts": 1}
+        known = {line.fmt for line in sc.SPEC}
+        actual = [(fmt.partition(":")[0], len(args)) for fmt, args, _ in printed_lines()
+                  if fmt not in known and re.match(r"[A-Za-z][^:]+: ", fmt)]
+        self.assertCountEqual(actual, extras.items())
 
     def test_each_pattern_matches_exactly_one_printed_line(self):
         """A pattern matching two lines reads whichever comes first."""
@@ -242,6 +263,14 @@ class MovementContractTests(unittest.TestCase):
                     else:
                         counters[key] = value
                     self.assertIn(key, " ".join(sc.movement_contract_errors(counters)))
+
+    def test_each_native_component_order_relation_has_its_own_diagnostic(self):
+        for changes in ({"empty": 3}, {"envelopes": 1}, {"envelopes": 5}):
+            counters = self.counters()
+            with self.subTest(changes=changes):
+                counters.update({"movement_component_" + k: v for k, v in changes.items()})
+                self.assertIn("expected empty <= complete <= validated envelopes <= attempted",
+                              " ".join(sc.movement_contract_errors(counters)))
 
     def test_bookkeeping_cannot_claim_unobserved_headers_or_discarded_bits(self):
         for key, value in (("streams", 5), ("complete", 4), ("empty", 3),

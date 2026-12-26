@@ -5,7 +5,7 @@ rejection. Checkpoints never extend the main stream's history.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 
 import pyarrow as pa
@@ -14,16 +14,15 @@ import pyarrow.compute as pc
 from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
-from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
+from domain_report import Report, source_files
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
-from extract_section_observations import CP_FIELDS, FIELDS
-from movement_evidence import Actors, checkpoint_registries
+from movement_evidence import Actors, snapshot_evidence
 from recovered_rpcs import Schema
-from replication_schema import read_declarations
 import rpc_signatures as sig
-from wire_bits import WireError, iter_selected, load_net_guids, text_mask
+from wire_bits import (CP_FIELDS, FIELDS, FIELD_LABELS, WireError, iter_selected, load_net_guids,
+                       same_coordinates, text_mask)
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")
 COUNTS = (
@@ -65,20 +64,14 @@ def _mask(batch, checkpoint):
 
 
 def _source(export, checkpoint):
-    def mask(batch):
-        return _mask(batch, checkpoint)
-
     table = "checkpoint_fields" if checkpoint else "fields"
-    return iter_selected(export / (table + ".parquet"), CP_FIELDS if checkpoint else FIELDS, mask,
-                         probe_columns=["group_path", "field_name", "handle"])
+    return iter_selected(export / (table + ".parquet"), CP_FIELDS if checkpoint else FIELDS,
+                         lambda batch: _mask(batch, checkpoint), probe_columns=[*FIELD_LABELS, "handle"],
+                         require_columns=True, text_columns=FIELD_LABELS)
 
 
 def _readers(export, manifest, snapshots):
-    declared = read_declarations(export, manifest, wire.PATHS | sections.PATHS)
-    scope_ids = {row["checkpoint_index"] for _, row in snapshots}
-    if None in scope_ids:
-        raise ValueError("missing checkpoint index")
-    guids, actors = checkpoint_registries(export, scope_ids)
+    declared, guids, actors = snapshot_evidence(export, manifest, wire.PATHS | sections.PATHS, snapshots)
     guids[None] = load_net_guids(export, "path", "outer_net_guid")
     actors[None] = Actors.read(export)
     main_slots = defaultdict(set)
@@ -96,13 +89,13 @@ def _readers(export, manifest, snapshots):
 
 
 def _prevent_death(reader, row):
-    if row["group_path"] != wire.NATIVE:
+    if row["group_path"] != wire.NATIVE or not same_coordinates(row, row):
         return False
     actor = row["actor_net_guid"]
     if reader.registry.get(row["object_net_guid"]) != (sig.PREVENT, actor):
         return False
-    opened = reader.actors.at(actor, row)
-    return (opened and opened["class_path"] == PHOENIX and opened["channel_index"] == row["channel_index"])
+    opened = reader.actors.on_channel(row)
+    return opened and opened["class_path"] == PHOENIX
 
 
 def _record(file, rows, event, status):
@@ -193,36 +186,32 @@ def _report(history, files, counts):
 
 def write(export, stage):
     manifest = load_manifest(export)
-    counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history = History()
     snapshots = list(_source(export, True))
     readers = _readers(export, manifest, snapshots)
     damage = []
 
     def items():
-        for i, row in _source(export, False):
-            if row["group_path"] == sections.CNC:
-                damage.append((i, row))
-            else:
-                yield i, row
+        with closing(_source(export, False)) as rows:
+            for i, row in rows:
+                if row["group_path"] == sections.CNC:
+                    damage.append((i, row))
+                else:
+                    yield i, row
 
     with ndjson_files(stage, OUTPUTS) as files:
+        report = Report(files, COUNTS)
+        counts, reasons = report.counts, report.reasons
         with closing(items()) as source:
             _observations(source, readers, history, files["observations"], counts, reasons)
         _observations(snapshots, readers, history, files["observations"], counts, reasons)
         _damage(damage, readers[None], history, files["damage"], counts, reasons)
         _report(history, files, counts)
-    return {"schema_version": 1, "replay_build": manifest["replay_build"], "counts": counts,
-            "rejection_reasons": reasons,
-            **report_hashes(stage, source_files(__file__))}
+    return report.receipt(stage, source_files(__file__), manifest["replay_build"],
+                          rejection_keys=("rejected", "rejected_damage"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".armor-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "armor", argv, error_detail=True)
+extract, main = report_tool(__doc__, "armor", INPUTS, write, prefix=".armor-", error_detail=True)
 
 
 if __name__ == "__main__":

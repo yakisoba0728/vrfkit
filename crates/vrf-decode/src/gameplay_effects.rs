@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
-use crate::wire::{read_minimal_packed, short_field_width};
+use crate::wire::field_width;
 
 #[cfg(test)]
 mod tests;
@@ -119,15 +119,24 @@ pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, E
     if payload.len() != (bit_count as usize).div_ceil(8) {
         return Err(Error::Window);
     }
-    let mut r = BitReader::with_bit_len(payload, bit_count.into())?;
+    decode_reader(BitReader::with_bit_len(payload, bit_count.into())?, window)
+}
+
+/// Return the complete body of one measured ClassNetCache window after
+/// checking the 37-slot handle and the exact, minimally encoded bit count.
+/// A retained child can be compared against these bits before decoding.
+pub fn class_net_cache_body(mut r: BitReader<'_>) -> Result<BitReader<'_>, Error> {
+    if r.read_serialized_int(CNC_SLOTS)? != 1 || u64::from(packed(&mut r)?) != r.bits_remaining() {
+        return Err(Error::Window);
+    }
+    Ok(r)
+}
+
+/// Decode exactly the remaining bits, including an optional ClassNetCache
+/// prefix selected from the source. The window may start inside a byte.
+pub fn decode_reader(mut r: BitReader<'_>, window: Window) -> Result<Delta, Error> {
     if window == Window::ClassNetCache {
-        if r.read_serialized_int(CNC_SLOTS)? != 1 {
-            return Err(Error::Window);
-        }
-        let count = packed(&mut r)?;
-        if u64::from(count) != r.bits_remaining() {
-            return Err(Error::Window);
-        }
+        r = class_net_cache_body(r)?;
     }
     let header = read_header(&mut r, ChecksumMode::Absent).ok_or(Error::Header)?;
     if header.num_changed > MAX_COUNT || header.num_deletes > MAX_COUNT {
@@ -182,7 +191,7 @@ fn end(r: &BitReader<'_>) -> Result<(), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    read_minimal_packed(r)?.ok_or(Error::Packed)
+    r.read_minimal_int_packed()?.ok_or(Error::Packed)
 }
 
 fn expect(r: &mut BitReader<'_>, expected: u32) -> Result<(), Error> {
@@ -198,12 +207,10 @@ fn field<T>(
     handle: u32,
     read: impl FnOnce(&mut BitReader<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let width = if let Some(width) = short_field_width(r, handle) {
-        width
-    } else {
-        expect(r, handle + 1)?;
-        packed(r)?
-    };
+    let width = field_width(r, handle, Error::Packed, |actual| Error::Layout {
+        expected: handle + 1,
+        actual,
+    })?;
     let mut value = r.sub_reader(width.into())?;
     let result = read(&mut value)?;
     end(&value)?;

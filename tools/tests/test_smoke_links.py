@@ -141,6 +141,18 @@ class SmokeLinks(unittest.TestCase):
         again = model(rows + [machine(44, 300, "Reactivate_ReactivateTimeState"), clock(45, 300)])
         self.assertEqual(again.reactivations[20][0]["physical_row_ordinal"], 44)
 
+    def test_spend_and_charge_must_be_between_the_same_physical_and_packet_boundaries(self):
+        for charge_row in (charge(7, 49), charge(7, 80) | {"packet_id": 9}, charge(5, 50)):
+            with self.subTest(charge=charge_row):
+                self.assertIsNone(released(resources=[charge_row])["charge_row_ordinal"])
+        for earlier in (spend(31, 199), spend(31, 201) | {"packet_id": 39}):
+            result = released(resources=[earlier, spend(39, 210)])
+            with self.subTest(earlier=earlier):
+                self.assertIsNone(result["spend_row_ordinal"])
+                self.assertIsNone(result["spend_lag_ms"])
+        matched = released(resources=[charge(7, 50), spend(31, 200)])
+        self.assertEqual((matched["charge_row_ordinal"], matched["spend_row_ordinal"]), (7, 31))
+
     def test_order_barriers(self):
         a, b = row(1, 20, 10), row(2, 25, 10)
         for change in (dict(time_ms=18), dict(packet_id=3), dict(physical_row_ordinal=1)):

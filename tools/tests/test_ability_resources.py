@@ -5,7 +5,7 @@ import math
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import ability_resources as res
 from check_checksum_types import compatible_checksum
 from movement_evidence import Actors

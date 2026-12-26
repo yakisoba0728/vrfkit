@@ -18,7 +18,7 @@ class BuildVerificationDocsTests(unittest.TestCase):
                                       "checkpoint_evidence": "observed",
                                       "counts": {"checkpoint_content_blocks": 5,
                                                  "checkpoint_overlay_decoded_ok": 8},
-                                      "input_sha256": ["a", "b", "c"]}}}
+                                      "input_sha256": [c * 64 for c in "abc"]}}}
     README = "| **11.06** | `release-11.06` | 2/3 | Validation + checkpoints + typed/raw |"
     USAGE = "| Payload transform (1 builds) | `vrf-transform` | none |"
 
@@ -31,6 +31,51 @@ class BuildVerificationDocsTests(unittest.TestCase):
 
     def test_accurate_mixed_result_is_allowed(self):
         self.assertEqual(self.check(), [])
+
+    def test_branch_cell_and_nonempty_measurements_are_independent_requirements(self):
+        readme = self.README.replace("release-11.06", "release-11.07")
+        self.assertEqual(self.check(readme=readme), ["README: 11.06 branch label differs"])
+        report = deepcopy(self.REPORT)
+        row = next(iter(report["builds"].values()))
+        row.update(replays=0, passed=0, failed=0, input_sha256=[])
+        self.assertEqual(self.check(readme=self.README.replace("2/3", "0/0"), report=report),
+                         ["build audit 11.06: invalid replay accounting"])
+
+    def test_partial_registry_reads_cannot_hide_builds_or_conflicting_versions(self):
+        commented = self.REGISTRY.replace("}", "    // V1107 V11_07 \"11.07\" ignored;\n}")
+        with self.subTest("commented"):
+            self.assertEqual(self.check(registry=commented), [])
+        for registry in (self.REGISTRY * 2, self.REGISTRY.replace("V1106 ", "V1107 "),
+                         self.REGISTRY.replace("}", '    VNew VNew "11.07" marker;\n}'),
+                         self.REGISTRY.replace("V11_06", "VChina11_06")):
+            with self.subTest(registry=registry):
+                self.assertTrue(self.check(registry=registry))
+
+    def test_a_duplicate_or_abbreviated_branch_cannot_hide_a_bad_build(self):
+        report = deepcopy(self.REPORT)
+        row = next(iter(report["builds"].values()))
+        for builds in ({"11.06": row}, {"11.06": None, **report["builds"]}, {None: row}):
+            with self.subTest(keys=list(builds)):
+                self.assertTrue(self.check(report={**report, "builds": builds}))
+
+    def test_invalid_hashes_or_one_input_claimed_by_two_builds_are_reported(self):
+        report = deepcopy(self.REPORT)
+        key, row = next(iter(report["builds"].items()))
+        for bad in ("", "arbitrary identifier", "z" * 64, "9" * 63, []):
+            with self.subTest(bad=bad):
+                row["input_sha256"][0] = bad
+                self.assertTrue(self.check(report=report))
+        second = self.REGISTRY.splitlines()[1].replace("06", "07")
+        registry = self.REGISTRY.replace("}", second + "\n}")
+        report = deepcopy(self.REPORT)
+        report["builds"][key.replace("06", "07")] = report["builds"][key]
+        usage = self.USAGE.replace("1 builds", "2 builds")
+        readme = self.README + "\n" + self.README.replace("06", "07")
+        self.assertIn("input hashes", " ".join(self.check(readme, usage, report, registry)))
+
+    def test_very_long_transform_count_is_a_doc_problem(self):
+        usage = self.USAGE.replace("1 builds", "1" * 5000 + " builds")
+        self.assertIn("transform layer", " ".join(self.check(usage=usage)))
 
     def test_failed_replay_cannot_be_relabelled_clean(self):
         self.assertTrue(self.check(readme=self.README.replace("2/3", "3/3")))
@@ -66,7 +111,7 @@ class BuildVerificationDocsTests(unittest.TestCase):
         self.assertTrue(self.check(report=report))
 
         report = deepcopy(self.REPORT)
-        report["builds"]["++Ares-Core+release-11.06"]["input_sha256"] = ["a", "a", "c"]
+        report["builds"]["++Ares-Core+release-11.06"]["input_sha256"] = [c * 64 for c in "aac"]
         self.assertTrue(self.check(report=report))
 
     def test_checkpoint_claim_requires_real_work_and_no_build_errors(self):
@@ -142,6 +187,21 @@ class TransformEvidenceTests(unittest.TestCase):
         self.assertEqual({source: len(builds) for source, builds in data.items()},
                          {"native": 18, "golden": 8, "recovered": 3})
 
+    def test_an_empty_vector_file_or_unparsed_count_cannot_prove_a_build(self):
+        name = "recovered_1310_vectors.rs"
+        self.assertIn(name, self.VECTORS)
+        empty = {**self.VECTORS, name: ""}
+        missing = {k: v for k, v in self.VECTORS.items() if k != name}
+        for count, vectors in (("zero", empty), ("0", empty), ("several", missing)):
+            with self.subTest(count=count):
+                self.assertTrue(self.check(self.mutated("13.10 has eleven", f"13.10 has {count}"), vectors=vectors))
+
+    def test_number_words_are_not_free_sums_and_bad_digits_do_not_raise(self):
+        for invalid in ("one-two", "twenty-zero", "one-ten", "seven-", "twenty-", "9" * 5000, "\u00b2"):
+            with self.subTest(value=invalid[:20]):
+                self.assertIsNone(guard.number(invalid))
+        self.assertEqual(guard.number("twenty-nine"), 29)
+
     def test_each_miscounted_or_misranged_claim_fails(self):
         for old, new in (
                 ("cover all 29 registered", "cover all 28 registered"),
@@ -158,6 +218,13 @@ class TransformEvidenceTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertEqual(self.check(doc=self.mutated(old, old)), [])
                 self.assertTrue(self.check(doc=self.mutated(old, new)))
+
+    def test_extra_reversed_or_empty_ranges_must_not_disappear(self):
+        for extra in ("the zero builds 13.09--13.08 have 1 golden cases each.",
+                      "the zero builds 13.09--13.08 have zero golden cases each."):
+            with self.subTest(extra=extra):
+                doc = self.DOC.replace("## Arithmetic evidence", "## Arithmetic evidence\n\n" + extra)
+                self.assertTrue(self.check(doc=doc))
 
     def test_a_build_moved_between_groups_fails(self):
         """Counts and coverage intact, but 13.06 has no native vectors and

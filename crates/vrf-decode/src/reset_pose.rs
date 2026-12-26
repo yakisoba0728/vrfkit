@@ -6,7 +6,7 @@
 //! declarations and the reciprocal actors. A failed window rejects the whole
 //! reset instead of substituting a plausible pose.
 
-use crate::wire::read_minimal_packed;
+use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -41,51 +41,12 @@ pub enum Error {
     Value,
 }
 
-fn measured_build(build: &str) -> bool {
-    matches!(
-        build,
-        "++Ares-Core+release-11.06"
-            | "++Ares-Core+release-11.07"
-            | "++Ares-Core+release-11.08"
-            | "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03"
-            | "++Ares-Core+release-12.04"
-            | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.06"
-            | "++Ares-Core+release-12.07"
-            | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-12.09"
-            | "++Ares-Core+release-12.10"
-            | "++Ares-Core+release-12.11"
-            | "++Ares-Core+release-13.00"
-            | "++Ares-Core+release-13.01"
-            | "++Ares-Core+release-13.02"
-            | "++Ares-Core+release-13.04"
-            | "++Ares-Core+release-13.05"
-            | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.08"
-            | "++Ares-Core+release-13.09"
-            | "++Ares-Core+release-13.10"
-            | "++Ares-Core+release-13.11"
-            | "++Ares-Core+release-china-13.11"
-    )
-}
-
 fn character(window: (&[u8], u32)) -> Result<u32, Error> {
     let (raw, bits) = window;
     if !matches!(bits, 8 | 16 | 24) || raw.len() != (bits / 8) as usize {
         return Err(Error::Window);
     }
-    let mut r = BitReader::with_bit_len(raw, u64::from(bits))?;
-    let guid = read_minimal_packed(&mut r)?.ok_or(Error::Window)?;
-    if !r.at_end() {
-        return Err(Error::Window);
-    }
+    let guid = wire::exact_packed(BitReader::new(raw), Error::Window)?;
     if guid == 0 || guid & 1 != 0 {
         return Err(Error::Value);
     }
@@ -125,7 +86,7 @@ fn yaw_degrees(z: f64) -> f64 {
 /// `ShooterCharacter`, `249`, `Translation` and `Scale3D`, in that order.
 /// Verify the function, parameter declarations and reciprocal actors first.
 pub fn decode(build: &str, windows: [(&[u8], u32); 4]) -> Result<ResetPose, Error> {
-    if !measured_build(build) {
+    if wire::measured_version(build).is_none() {
         return Err(Error::Scope);
     }
     let character_net_guid = character(windows[0])?;

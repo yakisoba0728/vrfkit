@@ -26,25 +26,24 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
+from export_scan import SAMPLED_THROUGH_12_09
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
-from wire_bits import iter_selected, load_net_guids, text_mask
+from wire_bits import (GROUP_COORDINATES, VALUE_COLUMNS, indexed_member, iter_selected, load_net_guids,
+                       optional_scalar, require_selected_keys, require_text_columns, text_mask)
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
 # These declared branches carry raw parents, but the measured Rust route
 # does not expand them. Other builds must still pass the actual row checks.
-PARENT_ONLY_BUILDS = frozenset(f"++Ares-Core+release-{v}" for v in (
-    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09"))
+PARENT_ONLY_BUILDS = SAMPLED_THROUGH_12_09
 EFFECT_GROUP = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",
     "MulticastStopContinuousEffect": "continuous_stop",
 }
-CONTEXT = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path"]
-COLUMNS = [*CONTEXT, "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
+CONTEXT = list(GROUP_COORDINATES)
+COLUMNS = [*CONTEXT, "field_name", *VALUE_COLUMNS]
 EVIDENCE_COLUMNS = ["handle", "compatible_checksum", "bit_count", "raw_bits"]
 #: Totals printed with their zeros, in published order.
 COUNTERS = ("blind_update", "continuous_start", "continuous_stop",
@@ -105,7 +104,7 @@ class _Observations:
         # packet; a parent ActiveBlinds row ends its already-emitted leaves.
         context = values[:len(CONTEXT)]
         group, name = context[-1], values[len(CONTEXT)] or ""
-        blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
+        blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[")
         # Orphan rows remain observations for their original target. Never
         # borrow them to satisfy a parent in another packet or on another actor.
         if self._children and (_CONTEXT_OF(self._children[0]) != context
@@ -123,8 +122,8 @@ class _Observations:
                     self._children.clear()
                 return
             self._children.append(row)
-            prefix, member = name.split("].", 1)
-            kind, source = "blind_update", prefix + "]"
+            index, member = indexed_member(name, BLIND_PARENT)
+            kind, source = "blind_update", f"{BLIND_PARENT}[{index}]"
         else:
             kind, source, member = _effect_name(name)
             if kind is None:
@@ -143,6 +142,11 @@ class _Observations:
         typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
         if len(typed) > 1:
             raise ValueError(f"multiple typed values for {values[len(CONTEXT)]}")
+        if member == "EffectContainer":
+            row = dict(zip(self._columns, values, strict=True))
+            row.setdefault("raw_bits", None)
+            row.setdefault("bit_count", None)
+            optional_scalar(row, "ref")
         self._pending["values"][member] = typed[0] if typed else None
         if not typed:
             self._pending["untyped_members"].append(member)
@@ -195,6 +199,7 @@ def build(export_dir: Path, *, array=list) -> dict:
     path = export_dir / "fields.parquet"
     # Older exports may have only the typed columns.
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_text_columns(source.schema_arrow, "field_name", "group_path")
         available = source.schema_arrow.names
     columns = COLUMNS + EVIDENCE_COLUMNS if set(EVIDENCE_COLUMNS) <= set(available) else COLUMNS
     # The continuous-effect rows only need a dict per invocation. Blinds
@@ -202,7 +207,9 @@ def build(export_dir: Path, *, array=list) -> dict:
     groups = pa.array([BLIND_GROUP, EFFECT_GROUP])
 
     def selected(batch):
-        return text_mask(batch, "group_path", pc.is_in, groups)
+        mask = text_mask(batch, "group_path", pc.is_in, groups)
+        require_selected_keys(batch, mask, CONTEXT[:4], ("object_net_guid",))
+        return mask
 
     found = _Observations(array(), columns, bodies, paths,
                           parent_only=manifest.get("replay_build") in PARENT_ONLY_BUILDS)
@@ -230,9 +237,7 @@ def main(argv: list[str] | None = None) -> int:
                   "Re-export before interpreting blind counts.", file=sys.stderr)
         return [json.dumps(totals, sort_keys=True)]
 
-    return run_json_cli(__doc__, build, summary,
-                        argv, sources=[Path(__file__)], spool_arrays=True,
-                        indent=2, allow_nan=False)
+    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], spool_arrays=True, indent=2)
 
 
 if __name__ == "__main__":

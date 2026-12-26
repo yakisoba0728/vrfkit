@@ -21,6 +21,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`gameplay::read_path`] assembles main-stream players, rounds, spike
+//! observations and deaths. [`CheckpointReader`] can index and read a single
+//! independent checkpoint. [`ReadOptions::with_wire_values`] attaches selected
+//! wire observations to the original field batches.
+//!
 //! Disable default features to omit Arrow, Parquet and Zstd. The reader still
 //! performs the complete main-stream and optional checkpoint decode. The
 //! optional `export` feature enables the CLI's Parquet writers; it does not
@@ -35,6 +40,7 @@ mod diagnose;
 mod driver;
 mod error;
 pub mod gameplay;
+mod gameplay_cli;
 mod groups;
 mod inspect;
 mod json;
@@ -47,11 +53,15 @@ mod reader_input;
 mod report;
 mod sink;
 mod terminal;
+pub mod wire;
 
 pub use checkpoints::{CheckpointEvent, CheckpointMetadata, CheckpointSummary, CheckpointTotals};
 pub use error::CliError as ReplayError;
 pub use oracle::Verdict as ValidationVerdict;
-pub use reader::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
+pub use reader::{
+    PacketSchema, ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
+};
+pub use reader_input::index::{CheckpointLocation, CheckpointReader};
 pub use vrf_container::{EventChunk, Preamble};
 pub use vrf_decode::OverlayErrorRow;
 pub use vrf_export::{
@@ -62,7 +72,7 @@ pub use vrf_export::{
 };
 pub use vrf_frame::FrameSkips;
 pub use vrf_movement::MovementWire;
-pub use vrf_net::stats::NetStats;
+pub use vrf_net::stats::{FramingResiduals, NetStats};
 pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};
 
 /// Run the existing command-line dispatcher, including its stdout/stderr output.

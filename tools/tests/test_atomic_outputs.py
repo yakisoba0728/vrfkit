@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import pickle
 import runpy
 import stat
 from pathlib import Path
@@ -33,6 +34,151 @@ import summary_counters as sc
 
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
+
+    def test_export_check_errors_do_not_echo_private_values(self):
+        import check_connection_status
+        import check_preserved_windows
+        import check_unique_ids
+
+        for module in (check_connection_status, check_unique_ids, check_preserved_windows):
+            for kind in (OverflowError, TypeError, pa.ArrowInvalid):
+                with self.subTest(module=module.__name__, kind=kind), \
+                        mock.patch.object(module, "check", side_effect=kind("private-value")):
+                    code, out, err = run_cli(module.main, "--export-dir", "private-export")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertTrue(err)
+                    self.assertNotIn("private", err)
+
+    def test_report_manifests_are_utf8_even_when_json_autodetects_another_encoding(self):
+        import extract_connection_changes as changes
+        import test_check_connection_status as connections
+        import test_extract_aim_targets as aim
+        import test_extract_item_sequences as items
+        import test_extract_lives as lives
+
+        connection = connections.CheckTests.fixture(self)
+        cases = ((connections.checker, connection), (changes, connection),
+                 (aim.tool, aim.fixture(self.tmp())), (items.app, items.fixture(self.tmp(), items.stream())),
+                 (lives.tool, lives.fixture(self.tmp())))
+        for module, export in cases:
+            path = export / "manifest.json"
+            text = path.read_text(encoding="utf-8")
+            for encoding in ("utf-16", "utf-32-be", "utf-8-sig"):
+                with self.subTest(tool=module.__name__, encoding=encoding):
+                    path.write_bytes(text.encode(encoding))
+                    out = self.tmp() / "report"
+                    options = () if module is connections.checker else ("--out-dir", out)
+                    code, stdout, stderr = run_cli(module.main, "--export-dir", export, *options)
+                    self.assertEqual((code, stdout, out.exists()), (1, "", False))
+                    self.assertTrue(stderr)
+            path.write_text(text, encoding="utf-8")
+
+    def test_analysis_files_never_replace_replay_names_or_headers(self):
+        root = self.tmp()
+        for name, data in (("input.VRF", b"original"), (".vrf", b""), ("archive.replay", b"unreadable"),
+                           ("renamed.bin", bytes.fromhex("dd ef f4 43") + b"example")):
+            with self.subTest(name=name):
+                path = root / name
+                path.write_bytes(data)
+                writer = mock.Mock()
+                with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay"):
+                    atomic_io.atomic_write_file(path, writer)
+                writer.assert_not_called()
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_replacement_between_the_mode_and_header_checks_is_refused(self):
+        root = self.tmp()
+        target, replacement = root / "out", root / "incoming"
+        target.write_bytes(b"original")
+        replacement.write_bytes(b"incoming")
+        real_same = os.path.samestat
+        swapped = False
+
+        def replace(first, second):
+            nonlocal swapped
+            same = real_same(first, second)
+            if not swapped:
+                swapped = True
+                replacement.replace(target)
+                return same
+            return same if os.name == "posix" else False
+
+        class _PosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(os, attr)
+
+        writer = mock.Mock()
+        patch_os = (contextlib.nullcontext() if os.name == "posix"
+                    else mock.patch.object(atomic_io, "os", _PosixOs()))
+        with patch_os, mock.patch.object(os.path, "samestat", replace), \
+                self.assertRaises(atomic_io.InvalidOutputError):
+            atomic_io.atomic_write_file(target, writer)
+        writer.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"incoming")
+
+    def test_a_replay_arriving_during_publication_is_preserved(self):
+        root = self.tmp()
+        target = root / "analysis"
+        data = bytes.fromhex("dd ef f4 43") + b"example"
+
+        def write(stream):
+            stream.write(b"analysis")
+            target.write_bytes(data)
+
+        with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay header"):
+            atomic_io.atomic_write_file(target, write)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_a_late_replay_header_preserves_both_members_of_a_pair(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"prior")
+        data = bytes.fromhex("dd ef f4 43")
+        with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay header"):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"analysis")
+                right.write_bytes(b"other")
+                second.write_bytes(data)
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"prior", data))
+
+    def test_interrupting_one_file_removes_the_partial_copy(self):
+        root = self.tmp()
+        target = root / "result"
+        target.write_bytes(b"old")
+        handles = []
+
+        def interrupted(stream):
+            handles.append(stream)
+            stream.write(b"partial")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            atomic_io.atomic_write_file(target, interrupted)
+        self.assertTrue(handles[0].closed)
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_directory_containment_resolves_dot_segments_and_requires_a_child(self):
+        root = self.tmp() / "output"
+        root.mkdir()
+        self.assertEqual(atomic_io.require_descendant(root, root, allow_root=True), root)
+        self.assertEqual(atomic_io.require_descendant(root / "child", root), root / "child")
+        with self.assertRaisesRegex(ValueError, "operate on containment root"):
+            atomic_io.require_descendant(root / "child" / "..", root)
+        with self.assertRaisesRegex(ValueError, "escapes containment root"):
+            atomic_io.require_descendant(root / ".." / "outside", root, allow_root=True)
+
+    def test_pair_paths_must_be_distinct_and_neither_may_contain_the_other(self):
+        root = self.tmp()
+        first = root / "one"
+        for left, right in ((first, first), (first, first / "two"), (first / "two", first)):
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "separate files"):
+                with atomic_io.staged_pair(left, right):
+                    self.fail("a conflicting pair entered publication")
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_pair_recovers_without_hard_links_and_keeps_backup_on_restore_failure(self):
         root = self.tmp()
@@ -658,6 +804,7 @@ class AtomicOutputTests(TempDirTestCase):
         vrfkit.mkdir()
         (csharp / "manifest.json").write_text("{}", encoding="utf-8")
         (vrfkit / "manifest.json").write_text("{}", encoding="utf-8")
+        (csharp / "events.ndjson").touch()
         report = vrfkit / "comparison_report.txt"
 
         stubs = {"compare_totals": "totals", "compare_group_paths": "groups",
@@ -700,8 +847,9 @@ class AtomicOutputTests(TempDirTestCase):
     def test_parquet_scripts_report_write_failures_without_a_traceback(self):
         root = self.tmp()
         (root / "manifest.json").write_bytes(b"{}")
-        actors = (*extract_spike_carrier.ACTOR_COLUMNS, "spawn_x", "spawn_y", "spawn_z")
-        fields = (*extract_spike_carrier.FIELD_COLUMNS, "value_str")
+        actors = ("time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z")
+        fields = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                  "group_path", "field_name", "value_i64", "value_str")
         for name, columns in (("fields", fields), ("actors", actors)):
             pq.write_table(pa.table({k: [] for k in columns}), root / f"{name}.parquet")
 
@@ -844,6 +992,50 @@ class SharedCliGuardTests(TempDirTestCase):
                 self.assertIn("FAILED: output aliases an input or implementation file", err)
         self.assertEqual(built, [], "build() must not run for a refused output")
 
+    def test_export_views_fail_cleanly_when_a_numeric_projection_overflows(self):
+        out = self.tmp() / "old"
+        out.write_bytes(b"prior")
+        build = mock.Mock(side_effect=OverflowError("invalid measurement"))
+        for mode, call in (
+                ("json", lambda argv: atomic_io.run_json_cli("", build, None, argv)),
+                ("parquet", lambda argv: atomic_io.parquet_cli(
+                    "", build, pa_schema(), "rows", argv, source=Path(__file__))),
+                ("missing", lambda argv: atomic_io.parquet_cli(
+                    "", lambda _: ([{}], {}, []), pa_schema(), "rows", argv, source=Path(__file__)))):
+            with self.subTest(mode=mode):
+                status, stdout, stderr = run_cli(call, "--export", self.tmp(), "--out", out)
+                self.assertEqual((status, out.read_bytes()), (1, b"prior"))
+                self.assertIn("FAILED", stderr)
+                self.assertNotIn("wrote", stdout)
+
+    def test_summary_lines_distinguish_empty_null_and_zero(self):
+        counts = {"zero": 0, "source": {"missing": 0, "seen": 1}}
+        self.assertEqual(list(atomic_io.count_lines(counts, nested=True)),
+                         ["  zero: 0", "  source.missing: 0", "  source.seen: 1"])
+        self.assertEqual(list(atomic_io.count_lines(counts)), ["  zero: 0", "  source: {'missing': 0, 'seen': 1}"])
+        self.assertEqual(atomic_io.non_null_line([], ("x", "y"), "angles"),
+                         "  non-null angles: x 0/0, y 0/0")
+        rows = [{"x": v} for v in (False, 0, None)]
+        self.assertEqual(atomic_io.non_null_line(rows, ("x",), "shots"), "  non-null shots: x 2/3")
+        self.assertEqual(atomic_io.non_null_line(rows, ("x",)), "  non-null: x 2")
+
+    def test_parquet_views_never_silently_coerce_an_output_value(self):
+        import pyarrow as pa
+        out = self.tmp() / "data.parquet"
+        out.write_bytes(b"prior")
+        for kind, value in ((pa.int32(), 4.75), (pa.int64(), 1.0), (pa.list_(pa.int64()), [1.5]),
+                            (pa.float64(), float("nan")), (pa.float64(), float("inf")),
+                            (pa.string(), b"bytes")):
+            schema = pa.schema([("n", kind)])
+            with self.subTest(kind=kind, value=value):
+                code, stdout, stderr = run_cli(
+                    lambda argv: atomic_io.parquet_cli("", lambda _: ([dict(n=value)], {}, []), schema,
+                                                       "rows", argv, source=Path(__file__)),
+                    "--export", self.tmp(), "--out", out)
+                self.assertEqual((code, out.read_bytes()), (1, b"prior"))
+                self.assertNotIn("wrote", stdout)
+                self.assertIn("FAILED", stderr)
+
     def test_parquet_publish_failure_does_not_report_success(self):
         export = self.tmp()
         out = self.tmp() / "view.parquet"
@@ -868,6 +1060,27 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAILED: bad row", err)
         self.assertFalse(out.exists())
+
+    def test_derived_views_cannot_create_or_nest_under_absent_export_tables(self):
+        for name in ("checkpoint_fields.parquet", "checkpoint_guid_entries.parquet", "manifest.json"):
+            for nested in (False, True):
+                for kind in ("json", "parquet"):
+                    with self.subTest(name=name, nested=nested, kind=kind):
+                        export = self.tmp()
+                        reserved = export / name
+                        target = reserved / "derived" if nested else reserved
+                        build = mock.Mock(return_value={} if kind == "json" else ([], {}, []))
+
+                        def cli(argv):
+                            if kind == "json":
+                                return atomic_io.run_json_cli("", build, lambda d, o: [], argv)
+                            return atomic_io.parquet_cli("", build, pa_schema(), "rows", argv, source=Path(__file__))
+
+                        code, _, error = run_cli(cli, "--export", export, "--out", target)
+                        self.assertEqual(code, 1)
+                        self.assertIn("FAILED", error)
+                        self.assertFalse(reserved.exists())
+                        build.assert_not_called()
 
     def test_shared_clis_refuse_mixed_case_export_inputs(self):
         export = self.tmp()
@@ -915,7 +1128,43 @@ def pa_schema():
     return pa.schema([pa.field("n", pa.int64())])
 
 
+def _report_fixture(export, stage, checkpoints=None):
+    return {"counts": {"source": export.name, "stage": stage.name, "snapshots": checkpoints},
+            "rejection_reasons": {}}
+
+
 class ReportTests(TempDirTestCase):
+    def test_report_entry_points_bind_the_checkpoint_option_and_receipt_inputs_together(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        (source / "main").write_bytes(b"observations")
+        extract, main = atomic_io.report_tool("Test", "test", ("main",), _report_fixture,
+                                              prefix=".test-", checkpoints=("saved",))
+        receipt = pickle.loads(pickle.dumps(extract))(export=source, out=root / "plain")
+        self.assertEqual(receipt["counts"], {"source": "source", "stage": "stage", "snapshots": False})
+        self.assertEqual(list(receipt["input_sha256_before"]), ["main"])
+        args = ["--export-dir", source, "--out-dir", root / "more", "--with-checkpoints"]
+        self.assertEqual(run_cli(main, *args)[0], 1)
+        self.assertFalse((root / "more").exists())
+        (source / "saved").write_bytes(b"snapshot")
+        code, out, err = run_cli(main, *args)
+        self.assertEqual((code, err), (0, ""))
+        doc = json.loads((root / "more" / "receipt.json").read_bytes())
+        self.assertEqual(json.loads(out.splitlines()[0]), doc["counts"])
+        self.assertIs(doc["counts"]["snapshots"], True)
+        self.assertEqual(set(doc["input_sha256_after"]), {"main", "saved"})
+
+    def test_report_without_checkpoint_support_does_not_forward_or_accept_the_flag(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        extract, _ = atomic_io.report_tool("Test", "test", (), _report_fixture, prefix=".test-")
+        receipt = pickle.loads(pickle.dumps(extract))(source, root / "out")
+        self.assertIsNone(receipt["counts"]["snapshots"])
+        with self.assertRaises(TypeError):
+            extract(source, root / "more", with_checkpoints=True)
+
     def test_nonfinite_receipt_aborts_publication_and_removes_the_stage(self):
         root = self.tmp()
         source = root / "source"
@@ -1054,6 +1303,30 @@ class ReportTests(TempDirTestCase):
         self.assertEqual((code, out, err), (1, "", "sample input or output failed (ValueError)\n"))
         run.assert_called_with(Path("from"), Path("to"), with_checkpoints=False)
 
+    def test_report_cli_effects_enable_the_extra_summary_only_on_request(self):
+        run = mock.Mock(return_value={"counts": {"x": 0}, "effects": {"n": 1}, "rejection_reasons": {}})
+
+        def cli(argv):
+            return atomic_io.run_report_cli("", run, "sample", argv, effects_help="include effects",
+                                            effect_summaries=("effects",))
+
+        for options in ([], ["--with-effects"]):
+            with self.subTest(options=options):
+                code, out, error = run_cli(cli, "--export-dir", "from", "--out-dir", "to", *options)
+                expected = ['{"x": 0}', '{}'] + (['{"n": 1}'] if options else [])
+                self.assertEqual((code, out.splitlines(), error), (0, expected, ""))
+                run.assert_called_with(Path("from"), Path("to"), with_effects=bool(options))
+
+    def test_report_cli_overflow_is_a_controlled_private_error(self):
+        run = mock.Mock(side_effect=OverflowError("private"))
+        for text, expected in ((None, "sample input or output failed (OverflowError)"),
+                               ("Could not verify the input.", "Could not verify the input.")):
+            with self.subTest(text=text):
+                result = run_cli(lambda argv: atomic_io.run_report_cli(
+                    "", run, "sample", argv, **({"error_message": text} if text else {})),
+                    "--export-dir", "from", "--out-dir", "to")
+                self.assertEqual(result, (1, "", expected + "\n"))
+
     def test_report_cli_failure_callback_orders_summaries_and_stderr_diagnostic(self):
         def failure(receipt):
             print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)
@@ -1094,6 +1367,22 @@ class JsonStreamingTests(TempDirTestCase):
         return {"records": records, "empty": [], "scalar": 1.5, "unicode": "\uc6d0",
                 "rows": [[i, [i] * (i % 4)] for i in range(40)],
                 "mapping": {f"k{i}": {"x": [i] * (i % 5)} for i in range(30)}}
+
+    def test_extractor_switches_are_listed_by_the_parser_and_require_full_names(self):
+        import extract_input_events
+        import extract_map_targeting
+
+        for module, flag in ((extract_input_events, "--include-events"),
+                             (extract_map_targeting, "--recover-unresolved")):
+            with self.subTest(flag=flag):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as stop:
+                    module.main(["--help"])
+                self.assertEqual(stop.exception.code, 0)
+                self.assertIn(f"[{flag}]", output.getvalue())
+                with self.assertRaises(SystemExit) as stop:
+                    run_cli(module.main, "--export", self.tmp(), "--out", self.tmp() / "file", flag[:-1])
+                self.assertEqual(stop.exception.code, 2)
 
     def test_pieces_join_to_exactly_what_json_dumps_returns(self):
         doc = self.document()

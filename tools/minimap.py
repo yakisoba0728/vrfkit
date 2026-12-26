@@ -39,6 +39,7 @@ def load_constants(maps_json: Path, map_url: str) -> dict:
     entries = document.get("data") if isinstance(document, dict) else document
     if not isinstance(entries, list):
         raise ValueError(f"{maps_json} must contain a list of maps")
+    found = None
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError(f"{maps_json} contains a non-object map")
@@ -55,8 +56,12 @@ def load_constants(maps_json: Path, map_url: str) -> dict:
                 raise ValueError(f"invalid {key} for {map_url}")
             constants[key] = value
         if constants["xMultiplier"] and constants["yMultiplier"]:
-            return constants
-    raise KeyError(f"no minimap constants for {map_url} in {maps_json}")
+            if found is not None and found != constants:
+                raise ValueError(f"conflicting minimap constants for {map_url}")
+            found = constants
+    if found is None:
+        raise KeyError(f"no minimap constants for {map_url} in {maps_json}")
+    return found
 
 
 def project(pos_x, pos_y, constants: dict):
@@ -70,18 +75,24 @@ def parked(pos_x, pos_z):
     return (abs(pos_x - PARK_X) <= PARK_RADIUS) & (abs(pos_z - PARK_Z) <= PARK_RADIUS)
 
 
-def scan(movement: Path, constants: dict, batch_rows: int = 1 << 16):
+def scan(movement: Path, constants: dict, batch_rows: int = 1 << 16, *, strict=False):
     """(rows, live rows, live rows inside [0,1]^2, ((u min, u max), (v min, v max)))
     of a movement table, one batch at a time: only three columns of one batch
     are ever float arrays. A NaN (a null position) propagates into the range
-    exactly as it would across the whole column."""
+    exactly as it would across the whole column. Strict checks reject any
+    missing or nonfinite coordinate before the park-slot exclusion."""
+    def coordinate(column):
+        values = column.to_numpy(zero_copy_only=False)
+        if values.dtype.kind not in "fiu" or (strict and not np.all(np.isfinite(values))):
+            raise ValueError("expected finite numeric movement coordinates")
+        return values.astype(np.float64)
+
     total = live = inside = 0
     u_bounds = v_bounds = None
     with pq.ParquetFile(movement, pre_buffer=False) as source:
         for batch in source.iter_batches(batch_size=batch_rows, columns=["pos_x", "pos_y", "pos_z"],
                                          use_threads=False):
-            x, y, z = (batch.column(name).to_numpy(zero_copy_only=False).astype(np.float64)
-                       for name in ("pos_x", "pos_y", "pos_z"))
+            x, y, z = (coordinate(batch.column(name)) for name in ("pos_x", "pos_y", "pos_z"))
             keep = ~parked(x, z)
             u, v = project(x[keep], y[keep], constants)
             total += len(x)
@@ -109,7 +120,7 @@ def main(argv=None) -> int:
         map_url = levels[0]["name"]
         constants = load_constants(args.maps, map_url)
         with np.errstate(over="raise"):
-            total, live, inside, bounds = scan(args.export / "movement.parquet", constants)
+            total, live, inside, bounds = scan(args.export / "movement.parquet", constants, strict=True)
     except (OSError, ValueError, TypeError, KeyError, IndexError, FloatingPointError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1

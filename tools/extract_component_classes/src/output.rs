@@ -7,7 +7,16 @@ use std::path::{Path, PathBuf};
 /// Resolve existing parents, including aliases and "..", before any scan.
 /// Keep the last component visible so a link is never treated as a report.
 pub(super) fn destination(paks: &Path, path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().ok_or("--out must name a regular file")?;
+    // Path::file_name strips trailing separators and "/.". Joining the
+    // resulting name to the parent would replace a different target.
+    let name = path
+        .file_name()
+        .filter(|name| {
+            path.as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        })
+        .ok_or("--out must name a regular file")?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -114,6 +123,19 @@ pub(super) fn replace(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_directory_spelling_never_replaces_the_file_before_it() {
+        let root = vrf_testkit::TestDir::temp();
+        let paks = root.join("Paks");
+        fs::create_dir(&paks).unwrap();
+        let out = root.join("report");
+        fs::write(&out, b"prior").unwrap();
+        for path in [out.join(""), out.join(".")] {
+            assert!(destination(&paks, &path).is_err(), "{path:?}");
+        }
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+    }
 
     #[test]
     fn a_failed_write_leaves_the_previous_listing_and_other_siblings_untouched() {

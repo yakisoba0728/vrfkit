@@ -22,7 +22,28 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
-from atomic_io import is_dir, is_file
+from atomic_io import is_dir, is_file, path_exists
+
+#: Capture the optional region and the numeric version separately for release ordering.
+RELEASE_LABEL = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})"
+
+RELEASE_PREFIX = "++Ares-Core+release-"
+
+
+def release_builds(labels: str) -> frozenset[str]:
+    """Expand a space-separated list of exact build labels into manifest values."""
+    return frozenset(RELEASE_PREFIX + label for label in labels.split())
+
+
+# Fixed evidence sets from the 29-build sample, independent of parser support.
+# Keep these immutable when a route is verified on more builds. The 26-build
+# set excludes the three branches with only round resets in the combat report.
+SAMPLED_THROUGH_12_09 = release_builds(
+    "11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09")
+SAMPLED_12_10_TO_13_00 = release_builds("12.10 12.11 13.00")
+SAMPLED_26 = SAMPLED_THROUGH_12_09 | release_builds(
+    "13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11")
+SAMPLED_29 = SAMPLED_26 | SAMPLED_12_10_TO_13_00
 
 #: `publish.rs`'s infix, and its kinds in the order of STAGING and PREVIOUS.
 GENERATED_INFIX = ".vrfkit-"
@@ -53,6 +74,12 @@ def _candidate(path: Path, marker: str, include_manifest: bool) -> bool:
     return is_file(path / marker) or (include_manifest and is_file(path / "manifest.json"))
 
 
+def unfinished_exports(root: Path) -> list[Path]:
+    """List child exports with a table but no manifest. Propagate listing errors."""
+    return sorted(c for c in root.iterdir() if is_dir(c) and not is_generated_sibling(c.name)
+                  and not is_file(c / "manifest.json") and any(p.suffix == ".parquet" for p in c.iterdir()))
+
+
 def child_exports(parent: Path, marker: str = "fields.parquet", *,
                   include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
     """Split `parent`'s direct child directories into candidates
@@ -69,6 +96,11 @@ def child_exports(parent: Path, marker: str = "fields.parquet", *,
         elif _candidate(child, marker, include_manifest):
             candidates.append(child)
     return candidates, skipped
+
+
+def unique_exports(directories: Iterable[Path]) -> list[Path]:
+    """Count one resolved directory once, preserving first-seen order."""
+    return list(dict.fromkeys(path.resolve() for path in directories))
 
 
 def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, *,
@@ -127,6 +159,53 @@ def leftover_note(skipped: Iterable[Path]) -> str:
             f"never exports: {', '.join(names)})")
 
 
+FIELD_TABLES = ("fields", "checkpoint_fields")
+
+
+def field_sources(directory: Path):
+    """Check for table replacements, edits and optional checkpoint arrivals."""
+    result = {}
+    for name in ("manifest.json", "fields.parquet", "checkpoint_fields.parquet"):
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            result[name] = None
+        else:
+            result[name] = {"size": info.st_size, "device": info.st_dev, "inode": info.st_ino,
+                            "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
+    return result
+
+
+def scan_field_exports(scan, jobs, exports, *extra):
+    """Read independent exports in parallel and report failures in input order."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import pyarrow as pa
+
+    def read(directory, *args):
+        try:
+            before = field_sources(directory)
+            item = scan(directory, before, *args)
+            if field_sources(directory) != before:
+                raise ValueError(f"{directory}: export changed during scan")
+            return item, None
+        except (OSError, ValueError, pa.ArrowException) as exc:
+            return None, {"export": str(directory), "error": str(exc)}
+
+    inputs = zip(exports, *extra, strict=True)
+    if jobs == 1:
+        return [read(*args) for args in inputs]
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    results = [None] * len(exports)
+    try:
+        pending = {pool.submit(read, *args): i for i, args in enumerate(inputs)}
+        for future in as_completed(pending):
+            results[pending[future]] = future.result()
+        return results
+    finally:
+        # On an unexpected failure or interruption only running scans finish.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 #: The join key of a checkpoint's field to its declaring group.
 CHECKPOINT_KEYS = ["checkpoint_index", "group_ordinal"]
 
@@ -138,7 +217,8 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     (the group's as `group_path_index`). Each checker decides what an
     unmatched field means."""
     import pyarrow as pa
-    from wire_bits import read_parquet
+    import pyarrow.compute as pc
+    from wire_bits import checkpoint_coordinate, read_parquet
 
     def plain(table):
         # A join cannot unify differing row-group dictionaries. Decode each
@@ -147,6 +227,14 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
             if pa.types.is_dictionary(field.type):
                 values = table.column(index).cast(field.type.value_type)
                 table = table.set_column(index, field.with_type(values.type), values)
+            if field.name in (*CHECKPOINT_KEYS, "group_path_index", "path_name_index"):
+                # Normalize wider integer keys before the join. Preserve nulls
+                # so each checker can distinguish orphans and missing indices.
+                column = table.column(index)
+                if column.type != pa.uint32():
+                    values = (column.cast(pa.uint32()) if pa.types.is_null(column.type)
+                              else checkpoint_coordinate(table, field.name))
+                    table = table.set_column(index, field.with_type(values.type), values)
         return table
 
     group_columns = ["checkpoint_index", "ordinal", *(["path_name_index"] if path_index else []),
@@ -156,7 +244,25 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     fields = read_parquet(fields_pq, columns=[
         *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
         "handle", "compatible_checksum", "rendered_name"])
-    return plain(groups), plain(fields)
+    groups, fields = plain(groups), plain(fields)
+    for table, name in ((groups, "group_path"), (fields, "rendered_name")):
+        column = table[name]
+        # A missing path is an orphan for the checksum checker. Other
+        # callers may reject it even when no field refers to that group.
+        if name == "group_path" and column.null_count == len(column):
+            continue
+        if table.num_rows and ((name == "rendered_name" and column.null_count)
+                               or column.type not in (pa.string(), pa.large_string())
+                               or pc.any(pc.equal(column, "")).as_py()):
+            raise ValueError(f"{fields_pq.parent}: invalid {name}")
+    for key in ("compatible_checksum", "handle"):
+        try:
+            if fields.num_rows and checkpoint_coordinate(fields, key).null_count:
+                raise ValueError(f"null {key}")
+        except ValueError as exc:
+            raise ValueError(f"{fields_pq}: declaration is not (path, name, u32 handle, u32 checksum): "
+                             f"{exc}") from exc
+    return groups, fields
 
 
 def join_checkpoint_declarations(groups, fields, *, allow_repeated=False):
@@ -211,6 +317,11 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
         yield path, fields
 
 
+def character_asset(package: str) -> str:
+    """Expand an exact character package whose class repeats its case-sensitive leaf."""
+    return f"/Game/Characters/{package}.{package.rsplit('/', 1)[-1]}_C"
+
+
 def is_u32(value) -> bool:
     """An unsigned 32-bit integer. Booleans and floats can compare equal."""
     return type(value) is int and 0 <= value < 1 << 32
@@ -221,25 +332,58 @@ def is_i64(value) -> bool:
     return type(value) is int and -(1 << 63) <= value < 1 << 63
 
 
-def read_round_starts(export: Path):
-    """Return parallel start times and round numbers for time-based joins.
-
-    An undecoded number ends the previous round. At a tied time the greatest
-    decoded number still wins for callers looking up the last start.
+def ordered_round_starts(rows):
+    """End the previous round even on an undecoded number. At tied times
+    the greatest decoded number is the last start for a time-based join.
     """
-    import pyarrow.compute as pc
-    from wire_bits import read_parquet, text_mask
-
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
-    rows = list(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    rows = list(rows)
     for time, number in rows:
         if not is_u32(time):
             raise ValueError(f"roundStarted event has no usable time: {time!r}")
         if number is not None and not is_u32(number):
             raise ValueError(f"roundStarted event has no usable round number: {number!r}")
     rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1]))
+    return rows
+
+
+def read_round_starts(export: Path):
+    """Return parallel start times and round numbers for time-based joins."""
+    import pyarrow.compute as pc
+    from wire_bits import event_table, text_mask
+
+    table = event_table(export / "events.parquet", ["group", "time1", "word0"])
+    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
+    rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
+
+
+def named_guids(export, file, column, mask, counts, key, *, optional=True):
+    """Keep a unique selected name per GUID. Hand-built exports can omit some tables."""
+    from wire_bits import read_selected, unique_names
+
+    path = export / f"{file}.parquet"
+    if optional and not path_exists(path):
+        return {}
+    guid = "net_guid" if file == "net_guids" else "actor_net_guid"
+    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,), text_columns=(column,))
+    names, conflicts = unique_names(zip(rows[guid], rows[column], strict=True))
+    if conflicts:
+        counts[key] += len(conflicts)
+    return names
+
+
+_SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
+
+
+def bomb_destinations(export, counts, key, *, optional=False):
+    """A destination's path and diagnostic letter. The letter does not identify the planted site."""
+    import pyarrow.compute as pc
+    from wire_bits import text_mask
+
+    names = named_guids(export, "net_guids", "path", lambda b: text_mask(b, "path", pc.starts_with, "BombDestination_"),
+                        counts, key, optional=optional)
+    return {guid: (match[1] if (match := _SITE_NAME.match(path)) else None, path)
+            for guid, path in names.items() if path}
 
 
 def grouped_declarations(manifest):

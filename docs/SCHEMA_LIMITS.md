@@ -14,7 +14,7 @@ exports and checkpoint schema tables:
 | --- | ---: |
 | Registered groups per cache | 4,096 |
 | Declared field slots across those groups, including holes | 1,048,576 |
-| Declarations that rebuild every group lookup | 256 |
+| Path spelling changes and index replacements | 256 |
 | Simultaneous NetGUID mappings, including empty paths | 1,000,000 |
 | UTF-8 group paths, lookup keys, leaves, field names and GUID paths | 128 MiB |
 
@@ -28,6 +28,14 @@ represent 32 MiB of logical field-slot storage on the measured x86_64 target;
 the string budget measures logical UTF-8 lengths. Hash maps, temporary
 incoming groups, allocator overhead and spare vector capacity need additional
 memory. The limits are independent of total resident memory.
+
+A custom cache budget of `usize::MAX` still requires an exact logical count.
+An addition past that value returns `SchemaError::ResourceLimit` with the
+requested size reported as `usize::MAX`. A group merge credits every displaced
+name before charging its replacements. The cache also checks that a single
+group's vector can fit within `isize::MAX` bytes, including on 32-bit hosts.
+This check runs before a declaration allocates slots. A caller passing an
+already constructed `NetFieldExportGroup` owns that allocation.
 
 ## Packet and export limits
 
@@ -68,12 +76,15 @@ changes retain their existing merge behavior. An alias never takes a key from
 the group whose own path it is. `clear` resets usage and keeps the configured
 limits.
 
-A new spelling of a registered path, and an index reused for a new path, each
-rebuild every group lookup. With 4,096 groups that takes about 2 ms per
-12-byte command, so an unbounded run of them could hold the parser for hours. The
-budget counts both and refuses the next one. A path that only moves to a new
-index is updated in place and costs nothing. Exporting 57 replays with
-`--checkpoints`, up to 8 from each of 29 builds, rebuilt the lookups 0 times.
+Changing a path spelling or reusing an index for a new group now updates
+that group's lookup keys in place. Only keys shared by two or more groups
+need a set of claimants. Removing the last claim to a longest leaf can also
+require a scan of the remaining leaf lengths. See the
+[registration measurements](PERFORMANCE_NOTES.md#registering-a-new-export-group).
+Both operations still count against `max_lookup_rebuilds` and retain the
+original `group lookup rebuilds` resource error for compatibility. Moving an
+unchanged path to a new index costs no units. The earlier 57-replay export
+sample covered 29 builds and saw zero charged declarations.
 
 `release_group_lookup_tables` and `release_lookup_tables` retain the groups
 and their slot charges. Group lookups miss until the next successful
@@ -151,8 +162,8 @@ Earlier observer calls remain provisional. A refused GUID entry is not
 delivered or stored. Previously delivered declarations remain available;
 truncated flags and invalid path indices retain their original error priority.
 The budget starts afresh for each checkpoint archive. It is a separate fixed
-checkpoint policy, not a field of the two-member `SchemaLimits` configuration
-and not a total process-RSS cap or a bound on live-stream GUID paths.
+checkpoint policy. It is independent of the configurable `SchemaLimits`,
+total resident memory and the live stream's GUID paths.
 
 The limit covers both cache strings and later owned summary-row expansion.
 Merely sharing cached strings would move the same amplification into those

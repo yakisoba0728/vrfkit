@@ -2,8 +2,9 @@
 //! file it did not write. Every schema compiles under `parquet` alone; a
 //! table's array builder compiles only with the features that write it.
 
-use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder};
+use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::{BinaryArray, BooleanArray, StringArray};
+use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
 
@@ -22,31 +23,52 @@ pub(crate) fn offset_overflow() -> ExportError {
     ExportError::Usage("Arrow column exceeds the signed 32-bit offset limit".into())
 }
 
-/// A non-null boolean column, sized from the actual rows.
+/// Collect values directly into the final buffer. Record validity in the
+/// same pass, keeping Arrow's physical default in each null slot.
 #[allow(dead_code)]
-fn boolean_values(values: impl ExactSizeIterator<Item = bool> + Clone) -> BooleanArray {
-    let rows = values.len();
-    let mut builder = BooleanBuilder::with_capacity(rows);
-    for value in values {
-        builder.append_value(value);
-    }
-    builder.finish()
+fn optional_primitive<T: arrow_array::types::ArrowPrimitiveType>(
+    values: impl ExactSizeIterator<Item = Option<T::Native>>,
+) -> arrow_array::PrimitiveArray<T> {
+    let n = values.len();
+    let mut valid = vec![0u8; n.div_ceil(8)];
+    let data = values
+        .enumerate()
+        .map(|(i, v)| {
+            if v.is_some() {
+                arrow_buffer::bit_util::set_bit(&mut valid, i);
+            }
+            v.unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let valid = BooleanBuffer::new(valid.into(), 0, n);
+    arrow_array::PrimitiveArray::new(data.into(), nulls(valid))
 }
 
-/// A nullable boolean column, sized like [`boolean_values`].
+fn nulls(valid: BooleanBuffer) -> Option<NullBuffer> {
+    let nulls = NullBuffer::new(valid);
+    (nulls.null_count() != 0).then_some(nulls)
+}
+
+fn bitmap(mut values: impl ExactSizeIterator<Item = bool>) -> BooleanBuffer {
+    BooleanBuffer::collect_bool(values.len(), |_| values.next().expect("exact row count"))
+}
+
 #[allow(dead_code)]
-fn optional_boolean_values(
-    values: impl ExactSizeIterator<Item = Option<bool>> + Clone,
-) -> BooleanArray {
-    let rows = values.len();
-    let mut builder = BooleanBuilder::with_capacity(rows);
-    for value in values {
-        match value {
-            Some(value) => builder.append_value(value),
-            None => builder.append_null(),
+fn boolean_values(values: impl ExactSizeIterator<Item = bool>) -> BooleanArray {
+    BooleanArray::new(bitmap(values), None)
+}
+
+#[allow(dead_code)]
+fn optional_boolean_values(values: impl ExactSizeIterator<Item = Option<bool>>) -> BooleanArray {
+    let n = values.len();
+    let mut bits = vec![0u8; n.div_ceil(8)];
+    let valid = bitmap(values.enumerate().map(|(i, v)| {
+        if v == Some(true) {
+            arrow_buffer::bit_util::set_bit(&mut bits, i);
         }
-    }
-    builder.finish()
+        v.is_some()
+    }));
+    BooleanArray::new(BooleanBuffer::new(bits.into(), 0, n), nulls(valid))
 }
 
 /// A non-null UTF-8 column, with its value buffer sized from the actual rows:
@@ -102,14 +124,22 @@ fn optional_binary_values<'a>(
 ) -> Result<BinaryArray, ExportError> {
     let rows = values.len();
     let bytes = column_bytes(values.clone().map(|value| value.map_or(0, <[u8]>::len)))?;
-    let mut builder = BinaryBuilder::with_capacity(rows, bytes);
-    for value in values {
-        match value {
-            Some(value) => builder.append_value(value),
-            None => builder.append_null(),
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut data = Vec::with_capacity(bytes);
+    offsets.push(0);
+    let valid = bitmap(values.map(|value| {
+        if let Some(slice) = value {
+            data.extend_from_slice(slice);
         }
-    }
-    Ok(builder.finish())
+        // column_bytes checked every prefix fits an Arrow i32 offset.
+        offsets.push(data.len() as i32);
+        value.is_some()
+    }));
+    Ok(BinaryArray::new(
+        OffsetBuffer::new(offsets.into()),
+        data.into(),
+        nulls(valid),
+    ))
 }
 
 /// Declares a table's columns once, in file order. `$schema()` is the Arrow
@@ -180,11 +210,10 @@ macro_rules! column {
         column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes)?)
     };
     ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
-        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
+        column!(@array optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map($get),
         ))
     };
-    // Every bool form reaches the same builder through arrow's `BooleanAdapter`.
     ($rows:ident $name:ident @kind bool) => {
         column!(@array boolean_values($rows.clone().map(|r| r.$name)))
     };
@@ -237,7 +266,7 @@ macro_rules! column {
         ))
     };
     ($rows:ident $name:ident @opt $prim:ident) => {
-        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
+        column!(@array optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map(|r| r.$name),
         ))
     };
@@ -547,5 +576,83 @@ columns! {
         source_payload_bit_count: i32,
         bit_count: u64,
         raw_bits: bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Array, Int64Array};
+
+    #[test]
+    fn nullable_booleans_keep_every_physical_bit_in_a_byte() {
+        for mut pattern in 0..3u32.pow(8) {
+            let rows: [Option<bool>; 8] = std::array::from_fn(|_| {
+                let value = [None, Some(false), Some(true)][(pattern % 3) as usize];
+                pattern /= 3;
+                value
+            });
+            let actual = optional_boolean_values(rows.into_iter());
+            let expected = BooleanArray::from_iter(rows);
+            assert_eq!(actual.values(), expected.values(), "{rows:?}");
+            assert_eq!(actual.nulls(), expected.nulls(), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn primitive_slots_keep_float_payloads_and_zero_nulls() {
+        use arrow_array::types::Float64Type;
+
+        let rows = [
+            Some(-0.0),
+            None,
+            Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::from_bits(1)),
+            Some(0.0),
+            None,
+            Some(-1.25),
+        ];
+        let actual = optional_primitive::<Float64Type>(rows.into_iter());
+        for (i, value) in rows.into_iter().enumerate() {
+            assert_eq!(actual.is_valid(i), value.is_some());
+            assert_eq!(
+                actual.value(i).to_bits(),
+                value.unwrap_or_default().to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn packed_validity_and_values_match_arrow_at_word_boundaries() {
+        for len in (0..=65).chain([127, 128, 129, 8191, 8192, 8193]) {
+            for period in [0, 1, 2, 7, 64] {
+                let present = |i| period == 0 || i % period != 0;
+                let ints = (0..len).map(|i| present(i).then_some(-(i as i64) - 1));
+                let expected = Int64Array::from_iter(ints.clone());
+                let actual = optional_primitive::<Int64Type>(ints);
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.nulls(), expected.nulls());
+
+                let payloads: [&[u8]; 4] = [b"", b"x", b"abc", &[0xff; 137]];
+                let slices = (0..len).map(|i| present(i).then_some(payloads[i % 4]));
+                let expected = BinaryArray::from_iter(slices.clone());
+                let actual = optional_binary_values(slices).unwrap();
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.value_offsets(), expected.value_offsets());
+                assert_eq!(actual.nulls(), expected.nulls());
+
+                let bools = (0..len).map(|i| present(i).then_some(i % 3 == 1));
+                let expected = BooleanArray::from_iter(bools.clone());
+                let actual = optional_boolean_values(bools);
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.nulls(), expected.nulls());
+            }
+            let dense = (0..len).map(|i| i % 5 == 1);
+            let expected = BooleanArray::from_iter(dense.clone().map(Some));
+            assert_eq!(boolean_values(dense), expected);
+        }
     }
 }

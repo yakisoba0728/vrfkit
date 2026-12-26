@@ -6,7 +6,7 @@
 //! structural parse alone cannot identify which role a null reference has.
 //! The caller resolves NetGUIDs and tag indices within the source population.
 
-use crate::wire::{is_zero_padded, read_minimal_packed};
+use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub enum Error {
     Value,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fields {
     Player,
     Instance,
@@ -68,58 +68,91 @@ enum Fields {
     Tagged,
 }
 
-fn layout(branch: &str, route: Route) -> Result<(u8, Fields), Error> {
-    let version = branch
-        .strip_prefix("++Ares-Core+release-")
-        .ok_or(Error::Scope)?;
-    if route == Route::Base && matches!(version, "11.09" | "12.05" | "13.08" | "13.09") {
-        return Err(Error::Scope);
+/// The assist list's position and member layout on a measured branch.
+/// Both notification functions have a reserved slot even on branches
+/// where one has never transmitted a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    point_handle: u8,
+    fields: Fields,
+    base: bool,
+}
+
+impl Layout {
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        let version = wire::measured_version(branch)?;
+        let (point_handle, fields) = match version {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" => {
+                (33, Fields::Player)
+            }
+            "12.01" | "12.02" | "12.03" => (33, Fields::Instance),
+            "12.04" | "12.05" | "12.06" | "12.07" => (33, Fields::Class),
+            "12.08" | "12.09" => (33, Fields::Tagged),
+            "13.01" | "13.02" | "13.04" | "13.05" | "13.06" | "13.08" | "13.09" => {
+                (34, Fields::Tagged)
+            }
+            "13.10" | "13.11" | "china-13.11" => (35, Fields::Tagged),
+            _ => return None,
+        };
+        Some(Self {
+            point_handle,
+            fields,
+            base: !matches!(version, "11.09" | "12.05" | "13.08" | "13.09"),
+        })
     }
-    let (point_handle, fields) = match version {
-        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" => (33, Fields::Player),
-        "12.01" | "12.02" | "12.03" => (33, Fields::Instance),
-        "12.04" | "12.05" | "12.06" | "12.07" => (33, Fields::Class),
-        "12.08" | "12.09" => (33, Fields::Tagged),
-        "13.01" | "13.02" | "13.04" | "13.05" | "13.06" | "13.08" | "13.09" => (34, Fields::Tagged),
-        "13.10" | "13.11" | "china-13.11" => (35, Fields::Tagged),
-        _ => return Err(Error::Scope),
-    };
-    Ok((
-        if route == Route::Base {
-            point_handle - 8
-        } else {
-            point_handle
-        },
-        fields,
-    ))
+
+    /// Zero-based slot of the array in this function's parameter group.
+    #[must_use]
+    pub const fn parent(self, route: Route) -> u8 {
+        match route {
+            Route::Base => self.point_handle - 8,
+            Route::Point => self.point_handle,
+        }
+    }
+
+    /// Number of declared member slots following the array. The two
+    /// three-member forms have different equippable reference roles.
+    #[must_use]
+    pub const fn member_count(self) -> u8 {
+        match self.fields {
+            Fields::Player => 2,
+            Fields::Instance | Fields::Class => 3,
+            Fields::Tagged => 4,
+        }
+    }
+
+    /// Decode one original parameter. An unobserved build and function
+    /// combination is refused even when the array's shape would fit.
+    pub fn decode(self, raw: &[u8], bit_count: u32, route: Route) -> Result<Vec<Assist>, Error> {
+        if route == Route::Base && !self.base {
+            return Err(Error::Scope);
+        }
+        let parent = self.parent(route);
+        wire::small_array(
+            raw,
+            bit_count,
+            1..=4,
+            Error::Layout,
+            Error::Window,
+            |r, seen, _| read_assist(r, parent, self.fields, seen),
+        )
+    }
 }
 
 // Every count, index, handle, width and terminator here occupies exactly
 // one IntPacked byte. The references and tag can use several groups.
-fn small(r: &mut BitReader<'_>) -> Result<u8, Error> {
-    let byte = r.read_u8()?;
-    if byte & 1 != 0 {
-        return Err(Error::Layout);
-    }
-    Ok(byte >> 1)
-}
-
 fn expect(r: &mut BitReader<'_>, value: u8) -> Result<(), Error> {
-    if small(r)? != value {
-        return Err(Error::Layout);
-    }
-    Ok(())
+    wire::expect_small(r, value, Error::Layout)
 }
 
 fn packed_field(r: &mut BitReader<'_>, handle: u8) -> Result<u32, Error> {
     expect(r, handle + 1)?;
-    let width = small(r)?;
-    let mut leaf = r.sub_reader(width.into())?;
-    let value = read_minimal_packed(&mut leaf)?.ok_or(Error::Window)?;
-    if !leaf.at_end() {
-        return Err(Error::Window);
+    let width = r.read_u8()?;
+    if width & 1 != 0 {
+        return Err(Error::Layout);
     }
-    Ok(value)
+    wire::exact_packed(r.sub_reader((width >> 1).into())?, Error::Window)
 }
 
 /// One element after its index: kind, player, the fields this route carries
@@ -186,24 +219,7 @@ pub fn decode(
     branch: &str,
     route: Route,
 ) -> Result<Vec<Assist>, Error> {
-    let (parent, fields) = layout(branch, route)?;
-    if !is_zero_padded(raw, bit_count) {
-        return Err(Error::Window);
-    }
-    let mut r = BitReader::with_bit_len(raw, bit_count.into())?;
-    let count = small(&mut r)?;
-    if !(1..=4).contains(&count) {
-        return Err(Error::Layout);
-    }
-    let mut result = Vec::with_capacity(count.into());
-    for index in 1..=count {
-        expect(&mut r, index)?;
-        let assist = read_assist(&mut r, parent, fields, &result)?;
-        result.push(assist);
-    }
-    expect(&mut r, 0)?;
-    if !r.at_end() {
-        return Err(Error::Window);
-    }
-    Ok(result)
+    Layout::for_branch(branch)
+        .ok_or(Error::Scope)?
+        .decode(raw, bit_count, route)
 }

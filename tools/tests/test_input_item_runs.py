@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from input_item_runs import runs
 from wire_bits import WireError
 
@@ -183,6 +183,17 @@ class RejectionTests(unittest.TestCase):
             record = action(0)
             record["association"] = bad
             self.assert_rejected(record)
+
+    def test_values_must_fit_the_wire_types_before_grouping(self):
+        for key in ("controller", "body", "state", "channel", "time_ms", "packet_id"):
+            with self.subTest(key=key):
+                self.assert_rejected(action(0, **{key: 1 << 32}))
+        for value in (-(1 << 31) - 1, 1 << 31):
+            with self.subTest(player_id=value):
+                self.assert_rejected(action(0, player_id=value))
+        for value in (-(1 << 31), (1 << 31) - 1):
+            (run,) = runs([action(0, player_id=value, controller=(1 << 32) - 2, time_ms=(1 << 32) - 1)])
+            self.assertEqual(run["calls"][0]["player_id"], value)
 
     def test_body_and_state_ids_must_be_positive_even_integers(self):
         for field in ("character_net_guid", "state_net_guid"):

@@ -7,22 +7,7 @@ fn read(w: &BitWriter, build: &str, route: Route) -> Result<Vec<Change>, Error> 
 }
 
 fn element(w: &mut BitWriter, h: u32, index: u32, component: u32, life: f32, delta: f32) {
-    let mut guid = BitWriter::new();
-    guid.int_packed(component);
-    w.int_packed(index + 1)
-        .int_packed(h + 2)
-        .int_packed(guid.len() as u32)
-        .extend_bits(&guid)
-        .int_packed(h + 3)
-        .int_packed(32)
-        .f32(life)
-        .int_packed(h + 4)
-        .int_packed(32)
-        .f32(delta)
-        .int_packed(h + 5)
-        .int_packed(1)
-        .bit(true)
-        .int_packed(0);
+    vrf_testkit::life_change(w, h, index, component, life, delta, true);
 }
 
 fn array(h: u32, extra: bool, health: f32) -> BitWriter {

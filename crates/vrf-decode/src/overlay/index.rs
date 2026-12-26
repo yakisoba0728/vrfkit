@@ -121,9 +121,9 @@ pub(super) fn handle_hash(group_path: &str, handle: u32) -> u64 {
 /// The fold state after mixing only the group path, plus its length: what the
 /// export sink caches per content block (~2M probes a replay; 80% of blocks hit
 /// the group-path memo), so a per-field probe pays only for the field name and
-/// the final avalanche. Opaque. A stale state only turns hits into misses (raw
-/// bits), never a wrong value: the full string comparison still guards every
-/// hit.
+/// the final avalanche. Reuse this state only for the exact input path.
+/// A different path's hash can hide a declared entry (including Raw or
+/// Skip), leaving a weaker fallback to determine the field type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupHashState {
     /// State after [`mix_bytes`] on the group path, seeded with [`HASH_SEED`].

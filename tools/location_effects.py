@@ -13,7 +13,7 @@ import struct
 import continuous_effects as effects
 import continuous_values as payload
 from extract_input_actions import STATES
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from wire_bits import ExactBits, WireError
 
 BASE = "/Script/ShooterGame.ReplayEffectComponent"
@@ -171,12 +171,12 @@ class Decoder:
                 or self.declared.get(CNC, {}).get(first["handle"]) != (fn, ROUTES[fn][1])):
             raise WireError("location_call")
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
-        opening = self.actors.at(actor, first)
+        opening = self.actors.on_channel(first)
         path = CONTROLLER.format("Janus" if self.build in JANUS else "Replay")
-        if (not opening or opening["class_path"] != path or opening["channel_index"] != first["channel_index"]
+        if (not opening or opening["class_path"] != path
                 or not obj or obj & 1 or self.registry.get(obj) != ("ReplayEffect", actor)):
             raise WireError("location_controller")
-        args = effects.parameters(rows, self.signatures[fn], NEEDED[fn])
+        args = effects.command_parameters(rows, self.signatures[fn], NEEDED[fn])
         number = payload.scalar(args["EffectID"], "<q", "value_i64")
         source = payload.source(args["SourceID"], self.build in effects.INDEXED_SOURCE)
         local = bool(payload.small(args["bLocalEffect"], 1, "value_bool"))
@@ -197,7 +197,7 @@ class Decoder:
 
         wait = args["WaitOnReplicationActor"]
         event.update(effects.container(self.registry, args["EffectContainer"]),
-                     wait_on_actor_net_guid=reference(wait["raw_bits"], wait["bit_count"], wait["value_i64"]),
+                     wait_on_actor_net_guid=row_reference(wait),
                      position=payload.transform(args["248"]), rotation=rotation(args["249"]),
                      alliance_filter=payload.small(args["AllianceFilter"], 3, "value_i64")
                      if "AllianceFilter" in args else None,

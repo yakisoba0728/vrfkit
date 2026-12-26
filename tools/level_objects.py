@@ -7,7 +7,8 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from level_panels import PHASE, STATES
+from level_panels import PHASE, check_phase
+from recovered_rpcs import check_field
 import rpc_signatures as sig
 from wire_bits import WireError, iter_selected, text_mask
 
@@ -31,7 +32,8 @@ class ObjectEvidence:
             return selected
 
         # A row group without object writes can still contain commands or inputs.
-        with closing(iter_selected(export / "fields.parquet", [*columns, "value_i64"], mask, collect=collect)) as rows:
+        with closing(iter_selected(export / "fields.parquet", columns, mask,
+                                   require_columns=True, collect=collect)) as rows:
             for i, row in rows:
                 if row["field_name"] == PHASE:
                     evidence.phases.append((i, row))
@@ -41,6 +43,7 @@ class ObjectEvidence:
 
     @staticmethod
     def _property(row, field, handle, width, values):
+        check_field(field, None, "level_property")
         if (field["group_path"] != row["group_path"] or field["channel_index"] != row["channel_index"]
                 or field["object_net_guid"] is not None or field["field_name"] is not None
                 or field["compatible_checksum"] is not None or field["handle"] != handle
@@ -56,15 +59,10 @@ class ObjectEvidence:
         delay = row["time_ms"] - time
         # Only the presence of the bit, never a reconstructed false.
         value = 4 if call["parameters"] else 3
-        path = actors.get(phase["actor_net_guid"])
-        if (path not in STATES or phase["group_path"] != path + sig.CNC or phase["handle"] != 25
-                or phase["object_net_guid"] is not None or phase["compatible_checksum"] != sig.PHASE[2]
-                or phase["bit_count"] != 8 or phase["raw_bits"] != bytes([value])
-                or phase["value_i64"] not in (None, value) or phase["packet_id"] >= row["packet_id"]
+        check_phase(phase, value, actors.get(phase["actor_net_guid"]), schema, "barrier_phase")
+        if (phase["packet_id"] >= row["packet_id"]
                 or not 0 < delay <= 500 or sum(r["time_ms"] == time for _, r in self.phases) != 1):
             raise WireError("barrier_phase")
-        schema.require(path + sig.CNC, 25, "MulticastSetPhase", 1520891497)
-        schema.require(sig.SHOOTER + "ShooterGameState:MulticastSetPhase", *sig.PHASE)
         return {"physical_row_ordinal": i, "time_ms": time, "packet_id": phase["packet_id"],
                 "delay_ms": delay, "value": value}
 

@@ -5,7 +5,7 @@ import struct
 import unittest
 from types import SimpleNamespace
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_bindings import Loadout, Rounds
 from movement_evidence import Actors
 from wire_bits import WireError
@@ -71,6 +71,13 @@ class StartTests(unittest.TestCase):
         self.assertEqual(r.at(1999)["round"], 0)
         self.assertEqual(r.at(2001), {"round": 1, "event_row_ordinal": 2, "time_ms": 2000})
         self.assertIsNone(r.at(2000))  # same timestamp, no cross-table ordering
+
+    def test_a_round_tag_alone_still_identifies_a_damaged_event(self):
+        broken = dict(event(2000, 1), group="other", payload_name=None)
+        with self.assertRaisesRegex(WireError, "ability_round"):
+            Rounds([event(), broken])
+        for alias in (2.0, True, None):
+            self.assertEqual(len(Rounds([event(), dict(broken, payload_tag=alias)]).starts), 1)
 
     def test_damaged_payloads_unordered_and_skipped_numbers(self):
         rows = [[], [event(), event(2000, 2)], [event(), event(1000, 1)], [event(), event(2000, 0)],
@@ -142,6 +149,17 @@ class LoadoutTests(unittest.TestCase):
         self.assertIsNone(find(inv))
         inv.observe(4, single(obj=18))
         self.assertEqual(find(inv)["slot_net_guid"], 18)
+
+    def test_bad_handle_invalidates_current_loadout_without_destroying_earlier_history(self):
+        for key, value in (("handle", None), ("handle", 5.), ("object_net_guid", 14.), ("channel_index", 3.)):
+            inv = loadout()
+            inv.observe(1, row())
+            inv.observe(2, single())
+            with self.subTest(key=key):
+                self.assertNotEqual(inv.observe(3, dict(row(), **{key: value}))["status"], "decoded")
+                self.assertIsNone(find(inv, item=26.))
+                self.assertIsNone(find(inv))
+                self.assertIsNotNone(find(inv, 3))
 
     def test_invalid_updates_invalidate_prior_binding(self):
         for patch in (dict(value_i64=3), dict(compatible_checksum=0), dict(raw_bits=b"\x01\0", bit_count=16),

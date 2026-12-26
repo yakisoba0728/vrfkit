@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from health_history import Sections, Intervals
 from test_health_history import call, REG, DAMAGE
 from test_health_sources import event, HEAL, DECAY, CHANGE

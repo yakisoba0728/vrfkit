@@ -304,6 +304,35 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(guard.replay_path("b"), guard.VRF_DIR / "b.VRF")
         self.assertEqual(guard.replay_path("a"), guard.VRF_DIR / "a.vrf")
 
+    def test_directories_are_not_replays(self):
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        (guard.VRF_DIR / "b.vrf").mkdir()
+        self.assertEqual(guard.discover(), ["a"])
+
+    def test_ambiguous_suffixes_do_not_choose_an_input(self):
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        (guard.VRF_DIR / "b.VRF").write_bytes(b"first")
+        if (guard.VRF_DIR / "b.Vrf").exists():
+            return  # A case-insensitive volume cannot hold both candidates.
+        (guard.VRF_DIR / "b.Vrf").write_bytes(b"second")
+        code, output = self.run_main(only=("b",))
+        self.assertEqual(code, 2, output)
+        self.assertIn("ambiguous", output)
+        self.assertEqual(self.run_calls, [])
+        exact = guard.VRF_DIR / "b.vrf"
+        exact.write_bytes(b"canonical")
+        self.assertEqual(guard.replay_path("b"), exact)
+
+    def test_discovery_uses_the_same_case_rule_as_requested_ids(self):
+        (guard.VRF_DIR / "B.VRF").write_bytes(b"replay")
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        with mock.patch.object(guard.os.path, "normcase", side_effect=lambda s: str(s).lower()):
+            self.assertEqual(guard.discover(), ["a", "b"])
+            self.assertTrue(guard.replay_path("b").samefile(guard.VRF_DIR / "B.VRF"))
+
     def test_discovery_denial_fails_cleanly_before_workers_or_summary(self):
         (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
         blocked = guard.EXPORTS / "b"
@@ -339,6 +368,75 @@ class MainWiringTests(TempDirTestCase):
             (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
         self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
 
+    def test_no_sections_to_compare_on_either_side_is_a_failure(self):
+        reference = guard.EXPORTS / "a" / "metrics.json"
+        good = {"combat": {"kills": 0}}
+        for ref, ours in (({}, {}), ({"source": "a"}, good), (good, {"source": "a"})):
+            with (self.subTest(reference=ref, ours=ours),
+                  mock.patch.object(guard.cmb, "run_pipeline", return_value=(ours, "ok", ""))):
+                reference.write_text(json.dumps(ref), encoding="utf-8")
+                code, output = self.run_main(("a",))
+                self.assertEqual(code, 1, output)
+                self.assertIn("no metric sections", output)
+                self.assertFalse((self.root / "out" / "xval_summary.json").exists())
+
+    def test_the_expected_section_list_must_be_nonempty_and_distinct(self):
+        pinned = self.root / "pinned.json"
+        for names in ([], ["combat", "combat"], ["  "], ["source"]):
+            with self.subTest(names=names):
+                pinned.write_text(json.dumps({"always_exact": names}), encoding="utf-8")
+                code, output = self.run_main(("a",), ["--expect-exact", pinned])
+                self.assertEqual(code, 2, output)
+                self.assertIn("always_exact", output)
+                self.assertEqual(self.run_calls, [])
+
+    def test_work_directories_cannot_delete_a_reference_or_source(self):
+        export, bundle = guard.work_dirs("a")
+        for name, path, file, raw in (("EXPORTS", export.parent, export / "metrics.json", b'{"combat":1}'),
+                                      ("VRF_DIR", bundle, bundle / "a.vrf", b"preserve")):
+            with self.subTest(name=name), mock.patch.object(guard, name, path):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(raw)
+                result = guard.process("a")
+                self.assertEqual(result["stage"], "input", result)
+                self.assertEqual(file.read_bytes(), raw)
+                self.assertEqual(self.run_calls, [])
+
+    def test_a_linked_worker_path_is_refused_before_any_other_output_is_cleared(self):
+        export, bundle = guard.work_dirs("a")
+        export.mkdir(parents=True)
+        previous = export / "keep"
+        previous.write_bytes(b"previous")
+        other = bundle.with_name("other")
+        other.mkdir(parents=True)
+        try:
+            bundle.symlink_to(other, target_is_directory=True)
+        except OSError as exc:
+            if link_denied(exc):
+                self.skipTest(str(exc))
+            raise
+        self.assertEqual(guard.process("a")["stage"], "input")
+        self.assertEqual(previous.read_bytes(), b"previous")
+        self.assertEqual(self.run_calls, [])
+
+    def test_one_worker_cannot_delete_another_replays_linked_reference(self):
+        export, _ = guard.work_dirs("a")
+        export.mkdir(parents=True)
+        (guard.EXPORTS / "b").mkdir()
+        (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
+        source = export / "other.json"
+        source.write_bytes(b'{"combat":1}')
+        try:
+            (guard.EXPORTS / "b" / "metrics.json").symlink_to(source)
+        except OSError as exc:
+            if link_denied(exc):
+                self.skipTest(str(exc))
+            raise
+        code, output = self.run_main(("a", "b"))
+        self.assertEqual(code, 2, output)
+        self.assertEqual(source.read_bytes(), b'{"combat":1}')
+        self.assertEqual(self.run_calls, [])
+
     def test_pinned_summary_alias_is_refused_before_work_starts(self):
         out = self.root / "out"
         (out / "nested").mkdir(parents=True)
@@ -366,6 +464,18 @@ class MainWiringTests(TempDirTestCase):
                 self.assertIn("inside a work directory", output)
                 self.assertEqual(pinned.read_bytes(), original)
                 self.assertEqual(self.run_calls, [])
+
+    def test_windows_rejects_alias_names_and_oversized_process_pools_before_work(self):
+        with mock.patch.object(guard.sys, "platform", "win32"):
+            for name in ("a.", "NUL", "COM1.txt", "aux.data"):
+                with self.subTest(name=name):
+                    code, output = self.run_main((name,))
+                    self.assertEqual(code, 2, output)
+                    self.assertIn("invalid replay id", output)
+            with self.assertRaises(SystemExit) as raised:
+                self.run_main(("a",), ["--jobs", "62"])
+            self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.run_calls)
 
     def test_invalid_pool_or_negative_limit_fails_before_work(self):
         for key, value in (("--limit", "-1"), ("--jobs", "-1"), ("--jobs", "0")):

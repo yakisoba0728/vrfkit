@@ -35,11 +35,12 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
-from export_scan import declaration_groups, declaration_members
-from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
-                       iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
+from export_scan import SAMPLED_26, declaration_groups, declaration_members, release_builds
+from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups,
+                       column_records, fastarray_header, iter_selected, load_net_guids, raw_hex, read_parquet,
+                       require_text_columns, require_u32_keys, same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -58,28 +59,15 @@ INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet", "actor
 #: The CNC field that carries the items, by its declared identity.
 FRAGMENT_INFO = ("FragmentInfo", 2225407835)
 
-
-def _builds(*versions: str) -> frozenset[str]:
-    return frozenset(f"++Ares-Core+release-{v}" for v in versions)
-
-
 #: (route, stream) -> builds whose windows all decoded exactly and passed the
 #: independent checks: measured, not supported. Another build rejects as
 #: `unvalidated_build`, an empty set as `unvalidated_checkpoint_route`.
 ACCEPTED_BUILDS = {
-    ("bare_patch_volume", "fields"): _builds(
-        "11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
-        "12.00", "12.01", "12.02", "12.03", "12.04", "12.05", "12.06", "12.07",
-        "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.10", "13.11",
-        "china-13.11"),
+    ("bare_patch_volume", "fields"): SAMPLED_26 - release_builds("13.09"),
     ("bare_patch_volume", "checkpoint_fields"): frozenset(),
-    ("declared_class", "fields"): _builds("12.09", "13.01", "13.02", "13.04", "13.05", "13.10",
-                                          "china-13.11"),
+    ("declared_class", "fields"): release_builds("12.09 13.01 13.02 13.04 13.05 13.10 china-13.11"),
     ("declared_class", "checkpoint_fields"): frozenset(),
 }
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path", "handle", "field_name",
-           "compatible_checksum", "bit_count", "raw_bits"]
 #: Larger arrays reject before any element is read (measured maximum: 8).
 MAX_ARRAY_COUNT = 4096
 
@@ -363,16 +351,19 @@ def _selected_rows(path, checkpoint, collect):
     groups, names = pa.array(list(ROUTE_BY_GROUP)), pa.array(list(WINDOW_KINDS))
     return iter_selected(path, columns, lambda b: pc.and_(
         text_mask(b, "group_path", pc.is_in, groups),
-        text_mask(b, "field_name", pc.is_in, names)), collect=collect)
+        text_mask(b, "field_name", pc.is_in, names)), collect=collect,
+        presence=("projected", VALUE_COLUMNS), text_columns=("group_path", "field_name"))
 
 
 def owner_classes(export_dir: Path) -> dict:
     """actor GUID -> set of class paths on its `open` events."""
     owners = {}
     table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
-    for row in column_records(table):
-        if row["event"] == "open" and row["class_path"]:
-            owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"])
+    require_text_columns(table.schema, "event", "class_path")
+    for i, row in enumerate(column_records(table)):
+        if row["event"] == "open":
+            require_u32_keys(i, row, "actors", "actor_net_guid")
+            owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"] or None)
     return owners
 
 
@@ -381,7 +372,7 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
     route = ROUTE_BY_GROUP[row["group_path"]]
     record = {"population": population, "physical_row_ordinal": ordinal, "route": route,
               "window_kind": WINDOW_KINDS[row["field_name"]],
-              "identity": {k: v for k, v in row.items() if k != "raw_bits"},
+              "identity": {k: v for k, v in row.items() if k not in ("raw_bits", "projected")},
               "raw_bits_hex": raw_hex(row["raw_bits"])}
     items, counts = [], Counter()
     try:
@@ -391,7 +382,9 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
         if build not in accepted:
             raise WireError("unvalidated_build")
         # REP_LAYOUT_TAIL rows carry handle 0 and UNRESOLVED_CNC rows u32::MAX.
-        if row["handle"] != (0 if row["field_name"] == REP_LAYOUT_TAIL else 0xFFFFFFFF):
+        expected = 0 if row["field_name"] == REP_LAYOUT_TAIL else 0xFFFFFFFF
+        if (row["handle"] != expected or not same_coordinates(row, row)
+                or row["compatible_checksum"] is not None or row.get("projected")):
             raise WireError("route_identity")
         entries, items, counts = decode_window(row["raw_bits"], row["bit_count"], schema)
         record["status"] = "decoded_exact"
@@ -505,11 +498,8 @@ def _write(export_dir: Path, stage: Path, collect) -> dict:
             "cnc_group": {str(h): list(i) for h, i in sorted(schema.cnc.items())},
             "cnc_declared_slots": schema.cnc_slots, "schema_error": schema.error,
             "resolved_names": resolved_names(schema)},
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
-        "extractor_sha256": sha(Path(__file__)),
-        "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
-        "windows_sha256": sha(stage / "windows.ndjson"),
-        "items_sha256": sha(stage / "items.ndjson"),
+        **stream_hashes(stage, __file__, "windows", "items", extractor=Path(__file__).name,
+                        wire_bits="wire_bits.py"),
         "scope": ("GroundVolumeComponent FragmentInfo cells decoded with the replay's own "
                   "declared names; resolved_names by exact (name, checksum); Status "
                   "enumerator names for the 13.06 declaration only; no ability or player "
@@ -517,21 +507,15 @@ def _write(export_dir: Path, stage: Path, collect) -> dict:
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True, help="New directory outside the export")
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        console(f"ground-volumes: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    if receipt["rejection_reasons"]:
-        print(json.dumps(receipt["rejection_reasons"], sort_keys=True), file=sys.stderr)
-    return 1 if receipt["counts"]["rejected"] else 0
+def main(argv=None) -> int:
+    def rejected(receipt):
+        if receipt["rejection_reasons"]:
+            print(json.dumps(receipt["rejection_reasons"], sort_keys=True), file=sys.stderr)
+        return receipt["counts"]["rejected"]
+
+    return run_report_cli(__doc__.split("\n\n")[0], extract, "ground-volumes", argv,
+                          out_help="New directory outside the export", summaries=("counts",),
+                          error_detail=True, failure=rejected, formatter_class=argparse.RawDescriptionHelpFormatter)
 
 
 if __name__ == "__main__":

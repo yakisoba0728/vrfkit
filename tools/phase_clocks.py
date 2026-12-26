@@ -13,7 +13,7 @@ from combat_reports import _typed
 from effect_links import witness
 from inventory_slots import BUILDS
 from team_state import GAME
-from wire_bits import WireError
+from wire_bits import WireError, same_coordinates, valid_window
 
 PROPERTY = "Phase"
 END = "ClientGamePhaseEnded.OldPhase"
@@ -29,6 +29,14 @@ NEW = 3954716686
 OLD = 3848100358
 INITIAL = 959494593
 NEXT = {1: (2,), 2: (3,), 3: (4,), 4: (5,), 5: (2, 6), 6: (2,)}
+
+
+def phase_actor(roster, row):
+    """Both transition and clock samples must come from the live actor itself."""
+    if roster.build not in BUILDS or row["object_net_guid"] is not None or not same_coordinates(row, row):
+        return False
+    opened = roster.actors.on_channel(row)
+    return bool(opened and not row["actor_net_guid"] & 1 and opened["class_path"] == row["group_path"].removesuffix(CNC))
 
 
 class Decoder:
@@ -54,12 +62,9 @@ class Decoder:
         return row["field_name"] in NAMES or (row["group_path"], row["handle"]) in self.routes
 
     def _read(self, row):
-        actor, group, h = row["actor_net_guid"], row["group_path"], row["handle"]
-        opened = self.roster.actors.at(actor, row)
+        group, h = row["group_path"], row["handle"]
         route = self.routes.get((group, h))
-        if (not route or self.roster.build not in BUILDS or not opened or actor & 1
-                or opened["class_path"] != group.removesuffix(CNC)
-                or opened["channel_index"] != row["channel_index"] or row["object_net_guid"] is not None):
+        if not route or not phase_actor(self.roster, row):
             raise WireError("phase_route")
         path, crc, child = route
         name, _, arg = path.partition(".")
@@ -73,8 +78,7 @@ class Decoder:
                 raise WireError("phase_parameter")
         _typed(row, "value_i64")
         value = row["value_i64"]
-        if (value not in NEXT or type(row["bit_count"]) is not int
-                or row["bit_count"] != 8 or row["raw_bits"] != bytes([value])):
+        if value not in NEXT or not valid_window(row["raw_bits"], row["bit_count"], 8) or row["raw_bits"][0] != value:
             raise WireError("phase_value")
         return value
 

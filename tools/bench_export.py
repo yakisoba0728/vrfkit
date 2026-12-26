@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import shutil
 import statistics
 import sys
 import tempfile
@@ -24,7 +23,7 @@ import time
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_json, console, path_exists
+from atomic_io import atomic_write_json, console, is_file, path_exists
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "bench.json"
@@ -65,17 +64,14 @@ def time_export(exe: Path, replay: Path, repeats: int,
     """Wall-clock seconds for each of `repeats` full export runs."""
     samples = []
     for _ in range(repeats):
-        out = Path(tempfile.mkdtemp(prefix="vrfkit-bench-"))
-        try:
+        with tempfile.TemporaryDirectory(prefix="vrfkit-bench-", ignore_cleanup_errors=True) as root:
             start = time.perf_counter()
             # The CLI stages beside --out. Keep both paths under the private root.
-            code, text = sc.export_or_exit(exe, replay, out / "export", checkpoints, timeout=1800)
+            code, text = sc.export_or_exit(exe, replay, Path(root) / "export", checkpoints, timeout=1800)
             elapsed = time.perf_counter() - start
             if code != 0:
                 raise SystemExit(f"export failed ({code}):\n{text[-2000:]}")
             samples.append(elapsed)
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
     return samples
 
 
@@ -83,7 +79,7 @@ def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", type=Path, required=True,
                     help="release vrfkit binary (a debug build measures nothing)")
-    ap.add_argument("--replay", type=Path, required=True,
+    ap.add_argument("--replay", type=sc.input_path, required=True,
                     help="replay to export; see VRFKIT_CORPUS_DIR in CONTRIBUTING")
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     ap.add_argument("--repeats", type=int, default=5)
@@ -160,20 +156,19 @@ def main() -> int:
         return sc.missing_input(f"no replay at {args.replay}", False)
     key = TIMINGS[args.checkpoints]
     try:
+        if not is_file(args.replay) or args.update and not sc.replay_name(args.replay.name):
+            raise ValueError("replay must name a .vrf file")
         stored = sc.load_baseline(args.baseline, label="replay")
-    except ValueError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 2
-    same_replay = stored.get("replay") == args.replay.name
-    refused = refuse_baseline(args, stored, same_replay, key)
-    if refused is not None:
-        return refused
-    try:
+        same_replay = stored.get("replay") == args.replay.name
+        refused = refuse_baseline(args, stored, same_replay, key)
+        if refused is not None:
+            return refused
         samples = measure(args, stored, same_replay, key)
-    except ValueError as exc:
+        seconds = float(statistics.median(samples))
+        positive_finite(seconds, "median time")
+    except (ValueError, OverflowError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    seconds = statistics.median(samples)
     print(f"{key}: median {seconds:.3f}s over {args.repeats} runs "
           f"(min {min(samples):.3f}, max {max(samples):.3f})")
 

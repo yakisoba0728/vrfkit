@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import health_history as history
 
 HEAL, DECAY = "MulticastNotifyHeal", "MulticastNotifyOverhealDecay"

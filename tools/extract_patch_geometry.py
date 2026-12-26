@@ -9,13 +9,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 import json
-from pathlib import Path
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, report_hashes, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, report_hashes, report_tool, sha256_file as sha, write_line
 from domain_report import source_files
 from effect_links import witness
 import extract_ground_volumes as ground
@@ -24,7 +23,7 @@ import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, column_records, iter_selected, read_parquet, text_mask
+from wire_bits import PendingTuples, WireError, column_records, iter_selected, read_parquet, same_coordinates, text_mask
 
 INPUTS = ground.INPUTS
 PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
@@ -68,17 +67,15 @@ def prefixes(export, *, pending=None):
                 yield stream, i, row
 
 
-def _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict):
+def _write_prefix(build, stream, row, i, patches, declared, guids, conflict):
     if stream != "fields":
         raise WireError("unvalidated_checkpoint_route")
     if conflict:
         raise WireError("declaration_conflict")
-    actor = row["actor_net_guid"]
-    patch = patches.get(actor)
-    if patch is None:
+    patch = patches.get(row["actor_net_guid"])
+    if patch is None or not same_coordinates(row, row):
         raise WireError("component_actor")
-    if (row["channel_index"] != patch.channel(row, opened[actor])
-            or row["packet_id"] < opened[actor]["packet_id"]):
+    if row["channel_index"] != patch.channel(row):
         raise WireError("component_prefix_channel")
     record = components.decode(build, patch, row, i, declared, guids)
     name = record["declaration"][0]
@@ -108,10 +105,10 @@ def _count(comparison, counts):
             counts[("no_matching_ray", "one_matching_ray", "multiple_matching_rays")[min(k, 2)]] += 1
 
 
-def _component(build, patch, start, windows, guids, bad, counts, reasons, output):
+def _component(build, patch, windows, guids, bad, counts, reasons, output):
     base = {
         "patch_net_guid": patch.actor, "patch_class": patch.path, "component_net_guid": patch.component,
-        "open": start, "close_ms": patch.closed, "prefix": patch.prefix, "history": None,
+        "open": patch.opening, "close_ms": patch.closed, "prefix": patch.prefix, "history": None,
         "frame": None, "child_matches_shape": None, "final": None,
     }
     if bad:
@@ -120,7 +117,7 @@ def _component(build, patch, start, windows, guids, bad, counts, reasons, output
         counts["unobserved"] += 1
         return dict(base, status="unobserved")
     try:
-        summary, writes = profile(build, patch, start, windows, guids)
+        summary, writes = profile(build, patch, windows, guids)
     except WireError as exc:
         if str(exc) != "component_ground_window":  # Already counted by the ground reader.
             reasons[str(exc)] += 1
@@ -149,13 +146,7 @@ def write(export, stage):
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"
     declared = main_declarations(manifest).get(ground.CLASS_GROUP, {})
     guids = registries(export, False)[0][None]
-    events = list(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
-    patches = actors(events)
-    opened = {}
-    for r in events:
-        if r["event"] == "open" and r["actor_net_guid"] in patches:
-            opened.setdefault(r["actor_net_guid"], r)  # a later open here is a wake-up
-    del events
+    patches = actors(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     counts["actor_wakes"] = sum(len(p.woken) for p in patches.values())
     reasons, bad = Counter(), set()
@@ -164,7 +155,7 @@ def write(export, stage):
         for stream, i, row in rows:
             counts["prefix_rows"] += 1
             try:
-                record = _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict)
+                record = _write_prefix(build, stream, row, i, patches, declared, guids, conflict)
                 counts["prefix_decoded"] += 1
             except WireError as exc:
                 reasons[str(exc)] += 1
@@ -185,7 +176,7 @@ def write(export, stage):
     with (stage / "components.ndjson").open("w", encoding="utf-8", newline="\n") as summaries, \
             (stage / "fragments.ndjson").open("w", encoding="utf-8", newline="\n") as output:
         for actor, patch in patches.items():
-            record = _component(build, patch, opened[actor], groups[actor], guids,
+            record = _component(build, patch, groups[actor], guids,
                                 actor in bad, counts, reasons, output)
             write_line(summaries, record)
     counts["rejected"] = source["counts"]["rejected"] + sum(reasons.values())
@@ -199,19 +190,15 @@ def write(export, stage):
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-geometry-")
-
-
 def report_failures(receipt):
     if receipt["counts"]["rejected"]:
         print(json.dumps([receipt["rejection_reasons"], receipt["ground_rejection_reasons"]]), file=sys.stderr)
     return receipt["counts"]["rejected"]
 
 
-def main():
-    return run_report_cli(__doc__, extract, "patch-geometry", summaries=("counts",),
-                          error_detail=True, failure=report_failures)
+extract, main = report_tool(
+    __doc__, "patch-geometry", INPUTS, write, prefix=".patch-geometry-",
+    summaries=("counts",), error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

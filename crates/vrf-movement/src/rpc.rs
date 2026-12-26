@@ -28,7 +28,8 @@ pub(crate) const COMPONENT_DATA_STREAM_HANDLE: u32 = 3;
 /// A property header or length that does not fit the payload, or an updates
 /// array declaring more than 256 entries. Other losses are counted in
 /// [`RpcDecodeResult::error_count`] and [`RpcDecodeResult::skipped_properties`].
-/// Moves emitted before an error stand.
+/// Moves emitted before an error stand. Use [`RpcDecodeReport::decode`]
+/// to keep prefix counts after a hard failure.
 pub fn decode_movement_rpc(
     reader: &mut BitReader<'_>,
     mut emit: impl FnMut(MovementMove),
@@ -45,9 +46,9 @@ pub fn decode_movement_rpc(
 /// `reader` must be bounded to the RPC payload's exact declared bit length.
 pub fn decode_movement_rpc_with_context(
     reader: &mut BitReader<'_>,
-    mut emit: impl FnMut(MovementMove, MovementContext),
+    emit: impl FnMut(MovementMove, MovementContext),
 ) -> Result<RpcDecodeResult, MovementError> {
-    decode_rpc::<false>(reader, |movement, _, context| emit(movement, context))
+    RpcDecodeReport::decode(reader, emit).into_result()
 }
 
 /// [`decode_movement_rpc_with_context`] that also reads, instead of skipping,
@@ -60,27 +61,88 @@ pub fn decode_movement_rpc_with_context(
 /// `reader` must be bounded to the RPC payload's exact declared bit length.
 pub fn decode_movement_rpc_raw(
     reader: &mut BitReader<'_>,
-    mut emit: impl FnMut(MovementMoveRaw, MovementContext),
+    emit: impl FnMut(MovementMoveRaw, MovementContext),
 ) -> Result<RpcDecodeResult, MovementError> {
-    decode_rpc::<true>(reader, |movement, wire, context| {
-        emit(MovementMoveRaw { movement, wire }, context);
-    })
+    RpcDecodeReport::decode_raw(reader, emit).into_result()
+}
+
+/// Counts and the first outer framing error for one movement RPC. Unlike
+/// a `Result`, this keeps prefix counts even if the last property is cut.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[must_use = "check whether the complete raw RPC must be retained"]
+pub struct RpcDecodeReport {
+    /// Counts through the last successful read. These include recoverable
+    /// errors and moves already emitted, even on a hard framing failure.
+    pub counts: RpcDecodeResult,
+    /// Error that stopped decoding, in addition to [`RpcDecodeResult::error_count`].
+    pub failure: Option<MovementError>,
+}
+
+impl RpcDecodeReport {
+    /// Like [`decode_movement_rpc_with_context`], keeping prefix counts on
+    /// error. Bound `reader` to exactly one RPC.
+    pub fn decode(
+        reader: &mut BitReader<'_>,
+        mut emit: impl FnMut(MovementMove, MovementContext),
+    ) -> Self {
+        Self::read::<false>(reader, |movement, _, context| emit(movement, context))
+    }
+
+    /// Like [`decode_movement_rpc_raw`], keeping prefix counts on error.
+    /// Bound `reader` to exactly one RPC.
+    pub fn decode_raw(
+        reader: &mut BitReader<'_>,
+        mut emit: impl FnMut(MovementMoveRaw, MovementContext),
+    ) -> Self {
+        Self::read::<true>(reader, |movement, wire, context| {
+            emit(MovementMoveRaw { movement, wire }, context);
+        })
+    }
+
+    /// Whether errors or unknown properties require keeping the original bits.
+    #[must_use]
+    pub fn requires_raw(&self) -> bool {
+        self.failure.is_some()
+            || self.counts.error_count != 0
+            || self.counts.skipped_properties != 0
+    }
+
+    fn read<const RAW: bool>(
+        reader: &mut BitReader<'_>,
+        emit: impl FnMut(MovementMove, MovementWire, MovementContext),
+    ) -> Self {
+        let mut counts = RpcDecodeResult::default();
+        let failure = decode_rpc::<RAW>(reader, &mut counts, emit).err();
+        Self { counts, failure }
+    }
+
+    fn into_result(self) -> Result<RpcDecodeResult, MovementError> {
+        self.failure.map_or(Ok(self.counts), Err)
+    }
 }
 
 fn decode_rpc<const RAW: bool>(
     reader: &mut BitReader<'_>,
+    result: &mut RpcDecodeResult,
     mut emit: impl FnMut(MovementMove, MovementWire, MovementContext),
-) -> Result<RpcDecodeResult, MovementError> {
-    let mut result = RpcDecodeResult::default();
+) -> Result<(), MovementError> {
     // A set prefix is outside the observed format. Keep the batch raw.
     if reader.at_end() {
-        return Ok(result);
+        return Ok(());
     }
     result.error_count = u32::from(reader.read_bit()?);
 
     let mut array_ordinal = 0;
-    while !reader.at_end() {
+    loop {
+        if reader.at_end() {
+            // A property ending on the RPC boundary is still missing its
+            // zero handle. Keep the decoded prefix and retain the raw RPC.
+            result.error_count += 1;
+            break;
+        }
         let Some((handle, payload_bits)) = reader.read_packed_field_header()? else {
+            result.error_count += u32::from(!reader.at_end());
             break;
         };
 
@@ -89,13 +151,13 @@ fn decode_rpc<const RAW: bool>(
                 reader.skip_bits(1)?;
                 result.fast_forward_flags += 1;
             } else {
-                skip_property(reader, payload_bits, &mut result)?;
+                skip_property(reader, payload_bits, result)?;
             }
             continue;
         }
 
         let mut sub = reader.sub_reader(u64::from(payload_bits))?;
-        match decode_updates_array::<RAW>(&mut sub, array_ordinal, &mut result, &mut emit) {
+        match decode_updates_array::<RAW>(&mut sub, array_ordinal, result, &mut emit) {
             // A cut capacity or index read: the array's own window bounds the
             // loss, so it is counted and the next property still decodes.
             Err(MovementError::Bit(_)) => result.error_count += 1,
@@ -104,13 +166,7 @@ fn decode_rpc<const RAW: bool>(
         array_ordinal += 1;
     }
 
-    // A 0 handle before the end leaves the rest unread. A drift can make the
-    // very first read return 0, which uncounted is exactly an empty RPC.
-    if !reader.at_end() {
-        result.error_count += 1;
-    }
-
-    Ok(result)
+    Ok(())
 }
 
 fn skip_property(
@@ -229,12 +285,12 @@ fn decode_single_update<const RAW: bool>(
                 // `reader` is past the whole stream before it is decoded, so a
                 // failure inside it cannot misplace the next handle.
                 let mut stream = reader.sub_reader(u64::from(payload_bits))?;
-                if let Some(guid) = shooter_guid {
+                if let Some(guid) = shooter_guid.filter(|guid| *guid != 0) {
                     attempt_component::<RAW>(&mut stream, guid, context, result, emit);
                 } else {
-                    // No GUID: handle 2 was not 32 bits (counted above) or has
-                    // not arrived, and a single pass cannot rewind to it, so
-                    // the moves are dropped. An update hitting both adds two.
+                    // Handle 2 can be missing, null (the no-object marker)
+                    // or malformed (counted separately). Do not reuse a
+                    // previous GUID or apply one arriving later.
                     result.error_count += 1;
                 }
                 context.component_ordinal += 1;
@@ -291,7 +347,7 @@ fn decode_component_data_stream<const RAW: bool>(
 /// Native byte array: a signed 32-bit byte count, exactly that many payload
 /// bytes and one unused-bit-count byte. Returns the logical payload, without
 /// the high unused bits: empty only for a zero byte count.
-#[inline]
+#[inline(always)]
 fn read_envelope<'a>(
     reader: &mut BitReader<'a>,
     result: &mut RpcDecodeResult,
@@ -331,7 +387,7 @@ fn read_envelope<'a>(
 /// header and an optional discrepancy header, with nothing left over.
 #[inline]
 fn read_component_footer(
-    mut components: BitReader<'_>,
+    components: BitReader<'_>,
     result: &mut RpcDecodeResult,
 ) -> Result<(), MovementError> {
     // Exact empty input and discrepancy components occupy the last 32 bits.
@@ -348,6 +404,15 @@ fn read_component_footer(
             return Ok(());
         }
     }
+    read_variable_footer(components, result)
+}
+
+// Keep the variable-length and diagnostic paths out of the per-move fast path.
+#[inline(never)]
+fn read_variable_footer(
+    mut components: BitReader<'_>,
+    result: &mut RpcDecodeResult,
+) -> Result<(), MovementError> {
     let end_bit = components.read_u16()?;
     let minimum = components.position() + 8;
     if u64::from(end_bit) < minimum || u64::from(end_bit) > components.len_bits() {

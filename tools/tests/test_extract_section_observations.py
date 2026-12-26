@@ -299,6 +299,86 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(len(document["observations"][0]["source_rows"]), len(rows))
         self.assertEqual(set(document["route_declarations"][route]), {"outer", "parameters"})
 
+    def test_only_canonical_array_indexes_and_names_authorize_state(self):
+        for label in ("[00].ChangedComponent", "[\u0660].ChangedComponent", "[0].ChangedComponent\n",
+                      "[" + "0" * 5000 + "].ChangedComponent"):
+            data = fixture()
+            child = data[1][1][1]
+            child["field_name"] = child["field_name"].split("[")[0] + label
+            with self.subTest(label=label[:25]):
+                result = parse_fixture(data)
+                self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+                self.assertEqual(result["source_rows"][1]["field_name"], child["field_name"])
+
+    def test_nonminimal_parent_and_high_padding_bits_are_invalid(self):
+        for malformed in ("index", "padding"):
+            data = fixture()
+            parent = data[1][-1][1]
+            raw = parent["raw_bits"]
+            if malformed == "index":
+                parent["raw_bits"] = raw[:1] + b"\x03\0" + raw[2:]
+                parent["bit_count"] += 8
+            else:
+                self.assertNotEqual(parent["bit_count"] % 8, 0)
+                parent["raw_bits"] = raw[:-1] + bytes([raw[-1] | 128])
+            with self.subTest(malformed=malformed):
+                self.assertEqual(parse_fixture(data)["section_state"]["status"], "invalid")
+
+    def test_shared_actor_and_component_guid_is_invalid_for_state(self):
+        route, rows, manifest = fixture()
+        for _, row in rows:
+            row["object_net_guid"] = row["actor_net_guid"]
+        for records in (rows, as_tuples(rows)):
+            with self.subTest(type=type(records[0][1])):
+                result = parse_fixture((route, records, manifest))
+                self.assertTrue(result["schema_errors"])
+                self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
+    def test_coordinate_aliases_and_missing_clocks_cannot_authorize_state(self):
+        for name in (*tool.COORDINATE_COLUMNS[:5], "handle", "compatible_checksum"):
+            for value in (None, -1, 2**32, float(fixture()[1][0][1][name])):
+                if value is None and name == "object_net_guid":
+                    continue
+                data = fixture()
+                for _, r in data[1]:
+                    if name != "compatible_checksum" or r["compatible_checksum"] is not None:
+                        r[name] = value
+                for rows in (data[1], as_tuples(data[1])):
+                    with self.subTest(name=name, value=value, packed=isinstance(rows[0][1], tuple)):
+                        result = parse_fixture((data[0], rows, data[2]))
+                        self.assertTrue(result["schema_errors"])
+                        self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
+    def test_reset_never_treats_an_unrelated_parameter_as_a_scalar(self):
+        route, rows, manifest = fixture("MulticastSectionLifeChange")
+        for name in ("AnotherRoute.LifeResult", None, 123):
+            bad = dict(rows[-1][1], field_name=name)
+            items = [*rows, (len(rows), bad)]
+            for group in (items, as_tuples(items)):
+                with self.subTest(name=name, tuples=group is not items):
+                    observation = parse_fixture((route, group, manifest))
+                    self.assertTrue(observation["schema_errors"])
+                    self.assertFalse(observation["section_state"]["eligible_for_state_comparison"])
+                    self.assertEqual(observation["source_rows"][-1]["field_name"], name)
+
+    def test_group_identifiers_cannot_coerce_row_coordinates(self):
+        route, rows, manifest = fixture()
+        identity = tool.coordinate_key(rows[0][1])
+        for i in (0, 1, 2, 3, 4, 6):
+            wrong = (*identity[:i], float(identity[i]), *identity[i + 1:])
+            with self.subTest(index=i):
+                item = tool.parse_group(route, wrong, rows, {}, 1, tool.declarations(manifest))
+                self.assertTrue(item["schema_errors"])
+                self.assertFalse(item["section_state"]["eligible_for_state_comparison"])
+
+    def test_duplicate_route_name_or_checksum_cannot_shadow_an_exact_outer_entry(self):
+        for change in ({"name": "Foreign"}, {"compatible_checksum": 0}):
+            _, _, manifest = fixture()
+            fields = manifest["net_field_export_groups"][0]["fields"]
+            fields.append(dict(fields[0], handle=83, **change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "outer"):
+                tool.declarations(manifest)
+
     def test_all_five_complete_raw_arrays_match(self):
         for route in RULES:
             with self.subTest(route=route):
@@ -429,6 +509,25 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(parse_fixture(data, {1: "NotHealthDamageSection"})["section_state"]["health_section_status"], "array_without_health_section")
         two = fixture(sections=[(1, 10.0, 1.0, True), (2, 20.0, 1.0, True)])
         self.assertEqual(parse_fixture(two, {1: "HealthDamageSection", 2: "HealthDamageSection"})["section_state"]["health_section_status"], "multiple_exact_health_sections")
+
+    def test_two_slots_cannot_claim_one_interpreted_top_level_parameter(self):
+        for route in RULES:
+            for name in RULES[route][2:4]:
+                if name is None:
+                    continue
+                _, _, manifest = fixture(route)
+                fields = manifest["net_field_export_groups"][1]["fields"]
+                fields.append(dict(next(f for f in fields if f["name"] == name), handle=80))
+                with self.subTest(route=route, name=name), self.assertRaisesRegex(tool.InputError, "duplicate"):
+                    tool.declarations(manifest)
+
+    def test_unrelated_repeated_parameter_identities_are_preserved(self):
+        route, rows, manifest = fixture()
+        fields = manifest["net_field_export_groups"][1]["fields"]
+        for handle in (70, 71):
+            fields.append({"handle": handle, "name": "Opaque", "compatible_checksum": 1234})
+        self.assertEqual(len(tool.declarations(manifest)[route]["parameters"]), 8)
+        self.assertTrue(parse_fixture((route, rows, manifest))["section_state"]["eligible_for_state_comparison"])
 
     def test_duplicate_outer_handle_is_rejected(self):
         data = fixture()

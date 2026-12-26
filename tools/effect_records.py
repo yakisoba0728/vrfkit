@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from export_scan import is_u32
 import spike_calls as wire
 from wire_bits import WireError
 
@@ -30,7 +31,9 @@ def _value(entry):
 
 
 def _later(a, b):
-    return (a["last"] < b["first"] and a["time_ms"] <= b["time_ms"] and a["packet_id"] <= b["packet_id"])
+    # A rejected command still ends an interval. Its clocks may be malformed.
+    return (a["last"] < b["first"] and is_u32(b["time_ms"]) and is_u32(b["packet_id"])
+            and a["time_ms"] <= b["time_ms"] and a["packet_id"] <= b["packet_id"])
 
 
 def _game(a, b):
@@ -101,7 +104,7 @@ class Records:
         if not call or not actor:
             return None
         write = _one(self.writes.get((call["time_ms"], actor, name), ()))
-        if write and _later(call, write) and (limit is None or write["first"] < limit["first"]):
+        if write and _later(call, write) and (limit is None or _later(write, limit)):
             return write
         return None
 
@@ -131,7 +134,7 @@ class Records:
                 continue
             if (not _later(prev, command) or not _game(start, command)
                     or command.get("character_net_guid", start["character_net_guid"]) != start["character_net_guid"]):
-                return {}, None
+                return {}, command
             prev = found[fn] = command
             i += 1
         return found, self.calls[i] if i < len(self.calls) else None

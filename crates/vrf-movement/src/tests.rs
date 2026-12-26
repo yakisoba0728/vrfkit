@@ -1236,3 +1236,89 @@ fn unknown_handles_are_skipped_by_their_length_at_both_levels() {
     assert_eq!(result.skipped_property_bits, 26);
     assert_eq!(result.fast_forward_flags, 0);
 }
+
+#[test]
+fn a_nonempty_rpc_must_end_with_its_own_zero_handle() {
+    let stream = real_stream(&[build_move(true, 42, 1.0, 2.0, 3.0)]);
+    let mut rpc = build_rpc_payload(8, &stream);
+    assert_eq!(decode(&rpc).0.error_count, 0);
+    rpc.truncate(rpc.len() - 8);
+    let (result, moves) = decode(&rpc);
+    assert_eq!(moves.len(), 1);
+    assert_eq!(result.component_complete, 1);
+    assert_eq!(result.error_count, 1, "the RPC itself is incomplete");
+
+    // The fast-forward property also needs a terminator. Zero payload
+    // bits remain the separately supported empty RPC.
+    let mut only_flag = BitWriter::new();
+    only_flag.bit(false).int_packed(1).int_packed(1).bit(true);
+    let flags = decode(&only_flag).0;
+    assert_eq!((flags.fast_forward_flags, flags.error_count), (1, 1));
+    assert_eq!(decode(&[false]).0.error_count, 1);
+    assert_eq!(decode(&[]).0.error_count, 0);
+}
+
+#[test]
+fn null_character_references_cannot_attribute_a_component() {
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    // Both the fast prefix and a replacement in the ordinary property loop.
+    for previous in [false, true] {
+        let mut update = BitWriter::new();
+        if previous {
+            update
+                .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
+                .int_packed(32)
+                .u32(22);
+        }
+        update.extend_bits(&update_with_stream(0, &stream));
+        let array = updates_array(&[update, update_with_stream(44, &stream)]);
+        let (counts, moves) = decode(&wrap_updates_array(&array));
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].shooter_character_net_guid, 44);
+        assert_eq!(counts.component_streams, 1);
+        assert_eq!(counts.error_count, 1, "the orphaned stream");
+    }
+}
+
+#[test]
+fn reports_keep_prefixes_while_the_result_api_still_returns_the_outer_error() {
+    use crate::{MovementError, RpcDecodeReport};
+
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    let mut rpc = build_rpc_payload(22, &stream);
+    rpc.truncate(rpc.len() - 8);
+    rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
+        .int_packed(16)
+        .int_packed(257)
+        .int_packed(0);
+    let bytes = pack(&rpc);
+    let reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+    let mut rows = Vec::new();
+    let plain = RpcDecodeReport::decode(&mut reader.clone(), |m, context| {
+        rows.push((m.timestamp, context));
+    });
+    let mut wire_rows = Vec::new();
+    let raw = RpcDecodeReport::decode_raw(&mut reader.clone(), |m, context| {
+        wire_rows.push((m.movement.timestamp, context));
+    });
+    assert_eq!(rows.len(), 1);
+    assert_eq!(wire_rows, rows);
+    for report in [plain, raw] {
+        assert!(report.requires_raw());
+        assert!(matches!(
+            report.failure,
+            Some(MovementError::TooManyUpdates(257))
+        ));
+        assert_eq!(report.counts.total_moves, 1);
+        assert_eq!(report.counts.component_complete, 1);
+        assert_eq!(report.counts.error_count, 0);
+    }
+    assert!(matches!(
+        decode_movement_rpc(&mut reader.clone(), |_| {}),
+        Err(MovementError::TooManyUpdates(257))
+    ));
+    assert!(matches!(
+        decode_movement_rpc_raw(&mut reader.clone(), |_, _| {}),
+        Err(MovementError::TooManyUpdates(257))
+    ));
+}

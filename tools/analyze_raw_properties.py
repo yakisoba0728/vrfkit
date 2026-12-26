@@ -39,7 +39,8 @@ import pyarrow.parquet as pq
 import corpus_scan
 from atomic_io import load_manifest
 from check_component_remaps import is_cnc_row
-from wire_bits import VALUE_COLUMNS, column_rows, present, text_mask, value_masks
+from export_scan import RELEASE_LABEL as BUILD_LABEL
+from wire_bits import VALUE_COLUMNS, column_rows, present, require_selected_keys, text_mask, value_masks
 
 
 CLASS_NET_CACHE_SUFFIX = "_ClassNetCache"
@@ -47,36 +48,16 @@ CLASS_NET_CACHE_SUFFIX = "_ClassNetCache"
 DEFAULT_BUILD_COUNT = 3
 #: A build label is ``MM.mm`` or, for a regional branch, ``china-MM.mm``; the
 #: header spells them ``release-13.04`` / ``release-china-13.11``.
-BUILD_LABEL = r"(?:china-)?\d+\.\d+"
-BUILD_PATTERN = re.compile(rf"release-({BUILD_LABEL})")
+BUILD_PATTERN = re.compile(rf"(?:\+\+Ares-Core\+)?release-({BUILD_LABEL})")
 #: Seconds one ``vrfkit`` child may run: an inspect reads one header; an export
 #: decodes a whole replay. A hung child must end the run, not stall it.
 INSPECT_TIMEOUT_SECONDS = 120
 EXPORT_TIMEOUT_SECONDS = 3600
-FIELD_COLUMNS = (
-    "packet_id",
-    "channel_index",
-    "actor_net_guid",
-    "object_net_guid",
-    "group_path",
-    "handle",
-    "field_name",
-    "compatible_checksum",
-    "bit_count",
-    "raw_bits",
-    *VALUE_COLUMNS,
-)
-UNNAMED_COLUMNS = (
-    "packet_id",
-    "channel_index",
-    "actor_net_guid",
-    "object_net_guid",
-    "group_path",
-    "handle",
-    "compatible_checksum",
-    "bit_count",
-    "raw_bits",
-)
+UPDATE_KEYS = ("packet_id", "channel_index", "actor_net_guid")
+_IDENTITY = (*UPDATE_KEYS, "object_net_guid", "group_path", "handle")
+_PAYLOAD = ("compatible_checksum", "bit_count", "raw_bits")
+UNNAMED_COLUMNS = (*_IDENTITY, *_PAYLOAD)
+FIELD_COLUMNS = (*_IDENTITY, "field_name", *_PAYLOAD, *VALUE_COLUMNS)
 
 
 # Structural keys are intentionally private implementation details.  They are
@@ -86,42 +67,33 @@ BlockShape = tuple[str, tuple[tuple[int, int | None, int], ...]]
 
 
 @dataclass
-class Recurrence:
-    """Occurrence and payload-variation evidence for one structural shape."""
+class Occurrences:
+    """One row per field write in signatures, one per update in block shapes."""
 
     rows: int = 0
     replay_ordinals: set[int] = field(default_factory=set)
-    builds: set[str] = field(default_factory=set)
     rows_by_build: Counter[str] = field(default_factory=Counter)
+
+    def record(self, replay_ordinal: int, build: str) -> None:
+        self.rows += 1
+        self.replay_ordinals.add(replay_ordinal)
+        self.rows_by_build[build] += 1
+
+
+@dataclass
+class Recurrence(Occurrences):
+    """Only field signatures also compare their meaningful payload bits."""
+
     first_payload_digest: bytes | None = None
     payload_varied: bool = False
 
-    def observe(
-        self, payload: bytes, replay_ordinal: int, build: str,
-    ) -> None:
+    def observe(self, payload: bytes, replay_ordinal: int, build: str) -> None:
         digest = hashlib.blake2b(payload, digest_size=16).digest()
         if self.first_payload_digest is None:
             self.first_payload_digest = digest
         elif digest != self.first_payload_digest:
             self.payload_varied = True
-        self.rows += 1
-        self.replay_ordinals.add(replay_ordinal)
-        self.builds.add(build)
-        self.rows_by_build[build] += 1
-
-
-@dataclass
-class BlockRecurrence:
-    blocks: int = 0
-    replay_ordinals: set[int] = field(default_factory=set)
-    builds: set[str] = field(default_factory=set)
-    blocks_by_build: Counter[str] = field(default_factory=Counter)
-
-    def observe(self, replay_ordinal: int, build: str) -> None:
-        self.blocks += 1
-        self.replay_ordinals.add(replay_ordinal)
-        self.builds.add(build)
-        self.blocks_by_build[build] += 1
+        self.record(replay_ordinal, build)
 
 
 @dataclass
@@ -143,18 +115,13 @@ class Inventory:
     unnamed_sentinel_handle_rows: Counter[str] = field(default_factory=Counter)
     unnamed_zero_rows: Counter[str] = field(default_factory=Counter)
     unnamed_byte_aligned_rows: Counter[str] = field(default_factory=Counter)
-    unnamed_widths: dict[str, Counter[int]] = field(
-        default_factory=lambda: defaultdict(Counter)
-    )
+    unnamed_widths: dict[str, Counter[int]] = field(default_factory=lambda: defaultdict(Counter))
     signatures: dict[FieldShape, Recurrence] = field(default_factory=dict)
-    block_shapes: dict[BlockShape, BlockRecurrence] = field(default_factory=dict)
+    block_shapes: dict[BlockShape, Occurrences] = field(default_factory=dict)
 
     @property
     def integrity_failures(self) -> int:
-        return (
-            sum(self.unnamed_without_raw_rows.values())
-            + sum(self.unnamed_wrong_length_rows.values())
-        )
+        return self.unnamed_without_raw_rows.total() + self.unnamed_wrong_length_rows.total()
 
 
 @dataclass(frozen=True)
@@ -166,8 +133,17 @@ class ReplayCandidate:
 
 def parse_build(text: str) -> str | None:
     """Read the public build label from redacted ``vrfkit inspect`` output."""
-    match = BUILD_PATTERN.search(text)
-    return match.group(1) if match else None
+    branches = [line.partition(":")[2].strip() for line in text.splitlines() if line.lstrip().startswith("Branch:")]
+    if len(branches) > 1:
+        return None
+    match = BUILD_PATTERN.fullmatch(branches[0] if branches else text)
+    if match:
+        try:
+            build_sort_key(match[1])
+        except ValueError:  # Python may reject a decimal too long for int().
+            return None
+        return match[1]
+    return None
 
 
 def build_sort_key(label: str) -> tuple[str, int, int]:
@@ -181,7 +157,15 @@ def build_sort_key(label: str) -> tuple[str, int, int]:
 def newest_builds(labels: Iterable[str], count: int = DEFAULT_BUILD_COUNT) -> tuple[str, ...]:
     """The `count` highest release labels, oldest first, compared as
     ``(region, major, minor)``."""
+    if type(count) is not int or count <= 0:
+        raise ValueError("build count must be positive")
     return tuple(sorted(set(labels), key=build_sort_key)[-count:])
+
+
+def _run(vrfkit, verb, replay, *options, errors, timeout):
+    # Capture diagnostics even on failure. The parser can echo private paths.
+    return subprocess.run([str(vrfkit), verb, str(replay), *options], capture_output=True,
+                          text=True, encoding="utf-8", errors=errors, timeout=timeout)
 
 
 def inspect_build(vrfkit: Path, replay: Path) -> str | None:
@@ -189,15 +173,8 @@ def inspect_build(vrfkit: Path, replay: Path) -> str | None:
     # Strict: the build label is parsed out of this text, and vrfkit writes
     # UTF-8, so a decode failure means corrupt output and must be loud.
     try:
-        result = subprocess.run(
-            [str(vrfkit), "inspect", str(replay), "--redact-identifiers"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="strict",
-            check=False,
-            timeout=INSPECT_TIMEOUT_SECONDS,
-        )
+        result = _run(vrfkit, "inspect", replay, "--redact-identifiers",
+                      errors="strict", timeout=INSPECT_TIMEOUT_SECONDS)
     except (subprocess.TimeoutExpired, OSError):
         # Counted as an unreadable header; the exception text carries the path.
         return None
@@ -212,6 +189,8 @@ def stratified_sample(
     """Deterministically span the observed file-size range (size is only a
     coordinate, never printed): the first N filenames would overrepresent a
     filename prefix, the newest N one capture session."""
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("limit must be positive")
     ordered = sorted(candidates, key=lambda item: (item.size, item.path.name))
     if limit >= len(ordered):
         return ordered
@@ -221,23 +200,20 @@ def stratified_sample(
     return [ordered[index] for index in indices]
 
 
-def _payload_is_zero(payload: bytes, bit_count: int) -> bool:
-    """Whether every meaningful payload bit is zero. The final byte is masked
-    for third-party Parquet that keeps arbitrary padding (vrfkit clears it)."""
-    full_bytes, remaining_bits = divmod(bit_count, 8)
-    if any(payload[:full_bytes]):
-        return False
-    if remaining_bits and len(payload) > full_bytes:
-        return (payload[full_bytes] & ((1 << remaining_bits) - 1)) == 0
-    return True
+def _meaningful_bits(payload: bytes, bit_count: int) -> bytes:
+    """Mask third-party padding in both the zero test and the variation tally."""
+    full, remainder = divmod(bit_count, 8)
+    if remainder and len(payload) > full:
+        return payload[:full] + bytes([payload[full] & ((1 << remainder) - 1)])
+    return payload[:full]
 
 
 def _manifest_build(export_dir: Path) -> str:
     label = load_manifest(export_dir).get("replay_build")
-    build = parse_build(label) if isinstance(label, str) else None
-    if build is None:
+    match = BUILD_PATTERN.fullmatch(label) if isinstance(label, str) else None
+    if not match:
         raise ValueError("manifest has no release build label")
-    return build
+    return match[1]
 
 
 def _observe_unnamed_rows(
@@ -252,15 +228,15 @@ def _observe_unnamed_rows(
         packet_id, channel_index, actor_net_guid, object_net_guid,
         group_path, handle, checksum, bit_count, raw,
     ) in column_rows(selected):
-        bit_count = int(bit_count)
+        if not isinstance(raw, bytes):
+            raise ValueError("expected a binary raw_bits payload")
         if len(raw) != (bit_count + 7) // 8:
             wrong_length += 1
         widths[bit_count] += 1
         if bit_count % 8 == 0:
             aligned += 1
-        if _payload_is_zero(raw, bit_count):
-            zero += 1
-        handle = int(handle)
+        payload = _meaningful_bits(raw, bit_count)
+        zero += not any(payload)
         if checksum is not None:
             checksummed += 1
         if handle == 2**32 - 1:
@@ -270,15 +246,9 @@ def _observe_unnamed_rows(
         if recurrence is None:
             recurrence = Recurrence()
             signatures[signature] = recurrence
-        recurrence.observe(raw, replay_ordinal, build)
+        recurrence.observe(payload, replay_ordinal, build)
 
-        block_key = (
-            int(packet_id),
-            int(channel_index),
-            int(actor_net_guid),
-            object_net_guid,
-            group_path,
-        )
+        block_key = packet_id, channel_index, actor_net_guid, object_net_guid, group_path
         unnamed_blocks[block_key].append((handle, checksum, bit_count))
     inventory.unnamed_raw_rows[build] += selected.num_rows
     for counter, count in (
@@ -301,9 +271,7 @@ def analyze_export(
     with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as parquet:
         missing = set(FIELD_COLUMNS) - set(parquet.schema_arrow.names)
         if missing:
-            raise ValueError(
-                f"fields.parquet is missing {len(missing)} required column(s)"
-            )
+            raise ValueError(f"fields.parquet is missing {len(missing)} required column(s)")
 
         # The adapter's key for one property update. Actor and object IDs group
         # this replay only; never copied into Inventory, they cannot be reported.
@@ -318,13 +286,7 @@ def analyze_export(
         # Only unnamed property rows with a payload (under 0.2% of a 13.06 export)
         # reach Python, in physical order; every other counter is an Arrow mask count.
         for batch in parquet.iter_batches(columns=list(FIELD_COLUMNS), use_threads=False):
-            prop = text_mask(
-                batch,
-                "group_path",
-                lambda column: pc.invert(
-                    pc.match_substring(column, CLASS_NET_CACHE_SUFFIX)
-                ),
-            )
+            prop = pc.invert(text_mask(batch, "group_path", pc.match_substring, CLASS_NET_CACHE_SUFFIX))
             if prop.null_count:
                 raise ValueError("fields.parquet: null group_path")
             # An unresolved ClassNetCache block keeps its leaf's bare group name.
@@ -342,6 +304,8 @@ def analyze_export(
             add(inventory.unnamed_typed_rows, pc.and_(unnamed, typed))
             add(inventory.unnamed_without_raw_rows, pc.and_(unnamed, pc.invert(has_raw)))
 
+            require_selected_keys(batch, unnamed, (*UPDATE_KEYS, "handle", "bit_count"),
+                                  ("object_net_guid", "compatible_checksum"))
             selected = batch.select(UNNAMED_COLUMNS).filter(pc.and_(unnamed, has_raw))
             if selected.num_rows:
                 _observe_unnamed_rows(inventory, selected, build, replay_ordinal,
@@ -349,8 +313,8 @@ def analyze_export(
 
         for block_key, fields in unnamed_blocks.items():
             shape = (block_key[-1], tuple(fields))
-            recurrence = inventory.block_shapes.setdefault(shape, BlockRecurrence())
-            recurrence.observe(replay_ordinal, build)
+            recurrence = inventory.block_shapes.setdefault(shape, Occurrences())
+            recurrence.record(replay_ordinal, build)
 
         inventory.replay_count += 1
         inventory.build_replays[build] += 1
@@ -369,15 +333,8 @@ def export_and_analyze(
         # "replace": the captured text is never read (only the exit code
         # decides), so a decode error must not turn a finished export into a
         # crash.
-        result = subprocess.run(
-            [str(vrfkit), "export", str(replay.path), "--out", str(output)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=EXPORT_TIMEOUT_SECONDS,
-        )
+        result = _run(vrfkit, "export", replay.path, "--out", str(output),
+                      errors="replace", timeout=EXPORT_TIMEOUT_SECONDS)
         if result.returncode != 0:
             # Do not include captured stdout/stderr: parsers often echo source
             # paths in I/O failures, and this report promises not to expose one.
@@ -413,69 +370,53 @@ def _build_document(inventory: Inventory, build: str, eligible: int, analyzed: i
         "unnamed_nonzero_payload_rows": preserved - zero,
         "unnamed_byte_aligned_rows": aligned,
         "unnamed_non_byte_aligned_rows": preserved - aligned,
-        "unnamed_widths_bits": {
-            str(bits): count
-            for bits, count in sorted(inventory.unnamed_widths[build].items())
-        },
+        "unnamed_widths_bits": {str(bits): n for bits, n in sorted(inventory.unnamed_widths[build].items())},
     }
 
 
 def _build_reuse(signatures: list, shapes: list, build: str) -> dict:
     """How much of one build's signatures and layouts other builds also use."""
+    def counts(items):
+        return (sum(item.rows_by_build[build] > 0 for item in items),
+                sum(item.rows_by_build[build] for item in items),
+                sum(item.rows_by_build[build] for item in items if len(item.rows_by_build) > 1))
+
+    fields, rows, shared_rows = counts(signatures)
+    layouts, updates, shared_updates = counts(shapes)
     return {
-        "field_signatures": sum(item.rows_by_build[build] > 0 for item in signatures),
-        "signature_rows": sum(item.rows_by_build[build] for item in signatures),
-        "rows_using_cross_build_signature": sum(
-            item.rows_by_build[build] for item in signatures if len(item.builds) > 1),
-        "layouts": sum(item.blocks_by_build[build] > 0 for item in shapes),
-        "layout_updates": sum(item.blocks_by_build[build] for item in shapes),
-        "updates_using_cross_build_layout": sum(
-            item.blocks_by_build[build] for item in shapes if len(item.builds) > 1),
+        "field_signatures": fields, "signature_rows": rows, "rows_using_cross_build_signature": shared_rows,
+        "layouts": layouts, "layout_updates": updates, "updates_using_cross_build_layout": shared_updates,
     }
 
 
 def _recurrence_document(inventory: Inventory, builds: list) -> dict:
     signatures = list(inventory.signatures.values())
     shapes = list(inventory.block_shapes.values())
-    ranked_shapes = sorted(
-        inventory.block_shapes.items(), key=lambda item: item[1].blocks, reverse=True
-    )[:12]
+    ranked = sorted(inventory.block_shapes.items(), key=lambda item: item[1].rows, reverse=True)[:12]
+
+    def repeated(items):
+        return (sum(item.rows for item in items if item.rows > 1),
+                sum(len(item.replay_ordinals) > 1 for item in items),
+                sum(len(item.rows_by_build) > 1 for item in items))
+
+    rows, multi_replay, multi_build = repeated(signatures)
+    updates, reused_layouts, shared_layouts = repeated(shapes)
     return {
-        "field_signatures": len(signatures),
-        "rows_in_repeated_signatures": sum(
-            item.rows for item in signatures if item.rows > 1
-        ),
-        "signatures_seen_in_multiple_replays": sum(
-            len(item.replay_ordinals) > 1 for item in signatures
-        ),
-        "signatures_seen_in_multiple_builds": sum(
-            len(item.builds) > 1 for item in signatures
-        ),
+        "field_signatures": len(signatures), "rows_in_repeated_signatures": rows,
+        "signatures_seen_in_multiple_replays": multi_replay,
+        "signatures_seen_in_multiple_builds": multi_build,
         "repeated_constant_payload_signatures": sum(
-            item.rows > 1 and not item.payload_varied for item in signatures
-        ),
+            item.rows > 1 and not item.payload_varied for item in signatures),
         "varying_payload_signatures": sum(item.payload_varied for item in signatures),
-        "property_updates_with_unnamed_rows": sum(item.blocks for item in shapes),
-        "distinct_unnamed_layouts": len(shapes),
-        "updates_in_repeated_layouts": sum(
-            item.blocks for item in shapes if item.blocks > 1
-        ),
-        "layouts_seen_in_multiple_replays": sum(
-            len(item.replay_ordinals) > 1 for item in shapes
-        ),
-        "layouts_seen_in_multiple_builds": sum(
-            len(item.builds) > 1 for item in shapes
-        ),
+        "property_updates_with_unnamed_rows": sum(item.rows for item in shapes),
+        "distinct_unnamed_layouts": len(shapes), "updates_in_repeated_layouts": updates,
+        "layouts_seen_in_multiple_replays": reused_layouts,
+        "layouts_seen_in_multiple_builds": shared_layouts,
         "per_build": {build: _build_reuse(signatures, shapes, build) for build in builds},
         "top_anonymous_layouts": [
-            {
-                "rank": rank,
-                "updates": recurrence.blocks,
-                "fields_per_update": len(shape[1]),
-                "replays": len(recurrence.replay_ordinals),
-                "builds": len(recurrence.builds),
-            }
-            for rank, (shape, recurrence) in enumerate(ranked_shapes, 1)
+            {"rank": rank, "updates": item.rows, "fields_per_update": len(shape[1]),
+             "replays": len(item.replay_ordinals), "builds": len(item.rows_by_build)}
+            for rank, (shape, item) in enumerate(ranked, 1)
         ],
     }
 
@@ -512,68 +453,45 @@ def summary_document(
     }
 
 
-def _build_lines(build: str, d: dict, replays: int, widths: list) -> list[str]:
-    return [
-        f"=== release-{build} aggregate ===",
-        f"replays: {replays}",
-        f"field rows: {d['field_rows']}",
-        f"replicated-property rows: {d['replicated_property_rows']}",
-        f"raw-only property rows: {d['raw_only_property_rows']} "
-        f"({_percent(d['raw_only_property_rows'], d['replicated_property_rows'])})",
-        f"named raw-only / unnamed rows: {d['named_raw_only_rows']} / {d['unnamed_rows']}",
-        f"unnamed rows preserving raw_bits: {d['unnamed_raw_rows']} "
-        f"({_percent(d['unnamed_raw_rows'], d['unnamed_rows'])})",
-        f"unnamed typed / missing raw_bits: {d['unnamed_typed_rows']} / {d['unnamed_missing_raw_rows']}",
-        f"unnamed raw_bits with wrong byte length: {d['unnamed_wrong_raw_length_rows']}",
-        "unnamed rows with compatible checksum / sentinel handle: "
-        f"{d['unnamed_checksum_rows']} / {d['unnamed_sentinel_handle_rows']}",
-        "unnamed zero / nonzero payload rows: "
-        f"{d['unnamed_zero_payload_rows']} / {d['unnamed_nonzero_payload_rows']}",
-        "unnamed byte-aligned / non-byte-aligned rows: "
-        f"{d['unnamed_byte_aligned_rows']} / {d['unnamed_non_byte_aligned_rows']}",
-        "top unnamed widths (bits:rows): "
-        + (", ".join(f"{bits}:{count}" for bits, count in widths) or "none"),
-        "",
-    ]
+def _build_text(build: str, data: dict, replays: int, widths: list) -> str:
+    return """=== release-{build} aggregate ===
+replays: {replays}
+field rows: {field_rows}
+replicated-property rows: {replicated_property_rows}
+raw-only property rows: {raw_only_property_rows} ({raw_percent})
+named raw-only / unnamed rows: {named_raw_only_rows} / {unnamed_rows}
+unnamed rows preserving raw_bits: {unnamed_raw_rows} ({preserved_percent})
+unnamed typed / missing raw_bits: {unnamed_typed_rows} / {unnamed_missing_raw_rows}
+unnamed raw_bits with wrong byte length: {unnamed_wrong_raw_length_rows}
+unnamed rows with compatible checksum / sentinel handle: {unnamed_checksum_rows} / {unnamed_sentinel_handle_rows}
+unnamed zero / nonzero payload rows: {unnamed_zero_payload_rows} / {unnamed_nonzero_payload_rows}
+unnamed byte-aligned / non-byte-aligned rows: {unnamed_byte_aligned_rows} / {unnamed_non_byte_aligned_rows}
+top unnamed widths (bits:rows): {widths}
+""".format(build=build, replays=replays, **data,
+           raw_percent=_percent(data["raw_only_property_rows"], data["replicated_property_rows"]),
+           preserved_percent=_percent(data["unnamed_raw_rows"], data["unnamed_rows"]),
+           widths=", ".join(f"{bits}:{count}" for bits, count in widths) or "none")
 
 
-def _recurrence_lines(recurrence: dict) -> list[str]:
-    layouts = recurrence["top_anonymous_layouts"]
-    return [
-        "=== Anonymous structural recurrence ===",
-        f"field signatures: {recurrence['field_signatures']}",
-        f"rows in repeated signatures: {recurrence['rows_in_repeated_signatures']}",
-        "signatures seen in multiple replays / builds: "
-        f"{recurrence['signatures_seen_in_multiple_replays']} / "
-        f"{recurrence['signatures_seen_in_multiple_builds']}",
-        "repeated signatures with constant / varying payload: "
-        f"{recurrence['repeated_constant_payload_signatures']} / "
-        f"{recurrence['varying_payload_signatures']}",
-        "property updates containing unnamed rows: "
-        f"{recurrence['property_updates_with_unnamed_rows']}",
-        f"distinct unnamed layouts: {recurrence['distinct_unnamed_layouts']}",
-        f"updates in repeated layouts: {recurrence['updates_in_repeated_layouts']}",
-        "layouts seen in multiple replays / builds: "
-        f"{recurrence['layouts_seen_in_multiple_replays']} / "
-        f"{recurrence['layouts_seen_in_multiple_builds']}",
-        "per-build structural reuse:",
-        *(
-            f"  release-{build}: {item['field_signatures']} signatures; "
-            f"{item['rows_using_cross_build_signature']}/"
-            f"{item['signature_rows']} rows use a cross-build signature; "
-            f"{item['layouts']} layouts; "
-            f"{item['updates_using_cross_build_layout']}/"
-            f"{item['layout_updates']} updates use a cross-build layout"
-            for build, item in recurrence["per_build"].items()
-        ),
-        "top anonymous layouts (rank:updates,fields,replays,builds):",
-        *(
-            f"  {layout['rank']}:{layout['updates']},{layout['fields_per_update']},"
-            f"{layout['replays']},{layout['builds']}"
-            for layout in layouts
-        ),
-        *([] if layouts else ["  none"]),
-    ]
+def _recurrence_text(data: dict) -> str:
+    reuse = ("\n  release-{build}: {field_signatures} signatures; "
+             "{rows_using_cross_build_signature}/{signature_rows} rows use a cross-build signature; "
+             "{layouts} layouts; {updates_using_cross_build_layout}/{layout_updates} updates use a cross-build layout")
+    layout = "  {rank}:{updates},{fields_per_update},{replays},{builds}"
+    return """=== Anonymous structural recurrence ===
+field signatures: {field_signatures}
+rows in repeated signatures: {rows_in_repeated_signatures}
+signatures seen in multiple replays / builds: {signatures_seen_in_multiple_replays} / {signatures_seen_in_multiple_builds}
+repeated signatures with constant / varying payload: {repeated_constant_payload_signatures} / {varying_payload_signatures}
+property updates containing unnamed rows: {property_updates_with_unnamed_rows}
+distinct unnamed layouts: {distinct_unnamed_layouts}
+updates in repeated layouts: {updates_in_repeated_layouts}
+layouts seen in multiple replays / builds: {layouts_seen_in_multiple_replays} / {layouts_seen_in_multiple_builds}
+per-build structural reuse:{reuse}
+top anonymous layouts (rank:updates,fields,replays,builds):
+{layouts}""".format(
+        **data, reuse="".join(reuse.format(build=build, **row) for build, row in data["per_build"].items()),
+        layouts="\n".join(layout.format_map(row) for row in data["top_anonymous_layouts"]) or "  none")
 
 
 def render_report(
@@ -585,27 +503,18 @@ def render_report(
 ) -> str:
     """Render aggregate-only output; structural keys never leave this function."""
     document = summary_document(inventory, eligible_by_build, selected_by_build, excluded, recursive)
-    lines = [
-        "=== Raw replicated-property inventory (identifier-redacted) ===",
-        (
-            f"corpus scope: {sum(eligible_by_build.values())} eligible replay(s); "
-            f"{excluded} replay(s) excluded by non-recursive discovery"
-            if not recursive
-            else f"corpus scope: {sum(eligible_by_build.values())} eligible replay(s); recursive"
-        ),
-    ]
-    for build in sorted(eligible_by_build):
-        lines.append(
-            f"release-{build}: {eligible_by_build[build]} eligible, "
-            f"{selected_by_build[build]} analyzed"
-        )
+    scope = "recursive" if recursive else f"{excluded} replay(s) excluded by non-recursive discovery"
+    lines = ["=== Raw replicated-property inventory (identifier-redacted) ===",
+             f"corpus scope: {document['scope']['eligible_replays']} eligible replay(s); {scope}"]
+    for build, data in document["builds"].items():
+        lines.append(f"release-{build}: {data['eligible_replays']} eligible, {data['analyzed_replays']} analyzed")
 
     lines.append("")
     for build in sorted(selected_by_build):
         # The widths rank by count, ties in the inventory's insertion order.
-        lines += _build_lines(build, document["builds"][build], inventory.build_replays[build],
-                              inventory.unnamed_widths[build].most_common(12))
-    lines += _recurrence_lines(document["structural_recurrence"])
+        lines.append(_build_text(build, document["builds"][build], inventory.build_replays[build],
+                                 inventory.unnamed_widths[build].most_common(12)))
+    lines.append(_recurrence_text(document["structural_recurrence"]))
     lines += [
         "",
         "integrity: FAIL -- unnamed property payload preservation "
@@ -622,33 +531,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vrfkit", type=Path)
     parser.add_argument("corpus", type=Path)
-    parser.add_argument(
-        "--build",
-        action="append",
-        dest="builds",
-        help=f"release label to include, e.g. 13.04 or china-13.11; repeatable (default: the newest {DEFAULT_BUILD_COUNT} builds found)",
-    )
+    parser.add_argument("--build", action="append", dest="builds",
+                        help="release label to include, e.g. 13.04 or china-13.11; repeatable "
+                             f"(default: the newest {DEFAULT_BUILD_COUNT} builds found)")
     parser.add_argument("--recursive", action="store_true")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument(
-        "--limit-per-build",
-        type=int,
-        default=6,
-        help="deterministic size-stratified sample per build (default: 6)",
-    )
-    selection.add_argument(
-        "--all",
-        action="store_true",
-        help="analyze every replay in the selected builds",
-    )
-    parser.add_argument(
-        "--format",
-        choices=("text", "json"),
-        default="text",
-        help="aggregate report format (default: text)",
-    )
+    selection.add_argument("--limit-per-build", type=int, default=6,
+                           help="deterministic size-stratified sample per build (default: 6)")
+    selection.add_argument("--all", action="store_true", help="analyze every replay in the selected builds")
+    parser.add_argument("--format", choices=("text", "json"), default="text",
+                        help="aggregate report format (default: text)")
     args = parser.parse_args(argv)
-    if args.limit_per_build is not None and args.limit_per_build < 1:
+    if args.limit_per_build < 1:
         parser.error("--limit-per-build must be at least 1")
     if any(re.fullmatch(BUILD_LABEL, build) is None for build in args.builds or ()):
         parser.error("--build must be a release label such as 13.04 or china-13.11")
@@ -691,12 +585,8 @@ def _discover_candidates(args, requested: set):
 def _select_replays(args, candidates, builds: tuple) -> list:
     selected: list[ReplayCandidate] = []
     for build in builds:
-        build_candidates = candidates[build]
-        selected.extend(
-            sorted(build_candidates, key=lambda item: item.path.name)
-            if args.all
-            else stratified_sample(build_candidates, args.limit_per_build)
-        )
+        available = candidates[build]
+        selected.extend(available if args.all else stratified_sample(available, args.limit_per_build))
     selected.sort(key=lambda item: (item.build, item.size, item.path.name))
     return selected
 
@@ -704,12 +594,14 @@ def _select_replays(args, candidates, builds: tuple) -> list:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     requested = set(args.builds or ())
-    if not args.vrfkit.is_file():
-        print("ERROR: vrfkit executable not found", file=sys.stderr)
-        return 2
-    if not args.corpus.is_dir():
-        print("ERROR: corpus directory not found", file=sys.stderr)
-        return 2
+    try:
+        for exists, label in ((args.vrfkit.is_file, "vrfkit executable"), (args.corpus.is_dir, "corpus directory")):
+            if not exists():
+                print(f"ERROR: {label} not found", file=sys.stderr)
+                return 2
+    except OSError as error:
+        print(f"ERROR: {type(error).__name__} checking input, identifiers redacted", file=sys.stderr)
+        return 1
 
     discovered = _discover_candidates(args, requested)
     if isinstance(discovered, int):
@@ -720,15 +612,15 @@ def main(argv: list[str] | None = None) -> int:
     selected = _select_replays(args, candidates, builds)
 
     if unreadable:
-        print(
-            f"ERROR: {unreadable} replay header(s) unreadable; identifiers redacted",
-            file=sys.stderr,
-        )
+        print(f"ERROR: {unreadable} replay header(s) unreadable; identifiers redacted", file=sys.stderr)
         return 1
     if not selected:
         print("ERROR: no replay matched the selected builds", file=sys.stderr)
         return 2
 
+    if missing := sorted(build for build in requested if not eligible[build]):
+        print("ERROR: no replay matched build(s): " + ", ".join(missing), file=sys.stderr)
+        return 2
     inventory = Inventory()
     for ordinal, replay in enumerate(selected, 1):
         try:
@@ -737,20 +629,11 @@ def main(argv: list[str] | None = None) -> int:
         # or field metadata, so none escapes as a traceback. The type and a
         # run-local ordinal keep the failure visible, and the exit is 1.
         except Exception as error:
-            print(
-                f"ERROR: replay-{ordinal:04d}: {type(error).__name__}; "
-                "source identifier redacted",
-                file=sys.stderr,
-            )
+            print(f"ERROR: replay-{ordinal:04d}: {type(error).__name__}; source identifier redacted", file=sys.stderr)
             return 1
 
-    report_args = dict(
-        inventory=inventory,
-        eligible_by_build=eligible,
-        selected_by_build=Counter(item.build for item in selected),
-        excluded=scan.excluded,
-        recursive=scan.recursive,
-    )
+    report_args = dict(inventory=inventory, eligible_by_build=eligible, excluded=scan.excluded,
+                       selected_by_build=Counter(item.build for item in selected), recursive=scan.recursive)
     if args.format == "json":
         print(json.dumps(summary_document(**report_args), indent=2, sort_keys=True))
     else:

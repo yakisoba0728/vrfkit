@@ -11,10 +11,12 @@
 //! like a ReplayData chunk's but with no `MemorySizeInBytes`. The plaintext is
 //! `vrf_schema::checkpoint`'s concern.
 
+use std::io::Read;
+
 use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
-use crate::error::ContainerError;
-use crate::io::{declared_body, read_fstring, read_i32, read_u32};
+use crate::error::{ContainerError, ContainerReadError};
+use crate::io::{declared_range, le_u32, read_fstring, read_i32, read_u32};
 
 /// A parsed Checkpoint chunk header plus its still-compressed archive.
 #[derive(Debug, Clone)]
@@ -59,19 +61,89 @@ pub fn parse_checkpoint_chunk(payload: &[u8]) -> Result<CheckpointChunk<'_>, Con
 pub fn parse_checkpoint_chunk_with_id(
     payload: &[u8],
 ) -> Result<CheckpointChunk<'_>, (Option<String>, ContainerError)> {
-    let mut reader = BitReader::new(payload);
-    let mut id = read_fstring(&mut reader, "checkpoint id", MAX_ARCHIVE_FSTRING_BYTES)
-        .map_err(|error| (None, error))?;
-    parse_body(payload, reader, &mut id).map_err(|error| (Some(id), error))
+    let header = parse_header(payload, payload.len())?;
+    Ok(CheckpointChunk {
+        id: header.id,
+        group: header.group,
+        metadata: header.metadata,
+        time1: header.time1,
+        time2: header.time2,
+        size_in_bytes: header.archive.len() as i32,
+        archive: &payload[header.archive],
+        trailing_bytes: header.trailing_bytes,
+    })
 }
 
-// Take the id only after the last fallible read, so both outcomes own it
-// without cloning it or parsing the prefix again.
-fn parse_body<'a>(
-    payload: &'a [u8],
-    mut reader: BitReader<'a>,
+/// The six fields at the start of a checkpoint, without its archive bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckpointHeader {
+    pub id: String,
+    pub group: String,
+    pub metadata: String,
+    pub time1: u32,
+    pub time2: u32,
+    /// Byte range relative to the start of the chunk payload. Its length
+    /// is the declared archive size, before any decompression.
+    pub archive: std::ops::Range<usize>,
+    /// Only bytes outside that range following the archive are counted.
+    pub trailing_bytes: usize,
+}
+
+/// Read the checkpoint header at the current position. Supply the payload
+/// size from a previously range-checked [`crate::read_chunk_header`]. On
+/// success the source is positioned at the start of the archive. Its
+/// declared span must fit `size`, but its bytes are never read or verified.
+/// At most three bounded FStrings and six 32-bit words are buffered.
+///
+/// A structural failure retains the checkpoint id if it could be parsed.
+/// A source I/O failure while buffering the prefix has no parsed id.
+pub fn read_checkpoint_header_with_id(
+    reader: impl Read,
+    size: usize,
+) -> Result<CheckpointHeader, (Option<String>, ContainerReadError)> {
+    let header =
+        read_prefix(reader.take(size as u64)).map_err(|e| (None, ContainerReadError::Io(e)))?;
+    parse_header(&header, size).map_err(|(id, e)| (id, e.into()))
+}
+
+// Only frame the three strings here. Leave validation, including the
+// first invalid length or short read, to the ordinary slice parser.
+fn read_prefix(mut source: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(128);
+    for _ in 0..3 {
+        let start = bytes.len();
+        if source.by_ref().take(4).read_to_end(&mut bytes)? != 4 {
+            return Ok(bytes);
+        }
+        let count = i64::from(le_u32(&bytes, start) as i32);
+        let len = if count < 0 { -2 * count } else { count };
+        if len > MAX_ARCHIVE_FSTRING_BYTES
+            || source.by_ref().take(len as u64).read_to_end(&mut bytes)? != len as usize
+        {
+            return Ok(bytes);
+        }
+    }
+    source.take(12).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn parse_header(
+    bytes: &[u8],
+    size: usize,
+) -> Result<CheckpointHeader, (Option<String>, ContainerError)> {
+    let mut reader = BitReader::new(bytes);
+    let mut id = read_fstring(&mut reader, "checkpoint id", MAX_ARCHIVE_FSTRING_BYTES)
+        .map_err(|error| (None, error))?;
+    parse_body(reader, size, &mut id).map_err(|error| (Some(id), error))
+}
+
+// Move the id only after all fallible reads, so either result owns it.
+fn parse_body(
+    mut reader: BitReader<'_>,
+    size: usize,
     id: &mut String,
-) -> Result<CheckpointChunk<'a>, ContainerError> {
+) -> Result<CheckpointHeader, ContainerError> {
     let group = read_fstring(&mut reader, "checkpoint group", MAX_ARCHIVE_FSTRING_BYTES)?;
     let metadata = read_fstring(
         &mut reader,
@@ -80,25 +152,22 @@ fn parse_body<'a>(
     )?;
     let time1 = read_u32(&mut reader, "checkpoint time1")?;
     let time2 = read_u32(&mut reader, "checkpoint time2")?;
-    let size_in_bytes = read_i32(&mut reader, "checkpoint archive size")?;
-
-    let (archive, trailing_bytes) = declared_body(
-        payload,
+    let bytes = read_i32(&mut reader, "checkpoint archive size")?;
+    let archive = declared_range(
+        size,
         &reader,
-        size_in_bytes,
+        bytes,
         |size| ContainerError::InvalidCheckpointArchiveSize { size },
         "checkpoint archive",
     )?;
-
-    Ok(CheckpointChunk {
+    Ok(CheckpointHeader {
         id: std::mem::take(id),
         group,
         metadata,
         time1,
         time2,
-        size_in_bytes,
+        trailing_bytes: size - archive.end,
         archive,
-        trailing_bytes,
     })
 }
 
@@ -275,6 +344,101 @@ mod tests {
         assert!(matches!(
             decompress_checkpoint(&[0; 8], true, true),
             Err(ContainerError::EncryptedNotSupported)
+        ));
+    }
+
+    #[test]
+    fn header_only_reads_match_every_complete_and_truncated_chunk() {
+        use std::io::Cursor;
+        for payload in [
+            build(&[1, 2, 3, 4], 3),
+            vrf_testkit::replay::checkpoint(1, &[7, 8, 9], 2),
+        ] {
+            for end in 0..=payload.len() {
+                let mut io = Cursor::new(&payload);
+                let result = read_checkpoint_header_with_id(&mut io, end);
+                assert!(io.position() <= end as u64);
+                match parse_checkpoint_chunk_with_id(&payload[..end]) {
+                    Ok(cp) => {
+                        let header = result.unwrap();
+                        assert_eq!(io.position(), header.archive.start as u64);
+                        assert_eq!(&payload[header.archive], cp.archive);
+                        assert_eq!(header.trailing_bytes, cp.trailing_bytes);
+                        assert_eq!(
+                            (header.id, header.group, header.metadata),
+                            (cp.id, cp.group, cp.metadata)
+                        );
+                        assert_eq!((header.time1, header.time2), (cp.time1, cp.time2));
+                    }
+                    Err((id, e)) => {
+                        let (read_id, read_error) = result.unwrap_err();
+                        assert_eq!(read_id, id);
+                        assert_eq!(read_error.to_string(), e.to_string(), "end={end}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_string_lengths_stop_before_buffering_their_body() {
+        use std::io::Cursor;
+        for n in [i32::MIN, -524_289, 1_048_577, i32::MAX] {
+            let mut bytes = n.to_le_bytes().to_vec();
+            bytes.extend([1; 64]);
+            let mut reader = Cursor::new(&bytes);
+            assert!(matches!(
+                read_checkpoint_header_with_id(&mut reader, bytes.len()),
+                Err((
+                    None,
+                    ContainerReadError::Container(ContainerError::FString { .. })
+                ))
+            ));
+            assert_eq!(reader.position(), 4);
+        }
+    }
+
+    #[test]
+    fn a_header_can_describe_an_unread_archive_but_never_cross_its_extent() {
+        let mut header = vec![0; 20];
+        header.extend(i32::MAX.to_le_bytes());
+        let size = header.len() + i32::MAX as usize;
+        let cp = read_checkpoint_header_with_id(header.as_slice(), size).unwrap();
+        assert_eq!(cp.archive, header.len()..size);
+        assert_eq!(cp.trailing_bytes, 0);
+        assert!(matches!(
+            read_checkpoint_header_with_id(header.as_slice(), size - 1),
+            Err((
+                Some(_),
+                ContainerReadError::Container(ContainerError::Truncated {
+                    context: "checkpoint archive",
+                    ..
+                })
+            ))
+        ));
+        header[20..].copy_from_slice(&(-1_i32).to_le_bytes());
+        assert!(matches!(
+            read_checkpoint_header_with_id(header.as_slice(), size),
+            Err((
+                Some(_),
+                ContainerReadError::Container(ContainerError::InvalidCheckpointArchiveSize {
+                    size: -1
+                })
+            ))
+        ));
+    }
+
+    #[test]
+    fn header_only_io_errors_are_distinct() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("test read failure"))
+            }
+        }
+        assert!(matches!(
+            read_checkpoint_header_with_id(Broken, 100),
+            Err((None, ContainerReadError::Io(_)))
         ));
     }
 }

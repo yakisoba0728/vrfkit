@@ -2,12 +2,12 @@
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import cellular_grid as cg
 from cellular_fixtures import ARGS, BIG, BUILD, C, DECL, FN, MEMBERS, P, T, actor, elements, grid, node
 from check_checksum_types import chain_checksum
 from wire_bits import WireError
-from wire_fixtures import malformed_windows
+from wire_fixtures import malformed_windows, rpc_key_aliases
 
 
 def read(rows, version="13.05", decl=DECL, actors=None):
@@ -15,6 +15,11 @@ def read(rows, version="13.05", decl=DECL, actors=None):
 
 
 class CellularGridTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases([r for _, r in grid()]):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(list(enumerate(changed)))
+
     def test_scalar_and_valid_flag_require_exact_binary_windows(self):
         rows = grid()
         for name, reason in (("LowestNode", "cellular_scalar_width"), ("bPatchIsValid", "cellular_valid_bit")):

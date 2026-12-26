@@ -9,9 +9,8 @@ from __future__ import annotations
 
 from collections import Counter
 
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_tool
+from domain_report import Report, source_files
 import charge_fields as charge
 import combat_stream
 import communication_calls as voice
@@ -54,9 +53,10 @@ def _windows(rows, status):
              "raw_bits_hex": row["raw_bits"].hex() if row["raw_bits"] is not None else None} for i, row in rows]
 
 
-class States:
+class States(Report):
     def __init__(self, roster, plants, files):
-        self.roster, self.files = roster, files
+        super().__init__(files, COUNTS)
+        self.roster = roster
         args = roster.build, roster.declared, roster.registry, roster.actors
         self.effects = effects.Decoder(*args)
         self.snapshot = snapshots.Decoder(*args)
@@ -71,15 +71,7 @@ class States:
         self.signals = Signals()
         self.records = Records(spike.Decoder(*args), plants)
         self.percentages = {}
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons, self.bases, self.functions = Counter(), Counter(), Counter()
-
-    def emit(self, name, record):
-        self.counts[name] += 1
-        if record.get("status", "decoded") != "decoded":
-            self.counts["rejected"] += 1
-            self.reasons[record["status"]] += 1
-        write_line(self.files[name], record)
+        self.bases, self.functions = Counter(), Counter()
 
     def _history(self, kind, i, row):
         if kind == "equipment":
@@ -159,7 +151,7 @@ class States:
             else:
                 self._history(kind, *rows[0])
         if with_checkpoints:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             for reader, rows in stream.checkpoints(export, manifest):
                 self._group("snapshots", rows, reader)
 
@@ -221,20 +213,13 @@ def write(export, stage, with_checkpoints):
         states = States(roster, stream.plants(export), files)
         states.read(export, with_checkpoints)
         states.compare()
-    return {"schema_version": 1, "replay_build": roster.build, "with_checkpoints": with_checkpoints,
-            "counts": states.counts, "rejection_reasons": states.reasons, "link_bases": states.bases,
-            "decoded_functions": states.functions,
-            **report_hashes(stage, SOURCES)}
+    return states.receipt(stage, SOURCES, roster.build, with_checkpoints=with_checkpoints,
+                          link_bases=states.bases, decoded_functions=states.functions)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".effects-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "effect state", argv, checkpoints=True,
-                          checkpoint_help="also read the checkpoint state tables")
+extract, main = report_tool(
+    __doc__, "effect state", INPUTS, write, prefix=".effects-", checkpoints=CHECKPOINTS,
+    checkpoint_help="also read the checkpoint state tables")
 
 
 if __name__ == "__main__":

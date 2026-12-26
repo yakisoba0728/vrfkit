@@ -7,7 +7,7 @@ from combat_reports import _typed
 from continuous_effects import PREFIX, SUFFIX, parameters, signature
 from continuous_values import scalar, transform
 from hold_interactions import SPAWN
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from resource_respawns import DIRECT, OBSERVED
 from team_state import GAME
 from wire_bits import WireError
@@ -53,7 +53,7 @@ def _body(roster, first, i, actor):
 
 def player(roster, first, i, row):
     _typed(row, "value_i64")
-    state = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    state = row_reference(row)
     if state not in roster.states or row["bit_count"] not in (8, 16):
         raise WireError("life_player")
     actor, _ = roster._prior(state, SPAWN, first, i)
@@ -68,7 +68,7 @@ def _reset(roster, first, i, args):
     _typed(row, "value_i64" if row["value_i64"] is not None else None)
     if row["bit_count"] not in (8, 16, 24):
         raise WireError("life_character_width")
-    target = _body(roster, first, i, reference(row["raw_bits"], row["bit_count"], row["value_i64"]))
+    target = _body(roster, first, i, row_reference(row))
     for name in ("249", "Translation", "Scale3D"):
         _typed(args[name], "value_str")
     xyz, point, scale = (transform(args[k]) for k in ("249", "Translation", "Scale3D"))

@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import patch_geometry as geo
 from wire_bits import WireError
 
@@ -43,6 +43,17 @@ class GeometryTests(unittest.TestCase):
             self.assertIsNone(v["path"])
         with self.assertRaises(WireError):
             geo.compare([a, square()], (0., 0.), 415.)
+
+    def test_non_numeric_frame_components_never_vote_for_a_grid(self):
+        for bad in (False, True, "0", None):
+            for xy in ((bad, 0.), (0., bad)):
+                with self.subTest(spawn=xy), self.assertRaisesRegex(WireError, "fragment_frame"):
+                    geo.compare([square()], xy, 415.)
+            with self.subTest(radius=bad), self.assertRaisesRegex(WireError, "fragment_frame"):
+                geo.compare([square()], (0., 0.), bad)
+            if bad is not None:
+                with self.subTest(yaw=bad), self.assertRaisesRegex(WireError, "fragment_frame"):
+                    geo.compare([square()], (0., 0.), 415., yaw=bad)
 
     def test_all_empty_hulls_have_no_origin_but_mixed_and_singleton_do(self):
         empty = point_item(0, 0, [], [])

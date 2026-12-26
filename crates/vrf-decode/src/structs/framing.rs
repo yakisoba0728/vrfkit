@@ -16,8 +16,9 @@ const MAX_ARRAY_COUNT: u32 = 128;
 /// (reads the window into the row and returns the label a leftover is reported
 /// under, or `None` for a name without an arm), then the window-consumed check.
 /// The order decides which error a malformed blob reports, so it is written
-/// once. Repeats are keyed on the handle: `EliminatedTeams` is one name at two.
-pub(super) fn decode_elements<'d, R>(
+/// once. Two handles can declare the same name (e.g. `EliminatedTeams`).
+/// Accept those only if the second observation leaves the row unchanged.
+pub(super) fn decode_elements<'d, R: Clone + PartialEq>(
     reader: &mut BitReader<'_>,
     context: &'static str,
     mut name_for: impl FnMut(u32) -> Result<&'d str>,
@@ -35,7 +36,7 @@ pub(super) fn decode_elements<'d, R>(
         }
         seen_indices |= 1 << index;
         let mut row = new_row(index);
-        let mut handles = [0u32; MAX_FIELDS_PER_ELEMENT as usize];
+        let mut members = [(0u32, ""); MAX_FIELDS_PER_ELEMENT as usize];
         for field_idx in 0..=MAX_FIELDS_PER_ELEMENT {
             let Some((handle, bit_count)) = read_field_header(reader)? else {
                 break;
@@ -46,14 +47,19 @@ pub(super) fn decode_elements<'d, R>(
             // Advances the parent past the window, whatever `member` reads.
             let mut sub = reader.sub_reader(u64::from(bit_count))?;
             let name = name_for(handle)?;
-            if handles[..field_idx as usize].contains(&handle) {
-                return Err(StructBlobError::DuplicateMember {
-                    name: name.to_owned(),
-                    handle,
-                    context,
-                });
+            let duplicate = || StructBlobError::DuplicateMember {
+                name: name.to_owned(),
+                handle,
+                context,
+            };
+            let seen = &members[..field_idx as usize];
+            if seen.iter().any(|&(prior, _)| prior == handle) {
+                return Err(duplicate());
             }
-            handles[field_idx as usize] = handle;
+            // Only clone on an alias. A later member must never overwrite
+            // the value we already observed in this update.
+            let prior = seen.iter().any(|&(_, n)| n == name).then(|| row.clone());
+            members[field_idx as usize] = (handle, name);
             let Some(label) = member(&mut row, name, &mut sub)? else {
                 return Err(StructBlobError::UnsupportedMember {
                     name: name.to_owned(),
@@ -62,6 +68,9 @@ pub(super) fn decode_elements<'d, R>(
                 });
             };
             ensure_member_consumed(&sub, label, handle, bit_count, context)?;
+            if prior.is_some_and(|previous| previous != row) {
+                return Err(duplicate());
+            }
         }
         rows.push(row);
     }

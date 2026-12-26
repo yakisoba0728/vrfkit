@@ -39,11 +39,13 @@ def checkpoints(src, *, corrupt=False):
             data["net_guids"].append(dict(net_guid=n, path=label, outer_net_guid=outer, checkpoint_index=cp))
         for i, (path, slots) in enumerate(snap.declarations(fx.BUILD).items()):
             data["export_groups"].append(dict(checkpoint_index=cp, ordinal=i, path_name_index=i + 4,
-                                              group_path=path, declared_slots=37))
+                                              group_path=path, declared_slots=37 if path == snap.BASE else max(slots) + 1))
             for h, (key, crc) in slots.items():
                 data["export_fields"].append(dict(checkpoint_index=cp, group_ordinal=i, path_name_index=i + 4,
                                                   handle=h, rendered_name=key, compatible_checksum=crc))
-    if corrupt:
+    if corrupt == "slots":
+        data["export_groups"][-1]["declared_slots"] = 37  # excludes tag handle 503
+    elif corrupt:
         data["export_fields"][-1]["path_name_index"] = 0
     for name, rows in data.items():
         schema = CHECKPOINT_FIELD_SCHEMA if name == "fields" else None
@@ -132,9 +134,10 @@ class ToolTests(TempDirTestCase):
                 self.assertEqual(w["raw_bits_hex"], rows[j]["raw_bits"].hex())
 
     def test_checkpoint_id_does_not_override_the_index_or_borrow_a_layout(self):
-        for corrupt in (False, True):
+        for corruption in (False, True, "slots"):
             src = normal(self.tmp(), history())
-            checkpoints(src, corrupt=corrupt)
+            checkpoints(src, corrupt=corruption)
+            corrupt = bool(corruption)
             out, counts = self.run_tool(src, cp=True, code=int(corrupt))
             self.assertEqual(counts["checkpoint_rows"], 2 * len(snap.group([snap.item()])))
             self.assertEqual(counts["snapshots"], 3)
@@ -220,6 +223,16 @@ class ToolTests(TempDirTestCase):
         result, _, _ = run_cli(tool.main, "--export-dir", src, "--out-dir", out, "--with-checkpoints")
         self.assertEqual(result, 1)
         self.assertFalse(out.exists())
+
+    def test_plant_projection_checks_required_columns_on_empty_exports(self):
+        for corrupt, error in (({"group": pa.array([], pa.binary()), "time1": []}, ValueError),
+                               ({"group": pa.array([], pa.string())}, KeyError)):
+            src = normal(self.tmp(), history())
+            pq.write_table(pa.table(corrupt), src / "events.parquet")
+            with self.subTest(schema=corrupt.keys()):
+                with self.assertRaises(error):
+                    tool.extract(src, src.parent / "states")
+                self.assertFalse((src.parent / "states").exists())
 
     def test_independent_replay_record_plant_event_and_two_attempts(self):
         # A replay record names the bomb and its own clock. Two starts

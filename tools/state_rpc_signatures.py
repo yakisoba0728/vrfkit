@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from export_scan import character_asset as _asset
 from wire_bits import WireError
 
 
@@ -27,12 +28,13 @@ class Binding:
     builds: frozenset[str]
 
 
-def _asset(asset):
-    return "/Game/Characters/" + asset + "." + asset.rsplit("/", 1)[1] + "_C"
-
-
 def _bind(command, actor, builds):
     return Binding(command, actor, frozenset(builds.split()))
+
+
+def _only(command, actor, builds):
+    """A state with one measured command and actor binding."""
+    return (_bind(command, actor, builds),)
 
 
 SCRIPT = "/Script/ShooterGame."
@@ -84,6 +86,11 @@ SHORT_BUILDS = ("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.04 12.
 PINE_BUILDS = "11.07 11.11 12.03 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"
 COVER_BUILDS = "11.06 11.08 12.00 12.01 12.03 12.07 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11"
 
+TELEPORT_OK = (_bind(EQS_OK, PINE, PINE_BUILDS), _bind(EQS_OK, SHORT, SHORT_BUILDS))
+DASH_FORCE = _only(MODULE, DOUBLE, TERRA)
+SLOW_INTRO = _only(COUNTDOWN, WAVE, MAGE_BUILDS)
+FAST_INTRO = _only(COUNTDOWN, WAVE, "13.01 13.05 13.11")
+
 PROFILES = {
     "AirBendingState": (
         _bind(BEND_STOP, _asset("Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop"), PAPRIKA),
@@ -112,28 +119,25 @@ PROFILES = {
         _bind(TRIGGER, _asset("Pine/S0/Ability_Q/Projectile_Pine_Q_TrapGrenadeUnderhand"),
               "11.11 12.03 13.01 13.02 13.04 13.05 13.10 13.11"),
     ),
-    "DashStateMachine": (
-        _bind(RESET, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash_Production"),
-              "11.06 11.07 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08"),
-    ),
+    "DashStateMachine": _only(
+        RESET, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash_Production"),
+        "11.06 11.07 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08"),
     "DisappearAndEQS": (
         _bind(EQS_FAIL, GLOBAL, "13.05"),
         _bind(EQS_OK, GLOBAL,
               "11.06 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.04 12.05 12.07 13.01 13.02 13.04 13.05 "
               "13.06 13.08 13.10 13.11 china-13.11"),
     ),
-    "DoubleDash_First_ForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "DoubleDash_First_StopMovementForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "DoubleDash_Second_ForceModuleState": (_bind(MODULE, DOUBLE, TERRA),),
-    "FastIntroState": (_bind(COUNTDOWN, WAVE, "13.01 13.05 13.11"),),
-    "FastOutroState": (_bind(COUNTDOWN, WAVE, "13.01 13.05 13.11"),),
-    "IntroFadeoutState": (_bind(COUNTDOWN, WAVE, "13.01 13.02 13.05 13.11"),),
-    "PreSlowIntroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
-    "PreventDeathState": (
-        _bind(PREVENT, SELF_RES,
-              "11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.08 12.09 13.01 13.02 "
-              "13.04 13.05 13.06 13.08 13.10 13.11 china-13.11"),
-    ),
+    "DoubleDash_First_ForceModuleState": DASH_FORCE,
+    "DoubleDash_First_StopMovementForceModuleState": DASH_FORCE,
+    "DoubleDash_Second_ForceModuleState": DASH_FORCE,
+    "FastIntroState": FAST_INTRO,
+    "FastOutroState": FAST_INTRO,
+    "IntroFadeoutState": _only(COUNTDOWN, WAVE, "13.01 13.02 13.05 13.11"),
+    "PreSlowIntroState": SLOW_INTRO,
+    "PreventDeathState": _only(PREVENT, SELF_RES,
+        "11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.08 12.09 13.01 13.02 13.04 "
+        "13.05 13.06 13.08 13.10 13.11 china-13.11"),
     "ReclaimStateMachine": (
         _bind(RESET, TURRET, "11.06 11.08 11.09 11.10 12.00 12.08 12.09"),
         _bind(RESET, BOT, "11.06 11.08 11.09 11.10 12.00 12.08 12.09"),
@@ -147,44 +151,27 @@ PROFILES = {
         _bind(RESPOND, BOT,
               "11.06 11.08 11.09 11.10 12.00 12.08 12.09 13.01 13.02 13.04 13.05 13.10 13.11"),
     ),
-    "RewindMachine_ApplyForceModuleState": (_bind(MODULE, REWIND, TERRA),),
-    "RewindMachine_FindTeleportLocationState": (
-        _bind(EQS_OK, REWIND,
-              "11.07 11.09 12.01 12.02 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 china-13.11"),
-    ),
-    "SelfResFindTeleportLocationState": (
-        _bind(EQS_OK, SELF_RES,
-              "11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.08 12.09 13.01 13.02 "
-              "13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11"),
-    ),
-    "SingleDash_ForceModuleState": (_bind(MODULE, DOUBLE, "13.01"),),
-    "Slide_State_Sliding": (
-        _bind(MODULE, _asset("Sprinter/S0/Ability_E/Ability_Sprinter_E_Sprint_Production"),
-              "11.06 11.07 12.01 12.02 12.03 12.05 12.06 12.07 13.01"),
-    ),
-    "SlowIntroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
-    "SlowOutroState": (_bind(COUNTDOWN, WAVE, MAGE_BUILDS),),
-    "SlowRoundStateMachine": (
-        _bind(RESET, _asset("Deadeye/S0/Ability_Q/Gun/Gun_Deadeye_Q_Pistol"),
-              "11.06 11.07 11.08 11.09 11.10 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07"),
-    ),
-    "StartTeleportAndCheckDestination_TeleportExecute": (
-        _bind(EQS_FAIL, SHORT, "13.05"),
-        _bind(EQS_OK, PINE, PINE_BUILDS),
-        _bind(EQS_OK, SHORT, SHORT_BUILDS),
-    ),
-    "StartTeleportAndCheckDestination_TeleportStart": (
-        _bind(EQS_OK, PINE, PINE_BUILDS),
-        _bind(EQS_OK, SHORT, SHORT_BUILDS),
-    ),
-    "State_Dashing": (
-        _bind(MODULE, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash"),
-              "12.09 13.01"),
-    ),
-    "WaitForDisarm": (
-        _bind(RESPOND, _asset("Pandemic/S0/Ability_X/Ability_Pandemic_X_SmokeSite_New"),
-              "13.01 13.02 13.04 13.05 china-13.11"),
-    ),
+    "RewindMachine_ApplyForceModuleState": _only(MODULE, REWIND, TERRA),
+    "RewindMachine_FindTeleportLocationState": _only(EQS_OK, REWIND,
+        "11.07 11.09 12.01 12.02 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 china-13.11"),
+    "SelfResFindTeleportLocationState": _only(EQS_OK, SELF_RES,
+        "11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.08 12.09 13.01 13.02 13.04 "
+        "13.05 13.06 13.08 13.09 13.10 13.11 china-13.11"),
+    "SingleDash_ForceModuleState": _only(MODULE, DOUBLE, "13.01"),
+    "Slide_State_Sliding": _only(
+        MODULE, _asset("Sprinter/S0/Ability_E/Ability_Sprinter_E_Sprint_Production"),
+        "11.06 11.07 12.01 12.02 12.03 12.05 12.06 12.07 13.01"),
+    "SlowIntroState": SLOW_INTRO,
+    "SlowOutroState": SLOW_INTRO,
+    "SlowRoundStateMachine": _only(
+        RESET, _asset("Deadeye/S0/Ability_Q/Gun/Gun_Deadeye_Q_Pistol"),
+        "11.06 11.07 11.08 11.09 11.10 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07"),
+    "StartTeleportAndCheckDestination_TeleportExecute": (_bind(EQS_FAIL, SHORT, "13.05"), *TELEPORT_OK),
+    "StartTeleportAndCheckDestination_TeleportStart": TELEPORT_OK,
+    "State_Dashing": _only(MODULE, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash"), "12.09 13.01"),
+    "WaitForDisarm": _only(
+        RESPOND, _asset("Pandemic/S0/Ability_X/Ability_Pandemic_X_SmokeSite_New"),
+        "13.01 13.02 13.04 13.05 china-13.11"),
     "WaitForPossessedDeath": (
         _bind(RESPOND, _asset("Cashew/S0/Ability_4/Ability_Cashew_4_Spider_LockOn"),
               "12.05 12.08 13.01 13.02 13.04 13.05 13.10 13.11"),
@@ -192,18 +179,13 @@ PROFILES = {
               "11.06 11.07 11.08 11.09 11.11 12.01 12.02 12.05 12.06 12.08 13.01 13.02 13.04 13.05 13.06 "
               "13.09 13.10 13.11"),
     ),
-    "WaitForReactivate": (
-        _bind(RESPOND, _asset("Stealth/S0/Ability_E/Ability_Stealth_E_Teleport"),
-              "11.06 11.07 12.00 12.02 12.03 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 "
-              "china-13.11"),
-    ),
-    "WaitForReactivateState": (
-        _bind(RESPOND, _asset("Clay/S0/Ability_Q/Ability_Clay_Q_Satchel"),
-              "11.06 11.07 11.08 11.09 12.00 12.08 12.09 13.01 13.02 13.04 13.05 13.10"),
-    ),
-    "WallLingerState": (
-        _bind(COUNTDOWN, WAVE, "13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
-    ),
+    "WaitForReactivate": _only(
+        RESPOND, _asset("Stealth/S0/Ability_E/Ability_Stealth_E_Teleport"),
+        "11.06 11.07 12.00 12.02 12.03 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 china-13.11"),
+    "WaitForReactivateState": _only(
+        RESPOND, _asset("Clay/S0/Ability_Q/Ability_Clay_Q_Satchel"),
+        "11.06 11.07 11.08 11.09 12.00 12.08 12.09 13.01 13.02 13.04 13.05 13.10"),
+    "WallLingerState": _only(COUNTDOWN, WAVE, "13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
 }
 TRAIL = (
     _bind(TRIGGER, _asset("Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull"), PAPRIKA),
@@ -214,7 +196,7 @@ TRAIL = (
 )
 
 PROFILES[PRE] = PROFILES[POST] = TRAIL
-PROFILES.update({leaf: (_bind(COVER, leaf, COVER_BUILDS),) for leaf in COVERS})
+PROFILES.update({leaf: _only(COVER, leaf, COVER_BUILDS) for leaf in COVERS})
 
 
 def signatures(leaf, build):

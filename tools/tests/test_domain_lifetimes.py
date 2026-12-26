@@ -1,6 +1,6 @@
 import unittest
 
-import support  # Adds tools/ to sys.path when running this module alone.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from domain_lifetimes import Dormancy
 
 
@@ -56,6 +56,23 @@ class ScopedEvidenceTests(unittest.TestCase):
             for resolve in (state._open, LevelEvidence(invalid, []).opening):
                 with self.assertRaises(WireError):
                     resolve(request)
+
+    def test_only_state_writes_can_reuse_the_opening_packet_and_neither_uses_a_sleeping_channel(self):
+        from state_rpc_evidence import StateEvidence
+        from level_evidence import LevelEvidence
+        from wire_bits import WireError
+        opened = dict(actor_net_guid=8, event="open", channel_index=3, packet_id=1, time_ms=10)
+        dormant = dict(opened, event="dormant", packet_id=3, time_ms=30)
+        wake = dict(opened, channel_index=9, packet_id=5, time_ms=50)
+        rows = [opened, dormant, wake]
+        state = StateEvidence({}, {})
+        state.lifetimes[8] = list(enumerate(rows))
+        for resolve in (state._open, LevelEvidence(rows, []).opening):
+            for row in (opened, wake, dict(opened, packet_id=4, time_ms=40)):
+                with self.subTest(resolve=resolve, row=row), self.assertRaises(WireError):
+                    resolve(row)
+        for ordinal in (0, 2):
+            self.assertEqual(state._open(rows[ordinal], allow_open_packet=True)["physical_row_ordinal"], ordinal)
 
     def test_levitation_wakes_are_scoped_and_keep_the_original_open(self):
         from levitation_tracks import Scene

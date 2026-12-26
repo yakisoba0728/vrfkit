@@ -49,20 +49,10 @@ pub(super) enum TableSink<T: Table, W: Write + Send> {
     Worker(WriterThread<T::Row>),
 }
 
-impl<T: Table, W: Write + Send> TableSink<T, W> {
-    pub(super) fn new(name: &'static str, writer: TableWriter<T, W>, serial: bool) -> Self
-    where
-        T: 'static,
-        T::Row: Send + 'static,
-        W: 'static,
-    {
-        if serial {
-            Self::Inline(name, Box::new(writer))
-        } else {
-            Self::Worker(WriterThread::spawn_table(name, writer))
-        }
-    }
-
+impl<T: Table, W: Write + Send> TableSink<T, W>
+where
+    T::Row: Send + 'static,
+{
     /// The table `name` over the file `create` makes for `{name}.parquet`.
     pub(super) fn open(
         create: impl FnOnce(&str) -> Result<W, CliError>,
@@ -71,53 +61,44 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
     ) -> Result<Self, CliError>
     where
         T: 'static,
-        T::Row: Send + 'static,
         W: 'static,
     {
         let file = create(&format!("{name}.parquet"))?;
         let writer = TableWriter::new(file).map_err(|error| in_table(name, error))?;
-        Ok(Self::new(name, writer, serial))
+        Ok(if serial {
+            Self::Inline(name, Box::new(writer))
+        } else {
+            Self::Worker(WriterThread::spawn_table(name, writer)?)
+        })
     }
 
-    pub(super) fn append(&mut self, rows: &mut Vec<T::Row>) -> Result<(), CliError>
-    where
-        T::Row: Send + 'static,
-    {
+    pub(super) fn append(&mut self, rows: &mut Vec<T::Row>) -> Result<(), CliError> {
         if rows.is_empty() {
             return Ok(());
         }
         match self {
             Self::Inline(name, writer) => writer
-                .push_batch(rows.drain(..))
+                .push_buffer(rows)
                 .map_err(|error| in_table(name, error)),
-            Self::Worker(worker) => worker.append(rows),
+            Self::Worker(worker) => worker.append(rows, T::MAX_BUFFERED_BYTES, T::retained_bytes),
         }
     }
 
     /// Write a stream of derived rows without first collecting a staging buffer.
-    pub(super) fn extend(&mut self, rows: impl Iterator<Item = T::Row>) -> Result<(), CliError>
-    where
-        T::Row: Send + 'static,
-    {
+    pub(super) fn extend(&mut self, rows: impl Iterator<Item = T::Row>) -> Result<(), CliError> {
         match self {
             Self::Inline(name, writer) => writer
                 .push_batch(rows)
                 .map_err(|error| in_table(name, error)),
-            Self::Worker(worker) => worker.extend(rows),
+            Self::Worker(worker) => worker.extend(rows, T::MAX_BUFFERED_BYTES, T::retained_bytes),
         }
     }
 
-    pub(super) fn push(&mut self, row: T::Row) -> Result<(), CliError>
-    where
-        T::Row: Send + 'static,
-    {
+    pub(super) fn push(&mut self, row: T::Row) -> Result<(), CliError> {
         self.extend(std::iter::once(row))
     }
 
-    pub(super) fn finish(self) -> Result<(), CliError>
-    where
-        T::Row: Send + 'static,
-    {
+    pub(super) fn finish(self) -> Result<(), CliError> {
         match self {
             Self::Inline(name, writer) => writer.finish().map_err(|error| in_table(name, error)),
             Self::Worker(worker) => worker.finish(),
@@ -135,8 +116,6 @@ pub(super) struct WriterThread<T> {
     // Apply the table's byte cap before records can accumulate in the
     // producer or the queue. The consumer enforces it across messages.
     batch_bytes: usize,
-    byte_limit: usize,
-    row_bytes: fn(&T) -> usize,
     /// Names the failing table in an error message.
     table: &'static str,
     /// Why the writer stopped, once `ship` joined it. The error went to that
@@ -147,7 +126,7 @@ pub(super) struct WriterThread<T> {
 impl<T: Send + 'static> WriterThread<T> {
     /// Spawn `run`, which consumes every batch in stream order, may hand each
     /// emptied batch back for reuse, and then finalises the file.
-    pub(super) fn spawn<F>(table: &'static str, run: F) -> Self
+    pub(super) fn spawn<F>(table: &'static str, run: F) -> Result<Self, CliError>
     where
         F: FnOnce(Receiver<Vec<T>>, SyncSender<Vec<T>>) -> Result<(), ExportError> + Send + 'static,
     {
@@ -156,62 +135,85 @@ impl<T: Send + 'static> WriterThread<T> {
         // fresh multi-MB Vec the OS must zero; a deeper pool only keeps more
         // idle pages resident.
         let (give_back, recycled) = sync_channel(1);
-        let handle = thread::spawn(move || run(rx, give_back));
-        Self {
+        let handle = thread::Builder::new()
+            .name(table.to_owned())
+            .spawn(move || run(rx, give_back))
+            .map_err(|error| in_table(table, ExportError::Io(error)))?;
+        Ok(Self {
             tx: Some(tx),
             recycled: Some(recycled),
             handle: Some(handle),
             batch: Vec::with_capacity(WRITER_BATCH_ROWS),
             batch_bytes: 0,
-            byte_limit: 0,
-            row_bytes: |_| 0,
             table,
             failure: None,
-        }
+        })
     }
 
     /// A thread pushing every batch into `writer`.
-    pub(super) fn spawn_table<Tb, W>(table: &'static str, mut writer: TableWriter<Tb, W>) -> Self
+    fn spawn_table<Tb, W>(
+        table: &'static str,
+        mut writer: TableWriter<Tb, W>,
+    ) -> Result<Self, CliError>
     where
         Tb: Table<Row = T> + 'static,
         W: Write + Send + 'static,
     {
-        let mut worker = Self::spawn(table, move |batches, give_back| {
+        Self::spawn(table, move |batches, give_back| {
             for mut batch in batches {
                 writer.push_buffer(&mut batch)?;
                 let _ = give_back.try_send(batch);
             }
             writer.finish()
-        });
-        worker.byte_limit = Tb::MAX_BUFFERED_BYTES;
-        worker.row_bytes = Tb::retained_bytes;
-        worker
+        })
     }
 
     /// Move `records` into the pending batch, shipping it once it is full.
     /// Never grows the batch past [`WRITER_BATCH_ROWS`].
-    pub(super) fn append(&mut self, records: &mut Vec<T>) -> Result<(), CliError> {
-        if self.byte_limit == 0 && records.len() < WRITER_BATCH_ROWS - self.batch.len() {
-            self.batch.append(records);
-            return Ok(());
+    fn append(
+        &mut self,
+        records: &mut Vec<T>,
+        limit: usize,
+        bytes: impl Fn(&T) -> usize,
+    ) -> Result<(), CliError> {
+        // Keep the table's byte calculation visible to the compiler. Move
+        // the packet once if it fits. Equality can require an earlier split
+        // when the budget is followed by zero-byte rows.
+        if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
+            let total = if limit == 0 {
+                0
+            } else {
+                records
+                    .iter()
+                    .map(&bytes)
+                    .fold(self.batch_bytes, usize::saturating_add)
+            };
+            if limit == 0 || total < limit {
+                self.batch_bytes = total;
+                self.batch.append(records);
+                return Ok(());
+            }
         }
         // Split only packets crossing a boundary. A single extra row would
         // otherwise double the allocation of a nearly full message.
-        self.extend(records.drain(..))
+        self.extend(records.drain(..), limit, bytes)
     }
 
-    fn extend(&mut self, mut rows: impl Iterator<Item = T>) -> Result<(), CliError> {
-        if self.byte_limit != 0 {
+    fn extend(
+        &mut self,
+        mut rows: impl Iterator<Item = T>,
+        limit: usize,
+        bytes: impl Fn(&T) -> usize,
+    ) -> Result<(), CliError> {
+        if limit != 0 {
             for row in rows {
-                let charge = (self.row_bytes)(&row);
-                if !self.batch.is_empty()
-                    && self.batch_bytes.saturating_add(charge) > self.byte_limit
-                {
+                let charge = bytes(&row);
+                if !self.batch.is_empty() && self.batch_bytes.saturating_add(charge) > limit {
                     self.ship_and_recycle()?;
                 }
                 self.batch_bytes = self.batch_bytes.saturating_add(charge);
                 self.batch.push(row);
-                if self.batch_bytes >= self.byte_limit || self.batch.len() == WRITER_BATCH_ROWS {
+                if self.batch_bytes >= limit || self.batch.len() == WRITER_BATCH_ROWS {
                     self.ship_and_recycle()?;
                 }
             }
@@ -248,19 +250,12 @@ impl<T: Send + 'static> WriterThread<T> {
         if tx.send(full).is_ok() {
             return Ok(());
         }
-        // A send fails only once the receiver is gone, so this join cannot
-        // block, and it is the last place the writer's own error exists (see
-        // the module doc).
-        self.tx = None;
-        let error = match self.handle.take().map(thread::JoinHandle::join) {
-            Some(Ok(Err(e))) => in_table(self.table, e),
-            Some(Err(_)) => CliError::Usage(format!("{} writer thread panicked", self.table)),
-            // Returned `Ok` without draining its channel: nothing more
-            // specific to say. (`None` cannot happen while `tx` was `Some`.)
-            Some(Ok(Ok(()))) | None => {
-                CliError::Usage(format!("{} writer stopped early", self.table))
-            }
-        };
+        // A stopped worker can still have its own more specific failure.
+        // Even an early Ok cannot mean that this batch reached the file.
+        let error = self
+            .join()
+            .err()
+            .unwrap_or_else(|| CliError::Usage(format!("{} writer stopped early", self.table)));
         self.failure = Some(error.to_string());
         Err(error)
     }
@@ -280,34 +275,33 @@ impl<T: Send + 'static> WriterThread<T> {
         if !self.batch.is_empty() {
             self.ship()?;
         }
-        // Dropping the sender is what ends the writer loop. Release the
-        // pending batch and recycled queue before joining so the last row
-        // group closes with less memory held.
+        self.join()
+    }
+}
+
+impl<T> WriterThread<T> {
+    /// End the producer side before joining. Release any queued reuse
+    /// storage while the writer closes its final row group.
+    fn join(&mut self) -> Result<(), CliError> {
         self.tx = None;
         self.batch = Vec::new();
         self.recycled = None;
-        match self.handle.take().map(thread::JoinHandle::join) {
-            Some(Ok(result)) => result.map_err(|error| in_table(table, error)),
-            Some(Err(_)) => Err(CliError::Usage(format!("{table} writer thread panicked"))),
-            // Only a failed `ship` joins early, and that returned above.
-            // Never `Ok` regardless: there is no file.
-            None => Err(CliError::Usage(format!(
-                "{table} writer was joined before finishing"
-            ))),
-        }
+        let table = self.table;
+        let handle = self.handle.take().ok_or_else(|| {
+            CliError::Usage(format!("{table} writer was joined before finishing"))
+        })?;
+        handle
+            .join()
+            .map_err(|_| CliError::Usage(format!("{table} writer thread panicked")))?
+            .map_err(|error| in_table(table, error))
     }
 }
 
 impl<T> Drop for WriterThread<T> {
     fn drop(&mut self) {
-        // Close the producer side and join: a detached thread could still be
-        // writing into a staging directory the caller removes or publishes.
-        // Release pending buffers first, as `finish` does.
-        self.tx = None;
-        self.batch = Vec::new();
-        self.recycled = None;
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        // A detached writer could still be using the staging directory.
+        if self.handle.is_some() {
+            let _ = self.join();
         }
     }
 }
@@ -318,7 +312,7 @@ mod tests {
     use std::io;
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
-    use vrf_export::FieldWriter;
+    use vrf_export::FieldsTable;
 
     #[test]
     fn large_packets_and_derived_rows_are_split_in_order_with_one_partial_tail() {
@@ -333,17 +327,20 @@ mod tests {
             }
             tx.send((sizes, rows)).unwrap();
             Ok(())
-        });
+        })
+        .unwrap();
         let n = WRITER_BATCH_ROWS;
         let mut head: Vec<_> = (0..n - 1).collect();
-        writer.append(&mut head).unwrap();
+        writer.append(&mut head, 0, |_| 0).unwrap();
         assert!(head.is_empty());
         let mut packet: Vec<_> = (n - 1..3 * n + 4).collect();
         let capacity = packet.capacity();
-        writer.append(&mut packet).unwrap();
+        writer.append(&mut packet, 0, |_| 0).unwrap();
         assert!(packet.is_empty());
         assert_eq!(packet.capacity(), capacity);
-        writer.extend((4..n + 5).map(|i| 3 * n + i)).unwrap();
+        writer
+            .extend((4..n + 5).map(|i| 3 * n + i), 0, |_| 0)
+            .unwrap();
         writer.finish().unwrap();
         let (sizes, rows) = rx.recv().unwrap();
         assert_eq!(sizes, [n, n, n, n, 5]);
@@ -356,12 +353,15 @@ mod tests {
         let mut writer = WriterThread::spawn("test", move |batches, _| {
             tx.send(batches.into_iter().collect::<Vec<_>>()).unwrap();
             Ok(())
-        });
-        writer.byte_limit = 10;
-        writer.row_bytes = |n| *n;
-        writer.append(&mut vec![2, 3]).unwrap();
+        })
+        .unwrap();
+        writer.append(&mut vec![2, 3], 10, |n| *n).unwrap();
         assert_eq!(writer.batch_bytes, 5);
-        writer.extend([5, 0, 9, 2, 11, 1].into_iter()).unwrap();
+        writer.append(&mut vec![5, 0], 10, |n| *n).unwrap();
+        assert_eq!(writer.batch, [0]);
+        assert_eq!(writer.batch_bytes, 0);
+        writer.append(&mut vec![9, 2], 10, |n| *n).unwrap();
+        writer.extend([11, 1].into_iter(), 10, |n| *n).unwrap();
         assert_eq!(writer.batch_bytes, 1);
         writer.finish().unwrap();
         assert_eq!(
@@ -378,7 +378,8 @@ mod tests {
             for _ in rx {}
             writer_gate.wait();
             Ok(())
-        });
+        })
+        .unwrap();
         let (drop_done, dropped) = mpsc::channel();
         let dropper = thread::spawn(move || {
             drop(writer);
@@ -418,18 +419,19 @@ mod tests {
             )))
         };
         let finished = WriterThread::<u8>::spawn("movement", failing)
+            .unwrap()
             .finish()
             .expect_err("the writer failed");
         let mut writer = WriterThread::<u8>::spawn("fields", |rx, _| {
             let _ = rx.recv();
             Err(ExportError::Usage("writer failed".into()))
-        });
+        })
+        .unwrap();
         let appended = append_until_refused(&mut writer);
         // Inline writing has no thread to name the table after.
         let inline = |serial| {
-            FieldWriter::new(FullDisk)
-                .map_err(CliError::from)
-                .and_then(|writer| TableSink::new("actors", writer, serial).finish())
+            TableSink::<FieldsTable, _>::open(|_| Ok(FullDisk), "actors", serial)
+                .and_then(TableSink::finish)
                 .expect_err("a full disk cannot finish a table")
         };
 
@@ -453,8 +455,9 @@ mod tests {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
             for _ in rx {}
             Err(ExportError::Usage("footer failed".into()))
-        });
-        writer.append(&mut vec![0u8; 3]).unwrap();
+        })
+        .unwrap();
+        writer.append(&mut vec![0u8; 3], 0, |_| 0).unwrap();
         let error = writer
             .finish()
             .expect_err("a writer whose footer failed must not finish");
@@ -468,7 +471,7 @@ mod tests {
     fn append_until_refused(writer: &mut WriterThread<u8>) -> CliError {
         for _ in 0..(WRITER_QUEUE_DEPTH + 2) {
             let mut batch = vec![0u8; WRITER_BATCH_ROWS];
-            if let Err(error) = writer.append(&mut batch) {
+            if let Err(error) = writer.append(&mut batch, 0, |_| 0) {
                 return error;
             }
         }
@@ -481,7 +484,8 @@ mod tests {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
             let _ = rx.recv();
             Err(ExportError::Usage("writer failed".into()))
-        });
+        })
+        .unwrap();
         let error = append_until_refused(&mut writer);
         assert!(
             matches!(error, CliError::Export(_)),
@@ -508,7 +512,8 @@ mod tests {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
             let _ = rx.recv();
             panic!("writer died")
-        });
+        })
+        .unwrap();
         let error = append_until_refused(&mut writer);
         assert!(error.to_string().contains("panicked"), "got: {error}");
         assert!(writer.finish().is_err());
@@ -519,7 +524,8 @@ mod tests {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
             let _ = rx.recv();
             Ok(())
-        });
+        })
+        .unwrap();
         let error = append_until_refused(&mut writer);
         assert!(error.to_string().contains("stopped early"), "got: {error}");
         assert!(writer.finish().is_err());
@@ -528,7 +534,7 @@ mod tests {
     /// The panic message `cargo test` prints here is expected.
     #[test]
     fn a_panicking_writer_thread_is_reported_not_swallowed() {
-        let writer = WriterThread::<u8>::spawn("test", |_, _| panic!("writer died"));
+        let writer = WriterThread::<u8>::spawn("test", |_, _| panic!("writer died")).unwrap();
         let err = writer
             .finish()
             .expect_err("a panicking writer must not report success");

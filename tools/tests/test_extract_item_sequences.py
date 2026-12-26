@@ -245,6 +245,15 @@ class SequenceTests(TempDirTestCase):
             with self.assert_parquet_error(WireError, "item_inventory_order"):
                 self.extract([*state(), *before, *capture(ITEM), *after])
 
+    def test_following_nonitem_cannot_reorder_inventory_evidence(self):
+        follow = capture(None, time=120, packet=12)
+        for before, after in (([write(ITEM, time=121)], []), ([write(ITEM, packet=13)], []),
+                              ([], [write(ITEM, time=119, packet=12)]), ([], [write(ITEM, time=120, packet=11)])):
+            with self.subTest(before=bool(before)), self.assert_parquet_error(WireError, "item_inventory_order"):
+                self.extract([*state(), *capture(ITEM), *before, *follow, *after])
+        _, (run,) = self.extract([*state(), *capture(ITEM), write(ITEM, time=120, packet=12), *follow])
+        self.assertEqual(run["following"]["prior"]["item_net_guid"], ITEM)
+
     def test_reject_incomplete_or_unmeasured_routes(self):
         for options in (dict(declaration=False), dict(build="13.05"), dict(build="++Ares-Core+release-12.07"),
                         dict(events=[death(10, 8, BODY)]), dict(events=[dict(round_start(10, 0), payload_tag=3)]),

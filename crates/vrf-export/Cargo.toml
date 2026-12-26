@@ -13,7 +13,7 @@ description = "Columnar (Parquet) output for decoded replay records"
 # pipeline -- `vrfkit validate` does exactly that -- takes --no-default-features
 # and arrow, parquet and zstd leave the dependency graph entirely.
 default = ["fields", "movement", "actors", "net-guids", "events", "partials", "checkpoint-context"]
-parquet = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
+parquet = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:parquet"]
 fields = ["parquet"]
 movement = ["parquet"]
 actors = ["parquet"]
@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 smallvec = { workspace = true }
 # arrow and parquet majors must match, or the ArrowWriter types do not line up.
 arrow-array = { version = "59", optional = true }
+arrow-buffer = { version = "59", optional = true }
 arrow-schema = { version = "59", optional = true }
 parquet = { version = "59", default-features = false, features = [
     "arrow",

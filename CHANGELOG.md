@@ -2,20 +2,35 @@
 
 ## [Unreleased]
 
-Changes after 0.9.0 (#101-#109 and a Python tooling follow-up): more typed
-fields and array routes, readers for the RPC windows an export preserves raw, a
-large set of Python evidence tools, and two whole-codebase correctness and
-performance passes.
-No Parquet column, `vrfkit` command or flag was added or removed. Re-export to
-pick up the new values: they add child rows and fill cells that were null.
+Changes after 0.9.0 (#101-#111): more typed fields and array routes, readers for
+the RPC windows an export preserves raw, native Rust gameplay/match summary CLI
+and checkpoint indexing, a large set of Python tactical & evidence tools, and
+whole-codebase correctness and performance passes.
+No Parquet column was removed; `vrfkit gameplay [--json]` adds a new match
+summary subcommand. Re-export to pick up the new values: they add child rows and
+fill cells that were null.
 Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#whole-codebase-passes-107-109).
 
 ### Verification and publication
 
-- The workspace selects 1332 Rust tests (Linux), 1321 Rust tests (Windows)
-  and 1330 Rust tests (other Unix). CI runs the five Rust example tests
-  separately. The tools suite has 4368 Python tests.
+- The workspace selects 1677 Rust tests (Linux), 1658 Rust tests (Windows)
+  and 1671 Rust tests (other Unix). CI runs the Rust example tests
+  separately. The tools suite has 5168 Python tests.
+- Added `vrfkit gameplay <file.vrf> [--json]` for identifier-free native match
+  summaries without Parquet export, `CheckpointReader` for indexed per-snapshot
+  seeking, opt-in declaration-checked wire routes (`ReadOptions::with_wire_values`),
+  count-only movement mode, and native Rust `gameplay` modules (`economy`,
+  `connections`, `targets`, `abilities`, `effects`, `health`, `inputs`).
+- Hardened vendored `oozextract` codecs (Mermaid, Kraken, Leviathan, tANS,
+  Huffman, 32-bit bounds) and optimized Mermaid short copies, bitio overlapping
+  word copies, nullable Arrow column building, grammar-only `validate`, and
+  `vrf-schema` incremental alias accounting.
+- `verify_build_corpus.py --executor process` can run the per-replay checks
+  in parallel interpreters. The verifier checks oracle rates against the
+  printed block counts and uses one manifest snapshot for all checks.
+  The raw-field catalog shares paths between entries and merges repeated
+  keys in bounded Arrow batches.
 - `inspect --json --redact-identifiers` clears the friendly name, session
   GUID and timestamp ticks. Terminal reports escape control characters in
   replay text. Review local paths before sharing diagnostics.
@@ -134,7 +149,53 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
-- 32 new extractors and 6 new checks; [USAGE.md](docs/USAGE.md#analysis-helpers)
+- Retain conflicting death-event labels for diagnosis. Require the
+  measured group, name, tag and complete payload before using a death,
+  ultimate or objective in verified tactical evidence.
+- Refuse ambiguous Parquet columns and filters that do not give one
+  Boolean per input row, including probes used to skip row groups.
+- Protect replay filenames and headers across shared file writers. Keep
+  absent checkpoint paths available for the exporter. Read UTF-8 manifest
+  objects consistently across the main stream and checkpoints.
+- Check that every dense array index and terminator is present, preserving
+  the error labels of each reader. Reject ambiguous Rust table declarations
+  before checking overlay coverage and documentation.
+- Scope spike attempts to the round, component and bomb lifetime. Count
+  repeated switch events, respect defuser clears and require a shared
+  defuser for checkpoint credit. Clear unreadable defuse snapshots, require
+  usable progress for a restart and keep ambiguous bomb sites unknown.
+  Refuse conflicting typed and raw scalar
+  evidence in the spike interaction and gunfight reports.
+- Reject invalid checkpoint declaration keys and non-text names in the
+  shared readers. A member with an out-of-range handle or a different
+  exported slot invalidates its own checkpoint scope. Match snapshot labels
+  across selected fields, actor opens, NetGUIDs and declarations. Repeated
+  IDs at different indices still belong to independent snapshots.
+- Reject conflicting typed values on raw FastArray and ground-volume
+  windows. Check the original row and coordinate types when reusing an
+  RPC decode in the preserved-window audit.
+- Tie spike custody to one actor lifetime and retain the order of inventory
+  changes within a frame. Map clicks use the ability actor's owner through
+  the click row. Multi-click vector checks require exact finite coordinates.
+- Compare reward payments in both serialization orders at the same replay
+  timestamp. Record overtime resets with a separate missing-player grant
+  when both grants and the resulting balance agree.
+- Check both unsigned coordinates before pairing damage and rope evidence.
+  These lookups now handle the full actor and timestamp range.
+- Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
+  `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
+  for opening pairs, trades, last-player windows and the observed lineup
+  at plant. `match_report.py` includes those files and writes JSON and
+  three Parquet tables for match, team, round and player review. Compare
+  opening trades and outnumbered retakes using the reported denominators.
+  Both tools compare `characterUltimateUsed` events with `bUltimateActive`
+  writes and distinguish an initial true flag from an observed rise.
+- Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
+  with independent round event and optional checkpoint comparisons.
+- Add `extract_respawn_counts.py` to compare checkpoint character and
+  inventory counters with prior reset calls on the same body.
+
+- Earlier work added 32 extractors and 6 checks. [USAGE.md](docs/USAGE.md#analysis-helpers)
   lists what each writes.
   - #101: `extract_gunfight_state.py`, `extract_spike_interactions.py`,
     `extract_map_targeting.py`, `extract_input_events.py`.

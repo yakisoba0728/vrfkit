@@ -62,6 +62,9 @@ class DamageFixture(ExportTestCase):
 
 
 class ExtractDamageEventsTests(DamageFixture):
+    def test_damage_and_player_body_identity_share_the_primary_scan(self):
+        self.assert_shared_bodies(damage.build, self.write(invocation(100, PAWN, killed=True), [(100, PAWN)]))
+
     def test_bad_roster_is_refused_before_publishing(self):
         self.assert_rejects_bad_roster(damage.main, self.write(invocation(100, WALL), []))
 
@@ -317,6 +320,17 @@ class AppendedColumnsTests(DamageFixture):
         self.assertEqual(set(damage.ABILITY_NAMES) & set(EQUIPPABLE_BY_PATH), set())
         self.assertTrue(all(damage.ABILITY_CAUSER_MARK in path for path in damage.ABILITY_NAMES))
 
+    def test_ability_classes_keep_unusual_spelling_and_package_subdirectories(self):
+        self.assertEqual(len(damage.ABILITY_NAMES), 14)
+        for path, name in (
+            ("/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
+             "Ability_Aggrobot_C_ExplodeyPatch_C", "Mosh Pit"),
+            ("/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
+             "Ability_Phoenix_4_Molotov_Production_C", "Hot Hands"),
+        ):
+            self.assertEqual(damage.ABILITY_NAMES[path], name)
+            self.assertNotIn(path.lower(), damage.ABILITY_NAMES)
+
     def test_an_untyped_damage_causer_is_counted_not_silently_ignored(self):
         rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
         rows += [(100, WALL, f"{POINT}.DamageCauser", None, None, None, None)]
@@ -381,6 +395,39 @@ class MalformedDamageParameterTests(DamageFixture):
             self.assert_export_refused(damage.main, self.export, self.root / "damage.parquet")
             self.assertTrue(readers)
             self.assertTrue(all(reader.closed for reader in readers))
+
+    def test_damage_actor_registry_does_not_coerce_guid_or_class(self):
+        for actor, path in ((float(WALL), VANDAL), (WALL, b"gun"), (None, VANDAL), (-1, VANDAL)):
+            with self.subTest(actor=actor, path=path):
+                write_rows(self.export / "actors.parquet", [dict(actor_net_guid=actor, class_path=path)])
+                self.assert_refused(damage_param(value_f64=30.0))
+
+    def test_damage_references_and_enums_need_their_exported_ranges(self):
+        for name in ("DamageCauser", "DamagerPlayerState", "EquippableUsed", "DamageType",
+                     "KillCreditPlayerState", "RegionalDamage"):
+            for value in (-1, 256 if name == "RegionalDamage" else 2**32):
+                with self.subTest(name=name, value=value):
+                    self.assert_refused(damage_param(name, value_i64=value))
+
+    def test_raw_parameter_must_agree_with_any_published_projection(self):
+        for name, width, projection in (("DamageDealt", 32, {"value_f64": 12.0}),
+                                        ("DamageTaken", 32, {"value_f64": -0.0}),
+                                        ("RespawnNumber", 32, {"value_i64": 1}),
+                                        ("RegionalDamage", 8, {"value_i64": 3}),
+                                        ("DamageCauser", 8, {"value_i64": GUN}),
+                                        ("bIsWallPenetration", 1, {"value_bool": True}),
+                                        ("DamageImpactNormal", 48, {"value_str": "(1,2,3)"})):
+            with self.subTest(name=name):
+                self.assert_refused(damage_param(name, bit_count=width, raw_bits=bytes((width + 7) // 8),
+                                                 **projection))
+
+    def test_only_parameter_rows_on_the_damageable_route_create_hit_records(self):
+        malformed = [damage_param(field_name=POINT), damage_param(field_name=POINT + "."),
+                     damage_param(value_f64=30.0, group_path="/Game/Other")]
+        write_rows(self.fields, [*malformed, damage_param(value_f64=20.0)])
+        rows, counts, _ = damage.build(self.export)
+        self.assertEqual([row["damage_dealt"] for row in rows], [20.0])
+        self.assertEqual(counts["unrecognised damage function rows"], len(malformed))
 
     def test_wrong_typed_value_columns_are_refused(self):
         for name, values in (

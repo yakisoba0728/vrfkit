@@ -47,9 +47,9 @@ fn is_player_controller_channel<S: ReplicationSink + ?Sized>(
     archetype_net_guid: NetworkGuid,
     sink: &S,
 ) -> bool {
-    [archetype_net_guid.0, actor_net_guid.0]
-        .iter()
-        .filter_map(|&g| sink.path_for_guid(g))
+    [archetype_net_guid, actor_net_guid]
+        .into_iter()
+        .filter_map(|guid| net_guid::object_path(sink, guid))
         .any(is_player_controller_path)
 }
 
@@ -66,6 +66,7 @@ pub(super) fn read_package_map_exports<S: ReplicationSink + ?Sized>(
     let has_rep_layout_export = payload.read_bit()?;
     if has_rep_layout_export {
         stats.rep_layout_export_bunches += 1;
+        stats.framing_residuals.rep_layout_export_bits += payload.len_bits();
         payload.skip_remaining();
         return Ok(());
     }
@@ -82,6 +83,10 @@ pub(super) fn read_package_map_exports<S: ReplicationSink + ?Sized>(
     for _ in 0..num_guids {
         let _ = net_guid::internal_load_object(payload, true, 0, sink)?;
         stats.exported_guids += 1;
+    }
+    if !payload.at_end() {
+        stats.framing_residuals.package_map_tails += 1;
+        stats.framing_residuals.package_map_tail_bits += payload.bits_remaining();
     }
     Ok(())
 }
@@ -100,17 +105,21 @@ pub(super) fn read_must_be_mapped_guids(
 }
 
 /// Read the actor GUID (and spawn block, when dynamic) that opens a channel.
+/// Missing or invalid actor data abandons the same complete bunch window.
 pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     header: &RawBunchHeader,
     payload: &mut BitReader<'_>,
     channels: &mut ChannelTable,
     stats: &mut NetStats,
     sink: &mut S,
-) -> Result<()> {
+) -> Option<()> {
     let ch_index = header.ch_index;
 
-    let actor_net_guid = net_guid::internal_load_object(payload, false, 0, sink)?;
+    let actor_net_guid = net_guid::internal_load_object(payload, false, 0, sink).ok()?;
 
+    if !actor_net_guid.is_valid() {
+        return None;
+    }
     let mut state = ActorChannelState {
         channel_index: ch_index,
         is_open: true,
@@ -125,14 +134,14 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
         if payload.at_end() {
             stats.actor_opens_missing_spawn += 1;
         }
-        spawn::read_dynamic_spawn_data(payload, &mut state, sink)?;
+        spawn::read_dynamic_spawn_data(payload, &mut state, sink).ok()?;
         // ReadNetPlayerIndex is part of the open. A controller can end
         // immediately after spawn, but a partial index fails the open before
         // a callback or channel replacement can make the new actor visible.
         if !payload.at_end()
             && is_player_controller_channel(actor_net_guid, state.archetype_net_guid, sink)
         {
-            payload.read_u8()?;
+            payload.read_u8().ok()?;
         }
     }
 
@@ -151,7 +160,7 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     if slot.actor.replace(actor).is_some() {
         stats.channel_reopens_while_open += 1;
     }
-    Ok(())
+    Some(())
 }
 
 /// Mark a channel closed and notify the sink. A channel that is already closed

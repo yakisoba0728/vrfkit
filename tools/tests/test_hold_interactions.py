@@ -139,6 +139,23 @@ def scenario(resumed=False):
 
 
 class WindowTests(unittest.TestCase):
+    def test_incompatible_or_coercible_scalar_values_cannot_confirm_a_raw_hold(self):
+        for h, field_name, value in ((2, "value_bool", False), (3, "value_i64", True),
+                                     (4, "value_i64", 3.), (5, "value_i64", -1),
+                                     (6, "value_str", ""), (7, "value_f64", False),
+                                     (8, "value_f64", -1.0), (2, "handle", 2.0),
+                                     (4, "compatible_checksum", 3631242266.0),
+                                     (4, "channel_index", 3.), (8, "packet_id", 10.0)):
+            data = packet(True)
+            data[h - 2][field_name] = value
+            with self.subTest(handle=h, key=field_name), self.assertRaises(WireError):
+                wire.user_values(list(enumerate(data)), NAMES, NET, BUILD)
+        for i, column in ((0, "value_bool"), (1, "value_i64")):
+            rows = target()
+            rows[i][column] = False if not i else 1
+            with self.subTest(row=i), self.assertRaises(WireError):
+                wire.target_user(list(enumerate(rows)), NAMES, NET, BUILD)
+
     def test_sparse_start_and_full_clear(self):
         opening = wire.user_values(list(enumerate(packet())), NAMES, NET, BUILD)
         self.assertNotIn("UseFinishType", opening)
@@ -229,8 +246,34 @@ class Reports(TempDirTestCase):
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         return receipt, dest
 
+    def test_unsigned_time_and_monotone_packet_are_independent_hold_boundaries(self):
+        for key, value in (("packet_id", 8), ("time_ms", 90)):
+            ending = packet(True, ms=200, packet=11)
+            for row in ending:
+                row[key] = value
+            result, out = self.analyze([*packet(), *ending])
+            self.assertEqual(result["counts"]["orphan_clears"], 1)
+            self.assertEqual(read(out, "holds")[0]["status"], "interrupted")
+
+    def test_competing_projections_survive_all_selection_routes(self):
+        for i in (6, 12, 13, 14, 15, -1):
+            data = scenario()
+            data[i]["value_bool"] = False
+            with self.subTest(row=i):
+                result, _ = self.analyze(data)
+                self.assertEqual(result["counts"]["rejected"], 1)
+
+    def test_future_state_does_not_supply_earlier_ultimate_points(self):
+        for key, value in (("packet_id", 11), ("time_ms", 101)):
+            data = scenario()
+            data[1][key] = value
+            with self.subTest(key=key):
+                _, out = self.analyze(data)
+                self.assertIsNone(read(out, "holds")[0]["ultimate_points"])
+
     def test_one_fields_scan_and_cap_fallback_match(self):
-        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 2, 3)
+        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 1, 3,
+                                               limit="extract_hold_interactions.PENDING_LIMIT")
 
     def test_reciprocal_orb_with_progress_and_same_time_points(self):
         doc, dest = self.analyze(scenario())
@@ -439,6 +482,12 @@ class InteractionEffectTests(TempDirTestCase):
         for file in snapshot.glob("checkpoint_*.parquet"):
             file.rename(source / file.name)
         return source, root / "out"
+
+    def test_effects_share_the_hold_scan_and_roll_back_independently_on_overflow(self):
+        source, _ = self.source()
+        self.assert_fields_passes_and_fallback(
+            lambda export, out: tool.extract(export, out, with_effects=True), source, (1, 1), (4, 1),
+            limit="extract_hold_interactions.PENDING_LIMIT")
 
     def test_effect_history_stays_distinct_from_the_hold(self):
         source, out = self.source()

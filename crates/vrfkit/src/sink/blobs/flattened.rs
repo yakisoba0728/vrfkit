@@ -2,13 +2,13 @@
 
 use smallvec::SmallVec;
 use vrf_decode::{
-    ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
-    FieldType, FlattenedField, GroupHashState, StructArrayDecoder,
+    ABILITY_CASTS_SCHEMA, ArrayDecodeStats, ArrayMember, COMBAT_ROUNDS_SCHEMA,
+    COMBAT_ROUNDS_SCHEMA_1310, FieldType, FlattenedField, GroupHashState, StructArrayDecoder,
 };
 use vrf_export::FieldValue;
 use vrf_schema::NetFieldExportGroup;
 
-use super::framing::{active_blind_array_bits, strict_nested_array_preflight};
+use super::framing::{strict_nested_array_preflight, strip_empty_trailer};
 use super::leaves::decode_leaf;
 use super::nested::{
     EFFECT_LOCATIONS_ARRAY, decode_effect_locations, decode_nested, effect_locations_declared,
@@ -16,10 +16,76 @@ use super::nested::{
 use super::rules::{LEAF_RULES, Leaf, combat_report_fallback, leaf_rule, rule_handles};
 use super::single_object::single_object_array_spec;
 use super::{ArrayKind, declared_at, declared_names};
+use crate::groups::BOMB_COMBAT_REPORT;
 use crate::sink::{ArrayDecoders, ExportSink, ExportStats, MeasuredArrayRoute, TABLE};
 
 /// One entry per leaf of a walk, in walk order. `None` leaves it untyped.
 type Leaves = SmallVec<[Option<Leaf>; 16]>;
+
+/// Verify only the windows whose identity the nesting schema supplies.
+/// Legacy path spellings differ from the replay at three combat handles.
+/// Blueprint members have an editor suffix and a type-dependent checksum.
+fn declared_member(
+    group: Option<&NetFieldExportGroup>,
+    kind: ArrayKind,
+    member: ArrayMember,
+) -> bool {
+    // Combat-report children lose their declaration checksums in the
+    // exported rows. Verify each identity at its original observation.
+    if kind == ArrayKind::Rounds && matches!(member.handle, 11 | 12) {
+        if let Some(group) = group.filter(|g| g.path == BOMB_COMBAT_REPORT) {
+            return member.depth == 2
+                && group.get_field(member.handle).is_some_and(|field| {
+                    matches!(
+                        (
+                            member.handle,
+                            field.name.as_str(),
+                            field.compatible_checksum
+                        ),
+                        (11, "ParticipantSubject", 1_665_285_997)
+                            | (12, "ParticipantTeamName", 857_091_899)
+                    )
+                });
+        }
+    }
+    let Some(label) = member.schema_name else {
+        return !member.is_array;
+    };
+    let Some(field) = group.and_then(|g| g.get_field(member.handle)) else {
+        return false;
+    };
+    let name = field.name.as_str();
+    let checksum = field.compatible_checksum;
+    match kind {
+        ArrayKind::Rounds => {
+            let (wire_name, expected) = match member.handle {
+                4 => ("Reports", 385_022_507),
+                10 => ("Interactions", 1_722_537_436),
+                26 => ("DealtIteractions", 2_666_639_944),
+                44 | 45 => ("RegionalDamageInteractions", 1_079_137_736),
+                61 | 62 => ("ReceivedInteractions", 3_232_674_248),
+                79 | 81 => ("RegionalDamageInteractions", 2_511_148_387),
+                _ => return false,
+            };
+            name == wire_name && checksum == expected
+        }
+        ArrayKind::AbilityCasts => {
+            name.split_once('_').is_some_and(|(base, _)| base == label)
+                && matches!(
+                    (member.handle, checksum),
+                    (13, 4_212_215_710)
+                        | (14, 1_046_360_960 | 2_902_927_578)
+                        | (15, 1_501_442_154)
+                        | (16, 1_381_242_086)
+                        | (17, 3_277_153_980)
+                        | (18, 1_657_992_962)
+                        | (19, 1_155_505_403)
+                        | (20, 1_449_763_166)
+                )
+        }
+        ArrayKind::Measured(_) => false,
+    }
+}
 
 impl ExportSink<'_> {
     /// Flatten a known array field, emitting nested rows after their raw containers.
@@ -65,7 +131,19 @@ impl ExportSink<'_> {
         let group = self.cache.get_group_by_path(&self.current_group_path);
         let names = declared_names(group);
         let mut walk = ArrayDecodeStats::default();
-        let flattened = decoder.decode_unique(raw, array_bits, schema, &names, &mut walk);
+        // Only a preflighted, counted trailer can shorten the window. The
+        // checked walker needs its exact storage as well as its bit length.
+        let raw = if array_bits < bit_count {
+            raw.strip_suffix(&[0]).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let flattened =
+            decoder.decode_checked(raw, array_bits, schema, &names, &mut walk, |member| {
+                let valid = declared_member(group, kind, member);
+                self.stats.array_leaf_refusals += u64::from(!valid);
+                valid
+            });
         let Some(flattened) = self.stats.accept_array(&walk, flattened) else {
             return;
         };
@@ -116,13 +194,13 @@ impl ExportSink<'_> {
             let value = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
                 leaf.map_or(FieldValue::None, |leaf| {
-                    decode_leaf(leaf, f, errors, self.retain_rows)
+                    decode_leaf(leaf, f, errors, self.mode.retain_rows())
                 })
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
             self.push_child(f.handle, &[parent, &f.path], f, value);
             let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY {
-                decode_effect_locations(nested, f, self.stats, self.retain_rows)
+                decode_effect_locations(nested, f, self.stats, self.mode.retain_rows())
             } else if let (Some(Leaf::Nested), ArrayKind::Measured(route)) = (leaf, kind) {
                 decode_nested(
                     nested,
@@ -158,7 +236,7 @@ fn measured_array_bits(
     let blinds = route == MeasuredArrayRoute::ActiveBlinds;
     let visible = route == MeasuredArrayRoute::VisibleCharacterOverrides;
     let array_bits = if blinds || visible {
-        active_blind_array_bits(raw, bit_count)
+        strip_empty_trailer(raw, bit_count)
     } else {
         bit_count
     };

@@ -17,9 +17,10 @@ from atomic_io import load_manifest
 from hold_interactions import CHANGES, USER, user_values
 from level_evidence import level_identity
 import rpc_signatures as sig
+from recovered_rpcs import check_field
 from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
-COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool"]
+COLUMNS = actions.TYPED_COLUMNS
 PHASE = "MulticastSetPhase.NewPhase"
 CLIENT_PHASE = "ClientGamePhaseBegin.NewPhase"
 STATES = {
@@ -27,6 +28,17 @@ STATES = {
     "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
     "Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C",
 }
+
+
+def check_phase(record, value, path, schema, reason):
+    """One measured game-state phase, shared by the barrier and panel controls."""
+    check_field(record, "value_i64", reason, expected=value)
+    if (path not in STATES or record["group_path"] != path + sig.CNC or record["handle"] != 25
+            or record["object_net_guid"] is not None or record["compatible_checksum"] != sig.PHASE[2]
+            or record["bit_count"] != 8 or record["raw_bits"] != bytes([value])):
+        raise WireError(reason)
+    schema.require(record["group_path"], 25, "MulticastSetPhase", 1520891497)
+    schema.require(sig.SHOOTER + "ShooterGameState:MulticastSetPhase", *sig.PHASE)
 
 
 class PanelEvidence:
@@ -109,16 +121,18 @@ class PanelEvidence:
                     or r["time_ms"] != start["time_ms"]):
                 raise WireError("panel_coordinates")
         for (_, r), h, value in zip(fields[:2], (3, 12), (1, 3)):
+            check_field(r, None, "panel_opening")
             if (r["group_path"] != row["group_path"] or r["object_net_guid"] is not None
                     or r["field_name"] is not None or r["compatible_checksum"] is not None
                     or r["handle"] != h or r["bit_count"] != 3 or r["raw_bits"] != bytes([value])):
                 raise WireError("panel_opening")
         active = fields[2][1]
+        check_field(active, "value_bool", "panel_usable", expected=True)
         usable = active["object_net_guid"]
         if (active["group_path"] != sig.USABLE or active["field_name"] != "bIsActive"
                 or active["handle"] != 1 or active["compatible_checksum"] != 2967469237
                 or active["bit_count"] != 1 or active["raw_bits"] != bytes([1])
-                or active["value_bool"] is False or self.registry.get(usable) != ("Usable", actor)):
+                or self.registry.get(usable) != ("Usable", actor)):
             raise WireError("panel_usable")
         return usable, [i for i, _ in fields]
 
@@ -128,19 +142,12 @@ class PanelEvidence:
         after = [(i, r) for i, r in self.phases if i > ordinal]
         if not before or not after:
             raise WireError("panel_phase")
-        self.schema.require(sig.SHOOTER + "ShooterGameState:MulticastSetPhase", *sig.PHASE)
         i, first = before[-1]
         j, next_phase = after[0]
         for record, value in ((first, 3), (next_phase, 4)):
-            actor = record["actor_net_guid"]
-            path = self.actors.get(actor)
-            if (path not in STATES or record["group_path"] != path + sig.CNC or record["handle"] != 25
-                    or record["object_net_guid"] is not None or record["compatible_checksum"] != sig.PHASE[2]
-                    or record["bit_count"] != 8 or record["raw_bits"] != bytes([value])
-                    or record["value_i64"] not in (None, value)
-                    or sum(r["time_ms"] == record["time_ms"] for _, r in self.phases) != 1):
+            check_phase(record, value, self.actors.get(record["actor_net_guid"]), self.schema, "panel_phase")
+            if sum(r["time_ms"] == record["time_ms"] for _, r in self.phases) != 1:
                 raise WireError("panel_phase")
-            self.schema.require(record["group_path"], 25, "MulticastSetPhase", 1520891497)
         if (first["actor_net_guid"] != next_phase["actor_net_guid"]
                 or first["channel_index"] != next_phase["channel_index"]
                 or not first["time_ms"] < row["time_ms"] < next_phase["time_ms"]
@@ -152,6 +159,7 @@ class PanelEvidence:
         if len(client) != 1:
             raise WireError("panel_client_phase")
         k, r = client[0]
+        check_field(r, "value_i64", "panel_client_phase", expected=4)
         h = 21 if self.schema.build.endswith("13.11") else 20
         self.schema.require(actions.CONTROLLER, h, "ClientGamePhaseBegin", 2539044092)
         self.schema.require(sig.SHOOTER + "AresPlayerController:ClientGamePhaseBegin", *sig.PHASE)
@@ -159,7 +167,7 @@ class PanelEvidence:
                 or r["group_path"] != actions.CONTROLLER or r["handle"] != h
                 or self.actors.get(r["actor_net_guid"]) != actions.CONTROLLER.removesuffix(sig.CNC)
                 or r["object_net_guid"] is not None or r["compatible_checksum"] != sig.PHASE[2]
-                or r["bit_count"] != 8 or r["raw_bits"] != bytes([4]) or r["value_i64"] not in (None, 4)):
+                or r["bit_count"] != 8 or r["raw_bits"] != bytes([4])):
             raise WireError("panel_client_phase")
         self.timeline.opening(r)
         return {"physical_row_ordinal": j, "time_ms": next_phase["time_ms"],
@@ -174,6 +182,7 @@ class PanelEvidence:
                 or a["actor_net_guid"] == b["actor_net_guid"] or a["channel_index"] == b["channel_index"]):
             raise WireError("panel_pair")
         index, other = (j, b) if ordinal == i else (i, a)
+        check_field(other, None, "panel_pair")
         name = other["group_path"]
         if (name == row["group_path"] or sig.level_key(name) != sig.PANEL or other["handle"] != 0xffffffff
                 or other["compatible_checksum"] is not None or other["bit_count"] != 9

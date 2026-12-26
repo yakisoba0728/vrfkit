@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import check_unique_ids
-from wire_bits import InputError, WireError, parse_array
+from export_scan import is_u32
+from wire_bits import VALUE_COLUMNS, InputError, WireError, parse_array
 
 GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 FIELD = "AllPlayersObfuscatedPlayerInformation"
@@ -12,7 +13,6 @@ OTHER_HANDLES = frozenset({26, 29, 50})
 HANDLES = frozenset({PARENT_HANDLE, *OTHER_HANDLES})
 MEMBERS = {48: "SubjectUniqueId", 49: "bIsAfk", 50: "ConnectionStatus"}
 WIDTHS = {48: 408, 49: 1, 50: 3}
-TYPED = ("value_i64", "value_f64", "value_bool", "value_str")
 PROJECTION = {48: "value_str", 49: "value_bool", 50: "value_i64"}
 SCOPE = ("actor_net_guid", "object_net_guid", "channel_index", "group_path", "packet_id", "time_ms")
 CHECKPOINT = ("checkpoint_index", "checkpoint_id")
@@ -33,24 +33,19 @@ def _parent(parent):
         raise WireError("parent")
     if type(parent["handle"]) is not int or parent["handle"] not in HANDLES:
         raise WireError("parent_handle")
-    if type(parent["compatible_checksum"]) is not int:
+    if not is_u32(parent["compatible_checksum"]):
         raise WireError("parent_checksum")
-    if type(parent["raw_bits"]) is not bytes or type(parent["bit_count"]) is not int:
+    keys = ("actor_net_guid", "channel_index", "packet_id", "time_ms", "bit_count")
+    if type(parent["raw_bits"]) is not bytes or any(not is_u32(parent[key]) for key in keys):
         raise WireError("parent")
-    if parent["bit_count"] < 0:
-        raise WireError("parent")
-    for key in ("actor_net_guid", "channel_index", "packet_id", "time_ms"):
-        if type(parent[key]) is not int:
-            raise WireError("parent")
     if parent["object_net_guid"] is not None:
         raise WireError("parent")
-    if any(parent.get(name) is not None for name in TYPED):
+    if any(parent.get(name) is not None for name in VALUE_COLUMNS):
         raise WireError("parent_columns")
-    for key in CHECKPOINT:
-        if key in parent and parent[key] is not None:
-            expected = int if key == "checkpoint_index" else str
-            if type(parent[key]) is not expected:
-                raise WireError("parent")
+    if parent.get("checkpoint_index") is not None and not is_u32(parent["checkpoint_index"]):
+        raise WireError("parent")
+    if parent.get("checkpoint_id") is not None and type(parent["checkpoint_id"]) is not str:
+        raise WireError("parent")
     if parent["field_name"] != FIELD:
         raise WireError("parent_scope")
     if parent["handle"] == PARENT_HANDLE:
@@ -100,7 +95,7 @@ def _scope(parent, child):
 
 def _projection(handle, child, payload, width):
     allowed = PROJECTION[handle]
-    for name in TYPED:
+    for name in VALUE_COLUMNS:
         if name != allowed and child.get(name) is not None:
             raise WireError("child_projection")
     value = child.get(allowed)

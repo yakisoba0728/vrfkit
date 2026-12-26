@@ -10,7 +10,8 @@
 //! (0 -> break, handle = encodedHandle - 1), `payloadBits : IntPacked`, then
 //! that many payload bits. Unknown handles are skipped by length and counted
 //! separately from the one-bit fast-forward flag. Preserve the original batch
-//! when either the error count or the skipped property count is nonzero.
+//! when either the error count or the skipped property count is nonzero,
+//! or on a hard framing failure. [`RpcDecodeReport`] tracks all three.
 //!
 //! ```text
 //! RPC:
@@ -97,7 +98,9 @@ mod rpc;
 mod types;
 
 pub use error::MovementError;
-pub use rpc::{decode_movement_rpc, decode_movement_rpc_raw, decode_movement_rpc_with_context};
+pub use rpc::{
+    RpcDecodeReport, decode_movement_rpc, decode_movement_rpc_raw, decode_movement_rpc_with_context,
+};
 pub use types::{MovementContext, MovementMove, MovementMoveRaw, MovementWire, RpcDecodeResult};
 
 #[cfg(test)]

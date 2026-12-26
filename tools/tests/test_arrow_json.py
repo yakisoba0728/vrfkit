@@ -6,12 +6,11 @@ import io
 import json
 import math
 import unittest
-from unittest import mock
 
 import numpy as np
 import pyarrow as pa
 
-import support  # import tools from a stand-alone discovery run
+import support  # noqa: F401  (puts tools/ on sys.path)
 import arrow_json
 
 
@@ -32,13 +31,26 @@ class LineTemplateTests(unittest.TestCase):
         for kind in (pa.string(), pa.large_string()):
             for n in (2, 512):
                 prefix = '{"' + "\u20ac" * n + '":'
-                with mock.patch.object(pa, "repeat", wraps=pa.repeat) as repeat:
-                    template = arrow_json.LineTemplate([prefix, "}\n"], 2048, kind)
-                self.assertEqual(repeat.called, n == 2)
-                out = io.BytesIO()
-                template.write(out, [pa.array(["1", None, "-0.0"], type=kind)])
-                expected = "".join(prefix + v + "}\n" for v in ("1", "null", "-0.0"))
-                self.assertEqual(out.getvalue(), expected.encode("utf-8"))
+                template = arrow_json.LineTemplate([prefix, "}\\n"], 2048, kind)
+                self.assertEqual(template._order is None, n == 512)
+                for count in (3, 2048):
+                    values = (["1", None, "-0.0"] * 683)[:count]
+                    out = io.BytesIO()
+                    template.write(out, [pa.array(values, type=kind)])
+                    expected = "".join(prefix + (v or "null") + "}\\n" for v in values)
+                    self.assertEqual(out.getvalue(), expected.encode("utf-8"))
+
+    def test_interleaving_does_not_mix_slices_or_accept_shifted_columns(self):
+        for kind in (pa.string(), pa.large_string()):
+            template = arrow_json.LineTemplate(["[", ",", "]\\n"], 3, kind)
+            a = pa.array(["x", None, '""', "1", "y"], type=kind).slice(1, 3)
+            b = pa.array(["8", None, None, "9"], type=kind).slice(0, 3)
+            out = io.BytesIO()
+            template.write(out, [a, b])
+            self.assertEqual(out.getvalue(), b'[null,8]\\n["",null]\\n[1,null]\\n')
+            for columns in ([a], [a, b.slice(1)], [a, b, b]):
+                with self.assertRaises(ValueError):
+                    template.write(out, columns)
 
 
 class Float64TokenTests(unittest.TestCase):
@@ -68,6 +80,37 @@ class Float32TokenTests(unittest.TestCase):
                 column, json.dumps, shorten=shorten, text_type=text_type)
             self.assertEqual(texts.type, text_type)
             self.assertEqual(texts.take(indices).to_pylist(), expected)
+
+    def test_every_short_angle_and_signed_velocity_tenth_matches_scalar_text(self):
+        angles = pa.array([i * 360 / 65536 for i in range(65536)], pa.float32())
+        tenths = range(-32768, 32768)
+        speeds = pa.array([i / 10 for i in tenths], pa.float32())
+        for grid, column, shorten in ((arrow_json.ANGLE, angles, None),
+                                     (arrow_json.VELOCITY, speeds, None),
+                                     (arrow_json.VELOCITY, speeds, _shorten)):
+            expected = ([str(i // 10) if i % 10 == 0 else str(i / 10) for i in tenths]
+                        if shorten else list(map(repr, column.to_pylist())))
+            for kind in (pa.string(), pa.large_string()):
+                with self.subTest(grid=grid, short=bool(shorten), kind=kind):
+                    texts, indices = arrow_json.float32_tokens(
+                        column, repr, grid=grid, shorten=shorten, text_type=kind)
+                    self.assertEqual(indices.type, pa.int32())
+                    self.assertEqual(texts.type, kind)
+                    self.assertEqual(texts.take(indices).to_pylist(), expected)
+
+    def test_one_off_grid_value_forces_the_exact_fallback(self):
+        snan = pa.array([0x7f800001], pa.uint32()).view(pa.float32())
+        for grid in (arrow_json.ANGLE, arrow_json.VELOCITY):
+            for value in (0., -0., None, 0.123, 360.123, 3276.8, -3276.9, 2.**127, math.inf, math.nan):
+                with self.subTest(grid=grid, value=value), np.errstate(all="raise"):
+                    last = snan if value is math.nan else pa.array([value], pa.float32())
+                    zeros = pa.array(np.zeros(514, np.float32))
+                    column = pa.concat_arrays([zeros, last]).slice(1)
+                    texts, indices = arrow_json.float32_tokens(column, repr, grid=grid)
+                    # Only the first case (positive zero) fits the specified grid.
+                    self.assertEqual(len(texts) == 65536, value == 0 and math.copysign(1, value) > 0)
+                    self.assertEqual(texts.take(indices).to_pylist(),
+                                     [None if x is None else repr(x) for x in column.to_pylist()])
 
     def test_widened_tokens_match_the_per_value_oracle_through_slices(self):
         bits = np.array([

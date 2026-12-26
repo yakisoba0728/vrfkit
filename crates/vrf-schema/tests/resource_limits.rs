@@ -241,10 +241,9 @@ fn alias_and_index_changes_merge_without_double_charging_slots() {
     assert_eq!(cache.get_group_by_index(2).unwrap().len(), 4);
 }
 
-/// A new spelling and a replaced group rebuild every lookup, milliseconds of
-/// work for a command of a few bytes, so a stream gets only so many.
+/// Path changes retain the old lookup-rebuild budget and exact error.
 #[test]
-fn declarations_that_rebuild_every_lookup_are_budgeted() {
+fn declarations_that_retire_lookup_keys_are_budgeted() {
     for paths in [["A", "Default__A"], ["B", "C"]] {
         let mut cache = NetGuidCache::new();
         cache.declare_export_group(paths[1].into(), 1, 2).unwrap();
@@ -264,7 +263,7 @@ fn declarations_that_rebuild_every_lookup_are_budgeted() {
         );
         assert_eq!(cache.get_group_by_index(1).unwrap().path, paths[1]);
         assert_eq!(cache.schema_generation(), generation);
-        // What rebuilds nothing is still accepted, and `clear` starts over.
+        // Changes that leave all keys in place still work. `clear` starts over.
         cache.declare_export_group(paths[1].into(), 1, 3).unwrap();
         cache.declare_export_group("New".into(), 2, 1).unwrap();
         cache.clear();

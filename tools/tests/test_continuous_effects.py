@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed
+from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed, rpc_key_aliases
 import continuous_effects as wire
 import continuous_values
 import extract_continuous_effects as tool
@@ -122,6 +122,63 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_typed_array_projection_must_be_text(self):
+        for text in (b"[]", 0):
+            with self.subTest(text=text), self.assertRaisesRegex(WireError, "effect_values_text"):
+                continuous_values.pairs("FloatValues", packed(0) * 2, 16, text, head=3, limit=8, allow_empty=True)
+
+    def test_projected_scalar_types_must_match_their_wire_readers(self):
+        for fmt, name, typed in (("<f", "value_f64", 1), ("<d", "value_f64", True),
+                                 ("<i", "value_i64", True), ("<q", "value_i64", 1.0)):
+            raw = struct.pack(fmt, 1)
+            row = field_row(raw_bits=raw, bit_count=8 * len(raw), **{name: typed})
+            with self.subTest(fmt=fmt), self.assertRaisesRegex(WireError, "effect_scalar_value"):
+                continuous_values.scalar(row, fmt, name)
+        for name, value in (("value_i64", True), ("value_i64", 1.0), ("value_bool", 1), ("value_bool", 1.0)):
+            row = field_row(raw_bits=b"\x01", bit_count=1, **{name: value})
+            with self.subTest(name=name, kind=type(value)), self.assertRaisesRegex(WireError, "effect_small_value"):
+                continuous_values.small(row, 1, name)
+        for name, value in (("value_i64", 1), ("value_bool", True), ("value_bool", None)):
+            row = field_row(raw_bits=b"\x01", bit_count=1, **{name: value})
+            self.assertEqual(continuous_values.small(row, 1, name), 1)
+
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases(rows()):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(changed)
+
+    def test_array_cache_never_masks_a_malformed_window(self):
+        reader = wire.Decoder(BUILD, declarations(), REG, wire.Actors(actors()))
+        reader.decode(list(enumerate(rows())))
+        for key in ("FloatValues", "VectorValues", "ObjectValues"):
+            for malformed in malformed_windows(item(rows(), key)):
+                source = rows()
+                item(source, key).update(malformed)
+                with self.subTest(key=key, malformed=malformed), self.assertRaises(WireError):
+                    reader.decode(list(enumerate(source)))
+
+    def test_only_the_declared_projection_can_accompany_a_parameter(self):
+        for fn in (PLAY, CLIENT, STOP):
+            for row in rows(fn):
+                key = row["field_name"].partition(".")[2]
+                source = rows(fn)
+                column = "value_str" if key in ("bLocalEffect", "bTransient") else "value_bool"
+                item(source, key)[column] = "" if column == "value_str" else False
+                with self.subTest(fn=fn, key=key), self.assertRaises(WireError):
+                    decode(source)
+
+    def test_numerically_equal_types_and_bytearray_source_are_not_the_exported_types(self):
+        for key, column, bad in (("EffectID", "value_i64", 9.0), ("bLocalEffect", "value_bool", 0),
+                                 ("bTransient", "value_bool", 1), ("StartMovementTime", "value_f64", 1),
+                                 ("AllianceFilter", "value_i64", 3.)):
+            source = rows()
+            item(source, key)[column] = bad
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(source)
+        row = item(rows(build=FIRST), "SourceID")
+        with self.assertRaises(WireError):
+            continuous_values.source(dict(row, raw_bits=bytearray(row["raw_bits"])), True)
+
     def test_scalar_requires_a_binary_window(self):
         for raw in (1, 1.5, "xxxx"):
             with self.subTest(raw=raw), self.assertRaisesRegex(WireError, "effect_scalar_width"):
@@ -343,6 +400,17 @@ class CommandTests(unittest.TestCase):
         socket.update(value_str="0")
         with self.assertRaises(WireError):
             decode(source)
+
+    def test_effect_manager_cannot_alias_target_or_client_actor(self):
+        for fn in (PLAY, STOP, CLIENT):
+            for guid in ((20, 60) if fn == CLIENT else (20,)):
+                source = rows(fn)
+                if fn == CLIENT:
+                    item(source, "EffectManagerComponent")["raw_bits"] = packed(guid)
+                else:
+                    source = [row | {"object_net_guid": guid} for row in source]
+                with self.subTest(fn=fn, guid=guid), self.assertRaises(WireError):
+                    decode(source, registry=REG | {guid: ("EffectManager", 20)})
 
     def test_actor_manager_and_asset_identity(self):
         for guid, replace in ((22, ("EffectManager", 24)), (22, ("Other", 20)),
@@ -683,6 +751,64 @@ class ReportTests(TempDirTestCase):
             self.assertEqual(event["transfers"], [])
         _, _, _, _, (event,) = self.report([*begin()[:3], enter(), *writes, finish()])
         self.assertEqual(event["transfers"], [])
+
+    def test_a_packet_before_the_reload_cannot_confirm_a_transfer(self):
+        earlier = [dict(row, packet_id=11) for row in move_rounds()]
+        _, _, _, _, (event,) = self.report([*begin(), enter(), *earlier, finish()])
+        self.assertEqual(event["transfers"], [])
+
+    def test_equipment_coordinates_reject_numeric_aliases_and_self_references(self):
+        from reload_evidence import Equipment
+        for record in (*begin(), enter()):
+            for field, (bad,) in rpc_key_aliases([record]):
+                with self.subTest(name=record["field_name"], field=field):
+                    decoder = wire.Decoder(BUILD, EQUIPMENT, MORE, wire.Actors(actors()))
+                    witness = Equipment(decoder).observe(8, bad)
+                    self.assertNotEqual(witness["status"], "decoded")
+                    self.assertIsNone(witness["value"])
+            obj = record["object_net_guid"]
+            if obj:
+                actor = record["actor_net_guid"]
+                decoder = wire.Decoder(BUILD, EQUIPMENT, MORE | {actor: MORE[obj]}, wire.Actors(actors()))
+                with self.subTest(name=record["field_name"], obj=obj):
+                    witness = Equipment(decoder).observe(8, record | {"object_net_guid": actor})
+                    self.assertIsNone(witness["value"])
+
+    def test_conflicting_equipment_projections_invalidate_the_preceding_observation(self):
+        for i, write in enumerate(begin()):
+            with self.subTest(i=i):
+                bad = dict(write, value_bool=False)
+                data = [*begin(), bad, *rows(), enter(), *move_rounds(), *stop(), finish()]
+                summary, _, _, writes, (event,) = self.report(data)
+                self.assertEqual(summary["counts"]["rejected_writes"], 1)
+                self.assertIsNone(writes[4]["value"])
+                if i < 2:
+                    self.assertIsNone(event["play_row_ordinal"])
+                else:
+                    self.assertEqual(event["transfers"], [])
+
+    def test_invalid_death_group_labels_cannot_hide_beam_evidence(self):
+        for values in ([b"characterDeath"], []):
+            root = self.tmp()
+            source = fixture(root, begin())
+            table = pa.table({"group": pa.array(values, pa.binary()), "time1": [100] * len(values),
+                              "word0": [20] * len(values), "word1": [24] * len(values)})
+            pq.write_table(table, source / "events.parquet")
+            with self.subTest(values=values):
+                with self.assertRaisesRegex(ValueError, "group"):
+                    tool.extract(source, root / "out")
+                self.assertFalse((root / "out").exists())
+
+    def test_noninteger_death_keys_cannot_match_a_beam_owner(self):
+        for key in ("time1", "word0", "word1"):
+            root = self.tmp()
+            source = fixture(root, begin())
+            data = dict(group="characterDeath", time1=100, word0=20, word1=24)
+            data[key] = float(data[key])
+            pq.write_table(pa.Table.from_pylist([data]), source / "events.parquet")
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                tool.extract(source, root / "out")
+            self.assertFalse((root / "out").exists())
 
     def test_bad_equipment_or_ammo_invalidates_evidence_and_keeps_raw(self):
         for i in range(4):

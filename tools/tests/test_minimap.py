@@ -49,6 +49,30 @@ class MinimapTests(TempDirTestCase):
                        export / "movement.parquet")
         self.assert_refused(export, maps)
 
+    def test_a_parked_or_rare_bad_coordinate_cannot_pass_the_fit_threshold(self):
+        for point in ((None, 2, 3), (1, float("inf"), 3), (1, 2, float("nan")),
+                      (-50000, float("nan"), -49900)):
+            with self.subTest(point=point):
+                self.assert_refused(*self.write_export([(1, 2, 3)] * 99 + [point]))
+
+    def test_scan_retains_the_diagnostic_nan_but_a_check_refuses_coercion(self):
+        export, maps = self.write_export([(1, None, 2)])
+        path = export / "movement.parquet"
+        first, _ = minimap.scan(path, FITTING)[-1]
+        self.assertNotEqual(first[0], first[0])
+        for value in (True, "12.5"):
+            with self.subTest(value=value):
+                pq.write_table(pa.table({"pos_x": [1], "pos_y": [value], "pos_z": [3]}), path)
+                self.assert_refused(export, maps)
+
+    def test_duplicate_constants_must_agree_even_if_one_projection_fits(self):
+        export, maps = self.write_export()
+        target = {"mapUrl": MAP, **FITTING}
+        maps.write_text(json.dumps([target, dict(target, xMultiplier="0.001")]), encoding="utf-8")
+        self.assertEqual(self.cli(export, maps)[0], 0)
+        maps.write_text(json.dumps([target, dict(target, yMultiplier=-0.00009)]), encoding="utf-8")
+        self.assert_refused(export, maps)
+
     def test_batched_scan_equals_the_whole_column_computation(self):
         import random
         import numpy as np

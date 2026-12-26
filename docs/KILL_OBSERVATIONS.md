@@ -31,9 +31,15 @@ in the output.
 The tool fails when declarations differ from the measured group/name/checksum
 identities, array framing is incomplete, a nested handle is unexpected, a
 typed child differs from its raw window, child coordinates cross scopes, or
-children are not physically adjacent to their parent. `provenance` records the
-manifest, input Parquet and transitive reader SHA-256 hashes. It retains
-the extractor and `wire_bits.py` hash keys for compatibility.
+children are not physically adjacent to their parent. Name and checksum
+selection keep a damaged label from hiding a parent. Packed lengths and
+references must use their minimal encoding, padding must be zero, and every
+observed assistant list must be complete and ordered. Each checkpoint index
+has one text ID. The same ID can recur at another index.
+
+`provenance` records the manifest, input Parquet and transitive reader
+SHA-256 hashes. It retains the extractor and `wire_bits.py` hash keys for
+compatibility.
 
 ## Ledger
 
@@ -48,22 +54,39 @@ finisher-only updates to that key are revisions. `tools/kill_state.py` fails
 on a partial update before a base, duplicate complete keys, conflicting
 ownership, duplicate coordinates or an unmeasured partial shape. Checkpoint
 observations are snapshots compared against the base and every revision.
-The signature uses validated member handles, widths and bytes. Actor and
+The signature uses validated member handles, widths and bytes. Elements of
+one parent must agree on the parent digest, actor, component and clocks.
+Physical ordinals span the whole source table. A checkpoint row cannot
+belong to multiple checkpoint indices, even for different elements.
+A nonzero component reference must be distinct from its owning actor.
+Absent raw members cannot contribute a value to a revision. Actor and
 NetGUID resolution labels depend on the snapshot's tables. Matches keep
 `resolution_difference_revision_indices` to identify those differences.
 Snapshots never create entities. Unmatched ones stay in
 `checkpoint_snapshots.unresolved`.
 
-Every `characterDeath` and `roundStarted` payload is validated whole (tag,
-words, bounded FString, terminator, float value agreeing with `time1`);
-invalid ones stay visible and cannot join. Death words name character pawns,
-KillData names PlayerStates, so each pawn is bridged through its `PlayerState`
-field within its actor lifetime. A wake on a new channel with the same class
-preserves the mapping and increments `actor_wakes`. A new lifetime resets it. A
-match needs all of: both pawns resolving to the KillData owner/victim pair,
-`round_number` equal to the unique strictly prior validated `roundStarted`
-word, KillData's `time_ms` 0-50 ms after the event's `time1`, and exactly one
-candidate on each side -- never a nearest timestamp. `same_player_state` and
+The ledger validates each `characterDeath` and `roundStarted` payload in
+full, including the tag, words, bounded FString, terminator and float value
+agreeing with `time1`. Invalid payloads stay visible and cannot join.
+A recognized payload under a different event group is retained with
+`payload_group`.
+
+Death words name character pawns and KillData names PlayerStates. The ledger
+uses each pawn's `PlayerState` field within its actor lifetime to connect
+them. A wake on a new channel with the same class
+preserves the mapping and increments `actor_wakes`. Subsequent mapping writes
+must use the new channel. Both packet IDs and time must be nondecreasing,
+and an unorderable update blocks reuse of earlier evidence. A new lifetime
+resets the mapping.
+
+A match requires all four conditions.
+
+- Both pawns resolve to the KillData owner and victim.
+- `round_number` equals the unique strictly prior validated `roundStarted` word.
+- KillData's `time_ms` is 0-50 ms after the event's `time1`.
+- There is exactly one candidate on each side.
+
+`same_player_state` and
 `different_killer_same_victim_context` describe observed identities, not
 suicide or kill-credit rules, and are not summed as kills. The inputs are
 hashed before and after; a changed input fails the run.

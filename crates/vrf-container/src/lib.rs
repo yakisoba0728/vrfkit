@@ -22,7 +22,7 @@
 //! |---------|-----------|
 //! | `oodle` | The `oozextract` dependency. Plaintext chunks still parse; a compressed archive reports [`ContainerError::OodleUnsupported`] |
 //! | `event` | `parse_event_chunk` and `EventChunk` |
-//! | `checkpoint` | `parse_checkpoint_chunk`, `parse_checkpoint_chunk_with_id`, `decompress_checkpoint`, `decompress_checkpoint_into`, `decompress_checkpoint_with_trailing` and `CheckpointChunk` |
+//! | `checkpoint` | `parse_checkpoint_chunk`, `parse_checkpoint_chunk_with_id`, `decompress_checkpoint`, `decompress_checkpoint_into`, `decompress_checkpoint_with_trailing`, `CheckpointChunk`, `read_checkpoint_header_with_id` and `CheckpointHeader` |
 //!
 //! Info, header and chunk iteration are never gated: nothing can be read without them.
 
@@ -56,8 +56,9 @@ pub use preamble::{Preamble, PreambleReadError, parse_preamble, read_preamble};
 
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{
-    CheckpointChunk, decompress_checkpoint, decompress_checkpoint_into,
+    CheckpointChunk, CheckpointHeader, decompress_checkpoint, decompress_checkpoint_into,
     decompress_checkpoint_with_trailing, parse_checkpoint_chunk, parse_checkpoint_chunk_with_id,
+    read_checkpoint_header_with_id,
 };
 #[cfg(feature = "event")]
 pub use event::{

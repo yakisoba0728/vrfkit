@@ -62,7 +62,7 @@ def malformed_manifests(valid):
 
 
 @contextlib.contextmanager
-def denied_stat(target):
+def denied_stat(target, *, error=None):
     """Simulate Python 3.14 Path predicates on an inaccessible file or directory."""
     def denied(method):
         original = getattr(Path, method)
@@ -71,7 +71,7 @@ def denied_stat(target):
             if path != target:
                 return original(path, *args, **kwargs)
             if method == "stat":
-                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                raise error or PermissionError(errno.EACCES, "Permission denied", str(path))
             return False
 
         return check
@@ -199,6 +199,9 @@ class TempDirTestCase(unittest.TestCase):
         original = path.read_bytes()
         valid = json.loads(original)
         out = self.tmp() / "report"
+        code, _, errors = run_cli(main, "--export", export, "--out", out)
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(out.is_file())
         try:
             for players in (None, {"x": 1}, "x", [1], [None],
                             [{"actor_net_guid": 10, "subject": 5}],
@@ -224,11 +227,13 @@ class TempDirTestCase(unittest.TestCase):
         path = export / "manifest.json"
         original = path.read_bytes()
         outputs = self.tmp()
+        extract(export, outputs / "control")
+        self.assertTrue((outputs / "control" / "receipt.json").is_file())
         try:
             for label, text in malformed_manifests(json.loads(original)):
                 with self.subTest(label=label):
                     path.write_text(text, encoding="utf-8")
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, "JSON|manifest|property name"):
                         extract(export, outputs / label)
                     self.assertFalse((outputs / label).exists())
         finally:
@@ -252,6 +257,15 @@ class TempDirTestCase(unittest.TestCase):
             self.assertTrue(readers and all(reader.closed for reader in readers))
             names = [Path(reader.test_path).name for reader in readers]
         return receipt, names.count("fields.parquet"), names.count("checkpoint_fields.parquet")
+
+    def assert_shared_bodies(self, build, source):
+        """The SpawnedCharacter history shares the primary scan until it exceeds its limit."""
+        result, main, _ = self.counted_field_scans(build, source)
+        self.assertEqual(main, 1)
+        with mock.patch("player_identity.PENDING_LIMIT", 1):
+            fallback, main, _ = self.counted_field_scans(build, source)
+        self.assertEqual(main, 2)
+        self.assertEqual(fallback, result)
 
     def assert_fields_passes_and_fallback(self, extract, source, passes, fallback, *,
                                           limit="extract_input_actions.PENDING_LIMIT"):

@@ -56,7 +56,12 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args_os().skip(1);
+    let text = |value: std::ffi::OsString| {
+        value
+            .into_string()
+            .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))
+    };
     let mut paks = None;
     let mut format = Format::Tsv;
     let mut kind = None;
@@ -67,16 +72,19 @@ fn parse_args() -> Result<Args, String> {
     let mut out = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
-        match arg.as_str() {
+        // Keep OS path arguments intact. Only option values interpreted as
+        // text need a Unicode representation.
+        let flag = arg.to_str().unwrap_or("");
+        match flag {
             "--format" => {
-                format = match value("--format")?.as_str() {
+                format = match text(value("--format")?)?.as_str() {
                     "tsv" => Format::Tsv,
                     "json" => Format::Json,
                     other => return Err(format!("unknown --format {other}")),
                 }
             }
             "--kind" => {
-                let k = value("--kind")?;
+                let k = text(value("--kind")?)?;
                 match k.as_str() {
                     "all" => kind = None,
                     "gen_variable" | "cdo_subobject" => kind = Some(k),
@@ -84,10 +92,10 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--name" => {
-                names.insert(value("--name")?);
+                names.insert(text(value("--name")?)?);
             }
             "--jobs" => {
-                jobs = value("--jobs")?
+                jobs = text(value("--jobs")?)?
                     .parse()
                     .map_err(|_| "--jobs needs a positive number".to_owned())?;
                 if jobs == 0 {
@@ -97,8 +105,8 @@ fn parse_args() -> Result<Args, String> {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
-            path => {
-                if paks.replace(PathBuf::from(path)).is_some() {
+            _ => {
+                if paks.replace(PathBuf::from(arg)).is_some() {
                     return Err("more than one PAKS_DIR given".to_owned());
                 }
             }
@@ -175,6 +183,7 @@ counters! {
     exports,
     class_objects,
     duplicate_class_keys,
+    conflicting_class_keys,
     script_objects,
     script_paths_resolved,
     script_hash_matches,
@@ -194,27 +203,39 @@ struct Provenance {
     ucas_modified_unix: Option<u64>,
 }
 
+/// The data output has its own escaping. Keep control characters in names
+/// and errors from creating extra terminal lines.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        text.escape_debug().to_string().into()
+    } else {
+        text.into()
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("error: {msg}");
+                let _ = writeln!(std::io::stderr(), "error: {}", one_line(&msg));
             }
-            eprintln!("{USAGE}");
+            let _ = writeln!(std::io::stderr(), "{USAGE}");
             std::process::exit(2);
         }
     };
-    match run(&args) {
+    match run(&args, &mut std::io::stderr()) {
         Ok(code) => std::process::exit(code),
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(std::io::stderr(), "error: {}", one_line(&msg));
             std::process::exit(2);
         }
     }
 }
 
-fn run(args: &Args) -> Result<i32, String> {
+fn run(args: &Args, diagnostics: &mut impl std::io::Write) -> Result<i32, String> {
     let out = args
         .out
         .as_deref()
@@ -273,16 +294,16 @@ fn run(args: &Args) -> Result<i32, String> {
             job.file.as_deref().unwrap_or("unindexed")
         )
     }));
-    report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
-    if run_failed(&counts) {
-        eprintln!(
-            "FAILED: the listing above is incomplete or a self-check did not hold; \
-             see the counters. Rows that could be read were still written."
-        );
-        return Ok(1);
-    }
-    eprintln!("OK: every package read, every self-check held");
-    Ok(0)
+    let mut summary = report(&counts, &provenance, &legacy, &failure_lines, &rows, args);
+    let failed = run_failed(&counts);
+    summary.push_str(if failed {
+        "FAILED: the listing above is incomplete or a self-check did not hold; \
+         see the counters. Rows that could be read were still written.\n"
+    } else {
+        "OK: every package read, every self-check held\n"
+    });
+    let _ = diagnostics.write_all(summary.as_bytes());
+    Ok(i32::from(failed))
 }
 
 /// A container and its directory index's files: both readable, or an error.
@@ -328,9 +349,15 @@ fn open_containers(
         counts.indexed_files += files.len();
         let mut by_entry: HashMap<u32, String> = HashMap::new();
         for (path, entry) in files {
-            if entry as usize >= container.toc.chunk_ids.len()
-                || by_entry.insert(entry, path).is_some()
+            let chunk = container.toc.chunk_ids.get(entry as usize);
+            // Check every package name before resolving duplicate file links.
+            // A later bulk-data name must not hide a missing package.
+            if chunk.is_none_or(|id| id.chunk_type != CHUNK_EXPORT_BUNDLE_DATA)
+                && is_package_file(&path)
             {
+                counts.package_files_not_package_chunks += 1;
+            }
+            if chunk.is_none() || by_entry.insert(entry, path).is_some() {
                 counts.indexed_files_dropped += 1;
             }
         }
@@ -338,9 +365,6 @@ fn open_containers(
         for (entry, id) in container.toc.chunk_ids.iter().enumerate() {
             let file = by_entry.remove(&(entry as u32));
             if id.chunk_type != CHUNK_EXPORT_BUNDLE_DATA {
-                if file.as_deref().is_some_and(is_package_file) {
-                    counts.package_files_not_package_chunks += 1;
-                }
                 continue;
             }
             packages_here += 1;
@@ -364,26 +388,37 @@ fn open_containers(
 /// component whose class is a Blueprint in another package can be followed there.
 fn tally_scans(scans: &Scanned, containers: &[Container], counts: &mut Counts) -> ClassTable {
     let mut classes = ClassTable::new();
+    let mut conflicts = BTreeSet::new();
     for (job, scan) in scans {
         counts.packages_read += 1;
         counts.exports += scan.exports;
-        if scan.package_id_matches {
-            counts.package_id_matches += 1;
-        } else {
-            counts.package_id_mismatches += 1;
-        }
+        counts.class_objects += scan.classes.len();
         match scan.file_stem_matches {
             Some(true) => counts.file_stem_matches += 1,
             Some(false) => counts.file_stem_mismatches += 1,
             None => {}
         }
+        if !scan.package_id_matches {
+            counts.package_id_mismatches += 1;
+            continue;
+        }
+        counts.package_id_matches += 1;
         let id = containers[job.container].toc.chunk_ids[job.entry].id;
         for (hash, class) in &scan.classes {
-            counts.class_objects += 1;
-            if classes.insert((id, *hash), class.clone()).is_some() {
+            let key = (id, *hash);
+            if let Some(prior) = classes.insert(key, class.clone()) {
                 counts.duplicate_class_keys += 1;
+                if prior != *class {
+                    conflicts.insert(key);
+                }
             }
         }
+    }
+    // Keep counting duplicates through the last package. A third occurrence
+    // cannot restore a definition once the path or parent disagreed.
+    counts.conflicting_class_keys = conflicts.len();
+    for key in conflicts {
+        classes.remove(&key);
     }
     classes
 }
@@ -399,6 +434,7 @@ fn build_rows(
     counts: &mut Counts,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
+    let no_classes = ClassTable::new();
     for (job, scan) in scans {
         for cand in &scan.candidates {
             match cand.kind {
@@ -408,12 +444,20 @@ fn build_rows(
             if cand.numbered {
                 counts.gen_variable_numbered += 1;
             }
+            // A misidentified package can still import a checked class.
+            // Its local references must not borrow the real package's id.
+            let available =
+                if !scan.package_id_matches && matches!(cand.class, scan::ClassRef::Local(..)) {
+                    &no_classes
+                } else {
+                    classes
+                };
             let Resolved {
                 class,
                 class_kind,
                 native_class,
                 class_ref,
-            } = resolve(&cand.class, script, classes);
+            } = resolve(&cand.class, script, available);
             *counts.class_kinds.entry(class_kind).or_insert(0) += 1;
             if args.kind.as_deref().is_some_and(|k| k != cand.kind) {
                 continue;
@@ -457,8 +501,10 @@ fn write_output(out: Option<&Path>, text: &str) -> Result<(), String> {
 fn run_failed(counts: &Counts) -> bool {
     counts.containers_failed > 0
         || counts.packages_failed > 0
+        || counts.indexed_files_dropped > 0
         || counts.package_files_not_package_chunks > 0
         || counts.package_id_mismatches > 0
+        || counts.conflicting_class_keys > 0
         || counts.file_stem_mismatches > 0
         || counts.script_hash_mismatches > 0
         || counts.script_paths_resolved != counts.script_objects
@@ -467,8 +513,9 @@ fn run_failed(counts: &Counts) -> bool {
 }
 
 fn is_package_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".uasset") || lower.ends_with(".umap")
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("uasset") || extension.eq_ignore_ascii_case("umap")
+    })
 }
 
 /// The `.utoc` files and the legacy `.pak` files in `dir`, each sorted by name.
@@ -538,8 +585,8 @@ fn load_script_objects(global: &Path) -> Result<(ScriptObjects, Container), Stri
 type Scanned = Vec<(Job, PackageScan)>;
 type Failed = Vec<(Job, String)>;
 
-/// Read every package on `workers` threads. Results come back in job order, so
-/// the output does not depend on scheduling.
+/// Read every package on up to `workers` threads. Results come back in job
+/// order, so the output does not depend on scheduling.
 fn scan_all(
     containers: &[Container],
     jobs: &[Job],
@@ -550,29 +597,35 @@ fn scan_all(
     let results: Mutex<Vec<(usize, Result<PackageScan, String>)>> =
         Mutex::new(Vec::with_capacity(jobs.len()));
     std::thread::scope(|s| {
-        for _ in 0..workers.min(jobs.len().max(1)) {
-            s.spawn(|| {
-                let mut handles: Vec<Option<std::fs::File>> =
-                    (0..containers.len()).map(|_| None).collect();
-                let mut local = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(i) else { break };
-                    let container = &containers[job.container];
-                    let outcome = match &mut handles[job.container] {
-                        Some(file) => Ok(file),
-                        slot => container.open_ucas().map(|file| slot.insert(file)),
-                    }
-                    .and_then(|file| scan_package(container, file, job, script))
-                    .map_err(|e| e.to_string());
-                    local.push((i, outcome));
+        let scan = || {
+            let mut handles: Vec<Option<std::fs::File>> =
+                (0..containers.len()).map(|_| None).collect();
+            let mut local = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let container = &containers[job.container];
+                let outcome = match &mut handles[job.container] {
+                    Some(file) => Ok(file),
+                    slot => container.open_ucas().map(|file| slot.insert(file)),
                 }
-                results
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .extend(local);
-            });
+                .and_then(|file| scan_package(container, file, job, script))
+                .map_err(|e| e.to_string());
+                local.push((i, outcome));
+            }
+            results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(local);
+        };
+        // The calling thread always works. If the OS refuses another
+        // worker, the remaining threads still drain every job exactly once.
+        for _ in 1..workers.min(jobs.len()) {
+            if std::thread::Builder::new().spawn_scoped(s, scan).is_err() {
+                break;
+            }
         }
+        scan();
     });
     let mut all = results.into_inner().unwrap_or_else(|p| p.into_inner());
     all.sort_by_key(|(i, _)| *i);
@@ -732,14 +785,14 @@ fn report(
     failures: &[String],
     rows: &[Row],
     args: &Args,
-) {
+) -> String {
     let mut err = String::new();
-    let _ = writeln!(err, "paks: {}", args.paks.display());
+    let _ = writeln!(err, "paks: {}", one_line(&args.paks.to_string_lossy()));
     for p in provenance {
         let _ = writeln!(
             err,
             "  {:<32} id {:#018x}  {:>7} chunks  {:>6} packages  ucas {:>12} bytes  modified {}",
-            p.name,
+            one_line(&p.name),
             p.container_id,
             p.toc_entries,
             p.package_chunks,
@@ -751,9 +804,7 @@ fn report(
         let _ = writeln!(
             err,
             "  not read (legacy .pak): {}",
-            pak.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default()
+            one_line(&pak.file_name().unwrap_or_default().to_string_lossy())
         );
     }
     for (k, v) in counts.pairs() {
@@ -761,7 +812,7 @@ fn report(
     }
     let _ = writeln!(err, "  rows written                         {}", rows.len());
     for line in failures.iter().take(20) {
-        let _ = writeln!(err, "  failed: {line}");
+        let _ = writeln!(err, "  failed: {}", one_line(line));
     }
     if failures.len() > 20 {
         let _ = writeln!(err, "  ... and {} more failures", failures.len() - 20);
@@ -772,7 +823,8 @@ fn report(
             if !found.contains(name.as_str()) {
                 let _ = writeln!(
                     err,
-                    "  not found: {name} (no {} export that was read has this instance name)",
+                    "  not found: {} (no {} export that was read has this instance name)",
+                    one_line(name),
                     args.kind
                         .as_deref()
                         .unwrap_or("gen_variable or cdo_subobject")
@@ -780,7 +832,7 @@ fn report(
             }
         }
     }
-    eprint!("{err}");
+    err
 }
 
 #[cfg(test)]
@@ -827,7 +879,7 @@ mod tests {
             jobs: 1,
             out: Some(out.clone()),
         };
-        let code = run(&args);
+        let code = run(&args, &mut std::io::sink());
         let json = std::fs::read_to_string(&out).ok();
         (code, json)
     }
@@ -911,7 +963,7 @@ mod tests {
                 jobs: 1,
                 out: Some(out),
             };
-            let error = run(&args).unwrap_err();
+            let error = run(&args, &mut std::io::sink()).unwrap_err();
             assert!(error.contains("--out"), "{error}");
             assert_eq!(std::fs::read(&global).unwrap(), b"unchanged");
             assert_eq!(std::fs::read_dir(&paks).unwrap().count(), 2);
@@ -970,6 +1022,47 @@ mod tests {
         let json = json.unwrap();
         assert!(json.contains("\"indexed_files_dropped\": 0,"), "{json}");
         assert!(json.contains("\"containers_failed\": 0,"), "{json}");
+    }
+
+    #[test]
+    fn a_dropped_package_name_cannot_turn_an_incomplete_scan_into_a_pass() {
+        // Two .uassets disappear from the old map: one was overwritten by
+        // a later name, the other has no TOC entry at all.
+        const END: u32 = u32::MAX;
+        let index = dirindex::tests::build_index(
+            "/",
+            &[(END, END, END, 0)],
+            &[(0, 1, 0), (1, 2, 0), (2, END, 9)],
+            &["Q.uasset", "x.ubulk", "R.UMAP"],
+        );
+        let mut files = package("a.utoc", "a.ucas").to_vec();
+        files.extend(other(index));
+        let (code, json) = run_synthetic("lost-packages", &script_a(), &files);
+        let json = json.unwrap();
+        assert_eq!(code, Ok(1), "{json}");
+        assert!(json.contains("\"indexed_files_dropped\": 2,"), "{json}");
+        assert!(
+            json.contains("\"package_files_not_package_chunks\": 2,"),
+            "{json}"
+        );
+        assert!(json.contains("\"packages_read\": 1,"), "{json}");
+    }
+
+    #[test]
+    fn a_late_matching_stem_does_not_clear_a_dropped_package() {
+        const END: u32 = u32::MAX;
+        let index = dirindex::tests::build_index(
+            "/",
+            &[(END, END, END, 0)],
+            &[(0, 1, 0), (1, END, 0)],
+            &["Q.uasset", "P.uasset"],
+        );
+        let files = package_listed("a.utoc", "a.ucas", index);
+        let (code, json) = run_synthetic("duplicate-packages", &script_a(), &files);
+        let json = json.unwrap();
+        assert_eq!(code, Ok(1), "{json}");
+        assert!(json.contains("\"indexed_files_dropped\": 1,"), "{json}");
+        assert!(json.contains("\"file_stem_matches\": 1,"), "{json}");
     }
 
     /// The bad containers sort first, so the good one is reached only by going
@@ -1048,6 +1141,93 @@ mod tests {
         let missing = "\"package_files_not_package_chunks\": 1,";
         assert!(json.contains(missing), "{json}");
         assert_eq!(code, Ok(1));
+    }
+
+    #[test]
+    fn a_class_key_requires_an_uncontested_definition_from_a_checked_package() {
+        use scan::{ClassExport, ClassRef};
+        let container = Container {
+            name: "test".into(),
+            ucas_path: PathBuf::new(),
+            toc: toc::parse_toc(&stored_toc(1, CHUNK_EXPORT_BUNDLE_DATA, Vec::new())).unwrap(),
+        };
+        let job = Job {
+            container: 0,
+            entry: 0,
+            file: None,
+        };
+        let make = |name: &str, parent: u64, valid: bool| {
+            let class = ClassExport {
+                path: name.into(),
+                super_ref: ClassRef::Script(parent),
+            };
+            (
+                job.clone(),
+                PackageScan {
+                    name: "/Game/P".into(),
+                    package_id_matches: valid,
+                    file_stem_matches: None,
+                    exports: 1,
+                    candidates: vec![],
+                    classes: vec![(7, class)],
+                },
+            )
+        };
+        let tally = |scans| {
+            let mut counts = Counts {
+                script_objects: 1,
+                script_paths_resolved: 1,
+                ..Counts::default()
+            };
+            let table = tally_scans(&scans, std::slice::from_ref(&container), &mut counts);
+            (table, counts)
+        };
+        let valid = make("/Game/P.A", 4, true);
+        let (table, counts) = tally(vec![valid.clone(), valid.clone()]);
+        assert_eq!(counts.duplicate_class_keys, 1);
+        assert!(!run_failed(&counts));
+        assert!(table.contains_key(&(1, 7)));
+        for different in [make("/Game/P.B", 4, true), make("/Game/P.A", 5, true)] {
+            // A later matching definition cannot undo a conflict.
+            for scans in [
+                vec![valid.clone(), different.clone(), valid.clone()],
+                vec![different, valid.clone(), valid.clone()],
+            ] {
+                let (table, counts) = tally(scans);
+                assert_eq!(counts.duplicate_class_keys, 2);
+                assert_eq!(counts.conflicting_class_keys, 1);
+                assert!(table.is_empty(), "{table:?}");
+                assert!(run_failed(&counts));
+            }
+        }
+        let mut wrong = make("/Game/Wrong.A", 4, false);
+        wrong.1.candidates.push(scan::Candidate {
+            kind: "gen_variable",
+            instance: "X".into(),
+            export: "X_GEN_VARIABLE".into(),
+            outer: String::new(),
+            class: ClassRef::Local(1, 7, "A".into()),
+            numbered: false,
+        });
+        let (table, counts) = tally(vec![wrong.clone()]);
+        assert_eq!(counts.package_id_mismatches, 1);
+        assert!(table.is_empty(), "{table:?}");
+        let mut counts = Counts::default();
+        let args = Args {
+            paks: PathBuf::new(),
+            format: Format::Json,
+            kind: None,
+            names: BTreeSet::new(),
+            jobs: 1,
+            out: None,
+        };
+        let scans = vec![valid, wrong];
+        let containers = [container];
+        let table = tally_scans(&scans, &containers, &mut counts);
+        let script = parse_script_objects(&script_a()).unwrap();
+        let rows = build_rows(&scans, &containers, &script, &table, &args, &mut counts);
+        assert_eq!(rows[0].class, "?");
+        assert_eq!(rows[0].class_kind, "export_unresolved");
     }
 
     #[test]

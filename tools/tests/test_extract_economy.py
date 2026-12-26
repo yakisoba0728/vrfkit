@@ -104,6 +104,97 @@ class RoundSnapshotTests(EconomyFixture):
         document = economy.build(self.write(rows, **kw))
         return document, {r["subject"]: r for r in document["round_snapshots"]}
 
+    def test_info_actors_do_not_accept_round_or_reward_rows_from_subobjects(self):
+        for name in ("RoundInfos", "RoundInfos[0].EndOfRoundMoney", economy.BEFORE_REWARDS):
+            rows = self.rows() + [row(1880, 3, A["info"], economy.OEPI_GROUP, economy.BEFORE_REWARDS,
+                                      value_i64=350)]
+            next(r for r in rows if r["field_name"] == name)["object_net_guid"] = 66
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "actor property"):
+                self.snapshots(rows)
+
+    def test_a_controller_must_be_distinct_from_the_owning_player_state(self):
+        rows = self.rows()
+        for r in rows:
+            if r["field_name"] == "Owner" and r["value_i64"] == A["ctrl"]:
+                r["value_i64"] = A["ps"]
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            self.snapshots(rows)
+
+    def test_a_money_component_cannot_authorize_two_players(self):
+        rows = self.rows()
+        for r in rows:
+            if r["field_name"] == "Money":
+                r["object_net_guid"] = 66
+        with self.assertRaisesRegex(ValueError, "component"):
+            self.snapshots(rows)
+
+    def test_money_requires_a_component_distinct_from_its_actor(self):
+        rows = self.rows()
+        money = next(r for r in rows if r["field_name"] == "Money")
+        money["object_net_guid"] = money["actor_net_guid"]
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.snapshots(rows)
+
+    def test_a_subobject_owner_cannot_authorize_a_snapshot(self):
+        rows = self.rows()
+        next(r for r in rows if r["actor_net_guid"] == A["info"])["object_net_guid"] = 12
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            self.snapshots(rows)
+
+    def test_money_and_round_rows_require_exclusive_exact_projections(self):
+        for field, edits in (("Owner", {"bit_count": 8, "raw_bits": b"\\x00"}),
+                             ("Money", {"bit_count": 32, "raw_bits": int32(0)}),
+                             ("StartOfRoundMoney", {"value_i64": 1 << 31}),
+                             ("Money", {"value_str": ""}),
+                             ("RoundInfos", {"value_bool": False}),
+                             ("RoundInfos[0].RoundNumber", {"value_f64": 0.0})):
+            rows = self.rows()
+            next(r for r in rows if r["field_name"] == field).update(edits)
+            with self.subTest(field=field, edits=edits), self.assertRaises(ValueError):
+                self.snapshots(rows)
+
+    def test_float_field_aliases_are_rejected_before_publication(self):
+        self.write(self.rows())
+        self.assert_rejects_float_keys(economy, ("fields", "actor_net_guid"), ("fields", "packet_id"),
+                                      ("fields", "time_ms"), ("fields", "value_i64"))
+
+    def test_an_empty_fields_table_still_requires_the_economy_columns(self):
+        export = self.write([])
+        fields = pa.Table.from_pylist([], schema=FIELD_SCHEMA)
+        for key in ("actor_net_guid", "value_i64", "value_str", "value_f64", "value_bool", "raw_bits"):
+            with self.subTest(key=key):
+                pq.write_table(fields.drop_columns([key]), export / "fields.parquet")
+                error = self.assert_export_refused(economy.main, export, self.root / "out", prior=b"saved")
+                self.assertIn(key, error)
+
+    def test_child_index_and_member_must_name_a_real_unique_leaf(self):
+        for name in ("RoundInfos[-1].RoundNumber", "RoundInfos[00].RoundNumber",
+                     "RoundInfos[ 0].RoundNumber", "RoundInfos[\u0660].RoundNumber",
+                     "RoundInfos[0].Round", "RoundInfos[0].RoundNumber"):
+            rows = self.rows(raw=False)
+            rows.insert(0, row(1900, 10, A["info"], economy.OEPI_GROUP, name, value_i64=7))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "RoundInfos"):
+                self.snapshots(rows)
+
+    def test_undecodable_or_contradictory_parent_cannot_be_hidden_by_children(self):
+        for damage in ("incomplete", "nonminimal", "overwrite"):
+            rows = self.rows()
+            parent = next(r for r in rows if r["field_name"] == "RoundInfos")
+            raw = parent["raw_bits"]
+            if damage == "incomplete":
+                parent.update(raw_bits=raw[:-1], bit_count=len(raw) * 8 - 8)
+            elif damage == "nonminimal":
+                parent.update(raw_bits=bytes([raw[0] | 1, 0]) + raw[1:], bit_count=len(raw) * 8 + 8)
+            else:
+                rows[:0] = info_rows(A, 1900, 10, 0, RoundNumber=9, children=False)
+            with self.subTest(damage=damage), self.assertRaisesRegex(ValueError, "RoundInfos"):
+                self.snapshots(rows)
+
+    def test_two_declared_handles_cannot_overwrite_the_same_round_member(self):
+        raw, size = round_info_window(0, RoundNumber=4, StartOfRoundMoney=100)
+        with self.assertRaisesRegex(ValueError, "RoundInfos"):
+            economy.decode_round_infos(raw, size, {40: "RoundNumber", 41: "RoundNumber"})
+
     def test_a_snapshot_joins_round_infos_money_and_player(self):
         document, snaps = self.snapshots(self.rows())
         a = snaps["subject-a"]
@@ -185,6 +276,13 @@ class RoundSnapshotTests(EconomyFixture):
             self.assertIsNone(snapshots[1]["money_low"])
             self.assertEqual(document["counts"]["RoundInfos elements without a current player"], 1)
 
+    def test_an_unassigned_later_update_counts_the_actor_once(self):
+        rows = [*self.two_rounds(), *self.owner(2000, A, 0),
+                *info_rows(A, 3900, 30, 2, RoundNumber=2, EndOfRoundMoney=700)]
+        document = economy.build(self.write(rows, events=ROUNDS + [(3000, 2)]))
+        self.assertEqual(document["counts"]["RoundInfos elements without a current player"], 2)
+        self.assertEqual(document["counts"]["RoundInfos actors without a player"], 1)
+
     def test_a_controller_reused_after_a_clear_names_only_the_current_player(self):
         rows = [*self.two_rounds(), *self.owner(2001, A, 0),
                 row(2050, 92, A["info"], economy.OEPI_GROUP, "Owner", value_i64=A["ctrl"]),
@@ -265,6 +363,14 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(result["counts"]["overtime credit resets without switchTeams"], 1)
         # Without a matching next round, a zero alone cannot prove a reset.
         self.assertEqual(self.lows(rows[:-1])[0][0], 0)
+
+    def test_two_missing_packet_ids_cannot_prove_an_overtime_reset(self):
+        rows = [*self.two_rounds(), self.money(A, 1850, "StartOfRoundMoney", 0, None),
+                self.money(A, 1850, "TotalMoneyGranted", 5000, None),
+                self.money(A, 2010, "StartOfRoundMoney", 5000)]
+        result = economy.build(self.write(rows))
+        self.assertEqual(result["counts"]["overtime credit resets without switchTeams"], 0)
+        self.assertEqual(result["round_snapshots"][0]["start_money"], 0)
 
     def test_money_low_of_a_round_without_a_write_is_the_carried_balance(self):
         self.assertEqual(self.lows(self.two_rounds((900, 800))), ([800, 800], 0))
@@ -582,6 +688,46 @@ class PurchaseTests(EconomyFixture):
 
     def purchases(self, rows, **kw):
         return economy.build(self.write([*self.base_rows(), *rows], **kw))
+
+    def test_purchase_owner_history_and_round_scan_share_the_same_input(self):
+        self.assert_shared_bodies(economy.build, self.write([*self.base_rows(), *self.purchase(1100, 500)]))
+
+    def test_purchase_fields_can_cross_packets_but_not_components_or_conflicting_writes(self):
+        rows = self.purchase(1100, 500, owner=B, source=2)
+        for i, r in enumerate(rows):
+            if r["group_path"] == economy.PURCHASED_GROUP:
+                r.update(object_net_guid=88, packet_id=80 + i)
+        self.assertTrue(self.purchases(rows)["purchases"][0]["purchased_for_other"])
+        buyer = next(r for r in rows if r["field_name"] == "PurchasingPlayerState")
+        conflicting = dict(buyer, packet_id=100, value_i64=B["ps"])
+        with self.assertRaisesRegex(ValueError, "PurchasingPlayerState"):
+            self.purchases([*rows, conflicting])
+        buyer["object_net_guid"] = 89
+        with self.assertRaisesRegex(ValueError, "component"):
+            self.purchases(rows)
+
+    def test_purchase_raw_fields_cannot_disagree_with_their_projection(self):
+        for name, size in (("Purchaseable", 8), ("PurchasingPlayerState", 8),
+                           ("PurchasableTransactionSource", 5), ("bIsCurrentSessionPurchase", 1)):
+            rows = self.purchase(1100, 500, source=2)
+            next(r for r in rows if r["field_name"] == name).update(raw_bits=b"\\x00", bit_count=size)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.purchases(rows)
+
+    def test_duplicate_registry_paths_must_agree_and_null_close_rows_are_ignored(self):
+        for table, key, guid, name, path, output in (
+                ("actors", "actor_net_guid", 500, "class_path", VANDAL, "equippable_class_path"),
+                ("net_guids", "net_guid", 7001, "path", "Weapon", "purchaseable")):
+            export = self.write([*self.base_rows(), *self.purchase(1100, 500)])
+            for other in (None, path, "another"):
+                labels = [other, path] if table == "actors" else [path, other]
+                pq.write_table(pa.table({key: [guid, guid], name: labels}), export / f"{table}.parquet")
+                with self.subTest(table=table, other=other):
+                    if other == "another":
+                        with self.assertRaisesRegex(ValueError, "conflict"):
+                            economy.build(export)
+                    else:
+                        self.assertEqual(economy.build(export)["purchases"][0][output], path)
 
     def test_a_purchase_names_its_item_buyer_round_and_class(self):
         document = self.purchases(self.purchase(1100, 500))

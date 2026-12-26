@@ -6,10 +6,9 @@ from contextlib import closing
 
 import combat_stream as stream
 import damage_calls as damage
-from extract_section_observations import FIELDS
 from resource_respawns import DIRECT
 import temporary_signatures as temp_sig
-from wire_bits import InputError, PendingTuples, iter_selected, parse_array
+from wire_bits import FIELDS, InputError, PendingTuples, iter_selected, parse_array
 
 TEMP_ROUTES = {temp_sig.POINT: damage.POINT, temp_sig.DIRECT: damage.DIRECT}
 SUFFIX = {key for key, _ in damage.TAIL} | {"AssistsList"}

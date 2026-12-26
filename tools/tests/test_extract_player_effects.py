@@ -4,7 +4,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_player_effects as effects
 from wire_fixtures import FIELD_SCHEMA, array
 
@@ -150,6 +150,52 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual(len(doc["records"]), 1)
         self.assertEqual(doc["totals"]["player_blind_update"], 0)
         self.assertEqual(doc["records"][0]["values"]["CausingActor"], 100)
+
+    def test_active_blinds_reject_a_self_owned_component(self):
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.export([dict(r, object_net_guid=20) for r in self.blind(20)])
+
+    def test_invalid_coordinates_in_other_groups_cannot_affect_an_observation(self):
+        row = self.row(20, "MulticastPlayContinuousEffect.EffectID", 51, rpc=True)
+        unrelated = dict(row, group_path="Other", time_ms=None, actor_net_guid=None)
+        record, = self.export([unrelated, row])["records"]
+        self.assertEqual(record["values"], {"EffectID": 51})
+        for column in ("time_ms", "packet_id", "channel_index", "actor_net_guid"):
+            with self.subTest(column=column), self.assertRaises(ValueError):
+                self.export([row, dict(row, **{column: None})])
+        self.assertIsNone(self.export([dict(row, object_net_guid=None)])["records"][0]["object_net_guid"])
+
+    def test_a_float_alias_cannot_identify_a_subject_or_a_container_path(self):
+        self.export([self.row(20, "MulticastPlayContinuousEffect.EffectContainer", 99, rpc=True)])
+        path = self.root / "fields.parquet"
+        table = read_parquet(path)
+        for name in ("actor_net_guid", "time_ms", "packet_id", "channel_index",
+                     "object_net_guid", "value_i64"):
+            with self.subTest(name=name):
+                index = table.column_names.index(name)
+                pq.write_table(table.set_column(index, name, table[name].cast(pa.float64())), path)
+                self.assert_export_refused(effects.main, self.root, self.root / "out", prior=b"old")
+
+    def test_effect_container_checks_type_raw_value_and_range(self):
+        field = self.row(20, "MulticastPlayContinuousEffect.EffectContainer", 99, rpc=True)
+        for changes in ({"raw_bits": bytes(1), "bit_count": 8}, {"value_i64": -1},
+                        {"value_i64": 2**32}, {"value_i64": None, "value_f64": 99.0}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.export([dict(field, **changes)])
+
+    def test_blind_index_must_be_canonical_before_publication(self):
+        for name in ("ActiveBlinds[-1].EffectID", "ActiveBlinds[01].EffectID",
+                     "ActiveBlinds[INVALID].EffectID", "ActiveBlinds[0]."):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "ActiveBlinds"):
+                self.export([self.row(20, name, 1)])
+
+    def test_non_text_effect_parameter_name_is_a_controlled_failure(self):
+        self.export([self.row(20, "MulticastPlayContinuousEffect.EffectID", 7, rpc=True)])
+        path = self.root / "fields.parquet"
+        table = read_parquet(path)
+        pq.write_table(table.set_column(table.column_names.index("field_name"),
+                                        "field_name", pa.array([7])), path)
+        self.assert_export_refused(effects.main, self.root, self.root / "out", prior=b"old")
 
     def test_nearsight_start_and_stop_use_body_identity(self):
         fields = []

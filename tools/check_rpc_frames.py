@@ -9,21 +9,16 @@ Exit 1 on any failure, 2 when the export holds no recovered call to check.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
-import json
-from pathlib import Path
-import sys
-
-import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
-from atomic_io import console, load_manifest
+from atomic_io import load_manifest, run_export_check
 from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
+from summary_counters import is_u64_count
 from wire_bits import ExactBits, WireError
 
 
@@ -78,9 +73,11 @@ class Trace:
     @classmethod
     def read(cls, stream, manifest):
         quality = manifest["quality"]
-        if any(quality[key] for key in ("unknown_chunks", "replay_data_trailing_bytes",
-                                        "frame_non_finite_times")):
-            raise ValueError("incomplete main stream")
+        errors = ("unknown_chunks", "replay_data_trailing_bytes", "frame_non_finite_times")
+        if (any(not is_u64_count(quality[k]) or quality[k] for k in errors)
+                or not is_u64_count(quality["export_groups"])
+                or not is_u64_count(quality["net"]["packets"])):
+            raise ValueError("incomplete main stream or invalid quality counters")
         members = main_declarations(manifest)
         paths = {g["path_name_index"]: g["path"] for g in manifest["net_field_export_groups"]}
         if not all(map(is_u32, paths)) or len(paths) != len(members) or len(paths) != quality["export_groups"]:
@@ -143,7 +140,8 @@ class Trace:
 
     def require(self, path, handle, name, checksum):
         cmd = self.fields.get((path, handle))
-        if cmd is None or (cmd.name, cmd.checksum) != (name, checksum):
+        if (not is_u32(handle) or not is_u32(checksum) or cmd is None
+                or (cmd.name, cmd.checksum) != (name, checksum)):
             raise ValueError("missing or inconsistent declaration")
         return cmd
 
@@ -156,11 +154,11 @@ def check_calls(trace, records):
         row, call = record["identity"], record["call"]
         if not call or record["status"] != "decoded":
             raise ValueError("rejected call in recovered RPCs")
-        if not 0 <= row["packet_id"] < trace.packets:
+        if not is_u32(row["packet_id"]) or not is_u32(row["time_ms"]) or row["packet_id"] >= trace.packets:
             raise ValueError("packet outside main stream")
         cmd = trace.require(call["declaration_group"], call["function_handle"], call["function"],
                             call["function_checksum"])
-        if cmd.slots != call["slots"]:
+        if not is_u32(call["slots"]) or cmd.slots != call["slots"]:
             raise ValueError("main-stream slot count mismatch")
         for arg in call["parameters"]:
             param = trace.require(call["parameter_group"], arg["handle"], arg["name"], arg["compatible_checksum"])
@@ -189,7 +187,7 @@ def check(export, path):
     manifest = load_manifest(export)
     with path.open(encoding="ascii") as stream:
         trace = Trace.read(stream, manifest)
-    schema = rpc.schema_for(export)
+    schema = rpc.schema_for(export, manifest)
     registry, actors = registries(export, False)
     calls = rpc.observations(export, schema, registry[None], actors[None])
     with closing(calls):
@@ -198,18 +196,9 @@ def check(export, path):
             "fields": len(trace.fields), **counts}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--trace", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        report = check(args.export_dir, args.trace)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        console(f"check-rpc-frames: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(report, sort_keys=True))
-    return 0 if report["calls"] else 2
+def main(argv=None):
+    return run_export_check(__doc__, check, argv, trace=True, status=lambda report: 0 if report["calls"] else 2,
+                            error=lambda exc: f"check-rpc-frames: {exc}")
 
 
 if __name__ == "__main__":

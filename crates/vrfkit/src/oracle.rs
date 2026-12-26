@@ -21,6 +21,7 @@
 //! what fails the verdict; an unresolved ClassNetCache block whose whole
 //! decoded payload was kept is reported apart and is not loss.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -30,8 +31,7 @@ use crate::error::CliError;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::report;
-use crate::sink::ExportStats;
-use crate::terminal::safe;
+use crate::terminal::{safe, status};
 
 /// What a validation run concluded, and the exit code it earns.
 ///
@@ -104,29 +104,35 @@ pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u
 pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
     let start = Instant::now();
 
-    eprintln!("reading {}...", safe(path));
+    status!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
 
-    eprintln!("branch: {}", safe(branch));
-    eprintln!("validating RepLayout grammar on framed ReplayData content blocks...");
+    status!("branch: {}", safe(branch));
+    status!("validating RepLayout grammar on framed ReplayData content blocks...");
 
     let walk = walk_replay_data(input, &replay)?;
     let elapsed = start.elapsed();
     let stats = walk.pass.reader.stats();
 
-    print_block_counts(branch, stats);
-    print_stream_counts(&walk, stats);
-    println!();
+    let out = &mut io::stdout().lock();
+    print_block_counts(out, branch, stats)?;
+    print_stream_counts(out, &walk, stats)?;
+    writeln!(out)?;
     let verdict = verdict_from_stats(stats, walk.trailing_bytes);
-    print_pass_rate(stats);
-    print_failures(walk.pass.channels.stream_failures(), stats, diagnostics);
+    print_pass_rate(out, stats)?;
+    print_failures(
+        out,
+        walk.pass.channels.stream_failures(),
+        stats,
+        diagnostics,
+    )?;
 
-    println!();
-    println!("  Elapsed: {:.2?}", elapsed);
+    writeln!(out)?;
+    writeln!(out, "  Elapsed: {:.2?}", elapsed)?;
     // The exit code in words, so a terminal and `$?` cannot disagree.
-    println!("  VERDICT: {}", verdict_line(verdict));
+    writeln!(out, "  VERDICT: {}", verdict_line(verdict))?;
 
     Ok(verdict)
 }
@@ -144,8 +150,6 @@ struct Walk<'a> {
 /// Walk every ReplayData chunk, counting only, then close the stream.
 fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a>, CliError> {
     let mut pass = Pass::new(replay)?;
-    // Counted as every pass does, never printed.
-    let mut sink = ExportStats::default();
     let mut checkpoint_chunks: u64 = 0;
     let mut trailing_bytes = 0u64;
     let unknown_chunks = input.for_each_chunk(replay, &mut |chunk| {
@@ -153,7 +157,7 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
             Chunk::Checkpoint(_) => checkpoint_chunks += 1,
             Chunk::ReplayData(frames, unread) => {
                 trailing_bytes += unread as u64;
-                pass.walk_for_stats(frames, &mut sink)?;
+                pass.validate(frames)?;
             }
             Chunk::Event(_) => {}
         }
@@ -169,135 +173,185 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
 }
 
 /// The report's opening block: content blocks and why any were lost.
-fn print_block_counts(branch: &str, stats: &NetStats) {
-    println!();
-    println!("=== Validation Oracle ===");
-    println!("  Branch:               {}", safe(branch));
-    println!("  Total content blocks: {}", stats.content_blocks);
-    println!("    RepLayout:          {}", stats.rep_layout_blocks);
-    println!("    ClassNetCache:      {}", stats.class_net_cache_blocks);
-    println!("    Deleted:            {}", stats.deleted_blocks);
-    println!("    Malformed packets:  {}", stats.malformed_packets);
-    println!("    Partial bunches:    {}", report::partial_bunches(stats));
-    println!("    Partial causes:     {}", report::partial_causes(stats));
-    println!("    Bunch header failed:{}", stats.bunch_header_failures);
-    println!(
+fn print_block_counts(out: &mut dyn Write, branch: &str, stats: &NetStats) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(out, "=== Validation Oracle ===")?;
+    writeln!(out, "  Branch:               {}", safe(branch))?;
+    writeln!(out, "  Total content blocks: {}", stats.content_blocks)?;
+    writeln!(out, "    RepLayout:          {}", stats.rep_layout_blocks)?;
+    writeln!(
+        out,
+        "    ClassNetCache:      {}",
+        stats.class_net_cache_blocks
+    )?;
+    writeln!(out, "    Deleted:            {}", stats.deleted_blocks)?;
+    writeln!(out, "    Malformed packets:  {}", stats.malformed_packets)?;
+    writeln!(
+        out,
+        "    Partial bunches:    {}",
+        report::partial_bunches(stats)
+    )?;
+    writeln!(
+        out,
+        "    Partial causes:     {}",
+        report::partial_causes(stats)
+    )?;
+    writeln!(
+        out,
+        "    Bunch header failed:{}",
+        stats.bunch_header_failures
+    )?;
+    writeln!(
+        out,
         "    Failed reopens:     {}",
         stats.failed_reopens_while_open
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "    Unopened channel:   {} bunches / {} bits",
         stats.bunches_on_unopened_channel, stats.unopened_channel_bits
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "    Package map exports: {} ({} with RepLayout export)",
         stats.package_map_exports, stats.rep_layout_export_bunches
-    );
-    println!("    Malformed framing:  {}", stats.malformed_content_blocks);
-    println!(
+    )?;
+    writeln!(
+        out,
+        "    Malformed framing:  {}",
+        stats.malformed_content_blocks
+    )?;
+    writeln!(
+        out,
         "    Content framing fails: {}",
         stats.content_block_framing_failures
-    );
-    println!("    Transform failed:   {}", stats.transform_failures);
-    println!("    Field stream failed:{}", stats.field_stream_failures);
-    println!(
+    )?;
+    writeln!(out, "    Transform failed:   {}", stats.transform_failures)?;
+    writeln!(
+        out,
+        "    Field stream failed:{}",
+        stats.field_stream_failures
+    )?;
+    writeln!(
+        out,
         "    RPC payload lost:   {}",
         report::count_or_unknown(stats.rpc_payloads_lost())
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "    RPC unresolved/raw:{}",
         stats.unresolved_rpc_payloads_preserved
-    );
+    )?;
+    Ok(())
 }
 
 /// What the walk emitted, left unread and did not cover.
-fn print_stream_counts(walk: &Walk<'_>, stats: &NetStats) {
-    println!("  Fields emitted:       {}", stats.fields);
-    println!("  RPCs emitted:         {}", stats.rpcs);
-    println!("  Skipped bits:         {}", stats.skipped_bits);
-    println!(
+fn print_stream_counts(out: &mut dyn Write, walk: &Walk<'_>, stats: &NetStats) -> io::Result<()> {
+    writeln!(out, "  Fields emitted:       {}", stats.fields)?;
+    writeln!(out, "  RPCs emitted:         {}", stats.rpcs)?;
+    writeln!(out, "  Skipped bits:         {}", stats.skipped_bits)?;
+    writeln!(
+        out,
         "  Unfinished partials:  {} ({} bits)",
         stats.unfinished_partials, stats.unfinished_partial_bits
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  State resource limits: {} channel / {} partial reassembly",
         stats.channel_state_limit_failures, stats.partial_resource_limit_failures
-    );
-    println!("  ReplayData unread:    {} bytes", walk.trailing_bytes);
-    println!("  ReplayData frames:    {}", walk.pass.frames);
-    println!("  Unknown chunks:       {}", walk.unknown_chunks);
-    println!(
+    )?;
+    writeln!(out, "  ReplayData unread:    {} bytes", walk.trailing_bytes)?;
+    writeln!(out, "  ReplayData frames:    {}", walk.pass.frames)?;
+    writeln!(out, "  Unknown chunks:       {}", walk.unknown_chunks)?;
+    writeln!(
+        out,
         "  Frame skips:          {}",
         report::frame_skips(&walk.pass.frame_skips)
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  Frame times:          {} non-finite",
         walk.pass.non_finite_frame_times
-    );
-    println!("  Packets:              {}", stats.packets);
-    println!("  Bunches:              {}", stats.bunches);
-    println!("  Actor opens:          {}", stats.actor_opens);
-    println!("  Actor closes:         {}", stats.actor_closes);
+    )?;
+    writeln!(out, "  Packets:              {}", stats.packets)?;
+    writeln!(out, "  Bunches:              {}", stats.bunches)?;
+    writeln!(out, "  Actor opens:          {}", stats.actor_opens)?;
+    writeln!(out, "  Actor closes:         {}", stats.actor_closes)?;
     if let Some(note) = checkpoint_scope_note(walk.checkpoint_chunks) {
-        println!("  NOT COVERED:          {note}");
+        writeln!(out, "  NOT COVERED:          {note}")?;
     }
     if let Some(note) = partial_reassembly_scope_note(stats.partial_errors) {
-        println!("  NOT COVERED:          {note}");
+        writeln!(out, "  NOT COVERED:          {note}")?;
     }
+    Ok(())
 }
 
 /// The rate over classified blocks (RepLayout + ClassNetCache).
-fn print_pass_rate(stats: &NetStats) {
+fn print_pass_rate(out: &mut dyn Write, stats: &NetStats) -> io::Result<()> {
     let total_with_content = stats.rep_layout_blocks + stats.class_net_cache_blocks;
     if total_with_content == 0 {
-        println!("  No content blocks found - cannot validate.");
+        writeln!(out, "  No content blocks found - cannot validate.")?;
     } else {
-        println!(
+        writeln!(
+            out,
             "{}",
             pass_rate_line(total_with_content, stats.lost_content_blocks())
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Which payload-stage failures the counters above count: the retained stream
 /// failure lines, then the diagnostic events. Both headers print at zero: a
 /// section that appears only when non-empty cannot tell "nothing failed" from
 /// "this report stopped running".
-fn print_failures(stream_failures: &[String], stats: &NetStats, diagnostics: bool) {
-    println!();
-    println!("=== Stream failures ({} shown) ===", stream_failures.len());
+fn print_failures(
+    out: &mut dyn Write,
+    stream_failures: &[String],
+    stats: &NetStats,
+    diagnostics: bool,
+) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(
+        out,
+        "=== Stream failures ({} shown) ===",
+        stream_failures.len()
+    )?;
     for line in stream_failures {
-        println!("  {}", safe(line));
+        writeln!(out, "  {}", safe(line))?;
     }
 
-    println!();
+    writeln!(out)?;
     // Capped (uncapped, ~100 MB on a wrong transform), so past the cap
     // `len()` alone under-reports.
     if stats.diagnostics_dropped == 0 {
-        println!(
+        writeln!(
+            out,
             "=== Diagnostic Events ({} total) ===",
             stats.diagnostics.len()
-        );
+        )?;
     } else {
         let shown = stats.diagnostics.len();
         let dropped = stats.diagnostics_dropped;
         let total = diagnostic_total(shown, dropped);
-        println!(
+        writeln!(
+            out,
             "=== Diagnostic Events ({total} total, {shown} shown, {dropped} dropped at the cap) ==="
-        );
+        )?;
     }
 
-    print_skip_breakdown(&stats.diagnostics);
+    print_skip_breakdown(out, &stats.diagnostics)?;
 
     if diagnostics {
-        println!();
+        writeln!(out)?;
         for (i, event) in stats.diagnostics.iter().enumerate() {
-            print_diagnostic_event(i, event);
+            print_diagnostic_event(out, i, event)?;
         }
     } else if !stats.diagnostics.is_empty() {
-        println!();
-        println!("  (use --diagnostics to see full event dumps)");
+        writeln!(out)?;
+        writeln!(out, "  (use --diagnostics to see full event dumps)")?;
     }
+    Ok(())
 }
 
 /// The `NOT COVERED` line for the Checkpoint chunks this oracle skips, stated
@@ -361,14 +415,14 @@ fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
 /// are in no row. `SkipReason` is
 /// `#[non_exhaustive]`: a reason this match has no case for is tallied as
 /// `Unclassified`, never dropped from the breakdown.
-fn print_skip_breakdown(events: &[DiagnosticEvent]) {
+fn print_skip_breakdown(out: &mut dyn Write, events: &[DiagnosticEvent]) -> io::Result<()> {
     let mut tally = [(0u32, 0u64); 5];
     for ev in events {
         let row = &mut tally[skip_reason_row(&ev.reason)];
         row.0 += 1;
         row.1 += ev.bits_skipped;
     }
-    println!("  Skip breakdown:");
+    writeln!(out, "  Skip breakdown:")?;
     let labels = [
         "ContentBitsOverrun:",
         "HeaderReadError:",
@@ -377,8 +431,9 @@ fn print_skip_breakdown(events: &[DiagnosticEvent]) {
         "Unclassified:",
     ];
     for (label, (count, bits)) in labels.into_iter().zip(tally) {
-        println!("    {label:<22}{count} events, {bits} bits");
+        writeln!(out, "    {label:<22}{count} events, {bits} bits")?;
     }
+    Ok(())
 }
 
 /// The skip-breakdown row of `reason`; the last row takes any reason added to
@@ -394,25 +449,30 @@ fn skip_reason_row(reason: &SkipReason) -> usize {
 }
 
 /// Print full details for one diagnostic event.
-fn print_diagnostic_event(index: usize, ev: &DiagnosticEvent) {
-    println!("  +-- Diagnostic #{index} --");
-    println!("  | Reason:              {:?}", ev.reason);
-    println!("  | packet_id:           {}", ev.packet_id);
-    println!("  | bunch_in_packet:     {}", ev.bunch_index_in_packet);
-    println!("  | global_bunch_index:  {}", ev.global_bunch_index);
-    println!("  | channel_bunch_index: {}", ev.channel_bunch_index);
-    println!("  | channel_index:       {}", ev.channel_index);
-    println!("  | actor_net_guid:      {}", ev.actor_net_guid);
+fn print_diagnostic_event(
+    out: &mut dyn Write,
+    index: usize,
+    ev: &DiagnosticEvent,
+) -> io::Result<()> {
+    writeln!(out, "  +-- Diagnostic #{index} --")?;
+    writeln!(out, "  | Reason:              {:?}", ev.reason)?;
+    writeln!(out, "  | packet_id:           {}", ev.packet_id)?;
+    writeln!(out, "  | bunch_in_packet:     {}", ev.bunch_index_in_packet)?;
+    writeln!(out, "  | global_bunch_index:  {}", ev.global_bunch_index)?;
+    writeln!(out, "  | channel_bunch_index: {}", ev.channel_bunch_index)?;
+    writeln!(out, "  | channel_index:       {}", ev.channel_index)?;
+    writeln!(out, "  | actor_net_guid:      {}", ev.actor_net_guid)?;
     if let Some(ref path) = ev.actor_path {
-        println!("  | actor_path:          {}", safe(path));
+        writeln!(out, "  | actor_path:          {}", safe(path))?;
     }
-    println!("  | archetype_net_guid:  {}", ev.archetype_net_guid);
+    writeln!(out, "  | archetype_net_guid:  {}", ev.archetype_net_guid)?;
     if let Some(ref path) = ev.class_path {
-        println!("  | archetype_path:      {}", safe(path));
+        writeln!(out, "  | archetype_path:      {}", safe(path))?;
     }
-    println!("  | bunch_flags:");
+    writeln!(out, "  | bunch_flags:")?;
     let f = &ev.bunch_flags;
-    println!(
+    writeln!(
+        out,
         "  |   open={} close={} reliable={} partial={} partial_init={} partial_final={} pkg_map={} must_mapped={} dormant={}",
         f.b_open,
         f.b_close,
@@ -423,13 +483,14 @@ fn print_diagnostic_event(index: usize, ev: &DiagnosticEvent) {
         f.b_has_package_map_exports,
         f.b_has_must_be_mapped_guids,
         f.b_dormant
-    );
-    println!("  | payload_bit_count:   {}", ev.payload_bit_count);
-    println!("  | consumed_bits:       {}", ev.consumed_bits);
-    println!("  | remaining_bits:      {}", ev.remaining_bits);
+    )?;
+    writeln!(out, "  | payload_bit_count:   {}", ev.payload_bit_count)?;
+    writeln!(out, "  | consumed_bits:       {}", ev.consumed_bits)?;
+    writeln!(out, "  | remaining_bits:      {}", ev.remaining_bits)?;
     if let Some(ref hdr) = ev.content_block_header {
-        println!("  | content_block_header:");
-        println!(
+        writeln!(out, "  | content_block_header:")?;
+        writeln!(
+            out,
             "  |   has_rep_layout={} is_actor={} object_net_guid={} is_stably_named={} is_deleted={} class_net_guid={} outer_net_guid={} delete_flags={}",
             hdr.has_rep_layout,
             hdr.is_actor,
@@ -439,14 +500,15 @@ fn print_diagnostic_event(index: usize, ev: &DiagnosticEvent) {
             hdr.class_net_guid,
             hdr.outer_net_guid,
             hdr.delete_flags
-        );
+        )?;
     }
     if let Some(bits) = ev.content_bits {
-        println!("  | content_bits:        {bits}");
+        writeln!(out, "  | content_bits:        {bits}")?;
     }
-    println!("  | block_in_bunch:      {}", ev.block_index_in_bunch);
-    println!("  | bits_skipped:        {}", ev.bits_skipped);
-    println!("  +--------------------");
+    writeln!(out, "  | block_in_bunch:      {}", ev.block_index_in_bunch)?;
+    writeln!(out, "  | bits_skipped:        {}", ev.bits_skipped)?;
+    writeln!(out, "  +--------------------")?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -42,6 +42,37 @@ class CheckpointKeys(TempDirTestCase):
             with self.subTest(api="read", key=key, value=value), self.assertRaises(ValueError):
                 self.declarations(main_fields=fields)
 
+    def test_snapshot_declarations_require_actual_u32_members_and_text(self):
+        for table, key, values in (("fields", "handle", [False, False]),
+                                   ("fields", "handle", [0., 0.]),
+                                   ("fields", "handle", [0, -1]),
+                                   ("fields", "handle", [2**32, 0]),
+                                   ("fields", "slot", [0., 0.]),
+                                   ("fields", "compatible_checksum", [4., 5.]),
+                                   ("fields", "compatible_checksum", [4, 2**32]),
+                                   ("fields", "rendered_name", [1, 2]),
+                                   ("groups", "group_path", [b"A", b"A", b"B"]),
+                                   ("groups", "declared_slots", [1., 1., 1.])):
+            with self.subTest(table=table, key=key, values=values), self.assertRaisesRegex(ValueError, key):
+                self.declarations(overrides=[(table, key, values)])
+
+    def test_equal_ids_can_repeat_but_the_label_of_one_index_cannot_change(self):
+        labels = ("groups", "checkpoint_id", ["same", "same", "same"])
+        self.assertEqual(self.declarations(overrides=[labels, ("fields", "checkpoint_id", ["same", "same"])]),
+                         self.declarations())
+        for bad in ("changed", None, "", 1):
+            values = [0, bad] if bad == 1 else ["same", bad]
+            with self.subTest(label=bad), self.assertRaisesRegex(ValueError, "checkpoint_id"):
+                self.declarations(overrides=[labels, ("fields", "checkpoint_id", values)])
+
+    def test_a_bad_slot_invalidates_only_the_associated_snapshot(self):
+        normal = self.declarations()
+        self.assertEqual(self.declarations(overrides=[("fields", "slot", [0, 0])]), normal)
+        for edit in (("fields", "slot", [0, 1]), ("fields", "handle", [0, 1]),
+                     ("groups", "declared_slots", [1, 0, 1]), ("groups", "declared_slots", [1, None, 1])):
+            with self.subTest(edit=edit):
+                self.assertEqual(self.declarations(overrides=[edit]), {i: normal[i] for i in (None, 0)})
+
     def test_declarations_require_non_null_identities(self):
         for table, key in (("groups", "group_path"), ("fields", "rendered_name"),
                            ("fields", "handle"), ("fields", "compatible_checksum")):
@@ -83,6 +114,25 @@ class CheckpointKeys(TempDirTestCase):
                 pq.write_table(pa.table(columns), root / f"checkpoint_{name}.parquet")
             with self.subTest(table=bad), self.assertRaisesRegex(ValueError, "checkpoint_index"):
                 registries(root, True)
+
+    def test_registry_schemas_are_checked_before_any_guid_or_class_join(self):
+        for key in ("net_guid", "outer_net_guid", "actor_net_guid", "checkpoint_index",
+                    "event", "class_path", "path"):
+            text = key in ("event", "class_path", "path")
+            for bad in ([b"x"] if text else [2., -1, 2**32]):
+                for checkpoint in ((True,) if key == "checkpoint_index" else (True, False)):
+                    with self.subTest(key=key, value=bad, checkpoint=checkpoint):
+                        root = self.tmp()
+                        for name, row in (("net_guids", dict(net_guid=2, path="A", outer_net_guid=0)),
+                                          ("actors", dict(actor_net_guid=2, event="open", class_path="A"))):
+                            if checkpoint:
+                                row["checkpoint_index"] = 2
+                            if key in row:
+                                row[key] = bad
+                            prefix = "checkpoint_" if checkpoint else ""
+                            pq.write_table(pa.Table.from_pylist([row]), root / f"{prefix}{name}.parquet")
+                        with self.assertRaisesRegex(ValueError, key):
+                            registries(root, checkpoint)
 
     def test_snapshot_lookup_refuses_the_main_stream_as_a_scope(self):
         root = self.tmp()

@@ -6,19 +6,17 @@ nonzero. The measured mixed round boundary retains both comparison results.
 """
 from __future__ import annotations
 
-from collections import Counter
 import sys
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
+from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
-from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate
 from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from phase_samples import ELAPSED, WORLD
@@ -30,7 +28,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import PendingRows, WireError
+from wire_bits import PendingRows, WireError, event_rows
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -72,21 +70,9 @@ def placements(previous, update, frames):
                    cast_location=values["cast_location"], effect_locations=locations)
 
 
-class Report:
+class Report(StreamReport):
     def __init__(self, files):
-        self.files = files
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons = Counter()
-
-    def reject(self, reason):
-        self.counts["rejected"] += 1
-        self.reasons[reason] += 1
-
-    def emit(self, name, row):
-        if row.get("status", "decoded") != "decoded":
-            self.reject(row["status"])
-        self.counts[name] += 1
-        write_line(self.files[name], row)
+        super().__init__(files, COUNTS)
 
     def _casts(self, context):
         stream = context.stream
@@ -160,7 +146,7 @@ class Report:
         for start in context.rounds.starts:
             self.emit("rounds", start)
         for i, event in enumerate(events):
-            if event["group"] == "characterDeath" or event["payload_name"] == DEATH_NAME:
+            if event_candidate(event, "characterDeath"):
                 self.emit("deaths", context.death(i, event))
         resources, signals = resource_stream.Resources(roster), Signals(roster)
         fields = PendingRows(resources.mask)
@@ -183,7 +169,7 @@ class Report:
             self.counts["cooldown_gains"] += _gain(span["end_amounts"])
             self.counts["shifted_cooldown_gains"] += _gain(span["shifted_amounts"])
         if saved:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             for snapshots, missing in resource_stream.snapshots(export, manifest, history):
                 for row in annotate(snapshots, context, history, limits):
                     self.counts["boundary_snapshots"] += "boundary" in row
@@ -200,10 +186,8 @@ def write(export, stage, saved, *, collect=()):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved, collect=collect)
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
-            "counts": report.counts, "rejection_reasons": report.reasons,
-            "timing_window_ms": WINDOW_MS, "death_window_ms": MAX_REPLICATION_LAG_MS,
-            **report_hashes(stage, SOURCES)}
+    return report.receipt(stage, SOURCES, build, with_checkpoints=saved,
+                          timing_window_ms=WINDOW_MS, death_window_ms=MAX_REPLICATION_LAG_MS)
 
 
 def extract(export, out, *, with_checkpoints=False, collect=()):

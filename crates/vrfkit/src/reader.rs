@@ -12,7 +12,7 @@ use vrf_export::{
 };
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
-use vrf_schema::SchemaLimits;
+use vrf_schema::{NetGuidCache, SchemaLimits};
 
 use crate::checkpoints::{
     CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointSummary,
@@ -20,8 +20,8 @@ use crate::checkpoints::{
 };
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
-use crate::pass::{Chunk, Pass, Replay, for_each_chunk, net_guid_rows};
-use crate::reader_input::FileInput;
+use crate::pass::{Chunk, Pass, Replay, net_guid_rows};
+use crate::reader_input::{FileInput, for_each_chunk};
 use crate::sink::{ExportStats, MovementCapture, RecordBuffers};
 
 /// An input limit, parser/I/O failure, or original consumer callback error.
@@ -53,6 +53,11 @@ pub struct ReadOptions {
     pub checkpoints: bool,
     /// Include the extra per-move fields in [`ReplayRecords::movement_wire`].
     pub movement_wire: bool,
+    /// Omit movement rows while preserving counts and field evidence.
+    /// An explicit `movement_wire` request takes precedence.
+    pub omit_movement_rows: bool,
+    /// Identities selected for declaration-checked [`crate::wire`] values and counters.
+    pub wire_routes: crate::wire::Routes,
 }
 
 impl ReadOptions {
@@ -75,15 +80,103 @@ impl ReadOptions {
     #[must_use]
     pub const fn with_movement_wire(mut self, enabled: bool) -> Self {
         self.movement_wire = enabled;
+        if enabled {
+            self.omit_movement_rows = false;
+        }
+        self
+    }
+
+    /// Retain decoded movement rows and provenance (the default), or count
+    /// them without materializing them. Disabling rows also disables movement
+    /// wire values. Requesting [`Self::with_movement_wire`] later enables both.
+    /// Failed RPCs retain their raw payload in either mode.
+    #[must_use]
+    pub const fn with_movement_rows(mut self, enabled: bool) -> Self {
+        self.omit_movement_rows = !enabled;
+        if !enabled {
+            self.movement_wire = false;
+        }
+        self
+    }
+
+    /// Select all or none of the declaration-checked wire identities.
+    /// This replaces any previous selection. Off by default.
+    #[must_use]
+    pub const fn with_wire_values(mut self, enabled: bool) -> Self {
+        self.wire_routes = if enabled {
+            crate::wire::Routes::ALL
+        } else {
+            crate::wire::Routes::NONE
+        };
+        self
+    }
+
+    /// Select only these companion values in the main stream and each
+    /// enabled checkpoint. An empty selection disables wire capture.
+    /// The last call to this method or [`Self::with_wire_values`] wins.
+    #[must_use]
+    pub const fn with_wire_routes(mut self, routes: &[crate::wire::Route]) -> Self {
+        self.wire_routes = crate::wire::Routes::only(routes);
         self
     }
 
     fn movement_capture(self) -> MovementCapture {
         if self.movement_wire {
             MovementCapture::Wire
+        } else if self.omit_movement_rows {
+            MovementCapture::Counts
         } else {
             MovementCapture::Provenance
         }
+    }
+}
+
+/// Read-only view of this stream's schema at the end of a packet. A
+/// checkpoint starts with its own tables. Lookups do not include updates
+/// from later packets, and cannot distinguish updates within one packet.
+/// The final partial flush sees the state at the end of that stream.
+#[derive(Clone, Copy)]
+pub struct PacketSchema<'a>(pub(crate) &'a NetGuidCache);
+
+impl std::fmt::Debug for PacketSchema<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacketSchema")
+            .field("groups", &self.0.group_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> PacketSchema<'a> {
+    /// Rendered field name and compatible checksum at a zero-based handle.
+    /// Requires the full case-sensitive group path. No leaf or alias fallback.
+    #[must_use]
+    pub fn field(self, path: &str, handle: u32) -> Option<(&'a str, u32)> {
+        let group = self.0.get_group_by_path(path)?;
+        let field = group.get_field(handle)?;
+        Some((&field.name, field.compatible_checksum))
+    }
+
+    /// Registered path and optional containing GUID. An unknown GUID has no
+    /// entry. A registered top-level path has an entry but no outer.
+    #[must_use]
+    pub fn guid(self, net_guid: u32) -> Option<(&'a str, Option<u32>)> {
+        Some((
+            self.0.get_path_by_guid(net_guid)?,
+            self.0.get_outer_guid(net_guid).map(|g| g.0),
+        ))
+    }
+
+    /// Gameplay tag name declared for this network index.
+    #[must_use]
+    pub fn gameplay_tag(self, index: u32) -> Option<&'a str> {
+        self.0.get_gameplay_tag_name(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> PacketSchema<'static> {
+        static EMPTY: std::sync::LazyLock<NetGuidCache> =
+            std::sync::LazyLock::new(NetGuidCache::new);
+        PacketSchema(&EMPTY)
     }
 }
 
@@ -96,10 +189,21 @@ impl ReadOptions {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ReplayRecords<'a> {
+    /// Borrowed declarations and GUIDs for this batch, including in checkpoints.
+    pub schema: PacketSchema<'a>,
     pub fields: &'a [FieldRecord],
+    /// Selected identities, including any absent in this packet.
+    pub wire_routes: crate::wire::Routes,
+    /// Packet-local source ranges and typed results. When enabled,
+    /// a packet with no matching fields carries an empty slice.
+    pub wire_values: Option<&'a [crate::wire::Observation]>,
+    /// Number of moves decoded in this callback, including any emitted
+    /// prefix before an error. Includes moves counted without retaining rows.
+    pub movement_count: u64,
+    /// Empty when [`ReadOptions::with_movement_rows`] disables row capture.
     pub movement: &'a [MovementRecord],
     /// One source context for each movement row, in exactly the same order.
-    /// Captured by every Reader call; ordinary CLI Parquet output is unchanged.
+    /// Empty when movement rows are disabled. CLI Parquet output is unchanged.
     /// Like the rows, these identities remain provisional until success.
     pub movement_provenance: &'a [MovementProvenance],
     /// Exactly one entry per [`Self::movement`] row, in the same order,
@@ -112,9 +216,16 @@ pub struct ReplayRecords<'a> {
 }
 
 impl<'a> ReplayRecords<'a> {
-    fn from_buffers(buffers: &'a RecordBuffers) -> Self {
+    fn from_buffers(buffers: &'a RecordBuffers, cache: &'a NetGuidCache) -> Self {
         Self {
+            schema: PacketSchema(cache),
             fields: &buffers.fields,
+            wire_routes: buffers
+                .wire
+                .as_ref()
+                .map_or(crate::wire::Routes::NONE, |w| w.counts.routes),
+            wire_values: buffers.wire.as_ref().map(|wire| wire.rows.as_slice()),
+            movement_count: buffers.movement_count(),
             movement: &buffers.movement,
             movement_provenance: &buffers.movement_provenance,
             movement_wire: (buffers.movement_capture == MovementCapture::Wire)
@@ -128,7 +239,7 @@ impl<'a> ReplayRecords<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
-            && self.movement.is_empty()
+            && self.movement_count == 0
             && self.actors.is_empty()
             && self.partials.is_empty()
     }
@@ -178,6 +289,7 @@ pub struct ReplaySummary {
     pub event_chunks: u64,
     pub event_trailing_bytes: u64,
     pub field_rows: u64,
+    /// Decoded moves, including prefixes and rows intentionally omitted by the caller.
     pub movement_rows: u64,
     pub actor_rows: u64,
     pub partial_rows: u64,
@@ -185,6 +297,8 @@ pub struct ReplaySummary {
     pub non_finite_frame_times: u64,
     /// Complete replication counters and the parser's capped diagnostic list.
     pub network: NetStats,
+    /// Main-stream totals when at least one wire route is selected.
+    pub wire_counts: Option<crate::wire::Counts>,
     /// Every sink counter by its existing published name, including zeros.
     /// Future counters may be added; absence must not be interpreted as zero.
     pub decode_counters: BTreeMap<&'static str, u64>,
@@ -421,18 +535,26 @@ fn read_input<E>(
         &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError>,
 ) -> Result<ReplaySummary, ReadError<E>> {
+    with_consumer_error(|stop| {
+        read_main_stream(
+            metadata,
+            options,
+            |event| consumer(event).map_err(&mut *stop),
+            chunks,
+        )
+    })
+}
+
+// The internal walker transports CliError only. Restore the original
+// callback error ahead of any later failure encountered while unwinding.
+pub(crate) fn with_consumer_error<T, E>(
+    read: impl FnOnce(&mut dyn FnMut(E) -> CliError) -> Result<T, CliError>,
+) -> Result<T, ReadError<E>> {
     let mut consumer_error = None;
-    let result = read_main_stream(
-        metadata,
-        options,
-        |event| {
-            consumer(event).map_err(|error| {
-                consumer_error = Some(error);
-                CliError::Usage("replay consumer stopped".to_owned())
-            })
-        },
-        chunks,
-    );
+    let result = read(&mut |error| {
+        consumer_error = Some(error);
+        CliError::Usage("replay consumer stopped".to_owned())
+    });
     match consumer_error {
         Some(error) => Err(ReadError::Consumer(error)),
         None => result.map_err(ReadError::Replay),
@@ -451,6 +573,7 @@ impl RowCounts {
     fn emit(
         &mut self,
         buffers: &mut RecordBuffers,
+        cache: &NetGuidCache,
         consumer: &mut impl FnMut(ReplayEvent<'_>) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         // The sink leaves the pass label unset; the CLI writer sets it here
@@ -458,11 +581,11 @@ impl RowCounts {
         for partial in &mut buffers.partials {
             partial.source = "main";
         }
-        let batch = ReplayRecords::from_buffers(buffers);
+        let batch = ReplayRecords::from_buffers(buffers, cache);
         if !batch.is_empty() {
             consumer(ReplayEvent::Records(batch))?;
             self.fields += batch.fields.len() as u64;
-            self.movement += batch.movement.len() as u64;
+            self.movement += batch.movement_count;
             self.actors += batch.actors.len() as u64;
             self.partials += batch.partials.len() as u64;
         }
@@ -472,13 +595,13 @@ impl RowCounts {
 
 /// Decode one checkpoint chunk after the `seen` ones, handing `consumer` its
 /// events in the decoder's order and then its summary, which is returned.
-fn read_checkpoint(
-    payload: &[u8],
+pub(crate) fn read_checkpoint<'p>(
+    payload: impl FnOnce() -> Result<&'p [u8], CliError>,
     replay: &Replay<'_>,
     options: ReadOptions,
     seen: &CheckpointTotals,
     snapshot: &mut Vec<u8>,
-    consumer: &mut impl FnMut(ReplayEvent<'_>) -> Result<(), CliError>,
+    mut consumer: impl FnMut(CheckpointEvent<'_>) -> Result<(), CliError>,
 ) -> Result<CheckpointSummary, CliError> {
     let mut stats = ExportStats::default();
     let decoded = decode_checkpoint(
@@ -489,6 +612,7 @@ fn read_checkpoint(
             schema_limits: options.schema_limits,
             mode: CheckpointMode::Records {
                 movement_capture: options.movement_capture(),
+                wire_routes: options.wire_routes,
                 field_row_offset: seen.field_rows,
             },
             scratch: snapshot,
@@ -500,8 +624,8 @@ fn read_checkpoint(
                 CheckpointOutput::GuidEntry(row) => CheckpointEvent::GuidEntry(row),
                 CheckpointOutput::ExportGroup(row) => CheckpointEvent::ExportGroup(row),
                 CheckpointOutput::ExportField(row) => CheckpointEvent::ExportField(row),
-                CheckpointOutput::Records(checkpoint, buffers) => {
-                    let records = ReplayRecords::from_buffers(buffers);
+                CheckpointOutput::Records(checkpoint, buffers, cache) => {
+                    let records = ReplayRecords::from_buffers(buffers, cache);
                     if records.is_empty() && buffers.checkpoint_blocks.is_empty() {
                         return Ok(());
                     }
@@ -512,11 +636,11 @@ fn read_checkpoint(
                     }
                 }
             };
-            consumer(ReplayEvent::Checkpoint(event))
+            consumer(event)
         },
     )?;
     let summary = decoded.into_summary(stats);
-    consumer(ReplayEvent::Checkpoint(CheckpointEvent::Summary(&summary)))?;
+    consumer(CheckpointEvent::Summary(&summary))?;
     Ok(summary)
 }
 
@@ -532,6 +656,8 @@ fn read_main_stream(
     let replay = Replay::new(&metadata);
     let mut pass = Pass::with_schema_limits(&replay, options.schema_limits)?;
     pass.buffers.movement_capture = options.movement_capture();
+    pass.buffers
+        .set_wire_capture(options.wire_routes, replay.branch);
     consumer(ReplayEvent::Metadata(&metadata))?;
 
     let mut stats = ExportStats::default();
@@ -547,20 +673,20 @@ fn read_main_stream(
     let unknown_chunks = chunks(&replay, &mut |chunk| {
         match chunk {
             Chunk::ReplayData(frames, unread) => {
-                pass.walk(frames, &mut stats, |buffers| {
-                    counts.emit(buffers, &mut consumer)
+                pass.walk(frames, &mut stats, |buffers, cache| {
+                    counts.emit(buffers, cache, &mut consumer)
                 })?;
                 replay_data_chunks += 1;
                 replay_data_trailing_bytes += unread as u64;
             }
             Chunk::Checkpoint(payload) if options.checkpoints => {
                 let summary = read_checkpoint(
-                    payload,
+                    || Ok(payload),
                     &replay,
                     options,
                     &checkpoints,
                     &mut snapshot,
-                    &mut consumer,
+                    |event| consumer(ReplayEvent::Checkpoint(event)),
                 )?;
                 checkpoints.absorb(&summary);
             }
@@ -576,7 +702,7 @@ fn read_main_stream(
     })?;
 
     pass.finish();
-    counts.emit(&mut pass.buffers, &mut consumer)?;
+    counts.emit(&mut pass.buffers, &pass.cache, &mut consumer)?;
     let net_guids = net_guid_rows(&pass.cache);
 
     let summary = ReplaySummary {
@@ -596,6 +722,7 @@ fn read_main_stream(
         frame_skips: pass.frame_skips,
         non_finite_frame_times: pass.non_finite_frame_times,
         network: pass.reader.into_stats(),
+        wire_counts: pass.buffers.wire.map(|wire| wire.counts),
         decode_counters: stats.counters().into_iter().collect(),
         decode_error_count: stats.overlay.error_report.total_errors(),
         decode_errors: stats.overlay.error_report.top_n(32),

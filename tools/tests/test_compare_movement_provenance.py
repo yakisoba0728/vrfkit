@@ -124,6 +124,44 @@ class MovementProvenanceComparisonTests(unittest.TestCase):
         report = self.compare()
         self.assertEqual(report["status"], "pass", report["value_comparison"])
 
+    def test_a_reader_negative_zero_integer_token_cannot_compare_as_positive(self):
+        self.write(reference=[reference_move(velocity={"x": 10.0, "y": 0.0, "z": 0.0})])
+        text = self.rust.read_text(encoding="utf-8")
+        self.rust.write_text(text.replace('"vel_y": -0.0', '"vel_y": -0'), encoding="utf-8")
+        report = self.compare()
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["value_comparison"]["mismatch_counts"]["vel_y_bits"], 1)
+
+    def test_reader_integer_cannot_round_through_f64_before_the_f32_check(self):
+        self.write(rust=[rust_move(0), rust_move(1, pos_x=(1 << 60) + 1)],
+                   reference=[reference_move(position={"x": 1 << 60, "y": -25.5, "z": 1.0})])
+        with self.assertRaisesRegex(comparator.ComparisonError, "exact f32"):
+            self.compare()
+
+    def test_replacing_a_closed_input_during_the_other_scan_invalidates_the_result(self):
+        self.write()
+        original = comparator.load_reference
+
+        def replace(*args):
+            original(*args)
+            other = changing.with_suffix(".replacement")
+            other.write_bytes(changing.read_bytes())
+            other.replace(changing)
+
+        for changing in (self.rust, self.reference):
+            with (self.subTest(name=changing.name),
+                  mock.patch.object(comparator, "load_reference", replace),
+                  self.assertRaisesRegex(comparator.ComparisonError, "input changed")):
+                self.compare()
+
+    def test_unrepresentable_line_limit_is_reported_without_a_traceback(self):
+        self.write()
+        out = self.publish_pass()
+        code, _, err = run_cli(comparator.main, self.reference, self.rust, "--out", out,
+                               "--max-line-bytes", 1 << 64)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(json.loads(out.read_bytes())["status"], "error")
+
     def test_duplicate_reference_identity_is_ambiguous_even_when_values_equal(self):
         self.write(reference=[reference_move(), reference_move()])
         report = self.compare()

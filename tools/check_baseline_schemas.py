@@ -8,20 +8,21 @@ import math
 import re
 import sys
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 
-from atomic_io import strict_json_loads
+from atomic_io import console, strict_json_loads
 from check_export_baseline import (
     CHECKPOINT_COUNTERS, CHECKPOINT_PARQUET_FILES, COUNTERS, PARQUET_FILES,
 )
 import summary_counters as sc
+from validate_corpus import COUNTERS as CORPUS_TOTALS, RATE
 
 REPO = Path(__file__).resolve().parent.parent
 BASELINES = REPO / "tools" / "baselines"
 MAIN_COUNTERS = frozenset(COUNTERS)
 CHECKPOINT_ONLY_COUNTERS = frozenset(CHECKPOINT_COUNTERS)
 MAIN_PARQUET = tuple(PARQUET_FILES)
-CORPUS_TOTALS = ("blocks", "fields", "rpcs", "malformed", "skipped")
 #: Builds pinned by metrics_builds.json; each also has a corpus baseline.
 BUILDS = ("12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06")
 #: Builds pinned by a corpus baseline: every build in the transform registry.
@@ -66,10 +67,6 @@ def _object(path: Path, data: dict, key: str, problems: list[str]) -> dict:
     return {}
 
 
-def _replay_name(value) -> bool:
-    return isinstance(value, str) and value.lower().endswith(".vrf")
-
-
 def _nonnegative_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -80,7 +77,7 @@ def validate_bench_baseline(path: Path, data: dict) -> list[str]:
     timings = {"export"} | ({"export_checkpoints"} & set(data))
     _keys(path, data, {"replay"} | timings, problems)
     replay = data.get("replay")
-    if not _replay_name(replay):
+    if not sc.replay_name(replay):
         problems.append(f"{path.name}: replay must name a .vrf file")
     for key in sorted(timings):
         elapsed = data.get(key)
@@ -99,7 +96,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
     _keys(path, replays, set(BUILDS), problems)
     _keys(path, metrics, set(BUILDS), problems)
     for build, replay in replays.items():
-        if not _replay_name(replay):
+        if not sc.replay_name(replay):
             problems.append(f"{path.name}: replays.{build} must name a .vrf file")
     for build, values in metrics.items():
         problems.extend(f"{path.name}: {problem}" for problem in sc.metric_problems(build, values))
@@ -109,7 +106,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
 def validate_export_baseline(path: Path, data: dict) -> list[str]:
     problems: list[str] = []
     _keys(path, data, {"replay", "counters", "parquet"}, problems)
-    if not _replay_name(data.get("replay")):
+    if not sc.replay_name(data.get("replay")):
         problems.append(f"{path.name}: replay must name a .vrf file")
 
     checkpoint = path.name.startswith("checkpoint_")
@@ -157,26 +154,25 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
     if not per_file:
         problems.append(f"{path.name}: per_file must contain at least one replay")
     for name, entry in per_file.items():
-        if not _replay_name(name) or not isinstance(entry, dict):
+        if not sc.replay_name(name) or not isinstance(entry, dict):
             problems.append(f"{path.name}: invalid per_file entry {name!r}")
             continue
         _keys(path, entry, {"branch", "rate", *CORPUS_TOTALS}, problems)
         branch = entry.get("branch")
-        if isinstance(branch, str) and branch:
+        if isinstance(branch, str) and re.fullmatch(r"\S+", branch):
             seen_branches[branch] += 1
         else:
-            problems.append(f"{path.name}: {name}.branch must be a non-empty string")
-        try:
-            rate = float(entry["rate"]) if isinstance(entry.get("rate"), str) else -1
-        except ValueError:
-            rate = -1
-        if not 0 <= rate <= 100:
+            problems.append(f"{path.name}: {name}.branch must be a non-empty string without whitespace")
+        rate = entry.get("rate")
+        if not isinstance(rate, str) or not re.fullmatch(RATE, rate) or Decimal(rate) > 100:
             problems.append(f"{path.name}: {name}.rate is not a percentage")
         for key in CORPUS_TOTALS:
             value = entry.get(key)
             if not sc.is_u64_count(value):
                 problems.append(f"{path.name}: {name}.{key} must be a u64 count")
             else:
+                if key == "blocks" and not value:
+                    problems.append(f"{path.name}: {name}.blocks must be positive")
                 summed[key] += value
     # A sum over multiple replays can legitimately exceed u64.
     for label, values in (("totals", totals), ("branches", branches)):
@@ -197,7 +193,11 @@ def _basename(raw: str) -> str:
 def validate_repository(root: Path = BASELINES) -> list[str]:
     problems: list[str] = []
     loaded: dict[str, dict] = {}
-    for path in sorted(root.glob("*.json")):
+    try:
+        paths = sorted(p for p in root.iterdir() if p.name.casefold().endswith(".json"))
+    except OSError as exc:
+        return [f"cannot list {root}: {exc}"]
+    for path in paths:
         try:
             value = strict_json_loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError) as exc:
@@ -275,12 +275,9 @@ def main() -> int:
     if problems:
         print(f"FAILED: {len(problems)} baseline schema/cross-file problem(s)", file=sys.stderr)
         for problem in problems:
-            print(f"  {problem}", file=sys.stderr)
+            console(f"  {problem}", file=sys.stderr)
         return 1
-    print(
-        f"OK: {len(list(BASELINES.glob('*.json')))} committed baselines are "
-        f"consistent"
-    )
+    print(f"OK: {len(KNOWN_BASELINES)} committed baselines are consistent")
     return 0
 
 

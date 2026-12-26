@@ -1,8 +1,10 @@
 """Synthetic packet brackets and an independent shifted movement control."""
 import math
 import unittest
+from unittest import mock
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 import support  # Puts tools/ on sys.path.
 from firing_motion import Motion, _forward
@@ -35,7 +37,40 @@ def damage(source=20, target=80, seconds=771 / 128.):
                             "DamageOrigin": (4., 6., 79.), "DamageImpactLocation": (1., 2., 95.)})
 
 
-class MovementTests(unittest.TestCase):
+class MovementTests(support.TempDirTestCase):
+    def test_coercive_keys_cannot_shadow_a_shifted_control(self):
+        index = read()
+        for actor, at in ((20., 2100), (20, 2100.), (20, True), (2**32 + 20, 2100)):
+            with self.subTest(actor=actor, at=at):
+                self.assertIsNone(index.control(actor, at))
+
+    def test_sparse_index_keeps_both_participants_packet_ties_and_shifted_control(self):
+        source = records()
+        source[0]["character_net_guid"] = 60
+        for i in (None, 1, 4, 5):
+            rows = source if i is None else [*source[:i], source[i], *source[i:]]
+            root = self.tmp()
+            pq.write_table(pa.Table.from_pylist(rows), root / "movement.parquet", row_group_size=2)
+            full = Motion.read(root)
+            with self.subTest(duplicate=i), mock.patch.object(Motion, "BATCH_SIZE", 2):
+                sparse = Motion.for_events(root, [play()], [damage(), damage(source=0)])
+                self.assertNotIn(60, sparse.data["character_net_guid"])
+                self.assertEqual(sparse.shot(play()), full.shot(play()))
+                self.assertEqual(sparse.point(damage()), full.point(damage()))
+                self.assertEqual(sparse.point(damage(source=0)), full.point(damage(source=0)))
+        unordered = [*source, source[1]]
+        pq.write_table(pa.Table.from_pylist(unordered), root / "movement.parquet")
+        full = Motion.read(root)
+        self.assertEqual(Motion.for_events(root, [play()], []).shot(play()), full.shot(play()))
+
+    def test_shifted_control_queried_even_across_a_long_idle_interval(self):
+        source = [sample(pk=i, ms=i * 10, tick=i) for i in range(1, 250)]
+        root = self.tmp()
+        pq.write_table(pa.Table.from_pylist(source), root / "movement.parquet", row_group_size=5)
+        sparse = Motion.for_events(root, [play()], [])
+        self.assertLess(len(sparse.order), 30)
+        self.assertEqual(sparse.shot(play())["plus_2s"]["movement_row_ordinal"], 209)
+
     def test_packet_order_and_both_clocks(self):
         status = read().shot(play())
         self.assertEqual(status["replay_minus_start_ms"], 6.25)

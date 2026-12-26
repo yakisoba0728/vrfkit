@@ -169,7 +169,7 @@ fn text_escapes_controls_and_json_retains_the_original_strings() {
     );
     let hidden = vrfkit(&["inspect", path_arg(&path), "--redact-identifiers"]);
     assert_eq!(line_value(&hidden.stdout, "Friendly name:"), "[redacted]");
-    for verb in ["validate", "diag", "export"] {
+    for verb in ["validate", "diag", "export", "gameplay"] {
         if verb == "export" && !cfg!(feature = "export") {
             continue;
         }

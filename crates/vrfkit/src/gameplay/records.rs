@@ -2,8 +2,8 @@
 //! round results, team economy, kill data and per-round economy.
 //!
 //! Every function is a pure pass over a slice the caller already holds
-//! (`ReplayEvent::Records`' fields); nothing runs unless it is called, and the
-//! reader, the writers and the CLI never call it. Rows are never changed.
+//! (`ReplayEvent::Records`' fields). [`super::MatchBuilder`] uses the round and
+//! kill projections. Reader and export keep the original rows unchanged.
 //!
 //! # Grouping
 //!
@@ -28,7 +28,8 @@
 //! [`Projection::refused`]: a partly read record would pass as a complete one.
 //! An RPC invocation the reader could not walk whole, which it follows with a
 //! raw row named after the function alone (same packet, channel, actor,
-//! subobject and handle), is refused too.
+//! subobject and handle), is refused too. A call that emits no parameters
+//! has no earlier rows to invalidate.
 //! A member the wire did not send is `None`, never zero, and a member this
 //! module does not read is ignored. Nothing here resolves a reference to a
 //! player, awards credit or joins an event to another: [`ActorReference`] stays
@@ -42,7 +43,7 @@ use super::ActorReference;
 use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 const DAMAGE_GROUP: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
-const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
+pub(super) const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
 
 /// What a projection found: the records read and the frames or elements it
 /// refused. Both count only rows that matched: rows whose names or groups no
@@ -95,7 +96,7 @@ pub struct RecordProvenance {
 }
 
 impl RecordProvenance {
-    fn of(field: &FieldRecord) -> Self {
+    pub(super) fn of(field: &FieldRecord) -> Self {
         Self {
             time_ms: field.time_ms,
             packet_id: field.packet_id,
@@ -119,8 +120,29 @@ struct Frame<'a> {
     incomplete: bool,
 }
 
+// Child rows precede their exact parent in the Reader. Keep each invocation
+// separate even when the next change touches different indices in one packet.
+pub(super) fn parent<'a>(fields: &'a [FieldRecord], index: usize, name: &str) -> &'a [FieldRecord] {
+    let parent = &fields[index];
+    let count = fields[..index]
+        .iter()
+        .rev()
+        .take_while(|field| {
+            same_source(parent, field)
+                && field.group_path == parent.group_path
+                && field.time_ms == parent.time_ms
+                && field
+                    .field_name
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(name))
+                    .is_some_and(|suffix| suffix.starts_with('['))
+        })
+        .count();
+    &fields[index - count..=index]
+}
+
 /// Whether two rows came from one packet, channel, actor and subobject.
-fn same_source(a: &FieldRecord, b: &FieldRecord) -> bool {
+pub(super) fn same_source(a: &FieldRecord, b: &FieldRecord) -> bool {
     a.packet_id == b.packet_id
         && a.channel_index == b.channel_index
         && a.actor_net_guid == b.actor_net_guid
@@ -136,6 +158,7 @@ impl<'a> Frame<'a> {
             same_source(first, field)
                 && first.handle == field.handle
                 && prefix.strip_suffix('.') == field.field_name.as_deref()
+                && crate::sink::may_follow_rpc_params(field)
         })
     }
 
@@ -239,7 +262,7 @@ fn array_events<T>(
 }
 
 /// `"[3].Member"` into `(3, "Member")`.
-fn split_index(rest: &str) -> Option<(usize, &str)> {
+pub(super) fn split_index(rest: &str) -> Option<(usize, &str)> {
     let inner = rest.strip_prefix('[')?;
     let (index, member) = inner.split_once("].")?;
     // Members are compared by spelling before grouping by index. Accept

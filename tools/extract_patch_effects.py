@@ -13,21 +13,20 @@ from heapq import merge
 from itertools import islice
 import json
 from operator import itemgetter
-from pathlib import Path
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_reader, report_tool, write_line
+from domain_report import artifact_hashes
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, column_records, read_parquet, text_mask
+from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, text_mask
 
 PENDING_LIMIT = 16 << 20
 
@@ -41,21 +40,16 @@ COUNTERS = (
 
 
 def effects(directory, actors):
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows:
-        for line in windows:
-            window = json.loads(line)
-            if window["population"] != "fields" or window["delta"] is None:
-                continue
-            for item in window["delta"]["changed_items"]:
-                if item["context"]["causer_net_guid"] in actors:
-                    yield window["physical_row_ordinal"], "effect", window["identity"], item
+    with gas.main_changes(directory) as changes:
+        for ordinal, row, item in changes:
+            if item["context"]["causer_net_guid"] in actors:
+                yield ordinal, "effect", row, item
 
 
 def volumes(directory):
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows, \
+    with ndjson_reader(directory, "windows") as windows, \
             (directory / "items.ndjson").open(encoding="utf-8") as items:
-        for line in windows:
-            window = json.loads(line)
+        for window in windows:
             size = sum(e["changed_items"] for e in window["entries"] or ())
             changes = [json.loads(s) for s in islice(items, size)]
             if len(changes) != size:
@@ -78,7 +72,7 @@ def _pending_fields(actors, items):
                         text_mask(batch, "group_path", pc.is_in, volumes))
         return pc.or_kleene(text_mask(batch, "field_name", pc.equal, damage), pc.and_(actor, detail))
 
-    return PendingTuples(mask, [*ground.COLUMNS, "value_i64"], limit_bytes=PENDING_LIMIT)
+    return PendingTuples(mask, [*ground.COLUMNS, *VALUE_COLUMNS], limit_bytes=PENDING_LIMIT)
 
 
 def fields(export, actors, pending):
@@ -88,6 +82,8 @@ def fields(export, actors, pending):
             if name in ground.WINDOW_KINDS:
                 continue
             if name == patches.DAMAGE or actor in actors or name == "Owner":
+                for column in VALUE_COLUMNS:
+                    row.setdefault(column, None)
                 yield ordinal, "field", row, None
 
 
@@ -103,7 +99,7 @@ class Links:
         actor, name = row["actor_net_guid"], row["field_name"]
         patch = self.actors.get(actor)
         if name == patches.DAMAGE:
-            causer = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            causer = row_reference(row)
             if causer in self.actors:
                 patches.damage_causer(row, self.declared, self.guids)
                 self.observations.append(self.actors[causer].observation(row, ordinal))
@@ -235,18 +231,11 @@ def write(export, stage):
         "schema_version": 1, "replay_build": manifest["replay_build"],
         "counts": dict(counts), "join_rejections": dict(errors),
         "window_rejections": {"effects": a["rejection_reasons"], "ground": b["rejection_reasons"]},
-        "artifacts_sha256": {name: sha(stage / name) for name in (
-            "effects/receipt.json", "ground/receipt.json", "patches.ndjson",
-            "observations.ndjson", "rejections.ndjson")},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
+        **artifact_hashes(stage, __file__, ("patches", "observations", "rejections"), "effects", "ground"),
         "scope": ("Main-stream causer references with preceding cell and actor state. "
                   f"Last movement at or before the packet, age 0 to {patches.AGE_MS} ms. "
                   "XY containment only. No inferred hits, damage totals or player credit."),
     }
-
-
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-effects-")
 
 
 def report_failures(receipt):
@@ -257,9 +246,9 @@ def report_failures(receipt):
     return receipt["counts"]["rejected"]
 
 
-def main():
-    return run_report_cli(__doc__, extract, "patch-effects", summaries=("counts",),
-                          error_detail=True, failure=report_failures)
+extract, main = report_tool(
+    __doc__, "patch-effects", INPUTS, write, prefix=".patch-effects-",
+    summaries=("counts",), error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

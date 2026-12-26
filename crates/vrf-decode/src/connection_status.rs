@@ -13,24 +13,44 @@ use std::fmt;
 
 use vrf_bitio::{BitError, BitReader};
 
-use crate::{
-    unique_net_id,
-    wire::{is_zero_padded, read_minimal_packed},
-};
+use crate::{unique_net_id, wire::window};
 
 #[cfg(test)]
 mod tests;
 
 /// A decoded account subject identifier, redacted in `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Subject {
     value: [u8; 36],
 }
 
 impl Subject {
+    /// Decode the measured standalone PlayerState `Subject` field. The caller
+    /// checks the declaring group, handle and checksum. Only a complete narrow
+    /// 328-bit FString with the observed identifier shape is accepted.
+    pub fn from_fstring(raw: &[u8], bit_count: u32) -> Result<Self, unique_net_id::Error> {
+        Ok(Self {
+            value: *unique_net_id::subject_string(raw, bit_count)?,
+        })
+    }
+
     /// The account identifier, for comparison with a separately decoded one.
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.value).expect("Subject is validated ASCII")
+    }
+}
+
+/// Copy a validated account out of a borrowed UniqueId window without
+/// retaining the surrounding bytes or formatting an account string.
+impl From<unique_net_id::RiotUniqueNetId<'_>> for Subject {
+    fn from(id: unique_net_id::RiotUniqueNetId<'_>) -> Self {
+        Self {
+            value: id
+                .subject()
+                .as_bytes()
+                .try_into()
+                .expect("validated UniqueId has 36 ASCII bytes"),
+        }
     }
 }
 
@@ -93,7 +113,7 @@ fn layout(parent: u32) -> Result<(u8, bool), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    read_minimal_packed(r)?.ok_or(Error::Layout)
+    r.read_minimal_int_packed()?.ok_or(Error::Layout)
 }
 
 fn read_subject(r: &mut BitReader<'_>) -> Result<Subject, Error> {
@@ -192,10 +212,10 @@ pub fn decode_with_roster(
 
 fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta, Error> {
     let (max_capacity, base) = layout(parent)?;
-    if bit_count == 0 || !is_zero_padded(raw, bit_count) {
+    if bit_count == 0 {
         return Err(Error::Window);
     }
-    let mut r = BitReader::with_bit_len(raw, u64::from(bit_count))?;
+    let mut r = window(raw, bit_count, Error::Window)?;
     let capacity = packed(&mut r)?;
     if capacity == 0 || capacity > u32::from(max_capacity) + u32::from(extended) {
         return Err(Error::Layout);

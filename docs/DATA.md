@@ -25,7 +25,7 @@ Physical row ratios are not semantic completeness.
 | What changed in 0.9.0 and since | [What's new in 0.9.0](#whats-new-in-090), [What's new after 0.9.0](#whats-new-after-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
-| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
+| Fights | [Tactical engagements](#tactical-engagements), [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
 | Abilities and effects | [Abilities](#abilities), [`CastTime` is not measured from `roundStarted`](#casttime-is-not-measured-from-roundstarted), [Status effects](#status-effects-and-where-they-actually-live), [Callout regions](#callout-regions-the-export-names-the-actor-not-the-callout), [Slows in the movement data](#slows-are-visible-in-the-movement-data-itself) |
 | Position and time | [Movement & position](#movement--position), [The 128 Hz tick](#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating), [Minimap projection](#minimap-projection), [World units](#replicatedmovementlocation-is-world-units-at-a-per-class-level), [Rotation quaternions](#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator) |
 | Rounds, score and the spike | [Rounds & score](#rounds--score), [Spike & objective](#spike--objective) |
@@ -272,6 +272,13 @@ against raw windows) and `extract_input_events.py` (input-event capture framing
 checks, tag-0 sequence tallies and `--include-events`); see
 [USAGE.md](USAGE.md#analysis-helpers).
 
+For map targeting, the caster comes from the ability actor. A component's
+`Owner` cannot assign the click. A conflicting typed and raw owner leaves
+the caster unresolved. When both a multi-click window and its children
+supply coordinates, agreement requires the same element indexes and exact
+finite doubles, including the sign of zero. A malformed window contributes
+to the decode failure count. A missing coordinate stays null.
+
 ---
 
 ## What's new in this branch
@@ -366,7 +373,9 @@ a measured wire shape.
   range from 0 through 254. [Compare a whole millisecond](REPLAY_EVIDENCE.md#follow-a-reusable-id)
   before inferring an allocation order from actor NetGUIDs. Skip an
   occupied value until its prior actor has a strictly earlier close
-  packet. Keep the transmitted ID even when the prediction differs.
+  packet. A wake after dormancy moves the actor to the channel named in
+  that wake. Check the close against the last such channel. Keep the
+  transmitted ID even when the prediction differs.
   Checkpoints have their own attachment records.
 * `AresInventory.SlotModifiers` has [three layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts).
   The early form points to components. The two inline forms carry
@@ -383,8 +392,9 @@ this form only. Do not publish the returned string.
 
 Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
 a counts-only comparison. Check the separate 328-bit `Subject` on the
-same actor and class within the same stream and checkpoint index, then
-check the manifest's player entry. A listed player without a verified main
+same actor and class within the same stream and checkpoint index. Each
+index needs a single nonempty text ID, though two indices can have the
+same ID. Then check the manifest's player entry. A listed player without a verified main
 ID fails the check. All 10,673 main and 199,834 checkpoint
 IDs matched the separate Rust and Python readings and passed their
 identity checks. This includes two main and 32 snapshot observations
@@ -628,6 +638,15 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | K / D / A | `BasicCombatStatsComponent.Aggregate*` | ✅ Int32 cumulative counters |
 | ACS (combat score) | `PlayerScoreComponent.Score / rounds` | ✅ Int32 cumulative score |
 
+For `extract_economy.py`, a child-only `RoundInfos` window needs a unique,
+canonical index and member. When the raw array is present too, it must
+decode exactly and agree with every child. An unreadable raw-only update
+is counted and skipped. `RoundInfos actors without a player` counts a
+distinct actor once if any of its elements lacks a unique current owner.
+Purchase fields may arrive in separate packets. Their component and
+repeated values must agree, as must non-null registry paths for an item.
+Missing packet IDs cannot establish an overtime reset.
+
 ## Purchase and inventory observations
 
 | Data | Source | Status |
@@ -661,6 +680,15 @@ corpus) out of its purchase evidence.
 | Kill log (killer/killed NetGUID) | `events.characterDeath` word0/word1 + `MulticastNotifyKilledEnemy` RPC | ✅ 132/132 on 13.01; 9,677/9,677 over 71 replays on 13.02 by the same two-source join; Event structural overlay exact on 109,126/109,126 chunks across 527 replays |
 | Multikill level | `MulticastNotifyKilledEnemy.MultikillLevel` | ✅ single/double/triple/quad |
 | Kill timeline | `events.characterDeath` time_ms | ✅ |
+
+Across all 1,073 exports on 29 builds, the payload reader checked
+216,973 event chunks against their group, tag, enum, word count and
+clock. Every row agreed. The totals were 147,945 character deaths,
+31,016 ultimate events, 19,998 round starts, 1,243 team switches,
+12,146 plants, 3,490 defuses and 1,135 explosions. A character-death
+event alone does not establish a player kill. The
+[event layout](USAGE.md#eventsparquet) and a matched fatal player-body
+call provide separate evidence.
 
 Deaths count every `bDied`. A player can die again after a revival.
 Use [the life report](LIVES.md#identify-a-resurrection) to compare
@@ -1058,8 +1086,11 @@ which agrees with the Rust decoder on all 8,250,603 typed rows, supplies the
 packed integers. Two checks per class:
 
 - *Spawn join.* Each `open` row in `actors.parquet`, joined to the same actor's
-  first `ReplicatedMovement` row at the same `time_ms` on the same channel, spawn
-  position at least 50 units from the origin: `|packed integer| / |spawn xyz|` is
+  first `ReplicatedMovement` row at the same `time_ms` on the same channel and
+  class, with a spawn position at least 50 units from the origin. When the
+  actor table carries packet IDs, the packets must also agree. A duplicate
+  open or conflicting class or packet fails the check. A damaged first row
+  prevents any later row from taking its place. The ratio `|packed integer| / |spawn xyz|` is
   the scale. Its median on every class and every build lands within 0.01% of 1
   or of 100, and the 1st-99th percentiles within 0.03%. Read at its level, the
   location is within 0.5 units of the spawn on every axis of every join (0.0502
@@ -1213,12 +1244,174 @@ otherwise reports a 999-round reserve.
 | Per-team round results (13.09) | `RoundResults[round].TeamResults[index].{TeamName,TeamNumber,TeamRole,TeamOutcome}` | ✅ additive, sparse and declaration-driven; the enum outcome is kept numeric, and the raw parent blob is preserved |
 | Team score | derived / `BaseTeamState.Wins`/`Points` | ✅ (R1–R5 invariants verified) |
 | Round number | `events.roundStarted` word0 / `RoundNumber` | ✅ |
+| Round penalty lists | `RoundParticipantsInfos[].{RoundNumber,PenalizedPlayers[]}` on the Bomb or Swiftplay game state | `extract_round_participants.py` checks sparse updates against the event payload and manifest player states. A penalty alone supplies no evidence of its cause |
 | Half / side swap / overtime | `events.switchTeams` | ✅ |
 | Per-round team economy | `TeamEconomy` (13.01) / `BaseTeamState` (13.02) | ✅ |
 | Round-loss streak | `BombGameState_C.CurrentLossStreak` / `LossStreakTeam` (Swiftplay's game state carries `LossStreakTeam` too) | ✅ exact identity: Int32, 0..2 on every observed row; ObjectNetGuid, GUID 0 or the `RedTeam` / `BlueTeam` object in `net_guids` |
 | Match-timer override flag | `BombGameState_C.ShouldOverrideMatchTimer` (and Swiftplay's) | ✅ Bool, exact identity. Always sent in the same packet as `OverrideMatchTimerText`: true with its formatted-number form, false with its empty form, on every observed row |
 | Round-end ceremony and its subject | `{Default,Ace,Clutch,Closer,Flawless,Thrifty,TeamAce}Ceremony_C.bShouldDisplayCeremony`; `ClutchCeremony_C.ClutchPlayer`, `CloserCeremony_C.CloserPlayer`; `FlawlessCeremony_C.FlawlessTeam`, `ThriftyCeremony_C.SalvagingTeam`, `TeamAceCeremony_C.TeamAcingTeam`; `ThriftyCeremony_C.{Blue,Red}TeamStartingAvgInventoryValue` | ✅ exact identity: Bool; ObjectNetGuid (GUID 0, or a `BombPlayerState_C` / Swiftplay player-state actor, or the `RedTeam` / `BlueTeam` object in `net_guids`); Int32. In every packet that carries both, the flag is true exactly when the ceremony's player or team is non-null. The ceremony actor chosen for a round is `ChosenCeremonyForRound` |
 | Match-timer override text | `BombGameState_C.OverrideMatchTimerText` (and Swiftplay's) | ✅ `FTextTree`, exact identity: the FText history tree as JSON in `value_str` -- the empty history 255 (`{"flags":0,"history":255,"kind":"empty"}`) or history 4, a number the game formats itself (`kind: "as_number"`, a `source.double`, the `format` options -- always two integral and two fractional digits here -- and a `culture`). Observed source values 0.01..36.95. What the number counts down is not established. See [below](#history-4-a-formatted-number) |
+
+### Round participation evidence
+
+`RoundParticipantsInfos` is a replicated array with parent checksum
+`200612341`. For a measured parent handle `h`, the number at `h+1`
+(`2135048269`) is a 32-bit integer equal to the zero-based index. Its first
+main write is within 1 ms of the matching `roundStarted` payload. A later
+write can carry just `PenalizedPlayers` at `h+2` (`2079537864`). That array
+has its own length, element indices and packed PlayerState references at
+`h+3` (`955739231`). The reader checks both terminators at both levels,
+minimal packed widths, the entire parent and the actual declarations.
+The checkpoint comparison uses the pair of round and PlayerState across
+the export. It never adds a checkpoint penalty to the main stream.
+
+Across 1,073 exports and 29 builds, the 19,998 main round numbers matched
+19,998 round events. The 676 main penalty lists contained 742 different
+round and PlayerState pairs in 153 exports. Each of 5,682 snapshot
+references corresponded to a main pair, including 585 seen in the snapshot
+before the main write. The parent descriptor reproduces as `TArray` and
+its element as `FRoundParticipantsInfo` (parent seed `2938334510`).
+The child checksums reproduce as `int32`, `TArray` and
+`AShooterPlayerState*` under the respective parents.
+
+### Checkpoint character counters
+
+[`extract_respawn_counts.py`](LIVES.md#compare-the-character-counter-at-a-checkpoint)
+reads `NumResetsForRespawn` on 30 observed direct character classes.
+The checksum `1094152307` reproduces as `int32`. The measured handles were
+58 on 11.06 through 11.11, 60 on 12.00 through 12.03 and 51 on all later
+registered builds. Each of 177,624 checkpoint values equalled the count of
+strictly earlier main reset calls for the same body. The separately
+replicated inventory lagged by one in two snapshots.
+
+### Tactical engagements
+
+[Run the match report](USAGE.md#tactical-engagements-and-match-reports) for
+the player and round views or `extract_engagements.py` for just the evidence
+streams. The two commands share the following definitions.
+
+- **Contact** includes each decoded damage call on a reciprocal player body.
+  `damage_taken` and `damage_dealt` are distinct RPC values. The credited
+  killer uses the explicit kill-credit parameter when present, otherwise
+  the RPC damager. A controlled pawn can send a notification. Its owner
+  receives no automatic credit. `origin_to_impact` is Euclidean distance
+  across all three axes in the coordinates of the two RPC vectors. It is
+  null without an impact. It gives no path length or visibility test.
+- **Live round** includes both the buy-end and post-round millisecond. Both
+  phases must be present. For a kill, both the damage and the unique death
+  event must be in this interval. Match a death by victim body, with the
+  damage call 0 through 50 ms later. A shared event or multiple candidates
+  leave the death time null. The result retains all candidate ordinals.
+  Consecutive rounds cannot overlap. A linked live death with a damage
+  call after post-round increments `late_damage_for_live_death` and leaves
+  a gap in the live sequence, even though the event itself is linked.
+- **First contact** uses the earliest positive enemy `DamageTaken` by
+  damage time. **Opening kill** uses the earliest live enemy kill by death
+  event time. Equal-time candidates share a list. A tie or unresolved
+  earlier team leaves individual credit null. Unlinked live deaths also
+  suppress opening credit, trades and last-player windows for that round.
+- **First pair** compares the first positive enemy hit's damager and
+  victim with the opening kill's credited killer and victim, in either
+  order. `first_contact_pair_opened` is null unless both pairs are unique.
+  `first_contact_damager_opened` is defined only for the same two players.
+  It says which of them got the kill, without implying a duel, mutual fire
+  or uninterrupted contact. `first_contact_ms` is a damage clock and
+  `opening_death_ms` is an event clock. Their difference can be negative.
+- **Trade** means a different teammate kills the same credited killer's
+  body 1 through 5,000 ms after the unique latest enemy kill in the same
+  round. Both sides must agree across the pair. A later possible enemy
+  kill with an unknown team prevents credit to the earlier one. A tie
+  leaves the reply ambiguous. An intervening death of that body, reset,
+  resurrection or temporary death breaks the link. A single reply can
+  answer only one death. The rule measures timing and team affiliation,
+  with no line-of-sight or intent claim. `opening_trade_player` and
+  `opening_trade_delay_ms` require a reply to that exact opening row.
+- **Assist** records retain the ordered RPC entries. A confirmed assist
+  needs one same-time report interaction with the same participants and
+  assist type. The player metrics count confirmed entries on live enemy
+  kills. `Assist.Blind` and `Assist.Smoke` are literal tags. Neither gives
+  the victim's view at impact. A wall kill requires an explicit true
+  `bIsWallPenetration`. A post-plant kill uses a death strictly after the
+  plant event. Equal times leave the relation unknown.
+- **Last-player windows** start when deaths leave just one observed body on
+  one team against at least one opponent. The window lists opponents at
+  entry and ends at a change to that condition or post-round. Deaths in
+  the same millisecond are applied together. A reset and a later ordered
+  resurrection of the same body in that millisecond can restore a player.
+  Conflicting team bytes, changed assignments or changed roster membership
+  invalidate the lineup, including changes reversed before the next death.
+  Missing lineups, conflicting bodies, unpaired life changes and temporary
+  deaths make the interval analysis unavailable for the whole round.
+  These are observed body counts. They do not establish connectivity,
+  ability to act or a game's official clutch result.
+- **Plant lineup** lists the PlayerStates of observed bodies by side at
+  the plant event. It starts from the buy-end lineup and uses the same
+  sequence of deaths and revivals as last-player windows. The round result
+  supplies the attacking team. A contrary role, an event outside the live
+  round, a death or revival at the plant millisecond, or a gap anywhere
+  in the sequence leaves both lists null. A round with no live body damage
+  also lacks coverage. An empty list means zero remaining observed bodies
+  on that side. It does not identify the planter or establish elimination.
+- **Clutch award** separately requires the chosen clutch ceremony and
+  unique nonzero `ClutchPlayer` and true `bShouldDisplayCeremony` writes
+  from that actor, together in one packet at the choice time. Of 1,313
+  choices, 1,214 have that evidence. Among the rest, 84 lack the flag in
+  the tick and 15 lack both writes. Neither case borrows a prior winner.
+
+#### Ultimate activity
+
+The 1,073 exports contain 31,016 `characterUltimateUsed` events. Each
+`ultimate_events.ndjson` row preserves the event ordinal, time and
+`word0`. The event count in `extract_rounds.py` (`ultimates_used`)
+and the player flag in `extract_player_profiles.py` (`activations`)
+measure different populations. The latter counts runs of true values in
+the readable `bUltimateActive` writes, including an initial true.
+
+The tactical readers checked 40,940 one-bit writes on PlayerState actors
+in 1,058 exports. The `bool` checksum is `451234599`. The observed handles
+are 212 on 11.06 through 11.10, 197 on 11.11 through 12.05, and 200 on
+the remaining builds with writes. None occurred in the 12.10, 12.11 or
+13.00 samples. Of 20,629 true runs, 9,323 begin a PlayerState history
+and 11,306 follow a false write. The report retains the previous value
+and row even across a round boundary.
+
+For a live run start, compare the body at the write with the event's
+`word0`. The body requires reciprocal earlier `SpawnedCharacter` and
+`PlayerState` links. Both clocks must fall in the same live round and
+differ by at most 100 ms, including either endpoint. This is a matching
+window for review. It gives no cast duration or official use count.
+Keep all candidate ordinals. A link requires one candidate in both
+directions. A missing body, no event or a tie leaves the link null.
+`live_ultimate_true_runs` counts observed starts, `live_ultimate_rises`
+the subset with a previous false, and `live_ultimate_matches` the subset
+with unique event links. The two subsets can overlap.
+
+#### Additional round and combat evidence
+
+Across 1,073 exports and 29 builds, 147,945 `SoundTheAlarm` calls identified
+a calling character. The 119,381 transmitted arrays contained 134,847
+sightings. Each sighting checks the nested character reference and 192-bit
+position against the expanded child rows. Omitted and empty arrays remain
+distinct. `MulticastNotifyKilledEnemy` supplied 147,943 calls, including
+10 from controlled pawns. Both signals join on the victim body and exact
+damage millisecond. A listed killer is evidence of the transmitted list
+only. The comparison cannot establish what a client rendered.
+
+`MulticastEndRound.NewRoundNumber` identifies the **next** round. Join it
+by round number and reset time. Retain `Type` as an optional three-bit
+code. `TeamsOnMatchPoint` (checksum `3749552011`) carried 734 lists, with
+840 signed 32-bit elements at handle 3 (checksum `3383395063`). All indices,
+declared widths and terminators are checked. Only four builds also supplied
+`TeamResults` number and name pairs. They showed 1 for Blue and 2 for Red.
+The output keeps the numeric codes. They differ from the player team byte.
+
+All 370,263 main `PlayerScoreComponent.Score` writes followed a binding to
+the owning player. A binding must precede the score in field order and
+cannot be later in time or packet number. The derived score per round
+excludes unplayed awards.
+The report keeps the last scoreboard writes separate from the live damage
+ledger. On 12.10, 12.11 and 13.00 the sample supplies no main combat calls.
+A zero event count on those builds cannot establish a player's performance.
 
 ## Spike & objective
 
@@ -1246,9 +1439,45 @@ exactly.
 The earlier 1,018-export audit resolved all plants using the full
 `SpawnedCharacter` history. The current `extract_spike_carrier.py` also
 splits proxy custody on actor-level `Instigator` changes, clears and closes.
+Spike custody, defuse attempts and persistent effects order each actor's
+boundaries by timestamp and packet before resolving dormancy. A wake
+can move channels and keeps the proxy's last instigator. Reopening
+after a close clears it. Contradictory clocks, changed classes during
+a wake or closes on a different channel invalidate the timeline. A typed custody reference must agree with any available raw
+window. A second populated typed column, a spike owning itself, or one
+inventory component on multiple actors invalidates the join. An actor
+can still name itself as `Instigator`. As in the gunfight and economy
+views, a time-based round lookup uses the greatest decoded round number
+among tied `roundStarted` events.
+The `in_hand` flag requires an inventory write in the custody
+interval, or the last inventory selection in its opening frame. At a
+handoff the packet and physical row determine which interval owns a
+write. A pickup can be referenced before its channel opens in the same
+frame. Its class can identify a loose spike without identifying a player.
 A later write cannot assign an earlier plant to a player. Ambiguous boundary
 ties report `NO UNAMBIGUOUS CARRIER`. See `carrier_identity_provenance` for
 an interval owned through an earlier pawn.
+
+### Spike attempts and round outcomes
+
+Pair plant RPCs within the same played round, actor and component. Join a
+destination effect only when both the planted location and the matching
+effect are unique at that time. The defuse state, defuser, timer and
+checkpoint history belong to one bomb lifetime. Waking from dormancy
+continues that history. A fresh open starts a new one even if the GUID
+has appeared before. A checkpoint number requires a unique overlapping
+attempt and a confirmed matching defuser. One `CurrentDefuser` write can
+identify only one attempt. A same-frame stop and start require a usable
+progress write on that bomb before they can split an attempt. Unreadable
+timer or section updates clear the corresponding snapshot. If more than
+one bomb or plant could own a site write, an omitted RPC site remains
+unknown in the interactions report.
+
+In 1,073 exports every one of the 3,490 `spikeDefused` events had a single
+completion write. `BombDefuseState` 2 followed its event by 7 to 9 ms.
+`CurrentDefuser` 0 clears the reference. A cleared reference gives the
+round no defuser until another nonzero write names one. These are separate
+clocks, so an event and its corresponding state write can differ in time.
 
 ## Actor / GUID / structure
 
@@ -1341,10 +1570,37 @@ min(9000, E + credits of elements with `RewardGrantStrategy` 1):
 | unexplained | 0 |
 | no Money after E | 1 |
 
-The figures above describe the original audit. The current check uses time,
-packet and physical row order at the round-end write. Missing windows and
-unobserved slots are counted separately. Truncating an unseen slot emits no
-reward life. Connection state expires when its viewer slot changes or disappears.
+The figures above describe the original audit. The current check orders
+writes by replay time, packet and physical row. At the timestamp of E it
+prefers the first `Money` write after E, then the last one before E. The
+latter has its own counter since the two actors can serialize in either
+order across packets. If neither exists, it checks the next write and the
+prior balance. A reset overrides the ordinary payout calculation.
+
+An overtime reset can arrive with a `MissingPlayer(s)` grant. The combined
+case requires both immediate grants to start in the packet of E, no credits
+paid at round end, E equal to the reset, and a `Money` write at the same
+timestamp matching the exact sum within the credit cap. A matching later
+purchase balance alone cannot establish this case.
+
+Missing windows and unobserved slots are counted separately. An element
+whose name or grant strategy has yet to arrive also leaves its slot
+unobserved for this check.
+Truncating an unseen slot emits no reward life. Connection state expires when
+its viewer slot changes or disappears. A malformed account window increments
+`SubjectUniqueId leaves not read` and cannot establish a disconnect.
+
+A reward life uses one identity across the replay. Every nonzero controller
+on its info actor must identify the same PlayerState, and another info actor
+cannot claim that PlayerState. An untyped info owner leaves the join unknown.
+An explicit zero clears the controller without changing the identity of
+rewards already earned. This permits a disconnect before payment.
+
+The reader checks actor scope, clocks, declaration handles, member widths
+and canonical array framing. Each consulted child must agree with one leaf
+on the same actor and channel in that packet. Duplicate children and a typed
+balance or owner that contradicts its raw bits stop publication. Legacy
+exports may omit the channel column or omit children altogether.
 When a save grant and a missing-player grant straddle the balance write,
 the separate split-grant category requires both observed balance steps.
 

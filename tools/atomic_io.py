@@ -3,26 +3,30 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from unicodedata import normalize
 
 
+# vrf-container/src/limits.rs: FILE_MAGIC serialized little-endian.
+REPLAY_MAGIC = bytes.fromhex("dd ef f4 43")
 PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
 CHECKPOINT_PARQUET_FILES = (
     "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
     "checkpoint_guid_entries", "checkpoint_export_groups", "checkpoint_export_fields",
 )
+EXPORT_FILENAMES = ("manifest.json", *(f"{name}.parquet" for name in PARQUET_FILES + CHECKPOINT_PARQUET_FILES))
 
 
 def _path_mode(path: Path) -> int:
@@ -33,11 +37,12 @@ def _path_mode(path: Path) -> int:
     """
     try:
         return path.stat().st_mode
-    except OSError as exc:
-        if (exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
-                or getattr(exc, "winerror", None) == 1921):
-            return 0
-        raise
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # A resolution cycle (including Windows ERROR_CANT_RESOLVE_FILENAME)
+        # does not establish absence. Never let a partial corpus pass.
+        if getattr(exc, "winerror", None) == 1921:
+            raise
+        return 0
 
 
 def path_exists(path: Path) -> bool:
@@ -106,20 +111,26 @@ def walk_directories(root: Path, *, recursive=True):
 
 def export_inputs(export: Path) -> list[Path]:
     """Reserve the export's own files while allowing derived views to be refreshed."""
-    tables = PARQUET_FILES + CHECKPOINT_PARQUET_FILES
-    return [export / "manifest.json", *(export / f"{name}.parquet" for name in tables)]
+    return [export / name for name in EXPORT_FILENAMES]
 
 
 def protected_tables(export: Path):
-    """Reserve the manifest and every existing table, including derived tables."""
-    yield export / "manifest.json"
+    """Reserve every export input, including absent checkpoints, plus existing derived tables."""
+    inputs = export_inputs(export)
+    yield from inputs
     # glob() silently omits tables on listing errors, disabling alias checks.
     if not is_dir(export):
         return
     for path in export.iterdir():
         name = path.name.lower()
-        if name.endswith(".parquet") or (name == "manifest.json" and name != path.name):
+        if path not in inputs and (name.endswith(".parquet") or name == "manifest.json"):
             yield path
+
+
+def file_stamp(path: Path) -> tuple[int, int, int, int, int]:
+    """Detect ordinary edits and same-sized replacements between reads."""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def sha256_file(path: Path) -> str:
@@ -191,6 +202,8 @@ def _checked_output(path: Path) -> tuple[Path, int | None]:
         raise InvalidOutputError(f"output must be a regular file: {path}")
     _check_parent_creation(path)
     path = output_entry(path)
+    if path.name.lower().endswith((".vrf", ".replay")):
+        raise InvalidOutputError("output must not be a replay path")
     info = _lstat(path)
     if info is None:
         return path, None
@@ -201,6 +214,15 @@ def _checked_output(path: Path) -> tuple[Path, int | None]:
     current = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
         raise InvalidOutputError(f"output changed while checking permissions: {path}")
+    if current.st_size >= len(REPLAY_MAGIC):
+        # A pipe or link swapped in just before open must not block the writer.
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(path, "rb", buffering=0, opener=lambda p, mode: os.open(p, mode | flags)) as existing:
+            opened = os.fstat(existing.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (os.name == "posix" and not os.path.samestat(current, opened)):
+                raise InvalidOutputError("output changed before checking replay header")
+            if existing.read(len(REPLAY_MAGIC)) == REPLAY_MAGIC:
+                raise InvalidOutputError("output contains a replay header")
     return path, current.st_mode & 0o777
 
 
@@ -216,10 +238,12 @@ def _same_entry(left: Path, right: Path) -> bool:
 
 
 def refuse_input_path(out: Path, protected) -> None:
-    """Protect input and implementation files, including case-only aliases."""
+    """Protect input files, including case aliases and absent files that could become directories."""
     target = _resolve(out)
+    parents = set(target.parents)
     if ((target.suffix.lower() == ".py" and _same_entry(target.parent, _resolve(Path(__file__)).parent)
-         and is_file(target)) or any(_same_entry(target, path) for path in map(_resolve, protected))):
+         and is_file(target)) or any(path in parents or _same_entry(target, path)
+                                    for path in map(_resolve, protected))):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -255,13 +279,33 @@ def run_file_cli(main, *, error_code=1) -> int:
         return error_code
 
 
+def run_export_check(description, check, argv, *, error, status=None, trace=False) -> int:
+    """Check one export. Each caller chooses which diagnostics are safe to disclose."""
+    import pyarrow as pa
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--export-dir", type=Path, required=True)
+    if trace:
+        parser.add_argument("--trace", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        report = check(args.export_dir, args.trace) if trace else check(args.export_dir)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
+        console(error(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    return status(report) if status else 0
+
+
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
-                 spool_arrays=False, **dumps) -> int:
+                 spool_arrays=False, switches=None, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`
     atomically unless --out is an export table, the manifest or one of
     `sources`, then print the lines `summary(document, out)` yields. Bad input
     prints FAILED and returns 1.
 
+    switches maps boolean keyword names to CLI help. Require complete
+    spellings when an extractor adds options to the shared parser.
     With spool_arrays, extract receives an array factory for append-only
     arrays in the document's top-level object. Each uses up to 1 MiB before
     spilling to a temporary file. Extraction, input checks and publication
@@ -269,10 +313,13 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     """
     import pyarrow as pa
 
-    parser = argparse.ArgumentParser(description=description)
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=not switches)
     parser.add_argument("--export", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    for name, help_text in (switches or {}).items():
+        parser.add_argument("--" + name.replace("_", "-"), action="store_true", help=help_text)
     args = parser.parse_args(argv)
+    kwargs = {name: getattr(args, name) for name in switches or ()}
     try:
         refuse_input_path(args.out, [*sources, Path(__file__), *protected_tables(args.export)])
         options = {"indent": None, "ensure_ascii": True, "allow_nan": False, **dumps}
@@ -282,14 +329,42 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
                     max_size=1 << 20, mode="w+", encoding="utf-8", newline=""))
                 return _Spool(file, options)
 
-            document = extract(args.export, array=array) if spool_arrays else extract(args.export)
+            if spool_arrays:
+                kwargs["array"] = array
+            document = extract(args.export, **kwargs)
             atomic_write_json(args.out, document, **options)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, pa.ArrowException) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
         console(line)
     return 0
+
+
+def count_lines(counts, *, nested=False):
+    """Print count mappings in their declared order, optionally expanding one level."""
+    for key, value in counts.items():
+        if nested and isinstance(value, dict):
+            for label, number in value.items():
+                yield f"  {key}.{label}: {number}"
+        else:
+            yield f"  {key}: {value}"
+
+
+def non_null_line(rows, columns, name=None):
+    """A named block of a multi-table view includes its own denominator."""
+    label, suffix = ("", "") if name is None else (" " + name, f"/{len(rows)}")
+    return f"  non-null{label}: " + ", ".join(
+        f"{key} {sum(row[key] is not None for row in rows)}{suffix}" for key in columns)
+
+
+def _preserved(original, stored):
+    # Arrow can silently truncate fractional identifiers, including inside lists.
+    if type(original) is not type(stored):
+        return False
+    if isinstance(stored, list):
+        return len(original) == len(stored) and all(_preserved(a, b) for a, b in zip(original, stored))
+    return original == stored and (not isinstance(stored, float) or math.isfinite(stored))
 
 
 def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
@@ -307,22 +382,20 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     try:
         refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 1
-    console(f"{len(rows)} {noun}")
-    for key, value in counts.items():
-        console(f"  {key}: {value}")
-    console("  non-null: " + ", ".join(
-        f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
-    for problem in problems:
-        console(f"FAILED: {problem}", file=sys.stderr)
-    if problems:
-        return 1
-    try:
+        console(f"{len(rows)} {noun}")
+        for line in count_lines(counts):
+            console(line)
+        console(non_null_line(rows, schema.names))
+        for problem in problems:
+            console(f"FAILED: {problem}", file=sys.stderr)
+        if problems:
+            return 1
         table = pa.Table.from_pylist(rows, schema=schema)
+        for name in schema.names:
+            if any(not _preserved(row[name], value) for row, value in zip(rows, table[name].to_pylist(), strict=True)):
+                raise ValueError(f"invalid or lossy projection for {name}")
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (OSError, ValueError, OverflowError, pa.ArrowException) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     console(f"wrote {args.out}")
@@ -615,21 +688,34 @@ def ndjson_files(stage: Path, names):
         ) for name in names}
 
 
-def report_hashes(stage: Path, sources) -> dict:
+def write_streams(stage: Path, **streams) -> None:
+    """Write one complete NDJSON stream per named collection."""
+    with ndjson_files(stage, streams) as files:
+        for name, rows in streams.items():
+            for row in rows:
+                write_line(files[name], row)
+
+
+def source_hashes(sources) -> dict:
+    return {name: sha256_file(Path(__file__).with_name(name)) for name in sources}
+
+
+def report_hashes(stage: Path, sources, *, outputs=None) -> dict:
     """Hash this report's closed streams and the declared Python sources.
 
     Nested reports have their own receipts and are hashed separately by
     their caller.
     """
-    return {
-        "output_sha256": {p.name: sha256_file(p) for p in stage.iterdir() if p.match("*.ndjson")},
-        "source_sha256": {name: sha256_file(Path(__file__).with_name(name)) for name in sources},
-    }
+    if outputs is None:
+        outputs = (p.name for p in stage.iterdir() if p.match("*.ndjson"))
+    return {"output_sha256": {name: sha256_file(stage / name) for name in outputs},
+            "source_sha256": source_hashes(sources)}
 
 
 def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
-                   checkpoint_help=None, summaries=("counts", "rejection_reasons"),
-                   error_detail=False, failure=None) -> int:
+                   checkpoint_help=None, effects_help=None, effect_summaries=(),
+                   summaries=("counts", "rejection_reasons"), error_detail=False, error_message=None,
+                   failure=None, out_help=None, formatter_class=argparse.HelpFormatter) -> int:
     """Print the requested receipt summaries and report any rejections.
 
     By default only the exception type is public. The message may contain
@@ -638,17 +724,25 @@ def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
     """
     import pyarrow as pa
 
-    parser = argparse.ArgumentParser(description=description)
+    parser = argparse.ArgumentParser(description=description, formatter_class=formatter_class)
     parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path, help=out_help)
     if checkpoints:
         parser.add_argument("--with-checkpoints", action="store_true", help=checkpoint_help)
+    if effects_help is not None:
+        parser.add_argument("--with-effects", action="store_true", help=effects_help)
     args = parser.parse_args(argv)
     options = {"with_checkpoints": args.with_checkpoints} if checkpoints else {}
+    if effects_help is not None:
+        options["with_effects"] = args.with_effects
+        if args.with_effects:
+            summaries = (*summaries, *effect_summaries)
     try:
         receipt = extract(args.export_dir, args.out_dir, **options)
-    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        if error_detail:
+    except (OSError, TypeError, KeyError, ValueError, OverflowError, pa.ArrowException) as error:
+        if error_message is not None:
+            console(error_message, file=sys.stderr)
+        elif error_detail:
             console(f"{label}: {error}", file=sys.stderr)
         else:
             print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
@@ -704,12 +798,34 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
         return receipt
 
 
+def _stage_report(write, inputs, prefix, export, out):
+    return staged_output(export, out, inputs, partial(write, export), prefix=prefix)
+
+
+def _stage_snapshots(write, inputs, prefix, checkpoints, export, out, *, with_checkpoints=False):
+    files = inputs + checkpoints if with_checkpoints else inputs
+    return staged_output(export, out, files, lambda stage: write(export, stage, with_checkpoints), prefix=prefix)
+
+
+def report_tool(description, label, inputs, write, *, prefix, checkpoints=(), **cli):
+    """Bind a report's writer to its Python extract(export, out) and CLI main(argv).
+
+    Declaring checkpoint tables adds the option to both entry points and passes
+    the flag to the writer. Keep extract picklable for process-based callers.
+    """
+    if checkpoints:
+        extract = partial(_stage_snapshots, write, inputs, prefix, checkpoints)
+    else:
+        extract = partial(_stage_report, write, inputs, prefix)
+    return extract, partial(run_report_cli, description, extract, label, checkpoints=bool(checkpoints), **cli)
+
+
 def atomic_write_file(path: Path, write) -> None:
     """Replace a file atomically with what `write(handle)` writes to a binary
     handle -- `atomic_write_text` for writers such as pq.write_table.
 
     An existing file keeps its permission bits; a new one gets the umask's.
-    Refuse links and special files, including device nodes and pipes."""
+    Refuse replay names and headers, links, device nodes and pipes."""
     target, mode = _checked_output(path)
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -833,9 +949,9 @@ def _signed_integer(token):
     return -0.0 if token == "-0" else int(token)
 
 
-def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
-                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
-    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
+def _strict_options(error=ValueError, duplicate="duplicate JSON key", constant="nonfinite JSON value",
+                    preserve_negative_zero=False):
+    """Use the same JSON hooks for individual documents and streamed records."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -854,9 +970,15 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
             raise error(constant)
         return value
 
+    return dict(object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
+                parse_int=_signed_integer if preserve_negative_zero else None)
+
+
+def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
+                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
+    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
     try:
-        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
-                          parse_int=_signed_integer if preserve_negative_zero else None)
+        return json.loads(data, **_strict_options(error, duplicate, constant, preserve_negative_zero))
     except RecursionError as exc:
         raise error("JSON nesting is too deep") from exc
 
@@ -869,17 +991,37 @@ def load_manifest(export: Path) -> dict:
     return manifest
 
 
-def iter_json_objects(path: Path, contains: str = ""):
+_JSON_ESCAPE = re.compile(r"\\\\|\\u([0-9a-fA-F]{4})")
+
+
+def _unescape_marker(match):
+    # A doubled slash escapes the slash itself, so "\\u0061" is not "a".
+    return chr(int(match[1], 16)) if match[1] else match[0]
+
+
+def iter_json_objects(path: Path, contains: str | tuple[str, ...] = ""):
     """Read strict UTF-8 NDJSON, skipping unrelated lines before parsing.
 
-    The C# reference may start with a UTF-8 BOM. A substring is only
-    a prefilter. The caller checks the event type and payload it consumes.
+    The C# reference may start with a UTF-8 BOM. Any of the supplied
+    substrings passes the prefilter, including Unicode-escaped spellings.
+    The caller checks the event type.
     """
+    decode = json.JSONDecoder(**_strict_options()).decode
+    word, alternatives = (contains, ()) if isinstance(contains, str) else ("", contains)
     with path.open(encoding="utf-8-sig") as source:
         for i, line in enumerate(source, 1):
-            if contains not in line or not line.strip():
+            if word not in line or (alternatives and not any(map(line.__contains__, alternatives))):
+                if "\\u" not in line:
+                    continue
+                probe = _JSON_ESCAPE.sub(_unescape_marker, line)
+                if word not in probe or (alternatives and not any(map(probe.__contains__, alternatives))):
+                    continue
+            if not line.strip():
                 continue
-            obj = strict_json_loads(line)
+            try:
+                obj = decode(line)
+            except RecursionError as exc:
+                raise ValueError("JSON nesting is too deep") from exc
             if not isinstance(obj, dict):
                 raise ValueError(f"expected a JSON object on line {i}")
             yield obj

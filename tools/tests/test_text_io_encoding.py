@@ -4,8 +4,8 @@ Without `encoding=`, Python decodes with the locale's code page (cp949 on a Kore
 Windows host), and CI cannot see it: every job sets PYTHONUTF8=1. So this reads the source.
 
 Checks cover Path.read_text/write_text, builtin/io open, os.fdopen, Path.open and
-temporary files in text mode. Other module openers such as tarfile.open have
-different signatures and are skipped.
+text-mode temporary files, codecs and compressed streams. Other module
+openers such as tarfile.open have different signatures and are skipped.
 Text-mode subprocess calls decode a child's output with the locale too, so each must name
 `encoding=` and an explicit `errors=`. The same applies to TextIOWrapper,
 which decodes file-backed child output.
@@ -16,29 +16,32 @@ from source_checks import scan_file, undecided_subprocess_text, unencoded_text_i
 from support import TOOLS
 
 
-#: (folder, scanner, a file its glob must find, floor on the calls it checks). The tests
+#: (folder, scanner, files with real calls it must find, minimum checked). The tests
 #: run the tools as children and read their output, so they are held to the same rule.
 SCANS = [
-    (TOOLS, unencoded_text_io, "extract_healing_observations.py", 50),
-    (TOOLS, undecided_subprocess_text, "verify_build_corpus.py", 5),
-    (TOOLS / "tests", unencoded_text_io, "test_check_ascii.py", 100),
-    (TOOLS / "tests", undecided_subprocess_text, "test_check_ascii.py", 10),
+    (TOOLS, unencoded_text_io, {"atomic_io.py", "domain_report.py"}, 51),
+    (TOOLS, undecided_subprocess_text, {
+        "analyze_raw_properties.py", "check_docs.py", "package_release.py",
+        "summary_counters.py", "verify_build_corpus.py",
+    }, 5),
+    (TOOLS / "tests", unencoded_text_io, {"support.py", "test_check_docs.py"}, 101),
+    (TOOLS / "tests", undecided_subprocess_text, {"test_check_ascii.py"}, 11),
 ]
 
 
 class TextIoEncodingTests(unittest.TestCase):
     def test_every_text_mode_call_names_its_encoding(self):
-        for folder, scanner, sentinel, floor in SCANS:
+        for folder, scanner, sentinels, floor in SCANS:
             with self.subTest(folder=folder.name, scanner=scanner.__name__):
                 paths = sorted(folder.glob("*.py"))
-                # A glob that found nothing would pass vacuously.
-                self.assertIn(sentinel, {path.name for path in paths})
-                flagged, checked = [], 0
+                flagged, checked = [], {}
                 for path in paths:
                     lines, count = scan_file(path)[scanner]
                     flagged += [f"{path.name}:{line}" for line in lines]
-                    checked += count
-                self.assertGreater(checked, floor)
+                    if count:
+                        checked[path.name] = count
+                self.assertLessEqual(sentinels, checked.keys())
+                self.assertGreaterEqual(sum(checked.values()), floor)
                 self.assertEqual(flagged, [], "text-mode I/O without encoding= (and, for a "
                                  "subprocess, errors=) decodes with the locale")
 

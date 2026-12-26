@@ -255,6 +255,43 @@ impl ArrayRoutePlan {
         Some(Self { layout, routes })
     }
 
+    /// Only the newer connection parent is expanded into child rows.
+    pub(crate) fn connection_parent(branch: &str) -> Option<u32> {
+        let routes = Self::pinned(branch)?.routes;
+        Some(
+            if routes.admits(MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation) {
+                47
+            } else {
+                50
+            },
+        )
+    }
+
+    /// The three short fixtures wrote initial round reports only.
+    pub(crate) fn supports_combat_participants(branch: &str) -> bool {
+        Self::pinned(branch).is_some()
+            && !matches!(
+                branch,
+                "++Ares-Core+release-12.10"
+                    | "++Ares-Core+release-12.11"
+                    | "++Ares-Core+release-13.00"
+            )
+    }
+
+    pub(crate) fn supports_kill_data(self) -> bool {
+        self.routes.admits(MeasuredArrayRoute::KillData)
+    }
+
+    /// A known branch can carry skeletal registrations without any
+    /// measured points attachments. Unknown branches supply neither.
+    pub(crate) fn target_points(branch: &str) -> Option<bool> {
+        Some(
+            Self::pinned(branch)?
+                .routes
+                .admits(MeasuredArrayRoute::AttachChildren),
+        )
+    }
+
     pub(super) const fn routes(self) -> MeasuredArrayRoutes {
         self.routes
     }

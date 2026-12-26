@@ -108,21 +108,20 @@ pub(crate) fn read_bytes(
     Ok(bytes)
 }
 
-/// The `size`-byte body after the header `reader` has read from `payload`,
-/// and the count of bytes after it that the layout does not account for. A
-/// negative `size` is `negative(size)`.
+/// The exact body range in a payload of `len` bytes. The reader can hold
+/// just its header prefix. A negative `size` is `negative(size)`.
 #[cfg(any(feature = "event", feature = "checkpoint"))]
-pub(crate) fn declared_body<'a>(
-    payload: &'a [u8],
+pub(crate) fn declared_range(
+    len: usize,
     reader: &BitReader<'_>,
     size: i32,
     negative: fn(i32) -> ContainerError,
     context: &'static str,
-) -> Result<(&'a [u8], usize), ContainerError> {
+) -> Result<std::ops::Range<usize>, ContainerError> {
     let size = usize::try_from(size).map_err(|_| negative(size))?;
     // Whole-byte reads that all succeeded leave a byte boundary inside `payload`.
     let header_end = (reader.position() / 8) as usize;
-    let available = payload.len() - header_end;
+    let available = len - header_end;
     if available < size {
         return Err(ContainerError::Truncated {
             context,
@@ -130,7 +129,7 @@ pub(crate) fn declared_body<'a>(
             available,
         });
     }
-    Ok((&payload[header_end..header_end + size], available - size))
+    Ok(header_end..header_end + size)
 }
 
 /// `max_bytes`: `MAX_FRIENDLY_NAME_BYTES` for the friendly name, else `MAX_ARCHIVE_FSTRING_BYTES`.

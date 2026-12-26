@@ -22,8 +22,9 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import struct
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -33,42 +34,18 @@ import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair, strict_json_loads)
-from wire_bits import finite_vector_text, iter_selected, text_mask
+from domain_lifetimes import boundary_rows
+from wire_bits import FIELD_LABELS, finite_vector_text, iter_selected, require_selected_keys, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
 # are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
 # `gun_` leaf exclusion, Breach's ThroughWalls flash by NOT_EFFECT_TOKENS,
 # Brimstone's OrbitalStrike by `classify`.
 EFFECT_KEYWORDS = (
-    "smoke",
-    "smokezone",
-    "wall",
-    "barrier",
-    "toxicscreen",
-    "slowfield",
-    "slow",
-    "trap",
-    "cage",
-    "molotov",
-    "fire",
-    "decayexplosion",
-    "decaynade",
-    "orb",
-    "drone",
-    "scout",
-    "recon",
-    "nanoswarm",
-    "alarmbot",
-    "tripwire",
-    "sonarbolt",
-    "sonarping",
-    "patch_nox_barbedwire",
-    "patch_cable_4_nettoss",
-    "patch_nettoss",
-    "revealbolt",
-    # Not "explodeypatch": `Reclaim_Orb_ExplodeyPatch` is an orb.
-    "c_explodeypatch",
-    "pandemic_x_circular",
+    "smoke", "wall", "barrier", "toxicscreen", "slow", "trap", "cage", "molotov", "fire",
+    "decayexplosion", "decaynade", "orb", "drone", "scout", "recon", "nanoswarm", "alarmbot",
+    "tripwire", "sonarbolt", "sonarping", "patch_nox_barbedwire", "patch_cable_4_nettoss",
+    "patch_nettoss", "revealbolt", "c_explodeypatch", "pandemic_x_circular",
 )
 
 # Removed before matching. Phoenix's `FlameWall_ThroughWall` stays a wall; a
@@ -91,7 +68,7 @@ def _keyword_text(class_path: str) -> str:
 # "OrbitalStrike" a damage zone before "orb" can claim it.
 def classify(class_path: str) -> str:
     c = _keyword_text(class_path)
-    if "smoke" in c or "smokezone" in c or "pandemic_x_circular" in c:
+    if "smoke" in c or "pandemic_x_circular" in c:
         return "smoke"
     if "wall" in c or "barrier" in c or "toxicscreen" in c:
         return "wall"
@@ -114,7 +91,7 @@ def classify(class_path: str) -> str:
 ACTOR_KINDS = {"projectile": "projectile", "gameobject": "game_object",
                "zone": "zone", "patch": "patch", "pawn": "pawn"}
 #: Every `actor_kind` value, in the order the summary prints them.
-ACTOR_KIND_ORDER = ("projectile", "game_object", "zone", "patch", "pawn", "other")
+ACTOR_KIND_ORDER = (*ACTOR_KINDS.values(), "other")
 
 
 def actor_kind(class_path: str) -> str:
@@ -153,55 +130,43 @@ SKIPPED_PREFIXES = ("GameObject_", "Patch_", "Projectile_", "Zone_")
 
 
 def _read_events(actors_path: Path, tally: dict) -> dict:
-    """{actor GUID: [(time_ms, event, x, y, z, class_path)]} of the effect actors."""
-    wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]
-    with pq.ParquetFile(actors_path, pre_buffer=False) as source:
-        table = source.read(columns=wanted, use_threads=False)
-    columns = [table.column(c).to_pylist() for c in wanted]
-    events, skipped, endpoints = {}, {}, set()
-    for time_ms, guid, event, cp, x, y, z in zip(*columns):
-        if is_effect_class(cp):
-            events.setdefault(guid, []).append((time_ms, event, x, y, z, cp))
+    """Keep all boundaries of each effect GUID, including a classless close."""
+    events, selected, skipped, endpoints = defaultdict(list), set(), defaultdict(set), set()
+    for guid, event, time, path, _, *coords in boundary_rows(actors_path, "spawn_x", "spawn_y", "spawn_z"):
+        events[guid].append((time, event, path, coords))
+        if is_effect_class(path):
+            selected.add(guid)
             continue
-        leaf = cp.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if cp else ""
+        leaf = path.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if path else ""
         if "tripwire_secondwire" in leaf.lower():
             endpoints.add(guid)
         elif leaf.startswith(SKIPPED_PREFIXES):
-            skipped.setdefault(leaf, set()).add(guid)
+            skipped[leaf].add(guid)
     tally["skipped"] = {leaf: len(guids) for leaf, guids in skipped.items()}
     tally["companion_ends"] = len(endpoints)
-    return events
+    return {guid: events[guid] for guid in selected}
 
 
-def _instances(guid: int, events: list, tally: dict) -> list:
-    """One actor's rows: each open paired with the close after it, never first
-    open to last close."""
-    rows, pending = [], None  # pending = (open_ms, x, y, z, class_path)
-    asleep = went_dormant = False
-    for t, event, x, y, z, cp in sorted(events, key=lambda e: e[0]):
+def _instances(guid: int, events: list, tally: dict):
+    """Pair one actor's boundaries, carrying its first transform across a wake."""
+    pending, counted = None, False
+    for t, event, path, coords in events:
         if event == "open":
-            if pending is not None and asleep:
-                asleep = False  # A wake after dormancy keeps the same instance.
-                continue
-            if pending is not None:  # Reopened before closing: the earlier instance stays open-ended.
-                rows.append(_row(guid, pending, None))
-            pending, asleep, went_dormant = (t, x, y, z, cp), False, False
-        elif event == "close":
-            if pending is None:  # Opened before the export began.
+            if pending is not None:
+                yield _row(guid, pending, None)
+            pending = (t, *coords, path) if is_effect_class(path) else None
+            counted = False
+        elif pending is None:
+            if event == "close" and is_effect_class(path):
                 tally["closes_without_open"] += 1
-                continue
-            rows.append(_row(guid, pending, t))
+        elif event == "close":
+            yield _row(guid, pending, t)
             pending = None
-        elif event == "dormant" and pending is not None:
-            # Dormancy is not destruction: the instance stays open, and the
-            # tally tells it from one the export cut off.
-            asleep = True
-            if not went_dormant:
-                went_dormant = True
-                tally["went_dormant"] += 1
+        elif not counted:
+            tally["went_dormant"] += 1
+            counted = True
     if pending is not None:
-        rows.append(_row(guid, pending, None))
-    return rows
+        yield _row(guid, pending, None)
 
 
 def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
@@ -216,46 +181,45 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     return rows, tally
 
 
+MAX_FLOAT32 = float.fromhex("0x1.fffffep+127")
+SPAWN = struct.Struct("<3f")
+
+
 def _row(guid: int, open_rec: tuple, close_ms):
     open_ms, x, y, z, cp = open_rec
+    point = (x, y, z)
+    if point != (None, None, None) and (
+            not all(type(v) in (int, float) and abs(v) <= MAX_FLOAT32 for v in point)
+            or SPAWN.unpack(SPAWN.pack(*point)) != point):
+        raise ValueError("expected three finite float32 spawn coordinates")
     return {
-        "actor_net_guid": guid,
-        "class_path": cp,
-        "effect_type": classify(cp),
-        "actor_kind": actor_kind(cp),
-        "agent": agent_codename(cp),
-        "spawn_x": x,
-        "spawn_y": y,
-        "spawn_z": z,
-        "open_ms": open_ms,
-        "close_ms": close_ms,
+        "actor_net_guid": guid, "class_path": cp, "effect_type": classify(cp),
+        "actor_kind": actor_kind(cp), "agent": agent_codename(cp),
+        "spawn_x": x, "spawn_y": y, "spawn_z": z, "open_ms": open_ms, "close_ms": close_ms,
         "duration_ms": (close_ms - open_ms) if close_ms is not None else None,
     }
 
 
 TRACK_FIELDS = ("ReplicatedMovement", "MulticastAddSmokeScreenPoint.Translation")
+TRACK_AXES = ("x", "y", "z", "vx", "vy", "vz", "yaw")
 TRACK_SCHEMA = pa.schema([
-    pa.field("time_ms", pa.int64()), pa.field("packet_id", pa.int64()),
-    pa.field("actor_net_guid", pa.int64()), pa.field("class_name", pa.string()),
-    pa.field("source", pa.string()),
-    *(pa.field(axis, pa.float64()) for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw")),
+    ("time_ms", pa.int64()), ("packet_id", pa.int64()), ("actor_net_guid", pa.int64()),
+    ("class_name", pa.string()), ("source", pa.string()),
+    *((axis, pa.float64()) for axis in TRACK_AXES),
 ])
 
 
-def _number(value):
-    """Accept absent or finite numeric coordinates, excluding bool."""
-    if value is None or (type(value) in (int, float) and math.isfinite(value)):
-        return value
-    raise ValueError("expected a finite coordinate")
-
-
-def _component(movement, key):
+def _component(movement, key, axes=("x", "y", "z")):
     value = movement.get(key)
     if value is None:
         return {}
-    if not isinstance(value, dict):
-        raise ValueError("expected a movement component")
-    return value
+    result = {}
+    for axis in axes:
+        number = value.get(axis)
+        if type(number) not in (int, float) or not math.isfinite(number) or float(number) != number:
+            raise ValueError("expected a complete finite movement component")
+        result[axis] = float(number)
+    return result
 
 
 def tracks(export: Path) -> tuple[list[dict], Counter]:
@@ -263,8 +227,14 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
     names = pa.array(TRACK_FIELDS)
     empty_track = dict.fromkeys(TRACK_SCHEMA.names)
-    selected = iter_selected(export / "fields.parquet", columns,
-                             lambda b: text_mask(b, "field_name", pc.is_in, names))
+
+    def mask(batch):
+        keep = text_mask(batch, "field_name", pc.is_in, names)
+        require_selected_keys(batch, keep, columns[:3])
+        return keep
+
+    selected = iter_selected(export / "fields.parquet", columns, mask, require_columns=True,
+                             text_columns=FIELD_LABELS, presence=("foreign", ("value_bool", "value_f64", "value_i64", "object_net_guid")))
     rows, untyped = [], Counter()
     with closing(selected):
         for _, row in selected:
@@ -276,17 +246,16 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                        source=row["field_name"].split(".", 1)[0])
             value = row["value_str"]
             try:
-                if not isinstance(value, str):
+                if row["foreign"] or not isinstance(value, str):
                     raise ValueError("no text value")
                 if out["source"] == "ReplicatedMovement":
-                    movement = strict_json_loads(value)
+                    movement = strict_json_loads(value, preserve_negative_zero=True)
                     location = _component(movement, "location")
                     velocity = _component(movement, "linear_velocity")
-                    rotation = _component(movement, "rotation")
-                    out.update(x=_number(location.get("x")), y=_number(location.get("y")),
-                               z=_number(location.get("z")), vx=_number(velocity.get("x")),
-                               vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
-                               yaw=_number(rotation.get("yaw")))
+                    rotation = _component(movement, "rotation", ("pitch", "yaw", "roll"))
+                    out.update(x=location.get("x"), y=location.get("y"), z=location.get("z"),
+                               vx=velocity.get("x"), vy=velocity.get("y"), vz=velocity.get("z"),
+                               yaw=rotation.get("yaw"))
                 else:
                     point = finite_vector_text(value)
                     if point is None:
@@ -296,24 +265,16 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                 # No value, or text that is not the vector it should be: a row
                 # with null coordinates and a count, never a plausible position.
                 untyped[out["class_name"]] += 1
-                for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
-                    out[axis] = None
+                out.update(dict.fromkeys(TRACK_AXES))
             rows.append(out)
     return rows, untyped
 
 
 SCHEMA = pa.schema([
-    pa.field("actor_net_guid", pa.int64()),
-    pa.field("class_path", pa.string()),
-    pa.field("effect_type", pa.string()),
-    pa.field("actor_kind", pa.string()),
-    pa.field("agent", pa.string()),
-    pa.field("spawn_x", pa.float32()),
-    pa.field("spawn_y", pa.float32()),
-    pa.field("spawn_z", pa.float32()),
-    pa.field("open_ms", pa.int64()),
-    pa.field("close_ms", pa.int64()),
-    pa.field("duration_ms", pa.int64()),
+    ("actor_net_guid", pa.int64()),
+    *((name, pa.string()) for name in ("class_path", "effect_type", "actor_kind", "agent")),
+    *((name, pa.float32()) for name in ("spawn_x", "spawn_y", "spawn_z")),
+    *((name, pa.int64()) for name in ("open_ms", "close_ms", "duration_ms")),
 ])
 
 
@@ -336,10 +297,7 @@ def _outputs(args):
         if out is None:
             continue
         target = require_regular_output(out)
-        protected = inputs + targets
-        refuse_input_path(target, protected)
-        if any(path.resolve() in target.parents for path in protected):
-            raise ValueError(f"output lies under a reserved file: {out}")
+        refuse_input_path(target, inputs + targets)
         if any(target in path.parents for path in targets):
             raise ValueError("one output cannot contain the other")
         targets.append(target)
@@ -357,8 +315,7 @@ def main(argv=None) -> int:
     try:
         _outputs(args)
         rows, tally = build_with_tally(args.export)
-        cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
-        table = pa.Table.from_pydict(cols, schema=SCHEMA)
+        table = pa.Table.from_pylist(rows, schema=SCHEMA)
         if args.tracks:
             track_rows, untyped = tracks(args.export)
             track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)

@@ -176,6 +176,14 @@ class DecoderTests(unittest.TestCase):
             with self.subTest(suffix=h), self.assertRaises(WireError):
                 read(body(changes=[(1, bad.items())]))
 
+    def test_unused_high_bits_must_be_zero_for_native_and_wrapped_deltas(self):
+        for bits, wrapped in ((body(changes=[], deleted=[7]), False), (tail(body()), True)):
+            raw, width = bits.to_bytes()
+            self.assertNotEqual(width % 8, 0)
+            raw = raw[:-1] + bytes([raw[-1] | 128])
+            with self.subTest(wrapped=wrapped), self.assertRaisesRegex(WireError, "padding"):
+                gas.decode(raw, width, SCHEMA, wrapped=wrapped)
+
     def test_residual_bits_are_deferred_within_items_but_not_within_arrays(self):
         outer = fields()
         outer[26].write(0, 1)
@@ -300,6 +308,39 @@ def records(out, name):
 class ExportTests(TempDirTestCase):
     def test_selected_window_requires_binary_data(self):
         self.assert_rejects_nonbinary_window(extract.extract, generate(self.tmp(), [native(body())]))
+
+    def test_optional_projections_never_bless_raw_only_fast_arrays(self):
+        root = self.tmp()
+        main = [dict(native(body()), **{key: value}) for key, value in (
+            ("value_i64", 7), ("value_f64", 0.), ("value_bool", False), ("value_str", ""))]
+        snapshot = dict(chained(body()), checkpoint_index=0, checkpoint_id="snapshot", value_i64=0)
+        src = generate(root, main, [snapshot])
+        doc = extract.extract(src, root / "out")
+        self.assertEqual(doc["rejection_reasons"], {"effect_projection": 5})
+        for record in records(root / "out", "windows"):
+            self.assertIsNone(record["delta"])
+            self.assertNotIn("projected", record["identity"])
+
+    def test_reversed_updates_do_not_terminate_a_later_history(self):
+        for key in ("time_ms", "packet_id"):
+            root = self.tmp()
+            rows = [native(body(), 10), native(body(3, 2, [], (7,)), 12)]
+            rows[-1][key] = 9
+            src = generate(root, rows)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "order"):
+                extract.extract(src, root / "out")
+            self.assertFalse((root / "out").exists())
+
+    def test_coercible_keys_cannot_select_a_registry_or_snapshot(self):
+        for key in ("actor_net_guid", "object_net_guid", "time_ms", "packet_id", "channel_index",
+                    "checkpoint_index", "handle"):
+            for bad in (None, 0.):
+                row = dict(chained(body()), checkpoint_id="snapshot", checkpoint_index=0)
+                row[key] = None if bad is None else float(row[key])
+                with self.subTest(key=key, value=bad):
+                    doc = extract.observation(row, 1, "checkpoint_fields", BUILD, SCHEMA,
+                                              {30: ("AbilitiesAndBuffsComponent", 20)}, {})
+                    self.assertIsNone(doc["delta"])
 
     def test_wall_trap_whole_cnc_and_tail_require_the_specific_actor_and_envelope(self):
         cls = "/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C"

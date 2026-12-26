@@ -144,8 +144,23 @@ impl<'a> Object<'a> {
         }
     }
 
-    /// The wire can contain non-finite floats. JSON represents those as null.
-    pub(crate) fn recording_limits(&mut self, header: &ReplayHeader) {
+    /// Common build settings in inspect and export order. These outputs
+    /// have different escaping policies and historical trailing-byte keys.
+    pub(crate) fn build_settings(
+        &mut self,
+        header: &ReplayHeader,
+        quote: fn(&str) -> Quoted<'_>,
+        trailing_key: &str,
+    ) {
+        self.add("ue4_version", header.ue4_version)
+            .add("ue5_version", header.ue5_version)
+            .add("package_version_license", header.package_version_license)
+            .add("flags", header.flags)
+            .add("platform", quote(&header.platform))
+            .add("build_config", header.build_config)
+            .add("build_target_type", header.build_target_type)
+            .add(trailing_key, header.trailing_bytes);
+        // The wire can contain non-finite floats. JSON represents those as null.
         for (key, value) in [
             ("min_record_hz", header.min_record_hz),
             ("max_record_hz", header.max_record_hz),

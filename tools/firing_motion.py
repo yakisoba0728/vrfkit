@@ -9,6 +9,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import math
 
+from export_scan import is_u32
 from movement_evidence import Movement, sorted_index
 
 
@@ -46,9 +47,24 @@ class Motion(Movement):
         # Use the inherited sample accessor, whose input is in packet order.
         self.to_packet, self.dates = sorted_index(self._actor_keys("time_ms")[self.order])
 
+    @classmethod
+    def for_events(cls, export, shots, points):
+        """Index each shooter, target and shifted control with its physical neighbors."""
+        def queries():
+            for shot in shots:
+                actor, time = shot["firing"]["character_net_guid"], shot["time_ms"]
+                yield actor, time
+                yield actor, time + 2000
+            for hit in points:
+                yield hit["actor_net_guid"], hit["time_ms"]
+                if actor := hit["parameters"]["EventInstigatorPawn"]:
+                    yield actor, hit["time_ms"]
+
+        return cls.read(export, queries=queries())
+
     def control(self, actor, time):
         """Last single sample within the preceding 25 ms of a shifted time."""
-        if not 0 <= time < 1 << 32:
+        if not is_u32(actor) or not is_u32(time):
             return None
         i = bisect_right(self.dates, (actor << 32) | time) - 1
         if i < 0 or (i and self.dates[i] == self.dates[i - 1]):

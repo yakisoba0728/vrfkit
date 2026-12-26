@@ -2,11 +2,11 @@
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import patch_components as pc
 from patch_effects import Patch
 from wire_bits import WireError
-from wire_fixtures import field_row, malformed_windows, packed
+from wire_fixtures import field_row, malformed_windows, packed, rpc_key_aliases
 
 GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
 DEADEYE = "/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C"
@@ -37,6 +37,13 @@ def read(r, version="13.05", owner=DEADEYE, decl=MEMBERS, guids=GUIDS):
 
 
 class ComponentTests(unittest.TestCase):
+    def test_prefixes_require_exact_integer_coordinates_and_handles(self):
+        for key, (bad,) in rpc_key_aliases([row(1, bytes([1]), bit_count=1)]):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(bad)
+        with self.assertRaises(WireError):
+            read(row(True, bytes([1]), bit_count=1))
+
     def test_vector_and_attach_require_binary_windows_and_integer_widths(self):
         for valid, reason in ((row(9, struct.pack("<ddd", 565, 565, 565)), "component_vector_width"),
                               (row(14, b"\x01", bit_count=1), "component_attach_bit")):

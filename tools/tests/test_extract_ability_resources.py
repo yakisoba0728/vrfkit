@@ -368,7 +368,7 @@ class Extract(TempDirTestCase):
 
     def test_unused_death_name_or_bad_payload_still_reaches_validation(self):
         rows = sequence()
-        for damaged in (dict(group="other"), dict(payload_tag=1)):
+        for damaged in (dict(group="other"), dict(payload_tag=1), dict(group="other", payload_name="other")):
             root = self.tmp()
             src = fixture(root, rows, events=[views.inv.event(125), death(2092, who=20, **damaged)])
             doc = tool.extract(src, root / "out")
@@ -430,6 +430,16 @@ class Extract(TempDirTestCase):
                              [True, True, None, True, True, True, False, None])
             self.assertEqual(stream._mask({22})(batch).to_pylist(),
                              [True, True, False, False, False, False, False, False])
+
+    def test_checkpoint_identity_is_typed_even_on_unselected_rows(self):
+        stream = tool.resource_stream
+        for key, identity in ((False, "cp"), (0., "cp"), (-1, "cp"), (2**32, "cp"),
+                              (0, ""), (0, 1), (0, b"cp")):
+            source = pa.table({"checkpoint_index": [key], "checkpoint_id": [identity]})
+            with self.subTest(index=key, label=identity), mock.patch.object(
+                    stream, "read_parquet", return_value=source), self.assertRaisesRegex(
+                        WireError, "resource_checkpoint_identity"):
+                stream._scopes(self.tmp())
 
     def test_dictionary_checkpoint_ids_compare_values_per_chunk_and_reject_null_values(self):
         stream = tool.resource_stream

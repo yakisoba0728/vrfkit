@@ -204,16 +204,8 @@ fn inspect_json(
                     ver.changelist,
                     ascii(&ver.branch)
                 ),
-            )
-            .add("ue4_version", header.ue4_version)
-            .add("ue5_version", header.ue5_version)
-            .add("package_version_license", header.package_version_license)
-            .add("flags", header.flags)
-            .add("platform", ascii(&header.platform))
-            .add("build_config", header.build_config)
-            .add("build_target_type", header.build_target_type)
-            .add("trailing_bytes", header.trailing_bytes);
-        h.recording_limits(header);
+            );
+        h.build_settings(header, ascii, "trailing_bytes");
         push_custom_versions(h, &header.custom_versions);
         // Both forms of the 12.06+ extension: the text when it is exactly one
         // NUL-terminated string, and the bytes always (null for the legacy layout, which

@@ -9,6 +9,23 @@ use std::io::{Seek, SeekFrom, Write};
 
 use common::*;
 
+#[cfg(feature = "export")]
+fn parquet_tables(out: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut tables: Vec<_> = fs::read_dir(out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
+        .map(|path| {
+            (
+                path.file_name().unwrap().to_owned(),
+                fs::read(&path).unwrap(),
+            )
+        })
+        .collect();
+    tables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    tables
+}
+
 fn main_chunk() -> Vec<u8> {
     let frames = frame(1.0, &[], 0, &[]);
     chunk(1, &replay_data(&frames, frames.len()))
@@ -92,21 +109,7 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
             fs::metadata(path).unwrap().len()
         );
         assert_eq!(json_u64(&manifest, "checkpoint_chunks"), 2);
-        let mut tables: Vec<_> = fs::read_dir(&out)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "parquet")
-            })
-            .map(|path| {
-                (
-                    path.file_name().unwrap().to_owned(),
-                    fs::read(&path).unwrap(),
-                )
-            })
-            .collect();
-        tables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let tables = parquet_tables(&out);
         assert_eq!(tables.len(), 13);
         outputs.push(tables);
     }
@@ -114,6 +117,71 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
         outputs[0], outputs[1],
         "input padding cannot change any table"
     );
+}
+
+/// The input can be larger than a process address space. Linux supports
+/// sparse files here, so the two holes consume only a few metadata blocks.
+#[cfg(all(feature = "export", target_os = "linux"))]
+#[test]
+fn export_keeps_a_64_bit_source_length_even_on_32_bit_hosts() {
+    let dir = scratch("cli-input", "export-u64");
+    let path = dir.join("replay.vrf");
+    let out = dir.join("out");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(&replay_preamble()).unwrap();
+    for _ in 0..2 {
+        file.write_all(&99u32.to_le_bytes()).unwrap();
+        file.write_all(&i32::MAX.to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Current(i64::from(i32::MAX))).unwrap();
+    }
+    file.write_all(&main_chunk()).unwrap();
+    let len = file.stream_position().unwrap();
+    drop(file);
+    assert!(len > u64::from(u32::MAX));
+    let run = vrfkit(&[
+        "export",
+        path_arg(&path),
+        "--out",
+        path_arg(&out),
+        "--checkpoints",
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+    assert_eq!(json_u64(&manifest, "source_size_bytes"), len);
+    assert_eq!(json_u64(&manifest, "unknown_chunks"), 2);
+    assert_eq!(json_u64(&manifest, "chunks_processed"), 1);
+}
+
+/// Force pthread_create to fail in the child without changing this test
+/// process's limits. The requested stack exceeds Linux user address space.
+#[cfg(all(feature = "export", target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn export_reports_thread_start_failure_and_removes_staging() {
+    let dir = scratch("cli-input", "worker-launch");
+    let path = dir.join("replay.vrf");
+    let out = dir.join("out");
+    fs::write(&path, compact_replay()).unwrap();
+    let trial = |options: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+            .env("RUST_MIN_STACK", (1u64 << 62).to_string())
+            .args([
+                "export",
+                path_arg(&path),
+                "--out",
+                path_arg(&out),
+                "--checkpoints",
+            ])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let failed = trial(&[]);
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{message}");
+    assert!(message.contains("fields.parquet"), "{message}");
+    assert!(!message.contains("panicked"), "{message}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(trial(&["--low-resource"]).status.success());
 }
 
 #[cfg(feature = "export")]
@@ -491,22 +559,6 @@ fn export_accepts_the_file_and_options_in_any_order() {
     fs::copy(&path, &dashed).unwrap();
     let file = path_arg(&path).to_owned();
 
-    let tables = |out: &std::path::Path| {
-        let mut tables: Vec<_> = fs::read_dir(out)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
-            .map(|path| {
-                (
-                    path.file_name().unwrap().to_owned(),
-                    fs::read(&path).unwrap(),
-                )
-            })
-            .collect();
-        tables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        tables
-    };
-
     let reference = dir.join("reference");
     let run = vrfkit(&[
         "export",
@@ -516,7 +568,7 @@ fn export_accepts_the_file_and_options_in_any_order() {
         "--checkpoints",
     ]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    let expected = tables(&reference);
+    let expected = parquet_tables(&reference);
     assert_eq!(expected.len(), 13);
 
     let spelled = |name: &str| dir.join(name);
@@ -577,7 +629,7 @@ fn export_accepts_the_file_and_options_in_any_order() {
             run.stdout,
             run.stderr
         );
-        assert_eq!(tables(out), expected, "{args:?}");
+        assert_eq!(parquet_tables(out), expected, "{args:?}");
     }
 
     // A name that starts with `-` is a file only behind `--`; before it, an

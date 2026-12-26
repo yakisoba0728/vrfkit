@@ -13,9 +13,9 @@
 //! gets no raw row for the rest, and framing failures drop bits too. Read the
 //! stream-failure and framing counters.
 //!
-//! Validation performs the same walks and counts the same rows. Where no
-//! other pass consumes a field, it checks the original bits in place and
-//! omits the row and its display text.
+//! Diagnostics count the same rows, checking plain fields in place.
+//! Validation needs only network framing, including block resolution and
+//! the disposition of any post-RepLayout tail.
 
 mod blobs;
 mod failure_stats;
@@ -24,6 +24,7 @@ mod intern;
 mod measured_routes;
 mod paths;
 mod rpc;
+pub(crate) use rpc::{declares_life_change, may_follow_rpc_params};
 mod stream;
 
 pub use failure_stats::{FailureAggregate, MAX_FAILURE_CELLS};
@@ -99,8 +100,6 @@ pub struct ChannelState {
     stream_failures: Vec<String>,
     /// Opt-in for `diag`; `None` elsewhere, so export pays no sampling cost.
     failures: Option<FailureAggregate>,
-    /// Only checkpoint diagnostics report the number of discarded moves.
-    pub(crate) discarded_movement_rows: Option<u64>,
     /// PlayerState actor NetGUID -> [`PlayerIdentity`], filled by `on_field`.
     players: FxHashMap<u32, PlayerIdentity>,
 }
@@ -137,8 +136,8 @@ impl ChannelState {
     /// Captured player identities, for the manifest `players` array.
     #[cfg(feature = "export")]
     #[must_use]
-    pub fn players(&self) -> &FxHashMap<u32, PlayerIdentity> {
-        &self.players
+    pub fn into_players(self) -> FxHashMap<u32, PlayerIdentity> {
+        self.players
     }
 }
 
@@ -164,7 +163,7 @@ pub struct ExportStats {
     /// byte. They preserve their parent raw row and emit no child rows.
     pub tracked_rewards_opaque_empty_variants: u64,
     /// Empty ActiveBlinds deltas whose trailing zero IntPacked was spared
-    /// (`active_blind_array_bits`); the parent row keeps the byte, and no other
+    /// (`strip_empty_trailer`); the parent row keeps the byte, and no other
     /// number moves if a build makes such trailers common.
     pub active_blinds_empty_trailers: u64,
     /// Empty VisibleCharacterOverrides deltas whose one trailing zero byte was
@@ -306,9 +305,10 @@ pub struct ExportStats {
     /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
-    /// Measured leaf handles refused by a name, checksum, width or overlay
-    /// guard. Count each failed rule selection, including on a strict route
-    /// that also counts the entire refused walk as a decode error.
+    /// Member and container declarations refused by a name, checksum,
+    /// width or overlay guard. Count a failed life-change signature once,
+    /// otherwise each failed rule selection. Strict routes also count
+    /// the rejected walk as one decode error when its framing was clean.
     pub array_leaf_refusals: u64,
 
     /// Typed world-location children emitted from the guarded map-click array.
@@ -423,7 +423,7 @@ impl ExportStats {
         rows
     }
 
-    /// Count a plain field during validation or diagnostics. There is no
+    /// Count a plain field during diagnostics. There is no
     /// additive pass, identity lookup or output row that needs its value.
     fn check_plain_field(
         &mut self,
@@ -444,60 +444,56 @@ impl ExportStats {
         self.fields_emitted += 1;
     }
 
-    /// Record a movement-RPC decode outcome: soft per-update errors and hard
-    /// `Err`s both count, and the first is kept verbatim for the summary.
+    /// Count successful reads and soft errors up to a hard failure, then
+    /// the hard failure itself. The summary keeps the first loss.
     pub fn record_movement_decode(
         &mut self,
-        result: Result<&vrf_movement::RpcDecodeResult, &vrf_movement::MovementError>,
+        r: &vrf_movement::RpcDecodeResult,
+        failure: Option<&vrf_movement::MovementError>,
     ) {
-        match result {
-            Ok(r) => {
-                // No `..`: a counter added to the decoder's result must be
-                // read here, or it would reach nothing.
-                let vrf_movement::RpcDecodeResult {
-                    total_moves: _,
-                    update_count: _,
-                    error_count,
-                    skipped_properties,
-                    skipped_property_bits,
-                    fast_forward_flags,
-                    component_streams,
-                    component_complete,
-                    component_errors,
-                    component_empty,
-                    component_envelopes,
-                    component_payload_bytes,
-                    component_unused_bits,
-                    component_input_headers,
-                    component_discrepancy_headers,
-                } = *r;
-                self.movement_skipped_properties += u64::from(skipped_properties);
-                self.movement_skipped_property_bits += skipped_property_bits;
-                self.movement_fast_forward_flags += u64::from(fast_forward_flags);
-                self.movement_component_streams += u64::from(component_streams);
-                self.movement_component_complete += u64::from(component_complete);
-                self.movement_component_errors += u64::from(component_errors);
-                self.movement_component_empty += u64::from(component_empty);
-                self.movement_component_envelopes += u64::from(component_envelopes);
-                self.movement_component_payload_bytes += component_payload_bytes;
-                self.movement_component_unused_bits += component_unused_bits;
-                self.movement_component_input_headers += u64::from(component_input_headers);
-                self.movement_component_discrepancy_headers +=
-                    u64::from(component_discrepancy_headers);
-                if error_count > 0 {
-                    self.movement_rpc_errors = self
-                        .movement_rpc_errors
-                        .saturating_add(u64::from(error_count));
-                    self.movement_first_error.get_or_insert_with(|| {
-                        format!("{error_count} movement decode error(s) in one RPC batch")
-                    });
-                }
-            }
-            Err(e) => {
-                self.movement_rpc_errors = self.movement_rpc_errors.saturating_add(1);
-                self.movement_first_error
-                    .get_or_insert_with(|| e.to_string());
-            }
+        // No `..`: a counter added to the decoder's result must be
+        // read here, or it would reach nothing.
+        let vrf_movement::RpcDecodeResult {
+            total_moves: _,
+            update_count: _,
+            error_count,
+            skipped_properties,
+            skipped_property_bits,
+            fast_forward_flags,
+            component_streams,
+            component_complete,
+            component_errors,
+            component_empty,
+            component_envelopes,
+            component_payload_bytes,
+            component_unused_bits,
+            component_input_headers,
+            component_discrepancy_headers,
+        } = *r;
+        self.movement_skipped_properties += u64::from(skipped_properties);
+        self.movement_skipped_property_bits += skipped_property_bits;
+        self.movement_fast_forward_flags += u64::from(fast_forward_flags);
+        self.movement_component_streams += u64::from(component_streams);
+        self.movement_component_complete += u64::from(component_complete);
+        self.movement_component_errors += u64::from(component_errors);
+        self.movement_component_empty += u64::from(component_empty);
+        self.movement_component_envelopes += u64::from(component_envelopes);
+        self.movement_component_payload_bytes += component_payload_bytes;
+        self.movement_component_unused_bits += component_unused_bits;
+        self.movement_component_input_headers += u64::from(component_input_headers);
+        self.movement_component_discrepancy_headers += u64::from(component_discrepancy_headers);
+        if error_count > 0 {
+            self.movement_rpc_errors = self
+                .movement_rpc_errors
+                .saturating_add(u64::from(error_count));
+            self.movement_first_error.get_or_insert_with(|| {
+                format!("{error_count} movement decode error(s) in one RPC batch")
+            });
+        }
+        if let Some(e) = failure {
+            self.movement_rpc_errors = self.movement_rpc_errors.saturating_add(1);
+            self.movement_first_error
+                .get_or_insert_with(|| e.to_string());
         }
     }
 }
@@ -536,8 +532,8 @@ mod stats_tests {
     }
 
     /// Every native counter reaches the sink even when an RPC has soft errors.
-    fn batch(error_count: u32, t: [u32; 9]) -> Result<RpcDecodeResult, MovementError> {
-        Ok(RpcDecodeResult {
+    fn batch(error_count: u32, t: [u32; 9]) -> RpcDecodeResult {
+        RpcDecodeResult {
             error_count,
             component_streams: t[0],
             component_complete: t[1],
@@ -549,15 +545,18 @@ mod stats_tests {
             component_input_headers: t[7],
             component_discrepancy_headers: t[8],
             ..Default::default()
-        })
+        }
     }
 
     #[test]
     fn native_tallies_sum_field_by_field_without_recounting_errors() {
         let mut s = ExportStats::default();
-        s.record_movement_decode(batch(0, [1, 2, 3, 4, 5, 6, 7, 8, 9]).as_ref());
-        s.record_movement_decode(batch(1, [10, 20, 30, 40, 50, 60, 70, 80, 90]).as_ref());
-        s.record_movement_decode(Err(MovementError::ErrorSentinel).as_ref());
+        s.record_movement_decode(&batch(0, [1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        s.record_movement_decode(&batch(1, [10, 20, 30, 40, 50, 60, 70, 80, 90]), None);
+        s.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::ErrorSentinel),
+        );
         let tallies = [
             s.movement_component_streams,
             s.movement_component_complete,
@@ -582,11 +581,14 @@ mod stats_tests {
     #[test]
     fn movement_errors_count_every_occurrence_and_keep_the_first() {
         let mut s = ExportStats::default();
-        s.record_movement_decode(batch(0, [0; 9]).as_ref());
+        s.record_movement_decode(&batch(0, [0; 9]), None);
         assert_eq!(s.movement_rpc_errors, 0);
         assert!(s.movement_first_error.is_none());
-        s.record_movement_decode(batch(3, [0; 9]).as_ref());
-        s.record_movement_decode(Err(MovementError::InvalidMagic(0x00)).as_ref());
+        s.record_movement_decode(&batch(3, [0; 9]), None);
+        s.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::InvalidMagic(0x00)),
+        );
         assert_eq!(s.movement_rpc_errors, 4);
         assert_eq!(
             s.movement_first_error.as_deref(),
@@ -594,7 +596,10 @@ mod stats_tests {
         );
 
         let mut hard = ExportStats::default();
-        hard.record_movement_decode(Err(MovementError::ErrorSentinel).as_ref());
+        hard.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::ErrorSentinel),
+        );
         assert_eq!(hard.movement_rpc_errors, 1);
         let msg = hard.movement_first_error.expect("first error recorded");
         assert!(msg.contains("sentinel"), "got: {msg}");
@@ -636,14 +641,15 @@ mod stats_tests {
     }
 }
 
-/// Readers always retain source context, including when they ask for wire
-/// values. The CLI allocates neither companion buffer.
+/// Every retained Reader row has its source context. Export and counts
+/// modes allocate neither companion buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MovementCapture {
     #[default]
     Rows,
     Provenance,
     Wire,
+    Counts,
 }
 
 /// The record buffers a sink fills for one packet, lent so their capacity
@@ -653,7 +659,10 @@ pub(crate) enum MovementCapture {
 #[derive(Debug, Default)]
 pub struct RecordBuffers {
     pub fields: Vec<FieldRecord>,
+    pub wire: Option<Box<crate::wire::Capture>>,
     pub movement: Vec<MovementRecord>,
+    /// Decoded without materializing rows in diagnostics and counts mode.
+    pub omitted_movement: u64,
     /// Companion rows are collected only for consumers that request them.
     pub movement_provenance: Vec<MovementProvenance>,
     pub movement_wire: Vec<vrf_movement::MovementWire>,
@@ -663,9 +672,41 @@ pub struct RecordBuffers {
     pub checkpoint_blocks: Vec<CheckpointBlockRecord>,
 }
 
+impl RecordBuffers {
+    pub fn movement_count(&self) -> u64 {
+        self.omitted_movement + self.movement.len() as u64
+    }
+
+    pub fn set_wire_capture(&mut self, routes: crate::wire::Routes, branch: &str) {
+        self.wire = (routes != crate::wire::Routes::NONE)
+            .then(|| Box::new(crate::wire::Capture::new(branch, routes)));
+    }
+
+    pub fn finish_wire_block(&mut self, cache: &NetGuidCache) {
+        if let Some(wire) = &mut self.wire {
+            wire.block(cache, &self.fields);
+        }
+    }
+}
+
 // One packet can deliver several independently reassembled bunches. Bound
 // the rows retained until the pass can call the drain, including their text.
 const MAX_PACKET_FIELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Only the network reader counts framed fields and RPCs. A grammar-only
+/// pass can omit their value decoders and still get those exact counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkMode {
+    Rows,
+    Counts,
+    Framing,
+}
+
+impl SinkMode {
+    fn retain_rows(self) -> bool {
+        self == Self::Rows
+    }
+}
 
 /// The export sink: turns `vrf-net` events into records for the Parquet
 /// writers. It borrows the `NetGuidCache` mutably because `vrf-net` calls
@@ -681,9 +722,7 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
-    /// Only the validation and diagnostic passes turn this off.
-    /// Both still run every decoder, including overlay error reporting.
-    pub(crate) retain_rows: bool,
+    pub(crate) mode: SinkMode,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -724,7 +763,11 @@ impl<'a> ExportSink<'a> {
         stats: &'a mut ExportStats,
     ) -> Self {
         records.fields.clear();
+        if let Some(wire) = &mut records.wire {
+            wire.clear_packet();
+        }
         records.movement.clear();
+        records.omitted_movement = 0;
         records.movement_provenance.clear();
         records.movement_wire.clear();
         records.actors.clear();
@@ -738,7 +781,7 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
-            retain_rows: true,
+            mode: SinkMode::Rows,
             schema_error: None,
             packet_field_bytes: 0,
             measured_array_routes: MeasuredArrayRoutes::NONE,
@@ -780,6 +823,9 @@ impl<'a> ExportSink<'a> {
         field_row_offset: u64,
         block_index_offset: u32,
     ) {
+        if let Some(wire) = &mut self.records.wire {
+            wire.set_checkpoint();
+        }
         self.checkpoint_block_scope = Some((checkpoint, field_row_offset, block_index_offset));
     }
 
@@ -820,7 +866,7 @@ impl<'a> ExportSink<'a> {
     /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_rows || self.schema_error.is_some() {
+        if !self.mode.retain_rows() || self.schema_error.is_some() {
             return;
         }
         let row = build(&mut self.channel_state.names);
@@ -918,6 +964,22 @@ mod test_fixtures {
     use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 
     impl ExportSink<'_> {
+        /// Start a synthetic block with a resolved actor, subobject and group.
+        pub(crate) fn test_block(&mut self, actor: u32, object: u32, path: &str) {
+            self.current_channel = actor;
+            self.current_actor_guid = actor;
+            self.current_object_guid = Some(object);
+            self.set_current_group_path(path.into());
+        }
+
+        pub(in crate::sink) fn set_retain_rows(&mut self, retain: bool) {
+            self.mode = if retain {
+                super::SinkMode::Rows
+            } else {
+                super::SinkMode::Counts
+            };
+        }
+
         /// Admit the structured-array routes measured for `branch`.
         pub(in crate::sink) fn enable_measured_array_routes(&mut self, branch: &str) {
             self.set_array_routes(ArrayRoutePlan::for_branch(branch));

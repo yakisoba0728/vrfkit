@@ -8,7 +8,7 @@ Per class, the main `fields.parquet` rows are read from `raw_bits` by
 validate_type_evidence's reader:
 
 - join: an `actors.parquet` `open` row with |spawn| >= 50 and the first row of
-  the same actor, channel and `time_ms`; ratio = |packed| / |spawn| on scaled
+  the same actor, class, channel and `time_ms` (and packet when available); ratio = |packed| / |spawn| on scaled
   rows. The level is the scale (1, 10, 100) nearest the median ratio; it is
   clean when every join reads within rounding (0.5 / scale + 0.06) of the spawn.
 - speed: consecutive rows of one actor, 0 < dt <= 0.2 s, |velocity| >= 200:
@@ -43,8 +43,9 @@ from atomic_io import console, load_manifest
 from check_paprika_movement import CLASSES as PAPRIKA_CLASSES
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
-from validate_type_evidence import decode_exact
-from wire_bits import iter_selected, read_parquet, text_mask
+from validate_type_evidence import decode_exact, movement_layouts
+from wire_bits import (VALUE_COLUMNS, finite_measurements, iter_selected, iter_text_matches,
+                       require_selected_keys, require_u32_keys, text_mask)
 
 FIELD = "ReplicatedMovement"
 SRC = Path(__file__).resolve().parents[1] / "crates" / "vrf-decode" / "src"
@@ -53,10 +54,10 @@ WIDTHS = {"ByteComponents": "RepMovementByte", "ShortComponents": "RepMovementSh
 MIN_SPAWN, MIN_SPEED, MAX_DT = 50.0, 200.0, 0.2
 #: The spawn itself is sent to a tenth of a unit, plus f32 slack.
 SPAWN_SLACK = 0.06
-ACTOR_COLUMNS = ["time_ms", "channel_index", "actor_net_guid", "class_path", "event",
-                 "spawn_x", "spawn_y", "spawn_z"]
-FIELD_COLUMNS = ["time_ms", "channel_index", "actor_net_guid", "group_path",
-                 "compatible_checksum", "bit_count", "raw_bits", "value_str"]
+KEYS = ("time_ms", "channel_index", "actor_net_guid")
+SPAWN = ("spawn_x", "spawn_y", "spawn_z")
+FIELD_COLUMNS = [*KEYS, "group_path", "compatible_checksum", "bit_count", "raw_bits", "value_str",
+                 "field_name", "packet_id", "handle"]
 
 
 def declared_types(src: Path = SRC) -> dict[str, tuple[str, str] | str]:
@@ -96,12 +97,7 @@ class ClassStats:
 def decode(raw: bytes | None, bits: int):
     """(location, velocity, width) or None; width is "either" when both
     rotator widths consume the payload exactly."""
-    results = {}
-    for name in WIDTHS.values():
-        try:
-            results[name] = decode_exact(raw, bits, name)
-        except ValueError:
-            pass
+    results = movement_layouts(raw, bits)
     if not results:
         return None
     width = "either" if len(results) == 2 else next(iter(results))
@@ -109,22 +105,46 @@ def decode(raw: bytes | None, bits: int):
     return value["location"], value["linear_velocity"], width
 
 
+def _spawns(export):
+    spawns = {}
+    actors = iter_text_matches(export / "actors.parquet", [*KEYS, "class_path", *SPAWN],
+                               event="open", optional=("packet_id",))
+    for ordinal, row in actors:
+        xyz = tuple(row[k] for k in SPAWN)
+        if not finite_measurements(xyz) or math.hypot(*xyz) < MIN_SPAWN:
+            continue
+        require_u32_keys(ordinal, row, "actors", *KEYS)
+        if "packet_id" in row:
+            require_u32_keys(ordinal, row, "actors", "packet_id")
+        key = tuple(row[k] for k in KEYS)
+        if key in spawns:
+            raise ValueError("duplicate spawn witness")
+        spawns[key] = row["class_path"], row.get("packet_id"), xyz
+    return spawns
+
+
+def _movement(batch):
+    selected = text_mask(batch, "field_name", pc.equal, FIELD)
+    require_selected_keys(batch, selected, (*KEYS, "compatible_checksum"), ("packet_id", "handle"))
+    return selected
+
+
 def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str]) -> int:
     build = load_manifest(export).get("replay_build", "?")
     if not isinstance(build, str):
         raise ValueError("invalid replay_build")
-    actors = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)
-    actors = actors.filter(pc.and_(pc.equal(actors["event"], "open"),
-                                   pc.is_valid(actors["spawn_x"])))
-    spawns = {(c, g, t): (cls, (x, y, z)) for t, c, g, cls, x, y, z in zip(
-        *(actors[n].to_pylist() for n in ACTOR_COLUMNS if n != "event"))
-        if all(v is not None and math.isfinite(v) for v in (x, y, z))
-        and math.hypot(x, y, z) >= MIN_SPAWN}
-    rows = 0
-    last = {}
-    for _ordinal, (t, c, g, group, checksum, bits, raw, text, _field) in iter_selected(
-            export / "fields.parquet", [*FIELD_COLUMNS, "field_name"],
-            lambda batch: text_mask(batch, "field_name", pc.equal, FIELD), as_tuple=True):
+    spawns = _spawns(export)
+    rows, last = 0, {}
+    movement = iter_selected(export / "fields.parquet", FIELD_COLUMNS, _movement, as_tuple=True,
+                             require_columns=True, text_columns=("group_path", "field_name", "value_str"),
+                             presence=("rival", (*VALUE_COLUMNS[:-1], "object_net_guid")))
+    for _, (t, c, g, group, checksum, bits, raw, text, _field, packet, _handle, rival) in movement:
+        if not group or rival or text == "":
+            raise ValueError("invalid movement group or typed projection")
+        # A damaged first payload still consumes the slot for that spawn.
+        cls, opened, spawn = spawns.pop((t, c, g), (None, None, None))
+        if spawn is not None and (cls != group or opened is not None and opened != packet):
+            raise ValueError("movement does not match the spawn class and packet")
         rows += 1
         s = stats.get(group)
         if s is None:
@@ -143,10 +163,12 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
             else:
                 s.stationary += 1
         if decoded is None:
+            last.pop((c, g), None)
+            if spawn is not None:
+                unjoined[cls] += 1
             continue
         location, velocity, _width = decoded
         packed = location.get("packed") if location.get("scaled") else None
-        _cls, spawn = spawns.pop((c, g, t), (None, None))
         if spawn is not None:
             if packed is None:
                 s.unscaled += 1
@@ -157,14 +179,14 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
                     s.worst[level] = max(s.worst[level], error)
                 s.join_builds.add(build)
         previous = last.get((c, g))
-        if previous and packed is not None and previous[1] is not None:
+        if previous and previous[3] == group and packed is not None and previous[1] is not None:
             dt, speed = (t - previous[0]) / 1000, math.hypot(*previous[2])
             if 0 < dt <= MAX_DT and speed >= MIN_SPEED:
                 step = math.dist(packed, previous[1])
                 s.steps.append(step / dt)
                 s.speeds.append(speed)
-        last[(c, g)] = (t, packed, velocity)
-    unjoined.update(cls for cls, _spawn in spawns.values())
+        last[(c, g)] = (t, packed, velocity, group)
+    unjoined.update(cls for cls, _, _ in spawns.values())
     return rows
 
 
@@ -255,10 +277,10 @@ def main(argv: list[str] | None = None) -> int:
         ratio = "/".join(fmt(r, ".4f") for r in m["ratio"]) if m["ratio"] else "?"
         rot = "/".join(str(s.rotator[k]) for k in (*WIDTHS.values(), "either", "neither"))
         sums = ",".join(f"{c}" for c, _n in s.checksums.most_common())
-        print(f"{group.rsplit('.', 1)[-1]} | {s.rows} | {s.typed} | {len(s.joins)} "
-              f"({len(s.join_builds)}) | {unjoined[group]} | {s.unscaled} | {ratio} | "
-              f"{fmt(m['worst'], '.4f')} | {fmt(m['speed'], '.2f')} ({len(s.steps)}) | {rot} | "
-              f"{sums} | {text} | {group}")
+        console(f"{group.rsplit('.', 1)[-1]} | {s.rows} | {s.typed} | {len(s.joins)} "
+                f"({len(s.join_builds)}) | {unjoined[group]} | {s.unscaled} | {ratio} | "
+                f"{fmt(m['worst'], '.4f')} | {fmt(m['speed'], '.2f')} ({len(s.steps)}) | {rot} | "
+                f"{sums} | {text} | {group}")
     typed = {group for group, d in declared.items() if isinstance(d, tuple)}
     missing = typed - stats.keys()
     no_join = {group for group in typed & stats.keys() if not stats[group].joins}

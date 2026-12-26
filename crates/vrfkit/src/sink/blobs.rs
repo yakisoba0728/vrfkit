@@ -115,7 +115,7 @@ pub(super) fn classify_field_route(
         return FieldRoute::PLAIN;
     };
     let canonical = vrf_decode::canonical_group(group);
-    let player = if canonical == super::stream::BOMB_PLAYER_STATE {
+    let player = if canonical == crate::groups::BOMB_PLAYER_STATE {
         match parent {
             "Subject" => PlayerField::Subject,
             "SpawnedCharacter" => PlayerField::SpawnedCharacter,

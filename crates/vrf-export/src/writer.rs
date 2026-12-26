@@ -114,6 +114,7 @@ pub struct TableWriter<T: Table, W: Write + Send> {
     /// Rows per Arrow batch: [`MAX_BUFFERED_ROWS`], or the row-group size if
     /// smaller, so tiny row groups stay possible.
     batch_rows: usize,
+    row_group_size: usize,
     /// [`Table::retained_bytes`] over every row not yet in a closed row group,
     /// in `buffer` or in `writer`; zeroed only when that group closes. Used
     /// only with a byte budget ([`Table::MAX_BUFFERED_BYTES`]).
@@ -149,6 +150,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
             writer,
             buffer: Vec::with_capacity(T::initial_capacity(batch_rows)),
             batch_rows,
+            row_group_size,
             pending_bytes: 0,
             _table: PhantomData,
         })
@@ -184,14 +186,21 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Drain a recyclable row buffer in stream order. An aligned full batch
     /// can be converted in place, without copying rows into another buffer.
-    /// Pending rows, a batch-size mismatch or a possible byte-budget cut
-    /// take the same path as individual pushes.
+    /// Smaller packets that fit the current batch can move together. A
+    /// possible row-group or byte-budget cut falls back to individual pushes.
     pub fn push_buffer(&mut self, rows: &mut Vec<T::Row>) -> Result<(), ExportError> {
-        if !self.buffer.is_empty() || rows.len() != self.batch_rows {
+        if self.buffer.len() >= self.batch_rows || rows.len() > self.batch_rows - self.buffer.len()
+        {
             return self.push_batch(rows.drain(..));
         }
         if T::MAX_BUFFERED_BYTES != 0 {
-            // Swap only if the whole batch fits strictly below the budget.
+            // A group boundary inside the batch resets the byte charge
+            // before the next row. Let the ordinary path track that cut.
+            if self.row_group_size - self.writer.in_progress_rows() < self.buffer.len() + rows.len()
+            {
+                return self.push_batch(rows.drain(..));
+            }
+            // Move together only if the packet fits strictly below the budget.
             // At equality, trailing empty rows belong to the next group.
             let mut total = self.pending_bytes;
             for row in rows.iter() {
@@ -201,6 +210,10 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
                 }
             }
             self.pending_bytes = total;
+        }
+        if rows.len() < self.batch_rows {
+            self.buffer.append(rows);
+            return self.flush_if_full_or_oversized();
         }
         std::mem::swap(rows, &mut self.buffer);
         let result = self.flush_buffer();
@@ -238,11 +251,16 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     /// budget. "Open" includes rows the `ArrowWriter` already holds: straight
     /// after a batch flush the buffer is empty but the row group is not.
     fn flush_for_byte_budget(&mut self, incoming: usize) -> Result<(), ExportError> {
-        if T::MAX_BUFFERED_BYTES != 0
-            && (!self.buffer.is_empty() || self.writer.in_progress_rows() != 0)
-            && self.pending_bytes.saturating_add(incoming) > T::MAX_BUFFERED_BYTES
-        {
+        if T::MAX_BUFFERED_BYTES == 0 {
+            return Ok(());
+        }
+        // Arrow splits a batch at a custom row limit. Leave the batch
+        // intact, but charge only the suffix to the new group.
+        let rows = self.writer.in_progress_rows() + self.buffer.len();
+        if rows != 0 && self.pending_bytes.saturating_add(incoming) > T::MAX_BUFFERED_BYTES {
             self.close_row_group()?;
+        } else if rows == self.row_group_size {
+            self.pending_bytes = 0;
         }
         Ok(())
     }
@@ -294,9 +312,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         // freed before the encoder runs.
         self.buffer.clear();
         self.writer.write(&batch)?;
-        // A group closed at its row limit is on the sink; 131,072 is 16 whole
-        // batches, so every such close lands here. A custom size that splits a
-        // batch over-counts the flushed head, which can only close a group early.
+        // The batch ended exactly at a row-group boundary.
         if self.writer.in_progress_rows() == 0 {
             self.pending_bytes = 0;
         }
@@ -516,7 +532,7 @@ mod tests {
             // rows, even inside an aligned batch. Then mix packets crossing
             // multiple cuts with a six-byte row over the small budget.
             let mut next = 0_u8;
-            let packets = [4, 1, 4, 0, 11, 3].into_iter().map(|count| {
+            let packets = [4, 1, 2, 1, 3, 0, 1, 4, 11, 3].into_iter().map(|count| {
                 let rows = (next..next + count)
                     .map(|i| vec![i; usize::from(i % 6 + 1)])
                     .collect();
@@ -543,7 +559,7 @@ mod tests {
             writer.finish().unwrap();
             file
         }
-        for group in [4, 7, 12] {
+        for group in [4, 5, 7, 12] {
             assert_eq!(encode::<0>(true, group), encode::<0>(false, group));
             assert_eq!(encode::<5>(true, group), encode::<5>(false, group));
         }
@@ -629,6 +645,43 @@ mod tests {
             row_group_rows("row-limit", GROUP, (0..2 * GROUP).map(|_| vec![7; ROW])),
             vec![GROUP as i64, GROUP as i64]
         );
+    }
+
+    #[test]
+    fn a_row_limit_inside_a_batch_releases_only_the_closed_groups_bytes() {
+        // The second group starts one row into the next batch. Both
+        // groups fit separately, their combined payload exceeds the cap.
+        const GROUP: usize = MAX_BUFFERED_ROWS + 1;
+        const ROW: usize = 600;
+        const _: () = assert!(GROUP * ROW < BUDGET && 2 * GROUP * ROW > BUDGET);
+        assert_eq!(
+            row_group_rows("unaligned", GROUP, (0..2 * GROUP).map(|_| vec![7; ROW])),
+            vec![GROUP as i64, GROUP as i64]
+        );
+    }
+
+    #[test]
+    fn packets_charge_only_the_suffix_after_a_row_limit() {
+        for prefix in 0..=4 {
+            let mut writer =
+                TableWriter::<Payload<10>, _>::with_row_group_size(Vec::new(), 5).unwrap();
+            writer.batch_rows = 4;
+            writer.push_buffer(&mut vec![vec![1]; 4]).unwrap();
+            writer.push_buffer(&mut vec![vec![1]; prefix]).unwrap();
+            writer.push_buffer(&mut vec![vec![1]; 4 - prefix]).unwrap();
+            // Five bytes went to the first group. The three remaining bytes
+            // allow the next five-byte row, but not the three-byte one too.
+            assert_eq!(writer.pending_bytes, 3);
+            writer.push_batch([vec![2; 5], vec![3; 3]]).unwrap();
+            writer.close_row_group().unwrap();
+            let counts: Vec<_> = writer
+                .writer
+                .flushed_row_groups()
+                .iter()
+                .map(|g| g.num_rows())
+                .collect();
+            assert_eq!(counts, [5, 4, 1]);
+        }
     }
 
     #[test]

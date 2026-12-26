@@ -55,9 +55,21 @@ RepLayout headers check for an eight-bit terminator, a 16-bit header or a
 
 Code: `BitReader::copy_bits_to` in `crates/vrf-bitio/src/lib.rs`.
 
-A byte-aligned `copy_from_slice` fast path measured neutral (1.224 s / 1.211 s
-against 1.225 s / 1.211 s, two interleaved best-of-7 runs): payloads sit behind
-variable-bit headers, so alignment is the exception, and one loop is kept.
+A byte-aligned `copy_from_slice` alone measured neutral in the original
+interleaved best-of-seven runs. The current implementation separates
+aligned copies to make the unaligned case simpler. With a positive bit
+offset each complete 64-bit result spans exactly nine source bytes.
+Two overlapping eight-byte little-endian loads cover the entire window.
+The shifts place their seven shared bytes at identical output positions,
+so OR combines them without a carry dependency between iterations. A
+bounded `read_bits` load handles the partial word and clears padding.
+
+An isolated test on Linux x86_64 with Rust 1.86 replayed the offsets,
+lengths and available source sizes of 1,159,198 copies against synthetic
+bytes. Of these, 256,579 started on a byte boundary. Across 11 alternating
+pairs of 24 repetitions, the median instruction reduction against the
+carry loop was 62.13%. Median CPU time fell from 1.69 s to 0.81 s. Both
+versions used 37.5 MiB median peak RSS. These timings cover only copying.
 
 ### copy_bits_to: the tail write stays a memcpy
 
@@ -75,6 +87,32 @@ bounded the gain at export -3.0% / validate -1.8%. A real shrink boxes the
 payload (8 bytes, worth less) and costs either `alloc` in `vrf-bitio`'s
 `no_std` build or the diagnostic fields that decide which blocks are recorded
 as malformed.
+
+## Mermaid decompression (vrf-container)
+
+One replay from each of 29 builds contained 324,758,354 short commands
+across 56,852 segments. Only 43,536 of those commands copied a match
+longer than its distance. The decoder borrows bounded command, literal
+and length streams once per segment. It caps the output prefix at the
+end of each command before writing. A disjoint match then splits that
+prefix at the current position. An overlapping match samples up to
+eight bytes at a time so that the next step sees the previous writes.
+Tests cover both literal modes, including distances below eight and
+reuse of a distance across a segment boundary.
+
+The isolated benchmark extracted ReplayData and checkpoint chunks in
+source order with Rust 1.86, fat LTO and one codegen unit. It alternated
+the two binaries on one CPU after warmup, timing six passes per process
+on the reference replay. Across eleven pairs, median paired changes
+were -25.29% for user instructions, -14.39% for CPU time and 0.00% for
+peak RSS. The instruction count and CPU time fell in all eleven pairs.
+
+One additional pair per build reproduced the same plaintext, chunk sizes
+and counts of unread bytes. Instructions fell on every build, by 25.13%
+at the median. CPU time fell on 22 builds, tied on one and rose on six.
+Clearing output storage one quantum at a time in a separate experiment
+increased median CPU time by 5.79% on the reference and 7.55% across the
+29 builds. The container still prepares zeroed storage for a whole chunk.
 
 ## Frame walking (vrf-frame)
 
@@ -126,13 +164,46 @@ handing out `&str` makes the common no-alias case allocation-free; returning a
 suffix borrows a slice of the original key. Joined aliases up to 256 bytes
 use a stack buffer for the callback, with a sized `String` for longer keys.
 
+Charging the schema budget uses the same pairs of borrowed substrings
+as lookup. It sums their lengths without building a temporary key. The
+`/_Core/` search checks the whole segment at candidate `C` positions and
+switches to ordinary substring search if there are more than twelve.
+The common case has very few candidates. A path containing many `C`
+characters therefore cannot cause unbounded per-character callbacks.
+
+A registration-only workload replayed the declaration order and slot
+counts of 242,774 groups in 520 independent checkpoint caches across 29
+builds, six repetitions per run. Over 11 alternating pairs on Linux x86_64
+with Rust 1.86, registration used 8.35% fewer instructions and 6.75% less
+CPU time. Median peak RSS stayed within 0.02 MiB of 32.46 MiB. All slot
+counts, string charges and generation counts matched. Nine paired CLI
+runs used 0.21-0.91% fewer instructions across validation and exports.
+Their CPU timings did not establish a whole-replay speedup.
+
 ### Registering a new export group
 
 Code: `NetGuidCache::index_group` in `crates/vrf-schema/src/cache.rs`.
 
 A new group registers only itself. Moving an existing group to another
-index updates the index in place. Changing the path spelling or replacing a
-group rebuilds the lookups, subject to a per-cache limit.
+index updates the index in place. When a path changes or an index is reused,
+the cache removes that group's claims and registers its new keys. A shared
+spelling goes to its exact path, then the last surviving alias in storage
+order. A shared leaf resolves only when one claimant remains. The cache
+keeps sets of claimants for contested keys only. The existing per-cache
+limit and errors still apply.
+
+Five alternating pairs on Linux x86_64 with Rust 1.86 measured ten fresh
+4,096-group caches per run, with 256 charged changes in each. Against full
+rebuilds, the median instruction reductions were 99.12% for replacement,
+99.11% for spelling changes and 99.10% when adding and removing a shared
+alias. CPU time fell from 3.22-3.24 s to 0.03 s. Median peak RSS remained
+within 0.1 MiB of 5 MiB for the incremental runs. A separate setup-only
+workload (2,000 caches of 600 groups) took 3.66% fewer instructions and
+5.05% less CPU time. These workloads exercise schema registration in
+isolation. They do not establish a whole-replay speedup.
+
+Earlier measurements compared a full rebuild on every insertion with
+direct registration of a new group.
 Rebuilding every group on every add cost a checkpoint of n groups n(n+1)/2
 registrations: 3.6-4.5 million per export where 14-17 thousand are needed.
 `export --checkpoints` on three 84-89 MB 13.05/13.06 replays, 7 alternating
@@ -270,11 +341,11 @@ wrote no files. Five interleaved runs on 02d4d478 against the binary before the
 memo and the name pool gave a median 1.395 s -> 1.062 s, and peak working set
 64.5 MB -> 65.0 MB (the two together held under a megabyte).
 
-Today validation walks the same payloads and counts the rows without retaining
-the field and movement records. Plain fields use their bounded bit reader and
-the same exact-consumption and geometry checks as an export. Display text that
-would be discarded is skipped. Use an actual export to measure record
-construction.
+Today `diag` runs the value decoders and counts rows without retaining
+field or movement records. `validate` stops at network framing. It still
+resolves groups, classifies post-RepLayout tails and reports network
+diagnostics. An export measures the additional cost of building rows and
+writing the tables.
 
 ### RecordBuffers are lent, not owned
 
@@ -295,13 +366,18 @@ thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 `--checkpoints` -499 ms, `validate` -149 ms, at +7 to +16 MiB peak working set
 (one chunk held ahead, plus the concurrent checkpoint pass).
 
-The current worker splits packets at the 8,192-row Arrow batch boundary
-and queues at most one full buffer per table. Its consumer builds a batch
-directly from a matching buffer and offers it back for reuse. For tables
-with a byte budget the full batch must fit strictly below the remaining
-budget. At equality, trailing rows with empty values belong to the next
-group. A possible cut, a short batch or pending rows use the ordinary
-push path so threaded and serial writes share the same row-group cuts.
+The producer moves a packet into its queued batch in one operation when
+it fits below both the 8,192-row limit and any byte budget. It splits
+packets that reach either limit and queues at most one full buffer per
+table. The consumer builds a batch directly from a matching buffer and
+offers it back for reuse. The inline writer can also move a short packet
+into a partially filled batch at once.
+
+Both writers check individual rows when a packet could reach a byte
+budget. The table writer also checks each row when a row-group boundary
+could reset the charge inside the packet. At equality, trailing rows with
+empty values belong to the next group. This preserves the cuts for custom
+row-group sizes too.
 The snapshot pass adds the identity as it appends each field, avoiding
 a second packet-sized vector.
 
@@ -316,6 +392,30 @@ beyond its offset range. The checkpoint actor writer splits this example
 into 256 groups of 32 rows when the paths are empty. Events also count the
 raw payload and all four strings. The budget applies across Arrow batches
 until the group closes.
+
+### Collecting nullable values
+
+`crates/vrf-export/src/schema.rs` builds each optional primitive column by collecting
+the native values and marking valid rows in a zeroed Arrow bitmap in the same
+pass. A null slot keeps its physical default. For booleans the builder instead
+marks only the true value bits while packing validity. A false value stays
+distinct from a null. All-valid columns omit the validity buffer.
+
+Comparisons with the preceding packed builder on Linux x86_64 with Rust 1.86
+used the same 131,072 reference fields in 8,192-row batches.
+The table gives median changes within 13 alternating pairs on one pinned CPU.
+
+| Scope | Iterations per process | User instructions | CPU time | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Construct Arrow batches | 115 | -15.11% | -2.97% | +0.13% |
+| Write complete fields tables to a sink | 40 | -1.56% | -1.05% | +0.08% |
+
+All instruction pairs improved. CPU time was noisier on the shared host.
+In 11 pairs on the reference replay with five CPUs available, checkpoint
+export used 0.56% fewer instructions with a flat CPU median. Across one
+replay per build, all 377 Parquet files matched byte for byte and 29 manifests
+matched after removing elapsed time. The row groups, statistics, dictionaries
+and compression settings stayed the same.
 
 ### Sparse nullable columns vs Arrow Union
 
@@ -644,10 +744,11 @@ In the baseline checkpoint export, 44% of 7,893 stacks included the
 table writer's batch flush and 34% included the Parquet Arrow writer.
 The latter appeared in 36% of the 6,644 candidate checkpoint stacks.
 
-- Validation checks ordinary field windows with the same exact-consumption
-  and finite-value rules as a full decode. It skips staging raw bytes,
-  rendering discarded geometry and retaining completed field and movement
-  rows. The record callbacks and Parquet writers still receive full rows.
+- The validator in this measurement checked ordinary field windows with
+  the same exact-consumption and finite-value rules as a full decode.
+  It skipped staging raw bytes, rendering discarded geometry and retaining
+  completed field and movement rows. This remains the diagnostic path.
+  The record callbacks and Parquet writers receive full rows.
 - A packed field header, a short quantized vector or a known movement
   envelope can be read together when all required bits are present.
   Longer or incomplete forms keep the original cursor and error rules.

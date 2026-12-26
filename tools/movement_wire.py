@@ -74,7 +74,8 @@ def consume(stream, export, manifest, visit):
     if _take(stream, 8) != b"VRFMOV02":
         raise WireError("movement_pipe_version")
     length, = struct.unpack("<H", _take(stream, 2))
-    if not length or _take(stream, length) != manifest["replay_build"].encode("utf-8"):
+    build = manifest.get("replay_build") if isinstance(manifest, dict) else None
+    if not length or not isinstance(build, str) or _take(stream, length) != build.encode("utf-8"):
         raise WireError("movement_pipe_build")
     count = 0
     with pq.ParquetFile(export / "movement.parquet", pre_buffer=False) as source:
@@ -86,10 +87,14 @@ def consume(stream, export, manifest, visit):
             count += len(batch)
     if _take(stream, 8) != b"VRFEND02":
         raise WireError("movement_pipe_footer")
-    quality = manifest["quality"]
-    expected = [quality["movement_rows"], quality["content_blocks_lost"], *(quality["sink"][k] for k in COUNTERS)]
+    try:
+        quality = manifest["quality"]
+        expected = [quality["movement_rows"], quality["content_blocks_lost"], *(quality["sink"][k] for k in COUNTERS)]
+    except (KeyError, TypeError) as exc:
+        raise WireError("movement_pipe_totals") from exc
     observed = list(_FOOTER.unpack(_take(stream, _FOOTER.size)))
-    if expected != observed or observed[0] != count or stream.read(1):
+    if (any(type(v) is not int for v in expected) or expected != observed
+            or observed[0] != count or stream.read(1)):
         raise WireError("movement_pipe_totals")
     return count
 

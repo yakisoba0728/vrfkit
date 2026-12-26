@@ -39,17 +39,17 @@ import os
 import struct
 import sys
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import (InvalidOutputError, atomic_write_text, console, display_text, is_file, output_entry, path_exists,
-                       path_lexists, refuse_input_path, strict_json_loads, walk_directories)
-from export_scan import generated_ancestor, leftover_note, skipped_report
+from atomic_io import (EXPORT_FILENAMES, InvalidOutputError, atomic_write_text, console, display_text, is_file,
+                       output_entry, path_exists, path_lexists, refuse_input_path, require_regular_output,
+                       strict_json_loads, walk_directories)
+from export_scan import generated_ancestor, is_u32, leftover_note, skipped_report
 
 
 def _signed(value: int, width: int) -> int:
@@ -80,7 +80,7 @@ class Bits(wire_bits.Bits):
             raise ValueError("expected a non-negative integer bit_count")
         if len(raw) != (bit_count + 7) // 8:
             raise ValueError(f"raw_bits holds {len(raw)} bytes, bit_count {bit_count} needs {(bit_count + 7) // 8}")
-        if int.from_bytes(raw, "little") >> bit_count:
+        if bit_count % 8 and raw[-1] >> (bit_count % 8):
             raise ValueError("nonzero padding above bit_count")
         super().__init__(raw, bit_count)
 
@@ -105,16 +105,6 @@ class Bits(wire_bits.Bits):
     def serialized_int(self, max_value: int) -> int:
         """``FBitReader::SerializeInt``; a maximum under 2 has no bits to read."""
         return self.serialize_int(max_value) if max_value >= 2 else 0
-
-    def fstring(self) -> str:
-        length = _signed(self.bits(32), 32)
-        if length == 0:
-            return ""
-        unit = 1 if length > 0 else 2
-        data = bytes(self.bits(8) for _ in range(abs(length) * unit))
-        if data[-unit:] != b"\0" * unit:
-            raise ValueError("FString lacks its terminator")
-        return data[:-unit].decode("utf-8" if unit == 1 else "utf-16-le")
 
 
 def fname(reader: Bits) -> str:
@@ -212,7 +202,7 @@ def _packed_vector(reader: Bits) -> dict:
     three floats, doubles when scaled. Returned unscaled (``{"packed": ints,
     "scaled": flag}`` or ``{"floats": values}``): the scale is the reader's.
     """
-    header = reader.serialized_int(1 << 7)
+    header = reader.bits(7)  # SerializeInt(128) always consumes exactly seven bits.
     width, scaled = header & 63, bool(header >> 6)
     if width:  # one read for all three components: they are the hot path
         word = reader.bits(3 * width)
@@ -229,7 +219,7 @@ def _unit_scale(vector: dict) -> tuple[float, float, float]:
     """A packed vector in whole units."""
     if "floats" in vector:
         return vector["floats"]
-    return tuple(float(p) for p in vector["packed"])
+    return tuple(map(float, vector["packed"]))
 
 
 def _vector_net_quantize100(reader: Bits) -> tuple[float, float, float]:
@@ -248,22 +238,49 @@ def _rotator(reader: Bits, width: int) -> tuple[float, float, float]:
     )
 
 
-def _rep_movement(reader: Bits, rotation_bits: int) -> dict:
+def _rep_movement(reader: Bits, rotation_bits: int, prefix=None) -> dict:
     """``FRepMovement::NetSerialize``, in wire order."""
-    sleep, physics, frame, handle = (reader.bit() for _ in range(4))
-    location = _packed_vector(reader)
-    rotation = tuple(map(_f32, _rotator(reader, rotation_bits)))
+    flags, location = prefix or (reader.bits(4), _packed_vector(reader))
+    # The largest numerator after cancelling powers of two is 45 * 65535.
+    # Both angle grids are represented exactly even at f32 precision.
+    rotation = _rotator(reader, rotation_bits)
     velocity = _unit_scale(_packed_vector(reader))
     return {
         "linear_velocity": velocity,
-        "angular_velocity": _unit_scale(_packed_vector(reader)) if physics else None,
+        "angular_velocity": _unit_scale(_packed_vector(reader)) if flags & 2 else None,
         "location": location,
         "rotation": rotation,
-        "simulated_physics_sleep": sleep,
-        "rep_physics": physics,
-        "server_frame": reader.int_packed() if frame else None,
-        "server_physics_handle": reader.int_packed() if handle else None,
+        "simulated_physics_sleep": bool(flags & 1),
+        "rep_physics": bool(flags & 2),
+        "server_frame": reader.int_packed() if flags & 4 else None,
+        "server_physics_handle": reader.int_packed() if flags & 8 else None,
     }
+
+
+def movement_layouts(raw, bit_count):
+    """Read-only exact movement interpretations, byte first. Share only common bits."""
+    try:
+        reader = Bits(b"" if raw is None else raw, bit_count)
+        prefix = reader.bits(4), _packed_vector(reader)
+        start = reader.pos
+        # Three zero presence bits consume no angles. An explicitly sent
+        # angle of zero still consumes its width and must try both readers.
+        absent = reader.bits(3) == 0
+    except ValueError:
+        return {}
+    exact = {}
+    for name, width in (("RepMovementByte", 8), ("RepMovementShort", 16)):
+        reader.pos = start
+        try:
+            value = _rep_movement(reader, width, prefix)
+        except ValueError:
+            continue
+        if not reader.remaining():
+            exact[name] = value
+            if absent:
+                exact["RepMovementShort"] = value
+                break
+    return exact
 
 
 def _stationary_movement(reader: Bits) -> dict:
@@ -293,22 +310,25 @@ def _f32(value: float) -> float:
 
 def _exported_rep_movement(text: str) -> dict:
     """The exporter's ``value_str`` JSON in the shape ``_rep_movement`` returns."""
+    def vector(values, axes=("x", "y", "z")):
+        if (not isinstance(values, dict) or values.keys() != set(axes)
+                or any(type(v) not in (int, float) for v in values.values())):
+            raise ValueError("invalid movement vector")
+        return tuple(values[axis] for axis in axes)
+
     obj = strict_json_loads(text)
-
-    def vector(v):
-        return None if v is None else (v["x"], v["y"], v["z"])
-
-    rotation = obj["rotation"]
-    return {
-        "linear_velocity": vector(obj["linear_velocity"]),
-        "angular_velocity": vector(obj["angular_velocity"]),
-        "location": vector(obj["location"]),
-        "rotation": tuple(_f32(rotation[k]) for k in ("pitch", "yaw", "roll")),
-        "simulated_physics_sleep": obj["simulated_physics_sleep"],
-        "rep_physics": obj["rep_physics"],
-        "server_frame": obj["server_frame"],
-        "server_physics_handle": obj["server_physics_handle"],
-    }
+    flags = ("simulated_physics_sleep", "rep_physics")
+    counters = ("server_frame", "server_physics_handle")
+    if (not isinstance(obj, dict)
+            or obj.keys() != {"linear_velocity", "angular_velocity", "location", "rotation", *flags, *counters}
+            or any(type(obj[k]) is not bool for k in flags)
+            or any(obj[k] is not None and type(obj[k]) is not int for k in counters)):
+        raise ValueError("invalid movement members")
+    for name in ("linear_velocity", "location", "angular_velocity"):
+        if name != "angular_velocity" or obj[name] is not None:
+            obj[name] = vector(obj[name])
+    obj["rotation"] = tuple(map(_f32, vector(obj["rotation"], ("pitch", "yaw", "roll"))))
+    return obj
 
 
 def _enum_byte(reader: Bits) -> int:
@@ -413,6 +433,18 @@ def _parse_triple(text, prefix: str):
         return None
 
 
+def _json_matches(expected, actual):
+    """JSON booleans must not alias counters, including inside FText arguments."""
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(_json_matches(value, actual[k]) for k, value in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(expected) == len(actual)
+                and all(_json_matches(x, y) for x, y in zip(expected, actual)))
+    # A whole-valued double can be rendered without a decimal point.
+    return (type(actual) is type(expected) or type(expected) is float and type(actual) is int) and expected == actual
+
+
 def exported_matches(type_name: str, exported, decoded) -> bool:
     """Whether the exported column holds the independently decoded value.
     Geometry strings are parsed back into numbers; rotator components are
@@ -421,7 +453,7 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
         return _parse_triple(exported, "(") == decoded
     if type_name in {"FTextTree", "UniqueNetIdRepl"}:
         try:
-            return strict_json_loads(exported) == decoded
+            return isinstance(exported, str) and _json_matches(decoded, strict_json_loads(exported))
         except (TypeError, ValueError):
             return False
     if type_name == "RotationShort":
@@ -432,7 +464,7 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
             return all(_f32(a) == _f32(b) for a, b in zip(parsed, decoded))
         except OverflowError:
             return False
-    return exported == decoded
+    return type(exported) is type(decoded) and exported == decoded
 
 
 def _example_value(value):
@@ -531,10 +563,12 @@ def spec_rows(table: pa.Table, groups: pa.Array, fields: pa.Array) -> pa.Table:
     """The rows whose group is in `groups` AND whose field is in `fields`, in
     order: a superset of the specified pairs, which `validate` then resolves
     exactly, that keeps a specified group's other fields out of Python."""
-    return table.filter(pc.and_(
-        wire_bits.text_mask(table, "group_path", pc.is_in, groups),
-        wire_bits.text_mask(table, "field_name", pc.is_in, fields),
-    ))
+    return table.filter(_spec_mask(table, groups, fields))
+
+
+def _spec_mask(batch, groups, fields):
+    return pc.and_(wire_bits.text_mask(batch, "group_path", pc.is_in, groups),
+                   wire_bits.text_mask(batch, "field_name", pc.is_in, fields))
 
 
 def check_specifications(specifications: list[dict]) -> dict:
@@ -560,21 +594,9 @@ def check_specifications(specifications: list[dict]) -> dict:
     for group, field, checksum in expected:
         if checksum is not None and (group, field, None) in expected:
             raise InputError("overlapping scoped and unscoped specification")
+    if len({_label(key) for key in expected}) != len(expected):
+        raise InputError("duplicate evidence report label")
     return expected
-
-
-@contextmanager
-def _field_table(path, columns):
-    """Keep the reader owned even if a matching row makes the input unusable."""
-    try:
-        with pq.ParquetFile(path, pre_buffer=False) as source:
-            names = source.schema_arrow.names
-            missing = [name for name in columns if name not in names]
-            if missing:
-                raise InputError(f"{path}: missing required columns {missing}")
-            yield source
-    except (pa.ArrowException, OSError, UnicodeDecodeError) as exc:
-        raise InputError(f"cannot read field table {path}: {exc}") from exc
 
 
 def _label(key: tuple) -> str:
@@ -587,7 +609,8 @@ class _Evidence:
     """What the matched rows accumulate: counts, widths, ranges and failures."""
 
     def __init__(self, expected: dict, compare_typed: bool):
-        self.expected = expected
+        self.expected = {key: (_label(key), typ) for key, typ in expected.items()}
+        self.pairs = {(group, name) for group, name, _ in expected}
         self.compare_typed = compare_typed
         self.counts = Counter()
         self.widths = defaultdict(Counter)
@@ -602,22 +625,30 @@ class _Evidence:
 
     def add(self, path: Path, row: dict) -> None:
         """One row, ignored unless a specification names it."""
-        key = (row["group_path"], row["field_name"], row["compatible_checksum"])
-        if key not in self.expected:
-            key = (row["group_path"], row["field_name"], None)
-        type_name = self.expected.get(key)
-        if type_name is None:
+        group, name, checksum = row["group_path"], row["field_name"], row["compatible_checksum"]
+        if (group, name) not in self.pairs:
             return
+        if checksum is not None and not is_u32(checksum):
+            raise InputError(f"{path}: invalid compatible_checksum")
+        spec = self.expected.get((group, name, checksum)) or self.expected.get((group, name, None))
+        if spec is None:
+            return
+        label, type_name = spec
+        handle = row["handle"]
+        if not is_u32(handle):
+            raise InputError(f"{path}: invalid handle")
         bit_count = row["bit_count"]
         if type(bit_count) is not int or bit_count < 0:
             raise InputError(f"{path}: expected a non-negative integer bit_count")
         if row["raw_bits"] is not None and not isinstance(row["raw_bits"], bytes):
             raise InputError(f"{path}: expected binary raw_bits")
-        label = _label(key)
+        if self.compare_typed:
+            column = TYPED_COLUMNS[type_name]
+            if row[column] is not None and type(row[column]) not in (int, bool, float, str):
+                raise InputError(f"{path}: expected a scalar in {column}")
         self.counts[label] += 1
         self.widths[label][bit_count] += 1
-        self.wire_keys[label][
-            f"handle={row['handle']},checksum={row['compatible_checksum']},bits={bit_count}"] += 1
+        self.wire_keys[label][handle, checksum, bit_count] += 1
         try:
             value = decode_exact(row["raw_bits"], bit_count, type_name)
             if self.compare_typed:
@@ -659,7 +690,8 @@ class _Evidence:
             label: {
                 "rows": count,
                 "widths": dict(sorted(self.widths[label].items())),
-                "wire_keys": dict(sorted(self.wire_keys[label].items())),
+                "wire_keys": dict(sorted((f"handle={h},checksum={c},bits={w}", n)
+                                         for (h, c, w), n in self.wire_keys[label].items())),
                 **({"min": self.minima[label], "max": self.maxima[label]} if label in self.minima else {}),
                 **({"location_scales": dict(sorted(self.location_scales[label].items()))}
                    if label in self.location_scales else {}),
@@ -682,11 +714,17 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
     if compare_typed:
         columns += ["value_str", "value_i64", "value_f64", "value_bool"]
     evidence = _Evidence(expected, compare_typed)
+
+    def mask(batch):
+        return _spec_mask(batch, wanted_groups, wanted_fields)
+
     for path in paths:
-        with _field_table(path, columns) as source:
-            for batch in source.iter_batches(batch_size=131072, columns=columns, use_threads=False):
-                for row in spec_rows(pa.Table.from_batches([batch]), wanted_groups, wanted_fields).to_pylist():
+        try:
+            with closing(wire_bits.iter_selected(path, columns, mask, require_columns=True)) as rows:
+                for _, row in rows:
                     evidence.add(path, row)
+        except (KeyError, pa.ArrowException, OSError, UnicodeDecodeError) as exc:
+            raise InputError(f"cannot read field table {path}: {exc}") from exc
     return {
         "fields": evidence.fields(),
         "missing": [_label(key) for key in expected if not evidence.counts[_label(key)]],
@@ -727,8 +765,12 @@ def _load_with_digest(path: Path) -> tuple[list[dict], str]:
     for entry in entries:
         try:
             group, field = entry["group"], entry["field"]
+            if not isinstance(group, str) or not group or not isinstance(field, str) or not field:
+                raise InputError(f"invalid scoped evidence name in {path}")
             if ":" in group:
                 group, function = group.split(":", 1)
+                if not group or not function:
+                    raise InputError(f"invalid scoped RPC name in {path}")
                 group, field = f"{group}_ClassNetCache", f"{function}.{field}"
             specifications.append({"group": group, "field": field,
                                    "checksum": entry["checksum"], "type": entry["type"]})
@@ -744,7 +786,7 @@ def is_own_report(path: Path) -> bool:
     """Whether `path` holds a report this tool wrote, so replacing it loses
     nothing a rerun cannot regenerate."""
     try:
-        document = strict_json_loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(require_regular_output(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(document, dict):
@@ -785,12 +827,18 @@ def main(argv=None):
 
 def _run(args, parser):
     if args.output:
-        args.output = output_entry(args.output)
-        if args.output.suffix.lower() == ".parquet" or args.output.match("manifest.json"):
-            parser.error("--output must not name an export table or manifest")
         try:
-            refuse_input_path(args.output, (args.evidence, Path(__file__)))
-        except ValueError as exc:
+            args.output = output_entry(args.output)
+            root = args.export_root.resolve()
+            nested = root in args.output.parents
+            parts = args.output.relative_to(root).parts if nested else (args.output.name,)
+            if args.output.suffix.lower() == ".parquet" or any(part.lower() in EXPORT_FILENAMES for part in parts):
+                parser.error("--output must not name an export table or manifest")
+            inputs = [args.evidence, Path(__file__)]
+            if not nested:  # The explicit input can be a single file with any name.
+                inputs.append(root)
+            refuse_input_path(args.output, inputs)
+        except (ValueError, RuntimeError) as exc:
             parser.error(display_text(exc, sys.stderr))
         if path_lexists(args.output) and not is_own_report(args.output):
             shown = display_text(args.output, sys.stderr)
@@ -802,15 +850,13 @@ def _run(args, parser):
     try:
         specifications, digest = _load_with_digest(args.evidence)
         report = validate(args.export_root, specifications, args.export_ids, args.compare_typed)
-    except (InputError, OSError) as exc:
-        if args.output:
-            atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        console(f"error: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         if args.output:
             atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        raise
+        if not isinstance(exc, (InputError, OSError)):
+            raise
+        console(f"error: {exc}", file=sys.stderr)
+        return 2
     failed = bool((report["missing"] and not args.allow_missing) or not report["fields"]
                   or report["failure_count"] or report["typed_mismatch_count"])
     report = {"report": REPORT_NAME, "status": "fail" if failed else "pass", **report}

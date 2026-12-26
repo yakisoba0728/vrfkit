@@ -6,12 +6,12 @@ import copy
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from check_checksum_types import chain_checksum, compatible_checksum
 from movement_evidence import Actors
 from replication_schema import Declarations
 from wire_bits import WireError
-from wire_fixtures import array, field_row, packed
+from wire_fixtures import array, field_row, packed, rpc_key_aliases
 
 import force_modules as force
 import force_tracks as tracks
@@ -232,6 +232,24 @@ class ArrayTests(unittest.TestCase):
 
 
 class CallTests(unittest.TestCase):
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases(rpc()):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(changed)
+
+    def test_force_projection_must_be_exact_for_arrays_and_rpcs(self):
+        for i, typed in ((0, {"value_i64": 5.}), (1, {"value_i64": 2.}), (2, {"value_f64": 200.}),
+                         (3, {"value_bool": False}), (4, {"value_i64": 113, "value_bool": True}),
+                         (5, {"value_str": ""}), (8, {"value_i64": 2.})):
+            source = rpc()
+            source[i].update(typed)
+            with self.subTest(i=i), self.assertRaises(WireError):
+                decode(source)
+        for row in (predicted(), cleanup()):
+            for name, value in (("value_bool", False), ("value_str", ""), ("value_i64", 0), ("value_f64", 0.)):
+                with self.subTest(field=row["field_name"], name=name), self.assertRaises(WireError):
+                    decode([dict(row, **{name: value})])
+
     def test_omitted_parameters_stay_absent_and_numeric_types_do_not_alias(self):
         data = decode(rpc())
         self.assertEqual(data["kind"], "apply")

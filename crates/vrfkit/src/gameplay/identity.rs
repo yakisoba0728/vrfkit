@@ -1,16 +1,25 @@
 //! Main-stream identity evidence with explicit packet boundaries.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use thiserror::Error;
-use vrf_bitio::BitReader;
 
+use crate::groups::BOMB_PLAYER_STATE;
 use crate::{ActorRecord, FieldRecord, MovementProvenance, MovementRecord, ReplayRecords};
 
 use super::ActorReference;
 
-const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
-const SPAWNED_CHARACTER_CHECKSUM: u32 = 1_413_303_948;
+pub(super) const SPAWNED_CHARACTER_CHECKSUM: u32 = 1_413_303_948;
+
+/// Slot after checking the full replay branch against the measured set.
+pub(super) fn spawn_slot(version: &str) -> u32 {
+    match version {
+        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" => 210,
+        "11.11" | "12.00" | "12.01" | "12.02" | "12.03" | "12.04" | "12.05" => 195,
+        _ => 198,
+    }
+}
 
 /// A validated body reference, borrowing the complete unmodified field row.
 /// This does not resolve an account or establish a kill credit.
@@ -28,7 +37,7 @@ pub struct SpawnedCharacterObservation<'a> {
 /// `Owner`, `PossessedCharacter` and a pawn's `PlayerState` do not establish it.
 /// This helper accepts BombPlayerState and its canonical Swiftplay alias, the
 /// measured checksum, an actor field, one u32 integer overlay and a completely
-/// consumed packed GUID equal to that overlay. Other names return `Ok(None)`.
+/// consumed, minimally packed GUID equal to that overlay. Other names return `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -47,6 +56,32 @@ pub fn spawned_character_observation(
     {
         return Err(IdentityError::FieldIdentity);
     }
+    Ok(Some(SpawnedCharacterObservation {
+        player_state_net_guid: field.actor_net_guid,
+        character: ActorReference {
+            net_guid: checked_guid(field)?,
+        },
+        source: field,
+    }))
+}
+
+pub(super) fn checked_unique(
+    row: &FieldRecord,
+) -> Option<vrf_decode::unique_net_id::RiotUniqueNetId<'_>> {
+    let id = vrf_decode::unique_net_id::decode(row.raw_bits.as_deref()?, row.bit_count).ok()?;
+    if !row.value.is_none()
+        && row
+            .value_str()
+            .and_then(|s| s.strip_prefix(r#"{"prefix":248,"type":"Riot","id":""#))
+            .and_then(|s| s.strip_suffix(r#""}"#))
+            != Some(id.subject())
+    {
+        return None;
+    }
+    Some(id)
+}
+
+pub(super) fn checked_guid(field: &FieldRecord) -> Result<u32, IdentityError> {
     let value = field
         .value_i64()
         .and_then(|value| u32::try_from(value).ok())
@@ -55,21 +90,10 @@ pub fn spawned_character_observation(
         .raw_bits
         .as_deref()
         .ok_or(IdentityError::FieldRawValue)?;
-    if field.bit_count == 0 || field.bit_count % 8 != 0 || raw.len() != field.bit_count as usize / 8
-    {
+    if vrf_decode::replicated::net_guid(raw, field.bit_count).ok() != Some(value) {
         return Err(IdentityError::FieldRawValue);
     }
-    let mut reader = BitReader::new(raw);
-    if reader.read_int_packed().ok() != Some(value)
-        || reader.position() != u64::from(field.bit_count)
-    {
-        return Err(IdentityError::FieldRawValue);
-    }
-    Ok(Some(SpawnedCharacterObservation {
-        player_state_net_guid: field.actor_net_guid,
-        character: ActorReference { net_guid: value },
-        source: field,
-    }))
+    Ok(value)
 }
 
 /// Why a main-stream identity observation could not safely update the timeline.
@@ -172,6 +196,9 @@ impl Lifetime {
 struct ActorHistory {
     lifetimes: Vec<Lifetime>,
     last_end: Option<u32>,
+    // An unresolved first open may acquire a class at a later wake.
+    // Preserve the original open unchanged for historical queries.
+    class: Option<Arc<str>>,
 }
 
 /// Most movement queries follow the latest write. Historical queries and
@@ -354,8 +381,12 @@ impl MainIdentityTimeline {
                 if let Some(life) = lives.last_mut().filter(|life| life.ended.is_none()) {
                     // Until the first conflict only the last open's channel
                     // can still hold this GUID. Dormancy leaves the open intact.
+                    if history.class.is_none() {
+                        history.class.clone_from(&row.class_path);
+                    }
+                    let class_changed = row.class_path.is_some() && history.class != row.class_path;
                     if life.conflicting_open.is_none()
-                        && self.channels.get(&life.last_channel) == Some(&guid)
+                        && (class_changed || self.channels.get(&life.last_channel) == Some(&guid))
                     {
                         life.conflicting_open = Some(row.packet_id);
                     }
@@ -364,6 +395,7 @@ impl MainIdentityTimeline {
                     if lives.is_empty() {
                         lives.reserve_exact(1);
                     }
+                    history.class.clone_from(&row.class_path);
                     lives.push(Lifetime {
                         opened: row.clone(),
                         last_channel: channel,

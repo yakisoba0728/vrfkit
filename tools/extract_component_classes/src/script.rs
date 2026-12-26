@@ -120,9 +120,14 @@ pub fn object_path<T: AsRef<str>>(
 }
 
 impl ScriptObjects {
-    /// The full path of a script object, absent for a null index, unknown
-    /// object or broken outer chain.
+    /// A path can be spelled but fail its stored index check. Never return
+    /// that spelling as the class of an otherwise readable component.
     pub fn path_of(&self, index: u64) -> Option<String> {
+        self.spelling(index)
+            .filter(|path| hash_path(path) == index & INDEX_MASK)
+    }
+
+    fn spelling(&self, index: u64) -> Option<String> {
         object_path(None, index, |at| {
             let obj = self.objects.get(&at)?;
             Some((obj.outer, &obj.name))
@@ -138,7 +143,7 @@ impl ScriptObjects {
             ..ScriptCheck::default()
         };
         for &index in self.objects.keys() {
-            let Some(path) = self.path_of(index) else {
+            let Some(path) = self.spelling(index) else {
                 continue;
             };
             check.paths_resolved += 1;
@@ -264,9 +269,14 @@ pub(crate) mod tests {
                 ),
             ],
         );
-        let check = parse_script_objects(&bytes).unwrap().verify();
+        let objects = parse_script_objects(&bytes).unwrap();
+        let check = objects.verify();
         assert_eq!(check.hash_matches, 1);
         assert_eq!(check.hash_mismatches, 1);
+        assert_eq!(
+            objects.path_of(script_index("/Script/ShooterGame.Original")),
+            None
+        );
     }
 
     #[test]

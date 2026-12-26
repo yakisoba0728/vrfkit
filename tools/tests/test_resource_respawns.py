@@ -119,6 +119,7 @@ class RespawnTests(unittest.TestCase):
         self.assertIsNone(sig.event(11, dict(group="unknown", payload_name=None)))
         self.assertNotEqual(sig.event(12, ultimate(150, word0=300))["status"], "decoded")
         self.assertNotEqual(sig.event(13, ultimate(150, group="other"))["status"], "decoded")
+        self.assertEqual(sig.event(14, ultimate(150, group="other", payload_name=None))["status"], "group")
         result = sig.at(100, 150)
         self.assertEqual(result["ultimate_rows"], [5, 6])
         self.assertEqual(result["shifted_ultimate_rows"], [8])

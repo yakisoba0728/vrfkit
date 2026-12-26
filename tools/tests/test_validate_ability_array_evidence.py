@@ -10,7 +10,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 import validate_ability_array_evidence as evidence
 from wire_fixtures import BitWriter, array
 
@@ -51,6 +51,18 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
         for altered in (raw + b"\0", raw[:4] + b"\x01" + raw[5:]):
             with self.subTest(raw=altered), self.assertRaises(ValueError):
                 evidence.inspect({**row, "raw_bits": altered, "bit_count": len(altered) * 8}, evidence.ROUTES[key])
+
+    def test_repeated_indices_and_padded_intpacked_cannot_pass_as_sparse_updates(self):
+        root = evidence.BLINDS
+        first = [(3, 32, bytes(4))]
+        second = [(4, 64, bytes(8))]
+        good, width = array([(0, first)])
+        for raw, count in (array([(0, first), (0, second)]), array([(0, []), (0, [])]),
+                           (bytes((good[0] | 1, 0)) + good[1:], width + 8),
+                           array([(0, [(11, 16, b"\\x03\\x00")])])):
+            row = {"field_name": root[1], "raw_bits": raw, "bit_count": count}
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                evidence.inspect(row, evidence.ROUTES[root])
 
     def test_complete_path_point_consumes_entire_window(self):
         key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
@@ -134,6 +146,13 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
                  (first, "compatible_checksum", 1, "top-level checksum"),
                  (first, "bit_count", 1, "raw window"), (first, "raw_bits", b"?", "raw window"),
                  (first, "value_f64", -1.0, "value -1.0 !="),
+                 (first, "packet_id", 2.0, "packet_id|context"),
+                 (first, "handle", False, "handle"),
+                 (first, "bit_count", 32.0, "raw window"),
+                 (first, "value_f64", False, "value_f64|value"),
+                 (first, "value_f64", -0.0, "value"),
+                 (vector, "value_str", "(-0,0,0)", "vector"),
+                 (vector, "value_str", 123, "malformed vector"),
                  (vector, "value_str", "1,2,3", "malformed vector"),
                  (vector, "value_str", "(9,9,9)", "vector .* !="),
                  (first, "value_i64", 1, "multiple typed columns")]
@@ -267,6 +286,34 @@ class MainTests(TempDirTestCase):
         self.assertEqual(run_main(rows, flags=["--compare-typed"])[0], 0)
         self.assertNotIn("orphan", out)
         self.assertNotIn("declaration", out)
+
+    def test_bad_checksum_beside_a_good_parent_cannot_disappear(self):
+        parent = export_rows(path_point())[-1]
+        for checksum in (None, 0, PATH_KEY[2] - 1):
+            with self.subTest(checksum=checksum):
+                code, out = run_main([parent, dict(parent, compatible_checksum=checksum)], flags=())
+                self.assertEqual(code, 1, out)
+                self.assertIn("checksum", out)
+
+    def test_a_typed_parent_cannot_verify_the_emitted_children(self):
+        rows = export_rows(path_point())
+        rows[-1]["value_bool"] = False
+        code, out = run_main(rows, flags=("--compare-typed",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("parent", out)
+
+    def test_float_parent_context_and_keys_cannot_validate_by_numeric_equality(self):
+        export = self.tmp()
+        write_export(export, export_rows(path_point()), manifest_text())
+        path = export / "fields.parquet"
+        table = read_parquet(path)
+        for key in (*CONTEXT, "handle", "compatible_checksum"):
+            with self.subTest(key=key):
+                index = table.column_names.index(key)
+                pq.write_table(table.set_column(index, key, table[key].cast(pa.float64())), path)
+                code, out, err = run_cli(evidence.main, export, "--compare-typed")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(key, out)
 
     def test_an_orphan_child_and_a_missing_declaration_fail(self):
         rows = export_rows(path_point())

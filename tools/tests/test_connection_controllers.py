@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from connection_controllers import Assignments
 from connection_history import History
 from wire_bits import WireError

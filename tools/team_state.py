@@ -7,9 +7,10 @@ on the BombTeam component in both layouts.
 from __future__ import annotations
 
 from continuous_values import scalar, small
-from inventory_slots import BUILDS, LEGACY, reference
+from export_scan import is_u32
+from inventory_slots import BUILDS, LEGACY, row_reference
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import InputError, WireError, check_typed_column, parse_array, same_coordinates
 
 GAME = ("/Game/GameModes/Bomb/BombGameState.BombGameState_C",
         "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
@@ -97,10 +98,12 @@ class Decoder:
         self.slots = _slots(build)
 
     def component(self, guid):
+        if not is_u32(guid) or not guid or guid & 1:
+            raise WireError("team_component")
         name, parent = self.registry.get(guid, (None, None))
         game = self.actors.opens.get(parent)
-        if (not guid or guid & 1 or name not in NAMES or not parent or parent & 1 or not game
-                or parent in self.actors.conflicts or game["class_path"] not in GAME):
+        if (name not in NAMES or not is_u32(parent) or not parent or parent & 1 or parent == guid
+                or not game or parent in self.actors.conflicts or game["class_path"] not in GAME):
             raise WireError("team_component")
         return name, parent
 
@@ -116,8 +119,8 @@ class Decoder:
             if value not in ((0, 1) if code else (1, 2)):
                 raise WireError("team_code")
             return value
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-        if value & 1:
+        value = row_reference(row)
+        if value & 1 or value == row["actor_net_guid"]:
             raise WireError("team_reference")
         if name in ("TeamComponent", "WinningTeam"):
             label, game = self.component(value)
@@ -158,11 +161,12 @@ class Decoder:
         return {"length": capacity, "items": list(items.values())}
 
     def decode(self, row):
+        if not same_coordinates(row, row):
+            raise WireError("team_coordinates")
         group, h, name = row["group_path"], row["handle"], row["field_name"]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        opened = self.actors.at(actor, row)
-        if (not opened or actor & 1 or opened["channel_index"] != row["channel_index"]
-                or self.build not in BUILDS):
+        opened = self.actors.on_channel(row)
+        if not opened or actor & 1 or self.build not in BUILDS:
             raise WireError("team_actor")
         if group == TEAM:
             if (not obj or obj & 1 or self.registry.get(obj) != ("BombTeam", actor)
@@ -174,7 +178,5 @@ class Decoder:
         declared = self.declared.get(group, {})
         if self.slots.get(group, {}).get(h) != actual or declared.get(h) != actual:
             raise WireError("team_declaration")
-        if (any(row.get(k) is not None for k in ("value_bool", "value_f64", "value_str"))
-                or (row["value_i64"] is not None and type(row["value_i64"]) is not int)):
-            raise WireError("team_columns")
+        check_typed_column(row, "value_i64", "team_columns")
         return self._array(row, declared) if name in ARRAYS else self._scalar(row, name)

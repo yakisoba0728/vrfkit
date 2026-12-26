@@ -1,0 +1,652 @@
+//! Opt-in, declaration-checked values alongside the reader's raw field rows.
+//!
+//! Select routes with [`crate::ReadOptions::with_wire_routes`] or request
+//! every route with [`crate::ReadOptions::with_wire_values`]. For each observation,
+//! `&batch.fields[observation.fields.clone()]` is the complete source in that
+//! callback. Indices start over with each packet. Main-stream observations
+//! and each checkpoint have independent counters and NetGUID namespaces.
+//! No inferred item names, asset catalogue or audio playback are involved.
+
+mod declarations;
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+
+use vrf_bitio::BitReader;
+use vrf_schema::NetGuidCache;
+
+use crate::FieldRecord;
+pub use declarations::gameplay::GameplayEffectSource;
+pub(crate) use declarations::gameplay::{
+    ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
+};
+pub use declarations::health;
+use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
+pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
+use declarations::{Plan, asset, gameplay, parameter, property};
+
+use vrf_decode::continuous_effects::SnapshotScope;
+pub use vrf_decode::continuous_effects::{
+    ActiveEffect, EffectSocket, EffectSource, EffectStop, Error as EffectError, Tagged,
+};
+pub use vrf_decode::gameplay_effects::{
+    ActiveGameplayEffect, Delta as GameplayEffectDelta, EffectContext,
+    Error as GameplayEffectError, ModifiedAttribute,
+};
+pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
+pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
+pub use vrf_decode::notifications::Error as NotificationError;
+pub use vrf_decode::replicated::{
+    AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
+    PredictedForceModule, RewardWrite, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
+};
+pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
+
+/// An observed wire identity. Each variant has a separate zero-inclusive
+/// counter even when multiple variants use the same value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Route {
+    SlotModifiers,
+    MultiContents,
+    AttachmentDataAssetIds,
+    TeamSwitches,
+    AllSwitches,
+    SpecificAllies,
+    PredictedForceModules,
+    ForceCleanup,
+    Skin,
+    SkinLevel,
+    Charm,
+    CharmLevel,
+    Chroma,
+    TrackedRewards,
+    InputCapture,
+    EffectStop,
+    MeleeImpact,
+    ActiveEffects,
+    AbilityTunings,
+    HaloAction,
+    BombBeep,
+    ZoomTransition,
+    ZoomCooldown,
+    VoiceEvent,
+    VoicePriority,
+    GameplayEffects,
+    DamageBase,
+    DamagePoint,
+    Heal,
+    OverhealDecay,
+    SectionLifeChange,
+}
+
+impl Route {
+    /// All supported routes, in the order returned by [`Counts::iter`].
+    pub const ALL: [Self; 31] = [
+        Self::SlotModifiers,
+        Self::MultiContents,
+        Self::AttachmentDataAssetIds,
+        Self::TeamSwitches,
+        Self::AllSwitches,
+        Self::SpecificAllies,
+        Self::PredictedForceModules,
+        Self::ForceCleanup,
+        Self::Skin,
+        Self::SkinLevel,
+        Self::Charm,
+        Self::CharmLevel,
+        Self::Chroma,
+        Self::TrackedRewards,
+        Self::InputCapture,
+        Self::EffectStop,
+        Self::MeleeImpact,
+        Self::ActiveEffects,
+        Self::AbilityTunings,
+        Self::HaloAction,
+        Self::BombBeep,
+        Self::ZoomTransition,
+        Self::ZoomCooldown,
+        Self::VoiceEvent,
+        Self::VoicePriority,
+        Self::GameplayEffects,
+        Self::DamageBase,
+        Self::DamagePoint,
+        Self::Heal,
+        Self::OverhealDecay,
+        Self::SectionLifeChange,
+    ];
+}
+
+/// Set of selected wire identities. Selection only affects companion values.
+/// The default set is empty. Raw fields and source indices are unchanged.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Routes(u32);
+
+impl Routes {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self::only(&Route::ALL);
+
+    /// Build a set from the named identities, ignoring repetitions.
+    #[must_use]
+    pub const fn only(routes: &[Route]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < routes.len() {
+            bits |= 1 << routes[i] as usize;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    #[must_use]
+    pub const fn contains(self, route: Route) -> bool {
+        self.0 & (1 << route as usize) != 0
+    }
+
+    /// Selected routes in the same order as [`Route::ALL`].
+    pub fn iter(self) -> impl Iterator<Item = Route> {
+        Route::ALL
+            .into_iter()
+            .filter(move |&route| self.contains(route))
+    }
+}
+
+impl std::fmt::Debug for Routes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// A replicated tuning resolved in the same stream as its owning component.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AbilityTuning {
+    /// Exact spelling of the declared gameplay tag.
+    pub tag_name: String,
+    /// All six transmitted members, including the original tag index.
+    pub values: AbilityTuningValues,
+    /// The referenced class's outer package. Only a zero reference has no package.
+    pub class_package: Option<std::sync::Arc<str>>,
+}
+
+/// Which function the source called. Neither implies playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VoiceRequest {
+    ToTeam,
+    ToAll,
+}
+
+/// The Wwise event reference in a request. The name and outer package
+/// are resolved in the same registry as the component in the source row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VoiceEvent {
+    pub request: VoiceRequest,
+    pub net_guid: u32,
+    pub name: std::sync::Arc<str>,
+    pub package: std::sync::Arc<str>,
+}
+
+/// A value copied only when the entire observation is supported.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Value {
+    SlotModifiers(SlotModifiers),
+    MultiContents(MultiContents),
+    Attachments(Vec<AssetId>),
+    /// One explicit empty pair or two group/state pairs, in wire order.
+    VoiceSwitches(Vec<VoiceSwitch>),
+    /// Two distinct actor references from the team voice request.
+    SpecificAllies([u32; 2]),
+    /// `None` is an explicitly empty array.
+    PredictedForceModule(Option<PredictedForceModule>),
+    ForceCleanup(Vec<ForceHandle>),
+    /// Four adjacent, same-block words. [`Observation::route`] identifies
+    /// the asset property to which the words belong.
+    Asset(AssetId),
+    /// A sparse delta. Each Rewards word retains its four original bytes.
+    TrackedRewards(TrackedRewards),
+    /// One main-stream controller RPC. The two parameter rows are the
+    /// PlayerID and InputEventData of that call, in wire order.
+    InputCapture(InputCapture),
+    /// One main-stream EffectManager stop. The parameter rows carry the
+    /// manager (object NetGUID) and the target (actor NetGUID).
+    EffectStop(EffectStop),
+    /// One melee hit result and the optional backstab parameter. The
+    /// source actor is the weapon. The hit actor may be null.
+    MeleeImpact(Box<MeleeImpact>),
+    /// One complete damage, heal, decay or section call. The source
+    /// range includes the original parameters and any expanded children.
+    Health(health::Call),
+    /// One entire ServerActiveEffects array, including empty arrays and
+    /// sparse checkpoint observations. The source range covers the parent.
+    ActiveEffects(Vec<ActiveEffect>),
+    /// One ActiveGameplayEffects delta on the source component. Each
+    /// replication ID belongs to that component, including on deletions.
+    GameplayEffects {
+        source: GameplayEffectSource,
+        delta: Box<GameplayEffectDelta>,
+    },
+    /// A complete ReplicatedAbilityTunings array in wire order.
+    AbilityTunings(Vec<AbilityTuning>),
+    /// One UpdateHalosEvent. The action code is absent on an empty call.
+    HaloAction(Option<u8>),
+    /// One MulticastBeep. The tick state is absent on an empty call.
+    BombBeep(Option<u8>),
+    /// Two-bit code. The observation's route distinguishes TransitionState
+    /// from CooldownOption. The source row identifies the component.
+    ZoomCode(u8),
+    /// An individual Event parameter with a registered Wwise event.
+    VoiceEvent(VoiceEvent),
+    /// An individual Priority parameter. No priority names are inferred.
+    VoicePriority {
+        request: VoiceRequest,
+        code: u8,
+    },
+}
+
+impl Value {
+    fn dimensions(&self) -> (u64, u64) {
+        let (elements, width) = match self {
+            Self::SlotModifiers(SlotModifiers::Components(_)) | Self::SpecificAllies(_) => (2, 1),
+            Self::SlotModifiers(SlotModifiers::Inline(_)) => (2, 2),
+            Self::MultiContents(items) => (items.writes.len(), 1),
+            Self::Attachments(ids) => (ids.len(), 4),
+            Self::VoiceSwitches(switches) => (switches.len(), 2),
+            Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
+            Self::ForceCleanup(handles) => (handles.len(), 2),
+            Self::Asset(_) => (1, 4),
+            Self::InputCapture(_) => (1, 2),
+            Self::Health(call) => (1, usize::from(call.parameter_count)),
+            Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
+            Self::EffectStop(stop) => (
+                1,
+                4 + usize::from(stop.stop_effect_type.is_some())
+                    + usize::from(stop.stop_movement_time.is_some()),
+            ),
+            Self::HaloAction(code) | Self::BombBeep(code) => (1, usize::from(code.is_some())),
+            Self::ZoomCode(_) | Self::VoiceEvent(_) | Self::VoicePriority { .. } => (1, 1),
+            Self::AbilityTunings(items) => (items.len(), 6),
+            Self::GameplayEffects { delta, .. } => {
+                // Deletions carry an ID. Changes carry fifteen direct
+                // members, including their two nested array windows.
+                let deleted = delta.deleted_replication_ids.len() as u64;
+                let changed = delta.changed_items.len() as u64;
+                return (deleted + changed, deleted + 15 * changed);
+            }
+            Self::ActiveEffects(items) => {
+                let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
+                return (items.len() as u64, leaves);
+            }
+            Self::TrackedRewards(delta) => {
+                let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();
+                return (delta.writes.len() as u64, leaves);
+            }
+        };
+        (elements as u64, (elements * width) as u64)
+    }
+}
+
+/// The original fields remain available for every refusal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("route not measured on this branch")]
+    Unmeasured,
+    #[error("group, handle, checksum or live member declaration mismatch")]
+    Declaration,
+    #[error("missing, split or malformed asset words")]
+    Asset,
+    #[error("unmeasured numeric code, width or raw field")]
+    Code,
+    #[error(transparent)]
+    Array(#[from] ArrayError),
+    #[error(transparent)]
+    Input(#[from] InputError),
+    #[error(transparent)]
+    ContinuousEffect(#[from] EffectError),
+    #[error(transparent)]
+    GameplayEffect(#[from] GameplayEffectError),
+    #[error(transparent)]
+    Melee(#[from] MeleeError),
+    #[error("invalid damage or health RPC framing")]
+    Health,
+    #[error(transparent)]
+    LifeChange(#[from] vrf_decode::life_changes::Error),
+    #[error(transparent)]
+    DamageAssists(#[from] vrf_decode::damage_assists::Error),
+    #[error(transparent)]
+    Notification(#[from] NotificationError),
+}
+
+/// A packet-local range and its exact decode or refusal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observation {
+    /// Half-open range in [`crate::ReplayRecords::fields`].
+    pub fields: Range<usize>,
+    pub route: Route,
+    pub value: Result<Value, Error>,
+}
+
+/// One route's totals. `observed` equals `decoded` plus the three refusal
+/// counters. Counts of bits, elements and leaves cover successful values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RouteCounts {
+    pub observed: u64,
+    pub decoded: u64,
+    pub unmeasured: u64,
+    pub declaration_refusals: u64,
+    pub wire_errors: u64,
+    pub consumed_bits: u64,
+    /// Explicit writes, including one per four-word asset or complete call.
+    pub elements: u64,
+    /// Individual member windows, including optional arguments when present.
+    pub leaves: u64,
+}
+
+impl RouteCounts {
+    pub(crate) fn observe(&mut self, source: &[FieldRecord], value: &Result<Value, Error>) {
+        self.observed += 1;
+        match value {
+            Ok(v) => {
+                self.decoded += 1;
+                self.consumed_bits += match v {
+                    // Section child rows repeat bits of the original list.
+                    Value::Health(call) => u64::from(call.parameter_bits),
+                    _ => source
+                        .iter()
+                        .map(|row| u64::from(row.bit_count))
+                        .sum::<u64>(),
+                };
+                let (elements, leaves) = v.dimensions();
+                self.elements += elements;
+                self.leaves += leaves;
+            }
+            Err(Error::Unmeasured) => self.unmeasured += 1,
+            Err(Error::Declaration) => self.declaration_refusals += 1,
+            Err(
+                Error::Array(_)
+                | Error::Input(_)
+                | Error::ContinuousEffect(_)
+                | Error::GameplayEffect(_)
+                | Error::Health
+                | Error::LifeChange(_)
+                | Error::DamageAssists(_)
+                | Error::Melee(_)
+                | Error::Notification(_)
+                | Error::Code
+                | Error::Asset,
+            ) => self.wire_errors += 1,
+        }
+    }
+}
+
+/// All route counters in one stream or checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Distinguishes unselected routes from selected routes with no observations.
+    pub routes: Routes,
+    totals: Box<[RouteCounts; Route::ALL.len()]>,
+}
+
+impl Counts {
+    #[must_use]
+    pub fn get(&self, route: Route) -> &RouteCounts {
+        &self.totals[route as usize]
+    }
+
+    pub(crate) fn get_mut(&mut self, route: Route) -> &mut RouteCounts {
+        &mut self.totals[route as usize]
+    }
+
+    /// Fixed order, including zeroes for every unselected route.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Route, &RouteCounts)> {
+        Route::ALL.into_iter().map(|route| (route, self.get(route)))
+    }
+}
+
+/// Only these functions consume a complete call. All other RPC routes
+/// retain individual arguments as they arrive, with disjoint function names.
+pub(crate) enum Call<'a> {
+    Health {
+        route: Route,
+        payload: BitReader<'a>,
+        actor_class: Option<std::sync::Arc<str>>,
+    },
+    GameplayEffects,
+    Input(BitReader<'a>),
+    Stop(BitReader<'a>),
+    Melee(BitReader<'a>),
+    Notification(&'static notifications::Spec, BitReader<'a>),
+}
+
+/// One instance per enabled pass. Retain the vector across packet callbacks
+/// but never let an asset straddle a content block, a packet or a checkpoint.
+#[derive(Debug)]
+pub(crate) struct Capture {
+    plan: Option<Plan>,
+    scope: SnapshotScope,
+    start: usize,
+    pub rows: Vec<Observation>,
+    pub counts: Counts,
+}
+
+impl Capture {
+    pub fn new(branch: &str, routes: Routes) -> Self {
+        Self {
+            plan: Plan::new(branch),
+            scope: SnapshotScope::Main,
+            start: 0,
+            rows: Vec::new(),
+            counts: Counts {
+                routes,
+                ..Counts::default()
+            },
+        }
+    }
+
+    pub fn capture_call<'a>(
+        &self,
+        group: &str,
+        handle: u32,
+        name: Option<&str>,
+        payload: &BitReader<'a>,
+    ) -> Option<Call<'a>> {
+        let routes = self.counts.routes;
+        let name = name.unwrap_or_default();
+        if let Some(route) =
+            health::identify(name).or_else(|| self.plan?.health.reserved(group, handle))
+        {
+            return routes.contains(route).then(|| Call::Health {
+                route,
+                payload: payload.clone(),
+                actor_class: None,
+            });
+        }
+        match name {
+            gameplay::ACTIVE_GAMEPLAY_EFFECTS if routes.contains(Route::GameplayEffects) => {
+                Some(Call::GameplayEffects)
+            }
+            INPUT_RPC if routes.contains(Route::InputCapture) => Some(Call::Input(payload.clone())),
+            STOP_RPC if routes.contains(Route::EffectStop) => Some(Call::Stop(payload.clone())),
+            MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Call::Melee(payload.clone())),
+            BEEP_RPC if routes.contains(Route::BombBeep) => {
+                Some(Call::Notification(&notifications::BEEP, payload.clone()))
+            }
+            HALO_RPC if routes.contains(Route::HaloAction) => {
+                Some(Call::Notification(&notifications::HALO, payload.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_checkpoint(&mut self) {
+        self.scope = SnapshotScope::Checkpoint;
+    }
+
+    pub fn clear_packet(&mut self) {
+        self.scope = SnapshotScope::Main;
+        self.start = 0;
+        self.rows.clear();
+    }
+
+    fn record(&mut self, source: &[FieldRecord], route: Route, value: Result<Value, Error>) {
+        debug_assert!(self.counts.routes.contains(route));
+        self.counts.get_mut(route).observe(source, &value);
+        let fields = self.start..self.start + source.len();
+        self.start = fields.end;
+        self.rows.push(Observation {
+            fields,
+            route,
+            value,
+        });
+    }
+
+    /// Close the preceding block while its schema is still live.
+    pub fn block(&mut self, cache: &NetGuidCache, fields: &[FieldRecord]) {
+        while let Some(row) = fields.get(self.start) {
+            if let Some(route) = property(row) {
+                if !self.counts.routes.contains(route) {
+                    self.start += 1;
+                    continue;
+                }
+                let value = self
+                    .plan
+                    .ok_or(Error::Unmeasured)
+                    .and_then(|plan| plan.property(cache, route, row, self.scope));
+                self.record(std::slice::from_ref(row), route, value);
+            } else if let Some((spec, source)) = asset(&fields[self.start..]) {
+                if !self.counts.routes.contains(spec.route) {
+                    self.start += source.len();
+                    continue;
+                }
+                let value = self
+                    .plan
+                    .ok_or(Error::Unmeasured)
+                    .and_then(|plan| plan.asset(cache, spec, source));
+                self.record(source, spec.route, value);
+            } else {
+                self.start += 1;
+            }
+        }
+    }
+
+    /// Observe the complete parent or the one body just emitted by the
+    /// sink, while the original framing and channel identity are available.
+    pub fn gameplay_effect(
+        &mut self,
+        cache: &NetGuidCache,
+        fields: &[FieldRecord],
+        source: GameplayEffectSource,
+        envelope: Option<BitReader<'_>>,
+        trap_class: Option<&str>,
+    ) {
+        let Some((row, earlier)) = fields.split_last() else {
+            return;
+        };
+        self.block(cache, earlier);
+        let value = self.plan.ok_or(Error::Unmeasured).and_then(|plan| {
+            plan.gameplay
+                .decode(cache, self.scope, row, source, envelope, trap_class)
+        });
+        self.record(std::slice::from_ref(row), Route::GameplayEffects, value);
+    }
+
+    /// Finalize the entire call at its own boundary. Pairing adjacent rows
+    /// without the original RPC would let two incomplete calls form a pair.
+    pub fn call(
+        &mut self,
+        cache: &NetGuidCache,
+        fields: &[FieldRecord],
+        start: usize,
+        parameters: Option<&str>,
+        call: Call<'_>,
+    ) {
+        let (earlier, rows) = fields.split_at(start);
+        self.block(cache, earlier);
+        let plan = self
+            .plan
+            .filter(|_| self.scope == SnapshotScope::Main)
+            .ok_or(Error::Unmeasured);
+        let (route, value) = match call {
+            Call::Health {
+                route,
+                payload,
+                actor_class,
+            } => (
+                route,
+                plan.and_then(|p| {
+                    p.health.decode(
+                        route,
+                        cache,
+                        rows,
+                        parameters,
+                        payload,
+                        actor_class.as_deref(),
+                    )
+                }),
+            ),
+            Call::GameplayEffects => {
+                let Some(row) = rows
+                    .last()
+                    .filter(|r| r.group_path.as_ref() == gameplay::CNC)
+                else {
+                    return;
+                };
+                if row.field_name.as_deref() == Some(gameplay::ACTIVE_GAMEPLAY_EFFECTS) {
+                    return self.gameplay_effect(
+                        cache,
+                        fields,
+                        GameplayEffectSource::Named,
+                        None,
+                        None,
+                    );
+                }
+                // The legacy parameter walk can consume a malformed body
+                // completely. Its fragments cannot replace the original.
+                (Route::GameplayEffects, Err(Error::Declaration))
+            }
+            Call::Notification(spec, bits) => (
+                spec.route,
+                plan.and_then(|p| spec.decode(p, cache, rows, parameters, bits)),
+            ),
+            Call::Input(bits) => (
+                Route::InputCapture,
+                plan.and_then(|p| p.input(cache, rows, parameters, bits)),
+            ),
+            Call::Melee(bits) => (
+                Route::MeleeImpact,
+                plan.and_then(|p| p.melee(cache, rows, parameters, bits)),
+            ),
+            Call::Stop(bits) => (
+                Route::EffectStop,
+                plan.and_then(|p| p.stop(cache, rows, parameters, bits)),
+            ),
+        };
+        self.record(rows, route, value);
+    }
+
+    /// The exported row carries the function handle. Check the parameter's
+    /// own handle and its exact group here before that context is lost.
+    pub fn rpc(&mut self, cache: &NetGuidCache, fields: &[FieldRecord], group: &str, handle: u32) {
+        let Some((row, earlier)) = fields.split_last() else {
+            return;
+        };
+        let Some(route) = parameter(row).filter(|&route| self.counts.routes.contains(route)) else {
+            return;
+        };
+        self.block(cache, earlier);
+        let value = self
+            .plan
+            .filter(|_| {
+                self.scope == SnapshotScope::Main
+                    || !matches!(route, Route::VoiceEvent | Route::VoicePriority)
+            })
+            .ok_or(Error::Unmeasured)
+            .and_then(|plan| plan.rpc(cache, route, row, group, handle));
+        self.record(std::slice::from_ref(row), route, value);
+    }
+}

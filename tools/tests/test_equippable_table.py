@@ -14,6 +14,47 @@ LOOKUP = table.EQUIPPABLE_BY_PATH
 
 
 class DefinitionTests(unittest.TestCase):
+    def test_every_priced_class_is_bound_to_its_own_display_name(self):
+        # A swap within a category would preserve the old uniqueness tests.
+        paths = {
+            "BasePistol/BasePistol": ("Classic", "sidearm"),
+            "Slim/SawedOffShotgun": ("Shorty", "sidearm"),
+            "AutoPistol/AutomaticPistol": ("Frenzy", "sidearm"),
+            "Luger/LugerPistol": ("Ghost", "sidearm"),
+            "Compact/CompactPistol": ("Compact Pistol", "sidearm"),
+            "Revolver/RevolverPistol": ("Sheriff", "sidearm"),
+            "Vector/Vector": ("Stinger", "smg"),
+            "MP5/SubMachineGun_MP5": ("Spectre", "smg"),
+            "PumpShotgun/PumpShotgun": ("Bucky", "shotgun"),
+            "AutoShotgun/AutomaticShotgun": ("Judge", "shotgun"),
+            "Burst/AssaultRifle_Burst": ("Bulldog", "rifle"),
+            "BattleRifle/BattleRifle": ("Warden", "rifle"),
+            "Dmr/DMR": ("Guardian", "rifle"),
+            "Carbine/AssaultRifle_ACR": ("Phantom", "rifle"),
+            "AK/AssaultRifle_AK": ("Vandal", "rifle"),
+            "Leversniper/LeverSniperRifle": ("Marshal", "sniper_rifle"),
+            "Boltsniper/BoltSniper": ("Operator", "sniper_rifle"),
+            "Doublesniper/DS_Gun": ("Outlaw", "sniper_rifle"),
+            "LMG/LightMachineGun": ("Ares", "machine_gun"),
+            "HMG/HeavyMachineGun": ("Odin", "machine_gun"),
+        }
+        categories = dict(sidearm="Sidearms", smg="SubMachineGuns", shotgun="Shotguns", rifle="Rifles",
+                          sniper_rifle="SniperRifles", machine_gun="HvyMachineGuns")
+        expected = {
+            "/Game/Characters/_Core/Equippable_Unarmed.Equippable_Unarmed_C": ("Unarmed", "unarmed"),
+            "/Game/Equippables/Melee/Ability_Melee_Base.Ability_Melee_Base_C": ("Melee", "melee"),
+            "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C": ("Spike", "bomb"),
+            "/Game/Characters/Deadeye/S0/Ability_Q/Gun/Gun_Deadeye_Q_Pistol.Gun_Deadeye_Q_Pistol_C":
+                ("Headhunter", "ability"),
+            "/Game/Characters/Deadeye/S0/Ability_X/Gun_Giantslayer/Gun_Deadeye_X_Giantslayer_Prototype_"
+            "FIreRatePrototype.Gun_Deadeye_X_Giantslayer_Prototype_FireRatePrototype_C": ("Tour de Force", "ability"),
+        }
+        for path, (label, category) in paths.items():
+            folder = "SniperRifles" if label == "Guardian" else categories[category]
+            name = path.rpartition("/")[2]
+            expected[f"/Game/Equippables/Guns/{folder}/{path}.{name}_C"] = label, category
+        self.assertEqual({path: (name, kind) for path, name, kind in DEFINITIONS}, expected)
+
     def test_paths_names_and_categories_are_unique_where_they_must_be(self):
         paths = [path for path, _, _ in DEFINITIONS]
         names = [name for _, name, _ in DEFINITIONS]

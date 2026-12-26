@@ -9,8 +9,8 @@ code on tag 10.
 
 Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
 `InputEventData` (a bit window). They are paired by invocation (the rows of
-one actor, object, channel, packet and time; a parameter that repeats opens a
-new invocation).
+one actor, object, channel, packet, time, group and function handle must be
+adjacent). A parameter that repeats opens a new invocation.
 `PlayerID` is a small player index (256..265 on the three
 ten-player exports measured, 256 on the one-player 12.10 export), not a
 net GUID, so it is reported as the integer on the wire and never joined to a
@@ -34,19 +34,17 @@ By default the document holds distributions and per-player counts only.
 
 from __future__ import annotations
 
-import argparse
-import functools
-import sys
 from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, load_manifest, run_json_cli
+from domain_report import closed_counts
 from input_event import BUILDS as ACTION_BUILDS
-from wire_bits import VALUE_COLUMNS, Bits, WireError, iter_selected, text_mask, valid_window
+from wire_bits import (COORDINATE_COLUMNS, OTHER_TYPED, Bits, WireError, iter_selected,
+                       require_selected_keys, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -57,9 +55,7 @@ TAG_BITS, FLAG_BITS = 4, 1
 #: Distinct payload values kept per subtype before new ones are only counted.
 PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
-_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-            "field_name", "bit_count", "raw_bits", "value_i64"]
-OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
+_COLUMNS = [*COORDINATE_COLUMNS, "field_name", "bit_count", "raw_bits", "value_i64"]
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -128,11 +124,18 @@ def _input_rows(path, build):
     # Older builds usually have no capture RPC. Check the field names before
     # loading the payloads, but always process a match on an unfamiliar build.
     if isinstance(build, str) and build not in ACTION_BUILDS:
-        with closing(iter_selected(path, ["field_name"], _mask)) as probe:
+        with closing(iter_selected(path, ["field_name"], _mask, text_columns=("field_name",))) as probe:
             if next(probe, None) is None:
                 return
-    yield from iter_selected(path, _COLUMNS, _mask, batch_size=16384, as_tuple=True,
-                             presence=OTHER_TYPED)
+
+    def checked(batch):
+        selected = _mask(batch)
+        require_selected_keys(batch, selected, _COLUMNS[:4], ("object_net_guid", "handle"))
+        return selected
+
+    yield from iter_selected(path, _COLUMNS, checked, batch_size=16384, as_tuple=True,
+                             presence=OTHER_TYPED, text_columns=("field_name", "group_path"),
+                             fill_missing=("group_path", "handle"))
 
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:
@@ -150,7 +153,7 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
     events = array() if include_events else None
     current = pid = data = None
     has_pid = False
-    last_packet = -1
+    last_packet = last_member = -1
 
     def finish():
         if current is None:
@@ -163,8 +166,8 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             counts["input events without a PlayerID"] += 1
         _event(current, data, pid, counts, subtypes, players, events)
 
-    for _, row in _input_rows(export / "fields.parquet", replay_build):
-        time_ms, packet, channel, actor, obj, name, width, raw, typed, other_typed = row
+    for ordinal, row in _input_rows(export / "fields.parquet", replay_build):
+        time_ms, packet, channel, actor, obj, group, handle, name, width, raw, typed, other_typed = row
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         else:
@@ -176,8 +179,9 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             continue
         # A repeated parameter starts another call at the same coordinates.
         # An unreadable PlayerID still occupies its slot.
-        key = time_ms, packet, channel, actor, obj
-        same = current == key
+        key = time_ms, packet, channel, actor, obj, group, handle
+        same = current == key and ordinal == last_member + 1
+        last_member = ordinal
         if not same or (has_pid if player else data is not None):
             if same:
                 counts["input event calls sharing a packet"] += 1
@@ -189,16 +193,15 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             pid = _player_id(typed, width, raw, counts, other_typed)
             has_pid = True
         else:
+            if typed is not None or other_typed:
+                raise WireError("unexpected typed value on InputEventData")
             data = (raw, width)
     finish()
 
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:  # a counter the summary would never print
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     document = {"schema_version": SCHEMA_VERSION, "build": replay_build, "include_events": include_events,
                 "players": _players(players), "subtypes": _subtypes(subtypes),
                 "summary": _summary(subtypes, players),
-                "counts": counts}
+                "counts": closed_counts(counts, COUNT_KEYS)}
     if include_events:
         document["events"] = events
     return document
@@ -213,7 +216,7 @@ _SEQUENCE_COUNT_KEYS = {
 
 
 def _event(call, data, pid, counts, subtypes, players, events):
-    time_ms, packet, channel, _, _ = call
+    time_ms, packet, channel = call[:3]
     framed = decode_window(*data)
     entry = players[pid]
     entry["events"] += 1
@@ -311,8 +314,7 @@ def _summary(subtypes, players) -> dict:
 def summarize(document: dict, out: Path):
     s = document["summary"]
     yield f"{s['events']} input event(s) from {s['players']} PlayerID value(s)"
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  tags: {s['tag_distribution']}"
     yield f"  flags: {s['flag_distribution']}"
     yield f"  bit lengths: {s['bit_length_distribution']}"
@@ -328,11 +330,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    extra = argparse.ArgumentParser(add_help=False)
-    extra.add_argument("--include-events", action="store_true")
-    options, rest = extra.parse_known_args(sys.argv[1:] if argv is None else argv)
-    return run_json_cli(__doc__, functools.partial(build, include_events=options.include_events),
-                        summarize, rest, sources=[Path(__file__)], spool_arrays=options.include_events)
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)], spool_arrays=True,
+                        switches={"include_events": "Include individual events alongside the counts."})
 
 
 if __name__ == "__main__":

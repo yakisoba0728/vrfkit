@@ -204,3 +204,26 @@ fn ordered_distinct_non_null_players_and_bounded_tag_indices() {
         assert!(test(&w).is_err());
     }
 }
+
+#[test]
+fn measured_slots_include_the_gap_between_assists_and_the_broadcast_tail() {
+    for (version, slot, count) in [
+        ("11.06", 33, 2),
+        ("12.01", 33, 3),
+        ("12.04", 33, 3),
+        ("12.08", 33, 4),
+        ("13.08", 34, 4),
+        ("china-13.11", 35, 4),
+    ] {
+        let plan = Layout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap();
+        assert_eq!(plan.parent(Route::Point), slot);
+        assert_eq!(plan.parent(Route::Base), slot - 8);
+        assert_eq!(plan.member_count(), count);
+    }
+    for version in ["12.10", "12.11", "13.00", "13.12"] {
+        assert_eq!(
+            Layout::for_branch(&format!("++Ares-Core+release-{version}")),
+            None
+        );
+    }
+}

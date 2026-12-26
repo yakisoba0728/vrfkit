@@ -94,8 +94,10 @@ def _entries(document) -> list[dict]:
         elif level is not None:
             raise ValueError("location_quantization applies only to RepMovement types")
         builds = entry.get("observed_builds")
-        if not isinstance(builds, list) or not builds or any(not isinstance(b, str) or not b for b in builds):
-            raise ValueError("observed_builds must record the replay evidence scope")
+        if (not isinstance(builds, list) or not builds
+                or any(not isinstance(b, str) or not b.strip() for b in builds)
+                or len(set(builds)) != len(builds)):
+            raise ValueError("observed_builds must list distinct, nonempty build names")
         key = (entry["field"], entry["group"], checksum)
         if key in seen:
             raise ValueError(f"duplicate scoped identity: {key}")

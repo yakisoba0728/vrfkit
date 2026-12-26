@@ -13,7 +13,7 @@ when it has an entry, so a retyped donor whose table was not regenerated fails.
 """
 import unittest
 
-import support  # puts tools/ on sys.path
+import support  # noqa: F401  (puts tools/ on sys.path)
 import extract_checksum_types as ect
 import generate_scoped_types as gst
 from check_checksum_types import (

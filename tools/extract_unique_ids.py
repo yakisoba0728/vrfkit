@@ -32,55 +32,15 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
+from atomic_io import count_lines, is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
 from domain_report import closed_counts
-from wire_bits import InputError, iter_selected, text_mask
+from wire_bits import FIELD_LABELS, ExactBits, InputError, WireError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
 WINDOW_BITS = 408
 UNIQUE_ID_FIELD = "UniqueId"
 SUBJECT_SUFFIX = "SubjectUniqueId"
 _COLUMNS = ["group_path", "field_name", "bit_count", "raw_bits", "value_str"]
-COUNT_KEYS = (
-    "rows",
-    "main rows",
-    "checkpoint rows",
-    "decoded rows",
-    "malformed rows",
-    "rows with wrong width",
-    "rows with an invalid raw window",
-    "rows truncated",
-    "rows with a missing terminator",
-    "rows with residual bits",
-    "rows with bad UTF-8",
-    "manifest players",
-    "manifest players without a subject",
-    "distinct manifest subjects",
-    "manifest subjects shared by more than one player",
-    "rows with no manifest players",
-    "distinct decoded ids",
-    "decoded ids seen on more than one row",
-    "distinct decoded types",
-    "rows matched to a manifest subject",
-    "rows not matched to a manifest subject",
-    "distinct unmatched ids",
-    "rows with a typed value_str",
-    "rows with no typed value_str",
-    "typed values matching the decoded value",
-    "typed values disagreeing with the decoded value",
-    "rows with malformed typed JSON",
-    "typed rows without a decoded value",
-)
-
-
-class _Malformed(Exception):
-    """A window that is not an exact FUniqueNetIdRepl, with its counter reason."""
-
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
 REASON_COUNTERS = {
     "wrong_width": "rows with wrong width",
     "invalid_window": "rows with an invalid raw window",
@@ -89,78 +49,39 @@ REASON_COUNTERS = {
     "residual_bits": "rows with residual bits",
     "bad_utf8": "rows with bad UTF-8",
 }
-
-
-class _WindowReader:
-    """An LSB-first bit reader over one exact payload window."""
-
-    __slots__ = ("raw", "pos", "end")
-
-    def __init__(self, raw: bytes, bit_count: int):
-        self.raw, self.pos, self.end = raw, 0, bit_count
-
-    def remaining(self) -> int:
-        return self.end - self.pos
-
-    def _take(self, width: int) -> int:
-        if width < 0 or width > self.remaining():
-            raise _Malformed("truncated")
-        start, shift = divmod(self.pos, 8)
-        value = int.from_bytes(self.raw[start:(self.pos + width + 7) // 8], "little")
-        self.pos += width
-        return (value >> shift) & ((1 << width) - 1)
-
-    def read_bits(self, width: int) -> int:
-        return self._take(width)
-
-    def read_i32(self) -> int:
-        value = self._take(32)
-        return value - (1 << 32) if value >= (1 << 31) else value
-
-    def take_bytes(self, width: int) -> bytes:
-        return self._take(width).to_bytes((width + 7) // 8, "little")
-
-
-def _read_fstring(reader: _WindowReader) -> str:
-    length = reader.read_i32()
-    if length == 0:
-        return ""
-    if length > 0:
-        units, unit_bytes, encoding = length, 1, "utf-8"
-    else:
-        units, unit_bytes, encoding = -length, 2, "utf-16-le"
-    byte_count = units * unit_bytes
-    if byte_count * 8 > reader.remaining():
-        raise _Malformed("truncated")
-    data = reader.take_bytes(byte_count * 8)
-    terminator = b"\0" * unit_bytes
-    if data[-unit_bytes:] != terminator:
-        raise _Malformed("missing_terminator")
-    try:
-        return data[:-unit_bytes].decode(encoding)
-    except UnicodeDecodeError:
-        raise _Malformed("bad_utf8") from None
+ROW_COUNTS = ("rows", "main rows", "checkpoint rows", "decoded rows", "malformed rows")
+COUNT_KEYS = (
+    *ROW_COUNTS, *REASON_COUNTERS.values(),
+    "manifest players", "manifest players without a subject", "distinct manifest subjects",
+    "manifest subjects shared by more than one player", "rows with no manifest players",
+    "distinct decoded ids", "decoded ids seen on more than one row", "distinct decoded types",
+    "rows matched to a manifest subject", "rows not matched to a manifest subject", "distinct unmatched ids",
+    "rows with a typed value_str", "rows with no typed value_str", "typed values matching the decoded value",
+    "typed values disagreeing with the decoded value", "rows with malformed typed JSON",
+    "typed rows without a decoded value",
+)
 
 
 def decode_unique_id(raw, bit_count) -> tuple[int, str, str]:
     """`(prefix, type, id)` of an exact 408-bit FUniqueNetIdRepl window."""
     if type(bit_count) is not int or bit_count != WINDOW_BITS:
-        raise _Malformed("wrong_width")
+        raise WireError("wrong_width")
     expected = (WINDOW_BITS + 7) // 8
     if not isinstance(raw, (bytes, bytearray)):
-        raise _Malformed("invalid_window")
+        raise WireError("invalid_window")
     raw = bytes(raw)
     if len(raw) < expected:
-        raise _Malformed("truncated")
+        raise WireError("truncated")
     if len(raw) > expected:
-        raise _Malformed("invalid_window")
-    reader = _WindowReader(raw, WINDOW_BITS)
-    prefix = reader.read_bits(8)
-    type_string = _read_fstring(reader)
-    id_string = _read_fstring(reader)
-    if reader.remaining():
-        raise _Malformed("residual_bits")
-    return prefix, type_string, id_string
+        raise WireError("invalid_window")
+    reader = ExactBits(raw, bit_count)
+    try:
+        result = (reader.read(8), reader.fstring(terminator="missing_terminator"),
+                  reader.fstring(terminator="missing_terminator"))
+    except UnicodeDecodeError:
+        raise WireError("bad_utf8") from None
+    reader.finish()
+    return result
 
 
 def _typed_matches(parsed, prefix: int, type_string: str, id_string: str) -> bool:
@@ -168,10 +89,6 @@ def _typed_matches(parsed, prefix: int, type_string: str, id_string: str) -> boo
             and set(parsed) == {"prefix", "type", "id"}
             and type(parsed["prefix"]) is int and parsed["prefix"] == prefix
             and parsed["type"] == type_string and parsed["id"] == id_string)
-
-
-def _label(value) -> str:
-    return value if isinstance(value, str) else "null"
 
 
 def _sorted_counts(counter: Counter, *, int_key: bool = False) -> dict:
@@ -271,17 +188,21 @@ class _Tally:
         counts["rows"] += 1
         counts[f"{scope} rows"] += 1
         counts["rows with no manifest players"] += not self._has_players
-        group = _label(row["group_path"])
-        name = _label(row["field_name"])
+        group, name = row["group_path"], row["field_name"]
+        if group is None:
+            group = "null"
+        if (not isinstance(group, str) or row["other_typed"]
+                or row["value_str"] is not None and not isinstance(row["value_str"], str)):
+            raise InputError("invalid UniqueId label or value column")
         self.groups[group] += 1
         self.field_names[name] += 1
 
         decoded = None
         try:
             decoded = decode_unique_id(row["raw_bits"], row["bit_count"])
-        except _Malformed as exc:
+        except WireError as exc:
             counts["malformed rows"] += 1
-            counts[REASON_COUNTERS[exc.reason]] += 1
+            counts[REASON_COUNTERS[str(exc)]] += 1
         else:
             self._add_decoded(decoded, scope, group, name)
         status = _typed_status(row["value_str"], decoded, counts)
@@ -309,7 +230,8 @@ class _Tally:
 
 
 def _process_table(path: Path, scope: str, tally: _Tally) -> None:
-    rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
+    rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"], require_columns=True,
+                         text_columns=FIELD_LABELS, presence=("other_typed", ("value_bool", "value_f64", "value_i64")))
     try:
         for _, row in rows:
             tally.add(row, scope)
@@ -322,21 +244,15 @@ def _process_table(path: Path, scope: str, tally: _Tally) -> None:
 
 
 def _identity_rows(identities: dict) -> list:
-    rows = []
-    for _, entry in sorted(identities.items()):
-        rows.append({**entry, "field_names": _sorted_counts(entry["field_names"]),
-                     "group_paths": _sorted_counts(entry["group_paths"])})
-    return rows
+    return [{**entry, "field_names": _sorted_counts(entry["field_names"]),
+             "group_paths": _sorted_counts(entry["group_paths"])}
+            for _, entry in sorted(identities.items())]
 
 
 def _summary(tally: _Tally) -> dict:
     counts = tally.counts
     return {
-        "rows": counts["rows"],
-        "main_rows": counts["main rows"],
-        "checkpoint_rows": counts["checkpoint rows"],
-        "decoded_rows": counts["decoded rows"],
-        "malformed_rows": counts["malformed rows"],
+        **{label.replace(" ", "_"): counts[label] for label in ROW_COUNTS},
         "distinct_ids": counts["distinct decoded ids"],
         "distinct_types": counts["distinct decoded types"],
         "manifest_players": counts["manifest players"],
@@ -398,12 +314,9 @@ def summarize(document: dict, out: Path):
            f"{s['checkpoint_rows']} checkpoint, {s['distinct_ids']} distinct id(s), "
            f"{s['matched_rows']} matched manifest subject(s), "
            f"{s['unmatched_rows']} unmatched")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
-    yield f"  prefixes: {s['prefixes']}"
-    yield f"  types: {s['types']}"
-    yield f"  group paths: {s['group_paths']}"
-    yield f"  field names: {s['field_names']}"
+    yield from count_lines(document["counts"])
+    for key in ("prefixes", "types", "group_paths", "field_names"):
+        yield f"  {key.replace('_', ' ')}: {s[key]}"
     yield f"wrote {out}"
 
 

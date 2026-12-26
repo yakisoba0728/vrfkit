@@ -42,6 +42,10 @@ def pair(actor=8, account_id=ONE, subject=ONE):
 
 
 class WireTests(unittest.TestCase):
+    def test_width_cannot_be_a_float_alias(self):
+        with self.assertRaises(WireError):
+            checker.decode(account(ONE), 408.)
+
     def test_type_checksum_and_complete_window(self):
         self.assertEqual(compatible_checksum("UniqueId", "FUniqueNetIdRepl"), 1496955607)
         for value in (ONE, TWO):
@@ -89,6 +93,49 @@ class CheckTests(TempDirTestCase):
                                    ("checkpoint_export_fields", fields, None)):
             pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / f"{name}.parquet")
         return root
+
+    def test_disagreeing_checkpoint_id_or_number_cannot_supply_a_subject(self):
+        uid, subject = pair()
+        for label in ("other", "", None):
+            rows = [uid, dict(subject, checkpoint_id=label)]
+            with self.subTest(label=label):
+                result = checker.check(self.fixture(pair(), rows, players=((8, ONE),)))
+                self.assertEqual(result["checkpoint_fields"]["verified"], 0)
+        for key in ("checkpoint_index", "actor_net_guid", "compatible_checksum", "handle", "bit_count"):
+            src = self.fixture(pair(), pair(), players=((8, ONE),))
+            path = src / "checkpoint_fields.parquet"
+            table = read_parquet(path)
+            pq.write_table(table.set_column(table.schema.get_field_index(key), key,
+                                            table[key].cast(pa.float64())), path)
+            with self.subTest(key=key):
+                self.assertEqual(checker.check(src)["checkpoint_fields"]["verified"], 0)
+
+    def test_identity_cannot_reuse_a_differently_labeled_declaration(self):
+        for name in ("checkpoint_export_groups", "checkpoint_export_fields"):
+            with self.subTest(name=name):
+                src = self.fixture(pair(), pair(), players=((8, ONE),))
+                path = src / f"{name}.parquet"
+                table = read_parquet(path)
+                pq.write_table(table.append_column("checkpoint_id", [pa.array(["other"] * len(table))]), path)
+                status, out, err = run_cli(checker.main, "--export-dir", src)
+                self.assertEqual(status, 1)
+                self.assertNotIn(ONE, out + err)
+                self.assertEqual(json.loads(out)["checkpoint_fields"]["verified"], 0)
+
+    def test_manifest_actor_must_be_a_netguid_even_on_a_match(self):
+        for key, actor in ((True, 1), (8., 8)):
+            src = self.fixture(pair(actor), [], players=((key, ONE),))
+            code, out, error = run_cli(checker.main, "--export-dir", src)
+            self.assertEqual(code, 1)
+            self.assertNotIn(ONE, out + error)
+
+    def test_checkpoint_fields_require_projection_even_with_no_selected_rows(self):
+        src = self.fixture(pair(), [], players=((8, ONE),))
+        path = src / "checkpoint_fields.parquet"
+        pq.write_table(read_parquet(path).drop(["value_str"]), path)
+        code, out, error = run_cli(checker.main, "--export-dir", src)
+        self.assertEqual(code, 1)
+        self.assertNotIn(ONE, out + error)
 
     def test_observers_match_their_own_subject_and_remain_outside_the_player_list(self):
         other = ONE.replace("a", "c")

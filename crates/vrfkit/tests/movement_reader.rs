@@ -119,50 +119,25 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
         reliable_packet(2, &block, false, None),
     ];
     let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
-    let mut frames = frame(1.25, &[], 0, &refs);
-    let mut exports = BitWriter::new();
-    exports
-        .int_packed(4)
-        .int_packed(7)
-        .int_packed(1)
-        .fstring(&format!("{CLASS}_ClassNetCache"))
-        .int_packed(1)
-        .u8(1)
-        .int_packed(0)
-        .u32(1_292_596_038)
-        .u8(0)
-        .fstring(RPC)
-        .i32(0);
     // The optional one-bit fast-forward flag is absent in this schema.
-    for (handle, name, checksum) in [
-        (1, "RemoteCharacterUpdates", 3_517_287_995),
-        (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
-        (3, "ComponentDataStream", 639_077_222),
-    ] {
-        exports.int_packed(8);
-        if handle == 1 {
-            exports
-                .int_packed(1)
-                .fstring(&format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"))
-                .int_packed(6);
-        } else {
-            exports.int_packed(0);
-        }
-        exports
-            .u8(1)
-            .int_packed(handle)
-            .u32(checksum)
-            .u8(0)
-            .fstring(name)
-            .i32(0);
-    }
-    let mut guid = BitWriter::new();
-    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
-    exports
-        .int_packed(1)
-        .i32((guid.len() / 8) as i32)
-        .extend_bits(&guid);
-    frames.splice(8..10, pack(&exports));
+    let frames = actor_frame(
+        1.25,
+        &[
+            declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
+            export_field_with_checksum(7, 0, RPC, 1_292_596_038),
+            declare_export_group(
+                8,
+                &format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"),
+                6,
+            ),
+            export_field_with_checksum(8, 1, "RemoteCharacterUpdates", 3_517_287_995),
+            export_field_with_checksum(8, 2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+            export_field_with_checksum(8, 3, "ComponentDataStream", 639_077_222),
+        ],
+        ACTOR,
+        CLASS,
+        &refs,
+    );
     let mut result = replay_preamble();
     result.extend(chunk(1, &replay_data(&frames, frames.len())));
     result
@@ -443,5 +418,75 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
             completed[index].decode_counters["movement_component_streams"],
             2
         );
+    }
+}
+
+#[test]
+fn count_only_preserves_every_prefix_field_and_checkpoint_total() {
+    for input in [&[][..], &[true][..]] {
+        let bytes = with_snapshots(replay(input));
+        let mut reference = None;
+        let base = ReadOptions::default().with_checkpoints(true);
+        for (options, retained, wire) in [
+            (base, true, false),
+            (base.with_movement_rows(false), false, false),
+            (
+                base.with_movement_wire(true).with_movement_rows(false),
+                false,
+                false,
+            ),
+            (
+                base.with_movement_rows(false).with_movement_wire(true),
+                true,
+                true,
+            ),
+            (
+                base.with_movement_rows(false).with_movement_rows(true),
+                true,
+                false,
+            ),
+        ] {
+            let mut batches = Vec::new();
+            let mut moves = [0; 3];
+            let mut snapshots = Vec::new();
+            let summary = ReplayReader
+                .read_with_options(&bytes, options, |event| {
+                    let (scope, batch) = match event {
+                        ReplayEvent::Records(batch) => (0, batch),
+                        ReplayEvent::Checkpoint(CheckpointEvent::Records {
+                            checkpoint,
+                            records,
+                            ..
+                        }) => (1 + checkpoint.identity.checkpoint_index as usize, records),
+                        ReplayEvent::Checkpoint(CheckpointEvent::Summary(snapshot)) => {
+                            assert_eq!(snapshot.movement_rows, 4);
+                            snapshots.push(format!("{snapshot:?}"));
+                            return Ok::<_, Infallible>(());
+                        }
+                        _ => return Ok(()),
+                    };
+                    moves[scope] += batch.movement_count;
+                    let n = if retained {
+                        batch.movement_count as usize
+                    } else {
+                        0
+                    };
+                    assert_eq!(batch.movement.len(), n);
+                    assert_eq!(batch.movement_provenance.len(), n);
+                    check_move_wire(batch, wire);
+                    batches.push((scope, batch.movement_count, format!("{:?}", batch.fields)));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(moves, [4, 4, 4]);
+            assert_eq!(summary.movement_rows, 4);
+            assert_eq!(summary.checkpoints.movement_rows, 8);
+            let observation = (batches, snapshots, format!("{summary:?}"));
+            if let Some(expected) = &reference {
+                assert_eq!(&observation, expected);
+            } else {
+                reference = Some(observation);
+            }
+        }
     }
 }

@@ -33,10 +33,14 @@
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
+//! | `continuous_effects` | Opt-in continuous-effect stop decoder |
 //! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
+//! | `melee` | Complete melee impact calls and individual HitResult windows |
+//! | `notifications` | Complete halo and timed-bomb notification calls |
 //! | `reset_pose` | Opt-in reader for character reset transforms |
+//! | `replicated` | Inventory, reward, asset, voice, ability tuning and force-module arrays |
 //! | `temporary_death` | Opt-in reader for temporary-death section changes |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
@@ -62,12 +66,15 @@ mod format;
 mod ftext;
 mod types;
 mod wire;
+pub use wire::{is_zero_padded, measured_version};
 
 pub mod cnc;
 
 pub mod cellular_patch;
 
 pub mod connection_status;
+
+pub mod continuous_effects;
 
 pub mod damage_assists;
 
@@ -77,7 +84,11 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+pub mod life_changes;
+pub mod melee;
+pub mod notifications;
 
+pub mod replicated;
 pub mod reset_pose;
 
 pub mod temporary_death;
@@ -117,7 +128,7 @@ pub use types::{
 
 #[cfg(feature = "array")]
 pub use array::{
-    ABILITY_CASTS_SCHEMA, ABILITY_EFFECTS_SCHEMA, ArrayDecodeStats, ArrayFieldSchema,
+    ABILITY_CASTS_SCHEMA, ABILITY_EFFECTS_SCHEMA, ArrayDecodeStats, ArrayFieldSchema, ArrayMember,
     COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310, FlattenedField, LIFE_CHANGE_BY_SECTION_SCHEMA,
     LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310, LIFE_CHANGE_SECTION_SCHEMA,
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, MAX_ELEMENTS, MAX_FIELDS_PER_ELEMENT,

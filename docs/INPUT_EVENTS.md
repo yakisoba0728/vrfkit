@@ -36,6 +36,11 @@ stops publication. The action's `player_id` is the first parameter read
 as a little-endian i32. Only `value_i64` may accompany this parameter
 and it must agree with the bytes. `InputEventData` must be untyped.
 Missing optional columns in legacy exports count as empty.
+The four required coordinates (actor, channel, packet and time) must
+be unsigned 32-bit integers. An object is optional and its nonzero GUID
+must differ from the controller actor. Two missing clocks
+cannot establish a call. Duplicate controller groups or handles and
+non-integer declaration keys stop publication.
 
 Look up the unique preceding `PlayerId` on a Bomb or Swiftplay
 end-of-round-credits PlayerState, then the last preceding `SpawnedCharacter`
@@ -70,6 +75,12 @@ It reads a 32-bit `PlayerID` as a signed integer. A lone `value_i64`
 is usable if it fits in i32. When raw bytes are present, they must be
 exactly four bytes and agree with any typed integer. A value in any
 other typed column makes the ID unusable. The tool counts unusable IDs.
+It stops on a typed projection of `InputEventData`, a non-text field
+name or group column, or an invalid call coordinate. The two parameters
+must be consecutive physical rows with matching coordinates, in either
+order. An unrelated row interrupts the pair even if filtering hides that
+row. The group and function handle must also agree when the export has
+those columns. A nonzero object GUID must differ from the actor GUID.
 In that report the fifth body bit is a continuation bit for
 tags 4 and 8 and part of the code for tag 10. Its 36-bit tag-0 `sequence`
 is the code concatenated with the clock. In all 10,427,302 same-player
@@ -195,7 +206,9 @@ flush unfinished runs at the end in first-ordinal order.
 * `prior` and `next` bracket the **first** call by strict physical row
   order on the character's `AresInventory.NewCurrentEquippable`.
   `next_after_last` starts at the last call. `following` has its own
-  brackets. Each witness includes the write ordinal and original bits.
+  brackets even on a non-item input. Every bracket must agree with
+  packet and time order. Each witness includes the write ordinal and
+  original bits.
   A missing write differs from a write of zero. The inventory route uses
   checksum 3387035138 at handle 21, shifting to 22 on the four measured
   13.09 and later builds. Verify the actor's open channel and the

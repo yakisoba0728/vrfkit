@@ -88,6 +88,22 @@ class OracleOutputTests(unittest.TestCase):
                 self.assertIsNone(parsed)
                 self.assertIn("ORACLE PASS RATE", error)
 
+    def test_reported_rate_must_agree_with_the_scored_blocks(self):
+        for rate, counts in (("100.000000", "101 / 100"), ("0.000000", "0 / 0"),
+                             ("100.000000", "9 / 10"), ("98", "10 / 10"),
+                             ("99.999999999999999999", "10 / 10"),
+                             ("100.000000000000000001", "10 / 10")):
+            with self.subTest(rate=rate, counts=counts):
+                parsed, error = guard.parse_oracle_output(
+                    self.SUMMARY.replace("100.000000", rate).replace("100 / 100", counts))
+                self.assertIsNone(parsed)
+                self.assertIn("ORACLE PASS RATE", error)
+        for rate, counts in (("33.333333", "1 / 3"), ("100.000000", "999999999 / 1000000000"),
+                             ("0", "0 / 2"), ("75.0", "3 / 4")):
+            with self.subTest(rate=rate, counts=counts):
+                text = self.SUMMARY.replace("100.000000", rate).replace("100 / 100", counts)
+                self.assertIsNone(guard.parse_oracle_output(text)[1])
+
     def test_summary_values_cannot_borrow_the_next_line(self):
         cases = {
             "Branch": self.SUMMARY.replace(

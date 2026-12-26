@@ -26,13 +26,13 @@ def window(n, tag, flag, payload, *, remaining=None):
 
 def data_row(t, packet, win, actor=CONTROLLER):
     raw, count = win
-    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, object_net_guid=None, group_path=GROUP,
+    return field_row(time_ms=t, packet_id=packet, channel_index=3, actor_net_guid=actor, group_path=GROUP,
                      field_name=events.EVENT_DATA, bit_count=count, raw_bits=raw)
 
 
 def pid_row(t, packet, value, actor=CONTROLLER, typed=True):
     kw = {"value_i64": value} if typed else {"raw_bits": struct.pack("<i", value)}
-    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, object_net_guid=None, group_path=GROUP,
+    return field_row(time_ms=t, packet_id=packet, channel_index=3, actor_net_guid=actor, group_path=GROUP,
                      field_name=events.PLAYER_ID, bit_count=32, **kw)
 
 
@@ -226,6 +226,64 @@ class PairingTests(EventsFixture):
             self.assertEqual(len(readers), 2)
             self.assertTrue(all(reader.closed for reader in readers))
 
+    def test_filtered_gaps_and_foreign_routes_never_lend_a_player_id_to_a_capture(self):
+        player, data = call(10, 9, 256, seq_event(1))
+        for rows in ([player, dict(player, field_name="Unrelated"), data],
+                     [data, dict(data, field_name=events.RPC + ".Other"), player],
+                     [player, dict(data, group_path="foreign")],
+                     [dict(player, handle=0), dict(data, handle=1)]):
+            with self.subTest(rows=rows):
+                doc = self.build(rows, include_events=True)
+                self.assertIsNone(doc["events"][0]["player_id"])
+                self.assertEqual(doc["counts"]["input events without a PlayerID"], 1)
+                self.assertEqual(doc["counts"]["PlayerID rows without an input event"], 1)
+
+    def test_legacy_columns_can_be_missing_but_do_not_hide_a_route_change(self):
+        player, data = call(10, 9, 256, seq_event(1))
+        path = self.write([player, dict(data, group_path="other")]) / "fields.parquet"
+        table = read_parquet(path).drop(["handle"])
+        for projected, expected in ((table, None), (table.drop(["group_path"]), 256)):
+            pq.write_table(projected, path, row_group_size=1)
+            result = events.build(self.export, include_events=True)
+            self.assertEqual(result["events"][0]["player_id"], expected)
+
+    def test_malformed_route_coordinates_cannot_pair_a_capture(self):
+        for key, value in (("group_path", GROUP.encode()), ("handle", 0.0), ("handle", -1)):
+            with self.subTest(key=key, value=value):
+                path = self.write(call(10, 9, 256, seq_event(1))) / "fields.parquet"
+                replace_column_value(path, key, value)
+                with self.assertRaisesRegex(ValueError, key):
+                    events.build(self.export)
+
+    def test_no_capture_call_on_a_controller_that_is_its_own_component(self):
+        pair = call(10, 9, 256, seq_event(1))
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.build([dict(r, object_net_guid=CONTROLLER) for r in pair])
+
+    def test_equal_invalid_coordinates_cannot_pair_two_capture_rows(self):
+        for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid"):
+            for value in (True, 3.0, -1, 1 << 32, None):
+                with self.subTest(key=key, value=value):
+                    path = self.write(call(10, 9, 256, seq_event(1))) / "fields.parquet"
+                    replace_column_value(path, key, value)
+                    if value is None and key == "object_net_guid":
+                        self.assertEqual(events.build(self.export)["summary"]["events"], 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, key):
+                            events.build(self.export)
+
+    def test_binary_rpc_labels_cannot_silently_match_capture_names(self):
+        path = self.write(call(10, 9, 256, seq_event(1))) / "fields.parquet"
+        replace_column_value(path, "field_name", events.EVENT_DATA.encode("ascii"))
+        with self.assertRaisesRegex(ValueError, "field_name"):
+            events.build(self.export)
+
+    def test_input_data_is_a_raw_window_even_with_a_false_or_zero_overlay(self):
+        player, data = call(10, 9, 256, seq_event(1))
+        for column, value in (("value_i64", 0), ("value_bool", False), ("value_str", ""), ("value_f64", 0.)):
+            with self.subTest(column=column), self.assertRaisesRegex(ValueError, "InputEventData"):
+                self.build(player, dict(data, **{column: value}))
+
     def test_a_player_id_and_its_data_pair_in_either_order(self):
         win = window(41, 1, 0, 3)
         data_first = [data_row(1000, 1, win), pid_row(1000, 1, 258)]
@@ -383,7 +441,7 @@ class PairingTests(EventsFixture):
             "bit_lengths", "sequence"})
 
     def test_unrecognised_members_of_the_rpc_are_counted_and_skipped(self):
-        stray = field_row(time_ms=1000, packet_id=1, actor_net_guid=CONTROLLER, group_path=GROUP,
+        stray = field_row(time_ms=1000, packet_id=1, actor_net_guid=CONTROLLER, channel_index=3,
                           field_name=f"{events.RPC}.Surprise", bit_count=8, raw_bits=b"\x01")
         other = field_row(time_ms=1000, packet_id=1, actor_net_guid=CONTROLLER, group_path=GROUP,
                           field_name="SomeOtherRPC.PlayerID", bit_count=32, value_i64=1)

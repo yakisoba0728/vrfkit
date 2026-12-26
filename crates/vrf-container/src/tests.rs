@@ -735,7 +735,7 @@ fn a_compressed_archive_with_the_decoder_reaches_the_codec() {
     );
 }
 
-/// An archive the codec currently panics on is a clean decompression error on
+/// An archive that panicked upstream is a clean decompression error on
 /// both archive paths. Whether the codec panics or returns `Err` on it is the
 /// codec's choice, so only the variant is asserted; the boundary itself is
 /// pinned by `the_codec_panic_boundary_turns_a_panic_into_an_error`.
@@ -900,20 +900,16 @@ fn decompress_checkpoint_into_replaces_a_nonempty_buffer_when_uncompressed() {
     assert!(stale.is_empty(), "an error leaves nothing behind");
 }
 
-/// LZNA: a memset quantum (0x4000 x 0x11), then a whole match of distance 1
-/// over the last 16 bytes. The codec returns `Ok` after reading output it never
-/// wrote, which must not come from what a reused buffer held.
+/// An LZNA memset quantum (0x4000 x 0x11) followed by a whole match of
+/// distance one. Every copied byte becomes the source for the next byte,
+/// regardless of the caller's initial buffer contents.
 #[cfg(feature = "oodle")]
 #[test]
 fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
     let stream = [0x0C, 0x05, 0x7F, 0xFF, 0x11, 0x3F, 0xFF, 0x80, 0x00];
     let archive = archive_claiming(0x4010, &stream);
     let payload = replay_data(archive.len() as i32, 0x4010, &archive);
-    // The codec repeats the one byte it wrote, then copies zeros where the
-    // reference LZ copy would go on repeating it: pinned as deterministic, not
-    // as the right plaintext, so a codec that repeats it may change this.
-    let mut expected = vec![0x11; 0x4001];
-    expected.resize(0x4010, 0);
+    let expected = vec![0x11; 0x4010];
 
     type Decode = fn(&[u8], &mut Vec<u8>);
     let entry_points: &[(&str, &[u8], Decode)] = &[

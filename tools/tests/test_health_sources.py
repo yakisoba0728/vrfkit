@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import combat_actors
 from movement_evidence import Actors
 import test_combat_actors as roster
@@ -172,6 +172,11 @@ class TestSources(unittest.TestCase):
                 self.assertIsNone(r.describe(event(224))["origin"])
         self.assertIsNone(sources()[0].describe(event(220))["origin"])
         self.assertIsNone(sources()[0].describe(event(222))["origin"])
+
+    def test_noninteger_channels_cannot_supply_a_unique_transform_clock(self):
+        read, writes = sources([(602, clock(channel_index=7.0))])
+        self.assertEqual(writes[0]["status"], "health_evidence_actor")
+        self.assertIsNone(read.describe(event())["clock_basis"])
 
     def test_clock_must_be_unique_allow_later_packet_only_in_same_tick(self):
         read, writes = sources()

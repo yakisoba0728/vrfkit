@@ -1,9 +1,9 @@
 # Rust reader
 
-The `vrfkit` crate exposes `ReplayReader` alongside its CLI. It runs the same
-main-stream parser, raw preservation and typed overlay as `validate` and
-`export`, with synchronous callbacks instead of output files. There is no
-second decoder to keep in sync.
+`ReplayReader` runs the same main-stream parser, raw preservation and
+typed overlay as `vrfkit export`. It lends records to synchronous callbacks.
+The `validate` command shares its network framing and block verdict. Use
+the Reader or `diag` for value-decoder counters.
 
 Available from source only: the workspace crates are not published to
 crates.io, and API compatibility follows the source revision you pin (this
@@ -90,8 +90,9 @@ bounded info prefix and the declared Header payload, then releases them.
 
 If you already have the bytes, `reader.read(&bytes, callback)` borrows them
 without another whole-file copy. Both input paths use the same decode pass,
-callback ordering and quality counters. The CLI commands (`inspect`, `validate`, `diag`, `export`) use the same file
-input source; `export --checkpoints` adds an independent checkpoint cursor. See
+callback ordering and quality counters. The CLI commands (`inspect`,
+`validate`, `gameplay`, `diag` and `export`) share the file input source.
+`export --checkpoints` adds an independent checkpoint cursor. See
 [CLI file input](CLI_INPUT_STREAMING.md).
 
 File-input memory scales with buffered Event and optional Checkpoint bodies,
@@ -187,6 +188,19 @@ from the input and includes the final GUID/path snapshot, sorted by GUID.
 An object path learned later must not be interpreted as proof that the same
 mapping was already known at an earlier timestamp.
 
+During the callback, `batch.schema` borrows the declarations and GUID
+paths active at the end of that packet. Each checkpoint uses its own
+tables. The final partial flush sees the end of its stream. Updates in
+a later packet stay invisible even when its timestamp is earlier. This
+view cannot distinguish two changes within one packet.
+
+* `field(path, handle)` looks up the exact case-sensitive group and
+  zero-based slot. It returns the rendered name and compatible checksum,
+  including zero. Missing groups and undeclared slots return `None`.
+* `gameplay_tag(index)` looks up the network tag name.
+* `guid(net_guid)` returns the registered path and optional outer GUID.
+  An unknown GUID returns `None`. A top-level path has no outer.
+
 **Callbacks are provisional until `read` returns successfully.** A later
 container or frame error cannot undo records already delivered. If publishing
 partial output would be wrong for your application, stage it and commit only
@@ -196,6 +210,8 @@ Return `Err(your_error)` from a callback to stop delivery. `ReadError::Consumer`
 returns the original error type and value; no later callback runs. A frame
 reader may finish unwinding its current chunk, but a later parser error does
 not replace the consumer error. Parser and I/O errors use `ReadError::Replay`.
+The portable Oodle reader rejects compressed quanta that request an
+unsupported checksum. Bitknit and LZNA history is local to one archive.
 A panic inside the third-party Oodle decompressor on corrupt compressed data is
 caught and reported as a container error
 (`ContainerError::OodleDecompression("decoder panicked: ...")`, wrapped in
@@ -254,16 +270,28 @@ Inspect the separate evidence:
   increments `failed_reopens_while_open` without emitting a synthetic close.
   A failure decoding the assembled open cannot retire a newer actor on the
   channel. An explicit close on the final fragment still closes the channel.
-  Rejected fragments retain their raw payloads.
+  Rejected fragments retain their raw payloads. An actor open requires a
+  nonzero GUID. A null archetype supplies no controller path.
+- `network.framing_residuals` and the `net_main` and `net_checkpoint` objects
+  in `vrfkit diag` report four additional measurements, including zeroes.
+  `malformed_packet_bits` counts the packet tail from the first failed bunch
+  through the bit before the sentinel. If the sentinel is missing, it counts
+  every supplied bit. `rep_layout_export_bits` counts entire unsupported
+  export windows, including their discriminator. `package_map_tails` counts
+  successfully read GUID lists followed by unused data, and
+  `package_map_tail_bits` measures that data. The four diagnostics stay
+  separate from `skipped_bits`, the flat `NetStats::counters()` list and
+  the export manifest.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up
   to 32 frequent identities; `stream_failures` retains up to 32 descriptions.
 - `frame_skips`, trailing-byte counts, unknown chunks and non-finite frame
   times identify material that was not fully interpreted.
-- Row counts measure emitted data, not gameplay-semantic coverage. Raw field
-  windows remain additive to typed values. Successfully decoded movement does
-  not necessarily retain a duplicate raw RPC, as in the existing export.
+- Row counts describe the decode. In particular, `movement_rows` includes
+  moves counted without materializing them. Successfully decoded movement may
+  omit a duplicate raw RPC, as in the existing export. Raw field windows
+  remain available alongside typed field values.
 
 The shared CLI implementation is also callable through `run_cli`, which
 preserves command-line output and exit codes. Use `ReplayReader` for a
@@ -328,19 +356,336 @@ Lower-level integrations can continue using
 `vrf_schema::NetGuidCache::with_limits` directly. Creating a separate cache
 does not configure a `ReplayReader` call.
 
+## Declaration-checked wire values
+
+For a native [credit history and purchase ledger](GAMEPLAY_API.md#credit-histories-and-purchases),
+use `gameplay::economy::read_path`. Its builder checks each selected raw
+field against packet declarations. It can share a read with other consumers.
+
+Two low-level checks are available in `vrf-decode`.
+`measured_version(branch)` accepts an exact full measured replay branch and
+returns its suffix, preserving `china-` where present. Individual routes
+can have narrower coverage. `is_zero_padded(raw, bits)` checks both the
+exact number of stored bytes and any unused high bits in the last byte.
+It makes no claim about the payload layout.
+
+Use `ReadOptions::with_wire_routes(&[Route::MultiContents])` to select
+the observations you need alongside the original field rows. Pass
+`with_wire_values(true)` to request every route. The last selection
+replaces earlier choices for both the main stream and any enabled
+checkpoints. Repeating a route is harmless. An empty slice or
+`with_wire_values(false)` disables capture, the default.
+
+`batch.wire_routes` and `counts.routes` identify the selected routes even
+in an empty packet or snapshot. `counts.iter()` still reports every
+route in `Route::ALL` order. Use `counts.routes.contains(route)` to
+distinguish an unselected route from a selected route with zero
+observations. `counts.routes.iter()` visits just the selected identities.
+
+The reader checks the full replay branch, the current object or
+function group, the parameter handle, and
+the names and checksums of the live declarations. Each array must consume
+its entire declared window. Asset words must be contiguous in one content
+block on the same channel, actor and object. This option leaves the raw
+rows, overlay, field ordinals, Parquet schemas and existing counters intact.
+
+```rust
+use std::convert::Infallible;
+use vrfkit::{ReadOptions, ReplayEvent, ReplayReader, wire::{Route, Value}};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut writes = 0_u64;
+    let summary = ReplayReader.read_path_with_options(
+        "match.vrf",
+        ReadOptions::default().with_wire_routes(&[Route::MultiContents]),
+        |event| {
+            if let ReplayEvent::Records(batch) = event {
+                for observation in batch.wire_values.unwrap() {
+                    let source = &batch.fields[observation.fields.clone()];
+                    if let Ok(Value::MultiContents(delta)) = &observation.value {
+                        assert_eq!(source.len(), 1);
+                        writes += delta.writes.len() as u64;
+                    }
+                }
+            }
+            Ok::<(), Infallible>(())
+        },
+    )?;
+    let counts = summary.wire_counts.unwrap();
+    let items = counts.get(Route::MultiContents);
+    assert_eq!(writes, items.elements);
+    println!("{} updates, {writes} item writes", items.decoded);
+    Ok(())
+}
+```
+
+| Route | What the observation contains |
+|---|---|
+| `SlotModifiers` | Two component references on earlier builds or two inline slot and compatibility byte pairs. |
+| `MultiContents` | The new capacity and explicit zero-based writes. Capacity zero clears the list. An absent index carries no new reference. |
+| `AttachmentDataAssetIds` | One or two complete asset IDs, each four signed words in A, B, C, D order. |
+| `Skin`, `SkinLevel`, `Charm`, `CharmLevel`, `Chroma` | One complete four-field asset ID. The route comes from the chained member checksums. No catalogue names are inferred. |
+| `TeamSwitches`, `AllSwitches` | The voice request's switch pairs, including the explicit empty pair. Only team requests have carried two pairs. |
+| `SpecificAllies` | Two actor references in a team voice request. Playback is unknown. |
+| `PredictedForceModules` | An explicitly empty array or one module with source, module, character, duration, replicated timestamp, respawn number and context actor. |
+| `ForceCleanup` | Unique handle numbers and three-bit module codes in wire order. |
+| `TrackedRewards` | New capacity and sparse writes to the nine reward words, name, localized text history, instances, grant strategy and source. |
+| `InputCapture` | A main-stream controller call with a signed player ID and a typed `InputEvent`. The two consecutive parameter rows belong to this single RPC. |
+| `EffectStop` | One main-stream continuous-effect stop with its ID, source, local and transient flags, optional numeric stop code and optional movement clock. |
+| `MeleeImpact` | One main-stream hit result with trace, impact, references, bone name and optional backstab flag. |
+| `ActiveEffects` | One complete `ServerActiveEffects` array with source, class, flags, transform members, clock and tagged float, vector and object lists. |
+| `AbilityTunings` | One complete `ReplicatedAbilityTunings` array with the live tag name, numeric type code, four explicit value fields and the class package when present. |
+| `HaloAction` | A character's complete `UpdateHalosEvent` with an optional numeric communication action. |
+| `BombBeep` | A timed bomb's complete `MulticastBeep` with an optional numeric tick state. |
+| `ZoomTransition`, `ZoomCooldown` | Two-bit `TransitionState` and `CooldownOption` codes with the source component identity. |
+| `VoiceEvent` | Wwise event NetGUID, name and outer package within a team or all-player voice request. |
+| `VoicePriority` | The request kind and transmitted three-bit priority code. |
+| `GameplayEffects` | One `ActiveGameplayEffects` FastArray delta with signed keys, deletion IDs and all changed items, including both nested arrays and context references. |
+| `DamageBase`, `DamagePoint` | A complete main-stream damage notification including optional credit, icon, assist and section fields. Point adds two impact positions, a direction, a normal and bone and penetration evidence. |
+| `Heal`, `OverhealDecay` | The amount and the transmitted section result and signed delta. Each omitted heal source stays absent. |
+| `SectionLifeChange` | A complete ordered section broadcast with server status, character, clock, respawn number and event index. |
+
+An enabled batch with no matches has `Some(&[])`. Disabled capture uses
+`None` for both `wire_values` and `wire_counts`. Observation ranges index the
+current packet's `fields` slice and restart with each callback. A single
+parameter observation covers just its parameter, even if another part of
+that RPC requires a raw fallback. `InputCapture`, `EffectStop`,
+`MeleeImpact`, `HaloAction`, `BombBeep` and the five health routes check a complete call and
+cover its parameters or the refused call's retained rows. Check the enclosing read's quality counters too.
+
+`Counts::iter()` covers every supported route, including zeros. Each
+`observed` is either `decoded`, `unmeasured` on this branch, a declaration
+refusal, or a wire error. Refusals keep their source range and typed error.
+Successful `consumed_bits` counts retained payload windows, including
+internal framing. Whole-call routes with parameter rows exclude the outer
+RPC headers and terminator. `elements` counts explicit writes or complete
+calls, and `leaves` counts their members or direct arguments.
+Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
+Keep references in the scope that supplied them.
+
+For `VoiceEvent` and `VoicePriority`, `VoiceRequest` records whether the
+function was `TriggerVOLineToTeam` or `TriggerVOLineToAll`. Each observation
+covers one parameter and checks the source component, its outer actor
+and the current parameter declaration. A request can include additional
+recipient flags. Hearing and playback cannot be established from these
+parameters. Keep repeated requests and any adjacent raw fields.
+
+For `ZoomCode`, use the observation's route to distinguish the two
+properties. `ZoomMultiplier` can send either one. `AnimatedZoom` has sent
+only `CooldownOption` with value 1. The reader checks each property's live
+declaration and its component's name and owning actor. A zero is a real
+write. A missing write supplies no value. Repeated writes stay separate.
+
+For `HaloAction` and `BombBeep`, `None` means an exact nine-bit call without
+an argument. A value requires the correct live parameter group. An empty
+call may precede that group, but a conflicting declaration still fails.
+Each call contributes one element. For a present argument, count one leaf
+and its seven or three bits. For an empty call, count zero leaves and the
+nine bits of the complete source row. On 13.09 only empty beeps were
+observed. The standalone decoder is
+`vrf_decode::notifications::Notification::decode_rpc`. No action labels
+or audible playback are inferred.
+
+For `InputCapture`, the exact RPC includes a clear prefix, canonical
+headers for `PlayerID` then `InputEventData` and a final zero handle.
+Each decoded call contributes one element, two leaves and the combined
+bit count of its two parameter windows. The outer RPC header bits do
+not belong to either window. A checkpoint or an unsupported input
+branch yields no decoded controller input. The standalone
+`vrf_decode::input_event::Layout::for_branch` gives a reusable decoder
+for `decode_rpc` and the single-parameter `decode`. See
+[Input events](INPUT_EVENTS.md) for the six variants and their limits.
+A controller ID is independent of a NetGUID. The equip trailer remains
+a separate flag. No input alone proves a completed action. For preceding
+state, character and item writes, see
+[`gameplay::InputTimeline`](GAMEPLAY_API.md#controller-inputs-and-inventory).
+
+For `EffectStop`, the first row's object NetGUID names the
+`EffectManager`. Its outer must match the row's actor NetGUID. Keep the
+manager and all four ID members together. A stop may repeat or have no
+corresponding play. The two source forms are FName index zero and the
+unnumbered inline name `DedicatedServerWorldSourceID`. The only measured
+two-bit `stop_effect_type` is `Some(1)`. No label is established.
+An omitted code or clock stays `None`, and the transmitted clock value
+`-1.0` stays `Some(-1.0)`. Each call counts as one element with four
+to six parameter windows. `consumed_bits` sums those windows. The
+standalone `vrf_decode::continuous_effects::Layout::decode_stop` checks the
+whole RPC including its clear prefix, parameter order and exact terminator.
+Its caller must verify the declarations and manager identity.
+
+For `ActiveEffects`, the source is the parent field only. Its bit count
+includes all framing. `elements` counts transmitted items and `leaves`
+counts each item's direct members once, including one per transmitted
+tagged list. The reader checks the `EffectManager` outer, class packages,
+live member declarations and gameplay tag names. `Tagged::tag_index` is
+local to the current pass. `vector_249` keeps the three transmitted doubles
+without assigning the unnamed vector a meaning.
+
+Each checkpoint is independent. An absent member stays `None`, an explicit
+empty list is `Some(vec![])` and a zero NetGUID is `Some(0)` for a present
+optional reference. The first item normally has a full set of scalar and
+transform members. Only 13.04 had the measured sparse first item. Later
+checkpoint items can contain just the effect ID, class and clock. An empty
+`VectorValues` with neither child declared is accepted only in checkpoints
+on 13.01, 13.02, 13.04 and 13.05. A partially declared pair is refused.
+
+For an isolated parent, use `vrf_decode::continuous_effects::Layout::for_branch`
+and `decode_active` with the original `SnapshotScope`. This decoder checks the
+array bytes and layout. Its caller must check the declarations and references.
+A snapshot alone establishes neither a play nor a stop.
+
+For `GameplayEffects`, `GameplayEffectSource` distinguishes six retained
+windows. The reader checks the owning actor and component, the replay
+branch, the stream, the 37-slot ClassNetCache declaration and the 63-slot
+component group. Changed items require all fifteen direct member signatures,
+the nested signatures actually transmitted, and live definition and attribute
+owner paths. The wall trap routes also require its current actor class.
+
+| Source | Window charged to `consumed_bits` |
+|---|---|
+| `AbilitiesAndBuffs`, `Chained` | The handle-1 body only. The reader also checks the original enclosing header, exact end and body equality. |
+| `Named` | The retained `ActiveGameplayEffects` parent. Parameter fragments alone produce a refusal. |
+| `RepLayoutTail`, `WallTrap`, `WallTrapTail` | The complete preserved window including the handle and length prefix. |
+
+Only `Chained` and `RepLayoutTail` have measured checkpoint layouts.
+`elements` counts each deletion and change. `leaves` counts one ID per
+deletion and fifteen direct member windows per change. The modified
+attributes and evaluated magnitudes are independent lists. Keep source,
+causer and associated NetGUIDs local to the same stream. A reference
+alone does not establish player credit. The original stand-alone decoder
+also accepts unaligned windows via `gameplay_effects::decode_reader`.
+Use `class_net_cache_body` to check and strip one exact envelope. The
+[gameplay effect history](GAMEPLAY_API.md#gameplay-effect-histories)
+joins main-stream observations by actor, component and replication ID.
+
+For `AbilityTunings`, each `AbilityTuning` has a `tag_name` resolved in the
+current pass, the six original `values` and the outer `class_package` of
+a nonzero class reference. Keep the boolean, signed integer, float and
+class NetGUID together. A true boolean can coexist with a nonzero class.
+The three-bit `type_code` stays numeric. A transmitted zero NetGUID has
+`class_package == None`. A missing class registration for a nonzero reference
+rejects the entire observation.
+
+The reader checks the owning `AbilityTuning` component, all seven declarations,
+unique `AbilityTuning.` tags, class packages, and exact member windows. The
+measured arrays contain 1 through 7, 9, 10, 14 or 19 elements. They occurred
+on 12.09, 12.11, 13.01, 13.02, 13.04 through 13.06, 13.08 through 13.11 and
+china-13.11. Each element counts as six leaves. The source covers just the
+parent. `vrf_decode::replicated::ability_tunings` checks its bytes alone.
+The caller supplies declaration and registry checks when using it directly.
+
+For `MeleeImpact`, the source row identifies the weapon and its melee
+attack component. The hit result has separate NetGUIDs for the physical
+material, hit actor and hit component. Zero is a null reference. A hit can
+carry an actor with no component, or a bone name without an actor. The
+reader checks the source component's outer, the material package and
+every nonzero hit component's outer in the live GUID cache.
+
+The trace fraction locates the hit along `trace_start` to `trace_end`.
+Positions retain whole replay units. Divide each signed normal component
+by 32767 for its fixed-point value. An omitted impact point, impact normal,
+penetration depth, item or backstab flag stays `None`. The only transmitted
+backstab value observed was true. A hit alone establishes neither damage
+nor a kill. One call counts as one element with one or two parameter
+windows. The layout was observed on 26 of the 29 measured builds. It is
+disabled on 12.10, 12.11 and 13.00, and in checkpoints.
+
+For a standalone `HitResult` field use `vrf_decode::melee::decode` on
+`raw_bits` and `bit_count`. Use `vrf_decode::melee::decode_rpc` on the complete
+bounded RPC to preserve the backstab argument. Both require the caller to
+check the exact melee declarations, branch and references.
+
+For `TrackedRewards`, resize the list first and apply each write at its
+zero-based index. An omitted member retains its prior value, which may be
+unknown. A capacity of zero clears the list. The measured one-slot update
+with no writes has `trailing_zero == true`. The reader requires the parent
+at handle 21 through 12.03 or 18 from 12.04 and checks all fourteen member
+declarations, including those with no writes. It reads the original parent
+window even on builds without exported child rows.
+
+Each `RewardWrite::words` entry is `Option<[u8; 4]>`. For example,
+`write.words[1].map(u32::from_le_bytes)` preserves the transmitted bit
+pattern and distinguishes a missing entry from a written zero. The samples
+do not establish signedness or an engine type. The localized name is a
+complete `FTextTree`, with ordered format arguments and string-table keys.
+
+For a lower-level caller, `vrf_decode::replicated` exposes the standalone
+window decoders. That caller must check the branch, group, parent and
+member declarations before invoking them.
+
+### Damage and health calls
+
+For a full history, see [damage and health histories](GAMEPLAY_API.md#damage-and-health-histories).
+Pass `vrfkit::wire::health::ROUTES` to `ReadOptions::with_wire_routes` for
+the five broadcasts. Match `Value::Health(call)` and then `call.update`.
+The reader checks one original RPC at a time, including its prefix, packed
+argument positions and widths, and the final terminator. A reserved slot
+with a missing function name contributes a refusal. A failed check never
+produces a partial typed call. All five routes use the main stream.
+
+`call.rpc_bits` measures the original bounded call. `call.parameter_bits`
+is the sum of its direct fields and equals its contribution to
+`consumed_bits`. Each successful call contributes one element and
+`call.parameter_count` leaves. The observation also spans every expanded
+section row immediately preceding its parent. The reader compares their
+names, coordinates, widths, bits and typed values with the original list
+and counts the list only once.
+
+- `Update::Damage` keeps taken and dealt damage separately. `point` is
+  present only on Point notifications. A missing section array is allowed
+  only on the measured post-death form. A zero component in a present
+  section stays zero. An indexed bone zero has no inline name.
+- The damage icon first appears in the 13.10 layout. A present zero byte
+  carries no inferred icon label. Assists preserve the raw player-state
+  reference, equipment role and tag index. The live declarations supply
+  static equipment packages and tag names. Resolve dynamic actors in the
+  same main stream before attributing an assist.
+- `Update::Heal` distinguishes an omitted instigator, pawn or causer from
+  an explicit null. The shorter forms require a matching placed actor or
+  a measured character, section and branch. For a placed actor, `placed_actor`
+  preserves the object, world and section names from the live registry.
+- `Update::OverhealDecay` and `Update::SectionLifeChange` retain section
+  signs exactly. Treat the section result and delta as separate observations.
+  Summing the deltas does not establish a character's total health.
+
+For a standalone array, select `vrf_decode::life_changes::Layout` by the
+verified function and parent slot. Its `decode` method requires one exact
+nonempty list. The caller checks the group, member declarations, expected
+count and any emitted child rows. `damage_assists::Layout::for_branch`
+disambiguates the two three-member assist layouts.
+
 ## Movement source identities
 
 Each `ReplayEvent::Records` batch supplies `movement_provenance` in the same
 order and with the same length as `movement`. It identifies the actual initial
 and completing packets, actor/object/channel, content block, RPC callback,
-sparse update index, property occurrences and move ordinal. Every Reader call
-captures this companion slice; consumers can borrow it or clone selected rows.
+sparse update index, property occurrences and move ordinal. The default Reader
+captures this companion slice. Consumers can borrow it or clone selected rows.
 The CLI's existing Parquet schema and collection path remain unchanged.
+
+When you only need fields, actor changes or gameplay evidence, pass
+`ReadOptions::default().with_movement_rows(false)`. The decoder still
+checks the complete RPC. The packet's `movement_count` includes every
+decoded move up to a failure. The `movement` and `movement_provenance`
+slices stay empty and `movement_wire` is `None`. A failed RPC retains the
+same raw payload in `fields`. The main and checkpoint `movement_rows`
+totals include these moves. With row capture enabled, `movement_count`
+equals `movement.len() as u64`.
+
+Disabling rows also turns off wire capture for movement. A subsequent
+`with_movement_wire(true)` enables both. This is independent of
+`with_wire_routes`, which controls companion values for field rows.
 
 With [`ReadOptions::with_movement_wire(true)`](MOVEMENT_PROVENANCE.md#optional-move-fields),
 `movement_wire` adds one `MovementWire` per move in main and enabled
 checkpoint batches. This includes successfully decoded prefixes even when
 the full RPC is also preserved. The field is `None` by default.
+
+For a single bounded RPC, `vrf_movement::RpcDecodeReport::decode` and
+`decode_raw` return both `counts` and an optional outer framing `failure`.
+`counts.error_count` counts recoverable losses separately. Check
+`report.requires_raw()` before discarding the original RPC. A decoded
+prefix can survive even when the batch ends on a broken property header.
 
 See [Movement provenance](MOVEMENT_PROVENANCE.md) for field definitions,
 repeated-property limits and the streaming diagnostic example. Numeric values
@@ -512,6 +857,75 @@ that optional ID alongside the original `ContainerError`. See the
 [final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.
 
+## Direct checkpoint reads
+
+For a file-backed snapshot query, open a `CheckpointReader`. The index
+uses file order and stores the transmitted times separately. It works
+without the `export` feature.
+
+```rust
+use std::convert::Infallible;
+use vrfkit::{CheckpointEvent, CheckpointReader, ReadOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = CheckpointReader::open("match.vrf")?;
+    let Some(location) = file.at_or_before(90_000) else {
+        return Ok(());
+    };
+    let mut fields = 0_u64;
+    let summary = file.read(location.checkpoint_index, ReadOptions::default(), |event| {
+        if let CheckpointEvent::Records { records, .. } = event {
+            fields += records.fields.len() as u64;
+        }
+        Ok::<(), Infallible>(())
+    })?;
+    assert_eq!(fields, summary.field_rows);
+    println!("{} fields at {} ms", fields, location.time1);
+    Ok(())
+}
+```
+
+- `metadata()` returns the preamble. `checkpoints()` lends the locations in
+  file order. Each has the zero-based checkpoint index, absolute outer
+  header offset, chunk payload size, archive size and both header times.
+- `at_or_before(ms)` selects the greatest `time1` at or below the requested
+  time. Ties select the later file ordinal. Times may be out of order.
+  The result is `None` before every snapshot. The reader returns the
+  snapshot itself and makes no claim about the state between snapshots.
+- `read(index, options, callback)` emits only that checkpoint's callbacks,
+  including its summary, and returns the detached summary on success. An
+  explicit seek always reads its target. The `checkpoints` option only
+  controls stream traversal. Schema limits, movement and wire options apply
+  to each read. Block `field_row_start` begins at zero in each direct read.
+  Sequential callbacks retain the global checkpoint table offset.
+- Repeated reads, backward seeks and reads after a failed callback or
+  archive all start with fresh decoding state. Unknown ordinals return
+  `ReadError::Replay(ReplayError::CheckpointIndex { .. })` before callbacks.
+
+For a typed view of [saved cast positions](GAMEPLAY_API.md#saved-cast-positions),
+pass the open index to `gameplay::abilities::read_checkpoint`. It returns
+the selected snapshot and its ordinary `CheckpointSummary`. Player and
+character evidence from the completed snapshot stays separate from the
+evidence available at the original field.
+
+Opening validates the preamble, outer extents and checkpoint headers.
+Malformed headers stop indexing. The scan skips archive bodies, ReplayData
+and Event bodies. Unsupported branches can still be indexed. Reading a
+valid ordinal checks branch support before fetching the body. Selected
+snapshots use the stream decoder and its size limits. The index holds no
+account or declaration text from the snapshots.
+`open_with_limit(path, maximum)` bounds the retained location count. The
+default is 1,048,576 entries and refusal is
+`ReplayError::CheckpointIndexLimit`. The reader reuses one encoded and one
+decoded buffer across seeks. Keep the file unchanged while it is open.
+Length changes and selected header mismatches can be detected, but this
+cannot guarantee isolation from concurrent same-length edits.
+
+At the container layer, `vrf_container::read_checkpoint_header_with_id`
+reads the three bounded strings and three fixed words at the start of a
+range-checked checkpoint payload. The returned `CheckpointHeader.archive`
+range is relative to the payload and the input is left at its start.
+
 ## Migrating from 0.8.2 to 0.9.0
 
 CLI arguments and Parquet column schemas are unchanged (new manifest keys and
@@ -622,7 +1036,8 @@ unconstructed `NetError` variants `MalformedPacket`, `PartialSequence` and
 match arms. Register declarations through `NetGuidCache` so its limits and
 lookup tables stay in sync. `NetGuidCache::get_group_by_index_mut` and
 `NetFieldExportGroup::merge_from` are gone. `SchemaLimits::with_max_lookup_rebuilds`
-sets the per-cache rebuild budget, which defaults to 256.
+limits path spelling changes and index replacements to 256 per cache by
+default. These declarations now update only the affected keys.
 `with_max_guids` and `with_max_retained_string_bytes` limit live GUID entries
 and text in each cache. `NetGuidCache::set_net_guid_path` now returns
 `Result<(), SchemaError>` and `set_field_on_group` returns `Result<bool, SchemaError>`.
@@ -662,12 +1077,26 @@ in an otherwise clean walk. The single-object routes count repeated
 indices with other preflight failures in `array.errors`. The existing
 low-level walks continue to return repeated entries.
 
+Use `StructArrayDecoder::decode_checked` with `Some(schema)` when projecting
+members against live declarations. The supplied predicate sees an
+`ArrayMember` for every encountered field before descent, including nested
+containers. Return false for any unsupported declaration. The walk also
+requires unique keys, exact byte storage, zero padding, minimal packed
+headers and explicit terminators. With a schema only a nonempty array
+with no updates may carry one extra zero byte. Pass `None` for a flat
+array. This rejects every trailer and visits each member as a leaf.
+A refusal or malformed window returns
+`None`, even if some fields were already encountered. Keep the raw parent
+and defer side effects until the walk succeeds. The existing salvage
+methods retain their original behavior.
+
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
 or check values it has no reason to retain.
 
 | Crate | Addition |
 |---|---|
+| `vrf-bitio` | `BitReader::read_minimal_int_packed` consumes a packed integer and returns `Ok(None)` for a redundant high group. A canonical zero returns `Ok(Some(0))`. Errors and cursor behavior match `read_int_packed`. |
 | `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
 | `vrf-bitio` | `MAX_ARCHIVE_FSTRING_BYTES` bounds an archive string body at 1 MiB including any terminator. Container metadata, schema paths, streaming levels and channel names share this bound. Field-specific limits still apply. |
 | `vrf-bitio` | `BitReader::validate_fstring(max_bytes)` checks and consumes the same UTF-8 or UTF-16 window as `read_fstring` without allocating. It is available with default features disabled. A trailing null is optional. `read_terminated_fstring` and `validate_terminated_fstring` require a null for every nonzero length. A missing null consumes the declared body and reports `InvalidString` at the length prefix. Both validators work without `alloc`. |
@@ -691,4 +1120,9 @@ or check values it has no reason to retain.
 | `vrf-decode` | `reset_pose::decode(build, windows)` takes `[(&[u8], u32); 4]` in the order `ShooterCharacter`, `249`, `Translation`, `Scale3D`. It returns a [yaw-only reset pose](LIVES.md#read-a-reset-pose). Check the game-state function, declarations and body history separately. |
 | `vrf-decode` | `temporary_death::decode(raw, bit_count, build, route)` returns changed sections from a complete [temporary-death](LIVES.md#separate-temporary-deaths-from-kills) `LifeChangeEvents` window. Use `Route::Base` or `Route::Point` on the measured full branch. Resolve section references in the same replay. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
+| `vrfkit` | [Connection histories](GAMEPLAY_API.md#connection-history) via `gameplay::connections::read_path` or `connections::Builder`. Preserves sparse member origins, every controller assignment and conflicts between views. |
+| `vrfkit` | [Cast statistics and healing](GAMEPLAY_API.md#cast-statistics-and-healing) via `gameplay::abilities::read_path`, `abilities::Builder` or `abilities::read_checkpoint`. Includes per-member source rows, sparse updates, repeated casts and explicit reasons for unmatched comparisons. |
+| `vrfkit` | [Cast locations and effect contexts](GAMEPLAY_API.md#cast-locations-and-effect-contexts) via `gameplay::abilities::contexts::read_path` or `contexts::Builder`. Compares the final positions and the full write history, retaining competing casts and earlier inventory evidence. |
+| `vrfkit` | [Target registrations](GAMEPLAY_API.md#target-registrations) via `gameplay::targets::read_path` or `targets::Builder`. Looks up reusable bytes by main packet and checks independent snapshots against actor lifetimes. |
+| `vrfkit` | [Main-stream gameplay](GAMEPLAY_API.md#read-a-match) via `gameplay::read_path`, `MatchBuilder` or `RosterBuilder`. Includes a reconnect roster, team reports, two round clocks, Spike events, [custody](GAMEPLAY_API.md#spike-custody), rewards and a death ledger with independent KillData evidence. Available without default features. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

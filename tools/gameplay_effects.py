@@ -20,26 +20,16 @@ CNC_SLOTS = 37
 #: reproduces from its complete struct chain in the tests. Nested declarations
 #: can be sparse: a member is required exactly when its payload is present.
 MEMBERS = {
-    26: ("Def", 570893483),
-    27: ("ModifiedAttributes", 3258848653),
-    28: ("AttributeName", 790947287),
-    29: ("Attribute", 840314780),
-    30: ("AttributeOwner", 3584088066),
-    31: ("TotalMagnitude", 2062819912),
-    33: ("Duration", 1438116795),
-    34: ("Period", 3375425322),
-    35: ("ChanceToApplyToTarget", 1101390352),
-    36: ("DynamicGrantedTags", 1991420379),
-    37: ("DynamicAssetTags", 4037501619),
-    38: ("Modifiers", 2195913871),
-    39: ("EvaluatedMagnitude", 3233976608),
-    41: ("StackCount", 4254687405),
-    42: ("GrantedAbilitySpecs", 2733838550),
-    45: ("EffectContext", 176308257),
-    46: ("Level", 2278404425),
-    47: ("PredictionKey", 547449980),
-    48: ("GrantedAbilityHandles", 3806340731),
-    51: ("StartServerWorldTime", 3431521511),
+    26: ("Def", 570893483), 27: ("ModifiedAttributes", 3258848653),
+    28: ("AttributeName", 790947287), 29: ("Attribute", 840314780),
+    30: ("AttributeOwner", 3584088066), 31: ("TotalMagnitude", 2062819912),
+    33: ("Duration", 1438116795), 34: ("Period", 3375425322),
+    35: ("ChanceToApplyToTarget", 1101390352), 36: ("DynamicGrantedTags", 1991420379),
+    37: ("DynamicAssetTags", 4037501619), 38: ("Modifiers", 2195913871),
+    39: ("EvaluatedMagnitude", 3233976608), 41: ("StackCount", 4254687405),
+    42: ("GrantedAbilitySpecs", 2733838550), 45: ("EffectContext", 176308257),
+    46: ("Level", 2278404425), 47: ("PredictionKey", 547449980),
+    48: ("GrantedAbilityHandles", 3806340731), 51: ("StartServerWorldTime", 3431521511),
 }
 ITEM_HANDLES = (26, 27, 33, 34, 35, 36, 37, 38, 41, 42, 45, 46, 47, 48, 51)
 
@@ -99,15 +89,11 @@ def _array(bits, schema, handles, read):
     if count > MAX_ELEMENTS:
         raise WireError("array_count")
     values = []
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(count, end_error="missing_array_terminator"):
         fields = _fields(bits, schema, handles)
         values.append(read(fields))
         for field in fields.values():
             field.finish()
-    if bits.packed():
-        raise WireError("missing_array_terminator")
     return values
 
 
@@ -171,6 +157,7 @@ def decode(raw: bytes, bit_count: int, schema: Schema, *, wrapped: bool) -> dict
     """One exact update or a WireError. No per-item checksum bit, no suffix."""
     schema.check()
     bits = _Reader(raw, bit_count)
+    bits.check_padding("effect_padding")
     if wrapped:
         if bits.serialize_int(schema.slots) != 1:
             raise WireError("cnc_handle")

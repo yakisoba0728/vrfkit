@@ -24,6 +24,15 @@ def counters(pairs):
 
 
 class CompareTests(unittest.TestCase):
+    def test_default_scope_and_three_decimal_precision_are_part_of_the_gate(self):
+        root = "Rounds[].Reports[].Interactions[]."
+        direct = {"DamageDealt", "HitsDealt", "DamageReceived", "HitsReceived", "DidKill", "AssistType"}
+        regional = {f"{side}Interactions[].Regions[].{leaf}" for side in ("Dealt", "Received")
+                    for leaf in ("Damage", "Hits")}
+        self.assertEqual(guard.INTERESTING, {root + suffix for suffix in direct | regional})
+        self.assertEqual(guard.norm(12.3454, SHAPE), 12.345)
+        self.assertEqual(guard.norm(12.3456, SHAPE), 12.346)
+
     def test_the_multisets_decide_the_verdict(self):
         for label, ours, theirs, expected in (
                 ("identical", {35: 2, 40: 1}, {35: 2, 40: 1}, True),
@@ -181,6 +190,52 @@ class ReferenceInputTests(support.TempDirTestCase):
                 self.assertEqual(code, expected)
                 if expected:
                     self.assertIn("FAILED:", error)
+
+    def test_malformed_our_rows_cannot_supply_a_match(self):
+        ref = self.tmp() / "reference.ndjson"
+        ref.write_text(self.VALID + "\n", encoding="utf-8")
+        export = self.damage_export()
+        path = export / "fields.parquet"
+        table = support.read_parquet(path)
+        for column, bad in (
+            ("handle", 18.0), ("value_f64", 200.0), ("value_i64", 35.0),
+            *(("field_name", table["field_name"][0].as_py().replace("[0]", f"[{index}]", 1))
+              for index in ("", "-1", "x", "00", "4096")),
+        ):
+            with self.subTest(column=column, bad=bad):
+                pq.write_table(table.set_column(table.schema.get_field_index(column), column,
+                                                pa.array([bad])), path)
+                code, _, error = support.run_cli(
+                    lambda args: guard.main(argv=args, interesting={SHAPE}), "--reference", ref, "--ours", path)
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
+
+    def test_a_marker_in_an_unrelated_record_is_not_combat_report_evidence(self):
+        ref = self.tmp() / "reference.ndjson"
+        for extra in ('"type":"rpc_received",', '"export_group_path":"Other",'):
+            with self.subTest(extra=extra):
+                ref.write_text(self.VALID.replace("{", "{" + extra, 1), encoding="utf-8")
+                self.assertEqual(guard.load_cs(ref), {})
+
+    def test_broken_manifest_cannot_select_legacy_handles(self):
+        export = self.damage_export()
+        path = export / "manifest.json"
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises((OSError, ValueError)):
+            guard.load_ours(export / "fields.parquet")
+
+    def test_an_invalid_additional_leaf_is_not_silently_skipped(self):
+        ref = self.tmp() / "reference.ndjson"
+        export = self.damage_export()
+        for value in ("{}", "[35.0]", "true"):
+            with self.subTest(value=value):
+                ref.write_text(self.VALID + "\n" + self.VALID.replace("35.0", value), encoding="utf-8")
+                code, _, error = support.run_cli(
+                    lambda args: guard.main(argv=args, interesting={SHAPE}), "--reference", ref,
+                    "--ours", export / "fields.parquet")
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
 
     def test_legacy_missing_manifest_and_present_malformed_manifest(self):
         root = write_export(self.tmp() / "export", [])

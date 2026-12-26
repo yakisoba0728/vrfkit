@@ -389,30 +389,9 @@ fn checkpoint_callbacks_and_summaries_match_slice_order_for_both_options() {
     }
 }
 
-fn schema_cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a SchemaError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(schema) = error.downcast_ref::<SchemaError>() {
-            return Some(schema);
-        }
-        current = error.source();
-    }
-    None
-}
-
 #[test]
 fn main_schema_limit_keeps_typed_cause() {
-    let mut frames = BitWriter::new();
-    frames
-        .i32(0)
-        .f32(1.0)
-        .int_packed(1)
-        .int_packed(1)
-        .int_packed(1)
-        .fstring("TooLarge")
-        .int_packed(8);
-    // No field flag follows: the custom limit must win before that parse error.
-    let frames = pack(&frames);
+    let frames = truncated_group_frame();
     let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     let error = ReplayReader

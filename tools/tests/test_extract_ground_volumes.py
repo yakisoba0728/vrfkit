@@ -14,7 +14,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, replace_column_value, run_cli
+from atomic_io import sha256_file
 import extract_ground_volumes as gv
 from check_checksum_types import chain_checksum
 from wire_fixtures import BitWriter, write_checkpoint_declarations
@@ -583,6 +584,16 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual((bad["status"], items), ("route_identity", []))
                 self.assertIsNotNone(bad["raw_bits_hex"])
 
+    def test_numeric_aliases_cannot_establish_a_cell_or_component(self):
+        for key, bad in (("channel_index", -1), ("actor_net_guid", 4.0), ("object_net_guid", 5.0),
+                         ("time_ms", True), ("packet_id", None), ("handle", 4294967295.0),
+                         ("compatible_checksum", False)):
+            with self.subTest(key=key):
+                record, items, counts = self.record(**{key: bad})
+                self.assertEqual((items, counts, record["entries"]), ([], {}, None))
+                self.assertNotEqual(record["status"], "decoded_exact")
+                self.assertTrue(record["raw_bits_hex"])
+
     def test_unmeasured_builds_and_checkpoint_rows_stay_raw(self):
         for changes, reason in (({"build": "++Ares-Core+release-99.99"}, "unvalidated_build"),
                                 ({"build": "++Ares-Core+release-13.06", "group_path": gv.CLASS_GROUP},
@@ -660,9 +671,9 @@ class CliTests(TempDirTestCase):
         self.assertEqual((counts["rows_unresolved_cnc_payload"], counts["rows_rep_layout_tail"],
                           counts["rows_bare_patch_volume"], counts["rows_declared_class"]), (1, 0, 1, 0))
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
-        self.assertEqual(receipt["items_sha256"], gv.sha(out / "items.ndjson"))
+        self.assertEqual(receipt["items_sha256"], sha256_file(out / "items.ndjson"))
         self.assertEqual(gv.checkpoint_groups.__module__, "wire_bits")
-        self.assertEqual(receipt["wire_bits_sha256"], gv.sha(Path(gv.__file__).with_name("wire_bits.py")))
+        self.assertEqual(receipt["wire_bits_sha256"], sha256_file(Path(gv.__file__).with_name("wire_bits.py")))
         self.assertEqual(receipt["declarations"]["cnc_declared_slots"], 2)
         item = json.loads((out / "items.ndjson").read_text(encoding="utf-8"))
         self.assertEqual(item["physical_row_ordinal"], 1)
@@ -712,6 +723,39 @@ class CliTests(TempDirTestCase):
         receipt = gv.extract(make_export(root, []), root / "result")
         self.assertEqual(set(receipt["counts"]), set(gv.COUNTERS))
         self.assertTrue(all(value == 0 for value in receipt["counts"].values()))
+
+    def test_a_raw_marker_cannot_also_be_a_typed_value_or_claim_a_checksum(self):
+        for key, value in (("value_bool", False), ("value_str", ""), ("value_i64", 0),
+                           ("value_f64", 0.), ("compatible_checksum", 1)):
+            root = self.tmp()
+            source = make_export(root, [window_row()])
+            path = source / "fields.parquet"
+            if key == "compatible_checksum":
+                replace_column_value(path, key, value)
+            else:
+                pq.write_table(read_parquet(path).append_column(key, pa.array([None, value])), path)
+            with self.subTest(key=key):
+                receipt = gv.extract(source, root / "out")
+                self.assertEqual(receipt["counts"]["rejected"], 1)
+                self.assertEqual(receipt["counts"]["changed_items"], 0)
+                record = json.loads((root / "out/windows.ndjson").read_bytes())
+                self.assertNotIn("projected", record["identity"])
+                self.assertTrue(record["raw_bits_hex"])
+
+    def test_non_integer_owner_cannot_link_a_valid_polygon(self):
+        root = self.tmp()
+        source = make_export(root, [window_row()])
+        replace_column_value(source / "actors.parquet", "actor_net_guid", 100.)
+        with self.assertRaisesRegex(ValueError, "actor_net_guid"):
+            gv.extract(source, root / "result")
+        self.assertFalse((root / "result").exists())
+
+    def test_an_open_without_a_class_cannot_authorize_a_second_different_open(self):
+        root = self.tmp()
+        actors = [dict(actor_net_guid=100, event="open", class_path=name) for name in (None, "/A.A_C")]
+        source = make_export(root, [window_row()], actors=actors)
+        counts = gv.extract(source, root / "result")["counts"]
+        self.assertEqual((counts["owner_class_ambiguous"], counts["owner_class_resolved"]), (1, 0))
 
     def test_partial_item_and_owner_status_are_counted(self):
         root = self.tmp()

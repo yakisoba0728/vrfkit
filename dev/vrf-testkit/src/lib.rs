@@ -7,9 +7,40 @@
 
 #![forbid(unsafe_code)]
 
+pub mod effects;
+pub mod gameplay_effects;
 pub mod replay;
 mod test_dir;
 pub use test_dir::TestDir;
+
+/// One complete section entry in a life-change array. Both the parent
+/// handle and item index are zero based. The caller frames the array.
+pub fn life_change(
+    w: &mut BitWriter,
+    h: u32,
+    index: u32,
+    component: u32,
+    life: f32,
+    delta: f32,
+    alive: bool,
+) {
+    let mut guid = BitWriter::new();
+    guid.int_packed(component);
+    w.int_packed(index + 1)
+        .int_packed(h + 2)
+        .int_packed(guid.len() as u32)
+        .extend_bits(&guid)
+        .int_packed(h + 3)
+        .int_packed(32)
+        .f32(life)
+        .int_packed(h + 4)
+        .int_packed(32)
+        .f32(delta)
+        .int_packed(h + 5)
+        .int_packed(1)
+        .bit(alive)
+        .int_packed(0);
+}
 
 /// A bit string under construction, least significant bit first: the order
 /// `BitReader` reads. The encoders are [`BitWrite`] methods.
@@ -338,12 +369,11 @@ pub fn archive_with_unread_input(plain: &[u8], unread: usize) -> Vec<u8> {
     archive
 }
 
-/// An Oodle archive declaring 64 bytes of output whose one Mermaid quantum makes
-/// oozextract 0.5.4 panic instead of returning an error: block header
+/// A malformed Mermaid quantum that panics in upstream oozextract 0.5.4.
+/// The archive declares 64 output bytes and has block header
 /// `0x0C 0x0A` (Mermaid), quantum header `00 00 07` (8 bytes follow), chunk
-/// header `88 00 05` (LZ, mode 1, `src_used` 5), five zero bytes. Mermaid's LZ
-/// table asserts `src_used >= 10` (`mermaid.rs` `read_lz_table`), and nothing
-/// before it checks.
+/// header `88 00 05` (LZ, mode 1, `src_used` 5), five zero bytes. The vendored
+/// decoder rejects the short table before it attempts to read it.
 pub fn archive_that_panics_the_codec() -> Vec<u8> {
     let body = [
         0x0C, 0x0A, 0x00, 0x00, 0x07, 0x88, 0x00, 0x05, 0, 0, 0, 0, 0,

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from resource_history import History
 from test_ability_resources import AIM, BARE, COOL, EQUIP, PATH, SIGNATURE, WALL, opening, reader, value

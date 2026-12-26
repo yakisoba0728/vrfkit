@@ -259,7 +259,8 @@ pub fn resolve_field_type_with_checksum(
 }
 
 /// [`resolve_field_type_with_checksum`] with the group's cacheable hash state
-/// in hand: the same resolution, without re-hashing the path per leaf.
+/// in hand. Pass the [`group_hash_state`] of this exact `group_path`.
+/// The path is not hashed again to check the supplied state.
 ///
 /// A refused handle conflict is not tallied here; a caller that counts
 /// `handle_conflicts_refused` goes through [`resolve_overlay`].
@@ -478,7 +479,8 @@ impl OverlayResolution {
 ///
 /// `group_state` is the cacheable half of the key hash -- see
 /// [`group_hash_state`]. A caller probing many fields against the same group
-/// path computes it once and reuses it.
+/// path computes it once and reuses it. Always supply the state of the
+/// exact path being probed, including when that path has a canonical alias.
 #[must_use]
 pub fn resolve_overlay(
     table: &OverlayTable,

@@ -26,8 +26,8 @@ pub struct MovementMove {
     pub move_type: u8,
 }
 
-/// The wire fields of one move that [`MovementMove`] does not carry, read
-/// only by [`decode_movement_rpc_raw`](crate::decode_movement_rpc_raw).
+/// Six additional fields of one move, read by the raw decoders. The
+/// synthetic variant-0 layout also skips a second packed-angle word.
 /// The field names are historical. Keep the bytes independent of any
 /// build-specific interpretation. See `docs/MOVEMENT_INPUTS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,14 +57,14 @@ impl MovementWire {
     }
 }
 
-/// A decoded move together with every wire field the exported record drops.
+/// A decoded move together with the additional fields in [`MovementWire`].
 /// `movement` is exactly what [`decode_movement_rpc`](crate::decode_movement_rpc)
 /// emits for the same bits.
 #[derive(Debug, Clone, Copy)]
 pub struct MovementMoveRaw {
     /// The decoded move.
     pub movement: MovementMove,
-    /// The fields `movement` leaves out.
+    /// Extra inputs and flags.
     pub wire: MovementWire,
 }
 
@@ -88,7 +88,7 @@ pub struct MovementContext {
     pub move_index: u32,
 }
 
-/// Result of decoding the full RPC payload.
+/// Counts for one RPC, including its decoded prefix on [`crate::RpcDecodeReport`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RpcDecodeResult {
     /// Total moves decoded across all updates.
@@ -107,9 +107,9 @@ pub struct RpcDecodeResult {
     /// A failed component stream loses itself, a failed framing read the rest
     /// of its updates array. Also counted, as each would otherwise look like
     /// empty updates: an index past the declared count, a field longer than its
-    /// window, a shooter-GUID field not 32 bits wide, a stream with no GUID,
-    /// a missing array zero index, bits after it or the RPC's own zero
-    /// handle, and an unexpected set RPC prefix bit.
+    /// window, a shooter-GUID field not 32 bits wide, a stream with no nonzero GUID,
+    /// a missing array zero index or RPC zero handle, bits after either
+    /// terminator, and an unexpected set RPC prefix bit.
     pub error_count: u32,
     /// Component decodes attempted with a known character GUID. Every attempt
     /// is either complete or an error; orphaned components count in error_count.

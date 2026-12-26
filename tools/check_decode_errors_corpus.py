@@ -48,16 +48,10 @@ from validate_corpus import add_corpus_args, select_replays
 #: SINK_ZERO read off the summary (the test pins the correspondence).
 #: CNC `attempted` and native component envelope/header work are printed,
 #: not zero gates. Any malformed or unrepresented component is an error.
-FAILURES = (
-    "overlay_decode_errors", "struct_blobs_failed", "movement_rpc_errors", "array_errors",
-    "array_truncations", "array_unconsumed_root_bits", "array_unconsumed_nested_bits",
-    "array_implicit_terminations", "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
-    "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
-    "movement_skipped_properties", "movement_skipped_property_bits",
-)
+FAILURES = sc.SUMMARY_SINK_ZERO
 #: Network loss, zero on every replay: verify_build_corpus.py's NET_ZERO and
 #: its `rpc_loss`. Both passes gate on all of it.
-NET_FAILURES = (*sc.NET_ZERO, "rpc_payloads_lost")
+NET_FAILURES = sc.SUMMARY_NET_ZERO
 CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES + sc.CHECKPOINT_SINK_ZERO)
 CHECKPOINT_NET_FAILURES = tuple("cp_" + key for key in NET_FAILURES)
 
@@ -145,6 +139,8 @@ def read_counters(
         problems = sc.movement_contract_errors(counters, prefix)
         if problems:
             return None, "; ".join(problems)
+    if mismatch := reconcile(counters):
+        return None, f"the overlay categories do not reconcile: {mismatch}"
     return counters, ""
 
 
@@ -177,20 +173,7 @@ def backing_summary(must_move, unbacked, totals: dict[str, int]) -> str:
             f"with no work counter ({none})")
 
 
-def reconcile(totals: dict[str, int]) -> str | None:
-    """None if the five overlay buckets sum to `Rows offered`, as summary.rs
-    defines it; else why not. Indexed: a default would reconcile an absent
-    counter silently."""
-    reconciled = (totals["overlay_decoded_ok"] + totals["overlay_decode_errors"]
-                  + totals["overlay_raw_skip"] + totals["overlay_not_in_table"]
-                  + totals["overlay_no_field_name"])
-    offered = totals["overlay_rows_offered"]
-    if reconciled == offered:
-        return None
-    return (f"decoded OK + decode errors + raw/skip + not in table + no "
-            f"field name = {reconciled:,}, but rows offered = {offered:,} "
-            f"({reconciled - offered:+,}) -- summary.rs's five categories no "
-            f"longer sum to its own total")
+reconcile = sc.reconcile_overlay
 
 
 def _export_one(

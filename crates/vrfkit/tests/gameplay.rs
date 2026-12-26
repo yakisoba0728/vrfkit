@@ -1237,41 +1237,36 @@ fn sparse_life_change_indices_sort_and_skip_future_only_members() {
 }
 
 /// A replay whose one actor receives `MulticastNotifyDamage_Point` with the
-/// parameter walk `rpc`, typed by the declarations the sink reads them with.
-fn damage_replay(rpc: &[bool]) -> Vec<u8> {
+/// parameter walks `calls`, typed by the declarations the sink reads them with.
+fn damage_replay(calls: &[&[bool]]) -> Vec<u8> {
     const ACTOR: u32 = 3;
     const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
     const FUNCTION: &str = "MulticastNotifyDamage_Point";
     let mut plain = BitWriter::new();
-    plain
-        .serialized_int(0, 2)
-        .int_packed(rpc.len() as u32)
-        .extend_bits(rpc);
+    for rpc in calls {
+        plain
+            .serialized_int(0, 2)
+            .int_packed(rpc.len() as u32)
+            .extend_bits(rpc);
+    }
     let mut opened = BitWriter::new();
     opened
         .int_packed(ACTOR)
         .extend_bits(&actor_block(&plain, ACTOR));
     let packet = reliable_packet(2, &opened, true, None);
-    let mut frames = frame(1.25, &[], 0, &[&packet]);
-    let mut exports = BitWriter::new();
-    exports.int_packed(5).bytes(
+    let frames = actor_frame(
+        1.25,
         &[
             declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
             declare_export_group(8, &format!("{CLASS}:{FUNCTION}"), 3),
             export_field(7, 0, FUNCTION),
             export_field(8, 0, "DamageTaken"),
             export_field(8, 1, "DamageDealt"),
-        ]
-        .concat(),
+        ],
+        ACTOR,
+        CLASS,
+        &[&packet],
     );
-    let mut guid = BitWriter::new();
-    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
-    exports
-        .int_packed(1)
-        .i32((guid.len() / 8) as i32)
-        .extend_bits(&guid);
-    // Over `frame`'s two empty export counts.
-    frames.splice(8..10, pack(&exports));
     let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     data
@@ -1288,6 +1283,83 @@ fn damage_rpc(tail: impl FnOnce(&mut BitWriter)) -> BitWriter {
     tail(&mut rpc);
     rpc.repeat(false, 119 - rpc.len());
     rpc
+}
+
+#[test]
+fn a_separate_damage_call_without_parameters_cannot_cancel_the_previous_hit() {
+    let mut found = Vec::new();
+    for len in [0, 9, 20, 45] {
+        // The first call ends exactly after an unknown member. Vary its
+        // length to keep both calls in a single two-word content block.
+        let mut first = BitWriter::new();
+        first
+            .bit(false)
+            .int_packed(1)
+            .int_packed(32)
+            .f32(30.0)
+            .int_packed(3)
+            .int_packed(45 - len)
+            .repeat(false, (45 - len) as usize);
+        let mut next = BitWriter::new();
+        match len {
+            0 => {}
+            9 => {
+                next.bit(false).int_packed(0);
+            }
+            // Even a longer raw call can truncate before the first value.
+            _ => {
+                next.bit(false)
+                    .int_packed(1)
+                    .int_packed(32)
+                    .repeat(false, (len - 17) as usize);
+            }
+        }
+        let data = damage_replay(&[&first, &next]);
+        ReplayReader::new()
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    let raw = batch.fields.last().unwrap();
+                    assert_eq!(
+                        raw.field_name.as_deref(),
+                        Some("MulticastNotifyDamage_Point")
+                    );
+                    assert_eq!(raw.bit_count, len);
+                    let result = damage_events(batch.fields);
+                    found.push((
+                        result.items.len(),
+                        result.refused,
+                        result.items.first().and_then(|hit| hit.damage_taken),
+                    ));
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(found, [(1, 0, Some(30.0)); 4]);
+}
+
+#[test]
+fn missing_or_short_rpc_bytes_cannot_clear_a_refusal() {
+    let mut rows = damage_point(DAMAGE_AT);
+    let mut raw = row(
+        DAMAGE_AT,
+        DAMAGE,
+        "MulticastNotifyDamage_Point",
+        32,
+        FieldValue::None,
+    );
+    for bytes in [None, Some(smallvec![0; 3])] {
+        raw.raw_bits = bytes;
+        rows.push(raw.clone());
+        let found = damage_events(&rows);
+        assert_eq!((found.items.len(), found.refused), (0, 1));
+        rows.pop();
+    }
+    raw.bit_count = 0;
+    raw.raw_bits = Some(smallvec![]);
+    rows.push(raw);
+    let found = damage_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (1, 0));
 }
 
 #[test]
@@ -1310,7 +1382,7 @@ fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
             .int_packed(6);
     });
     for (rpc, refused) in [(truncated, 1), (suffixed, 1), (whole, 0)] {
-        let data = damage_replay(&rpc);
+        let data = damage_replay(&[&rpc]);
         let (mut items, mut counted, mut raw_rows) = (Vec::new(), 0, 0);
         let summary = ReplayReader::new()
             .read(&data, |event| {
@@ -1338,4 +1410,309 @@ fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
             assert_eq!(event.damage_dealt, Some(25.0));
         }
     }
+}
+
+fn match_replay(phase_crc: u32, first_round: u32) -> Vec<u8> {
+    const GAME: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+    let mut phase = BitWriter::new();
+    phase
+        .bit(false)
+        .int_packed(1)
+        .int_packed(8)
+        .bits(3, 8)
+        .int_packed(0);
+    let mut plain = BitWriter::new();
+    plain
+        .serialized_int(23, 24)
+        .int_packed(phase.bit_len())
+        .extend_bits(&phase)
+        .serialized_int(1, 24)
+        .int_packed(0);
+    // Each unassigned handle-0 call occupies thirteen bits.
+    while plain.len() % 64 != 0 {
+        plain.serialized_int(0, 24).int_packed(0);
+    }
+    let packet = reliable_packet(
+        2,
+        BitWriter::new()
+            .int_packed(3)
+            .extend_bits(&actor_block(&plain, 3)),
+        true,
+        None,
+    );
+    let f = actor_frame(
+        1.25,
+        &[
+            declare_export_group(1, &format!("{GAME}_ClassNetCache"), 24),
+            export_field(1, 1, "ClientRoundStart"),
+            export_field(1, 23, "MulticastSetPhase"),
+            declare_export_group(2, &format!("{GAME}:MulticastSetPhase"), 1),
+            export_field_with_checksum(2, 0, "NewPhase", phase_crc),
+        ],
+        3,
+        GAME,
+        &[&packet, &[1]],
+    );
+    let mut replay = replay_preamble();
+    replay.extend(native_chunk(
+        "characterDeath",
+        &payload(
+            8,
+            &[0, 42],
+            "EReplayEventGroup::CharacterDeath",
+            1.25,
+            false,
+        ),
+    ));
+    replay.extend(chunk(1, &replay_data(&f, f.len())));
+    replay.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&f), 0)));
+    for (group, tag, words, name) in [
+        ("roundStarted", 2, &[first_round][..], "RoundStart"),
+        ("spikePlanted", 4, &[], "SpikePlanted"),
+        ("characterUltimateUsed", 11, &[91], "CharacterUltimateUsed"),
+        ("switchTeams", 3, &[0], "SwitchTeams"),
+    ] {
+        replay.extend(native_chunk(
+            group,
+            &payload(
+                tag,
+                words,
+                &format!("EReplayEventGroup::{name}"),
+                1.25,
+                true,
+            ),
+        ));
+    }
+    replay.extend(native_chunk("Unmeasured", &[]));
+    replay
+}
+
+#[test]
+fn history_readers_preserve_their_routes_checkpoints_and_error_sources() {
+    use vrfkit::gameplay::{MatchBuilder, abilities, connections, effects, health, targets};
+    use vrfkit::wire::Routes;
+
+    let dir = scratch("gameplay", "history");
+    let path = dir.join("synthetic.vrf");
+    assert!(matches!(
+        abilities::read_path(&path),
+        Err(ReadError::Replay(_))
+    ));
+    std::fs::write(&path, replay_preamble()).unwrap();
+    assert!(matches!(
+        abilities::read_path(&path),
+        Err(ReadError::Consumer(abilities::Error::Round))
+    ));
+
+    std::fs::write(&path, match_replay(3_954_716_686, 0)).unwrap();
+    for (replay, routes) in [
+        (
+            vrfkit::gameplay::read_path(&path).unwrap().1,
+            MatchBuilder::WIRE_ROUTES,
+        ),
+        (
+            effects::read_path(&path).unwrap().1,
+            effects::Builder::WIRE_ROUTES,
+        ),
+        (
+            health::read_path(&path).unwrap().1,
+            health::Builder::WIRE_ROUTES,
+        ),
+        (
+            abilities::read_path(&path).unwrap().1,
+            abilities::Builder::WIRE_ROUTES,
+        ),
+        (
+            abilities::contexts::read_path(&path).unwrap().1,
+            abilities::contexts::Builder::WIRE_ROUTES,
+        ),
+    ] {
+        assert_eq!(replay.skipped_checkpoint_chunks, 1);
+        assert_eq!(replay.wire_counts.unwrap().routes, Routes::only(routes));
+    }
+    // This fixture has a round start but no PlayerState identity pair.
+    assert!(matches!(
+        connections::read_path(&path),
+        Err(ReadError::Consumer(connections::Error::Identity))
+    ));
+    for enabled in [false, true] {
+        let (_, replay) = targets::read_path(&path, enabled).unwrap();
+        assert!(replay.wire_counts.is_none());
+        assert_eq!(replay.checkpoints.chunks, u64::from(enabled));
+        assert_eq!(replay.skipped_checkpoint_chunks, u64::from(!enabled));
+    }
+}
+
+#[test]
+fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
+    use vrfkit::gameplay::{DeathRound, IdentityStatus, KillMatch, MatchBuilder, MatchError};
+    let bytes = match_replay(3_954_716_686, 17);
+    let dir = scratch("gameplay", "match");
+    let path = dir.join("synthetic.vrf");
+    std::fs::write(&path, &bytes).unwrap();
+    let (game, file) = vrfkit::gameplay::read_path(&path).unwrap();
+    // The summary can retain a late first round. The cast comparisons
+    // require a complete sequence of original round numbers.
+    assert!(matches!(
+        vrfkit::gameplay::abilities::read_path(&path),
+        Err(ReadError::Consumer(
+            vrfkit::gameplay::abilities::Error::Round
+        ))
+    ));
+    assert_eq!(file.skipped_checkpoint_chunks, 1);
+    assert_eq!(game.unknown_events, 1);
+    assert_eq!(game.rewards, Some(Default::default()));
+    assert_eq!(game.custody, Default::default());
+    let mut builder = MatchBuilder::default();
+    let replay = ReplayReader
+        .read_with_options(
+            &bytes,
+            vrfkit::ReadOptions::default()
+                .with_checkpoints(true)
+                .with_wire_values(true),
+            |event| builder.observe(&event),
+        )
+        .unwrap();
+    assert_eq!(replay.checkpoints.chunks, 1);
+    assert_eq!(builder.finish(&replay).unwrap(), game);
+    let mut minimal = MatchBuilder::default();
+    let replay = ReplayReader.read(&bytes, |e| minimal.observe(&e)).unwrap();
+    assert!(minimal.finish(&replay).unwrap().rewards.is_none());
+    assert_eq!(game.rounds.played.len(), 1);
+    let round = game.rounds.at(1250).unwrap();
+    assert_eq!(round.round_number(), Some(17));
+    assert_eq!(round.start_ms, Some(1250));
+    assert_eq!(round.reset_ms, None);
+    assert_eq!(round.ultimates_used, Some(1));
+    assert_eq!(round.switch_events, 1);
+    assert_eq!(round.spike.plant_ms, Some(1250));
+    assert_eq!(round.spike.site, None);
+    assert_eq!(round.spike.defuse_taps, None);
+    assert!(round.win.is_none());
+    assert_eq!(game.ledger.deaths.len(), 1);
+    let death = &game.ledger.deaths[0];
+    assert_eq!(death.event_row_ordinal, 0);
+    assert_eq!(death.round, DeathRound::Boundary);
+    assert_eq!(death.killer.status, IdentityStatus::NullReference);
+    assert_eq!(death.victim.status, IdentityStatus::NoPriorActorOpen);
+    assert_eq!(death.corroboration, KillMatch::NoCandidate);
+    assert!(!game.ledger.kill_data_supported);
+    let mut skipped = MatchBuilder::default();
+    let replay = ReplayReader
+        .read(&bytes, |event| {
+            if !matches!(event, ReplayEvent::Records(_)) {
+                skipped.observe(&event)?;
+            }
+            Ok::<_, MatchError>(())
+        })
+        .unwrap();
+    assert_eq!(skipped.finish(&replay), Err(MatchError::Incomplete));
+}
+
+#[test]
+fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() {
+    let scratch = scratch("gameplay", "cli");
+    let input = scratch.join("synthetic-name.vrf");
+    let bytes = match_replay(3_954_716_686, 17);
+    std::fs::write(&input, &bytes).unwrap();
+    let run = vrfkit(&["gameplay", "--json", "--", path_arg(&input)]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stderr.is_empty());
+    assert!(run.stdout.is_ascii());
+    for absent in [
+        "synthetic-name",
+        "synthetic-native-event",
+        "subject",
+        "friendly_name",
+    ] {
+        assert!(!run.stdout.contains(absent));
+    }
+    let header = run.stdout.split_once("\"players\": [").unwrap().0;
+    for key in ["played", "deaths", "unknown_events", "skipped_checkpoints"] {
+        assert_eq!(json_u64(header, key), 1);
+    }
+    for key in [
+        "team_pairs",
+        "unmatched_team_pairs",
+        "unpaired_team_fields",
+        "spike_owner_writes",
+        "spike_inventory_writes",
+        "custody_intervals",
+        "unknown_holders",
+        "reward_windows",
+        "reward_lives",
+        "reward_actors",
+        "linked_reward_actors",
+        "unobserved_reward_slots_truncated",
+    ] {
+        assert_eq!(json_u64(header, key), 0);
+    }
+    assert!(run.stdout.contains("\"custody\": []"));
+    assert!(run.stdout.contains("\"plant_custody_index\": null"));
+    assert!(run.stdout.contains("\"rewards\": []"));
+    assert!(run.stdout.contains("\"round_number\": 17"));
+    assert!(run.stdout.contains("\"kill_data_supported\": false"));
+    assert!(run.stdout.contains("\"team_reports_supported\": false"));
+    assert!(
+        run.stdout
+            .contains("\"round_status\": \"event_time_round_boundary\"")
+    );
+    #[cfg(feature = "export")]
+    {
+        let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(doc["rounds"][0]["plant_ms"], 1250);
+        assert!(doc["rounds"][0]["plant_site"].is_null());
+    }
+    let text = vrfkit(&["gameplay", path_arg(&input)]);
+    assert_eq!(text.code, Some(0));
+    assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
+    assert_eq!(line_value(&text.stdout, "Teams observed"), "0");
+    assert_eq!(line_value(&text.stdout, "Spike intervals"), "0");
+    assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    for data in [
+        match_replay(12, 17),
+        [&bytes[..], &native_chunk("roundStarted", &[])].concat(),
+    ] {
+        std::fs::write(&input, data).unwrap();
+        let failed = vrfkit(&["gameplay", path_arg(&input), "--json"]);
+        assert_eq!(failed.code, Some(1));
+        assert!(failed.stdout.is_empty());
+        assert!(
+            failed.stderr.contains("gameplay evidence error"),
+            "{}",
+            failed.stderr
+        );
+    }
+    assert_eq!(vrfkit(&["gameplay", "--json", "--help"]).code, Some(0));
+}
+
+#[test]
+fn a_match_builder_cannot_publish_after_an_ignored_error() {
+    use vrfkit::gameplay::{MatchBuilder, MatchError};
+    let bytes = match_replay(12, 17);
+    let mut builder = MatchBuilder::default();
+    let mut refusal = None;
+    let mut later = 0;
+    let replay = ReplayReader
+        .read(&bytes, |event| {
+            let result = builder.observe(&event);
+            if let Some(reason) = refusal {
+                assert_eq!(result, Err(reason));
+                later += 1;
+            } else {
+                refusal = result.err();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(
+        refusal,
+        Some(MatchError::Event(GameplayError::PhaseIdentity))
+    );
+    assert!(later > 0);
+    assert_eq!(builder.finish(&replay), Err(refusal.unwrap()));
+    let mut other = MatchBuilder::default();
+    let meta = ReplayEvent::Metadata(&replay.metadata);
+    other.observe(&meta).unwrap();
+    assert_eq!(other.observe(&meta), Err(MatchError::Incomplete));
 }

@@ -8,28 +8,25 @@ landing. A zone time candidate is not a direct actor reference.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
 import math
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_reader, run_report_cli, sha256_file as sha, staged_output, write_streams
+from domain_report import stream_hashes
 from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
 import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
-from replication_schema import read_declarations
-from wire_bits import (WireError, column_records, iter_selected, load_net_guids, movement_key, read_parquet,
-                       require_u32_keys, text_mask)
+from replication_schema import population_table, read_declarations, snapshot_index
+from wire_bits import (VALUE_COLUMNS, WireError, column_records, finite_measurements, iter_selected, load_net_guids,
+                       movement_key, require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -45,11 +42,10 @@ COUNTS = ("windows", "decoded", "rejected", "managers", "checkpoint_managers", "
 BUFF = "Default__Buff_Paprika_X_BigLevitate_C"
 
 
-def _events(export, checkpoint):
-    prefix, columns = ("checkpoint_", ["checkpoint_index"]) if checkpoint else ("", [])
-    source = read_parquet(export / (prefix + "actors.parquet"),
-                          columns=[*columns, "actor_net_guid", "channel_index", "class_path", "event",
-                                   "packet_id", "time_ms", "spawn_x", "spawn_y", "spawn_z"])
+def _events(export, checkpoint, labels):
+    columns = ["actor_net_guid", "channel_index", "class_path", "event",
+               "packet_id", "time_ms", "spawn_x", "spawn_y", "spawn_z"]
+    source = population_table(export, "actors", columns, checkpoint, labels)
     for ordinal, row in enumerate(column_records(source)):
         if row["event"] in ("open", "close", "dormant"):
             row["position"] = [row.pop("spawn_" + axis) for axis in "xyz"]
@@ -57,9 +53,9 @@ def _events(export, checkpoint):
             yield row
 
 
-def _windows(export, stream, build, declarations, include_pickups):
+def _windows(export, stream, build, declarations, include_pickups, labels):
     checkpoint = stream == "checkpoint_fields"
-    columns = [*gas.COLUMNS, "value_i64", "value_str", "value_bool"]
+    columns = [*gas.COLUMNS, *VALUE_COLUMNS]
     if checkpoint:
         columns += ["checkpoint_index", "checkpoint_id"]
     groups = pa.array([g for g in wire.MEMBERS if include_pickups or g not in wire.SUPPORT])
@@ -76,10 +72,8 @@ def _windows(export, stream, build, declarations, include_pickups):
             continue
         if checkpoint and (group, name) not in wire.SNAPSHOT and name != wire.PLAYERS:
             continue
-        scope = row.get("checkpoint_index")
+        scope = snapshot_index(row, labels) if checkpoint else None
         try:
-            if checkpoint and scope is None:
-                raise WireError("missing_snapshot")
             value = wire.decode(row, build, declarations.get(scope))
             status = "decoded"
         except WireError as error:
@@ -118,8 +112,7 @@ def add_movement(export, zones, scene, counts):
                 continue
             require_u32_keys(ordinal, row, "movement", "packet_id")
             point = [row["pos_" + axis] for axis in "xyz"]
-            if (row["packet_id"] >= array["packet_id"]
-                    or any(x is None or not math.isfinite(x) for x in point)):
+            if row["packet_id"] >= array["packet_id"] or not finite_measurements(point):
                 continue
             distance = math.dist(point, player["player_start"])
             player["movement"] = {"movement_row_ordinal": ordinal, "packet_id": row["packet_id"],
@@ -140,36 +133,30 @@ def add_effects(zones, directory):
                 key = (zone["zone_net_guid"], cast["ability_net_guid"], cast["caster_net_guid"],
                        player["character_net_guid"])
                 targets[key] = (zone["start_ms"], player)
-    with (directory / "windows.ndjson").open(encoding="utf-8") as src:
-        for line in src:
-            row = json.loads(line)
-            if row["population"] != "fields" or not row["delta"]:
+    with gas.main_changes(directory) as changes:
+        for ordinal, identity, item in changes:
+            ctx = item["context"]
+            key = (ctx["causer_net_guid"], ctx["associated_net_guid"], ctx["source_net_guid"],
+                   identity["actor_net_guid"])
+            if key not in targets:
                 continue
-            identity = row["identity"]
-            for item in row["delta"]["changed_items"]:
-                ctx = item["context"]
-                key = (ctx["causer_net_guid"], ctx["associated_net_guid"], ctx["source_net_guid"],
-                       identity["actor_net_guid"])
-                if key not in targets:
-                    continue
-                start, player = targets[key]
-                dt = identity["time_ms"] - start
-                same_tick = item["definition_path"] == BUFF and dt == 0
-                player["effects"].append({"physical_row_ordinal": row["physical_row_ordinal"],
-                                          "component_net_guid": identity["object_net_guid"],
-                                          "definition_path": item["definition_path"],
-                                          "replication_id": item["replication_id"], "offset_ms": dt,
-                                          "same_tick_lift": same_tick, "history": None,
-                                          "delete_minus_removal_ms": None})
-                if same_tick:
-                    ref = (identity["actor_net_guid"], identity["object_net_guid"],
-                           item["replication_id"], row["physical_row_ordinal"])
-                    first[ref] = (player["effects"][-1], (player["force"] or {}).get("removed_at_ms"))
-                observed["matches"] += 1
-                observed["same_tick_lifts"] += same_tick
-    with (directory / "histories.ndjson").open(encoding="utf-8") as src:
-        for line in src:
-            data = json.loads(line)
+            start, player = targets[key]
+            dt = identity["time_ms"] - start
+            same_tick = item["definition_path"] == BUFF and dt == 0
+            player["effects"].append({"physical_row_ordinal": ordinal,
+                                      "component_net_guid": identity["object_net_guid"],
+                                      "definition_path": item["definition_path"],
+                                      "replication_id": item["replication_id"], "offset_ms": dt,
+                                      "same_tick_lift": same_tick, "history": None,
+                                      "delete_minus_removal_ms": None})
+            if same_tick:
+                ref = (identity["actor_net_guid"], identity["object_net_guid"],
+                       item["replication_id"], ordinal)
+                first[ref] = (player["effects"][-1], (player["force"] or {}).get("removed_at_ms"))
+            observed["matches"] += 1
+            observed["same_tick_lifts"] += same_tick
+    with ndjson_reader(directory, "histories") as histories:
+        for data in histories:
             ref = (data["actor_net_guid"], data["object_net_guid"], data["replication_id"], data["first_row_ordinal"])
             if ref in first:
                 effect, removal = first[ref]
@@ -184,13 +171,15 @@ def add_effects(zones, directory):
 def write(export, stage, with_effects):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    declared = read_declarations(export, manifest, set(wire.MEMBERS) | {wire.SIGNATURE} | levitation_force.PATHS)
+    labels = {}
+    paths = set(wire.MEMBERS) | {wire.SIGNATURE} | levitation_force.PATHS
+    declared = read_declarations(export, manifest, paths, labels=labels)
     counts = Counter(dict.fromkeys(COUNTS, 0))
     reasons = Counter()
-    events = [event for cp in (False, True) for event in _events(export, cp)]
+    events = [event for cp in (False, True) for event in _events(export, cp, labels)]
     include_pickups = any(e["class_path"] == wire.PROXY and e.get("checkpoint_index") is None for e in events)
     windows = [row for stream in ("fields", "checkpoint_fields")
-               for row in _windows(export, stream, build, declared, include_pickups)]
+               for row in _windows(export, stream, build, declared, include_pickups, labels)]
     scene = Scene(events, windows)
     counts["actor_wakes"] = sum(map(len, scene.woken.values()))
     zones = list(scene.zones())
@@ -235,16 +224,10 @@ def write(export, stage, with_effects):
         counts["releases"] += pickup["release"] is not None
         counts["landings"] += pickup["landing"] is not None
 
-    hashes = {}
-    for name, rows in (("windows", windows), ("zones", zones), ("pickups", pickups)):
-        dest = stage / f"{name}.ndjson"
-        with dest.open("w", encoding="utf-8", newline="\n") as file:
-            for record in rows:
-                write_line(file, record)
-        hashes[name + "_sha256"] = sha(dest)
+    write_streams(stage, windows=windows, zones=zones, pickups=pickups)
     return {"schema_version": 1, "replay_build": build, "counts": counts, "effects": effects,
-            "effect_receipt_sha256": effect_receipt, "rejection_reasons": reasons, **hashes,
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "effect_receipt_sha256": effect_receipt, "rejection_reasons": reasons,
+            **stream_hashes(stage, __file__, "windows", "zones", "pickups")}
 
 
 def extract(export: Path, out: Path, *, with_effects=False):
@@ -254,19 +237,9 @@ def extract(export: Path, out: Path, *, with_effects=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--with-effects", action="store_true", help="include directly referenced gameplay effects")
-    args = parser.parse_args(argv)
-    try:
-        result = extract(args.export_dir, args.out_dir, with_effects=args.with_effects)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"levitation: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "effects", "rejection_reasons"):
-        print(json.dumps(result[key], sort_keys=True))
-    return int(bool(result["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "levitation", argv, error_detail=True,
+                          effects_help="include directly referenced gameplay effects",
+                          summaries=("counts", "effects", "rejection_reasons"))
 
 
 if __name__ == "__main__":

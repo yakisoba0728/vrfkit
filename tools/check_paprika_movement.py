@@ -24,7 +24,9 @@ from atomic_io import console
 from export_scan import discover_exports
 from replication_schema import registries
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import ExactBits, iter_text_matches
+from wire_bits import (FIELD_IDENTITY, VALUE_COLUMNS, ExactBits, check_typed_column, finite_vectors,
+                       iter_text_matches, remember_checkpoint, require_u32_keys, same_coordinates,
+                       vector_text_matches)
 
 ROOT = "/Game/Characters/Paprika/S0/Ability_"
 PROXY = ROOT + "X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C"
@@ -42,8 +44,7 @@ PROJECTILES = (PULL, FLASH)
 CLASSES = (*PROJECTILES, PROXY)
 FIELDS = {MOVEMENT: (10, 2749104612), PARENT: (4, 3846863854), POINT: (15, 2469525580),
           STOP: (9, None), HIT: (0, 2537364069)}
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-           "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits", "value_str"]
+COLUMNS = [*FIELD_IDENTITY, "raw_bits", "value_str"]
 SCALES = (1, 10, 100)
 COUNTS = ("rows", "one_width", "compared", "typed_mismatches", "tracks", "aims", "anchors", "older_pickups",
           "pairs", "pair_1", "pair_10", "pair_100", "segments", "segment_1", "segment_10", "segment_100", "overlap_1",
@@ -59,7 +60,7 @@ def impact_fit(p, velocity, indicator, scale, gap_ms):
     Intersect six linear inequalities with the observed time interval.
     Allow up to two 128 Hz ticks before the stop and 1 ms timestamp rounding.
     """
-    if not any(velocity) or not 0 <= gap_ms <= 200:
+    if not finite_vectors(p, velocity, indicator) or not any(velocity) or not 0 <= gap_ms <= 200:
         return False
     low, high = max(0.0, (gap_ms - 1) / 1000 - 2 / 128), (gap_ms + 1) / 1000
     for x, v, target in zip(p, velocity, indicator):
@@ -83,7 +84,7 @@ def segment_fit(start, end, indicator, scale):
     has the same bound, including at the endpoints. Intersect the three
     allowed intervals to rule out separate fractions for different axes.
     """
-    if start == end:
+    if not finite_vectors(start, end, indicator) or tuple(start) == tuple(end):
         return False
     low, high = 0., 1.
     for a, b, target in zip(start, end, indicator, strict=True):
@@ -99,13 +100,15 @@ def segment_fit(start, end, indicator, scale):
 
 
 def aim_fit(p, velocity, target, scale):
+    if not finite_vectors(p, velocity, target) or not any(velocity):
+        return False
     diff = tuple(t - x / scale for t, x in zip(target, p))
     time = sum(v * x for v, x in zip(velocity, diff)) / sum(v * v for v in velocity)
     return time > 0 and math.dist(diff, [time * v for v in velocity]) <= 5.0
 
 
 def point_fit(p, point, scale, slack=0.0):
-    return all(abs(x / scale - y) <= 0.5 / scale + slack for x, y in zip(p, point))
+    return finite_vectors(p, point) and all(abs(x / scale - y) <= 0.5 / scale + slack for x, y in zip(p, point))
 
 
 def _measure(counts, predicate, kind="anchor"):
@@ -181,20 +184,28 @@ def _movement(group, row, counts, compare):
 
 def _field(row, counts, compare):
     g, n = row["group_path"], row["field_name"]
-    if (row["handle"], row["compatible_checksum"]) != FIELDS[n]:
+    if (row["handle"], row["compatible_checksum"]) != FIELDS[n] or type(row["bit_count"]) is not int:
         raise ValueError("field identity")
     raw, width = row["raw_bits"], row["bit_count"]
+    projected = {k: row.get(k) for k in VALUE_COLUMNS}
     if n == MOVEMENT and g in CLASSES:
+        check_typed_column(projected, "value_str", "movement projection")
         return _movement(g, row, counts[g], compare)
     if n == PARENT and g in (*PROJECTILES, PICKUP):
         reader = ExactBits(raw, width)
         value = reader.packed()
         reader.finish()
+        check_typed_column(projected, "value_i64", "attachment projection", expected=value)
         return value
     if n == STOP and g in (PULL + CNC, FLASH + CNC) and width == 0 and raw in (None, b""):
+        check_typed_column(projected, None, "stop projection")
         return None
     if (n == POINT and g in PROJECTILES) or (n == HIT and g == INDICATOR):
-        return decode_exact(raw, width, "VectorDouble")
+        value = decode_exact(raw, width, "VectorDouble")
+        check_typed_column(projected, "value_str", "vector projection")
+        if row["value_str"] is not None and not vector_text_matches(row["value_str"], value):
+            raise ValueError("vector disagreement")
+        return value
     raise ValueError("unsupported field")
 
 
@@ -203,15 +214,20 @@ def inspect(export, counts, compare):
     actors, registry = classes[None], guids[None]
     opens = defaultdict(list)
     columns = ["actor_net_guid", "time_ms", "channel_index", "spawn_x", "spawn_y", "spawn_z"]
-    for _, row in iter_text_matches(export / "actors.parquet", columns, event="open", class_path=PICKUP):
+    for i, row in iter_text_matches(export / "actors.parquet", columns, event="open", class_path=PICKUP):
+        require_u32_keys(i, row, "actors", *columns[:3])
         key = row["actor_net_guid"], row["channel_index"]
         opens[key].append((row["time_ms"], tuple(row["spawn_" + axis] for axis in "xyz")))
     groups = [*CLASSES, PICKUP, INDICATOR, PULL + CNC, FLASH + CNC]
-    rows = iter_text_matches(export / "fields.parquet", COLUMNS, group_path=groups, field_name=FIELDS)
+    rows = iter_text_matches(export / "fields.parquet", COLUMNS, optional=VALUE_COLUMNS[:-1],
+                             group_path=groups, field_name=FIELDS)
     tracks = defaultdict(lambda: defaultdict(list))
     moves, attachments = defaultdict(list), defaultdict(list)
     rejected = 0
     for _, row in rows:
+        if not same_coordinates(row, row):
+            rejected += 1
+            continue
         actor, channel = row["actor_net_guid"], row["channel_index"]
         group, name = row["group_path"], row["field_name"]
         time, packet = row["time_ms"], row["packet_id"]
@@ -226,8 +242,6 @@ def inspect(export, counts, compare):
             rejected += 1
             continue
         try:
-            if None in (time, packet, actor, channel):
-                raise ValueError("missing row coordinate")
             value = _field(row, counts, compare)
         except ValueError:
             rejected += 1
@@ -247,7 +261,7 @@ def inspect(export, counts, compare):
         opened, point = candidates[0][0]
         if opened != key[1]:
             counts[PROXY]["older_pickups"] += opened < key[1]
-        elif None not in point and math.hypot(*point) >= 50:
+        elif finite_vectors(point) and math.hypot(*point) >= 50:
             _measure(counts[PROXY], lambda s: point_fit(moves[key][0], point, s, 0.06))
     return rejected
 
@@ -256,16 +270,21 @@ def inspect_checkpoints(export, counts, compare):
     """A snapshot can open a proxy away from the main-stream origin."""
     keys = ["checkpoint_index", "actor_net_guid", "channel_index", "time_ms"]
     opens = defaultdict(list)
+    labels = {}
     actors = iter_text_matches(export / "checkpoint_actors.parquet", [*keys, "spawn_x", "spawn_y", "spawn_z"],
-                               event="open", class_path=PROXY)
-    for _, row in actors:
+                               optional=("checkpoint_id",), event="open", class_path=PROXY)
+    for i, row in actors:
+        require_u32_keys(i, row, "checkpoint_actors", *keys)
+        if "checkpoint_id" in row and not remember_checkpoint(labels, row):
+            raise ValueError("invalid or conflicting checkpoint_id")
         opens[tuple(row[k] for k in keys)].append(tuple(row["spawn_" + axis] for axis in "xyz"))
     fields = iter_text_matches(export / "checkpoint_fields.parquet", ["checkpoint_index", *COLUMNS],
-                               group_path=PROXY, field_name=MOVEMENT)
+                               optional=("checkpoint_id", *VALUE_COLUMNS[:-1]), group_path=PROXY, field_name=MOVEMENT)
     rejected = 0
     for _, row in fields:
         key = tuple(row[k] for k in keys)
-        if None in key or row["object_net_guid"] is not None or len(opens[key]) != 1:
+        if (type(key[0]) is not int or ("checkpoint_id" in row and not remember_checkpoint(labels, row))
+                or not same_coordinates(row, row) or row["object_net_guid"] is not None or len(opens[key]) != 1):
             rejected += 1
             continue
         point, = opens.pop(key)
@@ -274,7 +293,7 @@ def inspect_checkpoints(export, counts, compare):
         except ValueError:
             rejected += 1
             continue
-        if None not in point and math.hypot(*point) >= 50:
+        if finite_vectors(point) and math.hypot(*point) >= 50:
             _measure(counts, lambda s: point_fit(p, point, s, 0.06))
     return rejected
 

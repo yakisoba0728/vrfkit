@@ -4,20 +4,11 @@ from __future__ import annotations
 import struct
 from bisect import bisect_left, bisect_right
 
-from extract_kill_ledger import validate_event_payload
+from extract_kill_ledger import event_candidate, event_issue
 from wire_bits import WireError
 
 ROUND_GROUP = "roundStarted"
 SWITCH_GROUP = "switchTeams"
-ROUND_NAME = "EReplayEventGroup::RoundStart"
-SWITCH_NAME = "EReplayEventGroup::SwitchTeams"
-GROUPS = {
-    ROUND_GROUP: (1, 2, ROUND_NAME),
-    SWITCH_GROUP: (1, 3, SWITCH_NAME),
-}
-NAMES = {spec[2] for spec in GROUPS.values()}
-TAGS = {spec[1] for spec in GROUPS.values()}
-
 RECENT_MS = 30000
 EARLIER_SHIFT_MS = 30000
 ROUND_MS = 500
@@ -86,21 +77,15 @@ def _events(events):
     for row in rows:
         if not isinstance(row, dict):
             raise WireError("connection_event_row")
-        group = row.get("group")
-        name = row.get("payload_name")
-        tag = row.get("payload_tag")
-        group_known = isinstance(group, str) and group in GROUPS
-        name_known = isinstance(name, str) and name in NAMES
-        tag_known = _int(tag) and tag in TAGS
-        if not (group_known or name_known or tag_known):
+        group = event_candidate(row, ROUND_GROUP, SWITCH_GROUP)
+        if group is None:
             continue
-        if not group_known:
+        if group != row.get("group"):
             raise WireError("connection_event_mismatch")
-        words, expected_tag, expected_name = GROUPS[group]
         if not _int(row.get("payload_size")) or type(row.get("raw_payload")) is not bytes:
             raise WireError("connection_event_payload")
         try:
-            issue = validate_event_payload(row, words, expected_tag, expected_name)
+            issue = event_issue(row, group)
         except (AttributeError, KeyError, OverflowError, TypeError, ValueError, struct.error) as exc:
             raise WireError("connection_event_payload") from exc
         if issue is not None:

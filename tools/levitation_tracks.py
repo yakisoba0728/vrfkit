@@ -10,7 +10,7 @@ import math
 
 from domain_lifetimes import Dormancy
 import levitation as wire
-from wire_bits import WireError
+from wire_bits import WireError, finite_measurements
 
 
 def _single(rows):
@@ -28,7 +28,7 @@ def _key(row):
 
 def _point(opened):
     xyz = opened["position"]
-    return xyz if all(v is not None and math.isfinite(v) for v in xyz) else None
+    return xyz if finite_measurements(xyz, size=3) else None
 
 
 def _reject(row, reason):

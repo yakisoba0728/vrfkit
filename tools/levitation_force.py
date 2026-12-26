@@ -16,8 +16,8 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, iter_selected,
-                       require_vector_double, same_number, text_mask, valid_window, vector_text_matches)
+from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, finite_vectors, iter_selected,
+                       require_vector_double, same_coordinates, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -99,7 +99,8 @@ def _decode(call, function, declared, guids, scene):
         raise WireError("force_parameters")
     first = call[0][1]
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
-    if (not scene.opening(actor) or scene.channel(actor, first) != first["channel_index"]
+    if (not same_coordinates(first, first) or first["group_path"] != CNC
+            or not scene.opening(actor) or scene.channel(actor, first) != first["channel_index"]
             or not scene.live_class(actor, first).endswith("_PC_C")
             or guids.get(obj) != ("ForceModuleManager", actor)):
         raise WireError("force_component")
@@ -107,9 +108,7 @@ def _decode(call, function, declared, guids, scene):
     for i, ((ordinal, row), (name, checksum)) in enumerate(zip(call, signature)):
         if (parameters.get(i) != (name, checksum) or row["field_name"] != function + "." + name
                 or row["handle"] != slot or row["compatible_checksum"] != checksum
-                or ordinal != call[0][0] + i
-                or any(row[k] != first[k] for k in (
-                    "time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index"))):
+                or ordinal != call[0][0] + i or not same_coordinates(row, first)):
             raise WireError("force_member")
         result[name] = _parameter(row, name)
     return result
@@ -131,7 +130,7 @@ def _apply(rows, zone, declared, guids, scene):
     # The spawn is rounded to tenths. This point is the zone center, not
     # the start or floor of the affected character.
     center = zone["open"]["position"]
-    if any(x is None or not math.isfinite(x) or abs(x - y) > .06 for x, y in zip(center, data["SourceLocation"])):
+    if not finite_vectors(center) or any(abs(x - y) > .06 for x, y in zip(center, data["SourceLocation"])):
         raise WireError("force_center")
     return data
 
@@ -167,7 +166,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
             removes[_handle(call)].append(call)
     deaths = defaultdict(list)
     for ordinal, time_ms, victim in character_deaths(export):
-        deaths[victim].append((ordinal, time_ms))
+        if time_ms is not None:
+            deaths[victim].append((ordinal, time_ms))
 
     for (actor, time), entries in targets.items():
         candidates = applies.get((actor, time))
@@ -207,7 +207,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
             ending, = endings
             gone = _decode(ending, REMOVE, declared, guids, scene)
             at = ending[0][1]["time_ms"]
-            if ending[0][0] <= call[-1][0] or at < time:
+            if (ending[0][0] <= call[-1][0] or at < time
+                    or ending[0][1]["packet_id"] < call[-1][1]["packet_id"]):
                 raise WireError("force_remove_order")
         except WireError as error:
             _record(windows, endings, {}, str(error))

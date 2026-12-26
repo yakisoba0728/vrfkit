@@ -511,7 +511,7 @@ impl ReplicationReader {
         };
         let mut bunch_index_in_packet: u32 = 0;
 
-        let result =
+        let (result, residual) =
             packet_reader.read_packet_untracked(packet_data, packet_id, |header, payload| {
                 stage.stats.bunches += 1;
 
@@ -547,6 +547,7 @@ impl ReplicationReader {
 
         if result.is_malformed {
             stage.stats.malformed_packets += 1;
+            stage.stats.framing_residuals.malformed_packet_bits += residual;
             stage.accumulator.interrupt_pending();
         }
         // `result.partial_error_count` is advisory; see `RawPacketReader`.
@@ -608,9 +609,9 @@ impl ReplicationReader {
                 let assembled = assembled_header(initial, header, total_bits);
                 Self::process_complete_payload(&assembled, &mut payload_reader, stage, sink, ids);
             }
-        } else if bit_count != 0 || header.b_open {
-            // Even an empty open must fail its actor GUID read and retire the
-            // actor it displaced; payload-less closes need no payload walk.
+        } else {
+            // Empty payloads still have to satisfy any preamble or open
+            // declared in the header. An ordinary empty close reads nothing.
             let mut payload = payload;
             Self::process_complete_payload(header, &mut payload, stage, sink, ids);
         }
@@ -773,9 +774,8 @@ impl ReplicationReader {
     ) {
         let ch_index = header.ch_index;
 
-        // A package-map export bunch ends here either way: nothing after the
-        // exports is read or counted, so an open behind them is never reached
-        // and the actor it displaces is retired.
+        // Package-map exports end the walk. Count any tail without guessing
+        // its layout, and retire the actor displaced by an unreachable open.
         if header.b_has_package_map_exports {
             if channel::read_package_map_exports(payload, stage.stats, sink).is_ok() {
                 stage.stats.package_map_exports += 1;
@@ -792,7 +792,7 @@ impl ReplicationReader {
             && channel::read_must_be_mapped_guids(payload, stage.stats).is_err())
             || (header.b_open
                 && channel::handle_channel_open(header, payload, stage.channels, stage.stats, sink)
-                    .is_err())
+                    .is_none())
         {
             return Self::abandon_bunch(header, payload, stage);
         }
@@ -1020,6 +1020,10 @@ mod tests {
             bit_count: u32,
             mut reader: BitReader<'_>,
         ) -> RepLayoutTailOutcome {
+            assert_eq!(
+                (reader.position(), reader.len_bits()),
+                (0, bit_count.into())
+            );
             let mut bytes = vec![0; (bit_count as usize).div_ceil(8)];
             reader
                 .copy_bits_to(&mut bytes, u64::from(bit_count))
@@ -1079,7 +1083,15 @@ mod tests {
                 .push(self.stream_failures.len());
         }
 
-        fn on_rep_layout_tail_failure_payload(&mut self, _: StreamFailure, _: BitReader<'_>) {
+        fn on_rep_layout_tail_failure_payload(
+            &mut self,
+            failure: StreamFailure,
+            reader: BitReader<'_>,
+        ) {
+            assert_eq!(
+                (reader.position(), reader.len_bits()),
+                (0, failure.bit_count.into())
+            );
             self.failures_before_payload
                 .push(self.stream_failures.len());
         }
@@ -1405,6 +1417,84 @@ mod tests {
         assert_eq!(rejected.header.ch_index, 2);
         assert_eq!(rejected.rejection_packet_id, Some(0));
         assert_eq!(stats.skipped_bits, 8, "the rejected payload stays in loss");
+    }
+
+    #[test]
+    fn empty_bunches_still_require_every_flagged_preamble() {
+        for flags in 0..4 {
+            for b_close in [false, true] {
+                let spec = BunchSpec {
+                    ch_index: 2,
+                    b_close,
+                    b_has_package_map_exports: flags & 1 != 0,
+                    b_has_must_be_mapped_guids: flags & 2 != 0,
+                    ..Default::default()
+                };
+                let (reader, _) = run_packets(&[open_on_two(3), build_bunch_packet(&spec, &[])]);
+                let stats = reader.stats();
+                assert_eq!(stats.bunch_header_failures, u64::from(flags != 0));
+                assert_eq!(stats.actor_closes, u64::from(b_close));
+                assert_eq!(stats.package_map_exports, 0);
+                assert_eq!(stats.skipped_bits, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_packet_residuals_start_after_the_last_complete_bunch() {
+        let (reader, _) = run_packets(&[vec![1, 2, 0]]);
+        assert_eq!(reader.stats().framing_residuals.malformed_packet_bits, 24);
+        let mut prefix = Vec::new();
+        let spec = BunchSpec {
+            ch_index: 2,
+            b_open: true,
+            ..Default::default()
+        };
+        write_bunch(&mut prefix, &spec, &static_actor(3));
+        let mut next = Vec::new();
+        write_bunch(&mut next, &spec, &static_actor(5));
+        for cut in 0..=next.len() {
+            let packet = build_packet(&[&prefix[..], &next[..cut]].concat());
+            let (reader, _) = run_packets(&[packet]);
+            let stats = reader.stats();
+            let failed = cut != 0 && cut < next.len();
+            assert_eq!(stats.bunches, 1 + u64::from(cut == next.len()));
+            assert_eq!(stats.malformed_packets, u64::from(failed));
+            assert_eq!(
+                stats.framing_residuals.malformed_packet_bits,
+                if failed { cut as u64 } else { 0 },
+                "cut {cut}"
+            );
+            assert_eq!(stats.skipped_bits, 0);
+        }
+    }
+
+    #[test]
+    fn package_map_tails_exclude_guid_lists_and_rep_layout_exports() {
+        let spec = BunchSpec {
+            b_has_package_map_exports: true,
+            ..Default::default()
+        };
+        let mut list = vec![false];
+        list.i32(1).int_packed(4).u8(0);
+        let mut with_tail = list.clone();
+        with_tail.repeat(true, 13);
+        let mut invalid = vec![false];
+        invalid.i32(-1);
+        let packets = [&list[..], &with_tail, &[true; 5], &invalid, &with_tail]
+            .map(|payload| build_bunch_packet(&spec, payload));
+        let (reader, _) = run_packets(&packets);
+        let stats = reader.stats();
+        assert_eq!(stats.package_map_exports, 4);
+        assert_eq!(stats.exported_guids, 3);
+        assert_eq!(stats.rep_layout_export_bunches, 1);
+        assert_eq!(stats.bunch_header_failures, 1);
+        assert_eq!(stats.skipped_bits, 33);
+        let details = stats.framing_residuals;
+        assert_eq!(details.package_map_tails, 2);
+        assert_eq!(details.package_map_tail_bits, 26);
+        assert_eq!(details.rep_layout_export_bits, 5);
+        assert_eq!(details.malformed_packet_bits, 0);
     }
 
     /// An out-of-range GUID count drops every path declaration in the bunch:
@@ -1879,9 +1969,7 @@ mod tests {
         assert_eq!(stats.skipped_bits, 51, "the abandoned window: 1 + 32 + 18");
     }
 
-    /// Clean exports do not save the open: nothing after an export list is
-    /// read or tallied, and `failed_reopens_while_open` alone says an open
-    /// was lost.
+    /// A clean export list can still precede a lost open.
     #[test]
     fn an_open_behind_clean_package_map_exports_retires_the_live_actor() {
         let mut exports = vec![false]; // hasRepLayoutExport
@@ -1895,6 +1983,7 @@ mod tests {
         let reader = probe(build_bunch_packet(&spec, &exports));
 
         assert_eq!(reader.stats().package_map_exports, 1);
+        assert_eq!(reader.stats().framing_residuals.package_map_tail_bits, 18);
         assert_eq!(reader.stats().bunch_header_failures, 0);
     }
 
@@ -2077,6 +2166,43 @@ mod tests {
         assert_eq!(reader.stats().actor_opens_missing_spawn, 0);
         assert_eq!(reader.stats().bunch_header_failures, 0);
         assert_eq!(sink.opens, vec![2]);
+    }
+
+    #[test]
+    fn no_object_cannot_open_an_actor_or_reuse_one_on_the_channel() {
+        for open in [
+            build_open_bunch_packet(2, &static_actor(0)),
+            partial_packet(true, true, true, &static_actor(0)),
+        ] {
+            let (first, sink) = run_packets(&[open.clone(), later_block_on_two()]);
+            assert!(sink.opens.is_empty() && sink.content_blocks.is_empty());
+            assert_eq!(first.stats().bunch_header_failures, 1);
+            assert_eq!(first.stats().bunches_on_unopened_channel, 1);
+            assert_eq!(first.stats().skipped_bits, 18);
+            let reopened = probe(open);
+            assert_eq!(reopened.stats().bunch_header_failures, 1);
+            assert_eq!(reopened.stats().skipped_bits, 18);
+        }
+    }
+
+    #[test]
+    fn no_object_cannot_supply_a_controller_path_or_an_archetype() {
+        let (mut reader, mut sink) = (reader(), TestSink::default());
+        sink.guid_paths.insert(0, "BaseReplayController".into());
+        let mut payload = guid(2);
+        write_minimal_spawn_data(&mut payload, 0);
+        payload.extend(empty_actor_block());
+        reader.process_packet(&build_open_bunch_packet(2, &payload), 1, &mut sink);
+        assert_eq!(reader.stats().content_blocks, 1);
+        assert_eq!(reader.stats().skipped_bits, 0);
+        reader.process_packet(
+            &build_open_bunch_packet(3, &[guid(3), vec![true]].concat()),
+            2,
+            &mut sink,
+        );
+        let diagnostic = &reader.stats().diagnostics[0];
+        assert_eq!(diagnostic.archetype_net_guid, 0);
+        assert!(diagnostic.class_path.is_none());
     }
 
     /// A partial whose continuation never arrives is loss only `finish` can

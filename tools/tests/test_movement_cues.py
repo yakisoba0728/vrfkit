@@ -86,6 +86,16 @@ class MovementCueTests(TempDirTestCase):
             with self.assertRaisesRegex(WireError, "movement_cue_asset"):
                 self.decode(rows)
 
+    def test_one_shot_arguments_cannot_carry_foreign_values_or_self_owned_managers(self):
+        for i, row in enumerate(fx.cue(True, rich=True)):
+            rows = fx.cue(True, rich=True)
+            rows[i]["value_bool"] = False
+            with self.subTest(name=row["field_name"]), self.assertRaises(WireError):
+                self.decode(rows)
+        with self.assertRaises(WireError):
+            self.decode([r | {"object_net_guid": 200} for r in fx.cue(True)],
+                        registry=fx.REG | {200: ("EffectManager", 200)})
+
     def test_check_one_shot_members_other_than_clock(self):
         for i in range(len(fx.cue(True, rich=True))):
             rows = fx.cue(True, rich=True)

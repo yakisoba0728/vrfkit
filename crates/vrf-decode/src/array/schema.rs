@@ -132,8 +132,8 @@ pub static ABILITY_CASTS_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {
 };
 
 // `DamageableComponent`'s five life-change RPCs send one struct array of the
-// same four members; each RPC parameter numbers its own handles, and the
-// export passes no declaration, hence three named schemas.
+// same four members. Each RPC numbers its own handles. The export checks
+// the parameter group and all four declarations before using these labels.
 
 /// `MulticastNotifyDamage_Point` and `_Base`.
 pub static LIFE_CHANGE_DAMAGE_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {

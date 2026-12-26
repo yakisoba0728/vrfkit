@@ -458,6 +458,75 @@ fn focus_projectiles_requires_both_exact_declarations_and_the_observed_build() {
     }
 }
 
+/// Append a redundant high group to each packed item in turn. The GUID
+/// is itself a field window, so that case also needs a longer width.
+fn overlong_array(index: usize, handle: u8) -> Vec<u8> {
+    let mut raw = vec![2, 2, (handle + 1) << 1, 16, 4, 0, 0];
+    if index == 4 {
+        raw[3] = 32;
+    }
+    raw[index] |= 1;
+    raw.insert(index + 1, 0);
+    raw
+}
+
+#[test]
+fn single_reference_arrays_reject_overlong_controls_and_values() {
+    for i in 0..7 {
+        let raw = overlong_array(i, 46);
+        let (records, stats) = export_array(
+            FOCUS_PARENT,
+            &[FOCUS_MEMBER],
+            &unpack(&raw),
+            Some(FOCUS_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1, "column {i}");
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(stats.route_children_focus_projectiles, 0);
+        assert_eq!(stats.focus_projectiles_empty_trailers, 0);
+    }
+}
+
+#[test]
+fn exact_member_arrays_reject_overlong_controls_before_the_walk() {
+    for i in [0, 1, 2, 3, 5, 6] {
+        let raw = overlong_array(i, 11);
+        let (records, stats) =
+            export_array(BLINDS, &BLIND_MEMBERS, &unpack(&raw), Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 1, "column {i}");
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(stats.array.fields_emitted, 0);
+        assert_eq!(stats.route_children_active_blinds, 0);
+    }
+}
+
+#[test]
+fn empty_delta_exceptions_never_count_overlong_controls_as_trailers() {
+    for raw in [[3, 0, 0, 0], [2, 1, 0, 0], [2, 0, 1, 0]] {
+        let (records, stats) = export_array(BLINDS, &[], &unpack(&raw), Some(MEASURED_BUILD));
+        assert_eq!(stats.active_blinds_empty_trailers, 0, "{raw:?}");
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+    }
+}
+
+#[test]
+fn overlong_array_reference_leaves_keep_only_the_raw_child() {
+    for encoded in [1, 5] {
+        let bits = one_leaf(11, &unpack(&[encoded, 0]));
+        let (records, stats) = export_array(BLINDS, &BLIND_MEMBERS, &bits, Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 2);
+        let child = &records.fields[0];
+        assert_eq!(child.value_i64(), None);
+        assert_eq!(child.raw_bits.as_deref(), Some([encoded, 0].as_slice()));
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+        assert!(stats.array.is_clean());
+    }
+}
+
 #[test]
 fn focus_projectiles_malformed_windows_never_emit_partial_children() {
     let good = [2, 2, 94, 16, 14, 0, 0];
@@ -942,7 +1011,7 @@ fn stats_only_children_preserve_counts_without_interning_their_paths() {
             &[(30, "InstancesOfReward", 2_922_243_316)],
         );
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(OWNER));
         sink.enable_measured_array_routes(MEASURED_BUILD);
         for width in [32, 8] {
@@ -990,7 +1059,7 @@ fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
         let run = |retain| {
             let mut rig = array_rig(0, identity, &[leaf]);
             let mut sink = rig.sink();
-            sink.retain_rows = retain;
+            sink.set_retain_rows(retain);
             sink.set_current_group_path(Arc::from(identity.0));
             sink.enable_measured_array_routes(MEASURED_BUILD);
             let raw = pack(&bits);
@@ -1953,6 +2022,23 @@ fn empty_tracked_rewards_preserves_the_array_decoder_scratch() {
 /// terminator: none becomes an accepted optional trailer, and each keeps
 /// the exact decoder's diagnostic.
 #[test]
+fn flat_rewards_reject_overlong_terminators_after_valid_leaves() {
+    let mut raw = pack(&one_leaf(19, &[false; 32]));
+    raw.pop();
+    raw.extend([1, 0]);
+    let (records, stats) = export_array(
+        (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+        &[(19, "Rewards", 0)],
+        &unpack(&raw),
+        Some(MEASURED_BUILD),
+    );
+    assert_eq!(records.fields.len(), 1);
+    assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+    assert_eq!(stats.array.errors, 1);
+    assert_eq!(stats.array.fields_emitted, 1);
+}
+
+#[test]
 fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
     for bits in [
         unpack(&[0x02, 0x00, 0x01]),
@@ -2637,7 +2723,7 @@ fn combat_report_hud_config_is_an_object_net_guid() {
     let bits = one_leaf(4, &reports);
     let (records, stats) = export_array(
         (group, "Rounds", 0),
-        &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
         &bits,
         None,
     );
@@ -2655,7 +2741,7 @@ fn combat_report_hud_config_is_an_object_net_guid() {
             "Rounds",
             0,
         ),
-        &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
         &bits,
         None,
     );
@@ -2692,10 +2778,10 @@ fn combat_report_13_10_hits_at_a_legacy_damage_handle_is_not_a_float() {
     let (records, stats) = export_array(
         (OTHER_COMBAT, "Rounds", 0),
         &[
-            (4, "Reports", 0),
-            (10, "Interactions", 0),
-            (26, "DealtInteractions", 0),
-            (45, "RegionalDamageInteractions", 0),
+            (4, "Reports", 385_022_507),
+            (10, "Interactions", 1_722_537_436),
+            (26, "DealtIteractions", 2_666_639_944),
+            (45, "RegionalDamageInteractions", 1_079_137_736),
             (47, "Hits", 0),
         ],
         &bits,
@@ -2764,7 +2850,7 @@ fn combat_report_fallback_leaves_a_raw_overlay_entry_alone() {
             "Rounds",
             0,
         ),
-        &[(45, "RegionalDamageInteractions", 0)],
+        &[(45, "RegionalDamageInteractions", 1_079_137_736)],
         &one_leaf(45, &unpack(&[2u8])),
         Some(MEASURED_BUILD),
     );
@@ -2786,7 +2872,12 @@ fn malformed_nested_arrays_keep_only_the_raw_parent() {
         inner.truncate(inner.len() - 16); // Remove both terminators.
         inner.int_packed(leaf + 2);
         let outer = one_leaf(nested, &inner);
-        let (rows, stats) = export_array((group, name, 0), &[], &outer, None);
+        let slots = [
+            (4, "Reports", 385_022_507),
+            (13, "Effects_16_X", 4_212_215_710),
+            (14, "Statistic_2_X", 1_046_360_960),
+        ];
+        let (rows, stats) = export_array((group, name, 0), &slots, &outer, None);
         assert_eq!(stats.array.errors, 1, "{name}");
         assert_eq!(stats.array.fields_emitted, 1, "attempted leaf");
         assert_eq!(stats.fields_emitted, 1, "only the parent of {name}");
@@ -3084,7 +3175,7 @@ fn refused_effect_leaves_stay_raw_and_count_separately_from_unmeasured_handles()
     let run = |retain| {
         let mut rig = array_rig(0, identity, &members);
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(identity.0));
         sink.enable_measured_array_routes(MEASURED_BUILD);
         let raw = pack(&bits);
@@ -3331,7 +3422,7 @@ fn multi_contents_requires_its_array_terminator_and_keeps_sparse_index() {
     let run = |retain| {
         let mut rig = array_rig(0, identity, &[]);
         let mut sink = rig.sink();
-        sink.retain_rows = retain;
+        sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(identity.0));
         // A bad walk must not suppress a later well-framed delta.
         for bits in [&missing, &sparse] {
@@ -3384,4 +3475,89 @@ fn declared_names_preserves_sparse_slots_beyond_inline_storage() {
     let unknown = declared_names(None);
     assert!(unknown.is_empty());
     assert_eq!(declared_at(&unknown, 0), None);
+}
+
+#[test]
+fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
+    let mut empty = Vec::new();
+    empty.int_packed(0).int_packed(0);
+    let reports = one_leaf(6, &packed(700));
+    for inner in [&empty, &reports] {
+        for declaration in [
+            None,
+            Some((4, "Other", 385_022_507)),
+            Some((4, "Reports", 7)),
+        ] {
+            let mut slots = vec![(6, "HUDConfig", 0)];
+            slots.extend(declaration);
+            let bits = one_leaf(4, inner);
+            let (records, stats) = export_array(
+                (OTHER_COMBAT, "Rounds", 0),
+                &slots,
+                &bits,
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(stats.array_leaf_refusals, 1, "{declaration:?}");
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+            assert_eq!(records.fields.len(), 1);
+            assert_eq!(
+                records.fields[0].raw_bits.as_deref(),
+                Some(pack(&bits).as_slice())
+            );
+        }
+    }
+    let (records, stats) = export_array(
+        (OTHER_COMBAT, "Rounds", 0),
+        &[(4, "Reports", 385_022_507)],
+        &one_leaf(4, &[]),
+        Some(MEASURED_BUILD),
+    );
+    assert_eq!(stats.array.implicit_terminations, 1);
+    assert_eq!(records.fields.len(), 1);
+}
+
+#[test]
+fn combat_participants_require_their_live_declaration_and_interaction_depth() {
+    let group = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
+    let mut subject = Vec::new();
+    subject.fstring("synthetic");
+    let mut team = Vec::new();
+    team.bit(false).fstring("Red").i32(0);
+    let participants = one_element(&[(11, subject), (12, team)]);
+    let proper = one_leaf(4, &one_leaf(10, &participants));
+    for mutation in 0..5 {
+        let mut members = [
+            (4, "Reports", 385_022_507),
+            (10, "Interactions", 1_722_537_436),
+            (11, "ParticipantSubject", 1_665_285_997),
+            (12, "ParticipantTeamName", 857_091_899),
+        ];
+        let mut bits = &proper;
+        match mutation {
+            0 => {}
+            1 => members[2].2 ^= 1,
+            2 => members[3].2 ^= 1,
+            3 => members[3].1 = "Other",
+            _ => bits = &participants,
+        }
+        let (records, stats) = export_array_at(
+            2,
+            (group, "Rounds", 3_363_157_907),
+            &members,
+            bits,
+            Some(MEASURED_BUILD),
+        );
+        let parent = records.fields.last().unwrap();
+        assert_eq!(parent.raw_bits.as_deref(), Some(pack(bits).as_slice()));
+        if mutation == 0 {
+            assert_eq!(records.fields.len(), 3);
+            assert_eq!(records.fields[0].value_str(), Some("synthetic"));
+            assert_eq!(records.fields[1].value_str(), Some("Red"));
+            assert_eq!(stats.array_leaf_refusals, 0);
+        } else {
+            assert_eq!(records.fields.len(), 1, "mutation {mutation}");
+            assert_eq!(stats.array_leaf_refusals, 1 + u64::from(mutation == 4));
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+        }
+    }
 }

@@ -5,15 +5,52 @@
 //! does not request gameplay interpretation pays no projection cost. Raw rows
 //! and Event chunks stay untouched and available even when projection fails.
 //!
-//! A native declaration is not a reconstructed match result. Derived phase
-//! observations are not deduplicated transitions or an assembled round table.
-//! [`MainIdentityTimeline`] optionally records proven body references and actor
-//! lifecycles without a final-GUID-map or timestamp join. Complete round
-//! analysis remains separate. All observations are provisional until the read
-//! ends successfully; file order need not be timestamp order.
+//! Use [`read_path`] or [`MatchBuilder`] to collect a main-stream roster,
+//! round table, Spike events and custody, reward lives and a corroborated death ledger. For
+//! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
+//! lifecycle evidence. [`InputTimeline`] associates controller inputs with
+//! preceding field writes. [`connections`] tracks independently owned AFK and
+//! status votes. [`economy`] collects credit histories and purchases.
+//! [`effects`] follows explicit gameplay-effect updates and
+//! deletions. [`health`] traces section updates and their independent sources.
+//! [`abilities`] follows sparse cast statistics and checks reported target
+//! increments against independently bound heals. [`targets`] links reusable
+//! target IDs to actor lifetimes and checkpoints. All observations remain
+//! provisional until the read ends successfully. File order need not be
+//! timestamp order.
 
+pub mod abilities;
+mod actors;
+pub mod connections;
+pub mod economy;
+pub mod effects;
+pub mod health;
 mod identity;
+mod inputs;
 mod records;
+mod roster;
+mod summary;
+pub mod targets;
+#[cfg(test)]
+mod tests;
+
+pub use inputs::{
+    InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
+    RecordedInput, SlotContents, SlotSelection,
+};
+
+pub use summary::{
+    AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
+    DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation, MatchBuilder, MatchError,
+    MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition,
+    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody,
+    SpikeHolder, Team, read_path,
+};
+
+pub use roster::{
+    BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject, TeamCoverage,
+    TeamReport,
+};
 
 pub use identity::{
     BodyIdentity, IdentityError, IdentityResolution, IdentityUnresolved, MainIdentityTimeline,
@@ -26,9 +63,27 @@ pub use records::{
     round_result_events, team_economy_events,
 };
 
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};
 use thiserror::Error;
 use vrf_container::{EventChunk, EventValidation, EventValidationError, validate_known_event};
 use vrf_export::FieldRecord;
+
+// Keep the event sequence and the summary paired, and publish a history
+// only after both the reader and its builder have finished successfully.
+fn read_history<B: Default, H, E>(
+    path: impl AsRef<std::path::Path>,
+    options: ReadOptions,
+    mut observe: impl FnMut(&mut B, &ReplayEvent<'_>) -> Result<(), E>,
+    finish: impl FnOnce(B, &ReplaySummary) -> Result<H, E>,
+) -> Result<(H, ReplaySummary), ReadError<E>> {
+    let mut builder = B::default();
+    let replay =
+        ReplayReader.read_path_with_options(path, options.with_movement_rows(false), |event| {
+            observe(&mut builder, &event)
+        })?;
+    let history = finish(builder, &replay).map_err(ReadError::Consumer)?;
+    Ok((history, replay))
+}
 
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
 const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
@@ -229,16 +284,7 @@ pub fn native_event<'a>(
         "roundStarted" | "characterDeath" | "spikePlanted" | "spikeDefused" | "spikeExploded" => {}
         _ => return Ok(None),
     }
-    let payload = validate_known_event(event, EventValidation::Strict).map_err(|error| {
-        match error {
-            EventValidationError::PayloadSize => GameplayError::PayloadSize,
-            EventValidationError::TrailingBytes => GameplayError::TrailingBytes,
-            EventValidationError::Time => GameplayError::PayloadTime,
-            // An unknown group cannot reach here (the five above are known);
-            // refusing it as a layout keeps the match total.
-            _ => GameplayError::PayloadLayout,
-        }
-    })?;
+    let payload = checked_payload(event)?;
     let kind = match event.group.as_str() {
         "roundStarted" => GameplayKind::RoundStarted {
             round_number: payload.words[0],
@@ -268,6 +314,15 @@ pub fn native_event<'a>(
             raw_payload: event.payload,
         }),
     }))
+}
+
+fn checked_payload(event: &EventChunk<'_>) -> Result<vrf_container::EventPayload, GameplayError> {
+    validate_known_event(event, EventValidation::Strict).map_err(|error| match error {
+        EventValidationError::PayloadSize => GameplayError::PayloadSize,
+        EventValidationError::TrailingBytes => GameplayError::TrailingBytes,
+        EventValidationError::Time => GameplayError::PayloadTime,
+        _ => GameplayError::PayloadLayout,
+    })
 }
 
 /// Project one main-stream phase field using the measured schema identity.

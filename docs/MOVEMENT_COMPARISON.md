@@ -32,7 +32,8 @@ comparison. The report distinguishes `pass`, `fail` and `error`; a count-only
 match or empty comparison cannot pass. Report publication is atomic, and an
 output path resolving to an input or implementation file is refused. Before
 reading any input the tool replaces an existing report with an `error`
-report. A run that cannot complete the comparison -- a truncated or corrupt
+report. Both inputs must retain the same file identity, size and timestamps
+through the comparison, including the time spent reading the other stream. A run that cannot complete the comparison -- a truncated or corrupt
 gzip input included -- exits 2 with an `error` report, and even an
 unexpected crash leaves that `error` report behind, never an earlier `pass`.
 

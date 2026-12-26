@@ -5,17 +5,10 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 from ability_bindings import Rounds
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue
 from wire_bits import WireError
 
-GROUPS = {
-    "roundStarted": (1, 2, "EReplayEventGroup::RoundStart"),
-    "switchTeams": (1, 3, "EReplayEventGroup::SwitchTeams"),
-    "characterDeath": (2, 8, "EReplayEventGroup::CharacterDeath"),
-    "characterUltimateUsed": (1, 11, "EReplayEventGroup::CharacterUltimateUsed"),
-}
-BY_NAME = {spec[2]: group for group, spec in GROUPS.items()}
-BY_TAG = {spec[1]: group for group, spec in GROUPS.items()}
+GROUPS = ("roundStarted", "switchTeams", "characterDeath", "characterUltimateUsed")
 ULTIMATE_LAG_MS = MAX_REPLICATION_LAG_MS
 SHIFT_MS = 2000
 TEMP_ULTIMATE_WINDOW_MS = 12000
@@ -101,32 +94,18 @@ class Events:
     def _record(ordinal, row):
         if not isinstance(row, dict):
             return None
-        raw_group, raw_name, raw_tag = row.get("group"), row.get("payload_name"), row.get("payload_tag")
-        group = raw_group if isinstance(raw_group, str) else None
-        name = raw_name if isinstance(raw_name, str) else None
-        known_tag = type(raw_tag) is int and raw_tag in BY_TAG
-        if group not in GROUPS and name not in BY_NAME and not known_tag:
+        expected = event_candidate(row, *GROUPS)
+        if expected is None:
             return None
-        if group in GROUPS:
-            expected = group
-        elif name in BY_NAME:
-            expected = BY_NAME[name]
-        else:
-            expected = BY_TAG[raw_tag]
-        if group != expected:
-            status = "event_group"
-        else:
-            words, tag, payload_name = GROUPS[expected]
-            try:
-                status = validate_event_payload(row, words, tag, payload_name)
-            except (KeyError, TypeError, ValueError):
-                status = "event_fields"
-            if status is None:
-                status = "decoded"
+        group = row.get("group")
+        try:
+            status = event_issue(row, expected, "event_group") or "decoded"
+        except (KeyError, TypeError, ValueError):
+            status = "event_fields"
         return {
             "event_row_ordinal": ordinal,
             "time_ms": _plain(row.get("time1")),
-            "group": group,
+            "group": group if isinstance(group, str) else None,
             "word0": _plain(row.get("word0")),
             "word1": _plain(row.get("word1")),
             "status": status,

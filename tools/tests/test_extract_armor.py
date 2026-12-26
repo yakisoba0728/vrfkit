@@ -173,6 +173,23 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(good["event"]["value"], 4.5)
         self.assertEqual(doc["counts"]["pool_agrees"], 1)
 
+    def test_disagreeing_checkpoint_labels_cannot_authorize_an_armor_snapshot(self):
+        for label in (None, "", "different"):
+            def corrupt(groups, members, entries, *_):
+                entries[1]["checkpoint_id"] = label
+
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.report(corrupt=corrupt)
+
+    def test_checkpoint_registry_labels_must_match_the_field_index(self):
+        for table in range(4):
+            def corrupt(groups, members, entries, opens, guids):
+                for row in (groups, members, opens, guids)[table]:
+                    row["checkpoint_id"] = "other"
+
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                self.report(corrupt=corrupt)
+
     def test_invalid_calls_are_retained_and_exit_nonzero(self):
         fields = [*initial(), direct(BitWriter().write(0, 34)),
                   *(r for _, r in call()), *lives(1.25), pool(49.5)]

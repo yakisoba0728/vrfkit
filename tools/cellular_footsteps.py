@@ -11,8 +11,8 @@ import cellular_grid as cg
 import cellular_neighbors as cn
 import continuous_effects as effects
 import continuous_values as values
-from inventory_slots import BUILDS, reference
-from wire_bits import WireError, check_typed_column
+from inventory_slots import BUILDS, row_reference
+from wire_bits import WireError, check_typed_column, valid_window
 
 PULSE = "CallPlayerMovingInSlowField"
 ARG = ("PlayerMovingInSlowField", 2424469202)
@@ -22,11 +22,7 @@ FOOT = "FXC_Thorne_4_SlowFieldFootsteps_Production_C"
 PACKAGE = "/Game/Characters/Thorne/S0/Ability_4/FXC_Thorne_4_SlowFieldFootsteps_Production"
 SLOTS = {k: effects.BEFORE[k] for k in (0, 1, 10, 22, 23, 24)}
 SLOTS.update({27: effects.AFTER[31], 28: effects.AFTER[32]})
-PROJECTIONS = {
-    "EffectContainer": "value_i64", "WaitOnReplicationActor": "value_i64",
-    "AllianceFilter": "value_i64", "StartMovementTime": "value_f64",
-    "ObjectValues": "value_str", "249": "value_str", "Translation": "value_str", "Scale3D": "value_str",
-}
+REQUIRED = frozenset(key for key, _ in SLOTS.values())
 # These pawns also carry the exact footstep container and patch reference.
 # movement.parquet can contain their own NetGUID as character_net_guid.
 PAWNS = frozenset(
@@ -50,17 +46,12 @@ def pulse(row, build, declared, actors):
     """Return true for the transmitted bit or None for the empty argument list."""
     cg.route(build, row, actors, declared, PULSE, {cg.THORNE: 0}, 3422081457)
     args = declared.get(cg.THORNE + ":" + PULSE)
-    typed = row["value_bool"]
-    if ((typed is not None and typed is not True)
-            or any(row[k] is not None for k in ("value_i64", "value_f64", "value_str"))):
-        raise WireError("cellular_pulse_overlay")
     name, ck = row["field_name"], row["compatible_checksum"]
-    if type(row["bit_count"]) is not int:
+    check_typed_column(row, None if name == PULSE else "value_bool", "cellular_pulse_overlay", expected=True)
+    if not valid_window(row["raw_bits"], row["bit_count"]):
         raise WireError("cellular_pulse_body")
     pair = row["bit_count"], row["raw_bits"]
     if name == PULSE and ck is None and pair == (9, b"\0\0") and args in (None, {0: ARG}):
-        if typed:
-            raise WireError("cellular_pulse_overlay")
         return None
     if name == PULSE + "." + ARG[0] and ck == ARG[1] and pair == (1, b"\1") and args == {0: ARG}:
         return True
@@ -72,6 +63,8 @@ def footstep(rows, build, declared, actors, registry):
     if not rows or build not in BUILDS or build.removeprefix(cg.PREFIX) not in cg.VERSIONS[cg.THORNE]:
         raise WireError("cellular_footstep_scope")
     first = rows[0][1]
+    if not effects.same_coordinates(first, first):
+        raise WireError("cellular_footstep_actor")
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
     opened = actors.at(actor, first)
     path = opened["class_path"] if opened else ""
@@ -83,14 +76,12 @@ def footstep(rows, build, declared, actors, registry):
             or not obj or obj & 1 or registry.get(obj) != ("EffectManager", actor)):
         raise WireError("cellular_footstep_actor")
     sig = effects.signature(SHOT, SLOTS, declared.get(effects.BASE + ":" + SHOT, {}))
-    fields = effects.parameters(rows, sig, PROJECTIONS.keys())
-    for name, column in PROJECTIONS.items():
-        check_typed_column(fields[name], column, "cellular_footstep_overlay")
+    fields = effects.command_parameters(rows, sig, REQUIRED, reason="cellular_footstep_overlay")
     container = effects.container(registry, fields["EffectContainer"])
     if container["container_path"] != FOOT or container["container_package"] != PACKAGE:
         raise WireError("cellular_footstep_container")
     wait = fields["WaitOnReplicationActor"]
-    if reference(wait["raw_bits"], wait["bit_count"], wait["value_i64"]) != 0:
+    if row_reference(wait) != 0:
         raise WireError("cellular_footstep_wait")
     obj = fields["ObjectValues"]
     pairs = values.pairs("ObjectValues", obj["raw_bits"], obj["bit_count"], obj["value_str"], head=11, limit=1)

@@ -25,8 +25,9 @@ def _nearest(x):
 def _agrees(vector, decoded, scale):
     # A transmitted component is an integer divided by scale. Multiply it
     # back and round to remove the error of representing that quotient.
-    return all(abs(x) <= (1 << 31) and _nearest(x * scale) == round(y * scale)
-               for x, y in zip(vector, decoded))
+    return len(vector) == len(decoded) == 3 and all(
+        abs(x) <= 1 << 31 and abs(y) <= 1 << 31 and _nearest(x * scale) == round(y * scale)
+        for x, y in zip(vector, decoded))
 
 
 def interval(origin, vector, point, *, quantized=False):
@@ -37,6 +38,9 @@ def interval(origin, vector, point, *, quantized=False):
     half of 1/32767. At distance t, this widens each side by t times that
     amount. The original f64 shot ray needs neither extra allowance.
     """
+    if not (len(origin) == len(vector) == len(point) == 3
+            and all(map(math.isfinite, (*origin, *vector, *point)))):
+        return None
     half, error = (.505, .5 / 32767) if quantized else (.5, 0.)
     lo, hi = 0., math.inf
     for start, direction, target in zip(origin, vector, point):

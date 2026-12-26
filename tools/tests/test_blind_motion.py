@@ -85,6 +85,15 @@ class PoseTests(TempDirTestCase):
         r.actors.closes[200] = dict(time_ms=1001, packet_id=61, channel_index=7)
         self.assertIsNone(observations([before, current], r=r).compare(entry())["aligned"]["view"])
 
+    def test_boolean_and_text_poses_do_not_become_angle_or_position_evidence(self):
+        for name in ("pos_x", "pos_y", "pos_z", "yaw", "pitch"):
+            for bad in (False, "0"):
+                with self.subTest(name=name, value=bad):
+                    pair = [sample(127), sample(128, **{name: bad})]
+                    aligned = observations(pair, [hold()]).compare(entry())["aligned"]
+                    self.assertEqual(aligned["status"], "invalid_sample")
+                    self.assertIsNone(aligned["view"])
+
     def test_priors_only_direct_actor_only(self):
         moves = [sample(127), sample(128)]
         bad = hold(bit_count=2)

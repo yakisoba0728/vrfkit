@@ -59,6 +59,30 @@ class ToolCoverageTests(unittest.TestCase):
 
 
 class CrateCoverageTests(TempDirTestCase):
+    def test_only_files_define_shipped_tools_and_crates(self):
+        root = self.tmp()
+        (root / "tools" / "package.py").mkdir(parents=True)
+        (root / "tools" / "tool.py").touch()
+        (root / "crates" / "folder" / "Cargo.toml").mkdir(parents=True)
+        (root / "crates" / "crate").mkdir()
+        (root / "crates" / "crate" / "Cargo.toml").touch()
+        with patch.object(guard, "REPO", root):
+            with self.subTest("tools"):
+                self.assertEqual(guard._tools(), {"tool.py"})
+            with self.subTest("crates"):
+                self.assertEqual(guard._crates(), {"crate"})
+
+    def test_non_module_directories_do_not_get_discovered_as_suites(self):
+        root = self.tmp()
+        tests = root / "tools" / "tests"
+        (tests / "test_fake.py").mkdir(parents=True)
+        (tests / "test_module.py").touch()
+        with (patch.object(guard, "REPO", root),
+              patch.object(guard, "_measure_rust", return_value=(2, [])),
+              patch.object(guard, "_measure_module", return_value=(3, []))):
+            self.assertEqual(guard.measure_tests(), (2, 3, []))
+
+
     def test_a_missing_crate_row_is_reported(self):
         problems = guard.check_crates("`vrf-bitio` only")
         self.assertTrue(problems)
@@ -163,6 +187,9 @@ class LinkTests(TempDirTestCase):
 
 
 class WrappedLinkTests(unittest.TestCase):
+    def test_an_empty_angle_destination_cannot_hide_the_next_link(self):
+        self.assertEqual(guard.local_links("[empty](<>) and [later](later.md)"), [(1, "later.md")])
+
     def test_a_link_whose_text_wraps_over_a_line_end_is_checked(self):
         text = "see [the movement\nevidence](no_such_file.md) and [ok](USAGE.md)\n\nand [x\ny\nz](gone.md)"
         self.assertEqual([(n, target) for n, target in guard.local_links(text)],
@@ -219,6 +246,12 @@ class AnchorTests(TempDirTestCase):
                 ("참조 저장소 및 PR 조사", "참조-저장소-및-pr-조사")):
             with self.subTest(heading=heading):
                 self.assertEqual(guard.github_slug(heading), slug)
+
+    def test_numerical_suffixes_cannot_collide_with_earlier_rendered_anchors(self):
+        self.assertEqual(guard.heading_anchors("# A\n# A-1\n# A\n# A-1"),
+                         {"a", "a-1", "a-2", "a-1-1"})
+        self.assertEqual(guard.heading_anchors("# A\n# A\n# A-1"),
+                         {"a", "a-1", "a-1-1"})
 
     def test_a_repeated_heading_gets_a_numbered_anchor(self):
         self.assertEqual(guard.heading_anchors("# A\n## A\n### A b\n#### A"),
@@ -409,6 +442,16 @@ class Utf8BomTests(TempDirTestCase):
 
 
 class TableSizeTests(unittest.TestCase):
+    def test_only_complete_unique_live_tables_can_supply_the_doc_counts(self):
+        tables = ("pub static OVERLAY_TABLE: [OverlayEntry; 0] = [];\n"
+                  "pub static OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 0] = [];\n")
+        comment = "// pub static OVERLAY_TABLE: [OverlayEntry; 999] = [];\n"
+        with patch.object(guard, "read", return_value=comment + tables):
+            self.assertEqual(guard.table_lengths(), ("0", "0"))
+        for source in (tables * 2, tables.replace("Entry; 0", "Entry; 1"), "// " + tables):
+            with self.subTest(source=source), patch.object(guard, "read", return_value=source):
+                self.assertIsNone(guard.table_lengths())
+
     def test_a_stale_table_size_is_reported(self):
         docs = {"README.md": "the table has 999 entries",
                 "USAGE.md": "the table has 999 entries"}
@@ -417,7 +460,6 @@ class TableSizeTests(unittest.TestCase):
 
     def test_both_comma_and_plain_forms_are_accepted(self):
         table = guard.read(guard.REPO / "crates" / "vrf-decode" / "src" / "table.rs")
-        import re
         n = re.search(r"OVERLAY_TABLE: \[OverlayEntry; (\d+)\]", table).group(1)
         h = re.search(r"OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\]",
                       table).group(1)
@@ -482,6 +524,21 @@ class SuiteMeasurementTests(unittest.TestCase):
                               ("python", self.PYTHON.replace("4 tests", "0 tests"))):
             with self.subTest(label=label, output=output):
                 self.assertTrue(self.measure(**{label: output})[0][2])
+
+    def test_exit_zero_does_not_prove_a_complete_unambiguous_unittest_summary(self):
+        for output in (self.PYTHON * 2, self.PYTHON.replace("OK", "FAILED (failures=1)"),
+                       self.PYTHON.replace("OK", "OK (expected failures=1)"),
+                       self.PYTHON.replace("OK", "OK (unexpected successes=1)"),
+                       self.PYTHON.replace("OK", ""), self.PYTHON.replace("4 tests", "00 tests")):
+            with self.subTest(output=output):
+                self.assertTrue(self.measure(python=output)[0][2])
+
+    def test_rust_exit_zero_cannot_hide_a_failed_or_filtered_suite(self):
+        for output in (self.RUST.replace("0 failed", "1 failed"),
+                       self.RUST.replace("0 filtered", "2 filtered"),
+                       self.RUST + self.RUST.replace("ok.", "FAILED.")):
+            with self.subTest(output=output):
+                self.assertTrue(self.measure(rust=output)[0][2])
 
     def test_passing_text_cannot_hide_a_failed_process(self):
         for kwargs in ({"rust_exit": 1}, {"python_exit": 1}):
@@ -903,6 +960,19 @@ class ContradictingCountTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("355", " ".join(problems))
 
+    def test_two_different_counts_for_one_named_suite_already_contradict_each_other(self):
+        for suite in ("Python", "Rust"):
+            with self.subTest(suite=suite):
+                text = f"35 {suite} tests\n31 {suite} tests"
+                self.assertTrue(guard.contradicting_test_counts({"a": text}))
+
+    def test_matching_the_number_but_naming_another_suite_does_not_quote_it(self):
+        self.assertTrue(guard.unquoted_test_counts({"a": "123 Rust tests"}, {"tools": 123}))
+
+    def test_overlong_measured_route_claims_are_reported(self):
+        claim = "5" * 5000 + " measured routes"
+        self.assertTrue(guard.check_route_count({"a": claim}))
+
     def test_the_two_live_suites_are_not_a_contradiction(self):
         docs = {"README.md": "394 tests and the Python suite has 133 tests",
                 "USAGE.md": "394 passing\n133 passing"}
@@ -1029,6 +1099,28 @@ class BaselineFigureTests(unittest.TestCase):
 
 class OverlayCounterTests(unittest.TestCase):
     COUNTERS = {**dict.fromkeys(guard.OVERLAY_COUNTER_KEYS.values(), 12), "overlay_rows_offered": 12}
+
+    def test_typed_percentage_uses_the_cli_operation_order_and_precision(self):
+        # In binary64, 23/80*100 is just below 28.75. The renderer rounds to 28.7.
+        counters = {"overlay_decoded_ok": 23, "overlay_rows_offered": 80}
+        with self.subTest(valid=True):
+            self.assertEqual(guard.stale_overlay_counters(
+                {"README.md": "Typed: 28.7%\nTyped: 028.750%"}, counters), [])
+        for claim in ("Typed: 28.8%", "Typed: 28.750000000000000001%", "Typed: 2.87e1%"):
+            with self.subTest(claim=claim):
+                self.assertTrue(guard.stale_overlay_counters({"README.md": claim}, counters))
+
+    def test_counter_scanner_cannot_accept_a_partial_number_or_borrow_the_next_line(self):
+        text = "\n".join(f"{label}: 12" for label in guard.OVERLAY_COUNTER_KEYS)
+        for damaged in (text, text.replace("Decoded OK: 12", "Decoded OK:\n12") + "\nTyped: 100%"):
+            with self.subTest(damaged=damaged):
+                self.assertTrue(guard.check_overlay_counters_present(damaged, self.COUNTERS))
+        for literal in ("12e4", "12_345", "12-34", "12,300k", "12,,", "12..", "12_", "_12"):
+            with self.subTest(literal=literal):
+                self.assertTrue(guard.stale_overlay_counters({"README.md": f"Raw/Skip: {literal}"}, self.COUNTERS))
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 12, Raw/Skip: _12_."}, self.COUNTERS), [])
+
 
     def test_malformed_counter_decimal_and_typed_literals_are_line_problems(self):
         for line in ("Decoded OK: 1,,2", "Decoded OK: 12.5", "Decoded OK: -12",

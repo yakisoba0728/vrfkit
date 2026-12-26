@@ -273,3 +273,81 @@ fn malformed_prefix_and_body_error_variants_are_preserved() {
     assert_eq!(error(&[2, 0, 0]), eof(0, 1, 4));
     assert_eq!(error(&[10, 34, 1]), Error::Unsupported);
 }
+
+fn capture(data: &BitWriter, player_id: i32) -> BitWriter {
+    let mut rpc = BitWriter::new();
+    rpc.bit(false)
+        .int_packed(1)
+        .int_packed(32)
+        .i32(player_id)
+        .int_packed(2)
+        .int_packed(data.bit_len())
+        .extend_bits(data)
+        .int_packed(0);
+    rpc
+}
+
+#[test]
+fn input_call_checks_every_header_bit_and_consumes_exactly_one_rpc() {
+    let layout = Layout::for_branch(EARLY).unwrap();
+    let data = window(3, &[true, false], 0);
+    let rpc = capture(&data, 28);
+    let expected = InputCapture {
+        player_id: 28,
+        event: InputEvent::Jump { pressed: true },
+    };
+    let decode = |w: &BitWriter| {
+        let (raw, bits) = w.finish();
+        layout.decode_rpc(BitReader::with_bit_len(&raw, bits.into()).unwrap())
+    };
+    assert_eq!(decode(&rpc), Ok(expected));
+    for end in 0..rpc.len() {
+        assert!(decode(&rpc[..end].to_vec()).is_err(), "cut at {end}");
+    }
+    for i in (0..17).chain(49..65).chain(rpc.len() - 8..rpc.len()) {
+        let mut wrong = rpc.clone();
+        wrong[i] = !wrong[i];
+        assert!(decode(&wrong).is_err(), "flipped bit {i}");
+    }
+    for value in [false, true] {
+        let mut extra = rpc.clone();
+        extra.bit(value);
+        assert!(decode(&extra).is_err());
+    }
+    // Non-minimal representations of the same two handles, widths or terminator.
+    for i in [1, 9, 49, 57, rpc.len() - 8] {
+        let mut long = rpc.clone();
+        long[i] = true;
+        long.splice(i + 8..i + 8, [false; 8]);
+        assert!(decode(&long).is_err(), "nonminimal at {i}");
+    }
+}
+
+#[test]
+fn full_input_calls_and_standalone_windows_agree_at_every_bit_alignment() {
+    let layout = Layout::for_branch(EARLY).unwrap();
+    for data in [
+        window(0, BitWriter::new().bit(false).bits(6, 4).f32(-1.0), 0),
+        window(1, BitWriter::new().bit(true).bits(12 + 128, 10), 0),
+        window(3, &[true, false], 0),
+        window(4, BitWriter::new().int_packed(0), 1),
+        window(4, BitWriter::new().int_packed(128), 0),
+        window(8, BitWriter::new().int_packed(65_536), 0),
+        window(10, BitWriter::new().u8(254).bit(true), 0),
+    ] {
+        for offset in 0..8 {
+            let rpc = capture(&data, i32::MIN);
+            let mut frame = vec![true; offset];
+            frame.extend_bits(&rpc).repeat(true, 8);
+            let raw = vrf_testkit::pack(&frame);
+            let mut reader = BitReader::new(&raw);
+            reader.skip_bits(offset as u64).unwrap();
+            let input = layout
+                .decode_rpc(reader.sub_reader(u64::from(rpc.bit_len())).unwrap())
+                .unwrap();
+            assert_eq!(input.player_id, i32::MIN);
+            assert_eq!(input.event, read(&data).unwrap());
+            assert_eq!(reader.read_u8().unwrap(), 255);
+        }
+    }
+}

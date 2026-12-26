@@ -143,7 +143,9 @@ occlusion, an unobserved hit or what appeared on a player's screen.
 
 * For `n = 128 * StartNetMovementTime` require one row each at `n-1`
   and `n` on the exact body within 210 ms of the entry. Verify actor
-  lifetime and physical order. Blend 65% previous and 35% current
+  lifetime and physical order. A Boolean, string, null or nonfinite
+  coordinate, yaw or pitch leaves the pair at `invalid_sample` with
+  no estimated duration. Blend 65% previous and 35% current
   position. Use current yaw and pitch. Integrate prior crouch holds
   over a 35.2-tick transition between 76 and 58 cm of eye height.
 * Project the vector from the eye to the play location into that view.

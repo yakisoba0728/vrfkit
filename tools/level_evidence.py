@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections import defaultdict
 
 import rpc_signatures as sig
-from domain_lifetimes import channel_opening
-from wire_bits import WireError, column_records, read_parquet
+from domain_lifetimes import CHANNEL_COLUMNS, channel_opening
+from wire_bits import WireError, column_records, event_table, read_parquet, require_u32_keys
 
 
 def level_identity(key, actor, obj, leaf, registry, actors):
@@ -30,6 +30,7 @@ class LevelEvidence:
             self.actors[row["actor_net_guid"]].append((ordinal, row))
         for ordinal, row in enumerate(events):
             if row["group"] == "roundStarted":
+                require_u32_keys(ordinal, row, "events", "time1")
                 self.rounds[row["time1"]].append(ordinal)
 
     @classmethod
@@ -37,9 +38,8 @@ class LevelEvidence:
         if not any(name in sig.AUDIO_LEVELS or name in sig.OBJECT_LEVELS or (name or "").startswith(sig.PANEL_PREFIX)
                    for name, _ in registry.values()):
             return cls((), ())
-        actors = read_parquet(export / "actors.parquet",
-                              columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
-        events = read_parquet(export / "events.parquet", columns=["time1", "group"])
+        actors = read_parquet(export / "actors.parquet", columns=CHANNEL_COLUMNS)
+        events = event_table(export / "events.parquet")
         return cls(column_records(actors), column_records(events))
 
     def opening(self, row):

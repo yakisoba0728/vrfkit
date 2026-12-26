@@ -8,13 +8,11 @@ import pyarrow.compute as pc
 
 import continuous_effects as effects
 import continuous_values as values
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
-from wire_bits import WireError, iter_selected, packed_guid, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError, iter_selected, packed_guid, text_mask
 
-COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
-           "value_bool", "value_i64", "value_f64", "value_str"]
 HEADS = (SHOT + ".EffectContainer", effects.PLAY + ".EffectContainer")
 SHOT_ARGS = {k: effects.BEFORE[k] for k in (0, 1, 2, 10, 22, 23, 24)}
 SHOT_ARGS.update({k - 4: v for k, v in effects.AFTER.items()})
@@ -96,7 +94,7 @@ class Decoder:
         if (row["group_path"] != effects.CNC or row["handle"] != 1
                 or self.declared.get(effects.CNC, {}).get(1) != (SHOT, 1392462116)):
             raise WireError("movement_shot_route")
-        fields = effects.parameters(rows, self.signature, REQUIRED)
+        fields = effects.command_parameters(rows, self.signature, REQUIRED)
         for tag in ("249", "Translation", "Scale3D"):
             values.transform(fields[tag])
         for kind in ("ObjectValues", "FloatValues"):
@@ -107,7 +105,7 @@ class Decoder:
         for arg in ("WaitOnReplicationActor", "ClientControllerThatTriggered"):
             if arg in fields:
                 r = fields[arg]
-                reference(r["raw_bits"], r["bit_count"], r["value_i64"])
+                row_reference(r)
         values.small(fields["AllianceFilter"], 3, "value_i64")
         return values.scalar(fields["StartMovementTime"], "<f", "value_f64")
 
@@ -122,8 +120,8 @@ class Decoder:
                 or row["field_name"] != rule.function + ".EffectContainer"):
             raise WireError("movement_cue_asset")
         a, manager = row["actor_net_guid"], row["object_net_guid"]
-        owner = self.actors.at(a, row)
-        if (not owner or a & 1 or owner["channel_index"] != row["channel_index"] or not manager
+        owner = self.actors.on_channel(row)
+        if (not owner or a & 1 or not manager
                 or manager & 1 or self.registry.get(manager) != ("EffectManager", a)):
             raise WireError("movement_cue_manager")
         if rule.function == SHOT:
