@@ -1077,8 +1077,11 @@ which agrees with the Rust decoder on all 8,250,603 typed rows, supplies the
 packed integers. Two checks per class:
 
 - *Spawn join.* Each `open` row in `actors.parquet`, joined to the same actor's
-  first `ReplicatedMovement` row at the same `time_ms` on the same channel, spawn
-  position at least 50 units from the origin: `|packed integer| / |spawn xyz|` is
+  first `ReplicatedMovement` row at the same `time_ms` on the same channel and
+  class, with a spawn position at least 50 units from the origin. When the
+  actor table carries packet IDs, the packets must also agree. A duplicate
+  open or conflicting class or packet fails the check. A damaged first row
+  prevents any later row from taking its place. The ratio `|packed integer| / |spawn xyz|` is
   the scale. Its median on every class and every build lands within 0.01% of 1
   or of 100, and the 1st-99th percentiles within 0.03%. Read at its level, the
   location is within 0.5 units of the spawn on every axis of every join (0.0502

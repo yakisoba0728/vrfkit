@@ -731,6 +731,12 @@ class ParquetHelperTests(TempDirTestCase):
             (2, {"value": 2, "label": "x", "event": "open"}),
             (4, {"value": 4, "label": "y", "event": "open"})])
         self.assertEqual(list(wire.iter_text_matches(path, [], label=[])), [])
+        rows = list(wire.iter_text_matches(path, ["value"], optional=("other", "absent"), label="y"))
+        self.assertEqual(rows, [(4, {"value": 4, "other": True, "label": "y"})])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            list(wire.iter_text_matches(path, ["missing"], optional=("other",), event="never"))
+        with self.assertRaisesRegex(ValueError, "string"):
+            list(wire.iter_text_matches(path, ["label"], value="2"))
         with self.assertRaisesRegex(KeyError, "missing"):
             list(wire.iter_text_matches(path, ["missing"], event="never"))
         with self.assertRaisesRegex(ValueError, "text filter"):

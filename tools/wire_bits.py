@@ -194,6 +194,11 @@ def finite_measurements(values, *, size=None):
     return all(type(value) in (int, float) and math.isfinite(value) for value in values)
 
 
+def finite_vectors(*vectors):
+    """Require three finite numeric coordinates in every position, angle or velocity."""
+    return all(finite_measurements(vector, size=3) for vector in vectors)
+
+
 def same_number(left, right):
     """Compare decoded numbers exactly, including the sign of zero."""
     return left == right and (left != 0 or math.copysign(1., left) == math.copysign(1., right))
@@ -1308,12 +1313,13 @@ def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, pres
             yield item
 
 
-def iter_text_matches(path, columns, **labels):
+def iter_text_matches(path, columns, *, optional=(), **labels):
     """Probe sparse row groups by label before reading the payload columns.
 
     Each label is one string or an iterable of accepted strings. Yield the
     physical ordinal and a row containing both payload and label columns.
-    Require the complete projection even when the file has no matching rows.
+    Require every named label and payload column even on empty inputs.
+    Return additional optional columns where the source carries them.
     """
     if not labels:
         raise ValueError("expected at least one text filter")
@@ -1328,7 +1334,8 @@ def iter_text_matches(path, columns, **labels):
         return matches
 
     projection = list(dict.fromkeys([*columns, *labels]))
-    return iter_selected(path, projection, selected, probe_columns=list(labels), require_columns=True)
+    return iter_selected(path, [*projection, *optional], selected, probe_columns=list(labels),
+                         require_columns=projection, text_columns=tuple(labels))
 
 
 def require_projection(source, columns):
@@ -1360,7 +1367,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     projected columns for wide rows. `as_tuple` yields each row as a tuple in
     the requested column order. A missing column on a selected batch is an
     error in this mode because it would shift every following value.
-    Set `require_columns` to check the projection even for an empty result.
+    Set `require_columns` to True to check the projection even on an empty
+    result, or pass the required subset alongside optional columns.
     `text_columns` also checks the types of specific labels before filtering.
     Other readers may deliberately request optional fields for old exports.
 
@@ -1382,7 +1390,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
         raise ValueError("tuple and presence projections require PendingTuples collectors")
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
-            require_projection(source, columns)
+            require_projection(source, columns if require_columns is True else require_columns)
         if text_columns:
             require_text_columns(source.schema_arrow, *text_columns)
         order = None

@@ -132,6 +132,64 @@ class AnchorTests(TempDirTestCase):
         self.assertTrue(out, err)
         return status, json.loads(out)
 
+    def test_anchor_projections_must_agree_with_their_own_raw_windows(self):
+        for index, change in ((0, dict(value_i64=40)),
+                              (0, dict(raw_bits=b"\x01\x00", bit_count=16)),
+                              (0, dict(value_f64=0.0)),
+                              (2, dict(value_str="(1800,-2000.2,351)")),
+                              (3, dict(value_bool=False)),
+                              (4, dict(value_str="(0,0,0)"))):
+            with self.subTest(index=index, change=change):
+                rows = launch()
+                rows[index].update(change)
+                status, doc = self.run_check(rows, "--compare-typed")
+                self.assertEqual((status, doc["rejected"]), (1, 1))
+        rows = launch()
+        rows[0]["value_i64"] = 0
+        rows[2]["value_str"] = "(1800,-2000.2,350)"
+        self.assertEqual(self.run_check(rows, "--compare-typed")[0], 0)
+
+    def test_geometry_never_accepts_missing_nonfinite_or_boolean_axes(self):
+        start, end, velocity = (0, 0, 0), (1, 0, 0), (20, 0, 0)
+        for point in ((1, 0), (1, 0, float("nan")), (1, 0, False)):
+            with self.subTest(point=point):
+                self.assertFalse(check.impact_fit(start, velocity, point, 1, 50))
+                self.assertFalse(check.segment_fit(start, end, point, 1))
+                self.assertFalse(check.point_fit(end, point, 1))
+                self.assertFalse(check.aim_fit(start, velocity, point, 1))
+        self.assertFalse(check.aim_fit(start, start, end, 1))
+
+    def test_conflicting_checkpoint_label_or_aliased_movement_key_rejects_the_witness(self):
+        for source, key, wrong in (
+                ("checkpoint_fields", "checkpoint_id", "conflict"),
+                ("checkpoint_actors", "actor_net_guid", 40.),
+                ("checkpoint_fields", "channel_index", 42.),
+                ("checkpoint_fields", "handle", 10.),
+                ("checkpoint_fields", "compatible_checksum", 2749104612.),
+                ("checkpoint_fields", "value_bool", False)):
+            with self.subTest(source=source, key=key):
+                root = snapshot(self.tmp())
+                replace_column_value(root / (source + ".parquet"), key, wrong)
+                code, out, err = run_cli(check.main, root, "--checkpoints", "--compare-typed")
+                self.assertNotEqual(code, 0, out + err)
+                self.assertNotIn("Traceback", err)
+
+    def test_aliased_main_keys_and_rival_movement_values_cannot_support_an_anchor(self):
+        for key, value in (("actor_net_guid", 100.), ("channel_index", 102.), ("time_ms", 50.),
+                           ("packet_id", 55.), ("handle", 10.), ("value_bool", False)):
+            with self.subTest(key=key):
+                root = export(self.tmp(), [launch()[1]])
+                replace_column_value(root / "fields.parquet", key, value)
+                code, out, err = run_cli(check.main, root, "--compare-typed")
+                self.assertNotEqual(code, 0, out + err)
+
+    def test_broken_main_actor_coordinates_cannot_escape_the_rejection_counter(self):
+        root = export(self.tmp(), [launch()[1]])
+        replace_column_value(root / "fields.parquet", "actor_net_guid", [100])
+        code, out, err = run_cli(check.main, root)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(json.loads(out)["rejected"], 1)
+
     def test_independent_anchors_and_wrong_level_controls(self):
         rows = launch() + launch(Q, 102) + pickup()
         status, doc = self.run_check(rows, "--require-all", "--compare-typed")
