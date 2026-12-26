@@ -44,6 +44,7 @@ use crate::error::{CliError, io_at};
 use crate::manifest::{self, ManifestQuality};
 use crate::pass::{Chunk, Pass, PassSummary, Replay, net_guid_record, sorted_net_guid_entries};
 use crate::reader_input::{CheckpointInput, FileInput};
+use crate::terminal::safe;
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
 use writers::TableSink;
@@ -299,7 +300,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let with_checkpoints = options.checkpoints;
     let start = Instant::now();
 
-    eprintln!("reading {vrf_path}...");
+    eprintln!("reading {}...", safe(vrf_path));
     let (preamble, input) = FileInput::open(Path::new(vrf_path))?;
     let file_size = usize::try_from(input.len())
         .map_err(|_| std::io::Error::other("replay size exceeds address space"))?;
@@ -307,7 +308,10 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let replay = Replay::new(&preamble);
     eprintln!(
         "branch: {}, flags: 0x{:04X}, compressed: {}, duration: {} ms",
-        replay.branch, replay.flags, replay.compressed, preamble.info.length_in_ms
+        safe(replay.branch),
+        replay.flags,
+        replay.compressed,
+        preamble.info.length_in_ms
     );
 
     let destination = PathBuf::from(out_dir);

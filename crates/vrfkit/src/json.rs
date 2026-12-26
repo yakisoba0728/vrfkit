@@ -137,8 +137,11 @@ impl<'a> Object<'a> {
     }
 
     /// The four wire words in order, without imposing a GUID byte order.
-    pub(crate) fn guid(&mut self, [a, b, c, d]: [u32; 4]) -> &mut Self {
-        self.add("guid", format_args!("[{a}, {b}, {c}, {d}]"))
+    pub(crate) fn guid(&mut self, words: Option<[u32; 4]>) -> &mut Self {
+        match words {
+            Some([a, b, c, d]) => self.add("guid", format_args!("[{a}, {b}, {c}, {d}]")),
+            None => self.add("guid", "null"),
+        }
     }
 
     /// The wire can contain non-finite floats. JSON represents those as null.

@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{CHECKPOINT_TABLES, MAIN_TABLES, MANIFEST};
 use crate::diagnose::usable_parent;
 use crate::error::io_at;
+use crate::terminal::safe;
 
 static NEXT_OUTPUT_PATH: AtomicU64 = AtomicU64::new(0);
 
@@ -348,7 +349,11 @@ impl OutputTransaction {
         })?;
         if let Some(backup) = prior {
             if let Some(warning) = discard_prior_output(&backup) {
-                let _ = writeln!(warnings, "warning: export published, but {warning}");
+                let _ = writeln!(
+                    warnings,
+                    "warning: export published, but {}",
+                    safe(&warning)
+                );
             } else if let Err(error) = sync(parent) {
                 let _ = writeln!(
                     warnings,
@@ -554,7 +559,12 @@ fn report_leftovers(
         let _ = writeln!(
             warnings,
             "{}",
-            leftover_warning(&path, kind, destination, destination_missing)
+            safe(&leftover_warning(
+                &path,
+                kind,
+                destination,
+                destination_missing
+            ))
         );
     }
 }

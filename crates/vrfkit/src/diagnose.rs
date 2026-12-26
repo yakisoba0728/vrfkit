@@ -27,6 +27,7 @@ use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
+use crate::terminal::safe;
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -79,11 +80,11 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
             resolve_json_destination(Path::new(output))
         })
         .transpose()?;
-    eprintln!("reading {path}...");
+    eprintln!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
-    eprintln!("branch: {branch}");
+    eprintln!("branch: {}", safe(branch));
     eprintln!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
     let run = walk_replay(input, &replay, include_payloads)?;
@@ -290,7 +291,7 @@ fn resolve_json_destination(path: &Path) -> Result<PathBuf, CliError> {
         Err(error) => return Err(io_at(path, error).into()),
     };
     let refuse = |why| {
-        let message = format!("--json {}: {why}", path.display());
+        let message = format!("--json {}: {why}", safe(&path.to_string_lossy()));
         Err(CliError::Usage(message))
     };
     // This follows a link, so it describes what the link points at.

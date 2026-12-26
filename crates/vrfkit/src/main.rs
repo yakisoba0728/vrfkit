@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod terminal;
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -26,8 +28,14 @@ fn main() -> ExitCode {
     match vrfkit::run_cli(&args) {
         // Not always SUCCESS: `validate` returns its own code (`oracle::Verdict`).
         Ok(code) => ExitCode::from(code),
+        // Usage can contain the trusted, multi-line help text. Its dynamic
+        // arguments are escaped where that text is assembled.
+        Err(vrfkit::ReplayError::Usage(message)) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", terminal::safe(&e.to_string()));
             ExitCode::FAILURE
         }
     }

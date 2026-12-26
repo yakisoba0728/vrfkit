@@ -15,6 +15,7 @@ use super::checkpoints::CheckpointStats;
 use super::{CHECKPOINT_TABLES, MAIN_TABLES};
 use crate::report;
 use crate::sink::ExportStats;
+use crate::terminal::safe;
 
 /// Everything the run counted that is not in [`NetStats`]. The manifest reads
 /// the same struct, so it and this summary cannot report different values.
@@ -281,7 +282,7 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
         totals.sink.struct_blobs_failed
     );
     if let Some(err) = &totals.sink.struct_blob_first_error {
-        report_line!(out, "  Struct blob err:  {err}");
+        report_line!(out, "  Struct blob err:  {}", safe(err));
     }
     report_line!(
         out,
@@ -289,7 +290,7 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
         totals.sink.movement_rpc_errors
     );
     if let Some(err) = &totals.sink.movement_first_error {
-        report_line!(out, "  Movement err:     {err}");
+        report_line!(out, "  Movement err:     {}", safe(err));
     }
     report_line!(
         out,
@@ -448,7 +449,7 @@ fn print_rpcs_and_events(out: &mut dyn Write, totals: &RunTotals) {
         totals.event_payload_unknown_groups
     );
     if let Some(err) = &totals.event_first_layout_mismatch {
-        report_line!(out, "  Event layout msg: {err}");
+        report_line!(out, "  Event layout msg: {}", safe(err));
     }
     report_line!(
         out,
@@ -643,7 +644,7 @@ fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
         cp.sink.content_blocks
     );
     if let Some(error) = &cp.sink.struct_blob_first_error {
-        report_line!(out, "  Checkpoint blob error: {error}");
+        report_line!(out, "  Checkpoint blob error: {}", safe(error));
     }
     report_line!(
         out,
@@ -754,7 +755,7 @@ fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
         cp.sink.movement_rpc_errors
     );
     if let Some(error) = &cp.sink.movement_first_error {
-        report_line!(out, "  Checkpoint movement error: {error}");
+        report_line!(out, "  Checkpoint movement error: {}", safe(error));
     }
     report_line!(
         out,
@@ -859,9 +860,13 @@ fn print_file_sizes(
             report_line!(out, "  {table}: {} bytes", size(table));
         }
     }
-    report_line!(out, "  manifest.json:    {}", manifest_path.display());
+    report_line!(
+        out,
+        "  manifest.json:    {}",
+        safe(&manifest_path.to_string_lossy())
+    );
     if let Some(note) = stale_checkpoint_note {
-        report_line!(out, "  DROPPED TABLE:    {note}");
+        report_line!(out, "  DROPPED TABLE:    {}", safe(note));
     }
 }
 
@@ -949,9 +954,9 @@ fn print_decode_errors(out: &mut dyn Write, error_report: &OverlayErrorReport) {
             row.count,
             row.error_kind,
             row.bit_count,
-            row.declared_type,
-            row.field_name,
-            gp_display
+            safe(&row.declared_type),
+            safe(&row.field_name),
+            safe(&gp_display)
         );
     }
     // Printed even when zero so an absent cap line cannot be confused with
@@ -980,6 +985,33 @@ fn display_tail(value: &str, width: usize) -> String {
 mod tests {
     use super::{CHECKPOINT_TABLES, display_tail, file_size, stale_checkpoint_note, typed_share};
     use std::fs;
+
+    #[test]
+    fn a_multiline_replay_detail_stays_on_one_line_in_either_pass() {
+        let mut totals = super::RunTotals::default();
+        let mut cp = super::CheckpointStats::default();
+        let message = Some("A\nB\u{1b}\u{2028}C".to_owned());
+        totals.event_first_layout_mismatch.clone_from(&message);
+        for sink in [&mut totals.sink, &mut cp.sink] {
+            sink.struct_blob_first_error.clone_from(&message);
+            sink.movement_first_error.clone_from(&message);
+        }
+        let mut out = Vec::new();
+        let path = std::path::Path::new(r"disk\file 'name'");
+        super::print(
+            &mut out,
+            path,
+            &vrf_net::stats::NetStats::default(),
+            &totals,
+            &vrf_decode::OverlayErrorReport::default(),
+            Some(&cp),
+            path,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches(r"A\nB\u{1b}\u{2028}C").count(), 5);
+        assert!(!text.contains("A\nB"));
+        assert!(text.contains(r"disk\file 'name'"));
+    }
 
     #[test]
     fn native_component_counters_reach_main_and_checkpoint_summaries() {

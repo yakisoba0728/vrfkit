@@ -94,7 +94,8 @@ exact source pin, dependency flags and a first projected Python read.
 
 `inspect` parses container metadata and lists chunks without decoding packets;
 `inspect --json` prints the same facts as one JSON document (`--redact-identifiers`
-blanks the friendly name). `validate` walks ReplayData content blocks and reports
+hides the friendly name, session GUID and timestamp). `validate` walks
+ReplayData content blocks and reports
 a structural verdict; it writes no files and does not establish checkpoint or
 semantic correctness. `export` writes the Parquet tables and manifest described
 under [Output](#output) into `--out`, which must be new, empty or a previous

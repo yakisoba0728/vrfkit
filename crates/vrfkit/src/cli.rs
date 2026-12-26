@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use crate::error::CliError;
 use crate::inspect;
 use crate::oracle;
+use crate::terminal::safe;
 
 const USAGE: &str = "\
 vrfkit -- VALORANT replay (.vrf) toolkit
@@ -20,7 +21,7 @@ USAGE:
 
 SUBCOMMANDS:
     inspect   Print replay info, header, branch, and chunk summary
-              --redact-identifiers  Suppress the replay's friendly name
+              --redact-identifiers  Hide friendly name, session GUID and timestamp
               --json  Print every header and info field as one JSON document
                       instead of the text summary
     validate  Run the RepLayout grammar oracle on every ReplayData content
@@ -103,7 +104,8 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             Ok(0)
         }
         other => Err(CliError::Usage(format!(
-            "unknown subcommand: {other}\n{USAGE}"
+            "unknown subcommand: {}\n{USAGE}",
+            safe(other)
         ))),
     }
 }
@@ -187,8 +189,9 @@ fn parse<'a, const F: usize, const V: usize>(
                 ""
             };
             CliError::Usage(format!(
-                "unknown {} option or surplus argument: {arg}{hint}",
-                args[1]
+                "unknown {} option or surplus argument: {}{hint}",
+                args[1],
+                safe(arg)
             ))
         };
         let duplicate = |name: &str| CliError::Usage(format!("duplicate option: {name}"));

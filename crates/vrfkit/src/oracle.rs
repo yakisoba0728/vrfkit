@@ -31,6 +31,7 @@ use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::report;
 use crate::sink::ExportStats;
+use crate::terminal::safe;
 
 /// What a validation run concluded, and the exit code it earns.
 ///
@@ -103,12 +104,12 @@ pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u
 pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
     let start = Instant::now();
 
-    eprintln!("reading {path}...");
+    eprintln!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
 
-    eprintln!("branch: {branch}");
+    eprintln!("branch: {}", safe(branch));
     eprintln!("validating RepLayout grammar on framed ReplayData content blocks...");
 
     let walk = walk_replay_data(input, &replay)?;
@@ -171,7 +172,7 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
 fn print_block_counts(branch: &str, stats: &NetStats) {
     println!();
     println!("=== Validation Oracle ===");
-    println!("  Branch:               {branch}");
+    println!("  Branch:               {}", safe(branch));
     println!("  Total content blocks: {}", stats.content_blocks);
     println!("    RepLayout:          {}", stats.rep_layout_blocks);
     println!("    ClassNetCache:      {}", stats.class_net_cache_blocks);
@@ -266,7 +267,7 @@ fn print_failures(stream_failures: &[String], stats: &NetStats, diagnostics: boo
     println!();
     println!("=== Stream failures ({} shown) ===", stream_failures.len());
     for line in stream_failures {
-        println!("  {line}");
+        println!("  {}", safe(line));
     }
 
     println!();
@@ -403,11 +404,11 @@ fn print_diagnostic_event(index: usize, ev: &DiagnosticEvent) {
     println!("  | channel_index:       {}", ev.channel_index);
     println!("  | actor_net_guid:      {}", ev.actor_net_guid);
     if let Some(ref path) = ev.actor_path {
-        println!("  | actor_path:          {path}");
+        println!("  | actor_path:          {}", safe(path));
     }
     println!("  | archetype_net_guid:  {}", ev.archetype_net_guid);
     if let Some(ref path) = ev.class_path {
-        println!("  | archetype_path:      {path}");
+        println!("  | archetype_path:      {}", safe(path));
     }
     println!("  | bunch_flags:");
     let f = &ev.bunch_flags;

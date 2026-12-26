@@ -173,15 +173,17 @@ chunks after the first; both print their zero.
 `replay_version`, `flags`, `platform`, `build_config`, record limits,
 `custom_versions`, `valorant_header_extension` as text and
 `valorant_header_extension_hex` as bytes, `level_names_and_times`,
-`game_specific_data_lengths`) and the chunk counts. The text output is
-unchanged for scripts that read it. Non-finite record limits are `null`, and
+`game_specific_data_lengths`) and the chunk counts. The text output escapes
+control characters so each value stays on one line. Non-finite record limits are `null`, and
 the game-specific data entries (match rosters) are never printed, only their
 byte lengths.
 
-**`--redact-identifiers`** suppresses the free-form friendly name: the text
-output prints `Friendly name: [redacted]` and the JSON `friendly_name` is
-`null` (never a placeholder that reads as a name), while structural header and
-chunk fields stay available. Use it whenever output will be shared or archived.
+**`--redact-identifiers`** prints `Friendly name: [redacted]` in text and
+sets `replay_info.friendly_name`, `replay_info.timestamp_ticks` and the session
+`header.guid` to `null` in JSON. All other fields remain, including file size,
+duration, level names, extension bytes, roster byte lengths, custom-version
+GUIDs and chunk counts. Review these details before sharing. The flag applies
+only to `inspect`. Both `diag` and the export manifest retain the input path.
 
 ### `validate`
 

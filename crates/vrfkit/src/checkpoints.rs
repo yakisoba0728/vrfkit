@@ -399,7 +399,7 @@ fn decode_records(
     {
         return Err(CliError::Usage(format!(
             "checkpoint {} declaration row counts disagree with parsed tables",
-            metadata.identity.checkpoint_id
+            crate::terminal::safe(&metadata.identity.checkpoint_id)
         )));
     }
     pass.block_scope = Some((metadata.identity.clone(), field_row_offset, 0));

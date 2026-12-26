@@ -116,14 +116,81 @@ fn the_extension_is_text_only_when_it_is_exactly_one_string() {
 }
 
 #[test]
-fn redaction_removes_the_friendly_name_from_the_json() {
-    let json = inspect_json(
-        "redacted",
-        &replay(BRANCH, &[0, 0, 0, 0], &Info::default()),
-        &["--redact-identifiers"],
+fn redaction_changes_exactly_three_session_fields_and_keeps_build_guids() {
+    let info = Info {
+        timestamp: 0x0123_4567_89AB_CDEF,
+        custom_versions: vec![(LOCAL_REPLAY, 7), ([1, 2, 3, 4], 9)],
+        ..Info::default()
+    };
+    let bytes = replay(BRANCH, &[3, 0, 0, 0, b'1', b'9', 0], &info);
+    let plain = inspect_json("plain-identity", &bytes, &[]);
+    let redacted = inspect_json("redacted", &bytes, &["--redact-identifiers"]);
+    let mut expected = plain;
+    for (field, value) in [
+        ("friendly_name", "\"Match\""),
+        ("timestamp_ticks", "81985529216486895"),
+        ("guid", "[1122867, 1146447479, 2291772091, 3437096703]"),
+    ] {
+        let old = format!("\"{field}\": {value}");
+        assert_eq!(expected.matches(&old).count(), 1, "{old}");
+        expected = expected.replace(&old, &format!("\"{field}\": null"));
+        assert!(!redacted.contains(value), "{redacted}");
+    }
+    // Pin the entire remainder, including sizes, duration, level names, both
+    // custom-version tables, extension data and chunk counts, byte for byte.
+    assert_eq!(redacted, expected);
+    assert!(redacted.contains("\"length_in_ms\": 60000"));
+    assert!(redacted.contains("\"guid\": [1, 2, 3, 4]"));
+    assert_eq!(redacted.matches("\"guid\": [0, 0, 0, 0]").count(), 2);
+}
+
+#[test]
+fn text_escapes_controls_and_json_retains_the_original_strings() {
+    let dir = scratch("inspect-json", "controls");
+    let path = dir.join("replay.vrf");
+    let info = Info {
+        friendly_name: "A\tB\rC\nD\u{1b}\u{85}\u{202e}",
+        ..Info::default()
+    };
+    let bytes = replay("test\nbranch", &[0, 0, 0, 0], &info);
+    fs::write(&path, &bytes).unwrap();
+    let result = vrfkit(&["inspect", path_arg(&path)]);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        result.stdout.contains(r"A\tB\rC\nD\u{1b}\u{85}\u{202e}"),
+        "{:?}",
+        result.stdout
     );
-    assert!(json.contains("\"friendly_name\": null"), "{json}");
-    assert!(!json.contains("Match"), "{json}");
+    assert!(result.stdout.contains(r"test\nbranch"));
+    let json = inspect_json("json-controls", &bytes, &[]);
+    assert!(
+        json.contains(r#""friendly_name": "A\tB\rC\nD\u001b\u0085\u202e""#),
+        "{json}"
+    );
+    let hidden = vrfkit(&["inspect", path_arg(&path), "--redact-identifiers"]);
+    assert_eq!(line_value(&hidden.stdout, "Friendly name:"), "[redacted]");
+    for verb in ["validate", "diag", "export"] {
+        if verb == "export" && !cfg!(feature = "export") {
+            continue;
+        }
+        let out = dir.join("out");
+        let mut args = vec![verb, path_arg(&path)];
+        if verb == "export" {
+            args.extend(["--out", path_arg(&out)]);
+        }
+        let result = vrfkit(&args);
+        assert_eq!(result.code, Some(1), "{verb}: {}", result.stderr);
+        assert!(
+            !result.stderr.contains("test\nbranch"),
+            "{verb}: {:?}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains(r"test\nbranch"),
+            "{verb}: {:?}",
+            result.stderr
+        );
+    }
 }
 
 #[test]

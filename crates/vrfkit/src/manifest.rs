@@ -92,7 +92,7 @@ pub fn write_manifest(
             "valorant_header_extension",
             Optional(header.valorant_header_extension.as_deref().map(verbatim)),
         )
-        .guid(header.guid)
+        .guid(Some(header.guid))
         .add("ue4_version", header.ue4_version)
         .add("ue5_version", header.ue5_version)
         .add("package_version_license", header.package_version_license)

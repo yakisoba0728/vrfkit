@@ -11,6 +11,7 @@ use vrf_container::{ChunkType, Preamble};
 use crate::error::CliError;
 use crate::json::{Hex, Object, Optional, ascii};
 use crate::reader_input::FileInput;
+use crate::terminal::safe;
 
 fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
     if redact_identifiers {
@@ -78,7 +79,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     writeln!(
         out,
         "  Friendly name:    {}",
-        friendly_name(&info.friendly_name, redact_identifiers)
+        safe(friendly_name(&info.friendly_name, redact_identifiers))
     )?;
 
     writeln!(out)?;
@@ -88,7 +89,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
         "  Replay version:   {}.{}.{} (changelist {})",
         ver.major, ver.minor, ver.patch, ver.changelist
     )?;
-    writeln!(out, "  Branch:           {}", ver.branch)?;
+    writeln!(out, "  Branch:           {}", safe(&ver.branch))?;
     writeln!(out, "  Network version:  {}", header.network_version)?;
     writeln!(
         out,
@@ -111,7 +112,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
         "    GameSpecificFrameData:  {}",
         header.flags & vrf_frame::FLAG_GAME_SPECIFIC_FRAME_DATA != 0
     )?;
-    writeln!(out, "  Platform:         {}", header.platform)?;
+    writeln!(out, "  Platform:         {}", safe(&header.platform))?;
     writeln!(
         out,
         "  Levels:           {}",
@@ -149,10 +150,9 @@ fn push_custom_versions(object: &mut Object<'_>, versions: &[([u32; 4], i32)]) {
     });
 }
 
-/// Every header and info field as one JSON document. `friendly_name` is the
-/// only identifier the text output redacts; it is redacted the same way here
-/// (`null`, never a placeholder that reads as a name). The game-specific data
-/// entries are match rosters: only their byte lengths are listed.
+/// In redacted JSON the friendly name, timestamp and session GUID are null.
+/// Custom-version GUIDs identify formats. Game-specific data can contain
+/// match rosters, so only byte lengths are listed in either mode.
 fn inspect_json(
     preamble: &Preamble,
     file_size: u64,
@@ -172,7 +172,10 @@ fn inspect_json(
             .add("changelist", info.changelist)
             .add("friendly_name", Optional(friendly))
             .add("is_live", info.is_live)
-            .add("timestamp_ticks", info.timestamp)
+            .add(
+                "timestamp_ticks",
+                Optional((!redact_identifiers).then_some(info.timestamp)),
+            )
             .add("compressed", info.compressed)
             .add("encrypted", info.encrypted)
             .add("encryption_key_bytes", info.encryption_key.len());
@@ -189,7 +192,7 @@ fn inspect_json(
                 "game_network_protocol_version",
                 header.game_network_protocol_version,
             )
-            .guid(header.guid)
+            .guid((!redact_identifiers).then_some(header.guid))
             .add(
                 "replay_version",
                 format_args!(
