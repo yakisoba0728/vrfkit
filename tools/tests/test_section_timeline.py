@@ -83,6 +83,21 @@ class TimelineTests(TempDirTestCase):
         node = run([observation(1, 0), observation(2, 2)])["nodes"][-1]
         self.assertIn("prior_lifecycle_unresolved", node["continuity"]["reasons"])
 
+    def test_advancing_actor_time_cannot_hide_a_packet_reversal(self):
+        rows = [event(0, 1, packet=4), event(1, 2, "close", packet=3)]
+        entry, status = tool.active_at(rows, observation(2, 5)["identity"])
+        self.assertIsNone(entry)
+        self.assertEqual(status, "lifecycle_clock_duplicate_or_regression")
+
+    def test_a_different_actor_or_channel_cannot_supply_the_dormancy_for_a_wake(self):
+        for identity, scope in (({"actor": 4}, "channel_status"), ({"channel": 2}, "actor_status")):
+            with self.subTest(identity=identity):
+                rows = [event(0, 0), event(1, 2, "dormant", **identity), event(2, 4)]
+                node = run([observation(1, 1), observation(2, 5)], rows)["nodes"][-1]
+                for view in (node, node["packet_view"]):
+                    self.assertEqual(view["actor_lifecycle"][scope], "dormant_identity_mismatch")
+                self.assertFalse(node["continuity"]["eligible"])
+
     def test_lifecycle_future_regression_is_not_sorted_away(self):
         node = run([observation(1, 1), observation(2, 2)],
                    [event(0, 0), event(1, 9, "close"), event(2, 8)])["nodes"][-1]
@@ -407,7 +422,7 @@ def _linear_active_at(history, coordinate):
     clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
     if any(t is None or p is None for t, p in clocks):
         return None, "missing_lifecycle_clock"
-    if any(b <= a for a, b in zip(clocks, clocks[1:])):
+    if any(b <= a or b[1] < a[1] for a, b in zip(clocks, clocks[1:])):
         return None, "lifecycle_clock_duplicate_or_regression"
     if any(t == coordinate["time_ms"] for t, _ in clocks):
         return None, "lifecycle_boundary_same_time"
@@ -435,6 +450,8 @@ def _linear_active_at(history, coordinate):
             dormant = False
         elif row["event"] == "dormant":
             if active is not None:
+                if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+                    return None, "dormant_identity_mismatch"
                 dormant = True
     if active is None:
         return None, "no_active_actor"
@@ -475,6 +492,8 @@ def _linear_active_at_packet(history, coordinate):
             dormant = False
         elif row["event"] == "dormant":
             if active is not None:
+                if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+                    return None, "dormant_identity_mismatch"
                 dormant = True
         states.append(active)
     if reason:
@@ -527,7 +546,8 @@ class IndexedLifetimeTests(unittest.TestCase):
                             checked[expected[1]] += 1
         # The sweep must reach every outcome, or equality proves nothing.
         for status in ("active", "no_active_actor", "active_identity_mismatch", "reopen_without_close",
-                       "close_without_open", "close_identity_mismatch", "same_packet_boundary",
+                       "close_without_open", "close_identity_mismatch", "dormant_identity_mismatch",
+                       "same_packet_boundary",
                        "lifecycle_boundary_same_time", "packet_clock_duplicate_or_regression",
                        "lifecycle_clock_duplicate_or_regression", "missing_lifecycle_clock",
                        "missing_packet_clock"):

@@ -13,7 +13,7 @@ from pathlib import Path
 import extract_section_observations
 from atomic_io import run_json_cli, sha256_file as sha
 from domain_report import source_files
-from domain_lifetimes import actor_rows, replay_openings
+from domain_lifetimes import actor_rows, lifecycle_clocks, replay_openings
 from export_scan import is_u32
 from wire_bits import valid_window
 
@@ -46,21 +46,6 @@ def _states(history):
         rows = ({**row, "physical_row_ordinal": ordinal} for ordinal, row in history)
         cached = history._states_cache = (len(history), replay_openings(rows))
     return cached[1]
-
-
-def _clock_times(history):
-    times, last, regressed = [], None, False
-    for _, row in history:
-        t, p = row.get("time_ms"), row.get("packet_id")
-        if t is None or p is None:
-            return "missing_lifecycle_clock", None
-        if last is not None and (t, p) <= last:
-            regressed = True
-        last = (t, p)
-        times.append(t)
-    if regressed:
-        return "lifecycle_clock_duplicate_or_regression", None
-    return None, times
 
 
 def _packet_list(history):
@@ -105,13 +90,13 @@ def active_at(history, coordinate):
         history = _History(history)
     cached = history._clock_cache
     if cached is None or cached[0] != len(history):
-        cached = history._clock_cache = (len(history), _clock_times(history))
-    error, times = cached[1]
+        cached = history._clock_cache = (len(history), lifecycle_clocks(row for _, row in history))
+    error, clocks = cached[1]
     if error:
-        return None, error
+        return None, error if error == "missing_lifecycle_clock" else "lifecycle_clock_duplicate_or_regression"
     time_ms = coordinate["time_ms"]
-    count = bisect.bisect_left(times, time_ms)
-    if count < len(times) and times[count] == time_ms:
+    count = bisect.bisect_left(clocks, (time_ms,))
+    if count < len(clocks) and clocks[count][0] == time_ms:
         return None, "lifecycle_boundary_same_time"
     states, error_at, reason = _states(history)
     if error_at is not None and error_at < count:

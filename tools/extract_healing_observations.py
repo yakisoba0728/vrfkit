@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 
 import extract_section_observations as sections
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
-from domain_lifetimes import actor_rows, replay_openings
+from domain_lifetimes import actor_rows, lifecycle_clocks, replay_openings
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
@@ -150,34 +150,13 @@ class _Lifecycle(list):
 
     def _index(self):
         if self._built is None or self._built[0] != len(self):
-            clocks = []
-            missing = regression = duplicate = False
-            previous = None
-            for row in self:
-                clock = (row["time_ms"], row["packet_id"])
-                clocks.append(clock)
-                if clock[0] is None or clock[1] is None:
-                    missing = True
-                elif not missing and previous is not None:
-                    # In a monotone sequence, duplicate clocks are adjacent.
-                    if clock < previous:
-                        regression = True
-                    elif clock == previous:
-                        duplicate = True
-                previous = clock
-            if missing:
-                error = "missing_lifecycle_clock"
-            elif regression:
-                error = "lifecycle_time_regression"
-            elif duplicate:
-                error = "ambiguous_actor_lifecycle"
-            else:
-                error = None
+            error, clocks = lifecycle_clocks(self)
             states, replay_at, reason = replay_openings(self if error is None else ())
             replay_error = {
                 "reopen_without_close": "actor_reopened_without_unique_active_instance",
                 "close_without_open": "actor_close_without_open",
                 "close_identity_mismatch": "actor_close_identity_mismatch",
+                "dormant_identity_mismatch": "ambiguous_actor_lifecycle",
             }.get(reason)
             self._built = (len(self), error, clocks, states, replay_at, replay_error)
         return self._built

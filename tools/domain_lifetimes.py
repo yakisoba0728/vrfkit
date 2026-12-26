@@ -70,6 +70,24 @@ def actor_rows(path, *, batch_size=65536):
             yield ordinal, row
 
 
+def lifecycle_clocks(rows):
+    """Physical clocks for strict time joins. Neither clock may go backwards."""
+    clocks = []
+    duplicate = regressed = False
+    for row in rows:
+        t, packet = row.get("time_ms"), row.get("packet_id")
+        if t is None or packet is None:
+            return "missing_lifecycle_clock", []
+        if clocks:
+            last, previous = clocks[-1]
+            regressed |= t < last or packet < previous
+            duplicate |= t == last and packet == previous
+        clocks.append((t, packet))
+    if regressed:
+        return "lifecycle_time_regression", clocks
+    return ("ambiguous_actor_lifecycle" if duplicate else None), clocks
+
+
 def replay_openings(rows):
     """Active open after each boundary, up to the first ambiguous transition.
 
@@ -93,6 +111,8 @@ def replay_openings(rows):
                 return states, i, "close_identity_mismatch"
             active, dormant = None, False
         elif row["event"] == "dormant" and active is not None:
+            if not same_pair:
+                return states, i, "dormant_identity_mismatch"
             dormant = True
         states.append(active)
     return states, None, None

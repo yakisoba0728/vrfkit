@@ -775,7 +775,7 @@ def linear_active_instance(rows, guid, event):
     seq = rows.get(guid, [])
     if any(x["time_ms"] is None or x["packet_id"] is None for x in seq):
         return None, "missing_lifecycle_clock"
-    if any((b["time_ms"], b["packet_id"]) < (a["time_ms"], a["packet_id"]) for a, b in zip(seq, seq[1:])):
+    if any(b["time_ms"] < a["time_ms"] or b["packet_id"] < a["packet_id"] for a, b in zip(seq, seq[1:])):
         return None, "lifecycle_time_regression"
     if len({(x["time_ms"], x["packet_id"]) for x in seq}) != len(seq):
         return None, "ambiguous_actor_lifecycle"
@@ -806,6 +806,8 @@ def linear_active_instance(rows, guid, event):
             dormant = False
         elif boundary["event"] == "dormant":
             if active is not None:
+                if boundary["channel_index"] != active["channel_index"]:
+                    return None, "ambiguous_actor_lifecycle"
                 dormant = True
     return (active, "active") if active is not None else (None, "actor_closed")
 
@@ -884,6 +886,16 @@ class IndexedLifecycleTests(unittest.TestCase):
         rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken])})
         active, status = tool.active_instance(rows, 70, (40, 4))
         self.assertEqual((status, active["channel_index"], active["_ordinal"]), ("active", 10, 2))
+
+    def test_only_the_active_channel_and_a_monotone_packet_clock_can_explain_a_wake(self):
+        opened = dict(time_ms=10, packet_id=7, channel_index=9, actor_net_guid=70, event="open")
+        slept = dict(opened, time_ms=20, packet_id=8, event="dormant")
+        wake = dict(opened, time_ms=30, packet_id=9)
+        for invalid, expected in ((dict(slept, channel_index=10), "ambiguous_actor_lifecycle"),
+                                  (dict(slept, packet_id=6), "lifecycle_time_regression")):
+            with self.subTest(row=invalid):
+                self.assertEqual(tool.active_instance({70: [opened, invalid, wake]}, 70, (40, 10)),
+                                 (None, expected))
 
     def test_a_close_on_another_channel_is_an_identity_mismatch(self):
         opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
