@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from support import REPO, TempDirTestCase, denied_stat, run_cli
+from support import REPO, TempDirTestCase, denied_stat, read_parquet, run_cli
 import atomic_io
 import check_checksum_types as cct
 import check_entry_survival as guard
@@ -202,7 +202,7 @@ class CheckpointCallerJoinTests(TempDirTestCase):
                 for kind in ("groups", "fields"):
                     path = d / f"checkpoint_export_{kind}.parquet"
                     name = "ordinal" if key == "group_ordinal" and kind == "groups" else key
-                    rows = pq.read_table(path)
+                    rows = read_parquet(path)
                     pq.write_table(rows.set_column(rows.schema.get_field_index(name), name, pa.array([value])), path)
                 with self.subTest(key=key, value=value):
                     with self.assertRaisesRegex(ValueError, key):

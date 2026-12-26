@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, denied_stat, run_cli
+from support import TempDirTestCase, denied_stat, read_parquet, run_cli
 import summarize_value_coverage as coverage
 
 
@@ -59,7 +59,7 @@ class PhysicalCoverageTests(TempDirTestCase):
                 result = count(path)
                 if path.name == "fields.parquet":
                     if name == "checkpoint_fields.parquet":
-                        pq.write_table(pq.read_table(path), self.root / name)
+                        pq.write_table(read_parquet(path), self.root / name)
                     else:
                         src = self.root / name
                         staging = self.root / "replacement"
@@ -236,7 +236,7 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.write(self.root / "good")
         self.write(self.root / "bad")
         path = self.root / "bad" / "fields.parquet"
-        table = pq.read_table(path)
+        table = read_parquet(path)
         for count in (0, table.num_rows):
             rows = table.slice(0, count)
             pq.write_table(rows.append_column("value_str", rows["value_str"]), path)

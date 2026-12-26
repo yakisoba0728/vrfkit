@@ -13,6 +13,8 @@ def packed(*values: int) -> bytes:
     """UE IntPacked bytes for each value: 7 bits a byte, low bit = more follow."""
     out = bytearray()
     for value in values:
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError("expected a u32 for IntPacked")
         while True:
             rest = value >> 7
             out.append(((value & 127) << 1) | bool(rest))
@@ -32,6 +34,10 @@ class BitWriter:
         return len(self.bits)
 
     def write(self, value, width):
+        """Accept unsigned values or a negative value representable in two's complement."""
+        if (type(width) is not int or width < 0 or not isinstance(value, int)
+                or (value.bit_length() if value >= 0 else (~value).bit_length() + 1) > width):
+            raise ValueError(f"{value!r} does not fit {width!r} bits")
         self.bits.extend((value >> i) & 1 for i in range(width))
         return self
 
@@ -42,6 +48,8 @@ class BitWriter:
 
     def raw(self, payload: bytes, width: int):
         """The first `width` bits of `payload`, LSB first."""
+        if type(width) is not int or not 0 <= width <= len(payload) * 8:
+            raise ValueError("invalid raw bit width")
         self.bits.extend((payload[i // 8] >> (i % 8)) & 1 for i in range(width))
         return self
 
@@ -71,10 +79,15 @@ def array(elements) -> tuple[bytes, int]:
     its index + 1 and one `(handle + 1, width, payload)` leaf per field, each
     list closed by 0.
     """
+    elements = list(elements)
     out = BitWriter().packed(max((index for index, _ in elements), default=-1) + 1)
     for index, fields in elements:
+        if type(index) is not int or index < 0:
+            raise ValueError("invalid array index")
         out.packed(index + 1)
         for handle, width, raw in fields:
+            if type(handle) is not int or handle < 0:
+                raise ValueError("invalid array handle")
             out.packed(handle + 1).packed(width).raw(raw, width)
         out.packed(0)
     return out.packed(0).to_bytes()
@@ -124,7 +137,10 @@ def write_empty_tables(root) -> None:
 
 def field_row(defaults=(), **kw) -> dict:
     """A fields.parquet row: every column null unless `defaults` or `kw` sets it."""
-    return {**dict.fromkeys(FIELD_SCHEMA.names), **dict(defaults), **kw}
+    row = {**dict.fromkeys(FIELD_SCHEMA.names), **dict(defaults), **kw}
+    if extra := row.keys() - CHECKPOINT_FIELD_SCHEMA.names:
+        raise ValueError(f"unknown field columns {extra}")
+    return row
 
 
 def conflicting_integer_overlays(row):

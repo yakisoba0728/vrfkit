@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied,
-                     refused_symlink, run_cli)
+                     read_parquet, refused_symlink, run_cli)
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
@@ -466,7 +466,7 @@ class FieldTableInputTests(TempDirTestCase):
     def test_empty_ambiguous_table_is_rejected_before_row_selection(self):
         root = write_rows(self.tmp(), [row("g", "f", *VALID)])
         path = root / "fields.parquet"
-        table = pq.read_table(path).slice(0, 0)
+        table = read_parquet(path).slice(0, 0)
         pq.write_table(table.append_column("raw_bits", table["raw_bits"]), path)
         with self.assertRaisesRegex(InputError, "raw_bits"):
             validate(root, self.SPEC)
@@ -522,7 +522,7 @@ class SpecificationFileTests(TempDirTestCase):
     def test_non_json_typed_columns_do_not_leave_an_incomplete_report(self):
         root, spec = self.fixture()
         path, out = root / "a" / "fields.parquet", root / "report.json"
-        table = pq.read_table(path)
+        table = read_parquet(path)
         index = table.schema.get_field_index("value_i64")
         for value in (b"opaque", [1, 2]):
             pq.write_table(table.set_column(index, "value_i64", pa.array([value])), path)
