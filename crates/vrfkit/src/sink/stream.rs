@@ -13,6 +13,7 @@ use vrf_export::{
     ActorRecord, CheckpointBlockRecord, FieldValue, MovementProvenance, MovementRecord,
     MovementSource, PartialRecord, UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
+use vrf_movement::RpcDecodeReport;
 use vrf_net::content::ContentBlockHeader;
 use vrf_net::field::FieldSink;
 use vrf_net::pipeline::{
@@ -326,14 +327,12 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let result = if !self.mode.retain_rows() {
-            // A hard framing error discards the decoder's result after it
-            // may already have emitted moves. Count the callbacks themselves.
+        let report = if !self.mode.retain_rows() {
+            let report = RpcDecodeReport::decode(&mut rpc_reader, |_, _| {});
             if let Some(count) = &mut self.channel_state.discarded_movement_rows {
-                vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| *count += 1)
-            } else {
-                vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
+                *count += u64::from(report.counts.total_moves);
             }
+            report
         } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
             // absent, never a wrapped plausible packet number.
@@ -364,24 +363,21 @@ impl ExportSink<'_> {
             };
             if self.records.movement_capture == MovementCapture::Wire {
                 let wire = &mut self.records.movement_wire;
-                vrf_movement::decode_movement_rpc_raw(&mut rpc_reader, |raw, context| {
+                RpcDecodeReport::decode_raw(&mut rpc_reader, |raw, context| {
                     emit(raw.movement, context);
                     wire.push(raw.wire);
                 })
             } else {
-                vrf_movement::decode_movement_rpc_with_context(&mut rpc_reader, emit)
+                RpcDecodeReport::decode(&mut rpc_reader, emit)
             }
         } else {
-            vrf_movement::decode_movement_rpc(&mut rpc_reader, |mv| {
+            RpcDecodeReport::decode(&mut rpc_reader, |mv, _| {
                 movement.push(movement_record(mv, time_ms, packet_id));
             })
         };
-        let failed = match &result {
-            Ok(decoded) => decoded.error_count != 0 || decoded.skipped_properties != 0,
-            Err(_) => true,
-        };
-        self.stats.record_movement_decode(result.as_ref());
-        failed
+        self.stats
+            .record_movement_decode(&report.counts, report.failure.as_ref());
+        report.requires_raw()
     }
 
     /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
@@ -1761,6 +1757,57 @@ mod tests {
     }
 
     #[test]
+    fn movement_prefix_counters_survive_a_hard_outer_failure() {
+        let rpc = movement_rpc_fixture(2, true);
+        let mut prefix = vec![false];
+        prefix
+            .int_packed(1)
+            .int_packed(1)
+            .bit(true)
+            .int_packed(20)
+            .int_packed(8)
+            .u8(0x45);
+        prefix.extend_from_slice(&rpc[1..rpc.len() - 8]);
+        for capture in [
+            MovementCapture::Rows,
+            MovementCapture::Provenance,
+            MovementCapture::Wire,
+        ] {
+            for cut in [true, false] {
+                let mut bits = prefix.clone();
+                if cut {
+                    bits.bit(true);
+                } else {
+                    bits.int_packed(2).int_packed(16).int_packed(257);
+                }
+                let packed = pack(&bits);
+                let mut rig = movement_test_rig();
+                rig.records.movement_capture = capture;
+                let mut sink = rig.sink();
+                sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+                sink.on_rpc(
+                    0,
+                    bits.len() as u32,
+                    BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
+                );
+                assert_eq!(sink.records.movement.len(), 1);
+                assert_eq!(
+                    sink.records.fields[0].raw_bits.as_deref(),
+                    Some(packed.as_slice())
+                );
+                assert_eq!(sink.records.fields[0].bit_count, bits.len() as u32);
+                assert_eq!(sink.stats.movement_component_streams, 1);
+                assert_eq!(sink.stats.movement_component_errors, 1);
+                assert_eq!(sink.stats.movement_component_complete, 0);
+                assert_eq!(sink.stats.movement_rpc_errors, 2);
+                assert_eq!(sink.stats.movement_skipped_properties, 1);
+                assert_eq!(sink.stats.movement_skipped_property_bits, 8);
+                assert_eq!(sink.stats.movement_fast_forward_flags, 1);
+            }
+        }
+    }
+
+    #[test]
     fn stats_only_movement_counts_partial_and_complete_rpcs_without_materializing_rows() {
         let mut totals = Vec::new();
         for (retain, count) in [(true, false), (false, true), (false, false)] {
@@ -1784,6 +1831,9 @@ mod tests {
             }
             assert_eq!(sink.stats.movement_rpc_errors, 2);
             assert_eq!(sink.stats.fields_emitted, 3);
+            assert_eq!(sink.stats.movement_component_streams, 3);
+            assert_eq!(sink.stats.movement_component_complete, 2);
+            assert_eq!(sink.stats.movement_component_errors, 1);
             if retain {
                 assert_eq!(sink.records.movement.len(), 5);
                 assert_eq!(sink.records.fields.len(), 3);

@@ -125,11 +125,25 @@ add `movement_` to each name; `RpcDecodeResult` uses the names shown.
 | `component_input_headers` | Recognized A3 headers, including headers before a body error |
 | `component_discrepancy_headers` | Recognized optional A4 headers, including headers before a body error |
 
-`component_streams = component_complete + component_errors`. Orphan components
-without a character GUID and outer framing errors remain represented by the
-existing broader `error_count`/`movement_rpc_errors`; they are not attributed
-component attempts. A hard RPC framing error returns `Err` without a result
-object, so only the broader error tally survives that return path.
+`component_streams = component_complete + component_errors`. An orphaned
+component has no usable character GUID. A zero GUID refers to no object.
+Each orphan contributes one loss to `error_count` without a component attempt.
+Each nonempty RPC needs a final zero property handle. A missing terminator
+preserves the prefix and the full raw row even if the last property was whole.
+
+`vrf_movement::RpcDecodeReport::decode` and `decode_raw` keep counts through
+a hard outer framing error. The original free functions still return `Err`
+in that case. The sink adds the prefix counts and one loss for the hard
+error. Earlier soft errors, skipped properties and component attempts remain
+visible in both main and checkpoint counters.
+
+A 29-build scan of 1,073 main streams observed 243,883,381 nonempty RPCs.
+All had their own zero handle with no trailing bits, one updates array, and
+no orphaned or null-character components. Of 2,044,491,863 complete component
+streams, 1,991,225,561 had an A4 header. The sum of 2,053,362,565 decoded
+moves agreed with reader callback counts in every replay. All observed moves
+used variant 1. The synthetic variant 0 skips its additional packed-angle
+word, including when capturing the six extra `MovementWire` fields.
 
 `MovementError` adds `NegativeComponentByteCount`, `ComponentLengthMismatch`,
 `InvalidUnusedBitCount`, `InvalidInputBoundary`, `UnknownComponentMagic` and

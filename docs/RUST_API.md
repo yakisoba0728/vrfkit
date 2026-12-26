@@ -440,6 +440,12 @@ With [`ReadOptions::with_movement_wire(true)`](MOVEMENT_PROVENANCE.md#optional-m
 checkpoint batches. This includes successfully decoded prefixes even when
 the full RPC is also preserved. The field is `None` by default.
 
+For a single bounded RPC, `vrf_movement::RpcDecodeReport::decode` and
+`decode_raw` return both `counts` and an optional outer framing `failure`.
+`counts.error_count` counts recoverable losses separately. Check
+`report.requires_raw()` before discarding the original RPC. A decoded
+prefix can survive even when the batch ends on a broken property header.
+
 See [Movement provenance](MOVEMENT_PROVENANCE.md) for field definitions,
 repeated-property limits and the streaming diagnostic example. Numeric values
 and timestamps are not used to guess transport identities. A context describes

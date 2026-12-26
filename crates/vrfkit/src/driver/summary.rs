@@ -837,9 +837,9 @@ mod tests {
                 };
                 totals.sink.array_leaf_refusals = 7;
                 cp.sink.array_leaf_refusals = 14;
-                totals.sink.record_movement_decode(Ok(&result));
-                cp.sink.record_movement_decode(Ok(&result));
-                cp.sink.record_movement_decode(Ok(&result));
+                totals.sink.record_movement_decode(&result, None);
+                cp.sink.record_movement_decode(&result, None);
+                cp.sink.record_movement_decode(&result, None);
             }
             let mut output = Vec::new();
             let path = std::path::Path::new(".");

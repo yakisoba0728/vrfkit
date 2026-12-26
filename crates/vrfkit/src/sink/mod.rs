@@ -445,60 +445,56 @@ impl ExportStats {
         self.fields_emitted += 1;
     }
 
-    /// Record a movement-RPC decode outcome: soft per-update errors and hard
-    /// `Err`s both count, and the first is kept verbatim for the summary.
+    /// Count successful reads and soft errors up to a hard failure, then
+    /// the hard failure itself. The summary keeps the first loss.
     pub fn record_movement_decode(
         &mut self,
-        result: Result<&vrf_movement::RpcDecodeResult, &vrf_movement::MovementError>,
+        r: &vrf_movement::RpcDecodeResult,
+        failure: Option<&vrf_movement::MovementError>,
     ) {
-        match result {
-            Ok(r) => {
-                // No `..`: a counter added to the decoder's result must be
-                // read here, or it would reach nothing.
-                let vrf_movement::RpcDecodeResult {
-                    total_moves: _,
-                    update_count: _,
-                    error_count,
-                    skipped_properties,
-                    skipped_property_bits,
-                    fast_forward_flags,
-                    component_streams,
-                    component_complete,
-                    component_errors,
-                    component_empty,
-                    component_envelopes,
-                    component_payload_bytes,
-                    component_unused_bits,
-                    component_input_headers,
-                    component_discrepancy_headers,
-                } = *r;
-                self.movement_skipped_properties += u64::from(skipped_properties);
-                self.movement_skipped_property_bits += skipped_property_bits;
-                self.movement_fast_forward_flags += u64::from(fast_forward_flags);
-                self.movement_component_streams += u64::from(component_streams);
-                self.movement_component_complete += u64::from(component_complete);
-                self.movement_component_errors += u64::from(component_errors);
-                self.movement_component_empty += u64::from(component_empty);
-                self.movement_component_envelopes += u64::from(component_envelopes);
-                self.movement_component_payload_bytes += component_payload_bytes;
-                self.movement_component_unused_bits += component_unused_bits;
-                self.movement_component_input_headers += u64::from(component_input_headers);
-                self.movement_component_discrepancy_headers +=
-                    u64::from(component_discrepancy_headers);
-                if error_count > 0 {
-                    self.movement_rpc_errors = self
-                        .movement_rpc_errors
-                        .saturating_add(u64::from(error_count));
-                    self.movement_first_error.get_or_insert_with(|| {
-                        format!("{error_count} movement decode error(s) in one RPC batch")
-                    });
-                }
-            }
-            Err(e) => {
-                self.movement_rpc_errors = self.movement_rpc_errors.saturating_add(1);
-                self.movement_first_error
-                    .get_or_insert_with(|| e.to_string());
-            }
+        // No `..`: a counter added to the decoder's result must be
+        // read here, or it would reach nothing.
+        let vrf_movement::RpcDecodeResult {
+            total_moves: _,
+            update_count: _,
+            error_count,
+            skipped_properties,
+            skipped_property_bits,
+            fast_forward_flags,
+            component_streams,
+            component_complete,
+            component_errors,
+            component_empty,
+            component_envelopes,
+            component_payload_bytes,
+            component_unused_bits,
+            component_input_headers,
+            component_discrepancy_headers,
+        } = *r;
+        self.movement_skipped_properties += u64::from(skipped_properties);
+        self.movement_skipped_property_bits += skipped_property_bits;
+        self.movement_fast_forward_flags += u64::from(fast_forward_flags);
+        self.movement_component_streams += u64::from(component_streams);
+        self.movement_component_complete += u64::from(component_complete);
+        self.movement_component_errors += u64::from(component_errors);
+        self.movement_component_empty += u64::from(component_empty);
+        self.movement_component_envelopes += u64::from(component_envelopes);
+        self.movement_component_payload_bytes += component_payload_bytes;
+        self.movement_component_unused_bits += component_unused_bits;
+        self.movement_component_input_headers += u64::from(component_input_headers);
+        self.movement_component_discrepancy_headers += u64::from(component_discrepancy_headers);
+        if error_count > 0 {
+            self.movement_rpc_errors = self
+                .movement_rpc_errors
+                .saturating_add(u64::from(error_count));
+            self.movement_first_error.get_or_insert_with(|| {
+                format!("{error_count} movement decode error(s) in one RPC batch")
+            });
+        }
+        if let Some(e) = failure {
+            self.movement_rpc_errors = self.movement_rpc_errors.saturating_add(1);
+            self.movement_first_error
+                .get_or_insert_with(|| e.to_string());
         }
     }
 }
@@ -537,8 +533,8 @@ mod stats_tests {
     }
 
     /// Every native counter reaches the sink even when an RPC has soft errors.
-    fn batch(error_count: u32, t: [u32; 9]) -> Result<RpcDecodeResult, MovementError> {
-        Ok(RpcDecodeResult {
+    fn batch(error_count: u32, t: [u32; 9]) -> RpcDecodeResult {
+        RpcDecodeResult {
             error_count,
             component_streams: t[0],
             component_complete: t[1],
@@ -550,15 +546,18 @@ mod stats_tests {
             component_input_headers: t[7],
             component_discrepancy_headers: t[8],
             ..Default::default()
-        })
+        }
     }
 
     #[test]
     fn native_tallies_sum_field_by_field_without_recounting_errors() {
         let mut s = ExportStats::default();
-        s.record_movement_decode(batch(0, [1, 2, 3, 4, 5, 6, 7, 8, 9]).as_ref());
-        s.record_movement_decode(batch(1, [10, 20, 30, 40, 50, 60, 70, 80, 90]).as_ref());
-        s.record_movement_decode(Err(MovementError::ErrorSentinel).as_ref());
+        s.record_movement_decode(&batch(0, [1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        s.record_movement_decode(&batch(1, [10, 20, 30, 40, 50, 60, 70, 80, 90]), None);
+        s.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::ErrorSentinel),
+        );
         let tallies = [
             s.movement_component_streams,
             s.movement_component_complete,
@@ -583,11 +582,14 @@ mod stats_tests {
     #[test]
     fn movement_errors_count_every_occurrence_and_keep_the_first() {
         let mut s = ExportStats::default();
-        s.record_movement_decode(batch(0, [0; 9]).as_ref());
+        s.record_movement_decode(&batch(0, [0; 9]), None);
         assert_eq!(s.movement_rpc_errors, 0);
         assert!(s.movement_first_error.is_none());
-        s.record_movement_decode(batch(3, [0; 9]).as_ref());
-        s.record_movement_decode(Err(MovementError::InvalidMagic(0x00)).as_ref());
+        s.record_movement_decode(&batch(3, [0; 9]), None);
+        s.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::InvalidMagic(0x00)),
+        );
         assert_eq!(s.movement_rpc_errors, 4);
         assert_eq!(
             s.movement_first_error.as_deref(),
@@ -595,7 +597,10 @@ mod stats_tests {
         );
 
         let mut hard = ExportStats::default();
-        hard.record_movement_decode(Err(MovementError::ErrorSentinel).as_ref());
+        hard.record_movement_decode(
+            &RpcDecodeResult::default(),
+            Some(&MovementError::ErrorSentinel),
+        );
         assert_eq!(hard.movement_rpc_errors, 1);
         let msg = hard.movement_first_error.expect("first error recorded");
         assert!(msg.contains("sentinel"), "got: {msg}");
