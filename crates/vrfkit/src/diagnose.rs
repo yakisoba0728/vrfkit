@@ -434,10 +434,11 @@ fn build_label(branch: &str) -> &str {
         .unwrap_or("unknown")
 }
 
-/// Every counter, then the three `NetStats` derives: the partial-cause
-/// residuals and `content_blocks_lost`.
+/// Export counters and the three derived totals, then the additional
+/// packet and package-map measurements specific to diagnostics.
 fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
     let mut members = s.counters();
+    let extra = s.framing_residuals;
     members.extend([
         (
             "partial_unclassified_errors",
@@ -448,6 +449,10 @@ fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
             s.partial_overclassified_errors(),
         ),
         ("content_blocks_lost", s.lost_content_blocks()),
+        ("malformed_packet_bits", extra.malformed_packet_bits),
+        ("rep_layout_export_bits", extra.rep_layout_export_bits),
+        ("package_map_tails", extra.package_map_tails),
+        ("package_map_tail_bits", extra.package_map_tail_bits),
     ]);
     members
 }
@@ -522,14 +527,18 @@ mod tests {
         write_json_file,
     };
 
-    /// Each counter under its own name with its own value, then the three
-    /// derives, computed from the same stats.
+    /// Ensure the diagnostics append their own counts without changing
+    /// the export keys or the meaning of skipped bits.
     #[test]
-    fn net_members_are_every_counter_then_the_derives() {
+    fn net_members_include_each_framing_counter_after_the_derived_totals() {
         let mut stats = NetStats::default();
         for (i, (_, value)) in stats.counters_mut().into_iter().enumerate() {
             *value = 3 * i as u64 + 1;
         }
+        stats.framing_residuals.malformed_packet_bits = 401;
+        stats.framing_residuals.rep_layout_export_bits = 402;
+        stats.framing_residuals.package_map_tails = 403;
+        stats.framing_residuals.package_map_tail_bits = 404;
         let mut expected = stats.counters();
         expected.extend([
             (
@@ -541,9 +550,13 @@ mod tests {
                 stats.partial_overclassified_errors(),
             ),
             ("content_blocks_lost", stats.lost_content_blocks()),
+            ("malformed_packet_bits", 401),
+            ("rep_layout_export_bits", 402),
+            ("package_map_tails", 403),
+            ("package_map_tail_bits", 404),
         ]);
         assert_eq!(net_members(&stats), expected);
-        assert_eq!(expected.len(), 49);
+        assert_eq!(expected.len(), 53);
     }
 
     #[test]

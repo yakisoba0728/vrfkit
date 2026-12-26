@@ -70,7 +70,7 @@ pub use vrf_export::{
 };
 pub use vrf_frame::FrameSkips;
 pub use vrf_movement::MovementWire;
-pub use vrf_net::stats::NetStats;
+pub use vrf_net::stats::{FramingResiduals, NetStats};
 pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};
 
 /// Run the existing command-line dispatcher, including its stdout/stderr output.

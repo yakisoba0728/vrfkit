@@ -19,6 +19,31 @@ pub const MAX_DIAGNOSTIC_EVENTS: usize = 16_384;
 /// A checkpoint can supply a long path that many events would each copy.
 pub const MAX_DIAGNOSTIC_PATH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Additional diagnostics outside the flat export counters. None of these
+/// windows contributes to [`NetStats::skipped_bits`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FramingResiduals {
+    /// From the first failed bunch header to the packet sentinel, excluding
+    /// the sentinel and padding. Without a sentinel, all supplied bits.
+    pub malformed_packet_bits: u64,
+    /// Whole unsupported RepLayout export windows, including the variant bit.
+    pub rep_layout_export_bits: u64,
+    /// Successfully parsed GUID lists with data still unread.
+    pub package_map_tails: u64,
+    /// Bits after those lists. This excludes unsupported RepLayout exports.
+    pub package_map_tail_bits: u64,
+}
+
+impl FramingResiduals {
+    fn absorb(&mut self, other: Self) {
+        self.malformed_packet_bits += other.malformed_packet_bits;
+        self.rep_layout_export_bits += other.rep_layout_export_bits;
+        self.package_map_tails += other.package_map_tails;
+        self.package_map_tail_bits += other.package_map_tail_bits;
+    }
+}
+
 /// Declares [`NetStats`] with `counters`, `counters_mut` and `absorb` over one
 /// field list, so a counter cannot be summed or published by one and missed by
 /// another.
@@ -31,6 +56,8 @@ macro_rules! net_stats {
         #[non_exhaustive]
         pub struct NetStats {
             $($(#[$doc])* pub $name: u64,)*
+            /// Framing details reported separately from [`Self::counters`].
+            pub framing_residuals: FramingResiduals,
             /// Earliest events up to [`MAX_DIAGNOSTIC_EVENTS`] and
             /// [`MAX_DIAGNOSTIC_PATH_BYTES`]. Use [`Self::record_diagnostic`]
             /// to append events. Direct edits of this vector do not adjust
@@ -45,13 +72,14 @@ macro_rules! net_stats {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.debug_struct("NetStats")
                     $(.field(stringify!($name), &self.$name))*
+                    .field("framing_residuals", &self.framing_residuals)
                     .field("diagnostics", &self.diagnostics)
                     .finish()
             }
         }
 
         impl NetStats {
-            /// Every counter by field name, in declaration order.
+            /// Flat export counters by field name, in declaration order.
             #[must_use]
             pub fn counters(&self) -> Vec<(&'static str, u64)> {
                 vec![$((stringify!($name), self.$name)),*]
@@ -67,6 +95,7 @@ macro_rules! net_stats {
             /// remain local to their original pass.
             pub fn absorb(&mut self, other: &mut Self) {
                 $(self.$name += other.$name;)*
+                self.framing_residuals.absorb(other.framing_residuals);
                 for event in other.diagnostics.drain(..) {
                     self.record_diagnostic(|| event);
                 }
@@ -84,8 +113,8 @@ net_stats! {
     /// Packets processed, malformed ones included.
     packets,
     /// Packets abandoned as malformed: no sentinel, a bunch header that does
-    /// not read, or a payload past the packet end. The bits after that point
-    /// reach no bit counter.
+    /// not read, or a payload past the packet end. See [`Self::framing_residuals`]
+    /// for the size of the unparsed windows.
     malformed_packets,
     /// Bunches whose header read and whose payload fit the packet.
     bunches,
@@ -197,8 +226,7 @@ net_stats! {
     /// Package-map export bunches read.
     package_map_exports,
     /// Package-map export bunches carrying a RepLayout export, which is not
-    /// parsed: skipped whole. Their bits reach no bit counter; this is the
-    /// only record.
+    /// parsed. Their full size is reported in [`Self::framing_residuals`].
     rep_layout_export_bunches,
     /// Net GUIDs exported via package-map.
     exported_guids,
@@ -561,6 +589,30 @@ mod tests {
         total.absorb(&mut later);
         assert_eq!(total.diagnostics.len(), 4);
         assert_eq!(total.diagnostics_dropped, 7);
+    }
+
+    #[test]
+    fn absorbing_framing_residuals_preserves_each_distinct_measurement() {
+        let mut pass = NetStats {
+            framing_residuals: FramingResiduals {
+                malformed_packet_bits: 3,
+                rep_layout_export_bits: 7,
+                package_map_tails: 11,
+                package_map_tail_bits: 27,
+            },
+            ..Default::default()
+        };
+        let mut aggregate = pass.clone();
+        aggregate.absorb(&mut pass);
+        assert_eq!(
+            aggregate.framing_residuals,
+            FramingResiduals {
+                malformed_packet_bits: 6,
+                rep_layout_export_bits: 14,
+                package_map_tails: 22,
+                package_map_tail_bits: 54,
+            }
+        );
     }
 
     /// Absorbing a pass twice doubles every counter under its own name, and

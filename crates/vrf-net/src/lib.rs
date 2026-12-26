@@ -17,9 +17,8 @@
 //! [`net_guid::GuidPathSink`]).
 //!
 //! A malformed bunch is discarded and counted; it does not abort the replay.
-//! Not every lost bit is tallied: a malformed packet's tail is counted only
-//! as a packet, a RepLayout-export bunch only as a bunch, and the payload
-//! after a cleanly read package-map export list not at all.
+//! [`NetStats::framing_residuals`] keeps malformed packet tails, unsupported
+//! RepLayout exports and trailing package-map data separate from block losses.
 
 #![forbid(unsafe_code)]
 

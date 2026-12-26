@@ -133,7 +133,8 @@ impl PartialBunchAccumulator {
         }
     }
 
-    /// Number of channel assemblies currently awaiting a final fragment.
+    /// Number of assemblies held, including completed payloads awaiting
+    /// [`Self::take_completed`].
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.fragments.len()
@@ -376,7 +377,8 @@ impl PartialBunchAccumulator {
 
     /// Drop and return every assembly still awaiting fragments, at end of
     /// stream (until then an abandoned one looks in progress). A complete but
-    /// untaken entry is not a loss and is skipped.
+    /// untaken entry is removed without being returned. Take complete
+    /// payloads with [`Self::take_completed`] before draining.
     ///
     /// Returned in ascending channel order, so the result never depends on
     /// the hash map's insertion history.

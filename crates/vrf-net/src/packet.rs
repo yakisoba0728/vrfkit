@@ -4,10 +4,10 @@
 //! sentinel `1` bit (see `compute_bit_size`); a zero last byte has none and
 //! the packet is malformed.
 
-use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES, Result};
 
 use crate::bunch::{PartialSequence, RawBunchHeader};
-use crate::error::{PartialSequenceKind, Result};
+use crate::error::PartialSequenceKind;
 use crate::types::{ChannelCloseReason, MAX_ACTIVE_CHANNELS, MAX_PACKET_SIZE_BITS};
 
 use vrf_schema::FxHashMap;
@@ -80,7 +80,7 @@ impl RawPacketReader {
     where
         F: FnMut(&mut RawBunchHeader, BitReader<'_>),
     {
-        let result = self.read_packet_impl::<true, F>(packet_data, packet_id, callback);
+        let (result, _) = self.read_packet_impl::<true, F>(packet_data, packet_id, callback);
         if result.is_malformed {
             for sequence in self.partial_bunches.values_mut() {
                 sequence.interrupt();
@@ -94,12 +94,13 @@ impl RawPacketReader {
     /// `partial_error_count` stay unset: the pipeline's accumulator is the one
     /// reassembly authority. Everything else, the reliable sequence and the
     /// channel limits included, is the same.
+    /// The second return value counts the unparsed packet tail on failure.
     pub(crate) fn read_packet_untracked<F>(
         &mut self,
         packet_data: &[u8],
         packet_id: i32,
         callback: F,
-    ) -> PacketReadResult
+    ) -> (PacketReadResult, u64)
     where
         F: FnMut(&mut RawBunchHeader, BitReader<'_>),
     {
@@ -111,7 +112,7 @@ impl RawPacketReader {
         packet_data: &[u8],
         packet_id: i32,
         mut callback: F,
-    ) -> PacketReadResult
+    ) -> (PacketReadResult, u64)
     where
         F: FnMut(&mut RawBunchHeader, BitReader<'_>),
     {
@@ -123,34 +124,28 @@ impl RawPacketReader {
         };
 
         let Some(&last_byte) = packet_data.last() else {
-            return result;
+            return (result, 0);
         };
-        if last_byte == 0 {
+        let Some(mut reader) = compute_bit_size(packet_data.len(), last_byte)
+            .and_then(|bits| BitReader::with_bit_len(packet_data, bits).ok())
+        else {
             result.is_malformed = true;
-            return result;
-        }
-
-        let Some(bit_size) = compute_bit_size(packet_data.len(), last_byte) else {
-            result.is_malformed = true;
-            return result;
-        };
-        let Ok(mut reader) = BitReader::with_bit_len(packet_data, bit_size) else {
-            result.is_malformed = true;
-            return result;
+            return (result, (packet_data.len() as u64).saturating_mul(8));
         };
 
         while !reader.at_end() {
+            // A failed record costs its header too, including any bytes
+            // consumed before the failure. Earlier complete bunches survive.
+            let residual = reader.bits_remaining();
             let mut header = RawBunchHeader {
                 packet_id,
                 ..Default::default()
             };
-            if Self::parse_bunch_header(&mut reader, &mut header).is_err() {
+            let window = Self::parse_bunch_header(&mut reader, &mut header)
+                .and_then(|()| reader.sub_reader(header.payload_bit_count as u64));
+            let Ok(payload) = window else {
                 result.is_malformed = true;
-                return result;
-            }
-            let Ok(payload) = reader.sub_reader(header.payload_bit_count as u64) else {
-                result.is_malformed = true;
-                return result;
+                return (result, residual);
             };
 
             // Commit state only for complete bunches, and only from wire
@@ -170,7 +165,7 @@ impl RawPacketReader {
             result.bunch_count += 1;
         }
 
-        result
+        (result, 0)
     }
 
     /// Parse a single bunch header from the bit stream.
@@ -405,11 +400,12 @@ impl Default for RawPacketReader {
 }
 
 /// The bits below the sentinel, the last byte's highest `1` bit: the byte's
-/// leading zeros are padding. The caller rejects a zero last byte, so the
-/// count is at most 7. Checked wide arithmetic also protects direct callers
-/// whose packets did not pass through the frame reader's small-packet limit.
+/// leading zeros are padding. A zero last byte has no sentinel. Checked
+/// arithmetic also protects callers outside the frame reader's packet limit.
 fn compute_bit_size(byte_count: usize, last_byte: u8) -> Option<u64> {
-    debug_assert!(last_byte != 0, "caller must reject a zero last byte");
+    if last_byte == 0 {
+        return None;
+    }
     u64::try_from(byte_count)
         .ok()?
         .checked_mul(8)?
@@ -965,8 +961,9 @@ mod tests {
         let (mut tracked, mut untracked) = (RawPacketReader::new(), RawPacketReader::new());
         let (mut a, mut b) = (Vec::new(), Vec::new());
         let ra = tracked.read_packet(&packet, 4, |h, _| a.push((record(h), h.has_partial_error)));
-        let rb = untracked
+        let (rb, residual) = untracked
             .read_packet_untracked(&packet, 4, |h, _| b.push((record(h), h.has_partial_error)));
+        assert_eq!(residual, 0);
         assert_eq!(a.len(), 5);
         assert_eq!(
             a.iter().map(|x| x.0).collect::<Vec<_>>(),

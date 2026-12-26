@@ -511,7 +511,7 @@ impl ReplicationReader {
         };
         let mut bunch_index_in_packet: u32 = 0;
 
-        let result =
+        let (result, residual) =
             packet_reader.read_packet_untracked(packet_data, packet_id, |header, payload| {
                 stage.stats.bunches += 1;
 
@@ -547,6 +547,7 @@ impl ReplicationReader {
 
         if result.is_malformed {
             stage.stats.malformed_packets += 1;
+            stage.stats.framing_residuals.malformed_packet_bits += residual;
             stage.accumulator.interrupt_pending();
         }
         // `result.partial_error_count` is advisory; see `RawPacketReader`.
@@ -773,9 +774,8 @@ impl ReplicationReader {
     ) {
         let ch_index = header.ch_index;
 
-        // A package-map export bunch ends here either way: nothing after the
-        // exports is read or counted, so an open behind them is never reached
-        // and the actor it displaces is retired.
+        // Package-map exports end the walk. Count any tail without guessing
+        // its layout, and retire the actor displaced by an unreachable open.
         if header.b_has_package_map_exports {
             if channel::read_package_map_exports(payload, stage.stats, sink).is_ok() {
                 stage.stats.package_map_exports += 1;
@@ -1440,6 +1440,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn malformed_packet_residuals_start_after_the_last_complete_bunch() {
+        let (reader, _) = run_packets(&[vec![1, 2, 0]]);
+        assert_eq!(reader.stats().framing_residuals.malformed_packet_bits, 24);
+        let mut prefix = Vec::new();
+        let spec = BunchSpec {
+            ch_index: 2,
+            b_open: true,
+            ..Default::default()
+        };
+        write_bunch(&mut prefix, &spec, &static_actor(3));
+        let mut next = Vec::new();
+        write_bunch(&mut next, &spec, &static_actor(5));
+        for cut in 0..=next.len() {
+            let packet = build_packet(&[&prefix[..], &next[..cut]].concat());
+            let (reader, _) = run_packets(&[packet]);
+            let stats = reader.stats();
+            let failed = cut != 0 && cut < next.len();
+            assert_eq!(stats.bunches, 1 + u64::from(cut == next.len()));
+            assert_eq!(stats.malformed_packets, u64::from(failed));
+            assert_eq!(
+                stats.framing_residuals.malformed_packet_bits,
+                if failed { cut as u64 } else { 0 },
+                "cut {cut}"
+            );
+            assert_eq!(stats.skipped_bits, 0);
+        }
+    }
+
+    #[test]
+    fn package_map_tails_exclude_guid_lists_and_rep_layout_exports() {
+        let spec = BunchSpec {
+            b_has_package_map_exports: true,
+            ..Default::default()
+        };
+        let mut list = vec![false];
+        list.i32(1).int_packed(4).u8(0);
+        let mut with_tail = list.clone();
+        with_tail.repeat(true, 13);
+        let mut invalid = vec![false];
+        invalid.i32(-1);
+        let packets = [&list[..], &with_tail, &[true; 5], &invalid, &with_tail]
+            .map(|payload| build_bunch_packet(&spec, payload));
+        let (reader, _) = run_packets(&packets);
+        let stats = reader.stats();
+        assert_eq!(stats.package_map_exports, 4);
+        assert_eq!(stats.exported_guids, 3);
+        assert_eq!(stats.rep_layout_export_bunches, 1);
+        assert_eq!(stats.bunch_header_failures, 1);
+        assert_eq!(stats.skipped_bits, 33);
+        let details = stats.framing_residuals;
+        assert_eq!(details.package_map_tails, 2);
+        assert_eq!(details.package_map_tail_bits, 26);
+        assert_eq!(details.rep_layout_export_bits, 5);
+        assert_eq!(details.malformed_packet_bits, 0);
+    }
+
     /// An out-of-range GUID count drops every path declaration in the bunch:
     /// a header failure with its bits tallied, not an export processed.
     #[test]
@@ -1912,9 +1969,7 @@ mod tests {
         assert_eq!(stats.skipped_bits, 51, "the abandoned window: 1 + 32 + 18");
     }
 
-    /// Clean exports do not save the open: nothing after an export list is
-    /// read or tallied, and `failed_reopens_while_open` alone says an open
-    /// was lost.
+    /// A clean export list can still precede a lost open.
     #[test]
     fn an_open_behind_clean_package_map_exports_retires_the_live_actor() {
         let mut exports = vec![false]; // hasRepLayoutExport
@@ -1928,6 +1983,7 @@ mod tests {
         let reader = probe(build_bunch_packet(&spec, &exports));
 
         assert_eq!(reader.stats().package_map_exports, 1);
+        assert_eq!(reader.stats().framing_residuals.package_map_tail_bits, 18);
         assert_eq!(reader.stats().bunch_header_failures, 0);
     }
 

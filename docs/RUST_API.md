@@ -257,7 +257,18 @@ Inspect the separate evidence:
   increments `failed_reopens_while_open` without emitting a synthetic close.
   A failure decoding the assembled open cannot retire a newer actor on the
   channel. An explicit close on the final fragment still closes the channel.
-  Rejected fragments retain their raw payloads.
+  Rejected fragments retain their raw payloads. An actor open requires a
+  nonzero GUID. A null archetype supplies no controller path.
+- `network.framing_residuals` and the `net_main` and `net_checkpoint` objects
+  in `vrfkit diag` report four additional measurements, including zeroes.
+  `malformed_packet_bits` counts the packet tail from the first failed bunch
+  through the bit before the sentinel. If the sentinel is missing, it counts
+  every supplied bit. `rep_layout_export_bits` counts entire unsupported
+  export windows, including their discriminator. `package_map_tails` counts
+  successfully read GUID lists followed by unused data, and
+  `package_map_tail_bits` measures that data. The four diagnostics stay
+  separate from `skipped_bits`, the flat `NetStats::counters()` list and
+  the export manifest.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up

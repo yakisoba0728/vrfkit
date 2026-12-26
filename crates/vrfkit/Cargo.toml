@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 [features]
 # `export` is the only optional part: without it `inspect`, `validate`, `gameplay` and `diag`
-# remain and arrow, parquet and zstd leave the graph. The decode crates get no
-# flag: `validate` runs all of them on every packet.
+# remain available without Arrow, Parquet or zstd. The reader and diagnostics
+# still need the value decoders even when validation only walks framing.
 default = ["export"]
 export = [
     "dep:serde",

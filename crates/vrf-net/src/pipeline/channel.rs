@@ -66,6 +66,7 @@ pub(super) fn read_package_map_exports<S: ReplicationSink + ?Sized>(
     let has_rep_layout_export = payload.read_bit()?;
     if has_rep_layout_export {
         stats.rep_layout_export_bunches += 1;
+        stats.framing_residuals.rep_layout_export_bits += payload.len_bits();
         payload.skip_remaining();
         return Ok(());
     }
@@ -82,6 +83,10 @@ pub(super) fn read_package_map_exports<S: ReplicationSink + ?Sized>(
     for _ in 0..num_guids {
         let _ = net_guid::internal_load_object(payload, true, 0, sink)?;
         stats.exported_guids += 1;
+    }
+    if !payload.at_end() {
+        stats.framing_residuals.package_map_tails += 1;
+        stats.framing_residuals.package_map_tail_bits += payload.bits_remaining();
     }
     Ok(())
 }
