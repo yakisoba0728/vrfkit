@@ -297,11 +297,22 @@ emits its additive children before the retained raw parent.
 with the checksums of scoped identities excluded, so a scoped type never
 becomes reachable by checksum alone (the scoped invariant test enforces this).
 That added 154 checksum mappings from existing table donors, and #105 added 96
-more; the one conflicting `ReplicatedMovement` checksum was excluded;
-`checksum_table.rs` now holds 716 mappings. The scoped evidence file keeps 258
-scoped identities including seven additional movement classes (the eight `bInPersistentData` identities and the nine
-`AttachComponent`/`CosmeticRandomSeed` identities moved to the global checksum
-mapping).
+more. The conflicting `ReplicatedMovement` checksum remains excluded.
+Four additional mappings replace 21 former scoped identities. This leaves
+720 checksum mappings and 237 scoped identities, including seven additional
+movement classes. The offline checksum fixture reproduces all four promotions.
+
+| Field | Checksum | Wire type | Main rows | Checkpoint rows |
+|---|---:|---|---:|---:|
+| `RelativeScale3D` | 1992268157 | `VectorNetQuantize` at scale 100 | 1,040,999 | 1,504,464 |
+| `CreatedByCharacter` | 2035145197 | `ObjectNetGuid` | 209,869 | 750,851 |
+| `LocationOffset` | 111823753 | `VectorNetQuantize` at scale 100 | 27,506 | 0 |
+| `RotationOffset` | 1473289183 | `RotationShort` | 23,389 | 0 |
+
+Rust and the independent Python reader consumed every indicated bit window
+exactly. The 18 weapon and melee groups contributed 491,261 main and 261,553
+checkpoint scales. Removing their `Raw` entries lets the matching checksum
+select the type. Missing checksums still leave those scales untyped.
 
 ### Structured-array routes
 
@@ -783,7 +794,7 @@ with 100.
 | Smoke live position | `ReplicatedMovement.location` (world units, [per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)) / `MulticastAddSmokeScreenPoint.Translation` | ✅ as a track: `extract_active_effects.py --tracks` |
 | Raze ability items (owner, persistence, attachment, seed) | `Ability_Clay_{4,E,Q,X}_*`: `CreatedByCharacter`, `bInPersistentData`, `AttachComponent`, `RelativeScale3D`, `CosmeticRandomSeed` | ✅ exact group/name/checksum; `CreatedByCharacter` resolves to the `Clay_PC_C` actor on every non-null main row. `bInPersistentData` is now typed globally by checksum 4104327948 (`Bool`, 189 groups; see [What's new in this branch](#whats-new-in-this-branch)) |
 | Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The [underhand projectiles and force proxy](#seven-more-replicatedmovement-classes) also decode. See the [levitation report](LEVITATION.md) for affected characters and pickups |
-| Raze satchel attachment | `Projectile_Clay_Q_Satchel_Arming`: `AttachComponent`, `LocationOffset`, `RotationOffset`, `RelativeScale3D` | ✅ exact identity; offsets are relative to the attach component, which resolves to world geometry or a character capsule |
+| Raze satchel attachment | `Projectile_Clay_Q_Satchel_Arming`: `AttachComponent`, `LocationOffset`, `RotationOffset`, `RelativeScale3D` | ✅ checksum and table overlays; offsets are relative to the attach component, which resolves to world geometry or a character capsule |
 | Raze Boom Bot position | `Pawn_Clay_E_Boomba.ReplicatedMovement` (short rotation) / `bAIControlled` | ✅ location in centimetres, checked against spawn; `bAIControlled` is true on every observed row |
 | Cypher trapwire armed, trap owner | `GameObject_Gumshoe_{E,4}_TripWire(_SecondWire)_C.Deployed`; `CreatedByCharacter` on the trapwire and cage ability items; the cage item's `RelativeScale3D` | ✅ on both sides of the 13.01 rename (`Ability_E` trapwire -> `Ability_4`, `Ability_4` cage -> `Ability_Q`; typed at the new paths). `Deployed` is sent once per wire, always true: false is the class default and is never replicated, so the row's `time_ms` is when that wire went live. `CreatedByCharacter` resolves to the `Gumshoe_PC_C` actor. The cage projectile's `HasStopped` has no 13.01 successor field |
 | Sova (Hunter) bolt trail point | `Projectile_Hunter_{Q_RevealBolt,4_ExplosiveBolt}_C.TrailPosition`, and on 11.06-12.05 `Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance_C.TrailPosition` | ✅ VectorDouble (world units), exact group/name/checksum. One to three values per bolt, the first in the packet that opens the bolt's channel; every value lies on that bolt's own path (its spawn point and `ReplicatedMovement` locations), 94-101 units away at most and 22-24 at the median, against a median 1,129-2,146 for another bolt's path. What the game draws from it is not established |

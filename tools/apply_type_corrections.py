@@ -4,7 +4,8 @@ A pin is `(group, field, FieldType)` with its evidence beside it. A CORRECTION
 types an entry the wire contradicted; an ADDITION types a field no declaration
 covered, under the bar written above `ADDITIONS`. An exact pin is set, and
 inserted when absent; a glob pin (`*`) sets every entry it matches and must
-match at least one. Applying also sorts the table and resyncs its length.
+match at least one. Remove stale weapon scale masks so the declared checksum
+can select the decoder. Applying sorts the table and resyncs its length.
 
 Usage:
     python tools/apply_type_corrections.py            # apply every pin
@@ -175,7 +176,15 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #: * ZoomMultiplierComponent CooldownOption/TransitionState: 2 bits, where
 #:   width cannot tell an enum from a SerializedInt.
 #: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01.
+CLAY_SATCHEL = ("/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming."
+                "Projectile_Clay_Q_Satchel_Arming_C")
+
 ADDITIONS = pins([
+    # Attachment offsets: all 27,506 vectors (111823753) and 23,389 short
+    # rotators (1473289183) consumed exactly across 1,073 exports. Recorded
+    # positions and angles are pinned in vrf-decode's overlay tests.
+    (CLAY_SATCHEL, "VectorNetQuantize { scale: 100 }", "LocationOffset"),
+    (CLAY_SATCHEL, "RotationShort", "RotationOffset"),
     # Both declared CombatReport handles: all 84,867 payloads consume exactly
     # as packed NetGUIDs and resolve to icon paths; no other group is admitted.
     ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
@@ -692,6 +701,13 @@ def apply(entries: dict) -> tuple[dict, list[str]]:
             if pinned.setdefault(key, ftype) != ftype:
                 problems.append(f"{key}: pinned as {pinned[key]} and as {ftype}")
             fixed[key] = ftype
+    # A Raw declaration wins over checksum lookup. All 752,814 weapon and
+    # melee scales had checksum 1992268157 and consumed exactly as packed
+    # vectors at scale 100. Keep unknown checksums untyped on those groups.
+    for group, _ in targets(fixed, "/Game/Equippables/*", "215"):
+        key = (group, "RelativeScale3D")
+        if fixed.get(key) == "FieldType::Raw":
+            del fixed[key]
     return fixed, problems
 
 
@@ -726,7 +742,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if content != on_disk:
         atomic_write_text(TABLE_RS, content)
-    changed = sum(entries.get(key) != ftype for key, ftype in fixed.items())
+    changed = sum(entries.get(key) != fixed.get(key) for key in entries.keys() | fixed.keys())
     kinds = Counter(ftype if ftype in ("FieldType::Raw", "FieldType::Skip") else "typed"
                     for ftype in fixed.values())
     console(f"{'verified' if check else 'applied'}: all {expectation_count(content)} pins hold "

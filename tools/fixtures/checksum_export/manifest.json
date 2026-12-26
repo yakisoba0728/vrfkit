@@ -9,6 +9,36 @@
           "compatible_checksum": 24357661
         }
       ]
+    },
+    {
+      "path": "/Game/Characters/Gumshoe/S0/Ability_Q/Ability_Gumshoe_Q_CageTrap.Ability_Gumshoe_Q_CageTrap_C",
+      "fields": [
+        {
+          "handle": 6,
+          "name": "RelativeScale3D",
+          "compatible_checksum": 1992268157
+        },
+        {
+          "handle": 58,
+          "name": "CreatedByCharacter",
+          "compatible_checksum": 2035145197
+        }
+      ]
+    },
+    {
+      "path": "/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C",
+      "fields": [
+        {
+          "handle": 5,
+          "name": "LocationOffset",
+          "compatible_checksum": 111823753
+        },
+        {
+          "handle": 7,
+          "name": "RotationOffset",
+          "compatible_checksum": 1473289183
+        }
+      ]
     }
   ]
 }

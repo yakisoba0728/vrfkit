@@ -54,7 +54,7 @@ class PinTests(unittest.TestCase):
     def test_additions_stay_the_narrow_exception(self):
         """Pinned exactly, so adding or removing an ADDITION updates this
         number in the same commit; check_docs measures the count too."""
-        self.assertEqual(len(atc.ADDITIONS), 270, atc.ADDITIONS)
+        self.assertEqual(len(atc.ADDITIONS), 272, atc.ADDITIONS)
 
 
 class MainTests(TempDirTestCase):
@@ -79,6 +79,17 @@ class MainTests(TempDirTestCase):
             self.assertEqual(code, 0, err)
             self.assertIn(f"all {len(atc.EXPECTED) + 2} pins hold", out)
             self.assert_unchanged(whole_table())
+
+    def test_weapon_raw_scale_masks_the_checksum_and_must_be_removed(self):
+        scale = ("RelativeScale3D", "FieldType::Raw")
+        other = [("/Game/Equippables/Unmeasured", *scale), ("/Other", *scale)]
+        source = whole_table(extra=[(WEAPON[0], *scale), *other])
+        self.assertEqual(self.run_main(source, "--check")[0], 1)
+        self.assert_unchanged(source)
+        code, out, err = self.run_main(source)
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 entries changed", out)
+        self.assert_unchanged(whole_table(extra=other))
 
     def test_a_mistyped_entry_fails_check_and_apply_fixes_it(self):
         """Near misses included: a substring test passes UInt32 for Int32 and

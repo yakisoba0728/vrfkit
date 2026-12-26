@@ -279,7 +279,7 @@ class LearnTests(TempDirTestCase):
             ("/g", "Other"): "FieldType::Int32",
         }, {7})
         self.assertEqual((resolved, conflicts), ({8: "FieldType::Int32"}, {}))
-        self.assertIn(2035145197, gen.load_scoped_checksums())
+        self.assertIn(988169428, gen.load_scoped_checksums())
 
 
 class CliGuardTests(TempDirTestCase):
@@ -317,10 +317,9 @@ class CliGuardTests(TempDirTestCase):
         table = gen.load_overlay_table()
         resolved, conflicts = gen.learn([export / "manifest.json"], table)
         overlap = gen.load_committed().keys() & resolved.keys()
-        self.assertGreater(
-            len(overlap), 0,
-            "fixture and committed table share no checksums -- the CI gate "
-            "is comparing nothing")
+        self.assertEqual(overlap, {24357661, 1992268157, 2035145197, 111823753, 1473289183})
+        self.assertFalse(overlap & gen.load_scoped_checksums())
+        self.assertFalse(conflicts)
 
 
     def test_a_check_requires_real_overlap_and_honors_its_floor(self):

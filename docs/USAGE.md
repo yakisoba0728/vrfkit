@@ -827,28 +827,30 @@ metadata` ([`CONTRIBUTING.md`](../CONTRIBUTING.md#before-you-open-a-pr)).
 ### Generators
 
 **Never hand-edit the output.** The overlay table `crates/vrf-decode/src/table.rs`
-(1,235 + 96 handles) and `equippable_table.py` are not generated: they are
+(1,219 + 96 handles) and `equippable_table.py` are not generated: they are
 maintained in the repository.
 
 | Script | Produces |
 |---|---|
 | `apply_type_corrections.py` | Pins measured types in `table.rs` (sets, inserts, sorts, resyncs the length) |
-| `extract_checksum_types.py` | `crates/vrf-decode/src/checksum_table.rs`: `compatible_checksum` -> `FieldType`, learned from the fields the overlay table already declares, from an export directory (checksums come from the replay). A write **merges** fresh mappings and stores disputed checksums in the same generated file so narrower runs cannot relearn them. Repeat `--export` to widen the basis. `--check` compares all shared entries and requires at least one. CI sets `--min-overlap 373` on the three public fixtures. A committed type changes only on purpose: when a correction retypes a checksum's donors, the merge refuses the disagreement until `--retype CHECKSUM` names it (write mode, real disagreements only) |
+| `extract_checksum_types.py` | `crates/vrf-decode/src/checksum_table.rs`: `compatible_checksum` -> `FieldType`, learned from the fields the overlay table already declares, from an export directory (checksums come from the replay). A write **merges** fresh mappings and stores disputed checksums in the same generated file so narrower runs cannot relearn them. Repeat `--export` to widen the basis. `--check` compares all shared entries and requires at least one. CI sets `--min-overlap 375` on the three public fixtures. A committed type changes only on purpose: when a correction retypes a checksum's donors, the merge refuses the disagreement until `--retype CHECKSUM` names it (write mode, real disagreements only) |
 | `generate_scoped_types.py` | `crates/vrf-decode/src/scoped_types.rs` from the reviewed `tools/fixtures/scoped_type_evidence.json`; it owns that fixture's layout (write mode rewrites the fixture into it, `--check` fails on any other layout) |
 
 Each `apply_type_corrections.py` pin sets its entry's type, inserting an absent
-exact key; a glob pin must match at least one entry. `--check` fails when
+exact key. A glob pin must match at least one entry. Applying the pins also
+removes stale `Raw` masks on the 18 weapon and melee scales so their declared
+checksum controls decoding. `--check` fails when
 applying would change `table.rs` at all (a type, a missing entry, the order or
 the declared length) and prints the difference. CI runs the `--check` line.
 
 ```bash
-python tools/apply_type_corrections.py           # apply (347 corrections)
+python tools/apply_type_corrections.py           # apply (349 corrections)
 python tools/apply_type_corrections.py --check   # fail unless applying changes nothing
 ```
 
-Those 347 corrections are the live expectation set the script re-verifies.
+Those 349 corrections are the live expectation set the script re-verifies.
 `ADDITIONS` pins types nothing else declares:
-currently 270 of them, each on complete wire evidence (one width on every row
+currently 272 of them, each on complete wire evidence (one width on every row
 and a value distribution a wrong type cannot produce) or a checksum or
 sibling that fixes the type, recorded at its entry under the bar stated above
 the list. `check_docs.py` checks both figures.

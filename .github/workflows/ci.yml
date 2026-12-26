@@ -136,7 +136,7 @@ jobs:
             ForEach-Object { Join-Path $_.FullName 'export' })
           if ($exports.Count -ne 3) { throw 'Expected three public exports' }
           $basis = @($exports | ForEach-Object { '--export'; $_ })
-          python -W error tools/extract_checksum_types.py --check --min-overlap 373 @basis
+          python -W error tools/extract_checksum_types.py --check --min-overlap 375 @basis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -W error tools/check_checksum_types.py @basis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -243,7 +243,7 @@ jobs:
             basis+=(--export "$export_dir")
           done
           [[ ${#basis[@]} == 6 ]]
-          python -W error tools/extract_checksum_types.py --check --min-overlap 373 "${basis[@]}"
+          python -W error tools/extract_checksum_types.py --check --min-overlap 375 "${basis[@]}"
           python -W error tools/check_checksum_types.py "${basis[@]}"
       - name: independently compare every specified typed and raw identity
         shell: bash

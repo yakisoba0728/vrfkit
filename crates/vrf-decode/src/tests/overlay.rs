@@ -251,10 +251,10 @@ fn no_scoped_identity_is_shadowed_by_the_table() {
 }
 
 /// Payloads an independent parser's tests recorded from replay 42e03082 (not
-/// in the local corpus), decoded through the scoped identities: exact widths,
+/// in the local corpus), decoded through the overlay: exact widths,
 /// exact values.
 #[test]
-fn recorded_raze_payloads_decode_through_their_scoped_identities() {
+fn recorded_raze_payloads_decode_through_the_overlay() {
     let mut stats = OverlayStats::default();
     let seed = apply_scoped(
         &mut stats,
@@ -414,12 +414,34 @@ fn table_is_sorted() {
     );
 }
 
+#[test]
+fn weapon_scale_requires_the_measured_checksum() {
+    let weapons: BTreeSet<_> = OVERLAY_TABLE
+        .iter()
+        .filter(|e| e.group_path.starts_with("/Game/Equippables/") && e.field_name == "215")
+        .map(|e| e.group_path)
+        .collect();
+    assert_eq!(weapons.len(), 18);
+    for group in weapons {
+        for (checksum, want) in [
+            (
+                Some(1_992_268_157),
+                Some(FieldType::VectorNetQuantize { scale: 100 }),
+            ),
+            (Some(1_992_268_158), None),
+            (None, None),
+        ] {
+            assert_eq!(resolve(group, "RelativeScale3D", checksum), want, "{group}");
+        }
+    }
+}
+
 /// Pins no other guard holds. The rows are what `apply_type_corrections.py
 /// --check` does not verify: descriptor-declared types, the bare `EffectID`
 /// donor (its EXPECTED substring also matches the RPC groups), and receivers
 /// typed only by checksum, where a same-name entry (`None` here) would shadow
-/// the checksum. The checksums are learned types CI's one-group checksum guard
-/// cannot see; `None` where the donors disagree, so the checksum stays dropped.
+/// the checksum. The checksums include learned types outside CI's public
+/// fixtures and a disagreement that must stay dropped.
 #[test]
 fn pins_no_other_guard_holds() {
     use FieldType::{Bool, Double, EnumByte, FName, Int32, Int64, ObjectNetGuid, VectorDouble};
@@ -517,9 +539,14 @@ Ability_Gumshoe_E_TripWire.Ability_Gumshoe_E_TripWire_C";
         (3151779304, Some(EnumByte)),
         (3198546915, Some(Int32)),
         (1076231069, Some(Int32)),
-        // Cypher's trap fields other than `Deployed`.
-        (2035145197, None),
-        (1992268157, None),
+        // Shared attachment members and creator, including the satchel offsets.
+        (2035145197, Some(ObjectNetGuid)),
+        (
+            1992268157,
+            Some(FieldType::VectorNetQuantize { scale: 100 }),
+        ),
+        (111823753, Some(FieldType::VectorNetQuantize { scale: 100 })),
+        (1473289183, Some(FieldType::RotationShort)),
         (2749104612, None), // ReplicatedMovement: short and byte donors
     ] {
         assert_checksum(checksum, want);

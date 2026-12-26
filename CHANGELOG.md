@@ -30,9 +30,11 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 - Type the seven remaining `ReplicatedMovement` classes. Three stationary actors
   use a form that refuses any present rotation angle, because no replay shows its
   width (#107).
-- Regenerate `checksum_table.rs` from all 1,073 manifests, excluding checksums
-  carried by scoped identities: 716 mappings, 154 of them from #104 and 96 from
-  #105. The scoped evidence file holds 258 identities.
+- Check `checksum_table.rs` against all 1,073 manifests. Its 720 mappings
+  include 154 from #104, 96 from #105 and four measured promotions
+  (`RelativeScale3D`, `CreatedByCharacter`, `LocationOffset`, `RotationOffset`).
+  The 18 weapon and melee groups now decode scale by checksum. The scoped
+  evidence file holds 237 identities.
 - Remap six component instances to their declaring class:
   `FizzleTimerStateMachine` (#102), `DashStateMachine`, `SlowRoundStateMachine`,
   `ReclaimStateMachine`, `EquippableStateMachine_FireLaser` and
