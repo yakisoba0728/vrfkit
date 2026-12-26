@@ -128,9 +128,20 @@ class TradeTests(unittest.TestCase):
         first, end = kill(3, 2000, 1, 4), kill(9, 4000, 5, 1)
         for state in (1, 4, 5):
             for kind in (RESET, RAISE, TEMP):
-                self.assertEqual(rounds.trades([first, end], [call(kind, state)], Counter()), [])
+                for time in (2000, 2500, 4000):
+                    with self.subTest(state=state, kind=kind, time=time):
+                        counts = Counter()
+                        self.assertEqual(rounds.trades([first, end], [call(kind, state, time)], counts), [])
+                        self.assertEqual(counts["reply_life_break"], 1)
         self.assertEqual(rounds.trades([first, dict(end, victim_character=20)], [], Counter()), [])
         self.assertEqual(rounds.trades([first, kill(4, 2500, 1, 1, enemy=False), end], [], Counter()), [])
+
+    def test_a_sender_who_dies_on_the_same_tick_leaves_no_pending_trade(self):
+        same = [kill(3, 2000, 1, 4), kill(4, 2000, 5, 1)]
+        for batch in (same, same[::-1]):
+            counts = Counter()
+            self.assertEqual(rounds.trades([*batch, kill(7, 2400, 6, 1)], [], counts), [])
+            self.assertEqual(counts["same_tick_replies"], 1)
 
     def test_return_kill_requires_a_different_teammate_and_two_enemy_credits(self):
         a, b = kill(1, 2000, 1, 4), kill(2, 3000, 5, 1)
@@ -146,6 +157,14 @@ class TradeTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    def test_a_last_player_on_the_terminal_tick_has_no_interval(self):
+        deaths = [kill(1, 2000, 4, 1), kill(2, 11000, 4, 2)]
+        self.assertEqual(rounds.last_players(ITEM, lineup(), deaths, []), ([], None))
+
+    def test_tied_loss_and_revival_do_not_create_an_instantaneous_second_life(self):
+        deaths = [kill(1, 2000, 4, 1), kill(2, 2500, 4, 1)]
+        self.assertEqual(rounds.last_players(ITEM, lineup(), deaths, revived(1)), (None, "simultaneous_life"))
+
     def test_simultaneous_deaths_open_a_single_window_per_team(self):
         deaths = [kill(1, 2000, 4, 1), kill(2, 2000, 4, 2),
                   kill(3, 2000, 3, 4), kill(4, 2000, 3, 5), kill(5, 2500, 6, 3)]

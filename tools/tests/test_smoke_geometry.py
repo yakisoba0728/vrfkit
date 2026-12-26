@@ -58,6 +58,10 @@ class SmokeGeometry(unittest.TestCase):
         self.assertEqual(diff["step_difference"], 74)
         self.assertAlmostEqual(diff["difference_cm"], 1618.749972432852)
         self.assertAlmostEqual(diff["residual_cm"], 0.)
+        for offset in (-2.5, 2.5):
+            off_grid = geo.charge(geo.grid(2418.749972432852 + offset), write)
+            self.assertEqual(off_grid["step_difference"], 74)
+            self.assertAlmostEqual(off_grid["residual_cm"], offset)
         self.assertIsNone(geo.charge(g, None))
         self.assertIsNone(geo.charge(g, write | {"status": "bad"}))
 

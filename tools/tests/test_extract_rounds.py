@@ -257,6 +257,12 @@ class ExtractRoundsTests(ExportTestCase):
         self.assertEqual([(r["round_number"], r["explode_ms"], r["buy_end_ms"]) for r in rows],
                          [(0, 1970, 1100), (1, None, 1950)])
 
+    def test_two_reset_calls_at_the_same_millisecond_cannot_share_events(self):
+        fields = [*phase_rows(1000), *phase_rows(1000)]
+        rows, _, problems = rounds.build(self.write(fields, [("roundStarted", 1010, 1)]))
+        self.assertEqual(rows, [])
+        self.assertIn("round openings are not strictly increasing", " ".join(problems))
+
     def test_reset_clocks_that_regress_refuse_the_run_instead_of_misjoining(self):
         _, _, problems = rounds.build(self.write([*phase_rows(1000), *phase_rows(400)], []))
         self.assertEqual(len(problems), 1)
@@ -566,6 +572,17 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual((first["defuse_reached_half"], second["defuse_reached_half"]), (True, False))
         self.assertEqual((first["defuser_guid"], second["defuser_guid"]), (578, None))
         self.assertEqual(counts["BombPlantStartRPC invocations"], 2)
+
+    def test_half_section_and_defuser_clock_endpoints_are_inclusive(self):
+        for time, expected in ((1299, None), (1300, 770), (1800, 770), (1801, None)):
+            with self.subTest(time=time):
+                self.write([*self.plant(1300, self.SITE_A, (1., 2., 3.)),
+                            (1600, 33, 88, "CurrentDefuseSection", 1, None),
+                            (time, 34, 88, "CurrentDefuser", 770, None)], self.EVENTS[:3])
+                rows, _, problems = rounds.build(self.export)
+                self.assertEqual(problems, [])
+                self.assertIs(rows[0]["defuse_reached_half"], True)
+                self.assertEqual(rows[0]["defuser_guid"], expected)
 
     def test_defuse_rpc_pairs_add_taps_only_where_state_missed_the_boundary(self):
         fields = [*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),

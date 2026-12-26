@@ -824,6 +824,15 @@ class DefuseRpcTests(SpikeFixture):
                     "defuse attempt ends without a stop RPC", "defuse stop RPCs without an attempt end"):
             self.assertEqual(c[key], 0, key)
 
+    def test_a_cancel_cannot_consume_a_completion_rpc_at_the_same_time(self):
+        document = self.build(defuse_state(6000, 50, 1, defuser=A["pawn"]),
+                              defuse_state(7000, 54, 0), self.rpcs())
+        self.assertEqual(document["defuse_attempts"][0]["outcome"], "cancelled")
+        c = document["counts"]
+        self.assertEqual((c["defuse completions also sent as an RPC"],
+                          c["defuse completions without an RPC"],
+                          c["defused RPCs without a completion"]), (0, 0, 1))
+
     def test_a_missing_or_extra_rpc_is_counted_on_the_side_that_lacks_it(self):
         document = self.build(self.completed())
         c = document["counts"]
