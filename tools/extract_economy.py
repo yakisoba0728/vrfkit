@@ -73,10 +73,10 @@ from atomic_io import load_manifest, path_exists, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, check_typed_column,
                        checkpoint_groups, indexed_member, iter_selected, optional_scalar, parse_array,
-                       read_parquet, selected_guid_names, text, text_mask, unique_names)
+                       read_parquet, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -184,11 +184,12 @@ def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:
     return writes
 
 
+_FIELDS = pa.array([ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS, *PURCHASE_FIELDS])
+
+
 def _mask(batch):
-    names = text(batch, "field_name")
-    exact = pc.is_in(names, value_set=pa.array([ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS,
-                                                *PURCHASE_FIELDS]))
-    return pc.or_(exact, pc.starts_with(names, ROUND_INFOS + "["))
+    return text_mask(batch, "field_name", lambda names: pc.or_(
+        pc.is_in(names, _FIELDS), pc.starts_with(names, ROUND_INFOS + "[")))
 
 
 def _position(time_ms, packet_id):
@@ -218,12 +219,12 @@ class _Reads(NamedTuple):
     purchase: dict  # equippable actor -> {field: value, "time_ms", "component"}
 
 
-def _read(export: Path, counts: Counter) -> _Reads:
+def _read(export: Path, counts: Counter, pending) -> _Reads:
     reads = _Reads(defaultdict(dict), defaultdict(dict), {},
                    defaultdict(lambda: {"child": {}, "raw": []}), defaultdict(list),
                    defaultdict(list), {})
     for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
-                                      require_columns=True):
+                                      require_columns=True, collect=(pending,)):
         name, actor, group = row["field_name"], row["actor_net_guid"], row["group_path"]
         for key in ("actor_net_guid", "time_ms", "packet_id", "object_net_guid"):
             if (row[key] is not None or key == "actor_net_guid") and not is_u32(row[key]):
@@ -554,11 +555,13 @@ def build(export: Path) -> dict:
     rounds = read_round_starts(export)
     counts["roundStarted events without a round number"] = rounds[1].count(None)
 
-    reads = _read(export, counts)
+    pending = pending_bodies()
+    reads = _read(export, counts, pending)
     state, positions = _round_state(reads.windows, members, counts)
     players = _info_players(reads, positions, subjects, counts)
     snapshots = _snapshots(state, players, subjects, reads, rounds, _switch_times(export), counts)
-    purchases = _purchases(export, manifest, subjects, reads, rounds, counts)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    purchases = _purchases(export, bodies, subjects, reads, rounds, counts)
     summary = {"round_snapshots": len(snapshots), "purchases": len(purchases),
                "players": len({r["subject"] for r in snapshots if r["subject"]}),
                "purchases_by_transaction_source": dict(sorted(Counter(
@@ -578,11 +581,10 @@ def window_of_round(starts, numbers, number):
     return matches[0] if len(matches) == 1 else None
 
 
-def _purchases(export, manifest, subjects, reads: _Reads, rounds: tuple, counts) -> list:
+def _purchases(export, bodies, subjects, reads: _Reads, rounds: tuple, counts) -> list:
     purchase, first_owner = reads.purchase, reads.first_owner
     starts, round_numbers = rounds
     counts["purchase actors"] = len(purchase)
-    bodies = load_player_bodies(export, manifest).subjects
     classes, conflicts = unique_names(selected_guid_names(export, purchase, actors=True))
     if conflicts:
         raise InputError("conflicting purchase actor classes")

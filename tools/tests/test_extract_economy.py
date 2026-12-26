@@ -658,6 +658,9 @@ class PurchaseTests(EconomyFixture):
     def purchases(self, rows, **kw):
         return economy.build(self.write([*self.base_rows(), *rows], **kw))
 
+    def test_purchase_owner_history_and_round_scan_share_the_same_input(self):
+        self.assert_shared_bodies(economy.build, self.write([*self.base_rows(), *self.purchase(1100, 500)]))
+
     def test_purchase_fields_can_cross_packets_but_not_components_or_conflicting_writes(self):
         rows = self.purchase(1100, 500, owner=B, source=2)
         for i, r in enumerate(rows):
