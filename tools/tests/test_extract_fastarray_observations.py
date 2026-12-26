@@ -154,6 +154,44 @@ class FastArrayTests(TempDirTestCase):
             self.assertEqual(record["physical_row_ordinal"], 27)
             self.assertIsNone(record["structure"])
 
+    def test_boolean_or_floating_point_handle_never_selects_handle_one(self):
+        for handle in (True, 1.0):
+            row = field_row(CNC_H1, *payload(), handle=handle)
+            result = fast.observation(row, 2, "fields", "++Ares-Core+release-13.02")
+            self.assertEqual((result["status"], result["structure"]), ("route_identity", None))
+
+    def test_invalid_coordinates_do_not_publish_an_exact_observation(self):
+        for key, value in (("checkpoint_index", False), ("checkpoint_id", ""), ("channel_index", 3.0),
+                           ("actor_net_guid", True), ("object_net_guid", 5.0), ("packet_id", None),
+                           ("time_ms", 2**32), ("compatible_checksum", False)):
+            root = self.tmp()
+            row = field_row(CHAINED, *payload())
+            source = write_export(root, "++Ares-Core+release-13.05", checkpoint=[row])
+            replace_column_value(source / "checkpoint_fields.parquet", key, value)
+            with self.subTest(key=key):
+                self.assertEqual(run(source, root / "out")[0], 1)
+
+    def test_malformed_labels_on_an_empty_export_cannot_pass_as_no_routes(self):
+        for key in ("field_name", "group_path"):
+            root = self.tmp()
+            source = write_export(root, "++Ares-Core+release-13.05")
+            path = source / "fields.parquet"
+            fields = FIELD_SCHEMA.set(FIELD_SCHEMA.get_field_index(key), pa.field(key, pa.binary()))
+            pq.write_table(pa.Table.from_pylist([], schema=fields), path)
+            with self.subTest(key=key):
+                self.assertEqual(run(source, root / "out"), (1, ""))
+                self.assertFalse((root / "out").exists())
+
+    def test_conflicting_labels_at_one_index_prevent_publication(self):
+        row = field_row(CHAINED, *payload())
+        root = self.tmp()
+        source = write_export(root, "++Ares-Core+release-13.05")
+        snapshots = [dict(row, checkpoint_index=0, checkpoint_id=label) for label in ("a", "b")]
+        pq.write_table(pa.Table.from_pylist(snapshots, schema=CHECKPOINT_SCHEMA),
+                       source / "checkpoint_fields.parquet", row_group_size=1)
+        self.assertEqual(run(source, root / "out"), (1, ""))
+        self.assertFalse((root / "out").exists())
+
     def test_routes_are_the_exported_identities(self):
         self.assertEqual(fast.ROUTES, {"cnc_h1": CNC_H1, "chained_cnc_h1": CHAINED})
         self.assertEqual(fast.ROUTE_HANDLE, 1)

@@ -204,7 +204,7 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
         write(name, read_parquet(src / f"{name}.parquet").to_pylist() + list(rows))
 
     def prefix(handle, bits, width):
-        return field_row(time_ms=100, packet_id=10, actor_net_guid=patch, object_net_guid=COMPONENT,
+        return field_row(time_ms=100, packet_id=10, channel_index=4, actor_net_guid=patch, object_net_guid=COMPONENT,
                          group_path="PatchVolume", handle=handle, bit_count=width, raw_bits=bits)
 
     def volume(status, keys):

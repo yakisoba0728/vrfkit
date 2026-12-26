@@ -11,6 +11,7 @@ its route and its stream (`population`: fields or checkpoint_fields).
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
@@ -19,7 +20,8 @@ import pyarrow.parquet as pq
 
 from atomic_io import run_report_cli, sha256_file as sha, staged_output, strict_json_loads, write_line
 from domain_report import source_files
-from wire_bits import Bits as _Bits, WireError, fastarray_header, raw_hex, rows_at, text, text_mask
+from wire_bits import (Bits as _Bits, InputError, WireError, fastarray_header, raw_hex, remember_checkpoint,
+                       require_projection, require_text_columns, rows_at, same_coordinates, text, text_mask)
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -133,11 +135,18 @@ def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
     `unselected` is a one-element list, the rows `unselected_route_name_rows`
     counts are added to it by the same pass."""
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
-    ordinal = 0
+    ordinal, labels = 0, {}
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, columns)
+        require_text_columns(source.schema_arrow, "group_path", "field_name")
         for batch in source.iter_batches(batch_size=32768, columns=columns, use_threads=False):
             positions = _route_positions(batch, unselected)
-            yield from rows_at(batch, positions, ordinal)
+            for index, row in rows_at(batch, positions, ordinal):
+                if checkpoint and not remember_checkpoint(labels, row):
+                    raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
+                if not same_coordinates(row, row):
+                    raise InputError(f"invalid FastArray coordinates at row {index}")
+                yield index, row
             ordinal += batch.num_rows
 
 
@@ -166,7 +175,7 @@ def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
                             else "unvalidated_main_route")
         if build not in accepted:
             raise WireError("unvalidated_build")
-        if row["handle"] != ROUTE_HANDLE:
+        if type(row["handle"]) is not int or row["handle"] != ROUTE_HANDLE:
             raise WireError("route_identity")
         result["structure"] = decode(row["raw_bits"], row["bit_count"])
         result["status"] = "structural_exact"
@@ -208,14 +217,15 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
             for stream in STREAMS:
                 path = export_dir / f"{stream}.parquet"
                 unselected = [0]
-                for ordinal, row in selected_rows(path, stream == "checkpoint_fields", unselected):
-                    record = observation(row, ordinal, stream, build)
-                    counts[stream + "_rows"] += 1
-                    tally(counts, "", record)
-                    tally(counts, f"{record['route']}.{stream}.", record)
-                    if record["structure"] is None:
-                        reasons[record["status"]] += 1
-                    write_line(handle, record)
+                with closing(selected_rows(path, stream == "checkpoint_fields", unselected)) as rows:
+                    for ordinal, row in rows:
+                        record = observation(row, ordinal, stream, build)
+                        counts[stream + "_rows"] += 1
+                        tally(counts, "", record)
+                        tally(counts, f"{record['route']}.{stream}.", record)
+                        if record["structure"] is None:
+                            reasons[record["status"]] += 1
+                        write_line(handle, record)
                 counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
         return {"schema_version": SCHEMA_VERSION, "replay_build": build,
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}

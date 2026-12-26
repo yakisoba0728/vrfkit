@@ -39,7 +39,8 @@ from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_
 from domain_report import source_files
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
-                       iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
+                       iter_selected, load_net_guids, raw_hex, read_parquet, require_text_columns,
+                       require_u32_keys, same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -370,9 +371,11 @@ def owner_classes(export_dir: Path) -> dict:
     """actor GUID -> set of class paths on its `open` events."""
     owners = {}
     table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
-    for row in column_records(table):
-        if row["event"] == "open" and row["class_path"]:
-            owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"])
+    require_text_columns(table.schema, "event", "class_path")
+    for i, row in enumerate(column_records(table)):
+        if row["event"] == "open":
+            require_u32_keys(i, row, "actors", "actor_net_guid")
+            owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"] or None)
     return owners
 
 
@@ -391,7 +394,8 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
         if build not in accepted:
             raise WireError("unvalidated_build")
         # REP_LAYOUT_TAIL rows carry handle 0 and UNRESOLVED_CNC rows u32::MAX.
-        if row["handle"] != (0 if row["field_name"] == REP_LAYOUT_TAIL else 0xFFFFFFFF):
+        expected = 0 if row["field_name"] == REP_LAYOUT_TAIL else 0xFFFFFFFF
+        if row["handle"] != expected or not same_coordinates(row, row):
             raise WireError("route_identity")
         entries, items, counts = decode_window(row["raw_bits"], row["bit_count"], schema)
         record["status"] = "decoded_exact"
