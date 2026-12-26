@@ -410,6 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `EffectStop` | One main-stream continuous-effect stop with its ID, source, local and transient flags, optional numeric stop code and optional movement clock. |
 | `MeleeImpact` | One main-stream hit result with trace, impact, references, bone name and optional backstab flag. |
 | `ActiveEffects` | One complete `ServerActiveEffects` array with source, class, flags, transform members, clock and tagged float, vector and object lists. |
+| `AbilityTunings` | One complete `ReplicatedAbilityTunings` array with the live tag name, numeric type code, four explicit value fields and the class package when present. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -474,6 +475,22 @@ For an isolated parent, use `vrf_decode::continuous_effects::Layout::for_branch`
 and `decode_active` with the original `SnapshotScope`. This decoder checks the
 array bytes and layout. Its caller must check the declarations and references.
 A snapshot alone establishes neither a play nor a stop.
+
+For `AbilityTunings`, each `AbilityTuning` has a `tag_name` resolved in the
+current pass, the six original `values` and the outer `class_package` of
+a nonzero class reference. Keep the boolean, signed integer, float and
+class NetGUID together. A true boolean can coexist with a nonzero class.
+The three-bit `type_code` stays numeric. A transmitted zero NetGUID has
+`class_package == None`. A missing class registration for a nonzero reference
+rejects the entire observation.
+
+The reader checks the owning `AbilityTuning` component, all seven declarations,
+unique `AbilityTuning.` tags, class packages, and exact member windows. The
+measured arrays contain 1 through 7, 9, 10, 14 or 19 elements. They occurred
+on 12.09, 12.11, 13.01, 13.02, 13.04 through 13.06, 13.08 through 13.11 and
+china-13.11. Each element counts as six leaves. The source covers just the
+parent. `vrf_decode::replicated::ability_tunings` checks its bytes alone.
+The caller supplies declaration and registry checks when using it directly.
 
 For `MeleeImpact`, the source row identifies the weapon and its melee
 attack component. The hit result has separate NetGUIDs for the physical

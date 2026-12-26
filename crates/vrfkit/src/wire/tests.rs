@@ -437,3 +437,218 @@ fn complete_call_capture_requires_the_matching_route() {
         }
     }
 }
+
+mod tunings {
+    use super::*;
+    use vrf_net::types::NetworkGuid;
+
+    const PATH: &str = "/Script/ShooterGame.AbilityTuningComponent";
+    const MEMBERS: &[(&str, u32)] = &[
+        ("ReplicatedAbilityTunings", 1374206702),
+        ("AbilityTuningTag", 469025759),
+        ("Type", 1038463158),
+        ("BoolValue", 2934329932),
+        ("IntValue", 1796445795),
+        ("FloatValue", 2892091147),
+        ("ClassValue", 542250176),
+    ];
+    const FIRST: &str = "AbilityTuning.Sample.1.Class";
+    const SECOND: &str = "AbilityTuning.Sample.1.Cooldown";
+
+    fn setup() -> (NetGuidCache, FieldRecord) {
+        let mut cache = NetGuidCache::new();
+        declare(&mut cache, 1, PATH, 2, MEMBERS);
+        declare(
+            &mut cache,
+            2,
+            "NetworkGameplayTagNodeIndex",
+            9,
+            &[(FIRST, 0), (SECOND, 0)],
+        );
+        for (guid, name, outer) in [
+            (6, "AbilityTuning", 4),
+            (129, "Synthetic_C", 131),
+            (131, "/Game/Test/Synthetic", 0),
+        ] {
+            cache
+                .set_net_guid_path(guid, name, Some(NetworkGuid(outer)))
+                .unwrap();
+        }
+        let mut w = BitWriter::new();
+        w.int_packed(2);
+        for (i, code, float, guid) in [(1, 3, 0., 129), (2, 2, 2.5, 0)] {
+            w.int_packed(i)
+                .int_packed(4)
+                .int_packed(8)
+                .int_packed(i + 8)
+                .int_packed(5)
+                .int_packed(3)
+                .bits(code, 3)
+                .int_packed(6)
+                .int_packed(1)
+                .bit(i == 1)
+                .int_packed(7)
+                .int_packed(32)
+                .i32(0)
+                .int_packed(8)
+                .int_packed(32)
+                .f32(float)
+                .int_packed(9)
+                .int_packed(if guid == 0 { 8 } else { 16 })
+                .int_packed(guid)
+                .int_packed(0);
+        }
+        let (raw, bits) = w.int_packed(0).finish();
+        let mut row = field(PATH, 2, MEMBERS[0].0, MEMBERS[0].1, &raw);
+        row.bit_count = bits;
+        (cache, row)
+    }
+
+    #[test]
+    fn resolves_tag_and_class_in_the_current_scope() {
+        let (mut cache, row) = setup();
+        for b in ["12.08", "12.10", "13.00", "13.03", "china-13.10"] {
+            let mut capture = Capture::new(&format!("++Ares-Core+release-{b}"), Routes::ALL);
+            capture.block(&cache, std::slice::from_ref(&row));
+            assert_eq!(capture.rows[0].value, Err(Error::Unmeasured));
+            assert_eq!(capture.counts.get(Route::AbilityTunings).unmeasured, 1);
+        }
+        for b in ["12.09", "12.11", "13.01", "13.11", "china-13.11"] {
+            let mut capture = Capture::new(
+                &format!("++Ares-Core+release-{b}"),
+                Routes::only(&[Route::AbilityTunings]),
+            );
+            for checkpoint in [false, true] {
+                capture.clear_packet();
+                if checkpoint {
+                    capture.set_checkpoint();
+                }
+                capture.block(&cache, std::slice::from_ref(&row));
+                assert_eq!(capture.rows[0].fields, 0..1);
+                let Ok(Value::AbilityTunings(items)) = &capture.rows[0].value else {
+                    panic!()
+                };
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].tag_name, FIRST);
+                assert_eq!(items[0].values.class_net_guid, 129);
+                assert!(items[0].values.bool_value);
+                assert_eq!(
+                    items[0].class_package.as_deref(),
+                    Some("/Game/Test/Synthetic")
+                );
+                assert_eq!(items[1].tag_name, SECOND);
+                assert_eq!(items[1].values.float_value, 2.5);
+                assert!(items[1].class_package.is_none());
+            }
+            let n = capture.counts.get(Route::AbilityTunings);
+            assert_eq!(
+                (n.observed, n.decoded, n.consumed_bits, n.elements, n.leaves),
+                (2, 2, 2 * u64::from(row.bit_count), 4, 24)
+            );
+        }
+        let mut capture = Capture::new(BUILD, Routes::ALL);
+        capture.block(&cache, std::slice::from_ref(&row));
+        cache
+            .set_net_guid_path(131, "/Game/Test/Other", None)
+            .unwrap();
+        capture.block(&cache, &[row.clone(), row]);
+        assert!(capture.rows[0].value.is_ok());
+        assert_eq!(capture.rows[1].value, Err(Error::Declaration));
+    }
+
+    #[test]
+    fn rejects_wrong_live_declarations_and_distinct_indices_naming_one_tag() {
+        for (i, &(name, crc)) in MEMBERS.iter().enumerate() {
+            let (mut cache, row) = setup();
+            assert!(
+                cache
+                    .set_field_on_group(
+                        1,
+                        NetFieldExport {
+                            handle: 2 + i as u32,
+                            name: name.into(),
+                            compatible_checksum: crc ^ 1,
+                        }
+                    )
+                    .unwrap()
+            );
+            refused(&cache, row);
+        }
+        for (name, crc) in [
+            (FIRST, 0),
+            ("FXC.Sample", 0),
+            ("AbilityTuning..Sample", 0),
+            ("AbilityTuning.X!", 0),
+            (SECOND, 1),
+        ] {
+            let (mut cache, row) = setup();
+            assert!(
+                cache
+                    .set_field_on_group(
+                        2,
+                        NetFieldExport {
+                            handle: 10,
+                            name: name.into(),
+                            compatible_checksum: crc,
+                        }
+                    )
+                    .unwrap()
+            );
+            refused(&cache, row);
+        }
+    }
+
+    fn refused(cache: &NetGuidCache, row: FieldRecord) {
+        let mut capture = Capture::new(BUILD, Routes::ALL);
+        capture.block(cache, &[row]);
+        assert_eq!(capture.rows[0].value, Err(Error::Declaration));
+        let n = capture.counts.get(Route::AbilityTunings);
+        assert_eq!(
+            (
+                n.declaration_refusals,
+                n.decoded,
+                n.consumed_bits,
+                n.elements,
+                n.leaves
+            ),
+            (1, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_source_and_unregistered_or_conflicting_classes() {
+        for (guid, name, outer) in [
+            (6, "Other", 4),
+            (6, "AbilityTuning", 6),
+            (6, "AbilityTuning", 0),
+            (129, "Synthetic", 131),
+            (129, "Synthetic_C", 133),
+            (131, "/Other/Test/Synthetic", 0),
+            (131, "/Game/Test/Synthetic", 129),
+        ] {
+            let (mut cache, row) = setup();
+            cache
+                .set_net_guid_path(guid, name, Some(NetworkGuid(outer)))
+                .unwrap();
+            refused(&cache, row);
+        }
+        for i in 0..6 {
+            let (cache, mut row) = setup();
+            match i {
+                0 => row.actor_net_guid = 6,
+                1 => row.actor_net_guid = 0,
+                2 => row.object_net_guid = None,
+                3 => row.handle = 3,
+                4 => row.compatible_checksum = None,
+                _ => row.value = FieldValue::Bool(false),
+            }
+            refused(&cache, row);
+        }
+        let (cache, mut row) = setup();
+        row.bit_count -= 1;
+        let mut capture = Capture::new(BUILD, Routes::ALL);
+        capture.block(&cache, &[row]);
+        assert!(matches!(capture.rows[0].value, Err(Error::Array(_))));
+        assert_eq!(capture.counts.get(Route::AbilityTunings).wire_errors, 1);
+    }
+}

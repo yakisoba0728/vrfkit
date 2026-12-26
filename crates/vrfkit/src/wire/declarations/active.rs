@@ -2,13 +2,12 @@
 //! each transmitted slot before admitting the complete parent observation.
 
 use super::{
-    Error, FieldRecord, NetFieldExportGroup, NetGuidCache, Plan, Signature, SnapshotScope, Value,
-    declares, require, source_component,
+    Error, FieldRecord, NetFieldExportGroup, NetGuidCache, Plan, Signature, SnapshotScope, TAGS,
+    Value, declares, game_class, require, source_component, tag_name,
 };
 use crate::wire::{ActiveEffect, Tagged};
 
 const MANAGER: &str = "/Script/ShooterGame.EffectManagerComponent";
-const TAGS: &str = "NetworkGameplayTagNodeIndex";
 
 fn signature(slot: u32, source_first: bool) -> Option<Signature> {
     Some(match slot {
@@ -31,28 +30,6 @@ fn signature(slot: u32, source_first: bool) -> Option<Signature> {
     })
 }
 
-fn effect_class(cache: &NetGuidCache, guid: u32) -> bool {
-    let Some(class) = cache
-        .get_path_by_guid(guid)
-        .and_then(|name| name.strip_suffix("_C"))
-    else {
-        return false;
-    };
-    let Some(parent) = cache.get_outer_guid(guid) else {
-        return false;
-    };
-    !class.is_empty()
-        && parent.0 & 1 == 1
-        && cache.get_outer_guid(parent.0).is_none()
-        && cache.get_path_by_guid(parent.0).is_some_and(|path| {
-            path.starts_with("/Game/")
-                && path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|base| base.eq_ignore_ascii_case(class))
-        })
-}
-
 fn tags<T>(
     table: Option<&NetFieldExportGroup>,
     pairs: &[Tagged<T>],
@@ -60,14 +37,11 @@ fn tags<T>(
 ) -> Result<(), Error> {
     for (i, pair) in pairs.iter().enumerate() {
         let group = table.ok_or(Error::Declaration)?;
-        let tag = group.get_field(pair.tag_index).ok_or(Error::Declaration)?;
-        let name = tag.name.as_str();
+        let name = tag_name(group, pair.tag_index)?;
         require(
-            group.path == TAGS
-                && tag.compatible_checksum == 0
-                && (name == "FXC"
-                    || name.starts_with("FXC.")
-                    || (floats && name == "FiringState.AmmoRemaining"))
+            (name == "FXC"
+                || name.starts_with("FXC.")
+                || (floats && name == "FiringState.AmmoRemaining"))
                 && !pairs[..i]
                     .iter()
                     .any(|p| group.get_field(p.tag_index).is_some_and(|t| t.name == name)),
@@ -127,7 +101,7 @@ pub(super) fn snapshot(
     let items = plan.effects.decode_active(raw, row.bit_count, scope)?;
     let table = cache.get_group_by_path(TAGS);
     for item in &items {
-        require(effect_class(cache, item.effect_type_net_guid))?;
+        require(game_class(cache, item.effect_type_net_guid))?;
         for slot in item.handles() {
             let sig = signature(slot, plan.effects.source_first()).ok_or(Error::Declaration)?;
             require(declares(group, slot, &[sig]))?;

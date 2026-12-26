@@ -1,4 +1,5 @@
-//! Exact NetGUID windows and measured inventory, reward, voice and force-module arrays.
+//! Exact NetGUID windows and measured inventory, reward, voice, force-module
+//! and ability tuning arrays.
 //!
 //! The caller verifies the enclosing property or RPC, branch and live
 //! declarations before decoding. Handles here are zero-based. A refusal
@@ -395,4 +396,77 @@ pub fn force_cleanup(raw: &[u8], bits: u32) -> Result<Vec<ForceHandle>> {
             module_type,
         })
     })
+}
+
+/// Six explicit members of one ReplicatedAbilityTunings element. Keep
+/// every value independently. For example, an element with a class
+/// reference can also carry a true boolean.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AbilityTuningValues {
+    /// Index in the current stream's NetworkGameplayTagNodeIndex group.
+    pub tag_index: u32,
+    /// The transmitted three-bit code. No type names are inferred.
+    pub type_code: u8,
+    pub bool_value: bool,
+    pub int_value: i32,
+    pub float_value: f32,
+    /// A static class reference or explicit zero.
+    pub class_net_guid: u32,
+}
+
+impl AbilityTuningValues {
+    // The wire always contains all four value slots. Check the observed
+    // combinations, including positive zero bits in an unused float.
+    fn measured(self) -> bool {
+        match (
+            self.type_code,
+            self.bool_value,
+            self.int_value,
+            self.float_value.to_bits(),
+            self.class_net_guid,
+        ) {
+            (0, _, 0, 0, 0) | (1, false, 1.., 0, 0) | (3, false, 0, 0, 0) => true,
+            (2, false, 0, _, 0) => {
+                self.float_value.is_finite() && self.float_value.is_sign_positive()
+            }
+            (3, _, 0, 0, guid @ 128..=16383) => guid & 1 == 1,
+            _ => false,
+        }
+    }
+}
+
+/// Complete, ordered ReplicatedAbilityTunings. The caller checks the
+/// declaring component, the live tag names and any class registrations.
+pub fn ability_tunings(raw: &[u8], bits: u32) -> Result<Vec<AbilityTuningValues>> {
+    let items = dense(raw, bits, 1..=19, |r, seen: &[AbilityTuningValues]| {
+        let tag_index = wire::exact_packed(member(r, 3)?, Error::Window)?;
+        fixed(r, 4, 3)?;
+        let type_code = r.read_bits(3)? as u8;
+        fixed(r, 5, 1)?;
+        let bool_value = r.read_bit()?;
+        fixed(r, 6, 32)?;
+        let int_value = r.read_i32()?;
+        fixed(r, 7, 32)?;
+        let float_value = r.read_f32()?;
+        let class_net_guid = wire::exact_packed(member(r, 8)?, Error::Window)?;
+        let item = AbilityTuningValues {
+            tag_index,
+            type_code,
+            bool_value,
+            int_value,
+            float_value,
+            class_net_guid,
+        };
+        if !(1..=16383).contains(&tag_index)
+            || seen.iter().any(|prior| prior.tag_index == tag_index)
+            || !item.measured()
+        {
+            return Err(Error::Value);
+        }
+        Ok(item)
+    })?;
+    match items.len() {
+        1..=7 | 9 | 10 | 14 | 19 => Ok(items),
+        _ => Err(Error::Layout),
+    }
 }

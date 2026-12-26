@@ -27,8 +27,8 @@ pub use vrf_decode::continuous_effects::{
 pub use vrf_decode::input_event::{Error as InputError, InputCapture, InputEvent};
 pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::replicated::{
-    AssetId, Error as ArrayError, ForceHandle, MultiContents, PredictedForceModule, RewardWrite,
-    SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
+    AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
+    PredictedForceModule, RewardWrite, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
 };
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
 
@@ -55,11 +55,12 @@ pub enum Route {
     EffectStop,
     MeleeImpact,
     ActiveEffects,
+    AbilityTunings,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -78,6 +79,7 @@ impl Route {
         Self::EffectStop,
         Self::MeleeImpact,
         Self::ActiveEffects,
+        Self::AbilityTunings,
     ];
 }
 
@@ -121,6 +123,18 @@ impl std::fmt::Debug for Routes {
     }
 }
 
+/// A replicated tuning resolved in the same stream as its owning component.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AbilityTuning {
+    /// Exact spelling of the declared gameplay tag.
+    pub tag_name: String,
+    /// All six transmitted members, including the original tag index.
+    pub values: AbilityTuningValues,
+    /// The referenced class's outer package. Only a zero reference has no package.
+    pub class_package: Option<std::sync::Arc<str>>,
+}
+
 /// A value copied only when the entire observation is supported.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -152,6 +166,8 @@ pub enum Value {
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
+    /// A complete ReplicatedAbilityTunings array in wire order.
+    AbilityTunings(Vec<AbilityTuning>),
 }
 
 impl Value {
@@ -172,6 +188,7 @@ impl Value {
                 4 + usize::from(stop.stop_effect_type.is_some())
                     + usize::from(stop.stop_movement_time.is_some()),
             ),
+            Self::AbilityTunings(items) => (items.len(), 6),
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
                 return (items.len() as u64, leaves);

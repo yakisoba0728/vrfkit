@@ -491,3 +491,227 @@ fn one_invalid_reward_leaf_refuses_the_whole_window() {
         check(h, BitWriter::new().bits(1 << (width - 1), width));
     }
 }
+
+fn tuning(v: AbilityTuningValues) -> BitWriter {
+    let mut row = BitWriter::new();
+    field(&mut row, 3, BitWriter::new().int_packed(v.tag_index));
+    field(&mut row, 4, BitWriter::new().bits(v.type_code.into(), 3));
+    field(&mut row, 5, BitWriter::new().bit(v.bool_value));
+    field(&mut row, 6, BitWriter::new().i32(v.int_value));
+    field(&mut row, 7, BitWriter::new().f32(v.float_value));
+    field(&mut row, 8, BitWriter::new().int_packed(v.class_net_guid));
+    row
+}
+
+const CLASS: AbilityTuningValues = AbilityTuningValues {
+    tag_index: 130,
+    type_code: 3,
+    bool_value: true,
+    int_value: 0,
+    float_value: 0.,
+    class_net_guid: 129,
+};
+
+#[test]
+fn ability_tunings_preserve_all_six_members_including_explicit_zeroes() {
+    let items = [
+        CLASS,
+        AbilityTuningValues {
+            tag_index: 3,
+            type_code: 2,
+            bool_value: false,
+            float_value: 1.5,
+            class_net_guid: 0,
+            ..CLASS
+        },
+        AbilityTuningValues {
+            tag_index: 127,
+            type_code: 1,
+            bool_value: false,
+            int_value: 7,
+            class_net_guid: 0,
+            ..CLASS
+        },
+        AbilityTuningValues {
+            tag_index: 128,
+            type_code: 0,
+            bool_value: false,
+            class_net_guid: 0,
+            ..CLASS
+        },
+    ];
+    let w = array(
+        4,
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, tuning(*v))),
+    );
+    assert_eq!(exact(&w, ability_tunings), items);
+    let one = array(1, [(0, tuning(CLASS))]);
+    assert_eq!(one.len(), 228);
+    exact(&one, ability_tunings);
+    // Every member handle and width, then both terminators.
+    for pos in [16, 48, 67, 84, 132, 180, 212, 220] {
+        let mut corrupt = one.clone();
+        corrupt[pos + 1] = !corrupt[pos + 1];
+        let (raw, n) = corrupt.finish();
+        assert!(
+            ability_tunings(&raw, n).is_err(),
+            "handle or terminator at {pos}"
+        );
+        if pos < 212 {
+            let mut corrupt = one.clone();
+            corrupt[pos + 9] = !corrupt[pos + 9];
+            let (raw, n) = corrupt.finish();
+            assert!(ability_tunings(&raw, n).is_err(), "width at {pos}");
+        }
+    }
+}
+
+#[test]
+fn ability_tunings_refuse_ambiguous_tags_and_noncanonical_windows() {
+    let read = |w: BitWriter| {
+        let (raw, n) = w.finish();
+        ability_tunings(&raw, n)
+    };
+    let pair = |v| read(array(2, [(0, tuning(CLASS)), (1, tuning(v))]));
+    assert!(pair(CLASS).is_err());
+    let second = AbilityTuningValues {
+        tag_index: 5,
+        ..CLASS
+    };
+    assert_eq!(pair(second).unwrap(), [CLASS, second]);
+    for tag_index in [0, 16384, u32::MAX] {
+        assert!(
+            pair(AbilityTuningValues {
+                tag_index,
+                ..second
+            })
+            .is_err()
+        );
+    }
+    for class_net_guid in [1, 127, 128, 16385, u32::MAX] {
+        assert!(
+            pair(AbilityTuningValues {
+                class_net_guid,
+                ..second
+            })
+            .is_err()
+        );
+    }
+    for float_value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert!(
+            pair(AbilityTuningValues {
+                float_value,
+                ..second
+            })
+            .is_err()
+        );
+    }
+    for type_code in 4..8 {
+        assert!(
+            pair(AbilityTuningValues {
+                type_code,
+                ..second
+            })
+            .is_err()
+        );
+    }
+    assert!(read(array(0, [])).is_err());
+    assert!(read(array(1, [(1, tuning(CLASS))])).is_err());
+    assert!(read(array(2, [(0, tuning(CLASS))])).is_err());
+    for count in [19, 20] {
+        let w = array(
+            count,
+            (0..count).map(|i| {
+                (
+                    i,
+                    tuning(AbilityTuningValues {
+                        tag_index: 1 + i,
+                        ..CLASS
+                    }),
+                )
+            }),
+        );
+        assert_eq!(read(w).is_ok(), count == 19);
+    }
+    for offset in [32, 196] {
+        let mut w = array(1, [(0, tuning(CLASS))]);
+        w[offset + 8..offset + 16].fill(false);
+        assert!(read(w).is_err());
+    }
+}
+
+#[test]
+fn tuning_layout_refuses_unmeasured_counts_and_contradictory_members() {
+    let base = AbilityTuningValues {
+        type_code: 0,
+        bool_value: false,
+        class_net_guid: 0,
+        ..CLASS
+    };
+    for v in [
+        AbilityTuningValues {
+            int_value: 1,
+            ..base
+        },
+        AbilityTuningValues {
+            float_value: 0.5,
+            ..base
+        },
+        AbilityTuningValues {
+            class_net_guid: 129,
+            ..base
+        },
+        AbilityTuningValues {
+            type_code: 1,
+            ..base
+        },
+        AbilityTuningValues {
+            type_code: 1,
+            int_value: -1,
+            ..base
+        },
+        AbilityTuningValues {
+            type_code: 2,
+            bool_value: true,
+            ..base
+        },
+        AbilityTuningValues {
+            type_code: 2,
+            float_value: -0.,
+            ..base
+        },
+        AbilityTuningValues {
+            int_value: 1,
+            ..CLASS
+        },
+        AbilityTuningValues {
+            class_net_guid: 0,
+            ..CLASS
+        },
+    ] {
+        let (raw, bits) = array(1, [(0, tuning(v))]).finish();
+        assert!(ability_tunings(&raw, bits).is_err(), "{v:?}");
+    }
+    for count in 1..=19 {
+        let (raw, bits) = array(
+            count,
+            (0..count).map(|i| {
+                (
+                    i,
+                    tuning(AbilityTuningValues {
+                        tag_index: 5 + i,
+                        ..base
+                    }),
+                )
+            }),
+        )
+        .finish();
+        assert_eq!(
+            ability_tunings(&raw, bits).is_ok(),
+            matches!(count, 1..=7 | 9 | 10 | 14 | 19)
+        );
+    }
+}

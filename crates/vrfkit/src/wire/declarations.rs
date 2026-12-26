@@ -1,7 +1,9 @@
 //! Group and member signatures for the opt-in companion values. Always
 //! consult this pass's live cache, including for explicitly empty arrays.
 
-use super::{AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value};
+use super::{
+    AbilityTuning, AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value,
+};
 use crate::FieldRecord;
 use crate::groups::ARES_INVENTORY;
 use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
@@ -31,6 +33,17 @@ const MANAGER: &str = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 const STOP_PARAMS: &str =
     "/Script/ShooterGame.EffectManagerComponent:MulticastStopContinuousEffect";
 
+const TAGS: &str = "NetworkGameplayTagNodeIndex";
+const TUNING: &str = "/Script/ShooterGame.AbilityTuningComponent";
+const TUNINGS: &[Signature] = &[
+    ("ReplicatedAbilityTunings", 1_374_206_702),
+    ("AbilityTuningTag", 469_025_759),
+    ("Type", 1_038_463_158),
+    ("BoolValue", 2_934_329_932),
+    ("IntValue", 1_796_445_795),
+    ("FloatValue", 2_892_091_147),
+    ("ClassValue", 542_250_176),
+];
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
 const FORCE: &str = "/Script/ShooterGame.ForceModuleManagerComponent";
 const FORCE_CNC: &str = "/Script/ShooterGame.ForceModuleManagerComponent_ClassNetCache";
@@ -91,6 +104,7 @@ pub(super) struct Plan {
     rewards: u32,
     skin: u32,
     characters: bool,
+    tunings: bool,
     contents: bool,
     predicted: bool,
     cleanup: bool,
@@ -123,6 +137,21 @@ impl Plan {
                 _ => 25,
             },
             characters,
+            tunings: matches!(
+                version,
+                "12.09"
+                    | "12.11"
+                    | "13.01"
+                    | "13.02"
+                    | "13.04"
+                    | "13.05"
+                    | "13.06"
+                    | "13.08"
+                    | "13.09"
+                    | "13.10"
+                    | "13.11"
+                    | "china-13.11"
+            ),
             contents: !matches!(version, "12.10" | "13.00"),
             predicted: !matches!(version, "12.02" | "12.04" | "12.10" | "12.11" | "13.08"),
             cleanup: !matches!(version, "12.10" | "12.11"),
@@ -145,6 +174,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "SlotModifiers" => Some(Route::SlotModifiers),
         "MultiContents" => Some(Route::MultiContents),
         "TrackedRewards" => Some(Route::TrackedRewards),
+        "ReplicatedAbilityTunings" => Some(Route::AbilityTunings),
         "ServerActiveEffects" => Some(Route::ActiveEffects),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
@@ -240,6 +270,16 @@ impl Plan {
         };
         let (raw, bits) = payload(row)?;
         match route {
+            Route::AbilityTunings if self.tunings => {
+                require(
+                    row.actor_net_guid & 1 == 0
+                        && row.value.is_none()
+                        && source_component(cache, row, TUNING, |name| name == "AbilityTuning")
+                        && check(2, TUNINGS[0])
+                        && declares(group, 3, &TUNINGS[1..]),
+                )?;
+                tunings(cache, raw, bits)
+            }
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
@@ -495,6 +535,66 @@ fn source_component(
         && row.group_path.as_ref() == group
         && cache.get_path_by_guid(component).is_some_and(name)
         && cache.get_outer_guid(component).map(|g| g.0) == Some(actor)
+}
+
+fn game_class(cache: &NetGuidCache, guid: u32) -> bool {
+    let Some(class) = cache
+        .get_path_by_guid(guid)
+        .and_then(|name| name.strip_suffix("_C"))
+    else {
+        return false;
+    };
+    let Some(parent) = cache.get_outer_guid(guid) else {
+        return false;
+    };
+    !class.is_empty()
+        && parent.0 & 1 == 1
+        && cache.get_outer_guid(parent.0).is_none()
+        && cache.get_path_by_guid(parent.0).is_some_and(|path| {
+            path.starts_with("/Game/")
+                && path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case(class))
+        })
+}
+
+fn tag_name(group: &NetFieldExportGroup, index: u32) -> Result<&str, Error> {
+    let tag = group.get_field(index).ok_or(Error::Declaration)?;
+    require(group.path == TAGS && tag.compatible_checksum == 0)?;
+    Ok(&tag.name)
+}
+
+fn tunings(cache: &NetGuidCache, raw: &[u8], bits: u32) -> Result<Value, Error> {
+    let table = cache.get_group_by_path(TAGS).ok_or(Error::Declaration)?;
+    let items = decode::ability_tunings(raw, bits)?;
+    let mut result = Vec::with_capacity(items.len());
+    for values in items {
+        let name = tag_name(table, values.tag_index)?;
+        require(
+            name.len() <= 256
+                && name.starts_with("AbilityTuning.")
+                && name.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
+                && !result
+                    .iter()
+                    .any(|item: &AbilityTuning| item.tag_name == name),
+        )?;
+        let guid = values.class_net_guid;
+        let class_package = if guid == 0 {
+            None
+        } else {
+            require(game_class(cache, guid))?;
+            cache.get_outer_path_arc(guid)
+        };
+        result.push(AbilityTuning {
+            tag_name: name.into(),
+            values,
+            class_package,
+        });
+    }
+    Ok(Value::AbilityTunings(result))
 }
 
 fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {
