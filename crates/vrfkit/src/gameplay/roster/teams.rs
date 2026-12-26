@@ -1,13 +1,13 @@
 //! Direct participant-team pairs from complete combat-report parents.
 //! A team belongs to the participant, never to the reporting actor.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vrf_decode::{DecodedValue, FieldType, decode_field};
 
 use super::{Player, RosterError, Subject, read_account};
-use crate::gameplay::{RecordProvenance, Team, records::split_index};
+use crate::gameplay::{RecordProvenance, Team, actors::Actors, records::split_index};
 use crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO;
 use crate::{ActorRecord, FieldRecord};
 
@@ -61,76 +61,17 @@ impl Player {
     }
 }
 
-#[derive(Debug)]
-struct Reporter {
-    packet: u32,
-    time: u32,
-    channel: u32,
-    dormant: bool,
-    closed: Option<(u32, u32)>,
-}
-
-impl Reporter {
-    fn matches(&self, row: &FieldRecord) -> bool {
-        self.packet <= row.packet_id
-            && self.time <= row.time_ms
-            && self.channel == row.channel_index
-            && self.before_close(row.packet_id, row.time_ms)
-    }
-
-    fn before_close(&self, packet: u32, time: u32) -> bool {
-        self.closed
-            .is_none_or(|(end, ms)| packet <= end && time <= ms)
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Builder {
     pub coverage: TeamCoverage,
-    reporters: BTreeMap<u32, Option<Reporter>>,
+    reporters: Actors,
     reports: BTreeMap<Subject, Vec<TeamReport>>,
 }
 
 impl Builder {
-    // The reader emits one packet at a time. A close in the same packet
-    // can follow the report. A second open requires a same-class wake.
     pub fn actor(&mut self, row: &ActorRecord) {
-        let guid = row.actor_net_guid;
-        if guid == 0 || guid & 1 != 0 {
-            return;
-        }
-        let opened = || {
-            (row.class_path.as_deref() == Some(OWNER_EXCLUSIVE_PLAYER_INFO)).then_some(Reporter {
-                packet: row.packet_id,
-                time: row.time_ms,
-                channel: row.channel_index,
-                dormant: false,
-                closed: None,
-            })
-        };
-        let entry = match self.reporters.entry(guid) {
-            Entry::Vacant(slot) => {
-                slot.insert(if row.event == "open" { opened() } else { None });
-                return;
-            }
-            Entry::Occupied(slot) => slot.into_mut(),
-        };
-        let Some(actor) = entry else { return };
-        match row.event {
-            "dormant" if actor.closed.is_none() => actor.dormant = true,
-            "open"
-                if actor.dormant
-                    && actor.closed.is_none()
-                    && actor.packet <= row.packet_id
-                    && actor.time <= row.time_ms =>
-            {
-                *entry = opened()
-            }
-            "close" if actor.closed.is_none() && actor.channel == row.channel_index => {
-                actor.closed = Some((row.packet_id, row.time_ms));
-            }
-            _ => *entry = None,
-        }
+        self.reporters
+            .observe(row, |class| class == OWNER_EXCLUSIVE_PLAYER_INFO);
     }
 
     // The checked sink requires unique indices and handles, complete
@@ -190,11 +131,7 @@ impl Builder {
             && parent
                 .object_net_guid
                 .is_some_and(|obj| obj != 0 && obj != actor && obj & 1 == 0)
-            && self
-                .reporters
-                .get(&actor)
-                .and_then(Option::as_ref)
-                .is_some_and(|r| r.matches(parent))
+            && self.reporters.class_at(parent).is_some()
     }
 
     pub fn finish(
@@ -205,10 +142,7 @@ impl Builder {
         // across duplicate PlayerStates without multiplying the pair count.
         let mut by_subject = BTreeMap::new();
         for (subject, rows) in self.reports {
-            if rows
-                .iter()
-                .any(|r| !matches!(self.reporters.get(&r.source.actor_net_guid), Some(Some(actor)) if actor.before_close(r.source.packet_id, r.source.time_ms)))
-            {
+            if rows.iter().any(|r| !self.reporters.consistent(r.source)) {
                 return Err(RosterError::Team);
             }
             by_subject.insert(subject, (Arc::<[_]>::from(rows), false));
