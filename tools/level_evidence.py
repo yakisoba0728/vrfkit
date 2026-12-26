@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 import rpc_signatures as sig
-from domain_lifetimes import channel_opening
+from domain_lifetimes import CHANNEL_COLUMNS, channel_opening
 from wire_bits import WireError, column_records, read_parquet, require_u32_keys
 
 
@@ -38,8 +38,7 @@ class LevelEvidence:
         if not any(name in sig.AUDIO_LEVELS or name in sig.OBJECT_LEVELS or (name or "").startswith(sig.PANEL_PREFIX)
                    for name, _ in registry.values()):
             return cls((), ())
-        actors = read_parquet(export / "actors.parquet",
-                              columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
+        actors = read_parquet(export / "actors.parquet", columns=CHANNEL_COLUMNS)
         events = read_parquet(export / "events.parquet", columns=["time1", "group"])
         return cls(column_records(actors), column_records(events))
 

@@ -21,6 +21,9 @@ from wire_bits import (ACTOR_COORDINATES, iter_selected, read_selected, require_
 
 END_OF_PACKET = float("inf")
 ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
+_CHANNEL_EVENT = ("time_ms", "packet_id", "channel_index", "event")
+CHANNEL_COLUMNS = ["actor_net_guid", *_CHANNEL_EVENT]
+LIFETIME_COLUMNS = ["actor_net_guid", "class_path", *_CHANNEL_EVENT]
 
 
 class Dormancy:
@@ -182,7 +185,7 @@ def boundary_rows(path, *extra):
     for key in optional:
         if key not in table:
             table[key] = [None] * len(table["event"])
-    order = ("actor_net_guid", "time_ms", "packet_id", "channel_index", "event", "class_path", *extra)
+    order = (*CHANNEL_COLUMNS, "class_path", *extra)
     histories = defaultdict(list)
     for guid, time, packet, *record in zip(*(table[k] for k in order), strict=True):
         histories[guid].append((time, -1 if packet is None else packet, *record))

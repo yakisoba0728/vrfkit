@@ -8,6 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from domain_lifetimes import LIFETIME_COLUMNS
 from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
@@ -19,8 +20,7 @@ MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
 
 
 def spawns(export, actors):
-    columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event",
-               "spawn_x", "spawn_y", "spawn_z"]
+    columns = [*LIFETIME_COLUMNS, "spawn_x", "spawn_y", "spawn_z"]
     mobile = pa.array(sorted(MOBILE))
     coords = {}
     for i, row in iter_selected(

@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from domain_lifetimes import Dormancy, channel_opening
+from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening
 from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
@@ -70,9 +70,8 @@ class Actors:
 
     @classmethod
     def read(cls, export, *, include_static=False):
-        columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-        table = read_parquet(export / "actors.parquet", columns=columns)
-        return cls(column_records(table, columns), include_static=include_static)
+        table = read_parquet(export / "actors.parquet", columns=LIFETIME_COLUMNS)
+        return cls(column_records(table, LIFETIME_COLUMNS), include_static=include_static)
 
     @property
     def dormant_guids(self):
@@ -159,8 +158,7 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
             raise ValueError("Checkpoint NetGUID repeated in one registry")
         registry[guid] = path, outer
     actors = {i: Actors(include_static=include_static) for i in guids}
-    cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-    for ordinal, row in selected("actors", cols):
+    for ordinal, row in selected("actors", LIFETIME_COLUMNS):
         actors[row["checkpoint_index"]].add(ordinal, row)
     return guids, actors
 

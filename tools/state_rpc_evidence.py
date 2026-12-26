@@ -13,7 +13,7 @@ import pyarrow.compute as pc
 
 import rpc_signatures as sig
 import state_rpc_signatures as routes
-from domain_lifetimes import channel_opening
+from domain_lifetimes import CHANNEL_COLUMNS, channel_opening
 from recovered_rpcs import check_field
 from wire_bits import ExactBits, PendingTuples, WireError, read_parquet, rows_at, text_mask
 
@@ -86,8 +86,7 @@ class StateEvidence:
         if not ids:
             return None
         selected = pa.array(sorted(ids), pa.uint32())
-        openings = read_parquet(export / "actors.parquet",
-                                columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
+        openings = read_parquet(export / "actors.parquet", columns=CHANNEL_COLUMNS)
         positions = pc.indices_nonzero(pc.is_in(openings.column("actor_net_guid"), selected))
         for i, row in rows_at(openings, positions, 0):
             self.lifetimes[row["actor_net_guid"]].append((i, row))
