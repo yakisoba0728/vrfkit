@@ -1,14 +1,11 @@
 """Guards for the doc guard: nothing else catches a wrong number in prose, so
 its detection logic must not rot into something that passes everything."""
-import ast
-import inspect
 import json
 import os
 import re
 import select
 import signal
 import sys
-import textwrap
 import unittest
 from contextlib import ExitStack, suppress
 from unittest.mock import MagicMock, Mock, patch
@@ -1023,6 +1020,13 @@ class OverlayCounterTests(unittest.TestCase):
         self.assertEqual(guard.stale_overlay_counters(
             {"README.md": "Decoded OK: 12\nTyped: 100.0%\nTyped: ."}, self.COUNTERS), [])
 
+    def test_well_formed_stale_counts_and_typed_percentages_both_fail(self):
+        problems = guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 13\nTyped: 99.90%"}, self.COUNTERS)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("README.md:1: says Decoded OK 13", problems[0])
+        self.assertIn("README.md:2: says Typed 99.90%", problems[1])
+
     def test_leading_zeros_are_the_same_counter(self):
         self.assertEqual(guard.stale_overlay_counters(
             {"README.md": "Decoded OK: 0012"}, self.COUNTERS), [])
@@ -1209,40 +1213,49 @@ class DocCoverageTests(unittest.TestCase):
 
 
 class CheckCountTests(unittest.TestCase):
-    """The printed `N checks` is the number of results check_docs() combines, read
-    from its source: the elements of the `checks` list plus each
-    `checks.append` (the suite measurement)."""
+    # The contract is independent of the implementation's current list.
+    FAST = (
+        "check_tools", "check_crates", "check_route_count", "check_table_sizes",
+        "stale_table_size_claims", "contradicting_test_counts", "measured_counts",
+        "stale_measured_counts", "check_generated_inventory", "check_baseline_figures",
+        "overlay_partition_problems", "stale_overlay_counters",
+        "check_overlay_counters_present", "unresolved_links", "check_release_version",
+        "check_build_verification", "check_transform_evidence", "anchor_problems",
+        "check_mojibake",
+    )
 
-    def checks_in_main(self) -> tuple[int, int]:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.check_docs)))
-        listed = [node.value for node in ast.walk(tree)
-                  if isinstance(node, ast.Assign)
-                  and [getattr(t, "id", None) for t in node.targets] == ["checks"]
-                  and isinstance(node.value, ast.List)]
-        self.assertEqual(len(listed), 1, "check_docs() must combine its checks in one "
-                         "`checks` list, or its printed count is not derived from them")
-        appended = sum(1 for node in ast.walk(tree)
-                       if isinstance(node, ast.Call)
-                       and isinstance(node.func, ast.Attribute)
-                       and node.func.attr == "append"
-                       and getattr(node.func.value, "id", None) == "checks")
-        return len(listed[0].elts), appended
+    def test_each_check_reaches_the_cli_even_if_another_has_failed(self):
+        def missing_measurement(problems):
+            problems.append("missing/measured_counts")
+            return {}
 
-    def printed_count(self, *argv: str) -> int:
+        for args in (("--fast",), ("--fast", "--check-mojibake"), ()):
+            with self.subTest(args=args), ExitStack() as stack:
+                for name in self.FAST:
+                    if name == "measured_counts":
+                        stack.enter_context(patch.object(guard, name, side_effect=missing_measurement))
+                    else:
+                        stack.enter_context(patch.object(guard, name, return_value=[f"missing/{name}"]))
+                suite = stack.enter_context(patch.object(
+                    guard, "measure_tests", return_value=(1, 1, ["missing/measure_tests"])))
+                code, out, err = run_cli(guard.main, *args, prog="check_docs.py")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"{19 if args else 20} checks\n", out)
+                for name in self.FAST:
+                    self.assertIn(f"missing/{name}\n", err)
+                if args:
+                    suite.assert_not_called()
+                    self.assertNotIn("missing/measure_tests", err)
+                else:
+                    suite.assert_called_once_with()
+                    self.assertIn("missing/measure_tests", err)
+
+    def test_full_mode_rejects_successful_suites_with_stale_quoted_counts(self):
         with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
                 patch.object(guard, "anchor_problems", return_value=[]):
-            _, output, _ = run_cli(guard.main, *argv, prog="check_docs.py")
-        found = re.search(r"(\d+) checks$", output, re.M)
-        self.assertIsNotNone(found, output)
-        return int(found.group(1))
-
-    def test_the_printed_count_is_the_number_of_checks_combined(self):
-        listed, appended = self.checks_in_main()
-        # One optional check is appended: the suite run.
-        self.assertEqual(appended, 1)
-        self.assertEqual(self.printed_count("--fast"), listed)
-        self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed)
-        self.assertEqual(self.printed_count(), listed + appended)
+            code, out, err = run_cli(guard.main, prog="check_docs.py")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("the suites are 1 (Rust) and 1 (Python)", err)
 
 
 class CliInputTests(TempDirTestCase):

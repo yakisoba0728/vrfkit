@@ -20,8 +20,8 @@ cargo +1.86.0 build --release -p vrfkit --no-default-features --locked # inspect
 
 Edition 2024. `#![forbid(unsafe_code)]` is in every crate — do not add `unsafe`.
 
-Python tooling under `tools/` needs Python 3.11 or newer (CI tests 3.12 and
-3.13) and `pip install -r requirements.txt` (pyarrow, numpy) -- without it most
+Python tooling under `tools/` needs Python 3.11 or newer (CI tests 3.11 through
+3.14) and `pip install -r requirements.txt` (pyarrow, numpy) -- without it most
 tools test modules fail to import.
 
 **MSRV is 1.86, and the main Rust CI job pins exactly that.** A newer local
@@ -123,9 +123,10 @@ only after explaining each changed line. Those need a corpus; see
   export audit and typed/raw evidence comparison. Aggregate reports are kept
   14 days; the `vrfkit-source` artifact keeps a tracked source snapshot, its
   commit ID and SHA-256 for 3 days, with replay and Parquet paths excluded.
-- **`python-checks`** (Python 3.12 and 3.13, Windows and Ubuntu): the ASCII,
-  generator and baseline-schema checks, the tools suite and
-  `check_docs.py --fast`.
+- **`python-checks`** runs the ASCII, generator and baseline-schema checks,
+  the tools suite and `check_docs.py --fast` on Windows and Ubuntu with
+  Python 3.12 and 3.13. Ubuntu also tests Python 3.11 with PyArrow 15.0.2
+  and NumPy 1.26.4. Windows also tests Python 3.14.
 - **`rust-stable`** (Windows): all-feature workspace tests and core-only CLI tests.
 - **`workflow-lint`**: checksum-pinned actionlint. Actions are pinned to commit
   IDs, permissions are read-only, superseded runs are cancelled and every job
