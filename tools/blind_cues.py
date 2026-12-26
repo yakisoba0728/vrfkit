@@ -11,15 +11,15 @@ from contextlib import closing
 import math
 
 from blind_assets import DECOY, GUIDE
-from blind_effects import TYPES, _packets, _selector
-from blind_populations import _window
+from blind_effects import MARKER_COLUMNS, TYPES, _packets, _selector, marked_groups, packet_mask
+from blind_populations import COLUMNS as FIELD_COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
 import continuous_values as payload
 from location_effects import rotation
 import movement_effects
 import phase_clocks
-from wire_bits import WireError, packed_guid
+from wire_bits import PendingTuples, WireError, packed_guid
 
 REPLAY = "/Script/ShooterGame.ReplayEffectComponent"
 AT = "ReplayPlayOneShotEffectAtLocation"
@@ -42,11 +42,34 @@ BURST_BUILDS = {fx.PREFIX + v for v in (
 BUILDS = {HIT: HAWK_BUILDS, MISS: HAWK_BUILDS | {fx.PREFIX + "13.09"}, BURST: BURST_BUILDS}
 
 
-def selected(export, roster):
+def _marker_mask(roster):
     assets = {n for n, (name, _) in roster.registry.items() if name in BUILDS}
     if assets:
-        mask = _selector(list(HEADS), fx.BEFORE[0][1], assets, packed_guid)
-        yield from _packets(export, mask, lambda rows: fx.split_calls(rows, HEADS))
+        return _selector(list(HEADS), fx.BEFORE[0][1], assets, packed_guid)
+    return None
+
+
+def pending_markers(roster, limit_bytes):
+    return PendingTuples(_marker_mask(roster), MARKER_COLUMNS, limit_bytes=limit_bytes)
+
+
+def _split(rows):
+    return fx.split_calls(rows, HEADS)
+
+
+class PendingCues(PendingTuples):
+    """Cue markers from the context pass, packet rows from the effect pass."""
+
+    def __init__(self, export, pending, limit_bytes):
+        with closing(pending.dict_rows(export / "fields.parquet")) as hits:
+            self.markers = {i: row["packet_id"] for i, row in hits}
+        mask = packet_mask(self.markers) if self.markers else None
+        super().__init__(mask, FIELD_COLUMNS, limit_bytes=limit_bytes)
+
+
+def selected(export, roster):
+    if mask := _marker_mask(roster):
+        yield from _packets(export, mask, _split)
 
 
 def _members(roster, rows, fn):
@@ -159,9 +182,12 @@ class Cues:
             self.calls.append(record)
 
     @classmethod
-    def read(cls, export, roster):
-        with closing(selected(export, roster)) as groups:
-            return cls(roster, groups)
+    def read(cls, export, roster, *, pending=None):
+        if pending is None:
+            with closing(selected(export, roster)) as groups:
+                return cls(roster, groups)
+        with closing(pending.dict_rows(export / "fields.parquet")) as rows:
+            return cls(roster, marked_groups(rows, pending.markers, _split))
 
     def one(self, source):
         found = self.by_source.get(source, ())

@@ -37,7 +37,13 @@ def _tick(entry):
     return int(entry["values"]["StartNetMovementTime"] * 128)
 
 
-def _selected(export, entries):
+def hold_mask(batch):
+    name = text_mask(batch, "field_name", pc.equal, controls.HELD)
+    crc = pc.equal(batch.column("compatible_checksum"), controls.CHECKSUM[controls.HELD])
+    return pc.or_kleene(name, crc)
+
+
+def _selected(export, entries, pending):
     # A tick recurs on other bodies and in other rounds. Select the
     # (actor, tick) pairs here, then check local times and uniqueness.
     actors, keys = set(), set()
@@ -51,16 +57,16 @@ def _selected(export, entries):
     ids, requests = pa.array(sorted(actors), pa.uint32()), pa.array(sorted(keys), pa.uint64())
 
     def holds(batch):
-        name = text_mask(batch, "field_name", pc.equal, controls.HELD)
-        crc = pc.equal(batch.column("compatible_checksum"), controls.CHECKSUM[controls.HELD])
-        return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), pc.or_kleene(name, crc))
+        return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), hold_mask(batch))
 
     def requested(batch):
         key = pack_u32_keys(movement_key(batch, "character_net_guid"), movement_key(batch, "timestamp"))
         return pc.is_in(key, requests)
 
     probe = ["actor_net_guid", "field_name", "compatible_checksum"]
-    fields = iter_selected(export / "fields.parquet", COLUMNS, holds, probe_columns=probe)
+    path = export / "fields.parquet"
+    fields = (iter_selected(path, COLUMNS, holds, probe_columns=probe)
+              if pending is None else pending.dict_rows(path))
     samples = iter_selected(export / "movement.parquet", [*Movement.INTS, *POSE], requested,
                             probe_columns=["character_net_guid", "timestamp"])
     return fields, samples
@@ -104,13 +110,17 @@ class Motion:
             self.samples[row["character_net_guid"], row["timestamp"]].append(dict(row, movement_row_ordinal=i))
 
     @classmethod
-    def read(cls, export, roster, entries):
+    def read(cls, export, roster, entries, *, pending=None):
         direct = [e for e in entries if _direct(e)]
         if not direct:
             return cls(roster, (), ())
-        fields, samples = _selected(export, direct)
+        fields, samples = _selected(export, direct, pending)
         with closing(fields), closing(samples):
-            return cls(roster, fields, samples)
+            if pending is None:
+                return cls(roster, fields, samples)
+            actors = {e["actor_net_guid"] for e in direct}
+            selected = ((i, row) for i, row in fields if row["actor_net_guid"] in actors)
+            return cls(roster, selected, samples)
 
     def _align(self, entry, tick, pose, model):
         a = entry["actor_net_guid"]
