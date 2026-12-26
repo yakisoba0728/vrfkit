@@ -41,38 +41,6 @@ WINDOW_BITS = 408
 UNIQUE_ID_FIELD = "UniqueId"
 SUBJECT_SUFFIX = "SubjectUniqueId"
 _COLUMNS = ["group_path", "field_name", "bit_count", "raw_bits", "value_str"]
-COUNT_KEYS = (
-    "rows",
-    "main rows",
-    "checkpoint rows",
-    "decoded rows",
-    "malformed rows",
-    "rows with wrong width",
-    "rows with an invalid raw window",
-    "rows truncated",
-    "rows with a missing terminator",
-    "rows with residual bits",
-    "rows with bad UTF-8",
-    "manifest players",
-    "manifest players without a subject",
-    "distinct manifest subjects",
-    "manifest subjects shared by more than one player",
-    "rows with no manifest players",
-    "distinct decoded ids",
-    "decoded ids seen on more than one row",
-    "distinct decoded types",
-    "rows matched to a manifest subject",
-    "rows not matched to a manifest subject",
-    "distinct unmatched ids",
-    "rows with a typed value_str",
-    "rows with no typed value_str",
-    "typed values matching the decoded value",
-    "typed values disagreeing with the decoded value",
-    "rows with malformed typed JSON",
-    "typed rows without a decoded value",
-)
-
-
 REASON_COUNTERS = {
     "wrong_width": "rows with wrong width",
     "invalid_window": "rows with an invalid raw window",
@@ -81,6 +49,17 @@ REASON_COUNTERS = {
     "residual_bits": "rows with residual bits",
     "bad_utf8": "rows with bad UTF-8",
 }
+ROW_COUNTS = ("rows", "main rows", "checkpoint rows", "decoded rows", "malformed rows")
+COUNT_KEYS = (
+    *ROW_COUNTS, *REASON_COUNTERS.values(),
+    "manifest players", "manifest players without a subject", "distinct manifest subjects",
+    "manifest subjects shared by more than one player", "rows with no manifest players",
+    "distinct decoded ids", "decoded ids seen on more than one row", "distinct decoded types",
+    "rows matched to a manifest subject", "rows not matched to a manifest subject", "distinct unmatched ids",
+    "rows with a typed value_str", "rows with no typed value_str", "typed values matching the decoded value",
+    "typed values disagreeing with the decoded value", "rows with malformed typed JSON",
+    "typed rows without a decoded value",
+)
 
 
 def decode_unique_id(raw, bit_count) -> tuple[int, str, str]:
@@ -266,21 +245,15 @@ def _process_table(path: Path, scope: str, tally: _Tally) -> None:
 
 
 def _identity_rows(identities: dict) -> list:
-    rows = []
-    for _, entry in sorted(identities.items()):
-        rows.append({**entry, "field_names": _sorted_counts(entry["field_names"]),
-                     "group_paths": _sorted_counts(entry["group_paths"])})
-    return rows
+    return [{**entry, "field_names": _sorted_counts(entry["field_names"]),
+             "group_paths": _sorted_counts(entry["group_paths"])}
+            for _, entry in sorted(identities.items())]
 
 
 def _summary(tally: _Tally) -> dict:
     counts = tally.counts
     return {
-        "rows": counts["rows"],
-        "main_rows": counts["main rows"],
-        "checkpoint_rows": counts["checkpoint rows"],
-        "decoded_rows": counts["decoded rows"],
-        "malformed_rows": counts["malformed rows"],
+        **{label.replace(" ", "_"): counts[label] for label in ROW_COUNTS},
         "distinct_ids": counts["distinct decoded ids"],
         "distinct_types": counts["distinct decoded types"],
         "manifest_players": counts["manifest players"],
@@ -343,10 +316,8 @@ def summarize(document: dict, out: Path):
            f"{s['matched_rows']} matched manifest subject(s), "
            f"{s['unmatched_rows']} unmatched")
     yield from count_lines(document["counts"])
-    yield f"  prefixes: {s['prefixes']}"
-    yield f"  types: {s['types']}"
-    yield f"  group paths: {s['group_paths']}"
-    yield f"  field names: {s['field_names']}"
+    for key in ("prefixes", "types", "group_paths", "field_names"):
+        yield f"  {key.replace('_', ' ')}: {s[key]}"
     yield f"wrote {out}"
 
 

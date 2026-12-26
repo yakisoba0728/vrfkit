@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 import extract_kill_observations as kills
-from wire_bits import InputError, WireError, same_coordinates
+from wire_bits import VALUE_COLUMNS, InputError, WireError, same_coordinates
 
 
 def decode(rows, roster):
@@ -23,7 +23,7 @@ def decode(rows, roster):
             or not obj or obj & 1 or roster.registry.get(obj) != ("PlayerMatchStatsComponent", actor)
             or parent["group_path"] != kills.GROUP or parent["handle"] != 2
             or (parent["field_name"], parent["compatible_checksum"]) != kills.PARENT
-            or any(parent[col] is not None for col in kills.PRIMITIVE)):
+            or any(parent[col] is not None for col in VALUE_COLUMNS)):
         raise WireError("kill_source")
     declared = {None: roster.declared.get(kills.GROUP, {})}
     refs = {None: (roster.actors.opens, roster.registry)}

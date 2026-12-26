@@ -314,10 +314,7 @@ def extract(export):
     """Return all death events, validated state, and explicit unmatched records."""
     export = Path(export)
     sources = {name:file_sha(Path(__file__).parent/name) for name in SOURCE_NAMES}
-    parquet_names = ('fields','checkpoint_fields','actors','net_guids','checkpoint_actors',
-                     'checkpoint_net_guids','checkpoint_export_groups','checkpoint_export_fields','events')
-    inputs = {name+'.parquet':file_sha(export/(name+'.parquet')) for name in parquet_names}
-    manifest_hash = file_sha(export/'manifest.json')
+    inputs, manifest_hash = observation_extractor.input_hashes(export, file_sha, 'events')
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
     actor_rows = list(column_records(read_parquet(export / 'actors.parquet', use_threads=False)))
@@ -370,7 +367,7 @@ def extract(export):
             and death['killer_identity']['player_state_ref'] != observation['actor_net_guid']
             and 0 <= observation_time-death['time1'] <= MAX_REPLICATION_LAG_MS
         ]
-    if inputs != {name:file_sha(export/name) for name in inputs} or manifest_hash != file_sha(export/'manifest.json'):
+    if (inputs, manifest_hash) != observation_extractor.input_hashes(export, file_sha, 'events'):
         raise InputError('source export changed during ledger extraction')
     return {
         'schema_version':1,'kind':'vrfkit_character_death_ledger',

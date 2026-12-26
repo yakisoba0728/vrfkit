@@ -17,8 +17,9 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
-from wire_bits import (InputError, checkpoint_groups, column_values, declaration_index, exact_ref, field_scope, iter_selected,
-                       parse_array, read_parquet, remember_checkpoint, text_mask, uint32_column, valid_window,
+from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, checkpoint_groups, column_values,
+                       declaration_index, exact_ref, field_scope, iter_selected, parse_array, read_parquet,
+                       remember_checkpoint, same_number, text_mask, uint32_column, valid_window,
                        weapon_theme)
 
 SCHEMA_VERSION = 1
@@ -33,32 +34,24 @@ MEASURED_BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
     "12.04", "12.05", "12.06", "12.07", "12.08", "12.09", "13.01", "13.02", "13.04", "13.05",
     "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11",
 ))
-DECL = {
-    3: ("Victim", 3990035472),
-    4: ("KillingEquippableClass", 2071131011),
-    5: ("WeaponTheme", 1839952321),
-    6: ("AssistingPlayers", 1689463717),
-    7: ("AssistingPlayers", 1417448159),
-    9: ("DamageType", 2992423760),
-    10: ("DamageTaken", 2001471495),
-    11: ("DamageRegion", 3229265809),
-    12: ("GameTimeElapsed", 3684431363),
-    13: ("RoundTimestamp", 2328473242),
-    14: ("RoundNumber", 843024485),
-    15: ("bDidKillTriggerFinisher", 2795684046),
+# Each leaf pins its declaration together with its report key and projection.
+# Handles 6 and 7 describe the assistant array and its nested references.
+_LEAVES = {
+    3: ("Victim", 3990035472, "victim_ref", "value_i64"),
+    4: ("KillingEquippableClass", 2071131011, "killing_equippable_class_ref", "value_i64"),
+    5: ("WeaponTheme", 1839952321, "weapon_theme", "value_str"),
+    6: ("AssistingPlayers", 1689463717, None, None),
+    7: ("AssistingPlayers", 1417448159, None, None),
+    9: ("DamageType", 2992423760, "damage_type_ref", "value_i64"),
+    10: ("DamageTaken", 2001471495, "damage_taken", "value_f64"),
+    11: ("DamageRegion", 3229265809, "damage_region", "value_i64"),
+    12: ("GameTimeElapsed", 3684431363, "game_time_elapsed", "value_f64"),
+    13: ("RoundTimestamp", 2328473242, "round_timestamp", "value_f64"),
+    14: ("RoundNumber", 843024485, "round_number", "value_i64"),
+    15: ("bDidKillTriggerFinisher", 2795684046, "did_kill_trigger_finisher", "value_bool"),
 }
-MEMBERS = {
-    3: "victim_ref",
-    4: "killing_equippable_class_ref",
-    5: "weapon_theme",
-    9: "damage_type_ref",
-    10: "damage_taken",
-    11: "damage_region",
-    12: "game_time_elapsed",
-    13: "round_timestamp",
-    14: "round_number",
-    15: "did_kill_trigger_finisher",
-}
+DECL = {handle: spec[:2] for handle, spec in _LEAVES.items()}
+MEMBERS = {handle: spec[2] for handle, spec in _LEAVES.items() if spec[2]}
 #: Raw members a complete (non-partial) element update carries.
 REQUIRED = {DECL[handle][0] for handle in MEMBERS}
 
@@ -121,17 +114,6 @@ def selected(path):
                          batch_size=16384)
 
 
-#: Typed column of each directly decoded member; handle 6 (the assistant
-#: container) has none.
-COLUMN = {3: "value_i64", 4: "value_i64", 9: "value_i64", 11: "value_i64", 14: "value_i64",
-          10: "value_f64", 12: "value_f64", 13: "value_f64", 15: "value_bool", 5: "value_str"}
-PRIMITIVE = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
-
-
-def value(row, handle):
-    return row[COLUMN[handle]] if handle in COLUMN else None
-
-
 def decode_direct(handle, raw, width):
     """The value a directly decoded KillData leaf's raw bits encode."""
     if handle in (3, 4, 9):
@@ -161,21 +143,19 @@ def decode_direct(handle, raw, width):
 
 
 def validate_direct(row, handle, raw, width):
-    column = COLUMN.get(handle)
-    if {name for name in PRIMITIVE if row[name] is not None} != ({column} if column else set()):
-        raise InputError(f"KillData handle {handle} populated wrong typed columns")
+    column = _LEAVES[handle][3]
+    reason = f"KillData handle {handle} populated wrong typed columns"
+    check_typed_column(row, column, reason)
     if column is None:
-        return
+        return None
     actual = row[column]
-    if type(actual) is not PRIMITIVE[column]:
-        raise InputError(f"KillData handle {handle} populated the wrong primitive type")
+    if actual is None:
+        raise InputError(reason)
     expected = decode_direct(handle, raw, width)
-    if column == "value_f64":
-        matches = struct.pack("<d", actual) == struct.pack("<d", expected)
-    else:
-        matches = actual == expected
+    matches = same_number(actual, expected) if column == "value_f64" else actual == expected
     if not matches:
         raise InputError(f"KillData handle {handle} typed value differs from raw")
+    return actual
 
 
 def extract_table(export, table, declared, refs):
@@ -245,8 +225,7 @@ def _members(pending, ordinal, parent, declaration, table, refs, counts):
             elements[index] = (dict.fromkeys(MEMBERS.values()), {}, [])
         item, windows, assistants = elements[index]
         if nested is None:
-            validate_direct(actual, handle, raw, width)
-            item[MEMBERS.get(handle, "assisting_players_raw")] = value(actual, handle)
+            item[MEMBERS.get(handle, "assisting_players_raw")] = validate_direct(actual, handle, raw, width)
             windows[DECL[handle][0]] = {"handle": handle, "bit_count": width, "raw_bits_hex": raw.hex()}
         else:
             ref = exact_ref(raw, width)
@@ -289,7 +268,7 @@ def extract_rows(rows, table, declared, refs):
             raise InputError(f"{table}: conflicting checkpoint IDs at index {scope}")
         declaration = declared.get(scope)
         if (not declaration or declaration.get(row["handle"]) != PARENT or not is_u32(row["compatible_checksum"])
-                or row["compatible_checksum"] != PARENT[1] or any(row[key] is not None for key in PRIMITIVE)):
+                or row["compatible_checksum"] != PARENT[1] or any(row[key] is not None for key in VALUE_COLUMNS)):
             raise InputError(f"{table}: parent declaration or projection mismatch in scope {scope}")
         for index, item, complete in _members(pending, ordinal, row, declaration, table, refs[scope], counts):
             counts["partial_updates"] += not complete
@@ -318,25 +297,23 @@ def resolve(ref, known, kind):
     return f"resolved_{kind}" if ref in known else f"unresolved_{kind}"
 
 
+INPUT_TABLES = ("fields", "checkpoint_fields", "actors", "net_guids", "checkpoint_actors",
+                "checkpoint_net_guids", "checkpoint_export_groups", "checkpoint_export_fields")
+
+
+def input_hashes(export, digest, *extra):
+    names = (*INPUT_TABLES, *extra)
+    return {f"{name}.parquet": digest(export / f"{name}.parquet") for name in names}, digest(export / "manifest.json")
+
+
 def extract(export, *, hashes=None):
     """`hashes=(input_sha256, manifest_sha256)` is for a caller that already
     hashed these inputs before the call and re-checks them after it: they are
     recorded as provenance and not hashed a second and third time here."""
-    inputs = (
-        "fields",
-        "checkpoint_fields",
-        "actors",
-        "net_guids",
-        "checkpoint_actors",
-        "checkpoint_net_guids",
-        "checkpoint_export_groups",
-        "checkpoint_export_fields",
-    )
     if hashes is None:
-        input_before = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
-        manifest_before = sha(export / "manifest.json")
+        input_before, manifest_before = input_hashes(export, sha)
     else:
-        input_before = {f"{t}.parquet": hashes[0][f"{t}.parquet"] for t in inputs}
+        input_before = {f"{t}.parquet": hashes[0][f"{t}.parquet"] for t in INPUT_TABLES}
         manifest_before = hashes[1]
     manifest, declared = declarations(export)
     tables = {}
@@ -345,12 +322,7 @@ def extract(export, *, hashes=None):
         tables[table], counts[table] = extract_table(
             export, table, declared, scoped_refs(export, table)
         )
-    if hashes is None:
-        input_after = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
-        manifest_after = sha(export / "manifest.json")
-    else:
-        input_after, manifest_after = input_before, manifest_before
-    if input_after != input_before or manifest_after != manifest_before:
+    if hashes is None and (input_before, manifest_before) != input_hashes(export, sha):
         raise InputError("source export changed while it was being read")
     sources = {p.name: sha(p) for p in SOURCES}
     return {
