@@ -136,7 +136,7 @@ impl ReadOptions {
 /// from later packets, and cannot distinguish updates within one packet.
 /// The final partial flush sees the state at the end of that stream.
 #[derive(Clone, Copy)]
-pub struct PacketSchema<'a>(&'a NetGuidCache);
+pub struct PacketSchema<'a>(pub(crate) &'a NetGuidCache);
 
 impl std::fmt::Debug for PacketSchema<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

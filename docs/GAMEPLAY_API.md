@@ -5,6 +5,7 @@ Use `vrfkit gameplay` for a main-stream match summary or
 the replay directly. Neither requires an export directory, Python, Arrow or
 Parquet. The low-level [Event helpers](#contract),
 [input and inventory tracker](#controller-inputs-and-inventory),
+[connection history](#connection-history),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
 independently. Ordinary Reader and export calls skip gameplay analysis.
@@ -317,6 +318,66 @@ An unknown binding returns `None`. Each contents lookup uses the slot object
 on that same actor. A sparse update preserves untouched indices and their
 write ordinals. Shrinking a list drops the removed entries. Neither a slot
 selection nor a tag-4 equip request establishes what the character equipped.
+
+## Connection history
+
+Use `gameplay::connections` for the main-stream player changes and
+controller writes described in [Connection evidence](CONNECTIONS.md).
+This opt-in library projection also works with default features disabled.
+
+```rust
+use vrfkit::gameplay::connections::{self, State};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = connections::read_path("match.vrf")?;
+    println!("ReplayData blocks {:?}", replay.block_verdict());
+    for row in history.changes() {
+        if row.state == State::Conflict {
+            let player = row.player_state_net_guid;
+            let votes = history.votes_at(player, row.time_ms);
+            println!("{} views disagree at {} ms", votes.len(), row.time_ms);
+        }
+    }
+    Ok(())
+}
+```
+
+To combine this with another analysis, pass every Reader notification to
+`connections::Builder::observe` on a fresh default builder. On successful
+completion, call `finish(&replay)` with that read's summary. The builder
+uses field and actor rows, with no extra wire routes required. It skips
+checkpoint observations. It holds selected array rows privately until
+the identities and controller links for the whole main stream are known.
+It refuses inconsistent sources. Inspect the replay summary separately
+for missing data or decode failures.
+
+* `players()` gives local PlayerState GUIDs and the independently checked
+  one-byte BombTeam component codes. These codes check that one view
+  contains players of a single team. They do not fill in a missing
+  combat report. Observer slots have no player result.
+* `controllers()` preserves every PlayerState.Owner write in physical order
+  with its raw bytes and previous write. `view_owners()` gives the separate
+  OwnerExclusivePlayerInfo.Owner writes grouped by view. `owner_at(view, t)`
+  distinguishes an absent write from an explicit zero.
+* `times()` lists the distinct owner-view update times. `votes_at(player, t)`
+  includes every view with a nonzero owner and a slot for this player at
+  the end of millisecond `t`. A later physical write at `t` counts. A write
+  at `t + 1` does not. Each vote retains separate field ordinals for the
+  controller, latest array and last explicit subject, AFK and status writes.
+  All ordinals start at zero in the main fields table.
+* `changes()` reports when the distinct set of `(afk, status)` pairs changes.
+  One pair gives `Consensus`, even with only one witness. No pairs gives
+  `Missing`. Multiple pairs give `Conflict`, including transitions between
+  different conflicts. `next_consensus(player, t)` intentionally looks ahead
+  to the first strictly later consensus change.
+* `coverage` counts original parent arrays, bits, changed slots, leaves and
+  expanded children. A base array and its owner-view copies are checked
+  independently. Only owner views vote. No child counts as a second update.
+
+The measured status range is 1 through 4. These numbers carry no asserted
+engine labels. A clear of a controller reference does not establish why it
+cleared. The result excludes account strings. Treat local actor histories
+and AFK observations as sensitive.
 
 ## Observe individual Events
 

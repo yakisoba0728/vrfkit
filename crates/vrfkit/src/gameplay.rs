@@ -9,10 +9,12 @@
 //! round table, Spike events and custody, reward lives and a corroborated death ledger. For
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
-//! preceding field writes. All observations remain provisional until the read
+//! preceding field writes. [`connections`] tracks independently owned AFK and
+//! status votes. All observations remain provisional until the read
 //! ends successfully. File order need not be timestamp order.
 
 mod actors;
+pub mod connections;
 mod identity;
 mod inputs;
 mod records;

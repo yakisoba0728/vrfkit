@@ -255,6 +255,18 @@ impl ArrayRoutePlan {
         Some(Self { layout, routes })
     }
 
+    /// Only the newer connection parent is expanded into child rows.
+    pub(crate) fn connection_parent(branch: &str) -> Option<u32> {
+        let routes = Self::pinned(branch)?.routes;
+        Some(
+            if routes.admits(MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation) {
+                47
+            } else {
+                50
+            },
+        )
+    }
+
     /// The three short fixtures wrote initial round reports only.
     pub(crate) fn supports_combat_participants(branch: &str) -> bool {
         Self::pinned(branch).is_some()
