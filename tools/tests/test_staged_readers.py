@@ -9,6 +9,7 @@ from unittest import mock
 from support import TempDirTestCase
 import atomic_io
 import extract_ability_outcomes as outcomes
+import extract_gameplay_effects as gas
 import extract_patch_effects as patch_report
 import extract_smoke_aim as smoke_report
 import test_extract_smoke_aim as smoke_fixture
@@ -59,6 +60,21 @@ class StagedReaderTests(TempDirTestCase):
             else:
                 self.fail("expected ability_health_order")
         self.assertTrue({"calls.ndjson", "links.ndjson"} <= {p.name for p, _ in handles})
+        self.assertEqual(leaked, [])
+
+    def test_main_changes_keeps_update_order_and_closes_on_early_exit(self):
+        root = self.tmp()
+        first = dict(population="fields", physical_row_ordinal=4, identity={"time_ms": 12},
+                     delta={"changed_items": [1, 2]})
+        rows = [dict(first, population="checkpoint_fields", physical_row_ordinal=0),
+                dict(first, delta=None, physical_row_ordinal=2), first, dict(first, physical_row_ordinal=5)]
+        (root / "windows.ndjson").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        with tracked_handles(root) as (handles, leaked, _):
+            with gas.main_changes(root) as changes:
+                self.assertEqual([next(changes) for _ in range(3)],
+                                 [(4, {"time_ms": 12}, 1), (4, {"time_ms": 12}, 2), (5, {"time_ms": 12}, 1)])
+        self.assertEqual([path.name for path, _ in handles], ["windows.ndjson"])
         self.assertEqual(leaked, [])
 
     def test_patch_effects_closes_volume_inputs_when_consumer_raises(self):

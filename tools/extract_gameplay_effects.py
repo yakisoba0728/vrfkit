@@ -8,10 +8,10 @@ explicit deletions, with no extrapolation to ability casts or player credit.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, ndjson_reader, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
 from export_scan import is_u32
 from check_checksum_types import chain_checksum
@@ -278,6 +278,30 @@ def _tally(counts, record):
         counts["deleted_items"] += len(delta["deleted_replication_ids"])
 
 
+def _tally_item(counts, observed, index, item):
+    counts["unresolved_definitions"] += item["definition_path"] is None
+    counts["evaluated_magnitudes"] += len(item["evaluated_magnitudes"])
+    counts["modified_attributes"] += len(item["modified_attributes"])
+    for attr in item["modified_attributes"]:
+        counts["unresolved_attribute_owners"] += attr["owner_path"] is None
+        if attr["owner_path"] == "AresAttributeSet":
+            observed[index].add(attr["name"])
+    context = item["context"]
+    for role in ("source", "causer", "associated"):
+        if context[f"{role}_net_guid"] is not None:
+            counts[f"{role}_references"] += 1
+            counts[f"{role}_unresolved"] += not (context[f"{role}_class"] or context.get(f"{role}_path"))
+
+
+@contextmanager
+def main_changes(directory):
+    """Read every decoded main-stream item update, keeping its physical row and identity."""
+    with ndjson_reader(directory, "windows") as windows:
+        yield ((w["physical_row_ordinal"], w["identity"], item)
+               for w in windows if w["population"] == "fields" and w["delta"] is not None
+               for item in w["delta"]["changed_items"])
+
+
 def write(export, stage):
     return _write(export, stage, None)
 
@@ -291,9 +315,8 @@ def _write(export, stage, pending):
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     routes = {s: {r: Counter(dict.fromkeys(METRICS, 0)) for r in ROUTES.values()} for s in STREAMS}
     reasons = Counter()
-    with (stage / "windows.ndjson").open("w", encoding="utf-8", newline="\n") as windows, \
-            (stage / "histories.ndjson").open("w", encoding="utf-8", newline="\n") as output:
-        histories = Histories(counts, output)
+    with ndjson_files(stage, ("windows", "histories")) as files:
+        histories = Histories(counts, files["histories"])
         for stream in STREAMS:
             checkpoint = stream == "checkpoint_fields"
             guids, actors = registries(export, checkpoint, labels=labels)
@@ -304,27 +327,14 @@ def _write(export, stage, pending):
                 for ordinal, row in rows:
                     i = snapshot_index(row, labels) if checkpoint else None
                     record = observation(row, ordinal, stream, build, declared.get(i), guids[i], actors[i])
-                    write_line(windows, record)
+                    write_line(files["windows"], record)
                     _tally(counts, record)
                     _tally(routes[stream][record["route"]], record)
                     if record["delta"] is None:
                         reasons[record["status"]] += 1
                     else:
                         for item in record["delta"]["changed_items"]:
-                            counts["unresolved_definitions"] += item["definition_path"] is None
-                            counts["evaluated_magnitudes"] += len(item["evaluated_magnitudes"])
-                            counts["modified_attributes"] += len(item["modified_attributes"])
-                            counts["unresolved_attribute_owners"] += sum(
-                                a["owner_path"] is None for a in item["modified_attributes"])
-                            for attr in item["modified_attributes"]:
-                                if attr["owner_path"] == "AresAttributeSet":
-                                    observed[i].add(attr["name"])
-                            context = item["context"]
-                            for role in ("source", "causer", "associated"):
-                                if context[f"{role}_net_guid"] is not None:
-                                    counts[f"{role}_references"] += 1
-                                    counts[f"{role}_unresolved"] += not (
-                                        context[f"{role}_class"] or context.get(f"{role}_path"))
+                            _tally_item(counts, observed, i, item)
                     if stream == "fields":
                         histories.update(record)
         histories.finish()

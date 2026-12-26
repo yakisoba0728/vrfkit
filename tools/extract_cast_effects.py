@@ -9,15 +9,14 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+from atomic_io import (load_manifest, run_report_cli,
                        staged_output, write_line, write_streams)
-from domain_report import source_files
+from domain_report import artifact_hashes
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
 import extract_ability_stats as stats
@@ -64,27 +63,22 @@ def context_groups(directory, counts):
     """Group by the exact four references/values, retaining each update.
     Exclude contexts that cannot identify three distinct dynamic actors."""
     groups = {}
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows:
-        for line in windows:
-            w = json.loads(line)
-            if w["population"] != "fields" or w["delta"] is None:
+    with gas.main_changes(directory) as changes:
+        for ordinal, row, item in changes:
+            counts["main_updates"] += 1
+            context = item["context"]
+            refs = tuple(context[k + "_net_guid"] for k in ("source", "causer", "associated"))
+            if len(set(refs)) < 3 or not all(v and not v & 1 for v in refs):
                 continue
-            row = w["identity"]
-            for item in w["delta"]["changed_items"]:
-                counts["main_updates"] += 1
-                context = item["context"]
-                refs = tuple(context[k + "_net_guid"] for k in ("source", "causer", "associated"))
-                if len(set(refs)) < 3 or not all(v and not v & 1 for v in refs):
-                    continue
-                key = (*refs, context["extra_word"])
-                if key not in groups:
-                    groups[key] = {**context, "updates": [], "cast_index": None}
-                groups[key]["updates"].append({
-                    "physical_row_ordinal": w["physical_row_ordinal"], "time_ms": row["time_ms"],
-                    "packet_id": row["packet_id"],
-                    "target_net_guid": row["actor_net_guid"], "component_net_guid": row["object_net_guid"],
-                    "replication_id": item["replication_id"], "definition_net_guid": item["definition_net_guid"]})
-                counts["candidate_updates"] += 1
+            key = (*refs, context["extra_word"])
+            if key not in groups:
+                groups[key] = {**context, "updates": [], "cast_index": None}
+            groups[key]["updates"].append({
+                "physical_row_ordinal": ordinal, "time_ms": row["time_ms"],
+                "packet_id": row["packet_id"],
+                "target_net_guid": row["actor_net_guid"], "component_net_guid": row["object_net_guid"],
+                "replication_id": item["replication_id"], "definition_net_guid": item["definition_net_guid"]})
+            counts["candidate_updates"] += 1
     return list(groups.values())
 
 
@@ -244,15 +238,13 @@ def write(export, stage):
                           + counts["invalid_state_writes"])
     reports = dict(contexts=groups, casts=index.casts, map_points=index.points, map_windows=clicks["recovery"]["windows"])
     write_streams(stage, **reports)
-    artifacts = ["effects/receipt.json", "state.ndjson", *(f"{name}.ndjson" for name in reports)]
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "word_checks": word_summary(groups),
         "context_statuses": Counter(r["status"] for r in groups),
         "point_statuses": Counter(p["status"] for p in index.points),
         "statistics_counts": result["counts"], "state_rejections": dict(evidence.invalid),
-        "artifacts_sha256": {name: sha(stage / name) for name in artifacts},
-        "tools_sha256": source_hashes(source_files(__file__)),
+        **artifact_hashes(stage, __file__, ("state", *reports), "effects"),
         "scope": (f"Same source and round, unique quantized effect location within {SPAWN_MS} ms of spawn, "
                   f"preceding item owner and slot. Map points require exact XY and Z + 65 within {CLICK_MS} ms. "
                   "Order counts observed casts only. The context word never selects the match."),

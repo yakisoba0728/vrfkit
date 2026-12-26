@@ -78,6 +78,22 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 domain_report.stream_hashes(stage, script, "missing")
 
+    def test_artifact_hashes_bind_nested_receipts_and_named_streams(self):
+        with TemporaryDirectory() as folder:
+            stage = Path(folder)
+            atomic_io.write_streams(stage, empty=(), ignored=[1])
+            (stage / "effects").mkdir()
+            (stage / "effects" / "receipt.json").write_bytes(b"{}\n")
+            for key, options in (("tools_sha256", {}), ("source_sha256", {"sources_key": "source_sha256"})):
+                actual = domain_report.artifact_hashes(stage, domain_report.__file__, ("empty",), "effects", **options)
+                self.assertEqual(set(actual), {"artifacts_sha256", key})
+                self.assertEqual(set(actual[key]), set(source_files(domain_report.__file__)))
+                self.assertEqual(actual["artifacts_sha256"], {
+                    "empty.ndjson": sha256(b"").hexdigest(), "effects/receipt.json": sha256(b"{}\n").hexdigest(),
+                })
+            with self.assertRaises(FileNotFoundError):
+                domain_report.artifact_hashes(stage, domain_report.__file__, ("empty",), "ground")
+
     def test_an_interrupted_collection_cannot_leave_a_report_or_open_streams(self):
         with TemporaryDirectory() as folder:
             dest = Path(folder) / "out"

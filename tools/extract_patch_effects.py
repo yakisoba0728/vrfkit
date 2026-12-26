@@ -19,9 +19,9 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+from atomic_io import (load_manifest, ndjson_reader, run_report_cli,
                        staged_output, write_line)
-from domain_report import source_files
+from domain_report import artifact_hashes
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
@@ -42,21 +42,16 @@ COUNTERS = (
 
 
 def effects(directory, actors):
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows:
-        for line in windows:
-            window = json.loads(line)
-            if window["population"] != "fields" or window["delta"] is None:
-                continue
-            for item in window["delta"]["changed_items"]:
-                if item["context"]["causer_net_guid"] in actors:
-                    yield window["physical_row_ordinal"], "effect", window["identity"], item
+    with gas.main_changes(directory) as changes:
+        for ordinal, row, item in changes:
+            if item["context"]["causer_net_guid"] in actors:
+                yield ordinal, "effect", row, item
 
 
 def volumes(directory):
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows, \
+    with ndjson_reader(directory, "windows") as windows, \
             (directory / "items.ndjson").open(encoding="utf-8") as items:
-        for line in windows:
-            window = json.loads(line)
+        for window in windows:
             size = sum(e["changed_items"] for e in window["entries"] or ())
             changes = [json.loads(s) for s in islice(items, size)]
             if len(changes) != size:
@@ -238,10 +233,7 @@ def write(export, stage):
         "schema_version": 1, "replay_build": manifest["replay_build"],
         "counts": dict(counts), "join_rejections": dict(errors),
         "window_rejections": {"effects": a["rejection_reasons"], "ground": b["rejection_reasons"]},
-        "artifacts_sha256": {name: sha(stage / name) for name in (
-            "effects/receipt.json", "ground/receipt.json", "patches.ndjson",
-            "observations.ndjson", "rejections.ndjson")},
-        "tools_sha256": source_hashes(source_files(__file__)),
+        **artifact_hashes(stage, __file__, ("patches", "observations", "rejections"), "effects", "ground"),
         "scope": ("Main-stream causer references with preceding cell and actor state. "
                   f"Last movement at or before the packet, age 0 to {patches.AGE_MS} ms. "
                   "XY containment only. No inferred hits, damage totals or player credit."),

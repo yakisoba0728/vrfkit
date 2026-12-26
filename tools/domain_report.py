@@ -43,6 +43,14 @@ def source_files(script):
     return tuple(sorted(found))
 
 
+def artifact_hashes(stage, script, streams, *reports, sources_key="tools_sha256"):
+    """Hash the named streams and the receipts of their nested reports."""
+    outputs = [*(f"{name}/receipt.json" for name in reports),
+               *(f"{name}.ndjson" for name in streams)]
+    hashes = report_hashes(stage, source_files(script), outputs=outputs)
+    return {"artifacts_sha256": hashes["output_sha256"], sources_key: hashes["source_sha256"]}
+
+
 def stream_hashes(stage, script, *streams, **aliases):
     """Preserve older flat receipts, using the same source digest for each alias."""
     outputs = (f"{name}.ndjson" for name in streams)

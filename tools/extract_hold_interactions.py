@@ -11,14 +11,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-import json
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import (load_manifest, run_report_cli, sha256_file as sha, source_hashes,
+from atomic_io import (load_manifest, ndjson_reader, run_report_cli,
                        staged_output, write_streams)
-from domain_report import source_files
+from domain_report import artifact_hashes
 from effect_links import witness
 import extract_gameplay_effects as effects
 import extract_input_actions as actions
@@ -157,8 +156,9 @@ def _target_confirmation(auth, user, original, start):
     return witnesses[0]
 
 
-def _holds(users, spans, guids, actors, authority, samples, clocks, spawns, points, inputs, counts):
-    for span in spans:
+def _holds(data):
+    users, counts, guids = data.users, data.counts, data.guids
+    for span in _spans(users, counts):
         first = users[span["start_user_index"]]
         owner = users[span["target_user_index"]]
         start = first["windows"][0]
@@ -167,16 +167,16 @@ def _holds(users, spans, guids, actors, authority, samples, clocks, spawns, poin
         component = owner["values"]["CurrentUsingComponent"]
         target = guids[component][1]
         tick = start["time_ms"]
-        auth = authority[target, component]
+        auth = data.authority[target, component]
         proof = _target_confirmation(auth, user, original, tick)
-        clock = clocks.get((actor, tick), [])
+        clock = data.clocks.get((actor, tick), [])
         transform = clock[0] if len(clock) == 1 and clock[0]["value"] is not None else None
         offset = transform["value"] - first["values"]["CurrentUsingStartTime"] if transform else None
         result = {**span, "character_net_guid": actor, "user_net_guid": user, "start_ms": tick,
                   "target_component_net_guid": component, "target_actor_net_guid": target,
-                  "target_path": guids.get(target, (None,))[0], "target_class": actors.get(target),
+                  "target_path": guids.get(target, (None,))[0], "target_class": data.actors.get(target),
                   "target_confirmation": proof, "transform_time": transform,
-                  "start_clock_offset_seconds": offset, "start_inputs": inputs.get((actor, tick), []),
+                  "start_clock_offset_seconds": offset, "start_inputs": data.inputs.get((actor, tick), []),
                   "end_ms": None, "elapsed_ms": None, "finish_type": None, "end_inputs": [],
                   "progress": None, "ultimate_points": None}
         if span["end_user_index"] is not None:
@@ -184,11 +184,11 @@ def _holds(users, spans, guids, actors, authority, samples, clocks, spawns, poin
             end = closing["windows"][0]
             t = end["time_ms"]
             result.update(end_ms=t, elapsed_ms=t - tick, finish_type=closing["values"].get("UseFinishType"),
-                          end_inputs=inputs.get((actor, t), []))
+                          end_inputs=data.inputs.get((actor, t), []))
             if proof and not any(tick < e["time_ms"] < t for e in auth):
-                result["progress"] = _progress(samples[target, component], tick, t, offset)
+                result["progress"] = _progress(data.samples[target, component], tick, t, offset)
             if span["status"] == "closed":
-                result["ultimate_points"] = _points(spawns, points, actor, start, end)
+                result["ultimate_points"] = _points(data.spawns, data.points, actor, start, end)
         counts[result["status"]] += 1
         counts["reciprocal_starts"] += proof is not None
         counts["clock_offsets"] += offset is not None
@@ -228,9 +228,8 @@ def _interaction_effects(holds, directory, counts):
         "Default__Buff_RemoveObject_C", "Default__Buff_Grenadier_AllyRechargingUsable_C",
     }
     starts = defaultdict(list)
-    with (directory / "histories.ndjson").open(encoding="utf-8") as histories:
-        for line in histories:
-            item = json.loads(line)
+    with ndjson_reader(directory, "histories") as histories:
+        for item in histories:
             if item["definition_path"] in definitions:
                 starts[item["actor_net_guid"], item["first_time_ms"]].append(item)
                 counts["histories"] += 1
@@ -252,118 +251,118 @@ def _interaction_effects(holds, directory, counts):
     counts["histories_without_start"] = sum(len(starts[k]) for k in starts.keys() - used)
 
 
+class _Evidence:
+    """Separate field, clock and input passes preserve source order in rejections."""
+
+    def __init__(self, manifest, registry, classes):
+        self.build = manifest["replay_build"]
+        self.declared = main_declarations(manifest)
+        self.guids, self.actors = registry[None], classes[None]
+        self.counts = Counter(dict.fromkeys(COUNTS, 0))
+        self.reasons, self.association_errors = Counter(), Counter()
+        self.users, self.spawns, self.rejections = [], [], []
+        self.authority, self.samples, self.clocks, self.points, self.inputs = (defaultdict(list) for _ in range(5))
+
+    def reject(self, reason, **detail):
+        self.counts["rejected"] += 1
+        self.reasons[reason] += 1
+        self.rejections.append({"reason": reason, **detail})
+
+    def value(self, reader, record, *args):
+        ordinal, row = record
+        try:
+            value = reader(row, self.declared, *args)
+        except WireError as error:
+            rejected = witness(row, ordinal, None)
+            self.reject(str(error), windows=[rejected])
+            return rejected
+        return witness(row, ordinal, value)
+
+    def usable(self, key, rows):
+        target = []
+        for record in rows:
+            if record[1]["field_name"] == "HighestProgress":
+                self.counts["progress_samples"] += 1
+                self.samples[key].append(self.value(wire.progress, record, self.guids, self.build))
+            else:
+                target.append(record)
+        if target:
+            self.counts["auth_packets"] += 1
+            try:
+                ref = wire.target_user(target, self.declared, self.guids, self.build)
+            except WireError as error:
+                self.reject(str(error), windows=[witness(r, i, None) for i, r in target])
+                ref = None
+            self.authority[key].append({"time_ms": target[0][1]["time_ms"], "user_net_guid": ref,
+                                        "windows": [witness(r, i, ref) for i, r in target]})
+
+    def read_fields(self, export, pending, times, gas):
+        with closing(_fields(export, collect=(pending, times, *gas.values()))) as source:
+            for key, fields in groupby(source, _packet_key):
+                _, _, _, actor, obj, group = key
+                if group == wire.USER:
+                    self.users.append(_packet(list(fields), self.declared, self.guids, self.build,
+                                              len(self.users), self.counts, self.reasons))
+                elif group == wire.USABLE:
+                    self.usable((actor, obj), fields)
+                else:
+                    for record in fields:
+                        name = record[1]["field_name"]
+                        dest = self.spawns if name == wire.SPAWN else self.points[actor, name]
+                        dest.append(self.value(wire.state_value, record, self.build))
+
+        queries = {(user["windows"][0]["actor_net_guid"], user["windows"][0]["time_ms"])
+                   for user in self.users if user["kind"] in ("start", "rewrite")}
+        with closing(times.dict_rows(export / "fields.parquet")) as rows:
+            for ordinal, row in rows:
+                key = row["actor_net_guid"], row["time_ms"]
+                if key in queries:
+                    self.clocks[key].append(self.value(wire.transform_time, (ordinal, row), self.actors))
+
+    def read_inputs(self, export, manifest, pending):
+        counts = Counter()
+        captured = actions.observations(export, manifest, counts, self.association_errors,
+                                        collected=pending, want=lambda data: data["tag"] == 10)
+        with closing(captured):
+            for record in captured:
+                if record["input"] is None:
+                    self.reject("input_" + record["status"], input_record=record)
+                    continue
+                self.counts["interaction_inputs"] += 1
+                link = record["association"]
+                if link["status"] == "mapped":
+                    self.inputs[link["character_net_guid"], record["identity"]["time_ms"]].append(record)
+        self.counts["input_calls"] = counts["calls"]
+
+
 def write(export, stage, *, with_effects=False):
     manifest = load_manifest(export)
-    build = manifest["replay_build"]
-    declared = main_declarations(manifest)
-    registry, classes = registries(export, False)
-    guids, actors = registry[None], classes[None]
-    counts = Counter(dict.fromkeys(COUNTS, 0))
-    reasons, input_counts, association_errors = Counter(), Counter(), Counter()
-    users, spawns, rejections = [], [], []
-    authority, samples, clocks, points, inputs = (defaultdict(list) for _ in range(5))
-
-    def reject(reason, rows):
-        counts["rejected"] += 1
-        reasons[reason] += 1
-        rejections.append({"reason": reason, "windows": [witness(r, i, None) for i, r in rows]})
-
+    data = _Evidence(manifest, *registries(export, False))
     limit = max(1, PENDING_LIMIT // (3 if with_effects else 2))
     pending = actions.pending_rows(limit_bytes=limit)
     times = PendingTuples(_clocks, COLUMNS, limit_bytes=limit)
     gas = {"fields": effects._pending("fields", limit)} if with_effects else {}
-    with closing(_fields(export, collect=(pending, times, *gas.values()))) as source:
-        for key, fields in groupby(source, _packet_key):
-            rows = list(fields)
-            _, _, _, a, o, group = key
-            if group == wire.USER:
-                users.append(_packet(rows, declared, guids, build, len(users), counts, reasons))
-            elif group == wire.USABLE:
-                target = []
-                for ordinal, row in rows:
-                    if row["field_name"] != "HighestProgress":
-                        target.append((ordinal, row))
-                        continue
-                    counts["progress_samples"] += 1
-                    try:
-                        value = wire.progress(row, declared, guids, build)
-                    except WireError as error:
-                        reject(str(error), [(ordinal, row)])
-                        value = None
-                    samples[a, o].append(witness(row, ordinal, value))
-                if target:
-                    counts["auth_packets"] += 1
-                    try:
-                        ref = wire.target_user(target, declared, guids, build)
-                    except WireError as error:
-                        reject(str(error), target)
-                        ref = None
-                    authority[a, o].append({"time_ms": target[0][1]["time_ms"], "user_net_guid": ref,
-                                            "windows": [witness(r, i, ref) for i, r in target]})
-            else:
-                for ordinal, row in rows:
-                    try:
-                        value = wire.state_value(row, declared, build)
-                    except WireError as error:
-                        reject(str(error), [(ordinal, row)])
-                        value = None
-                    name = row["field_name"]
-                    dest = spawns if name == wire.SPAWN else points[a, name]
-                    dest.append(witness(row, ordinal, value))
+    data.read_fields(export, pending, times, gas)
+    data.read_inputs(export, manifest, pending)
 
-    spans = _spans(users, counts)
-    queries = {(user["windows"][0]["actor_net_guid"], user["windows"][0]["time_ms"])
-               for user in users if user["kind"] in ("start", "rewrite")}
-    with closing(times.dict_rows(export / "fields.parquet")) as rows:
-        for ordinal, row in rows:
-            key = row["actor_net_guid"], row["time_ms"]
-            if key not in queries:
-                continue
-            try:
-                value = wire.transform_time(row, declared, actors)
-            except WireError as error:
-                reject(str(error), [(ordinal, row)])
-                value = None
-            clocks[key].append(witness(row, ordinal, value))
-
-    captured = actions.observations(export, manifest, input_counts, association_errors,
-                                    collected=pending, want=lambda data: data["tag"] == 10)
-    with closing(captured):
-        for record in captured:
-            if record["input"] is None:
-                reason = "input_" + record["status"]
-                rejections.append({"reason": reason, "input_record": record})
-                reasons[reason] += 1
-                counts["rejected"] += 1
-                continue
-            counts["interaction_inputs"] += 1
-            link = record["association"]
-            if link["status"] == "mapped":
-                inputs[link["character_net_guid"], record["identity"]["time_ms"]].append(record)
-    counts["input_calls"] = input_counts["calls"]
-
-    holds = _holds(users, spans, guids, actors, authority, samples, clocks, spawns, points, inputs, counts)
-    hashes = {}
+    holds = _holds(data)
     effect_counts = None
     if with_effects:
         upstream = effects._extract(export, stage / "effects", gas)
-        hashes["effects/receipt.json"] = sha(stage / "effects" / "receipt.json")
         if rejected := upstream["counts"]["rejected"]:
-            reasons["effect_window"] += rejected
-            counts["rejected"] += rejected
+            data.reasons["effect_window"] += rejected
+            data.counts["rejected"] += rejected
         effect_counts = dict.fromkeys(("histories", "holds_with_observations", "holds_with_multiple",
                                        "same_end", "histories_without_start"), 0)
         holds = _interaction_effects(holds, stage / "effects", effect_counts)
-    reports = dict(users=users, holds=holds, rejections=rejections)
+    reports = dict(users=data.users, holds=holds, rejections=data.rejections)
     write_streams(stage, **reports)
-    for name in reports:
-        hashes[f"{name}.ndjson"] = sha(stage / f"{name}.ndjson")
+    nested = ("effects",) if with_effects else ()
     return {
-        "schema_version": 1, "replay_build": build, "counts": dict(counts),
+        "schema_version": 1, "replay_build": data.build, "counts": dict(data.counts),
         "effect_counts": effect_counts,
-        "rejection_reasons": dict(reasons), "input_association_errors": dict(association_errors),
-        "artifacts_sha256": hashes,
-        "source_sha256": source_hashes(source_files(__file__)),
+        "rejection_reasons": dict(data.reasons), "input_association_errors": dict(data.association_errors),
+        **artifact_hashes(stage, __file__, reports, *nested, sources_key="source_sha256"),
         "scope": "Main-stream holds. Same-time inputs and point writes do not establish credit.",
     }
 

@@ -10,14 +10,13 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
 import math
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_streams
+from atomic_io import load_manifest, ndjson_reader, run_report_cli, sha256_file as sha, staged_output, write_streams
 from domain_report import stream_hashes
 from effect_links import witness
 import extract_gameplay_effects as gas
@@ -134,36 +133,30 @@ def add_effects(zones, directory):
                 key = (zone["zone_net_guid"], cast["ability_net_guid"], cast["caster_net_guid"],
                        player["character_net_guid"])
                 targets[key] = (zone["start_ms"], player)
-    with (directory / "windows.ndjson").open(encoding="utf-8") as src:
-        for line in src:
-            row = json.loads(line)
-            if row["population"] != "fields" or not row["delta"]:
+    with gas.main_changes(directory) as changes:
+        for ordinal, identity, item in changes:
+            ctx = item["context"]
+            key = (ctx["causer_net_guid"], ctx["associated_net_guid"], ctx["source_net_guid"],
+                   identity["actor_net_guid"])
+            if key not in targets:
                 continue
-            identity = row["identity"]
-            for item in row["delta"]["changed_items"]:
-                ctx = item["context"]
-                key = (ctx["causer_net_guid"], ctx["associated_net_guid"], ctx["source_net_guid"],
-                       identity["actor_net_guid"])
-                if key not in targets:
-                    continue
-                start, player = targets[key]
-                dt = identity["time_ms"] - start
-                same_tick = item["definition_path"] == BUFF and dt == 0
-                player["effects"].append({"physical_row_ordinal": row["physical_row_ordinal"],
-                                          "component_net_guid": identity["object_net_guid"],
-                                          "definition_path": item["definition_path"],
-                                          "replication_id": item["replication_id"], "offset_ms": dt,
-                                          "same_tick_lift": same_tick, "history": None,
-                                          "delete_minus_removal_ms": None})
-                if same_tick:
-                    ref = (identity["actor_net_guid"], identity["object_net_guid"],
-                           item["replication_id"], row["physical_row_ordinal"])
-                    first[ref] = (player["effects"][-1], (player["force"] or {}).get("removed_at_ms"))
-                observed["matches"] += 1
-                observed["same_tick_lifts"] += same_tick
-    with (directory / "histories.ndjson").open(encoding="utf-8") as src:
-        for line in src:
-            data = json.loads(line)
+            start, player = targets[key]
+            dt = identity["time_ms"] - start
+            same_tick = item["definition_path"] == BUFF and dt == 0
+            player["effects"].append({"physical_row_ordinal": ordinal,
+                                      "component_net_guid": identity["object_net_guid"],
+                                      "definition_path": item["definition_path"],
+                                      "replication_id": item["replication_id"], "offset_ms": dt,
+                                      "same_tick_lift": same_tick, "history": None,
+                                      "delete_minus_removal_ms": None})
+            if same_tick:
+                ref = (identity["actor_net_guid"], identity["object_net_guid"],
+                       item["replication_id"], ordinal)
+                first[ref] = (player["effects"][-1], (player["force"] or {}).get("removed_at_ms"))
+            observed["matches"] += 1
+            observed["same_tick_lifts"] += same_tick
+    with ndjson_reader(directory, "histories") as histories:
+        for data in histories:
             ref = (data["actor_net_guid"], data["object_net_guid"], data["replication_id"], data["first_row_ordinal"])
             if ref in first:
                 effect, removal = first[ref]
