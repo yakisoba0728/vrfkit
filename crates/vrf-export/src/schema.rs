@@ -4,7 +4,7 @@
 
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::{BinaryArray, BooleanArray, StringArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
 
@@ -112,14 +112,22 @@ fn optional_binary_values<'a>(
 ) -> Result<BinaryArray, ExportError> {
     let rows = values.len();
     let bytes = column_bytes(values.clone().map(|value| value.map_or(0, <[u8]>::len)))?;
-    let mut builder = BinaryBuilder::with_capacity(rows, bytes);
-    for value in values {
-        match value {
-            Some(value) => builder.append_value(value),
-            None => builder.append_null(),
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut data = Vec::with_capacity(bytes);
+    offsets.push(0);
+    let valid = bitmap(values.map(|value| {
+        if let Some(slice) = value {
+            data.extend_from_slice(slice);
         }
-    }
-    Ok(builder.finish())
+        // column_bytes checked every prefix fits an Arrow i32 offset.
+        offsets.push(data.len() as i32);
+        value.is_some()
+    }));
+    Ok(BinaryArray::new(
+        OffsetBuffer::new(offsets.into()),
+        data.into(),
+        nulls(valid),
+    ))
 }
 
 /// Declares a table's columns once, in file order. `$schema()` is the Arrow
@@ -574,6 +582,14 @@ mod tests {
                 let expected = Int64Array::from_iter(ints.clone());
                 let actual = optional_primitive::<Int64Type>(ints);
                 assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.nulls(), expected.nulls());
+
+                let payloads: [&[u8]; 4] = [b"", b"x", b"abc", &[0xff; 137]];
+                let slices = (0..len).map(|i| present(i).then_some(payloads[i % 4]));
+                let expected = BinaryArray::from_iter(slices.clone());
+                let actual = optional_binary_values(slices).unwrap();
+                assert_eq!(actual.values(), expected.values());
+                assert_eq!(actual.value_offsets(), expected.value_offsets());
                 assert_eq!(actual.nulls(), expected.nulls());
 
                 let bools = (0..len).map(|i| present(i).then_some(i % 3 == 1));
