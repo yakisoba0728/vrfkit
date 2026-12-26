@@ -1072,6 +1072,26 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(multiple.to_pylist(), [False, True, True, False, False])
         self.assertEqual(wire.value_masks(batch), (any_value, None))
 
+    def test_text_filters_reject_labels_that_only_match_after_coercion(self):
+        match = wire.field_pairs([("1", "1")])
+        for name in ("group_path", "field_name"):
+            for values in (pa.array([b"1"]), pa.array([1]), pa.array([None], pa.int32())):
+                for keys in (values, values.dictionary_encode()):
+                    batch = pa.table({**dict.fromkeys(("group_path", "field_name"), ["1"]), name: keys})
+                    for reader, args in ((wire.text, (name,)), (wire.text_mask, (name, wire.pc.equal, "1")),
+                                         (match, ())):
+                        with self.subTest(name=name, kind=keys.type, reader=reader.__name__):
+                            with self.assertRaisesRegex(wire.InputError, name):
+                                reader(batch, *args)
+
+    def test_death_events_require_text_group_even_when_no_event_matches(self):
+        root = self.tmp()
+        for labels in (pa.array([b"characterDeath"]), pa.array([], pa.int32())):
+            table = pa.table({"group": labels, "word1": [2] * len(labels), "time1": [30] * len(labels)})
+            pq.write_table(table, root / "events.parquet")
+            with self.subTest(kind=labels.type), self.assertRaisesRegex(wire.InputError, "group"):
+                list(wire.character_deaths(root))
+
     def test_text_casts_a_dictionary_column_to_strings(self):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
         self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])

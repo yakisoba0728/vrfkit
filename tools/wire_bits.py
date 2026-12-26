@@ -669,6 +669,7 @@ def character_deaths(export):
     """
     columns = ["group", "time1", "word1"]
     table = read_parquet(export / "events.parquet", columns=columns)
+    require_text_columns(table.schema, "group")
     for ordinal, row in enumerate(column_records(table.select(columns))):
         if row["group"] == "characterDeath":
             for key in ("time1", "word1"):
@@ -704,29 +705,24 @@ def value_masks(batch, *, with_overlap=False):
     return populated, overlap
 
 
+def _require_text(kind, name):
+    if pa.types.is_dictionary(kind):
+        kind = kind.value_type
+    if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
+        raise InputError(f"expected a string column for {name}")
+
+
 def require_text_columns(schema, *names):
     """Reject non-text labels before casting them to strings for a mask or join."""
     for name in names:
-        kind = schema.field(name).type
-        if pa.types.is_dictionary(kind):
-            kind = kind.value_type
-        if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
-            raise InputError(f"expected a string column for {name}")
+        _require_text(schema.field(name).type, name)
 
 
 def text(batch, name):
     """A batch column as strings, for Arrow-side masks."""
-    return pc.cast(batch.column(name), pa.string())
-
-
-def property_names(column):
-    """Strip the GUID suffix once per distinct name, including in plain exports."""
-    if isinstance(column, pa.ChunkedArray):
-        return pa.chunked_array([property_names(chunk) for chunk in column.chunks], type=pa.string())
-    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
-        column = pc.dictionary_encode(pc.cast(column, pa.string()))
-    names = pc.replace_substring_regex(column.dictionary, PROPERTY_SUFFIX.pattern, "")
-    return names.take(column.indices)
+    column = batch.column(name)
+    _require_text(column.type, name)
+    return pc.cast(column, pa.string())
 
 
 def _string_dictionary(column):
@@ -765,15 +761,17 @@ def field_pairs(pairs):
         raise ValueError("field_pairs supports at most 64 distinct groups")
     dtype = pa.uint8() if len(groups) <= 8 else pa.uint64()
 
-    def flags(column, lookup):
+    def flags(batch, name, lookup):
+        column = batch.column(name)
         if _string_dictionary(column):
             return string_codes(column, lambda word: lookup.get(word, 0), dtype)
         keys = pa.array(list(lookup), pa.string())
-        return pa.array(list(lookup.values()), dtype).take(pc.index_in(pc.cast(column, pa.string()), keys))
+        indices = pc.index_in(text(batch, name), keys)
+        return pa.array(list(lookup.values()), dtype).take(indices)
 
     def mask(batch):
-        left = flags(batch.column("group_path"), groups)
-        right = flags(batch.column("field_name"), names)
+        left = flags(batch, "group_path", groups)
+        right = flags(batch, "field_name", names)
         return pc.fill_null(pc.not_equal(pc.bit_wise_and(left, right), pa.scalar(0, dtype)), False)
 
     return mask

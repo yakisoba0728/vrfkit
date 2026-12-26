@@ -227,7 +227,8 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True, collect=(pending,))
+    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True,
+                         text_columns=("group_path", "field_name"), collect=(pending,))
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
         first_call, writes = len(calls), []
         for ordinal, row in frame:
