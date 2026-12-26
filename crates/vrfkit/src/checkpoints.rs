@@ -55,7 +55,9 @@ pub enum CheckpointEvent<'a> {
         checkpoint: &'a CheckpointMetadata,
         records: ReplayRecords<'a>,
         /// Exact content-block boundaries, including empty blocks. Field-row
-        /// offsets count checkpoint fields across all snapshots, as in the CLI.
+        /// offsets count checkpoint fields across all snapshots for a stream
+        /// read, as in the CLI. An explicit [`crate::CheckpointReader`] read
+        /// starts at field row zero for the requested snapshot.
         blocks: &'a [CheckpointBlockRecord],
     },
     /// This snapshot completed, but a later main or checkpoint chunk may fail.

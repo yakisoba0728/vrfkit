@@ -22,6 +22,14 @@ pub enum CliError {
     #[error("frame error: {0}")]
     Frame(#[from] vrf_frame::FrameError),
 
+    /// An explicit random-access read requested a missing ordinal.
+    #[error("checkpoint #{index} outside the {count} indexed snapshots")]
+    CheckpointIndex { index: u32, count: usize },
+
+    /// The caller's checkpoint index budget would have been exceeded.
+    #[error("checkpoint index exceeds the {limit}-entry limit")]
+    CheckpointIndexLimit { limit: usize },
+
     #[error("checkpoint {checkpoint}: {error}")]
     CheckpointSchema {
         checkpoint: String,

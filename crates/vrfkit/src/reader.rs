@@ -437,18 +437,26 @@ fn read_input<E>(
         &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError>,
 ) -> Result<ReplaySummary, ReadError<E>> {
+    with_consumer_error(|stop| {
+        read_main_stream(
+            metadata,
+            options,
+            |event| consumer(event).map_err(&mut *stop),
+            chunks,
+        )
+    })
+}
+
+// The internal walker transports CliError only. Restore the original
+// callback error ahead of any later failure encountered while unwinding.
+pub(crate) fn with_consumer_error<T, E>(
+    read: impl FnOnce(&mut dyn FnMut(E) -> CliError) -> Result<T, CliError>,
+) -> Result<T, ReadError<E>> {
     let mut consumer_error = None;
-    let result = read_main_stream(
-        metadata,
-        options,
-        |event| {
-            consumer(event).map_err(|error| {
-                consumer_error = Some(error);
-                CliError::Usage("replay consumer stopped".to_owned())
-            })
-        },
-        chunks,
-    );
+    let result = read(&mut |error| {
+        consumer_error = Some(error);
+        CliError::Usage("replay consumer stopped".to_owned())
+    });
     match consumer_error {
         Some(error) => Err(ReadError::Consumer(error)),
         None => result.map_err(ReadError::Replay),
@@ -488,13 +496,13 @@ impl RowCounts {
 
 /// Decode one checkpoint chunk after the `seen` ones, handing `consumer` its
 /// events in the decoder's order and then its summary, which is returned.
-fn read_checkpoint(
+pub(crate) fn read_checkpoint(
     payload: &[u8],
     replay: &Replay<'_>,
     options: ReadOptions,
     seen: &CheckpointTotals,
     snapshot: &mut Vec<u8>,
-    consumer: &mut impl FnMut(ReplayEvent<'_>) -> Result<(), CliError>,
+    mut consumer: impl FnMut(CheckpointEvent<'_>) -> Result<(), CliError>,
 ) -> Result<CheckpointSummary, CliError> {
     let mut stats = ExportStats::default();
     let decoded = decode_checkpoint(
@@ -529,11 +537,11 @@ fn read_checkpoint(
                     }
                 }
             };
-            consumer(ReplayEvent::Checkpoint(event))
+            consumer(event)
         },
     )?;
     let summary = decoded.into_summary(stats);
-    consumer(ReplayEvent::Checkpoint(CheckpointEvent::Summary(&summary)))?;
+    consumer(CheckpointEvent::Summary(&summary))?;
     Ok(summary)
 }
 
@@ -579,7 +587,7 @@ fn read_main_stream(
                     options,
                     &checkpoints,
                     &mut snapshot,
-                    &mut consumer,
+                    |event| consumer(ReplayEvent::Checkpoint(event)),
                 )?;
                 checkpoints.absorb(&summary);
             }

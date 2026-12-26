@@ -53,6 +53,7 @@ pub use checkpoints::{CheckpointEvent, CheckpointMetadata, CheckpointSummary, Ch
 pub use error::CliError as ReplayError;
 pub use oracle::Verdict as ValidationVerdict;
 pub use reader::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
+pub use reader_input::index::{CheckpointLocation, CheckpointReader};
 pub use vrf_container::{EventChunk, Preamble};
 pub use vrf_decode::OverlayErrorRow;
 pub use vrf_export::{

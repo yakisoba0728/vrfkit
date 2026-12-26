@@ -1,5 +1,7 @@
 //! Slice and file chunk sources shared by the Reader and CLI decode passes.
 
+pub mod index;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

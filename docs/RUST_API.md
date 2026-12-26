@@ -581,6 +581,67 @@ that optional ID alongside the original `ContainerError`. See the
 [final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.
 
+## Direct checkpoint reads
+
+For a file-backed snapshot query, open a `CheckpointReader`. The index
+uses file order and stores the transmitted times separately. It works
+without the `export` feature.
+
+```rust
+use std::convert::Infallible;
+use vrfkit::{CheckpointEvent, CheckpointReader, ReadOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = CheckpointReader::open("match.vrf")?;
+    let Some(location) = file.at_or_before(90_000) else {
+        return Ok(());
+    };
+    let mut fields = 0_u64;
+    let summary = file.read(location.checkpoint_index, ReadOptions::default(), |event| {
+        if let CheckpointEvent::Records { records, .. } = event {
+            fields += records.fields.len() as u64;
+        }
+        Ok::<(), Infallible>(())
+    })?;
+    assert_eq!(fields, summary.field_rows);
+    println!("{} fields at {} ms", fields, location.time1);
+    Ok(())
+}
+```
+
+- `metadata()` returns the preamble. `checkpoints()` lends the locations in
+  file order. Each has the zero-based checkpoint index, absolute outer
+  header offset, chunk payload size, archive size and both header times.
+- `at_or_before(ms)` selects the greatest `time1` at or below the requested
+  time. Ties select the later file ordinal. Times may be out of order.
+  The result is `None` before every snapshot. The reader returns the
+  snapshot itself and makes no claim about the state between snapshots.
+- `read(index, options, callback)` emits only that checkpoint's callbacks,
+  including its summary, and returns the detached summary on success. An
+  explicit seek always reads its target. The `checkpoints` option only
+  controls stream traversal. Schema limits, movement and wire options apply
+  to each read. Block `field_row_start` begins at zero in each direct read.
+  Sequential callbacks retain the global checkpoint table offset.
+- Repeated reads, backward seeks and reads after a failed callback or
+  archive all start with fresh decoding state. Unknown ordinals return
+  `ReadError::Replay(ReplayError::CheckpointIndex { .. })` before callbacks.
+
+Opening validates the preamble, outer extents and checkpoint headers.
+Malformed headers stop indexing. The scan skips archive bodies, ReplayData
+and Event bodies. Selected snapshots use the stream decoder and its size
+limits. The index holds no account or declaration text from the snapshots.
+`open_with_limit(path, maximum)` bounds the retained location count. The
+default is 1,048,576 entries and refusal is
+`ReplayError::CheckpointIndexLimit`. The reader reuses one encoded and one
+decoded buffer across seeks. Keep the file unchanged while it is open.
+Length changes and selected header mismatches can be detected, but this
+cannot guarantee isolation from concurrent same-length edits.
+
+At the container layer, `vrf_container::read_checkpoint_header_with_id`
+reads the three bounded strings and three fixed words at the start of a
+range-checked checkpoint payload. The returned `CheckpointHeader.archive`
+range is relative to the payload and the input is left at its start.
+
 ## Migrating from 0.8.2 to 0.9.0
 
 CLI arguments and Parquet column schemas are unchanged (new manifest keys and

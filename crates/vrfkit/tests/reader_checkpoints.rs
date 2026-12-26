@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "reader_checkpoints/index.rs"]
+mod index;
 
 use std::convert::Infallible;
 use std::error::Error;
