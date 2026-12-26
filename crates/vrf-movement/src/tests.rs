@@ -1257,3 +1257,25 @@ fn a_nonempty_rpc_must_end_with_its_own_zero_handle() {
     assert_eq!(decode(&[false]).0.error_count, 1);
     assert_eq!(decode(&[]).0.error_count, 0);
 }
+
+#[test]
+fn null_character_references_cannot_attribute_a_component() {
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    // Both the fast prefix and a replacement in the ordinary property loop.
+    for previous in [false, true] {
+        let mut update = BitWriter::new();
+        if previous {
+            update
+                .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
+                .int_packed(32)
+                .u32(22);
+        }
+        update.extend_bits(&update_with_stream(0, &stream));
+        let array = updates_array(&[update, update_with_stream(44, &stream)]);
+        let (counts, moves) = decode(&wrap_updates_array(&array));
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].shooter_character_net_guid, 44);
+        assert_eq!(counts.component_streams, 1);
+        assert_eq!(counts.error_count, 1, "the orphaned stream");
+    }
+}

@@ -230,12 +230,12 @@ fn decode_single_update<const RAW: bool>(
                 // `reader` is past the whole stream before it is decoded, so a
                 // failure inside it cannot misplace the next handle.
                 let mut stream = reader.sub_reader(u64::from(payload_bits))?;
-                if let Some(guid) = shooter_guid {
+                if let Some(guid) = shooter_guid.filter(|guid| *guid != 0) {
                     attempt_component::<RAW>(&mut stream, guid, context, result, emit);
                 } else {
-                    // No GUID: handle 2 was not 32 bits (counted above) or has
-                    // not arrived, and a single pass cannot rewind to it, so
-                    // the moves are dropped. An update hitting both adds two.
+                    // Handle 2 can be missing, null (the no-object marker)
+                    // or malformed (counted separately). Do not reuse a
+                    // previous GUID or apply one arriving later.
                     result.error_count += 1;
                 }
                 context.component_ordinal += 1;
