@@ -44,7 +44,9 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 - This private library uses Rust 2024 and forbids unsafe code. The optional
   x86 intrinsics, async adapters, wasm bindings, command, benchmarks,
   upstream fixture tests and unused dependencies are omitted. The portable
-  implementation and synchronous read interface are retained.
+  implementation and synchronous read interface are retained. Input
+  slices are borrowed directly. A stream reader reuses a single buffer
+  for compressed quanta, with no future polling.
 - When updating, review every path back into entropy decoding, rerun
   `cargo +1.86.0 test -p oozextract --lib --locked` and compare the
   workspace's replay exports. Keep the path dependency until an upstream

@@ -1,15 +1,12 @@
 pub(crate) mod error;
 pub(crate) mod input;
 
-use crate::algorithm::{Algorithm, Leviathan};
-use crate::algorithm::{Bitknit, BitknitState, Kraken};
-use crate::algorithm::{Lzna, LznaState};
-use crate::algorithm::{Mermaid, repeat_match};
+use crate::algorithm::{
+    Algorithm, Bitknit, BitknitState, Kraken, Leviathan, Lzna, LznaState, Mermaid, repeat_match,
+};
 use crate::decoder::Core;
-use crate::ooz::error::End::{Idx, Len};
 use crate::ooz::error::{ErrorContext, OozError, Res, ResultBuilder, WithContext};
-use crate::ooz::input::{Input, Slice};
-use futures::FutureExt;
+use crate::ooz::input::{Input, Reader};
 use std::io::Read;
 
 #[derive(Debug, Default)]
@@ -22,7 +19,7 @@ pub enum DecoderType {
     Leviathan = 0xC,
 }
 
-/// Header in front of each 256k block
+/// Header in front of each 256 KiB block.
 #[derive(Debug, Default)]
 pub struct BlockHeader {
     /// Type of decoder used
@@ -44,8 +41,7 @@ pub(crate) const LARGE_BLOCK: usize = 0x40000;
 impl BlockHeader {
     fn block_size(&self) -> usize {
         match self.decoder_type {
-            DecoderType::Lzna => SMALL_BLOCK,
-            DecoderType::Bitknit => SMALL_BLOCK,
+            DecoderType::Lzna | DecoderType::Bitknit => SMALL_BLOCK,
             _ => LARGE_BLOCK,
         }
     }
@@ -54,31 +50,21 @@ impl BlockHeader {
 /// Additional header in front of each large or small block ("quantum").
 #[derive(Debug)]
 pub enum QuantumHeader {
-    Compressed {
-        /// The compressed size of this quantum. If this value is 0 it means
-        /// the quantum is a special quantum such as memset.
-        compressed_size: usize,
-    },
-    WholeMatch {
-        // Whether the whole block matched a previous block
-        whole_match_distance: usize,
-    },
-    Memset {
-        value: u8,
-    },
+    Compressed { compressed_size: usize },
+    WholeMatch { whole_match_distance: usize },
+    Memset { value: u8 },
     Uncompressed,
 }
 
 /// Decompresses one independent Oodle stream per read call. Adaptive
 /// probability models persist across quanta within that call only.
 pub struct Extractor {
-    pos: usize,
+    pos: u64,
     header: BlockHeader,
     bitknit_state: Option<BitknitState>,
     lzna_state: Option<LznaState>,
-    scratch: Box<[u8; LARGE_BLOCK]>,
-    tmp: Box<[u8; LARGE_BLOCK]>,
-    buf: bytes::BytesMut,
+    scratch: Box<[u8]>,
+    tmp: Box<[u8]>,
 }
 
 impl Extractor {
@@ -88,223 +74,141 @@ impl Extractor {
             header: Default::default(),
             bitknit_state: None,
             lzna_state: None,
-            scratch: Box::new([0; LARGE_BLOCK]),
-            tmp: Box::new([0; LARGE_BLOCK]),
-            buf: bytes::BytesMut::zeroed(LARGE_BLOCK),
+            scratch: vec![0; LARGE_BLOCK].into_boxed_slice(),
+            tmp: vec![0; LARGE_BLOCK].into_boxed_slice(),
         }
     }
-}
 
-impl Extractor {
-    /// Extracts from an instance of [`std::io::Read`]
-    ///
-    /// Input is assumed to be buffered; wrapping unbuffered input with [`std::io::BufReader`] may improve performance
-    ///
-    /// `output` should be exactly large enough to hold the uncompressed data
+    /// Fill `output` from one stream. Pass the exact uncompressed size.
+    /// A [`std::io::BufReader`] can reduce small header reads for files.
     pub fn read<In: Read>(&mut self, input: &mut In, output: &mut [u8]) -> Result<usize, OozError> {
-        self.read_sync(input, output)
+        self.read_sync(&mut Reader::new(input), output)
     }
 
-    /// Extracts from a byte slice
-    ///
-    /// `output` should be exactly large enough to hold the uncompressed data
-    pub fn read_from_slice(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, OozError> {
-        self.read_sync(&mut Slice { buf: input, pos: 0 }, output)
-    }
-}
-
-impl Extractor {
-    fn read_sync<R: AsRef<[u8]>, In: Input<R>>(
+    /// Decode directly from a byte slice. Pass the exact uncompressed size.
+    pub fn read_from_slice(
         &mut self,
-        input: &mut In,
+        mut input: &[u8],
         output: &mut [u8],
     ) -> Result<usize, OozError> {
+        self.read_sync(&mut input, output)
+    }
+
+    fn read_sync(&mut self, input: &mut impl Input, output: &mut [u8]) -> Res<usize> {
         self.pos = 0;
         self.lzna_state = None;
         self.bitknit_state = None;
-        log::debug!("reading to buf with size {}", output.len());
-        let mut bytes_written = 0;
-        while bytes_written < output.len() {
-            if (bytes_written & 0x3FFFF) == 0 {
-                self.parse_header(input)
-                    .now_or_never()
-                    .expect("Read is not async")?
+        let mut offset = 0;
+        while offset < output.len() {
+            if offset % LARGE_BLOCK == 0 {
+                self.header = self.parse_header(input)?;
             }
-            log::debug!("Parsed header {:?}", self.header);
-            match self
-                .extract_block(input, output, bytes_written)
-                .now_or_never()
-                .expect("Read is not async")?
-            {
-                0 => break,
-                count => {
-                    bytes_written += count;
-                }
-            }
+            let len = self.header.block_size().min(output.len() - offset);
+            self.extract_block(input, &mut output[..offset + len], offset)?;
+            offset += len;
         }
-        log::debug!("Output filled. Wrote {} bytes", bytes_written);
-        Ok(bytes_written)
+        Ok(offset)
     }
 
-    async fn extract_block<S: AsRef<[u8]>, In: Input<S>>(
+    fn extract_block(
         &mut self,
-        input: &mut In,
+        input: &mut impl Input,
         output: &mut [u8],
         offset: usize,
-    ) -> Res<usize> {
-        let dst_bytes_left = std::cmp::min(output.len() - offset, self.header.block_size());
-
-        if self.header.uncompressed {
-            let out = self.slice_mut(output, offset, Len(dst_bytes_left))?;
-            input.read_to(out).await.at(self)?;
-            self.pos += dst_bytes_left;
-            return Ok(out.len());
-        }
-
-        let quantum = self.parse_quantum_header(input).await?;
+    ) -> Res<()> {
+        let len = output.len() - offset;
+        let quantum = if self.header.uncompressed {
+            QuantumHeader::Uncompressed
+        } else {
+            self.parse_quantum_header(input)?
+        };
         log::debug!("Parsed quantum {:?}", quantum);
         match quantum {
-            QuantumHeader::Compressed {
-                compressed_size, ..
-            } => {
+            QuantumHeader::Compressed { compressed_size } => {
                 self.assert(
                     !self.header.use_checksums,
                     "checksummed quantum unsupported",
                 )?;
-                let slice = input.read_slice(&mut self.buf, compressed_size).await?;
-                let input = slice.as_ref();
-                self.pos += compressed_size;
-                let bytes_read = match self.header.decoder_type {
-                    DecoderType::Kraken => {
-                        self.decode_quantum(input, output, offset, dst_bytes_left, Kraken)
-                    }
-                    DecoderType::Mermaid => {
-                        self.decode_quantum(input, output, offset, dst_bytes_left, Mermaid)
-                    }
+                let data = input.read_slice(compressed_size)?;
+                self.pos += compressed_size as u64;
+                let used = match self.header.decoder_type {
+                    DecoderType::Kraken => self.decode_quantum(data, output, offset, len, Kraken),
+                    DecoderType::Mermaid => self.decode_quantum(data, output, offset, len, Mermaid),
                     DecoderType::Leviathan => {
-                        self.decode_quantum(input, output, offset, dst_bytes_left, Leviathan)
+                        self.decode_quantum(data, output, offset, len, Leviathan)
                     }
                     DecoderType::Bitknit => {
                         if self.header.restart_decoder {
                             self.bitknit_state = Some(BitknitState::new());
                             self.header.restart_decoder = false;
                         }
-                        let out = self.slice_mut(output, 0, Idx(offset + dst_bytes_left))?;
                         let state = self
                             .bitknit_state
                             .as_mut()
                             .msg_of(&"Bitknit uninitialized")?;
-                        let mut bitknit = Bitknit::new(input, out, state, offset);
-                        bitknit.decode()
+                        Bitknit::new(data, output, state, offset).decode()
                     }
                     DecoderType::Lzna => {
                         if self.header.restart_decoder {
                             self.lzna_state = Some(LznaState::new());
                             self.header.restart_decoder = false;
                         }
-                        let out = self.slice_mut(output, 0, Idx(offset + dst_bytes_left))?;
                         let state = self.lzna_state.as_mut().msg_of(&"Lzna uninitialized")?;
-                        Lzna::new(input, out, offset).decode_quantum(state)
+                        Lzna::new(data, output, offset).decode_quantum(state)
                     }
                 }
                 .at(self)?;
-                self.assert_eq(bytes_read, compressed_size)?;
-                log::debug!(
-                    "Extracted {} bytes from {}",
-                    dst_bytes_left,
-                    compressed_size
-                );
-                Ok(dst_bytes_left)
+                self.assert_eq(used, compressed_size)?;
             }
             QuantumHeader::WholeMatch {
                 whole_match_distance,
             } => {
-                repeat_match(output, offset, whole_match_distance, dst_bytes_left)?;
-                Ok(dst_bytes_left)
+                repeat_match(output, offset, whole_match_distance, len)?;
             }
-            QuantumHeader::Memset { value } => {
-                // no test coverage
-                self.slice_mut(output, offset, Len(dst_bytes_left))?
-                    .fill(value);
-                log::debug!("Set block to {}", value);
-                Ok(dst_bytes_left)
-            }
+            QuantumHeader::Memset { value } => output[offset..].fill(value),
             QuantumHeader::Uncompressed => {
-                // no test coverage
-                let out = self.slice_mut(output, offset, Len(dst_bytes_left))?;
-                input.read_to(out).await.at(self)?;
-                self.pos += dst_bytes_left;
-                Ok(dst_bytes_left)
+                input.read_to(&mut output[offset..]).at(self)?;
+                self.pos += len as u64;
             }
         }
+        Ok(())
     }
 
-    async fn parse_header<S: AsRef<[u8]>, In: Input<S>>(&mut self, input: &mut In) -> Res<()> {
-        let [b1, b2] = self.read_bytes(input, 2).await.at(self)?;
-        if ((b1 & 0xF) != 0xC) || (((b1 >> 4) & 3) != 0) {
-            self.raise(format!("Invalid header {:X}", u16::from_le_bytes([b1, b2])))?
+    fn parse_header(&mut self, input: &mut impl Input) -> Res<BlockHeader> {
+        let [b1, b2] = self.read_bytes(input)?;
+        self.assert_eq(b1 & 0x3f, 0x0c)?;
+        Ok(BlockHeader {
+            restart_decoder: b1 & 0x80 != 0,
+            uncompressed: b1 & 0x40 != 0,
+            decoder_type: self.decoder_type(b2 & 0x7f)?,
+            use_checksums: b2 & 0x80 != 0,
+        })
+    }
+
+    fn parse_quantum_header(&mut self, input: &mut impl Input) -> Res<QuantumHeader> {
+        let block = self.header.block_size();
+        let word = if block == SMALL_BLOCK {
+            usize::from(u16::from_be_bytes(self.read_bytes(input)?))
         } else {
-            self.header = BlockHeader {
-                restart_decoder: (b1 >> 7) & 1 == 1,
-                uncompressed: (b1 >> 6) & 1 == 1,
-                decoder_type: self.decoder_type(b2 & 0x7F).at(self)?,
-                use_checksums: (b2 >> 7) != 0,
-            };
-            Ok(())
+            let [a, b, c] = self.read_bytes(input)?;
+            u32::from_be_bytes([0, a, b, c]) as usize
+        };
+        let size = (word & (block - 1)) + 1;
+        if size < block {
+            return Ok(QuantumHeader::Compressed {
+                compressed_size: size,
+            });
         }
-    }
-
-    async fn parse_quantum_header<S: AsRef<[u8]>, In: Input<S>>(
-        &mut self,
-        input: &mut In,
-    ) -> Res<QuantumHeader> {
-        if self.header.block_size() == LARGE_BLOCK {
-            let v = usize::from_be_bytes(self.read_bytes(input, 3).await?);
-            let size = v & 0x3FFFF;
-            if size != 0x3FFFF {
-                Ok(QuantumHeader::Compressed {
-                    compressed_size: size + 1,
-                    // flag1: ((v >> 18) & 1) == 1,
-                    // flag2: ((v >> 19) & 1) == 1,
-                    // checksum: if self.header.use_checksums {
-                    //     u32::from_be_bytes(self.read_bytes(input, 3).await?)
-                    // } else {
-                    //     0
-                    // },
-                })
-            } else if (v >> 18) == 1 {
-                let [value] = self.read_bytes(input, 1).await?;
+        match (block, word / block) {
+            (SMALL_BLOCK, 0) => Ok(QuantumHeader::WholeMatch {
+                whole_match_distance: self.parse_whole_match(input)?,
+            }),
+            (_, 1) => {
+                let [value] = self.read_bytes(input)?;
                 Ok(QuantumHeader::Memset { value })
-            } else {
-                self.raise(format!("Invalid header data {}", v))?
             }
-        } else {
-            let v = u16::from_be_bytes(self.read_bytes(input, 2).await?);
-            let size = v & 0x3FFF;
-            if size != 0x3FFF {
-                Ok(QuantumHeader::Compressed {
-                    compressed_size: usize::from(size + 1),
-                    // flag1: (v >> 14) & 1 == 1,
-                    // flag2: (v >> 15) & 1 == 1,
-                    // checksum: if self.header.use_checksums {
-                    //     u32::from_be_bytes(self.read_bytes(input, 3).await?)
-                    // } else {
-                    //     0
-                    // },
-                })
-            } else {
-                match v >> 14 {
-                    0 => Ok(QuantumHeader::WholeMatch {
-                        whole_match_distance: self.parse_whole_match(input).await?,
-                    }),
-                    1 => {
-                        let [value] = self.read_bytes(input, 1).await?;
-                        Ok(QuantumHeader::Memset { value })
-                    }
-                    2 => Ok(QuantumHeader::Uncompressed),
-                    _ => self.raise(format!("unexpected match type {}", v))?,
-                }
-            }
+            (SMALL_BLOCK, 2) => Ok(QuantumHeader::Uncompressed),
+            _ => self.raise(format!("Invalid quantum header {word}"))?,
         }
     }
 
@@ -319,11 +223,8 @@ impl Extractor {
         }
     }
 
-    async fn parse_whole_match<S: AsRef<[u8]>, In: Input<S>>(
-        &mut self,
-        input: &mut In,
-    ) -> Res<usize> {
-        let v = usize::from_be_bytes(self.read_bytes(input, 2).await?);
+    fn parse_whole_match(&mut self, input: &mut impl Input) -> Res<usize> {
+        let v = usize::from(u16::from_be_bytes(self.read_bytes(input)?));
         if v >= 0x8000 {
             return Ok(v - 0x8000 + 1);
         }
@@ -333,7 +234,7 @@ impl Extractor {
         let mut distance = v + 0x8001;
         let mut scale = 1usize << 15;
         loop {
-            let [byte] = self.read_bytes(input, 1).await?;
+            let [byte] = self.read_bytes(input)?;
             distance = usize::from(byte ^ 0x80)
                 .checked_mul(scale)
                 .and_then(|digit| distance.checked_add(digit))
@@ -346,14 +247,11 @@ impl Extractor {
         }
     }
 
-    async fn read_bytes<const N: usize, S: AsRef<[u8]>, In: Input<S>>(
-        &mut self,
-        input: &mut In,
-        to_read: usize,
-    ) -> Res<[u8; N]> {
-        self.assert_le(to_read, N)?;
-        self.pos += to_read;
-        input.read_array(to_read).await
+    fn read_bytes<const N: usize>(&mut self, input: &mut impl Input) -> Res<[u8; N]> {
+        let mut bytes = [0; N];
+        input.read_to(&mut bytes)?;
+        self.pos += N as u64;
+        Ok(bytes)
     }
 
     fn decode_quantum<T: Algorithm>(
@@ -389,11 +287,8 @@ impl ErrorContext for Extractor {
 mod tests {
     use super::*;
 
-    fn distance(input: &[u8]) -> Res<usize> {
-        Extractor::new()
-            .parse_whole_match(&mut Slice { buf: input, pos: 0 })
-            .now_or_never()
-            .expect("synchronous input")
+    fn distance(mut input: &[u8]) -> Res<usize> {
+        Extractor::new().parse_whole_match(&mut input)
     }
 
     #[test]
@@ -474,5 +369,67 @@ mod tests {
         assert_eq!(&out, b"hello");
         input[1] |= 0x80;
         assert!(extractor.read_from_slice(&input, &mut out).is_err());
+    }
+
+    struct OneByte<'a>(&'a [u8]);
+
+    impl Read for OneByte<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let n = dst.len().min(1);
+            self.0.read(&mut dst[..n])
+        }
+    }
+
+    #[test]
+    fn raw_fill_and_compressed_blocks_can_share_a_stream() {
+        let mut input = vec![0x0c, 6, 7, 255, 255, 123]; // large fill
+        input.extend([0x4c, 10]); // raw block
+        input.extend(vec![34; LARGE_BLOCK]);
+        input.extend([0x0c, 6, 0, 0, 7, 0x80, 0, 5]);
+        input.extend(b"hello");
+        let mut expected = vec![123; LARGE_BLOCK];
+        expected.extend(vec![34; LARGE_BLOCK]);
+        expected.extend(b"hello");
+        let mut out = vec![0; expected.len()];
+        let mut extractor = Extractor::new();
+        for cut in [0, 1, 3, 5, 7, 10, LARGE_BLOCK, input.len() - 1] {
+            assert!(extractor.read_from_slice(&input[..cut], &mut out).is_err());
+            assert!(
+                extractor
+                    .read(&mut OneByte(&input[..cut]), &mut out)
+                    .is_err()
+            );
+        }
+        let used = input.len();
+        input.extend(b"unread");
+        assert_eq!(
+            extractor.read_from_slice(&input, &mut out).unwrap(),
+            out.len()
+        );
+        assert_eq!(out, expected);
+        out.fill(0);
+        let mut stream = OneByte(&input);
+        assert_eq!(extractor.read(&mut stream, &mut out).unwrap(), out.len());
+        assert_eq!(extractor.pos, used as u64);
+        assert_eq!(stream.0, b"unread");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sixteen_small_quanta_precede_the_next_block_header() {
+        for kind in [5, 11] {
+            let mut input = vec![0x0c, kind];
+            let mut out = vec![0; LARGE_BLOCK + 1];
+            for i in 0..16 {
+                input.extend([0x7f, 0xff, i]);
+            }
+            input.extend([0x0c, 12, 7, 255, 255, 57]);
+            let mut codec = Extractor::new();
+            assert_eq!(codec.read_from_slice(&input, &mut out).unwrap(), out.len());
+            for (i, block) in out[..LARGE_BLOCK].chunks_exact(SMALL_BLOCK).enumerate() {
+                assert!(block.iter().all(|&b| b == i as u8));
+            }
+            assert_eq!(out[LARGE_BLOCK], 57);
+        }
     }
 }

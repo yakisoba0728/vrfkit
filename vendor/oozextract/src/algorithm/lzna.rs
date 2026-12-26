@@ -1,6 +1,5 @@
 use super::repeat_match;
 use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
-use bytes::Buf;
 use std::array;
 use wide::{CmpGt, i16x8, i16x16};
 
@@ -205,13 +204,15 @@ impl<'a> Lzna<'a> {
     }
 
     fn read_byte(&mut self) -> Res<u8> {
-        self.assert_le(1, self.input.len())?;
-        Ok(self.input.get_u8())
+        let (&value, rest) = self.input.split_first().msg_of(&"LZNA byte")?;
+        self.input = rest;
+        Ok(value)
     }
 
     fn read(&mut self) -> Res<u32> {
-        self.assert_le(4, self.input.len())?;
-        Ok(self.input.get_u32_le())
+        let (bytes, rest) = self.input.split_first_chunk().msg_of(&"LZNA word")?;
+        self.input = rest;
+        Ok(u32::from_le_bytes(*bytes))
     }
 
     fn write(&mut self, v: u8) {

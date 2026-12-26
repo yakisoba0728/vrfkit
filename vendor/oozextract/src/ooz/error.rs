@@ -206,30 +206,6 @@ pub(crate) trait ErrorContext {
         })
     }
 
-    fn slice_mut<'a, T>(
-        &self,
-        slice: &'a mut [T],
-        start: usize,
-        end: End,
-    ) -> Result<&'a mut [T], ErrorBuilder> {
-        let _len = slice.len();
-        match end {
-            End::Idx(i) => slice.get_mut(start..i),
-            End::Len(l) => slice.get_mut(start..start + l),
-            //End::Open => slice.get_mut(start..),
-        }
-        .ok_or_else(|| ErrorBuilder {
-            #[cfg(feature = "verbose_errors")]
-            message: Some(format!(
-                "Error getting {}..{:?} from slice with length {}",
-                start, end, _len
-            )),
-            #[cfg(feature = "verbose_errors")]
-            context: self.describe(),
-            ..Default::default()
-        })
-    }
-
     fn assert(&self, v: bool, msg: &str) -> Result<(), ErrorBuilder> {
         if v { Ok(()) } else { self.raise(msg.into()) }
     }
@@ -265,10 +241,4 @@ pub(crate) trait ErrorContext {
             self.raise(format!("Expected {} != {}", l, r))
         }
     }
-}
-
-#[derive(Debug)]
-pub(crate) enum End {
-    Idx(usize),
-    Len(usize),
 }
