@@ -1243,6 +1243,16 @@ its element as `FRoundParticipantsInfo` (parent seed `2938334510`).
 The child checksums reproduce as `int32`, `TArray` and
 `AShooterPlayerState*` under the respective parents.
 
+### Checkpoint character counters
+
+[`extract_respawn_counts.py`](LIVES.md#compare-the-character-counter-at-a-checkpoint)
+reads `NumResetsForRespawn` on 30 observed direct character classes.
+The checksum `1094152307` reproduces as `int32`. The measured handles were
+58 on 11.06 through 11.11, 60 on 12.00 through 12.03 and 51 on all later
+registered builds. Each of 177,624 checkpoint values equalled the count of
+strictly earlier main reset calls for the same body. The separately
+replicated inventory lagged by one in two snapshots.
+
 ### Tactical engagements
 
 [Run the match report](USAGE.md#tactical-engagements-and-match-reports) for

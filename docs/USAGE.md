@@ -1136,7 +1136,15 @@ python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --wit
 python tools/extract_blinds.py --export-dir <export> --out-dir <blinds> --with-checkpoints
 python tools/extract_lives.py --export-dir <export> --out-dir <lives> --with-checkpoints
 python tools/extract_round_participants.py --export-dir <export> --out-dir <participants> --with-checkpoints
+python tools/extract_respawn_counts.py --export-dir <export> --out-dir <respawn-counts>
 ```
+
+For a checkpoint export, use
+[`extract_respawn_counts.py`](LIVES.md#compare-the-character-counter-at-a-checkpoint)
+to compare each transmitted character counter with the earlier reset calls
+and a separate inventory property. Look for `reset_disagreements` and
+`inventory_disagreements` in the receipt, then follow the ordinals in
+`snapshots.ndjson`. The command requires the checkpoint tables.
 
 For round penalties, open `participants/updates.ndjson`. Each line identifies
 one `RoundParticipantsInfos` field by physical row ordinal. In `changes`, a

@@ -141,6 +141,8 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   team, round and player review.
 - Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
   with independent round event and optional checkpoint comparisons.
+- Add `extract_respawn_counts.py` to compare checkpoint character and
+  inventory counters with prior reset calls on the same body.
 
 - Earlier work added 32 extractors and 6 checks. [USAGE.md](docs/USAGE.md#analysis-helpers)
   lists what each writes.

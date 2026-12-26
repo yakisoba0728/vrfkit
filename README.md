@@ -237,7 +237,9 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Tactical analysis on main**. [Run `match_report.py`](docs/USAGE.md#tactical-engagements-and-match-reports)
   for played rounds, player and team totals, opening kills, trades, assists
   and retakes. It includes the `extract_engagements.py` evidence files.
-  `extract_round_participants.py` can check penalties against checkpoints.
+  `extract_round_participants.py` checks penalty lists and
+  [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
+  compares character and inventory counters against reset calls.
 - **Typed identities and events** -- `manifest.players` (account UUID -> actor
   -> character) and event `word0`/`word1` (killer/killed NetGUID, round index);
   the server-written Event chunk independently confirms the kill log (132/132
