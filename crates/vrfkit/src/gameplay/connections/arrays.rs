@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use vrf_decode::connection_status::{self as wire, Delta};
 
-use super::source::{ARRAY, Identities, MEMBERS, Update, unique};
+use super::source::{ARRAY, Identities, MEMBERS, Update};
 use super::{Change, Coverage, Error, History, OwnerWrite, Pair, State, Vote};
 use crate::FieldRecord;
-use crate::gameplay::records::split_index;
+use crate::gameplay::{identity::checked_unique, records::split_index};
 
 fn decode(row: &FieldRecord, ids: &Identities<'_>, branch: &str) -> Result<Delta, Error> {
     let raw = row.raw_bits.as_deref().ok_or(Error::Window)?;
@@ -55,7 +55,7 @@ fn check_children(children: &[FieldRecord], delta: &Delta) -> Result<(), Error> 
             Ok(row)
         };
         if let Some(subject) = &change.subject {
-            let id = unique(take(1, 408)?).map_err(|_| Error::Children)?;
+            let id = checked_unique(take(1, 408)?).ok_or(Error::Children)?;
             if id.subject() != subject.as_str() {
                 return Err(Error::Children);
             }

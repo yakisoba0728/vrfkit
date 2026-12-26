@@ -12,8 +12,8 @@ use crate::gameplay::identity::checked_guid;
 use crate::groups::ARES_INVENTORY;
 use crate::wire::MultiContents;
 
-const SINGLE: &str = "/Script/ShooterGame.ItemSlot";
-const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
+pub(in crate::gameplay) const SINGLE: &str = "/Script/ShooterGame.ItemSlot";
+pub(in crate::gameplay) const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
 
 // Static array entries use distinct checksums. Slot 16 first appears at
 // handle 18 in the shifted layout and is outside the input's low four bits.
@@ -66,6 +66,15 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    pub(in crate::gameplay) fn contents(
+        &self,
+        actor: u32,
+        slot: u32,
+    ) -> Option<(u64, &[(u64, u32)])> {
+        let items = self.items.get(&(actor, slot))?;
+        Some((items.ordinal, &items.writes))
+    }
+
     /// Bound (actor NetGUID, slot index) pairs in ascending order.
     pub fn slots(&self) -> impl ExactSizeIterator<Item = (u32, u8)> + '_ {
         self.slots.keys().copied()
@@ -106,7 +115,7 @@ fn target(row: &FieldRecord) -> Result<u32, Error> {
 }
 
 impl InputSummary {
-    pub(super) fn binding(
+    pub(in crate::gameplay) fn binding(
         &mut self,
         row: &FieldRecord,
         ordinal: u64,
@@ -135,7 +144,11 @@ impl InputSummary {
         Ok(())
     }
 
-    pub(super) fn single(&mut self, row: &FieldRecord, ordinal: u64) -> Result<(), Error> {
+    pub(in crate::gameplay) fn single(
+        &mut self,
+        row: &FieldRecord,
+        ordinal: u64,
+    ) -> Result<(), Error> {
         if row.group_path.as_ref() != SINGLE {
             return Ok(());
         }
@@ -154,7 +167,7 @@ impl InputSummary {
         Ok(())
     }
 
-    pub(super) fn multi(
+    pub(in crate::gameplay) fn multi(
         &mut self,
         row: &FieldRecord,
         ordinal: u64,

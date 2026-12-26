@@ -40,6 +40,20 @@ impl Subject {
     }
 }
 
+/// Copy a validated account out of a borrowed UniqueId window without
+/// retaining the surrounding bytes or formatting an account string.
+impl From<unique_net_id::RiotUniqueNetId<'_>> for Subject {
+    fn from(id: unique_net_id::RiotUniqueNetId<'_>) -> Self {
+        Self {
+            value: id
+                .subject()
+                .as_bytes()
+                .try_into()
+                .expect("validated UniqueId has 36 ASCII bytes"),
+        }
+    }
+}
+
 impl fmt::Debug for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Subject(<redacted>)")

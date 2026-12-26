@@ -6,7 +6,12 @@ use std::collections::BTreeMap;
 use vrf_decode::unique_net_id::{self, RiotUniqueNetId};
 
 use super::{ControllerWrite, Error, History, OwnerWrite, RecordProvenance, TeamCode};
-use crate::gameplay::{Subject, actors::Actors, identity::checked_guid, records::parent};
+use crate::gameplay::{
+    Subject,
+    actors::Actors,
+    identity::{checked_guid, checked_unique},
+    records::parent,
+};
 use crate::groups::{BOMB_PLAYER_STATE, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
 use crate::sink::ArrayRoutePlan;
 use crate::{FieldRecord, PacketSchema, ReplayEvent, ReplayRecords, ReplaySummary};
@@ -90,24 +95,6 @@ fn declaration(
     Ok(())
 }
 
-pub(super) fn unique(row: &FieldRecord) -> Result<RiotUniqueNetId<'_>, Error> {
-    let id = unique_net_id::decode(
-        row.raw_bits.as_deref().ok_or(Error::Identity)?,
-        row.bit_count,
-    )
-    .map_err(|_| Error::Identity)?;
-    if !row.value.is_none()
-        && row
-            .value_str()
-            .and_then(|s| s.strip_prefix(r#"{"prefix":248,"type":"Riot","id":""#))
-            .and_then(|s| s.strip_suffix(r#""}"#))
-            != Some(id.subject())
-    {
-        return Err(Error::Identity);
-    }
-    Ok(id)
-}
-
 #[derive(Default)]
 struct Identity {
     subject: Option<Subject>,
@@ -119,7 +106,7 @@ impl Identity {
         let raw = row.raw_bits.as_deref().ok_or(Error::Identity)?;
         match row.field_name.as_deref() {
             Some("UniqueId") if self.unique.is_none() => {
-                unique(row)?;
+                checked_unique(row).ok_or(Error::Identity)?;
                 self.unique = Some(raw.try_into().map_err(|_| Error::Identity)?);
             }
             Some("Subject") if self.subject.is_none() => {

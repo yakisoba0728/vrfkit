@@ -23,7 +23,7 @@ pub(crate) use declarations::gameplay::{
 };
 pub use declarations::health;
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
-pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
+pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
 use declarations::{Plan, asset, gameplay, parameter, property};
 
 use vrf_decode::continuous_effects::SnapshotScope;

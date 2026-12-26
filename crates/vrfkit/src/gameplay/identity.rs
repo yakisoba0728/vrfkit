@@ -65,6 +65,22 @@ pub fn spawned_character_observation(
     }))
 }
 
+pub(super) fn checked_unique(
+    row: &FieldRecord,
+) -> Option<vrf_decode::unique_net_id::RiotUniqueNetId<'_>> {
+    let id = vrf_decode::unique_net_id::decode(row.raw_bits.as_deref()?, row.bit_count).ok()?;
+    if !row.value.is_none()
+        && row
+            .value_str()
+            .and_then(|s| s.strip_prefix(r#"{"prefix":248,"type":"Riot","id":""#))
+            .and_then(|s| s.strip_suffix(r#""}"#))
+            != Some(id.subject())
+    {
+        return None;
+    }
+    Some(id)
+}
+
 pub(super) fn checked_guid(field: &FieldRecord) -> Result<u32, IdentityError> {
     let value = field
         .value_i64()

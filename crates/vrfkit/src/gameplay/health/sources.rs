@@ -168,7 +168,7 @@ impl EvidenceKind {
         })
     }
 
-    fn relevant(self, class: &str) -> bool {
+    pub(in crate::gameplay) fn relevant(self, class: &str) -> bool {
         match self {
             Self::PlayerState => class.ends_with("_PC_C"),
             Self::SpawnedCharacter => player(class),
@@ -222,50 +222,84 @@ impl Builder {
             if self.packet != Some(row.packet_id) {
                 return Err(Error::Incomplete);
             }
-            let named = row.field_name.as_deref().and_then(EvidenceKind::identify);
-            let slot = if row.object_net_guid.is_none() {
-                EvidenceKind::slot(row.handle, self.spawn)
-            } else {
-                None
-            };
-            if named.is_none() && slot.is_none() {
-                continue;
+            if let Some(e) = self.supporting(
+                row,
+                batch.schema,
+                self.fields + i as u64,
+                EvidenceKind::relevant,
+            ) {
+                self.history.evidence.push(e);
             }
-            let Some(actor) = self.actors.get(row.actor_net_guid) else {
-                continue;
-            };
-            // A missing or replaced member name at a known actor slot
-            // invalidates its last write. A subobject cannot claim that slot.
-            let kind = slot
-                .filter(|k| actor.class == row.group_path && k.relevant(&actor.class))
-                .or_else(|| named.filter(|k| k.relevant(&actor.class)));
-            let Some(kind) = kind else { continue };
-            let value = if Some(kind) == named
-                && self.actors.class_at(row) == Some(row.group_path.as_ref())
-            {
-                kind.value(row, batch.schema, self.spawn)
-            } else {
-                None
-            };
-            self.history.evidence.push(Evidence {
-                row_ordinal: self.fields + i as u64,
-                source: RecordProvenance::of(row),
-                kind,
-                value,
-            });
         }
         Ok(())
     }
+
+    pub(in crate::gameplay) fn supporting(
+        &self,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        ordinal: u64,
+        select: impl Fn(EvidenceKind, &str) -> bool,
+    ) -> Option<Evidence> {
+        Evidence::capture(&self.actors, self.spawn, row, schema, ordinal, select)
+    }
 }
 
-struct Prior<'a> {
+impl Evidence {
+    pub(in crate::gameplay) fn capture(
+        actors: &Actors,
+        spawn: u32,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        ordinal: u64,
+        select: impl Fn(EvidenceKind, &str) -> bool,
+    ) -> Option<Self> {
+        let named = row.field_name.as_deref().and_then(EvidenceKind::identify);
+        let slot = if row.object_net_guid.is_none() {
+            EvidenceKind::slot(row.handle, spawn)
+        } else {
+            None
+        };
+        if named.is_none() && slot.is_none() {
+            return None;
+        }
+        let class = &actors.get(row.actor_net_guid)?.class;
+        // A missing or replaced member name at a known actor slot
+        // invalidates its last write. A subobject cannot claim that slot.
+        let kind = slot
+            .filter(|&k| *class == row.group_path && select(k, class))
+            .or_else(|| named.filter(|&k| select(k, class)))?;
+        let value = if Some(kind) == named && actors.class_at(row) == Some(row.group_path.as_ref())
+        {
+            kind.value(row, schema, spawn)
+        } else {
+            None
+        };
+        Some(Evidence {
+            row_ordinal: ordinal,
+            source: RecordProvenance::of(row),
+            kind,
+            value,
+        })
+    }
+}
+
+pub(in crate::gameplay) struct Prior<'a> {
     actors: &'a Actors,
     states: BTreeSet<u32>,
     writes: BTreeMap<(u32, EvidenceKind), &'a Evidence>,
 }
 
 impl<'a> Prior<'a> {
-    fn insert(&mut self, e: &'a Evidence) {
+    pub(in crate::gameplay) fn new(actors: &'a Actors) -> Self {
+        Self {
+            actors,
+            states: BTreeSet::new(),
+            writes: BTreeMap::new(),
+        }
+    }
+
+    pub(in crate::gameplay) fn insert(&mut self, e: &'a Evidence) {
         let actor = e.source.actor_net_guid;
         if e.kind == EvidenceKind::SpawnedCharacter {
             self.states.insert(actor);
@@ -277,7 +311,12 @@ impl<'a> Prior<'a> {
 
     // Only the latest physical write is eligible, even if its clock
     // regressed or the declaration or payload was malformed.
-    fn reference(&self, id: u32, key: EvidenceKind, at: RecordProvenance) -> Option<(u32, u64)> {
+    pub(in crate::gameplay) fn reference(
+        &self,
+        id: u32,
+        key: EvidenceKind,
+        at: RecordProvenance,
+    ) -> Option<(u32, u64)> {
         let e = self.writes.get(&(id, key))?;
         let EvidenceValue::Reference(value) = e.value? else {
             return None;
@@ -286,7 +325,7 @@ impl<'a> Prior<'a> {
             .then_some((value, e.row_ordinal))
     }
 
-    fn body(&self, pawn: u32, at: RecordProvenance) -> Option<Body> {
+    pub(in crate::gameplay) fn body(&self, pawn: u32, at: RecordProvenance) -> Option<Body> {
         if !self.actors.get(pawn)?.active(at) {
             return None;
         }
@@ -304,7 +343,12 @@ impl<'a> Prior<'a> {
         })
     }
 
-    fn controller(&self, id: u32, sender: Body, at: RecordProvenance) -> Option<Controller> {
+    pub(in crate::gameplay) fn controller(
+        &self,
+        id: u32,
+        sender: Body,
+        at: RecordProvenance,
+    ) -> Option<Controller> {
         let (body, b) = self.reference(sender.character_net_guid, EvidenceKind::Owner, at)?;
         let (state, s) = self.reference(sender.player_state_net_guid, EvidenceKind::Owner, at)?;
         (id != 0 && body == id && state == id).then_some(Controller {
@@ -386,11 +430,7 @@ impl<'a> Prior<'a> {
 impl History {
     pub(super) fn link(&mut self, actors: &Actors) {
         let ticks = Tick::collect(&self.calls, &mut self.evidence);
-        let mut prior = Prior {
-            actors,
-            states: BTreeSet::new(),
-            writes: BTreeMap::new(),
-        };
+        let mut prior = Prior::new(actors);
         let mut writes = self.evidence.iter().peekable();
         let stats = &mut self.coverage;
         stats.rejected_writes = self.evidence.iter().filter(|e| e.value.is_none()).count() as u64;

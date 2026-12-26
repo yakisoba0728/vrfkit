@@ -1,0 +1,544 @@
+//! Start with artificial array bits, let the ordinary sink project the
+//! children and then give the same callbacks to the ability reader.
+
+mod healing;
+mod windows;
+
+use super::*;
+use crate::gameplay::tests::{batch, declaration, group, subject};
+use crate::groups::{ARES_INVENTORY, BOMB_PLAYER_STATE as STATE};
+use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+use crate::wire::{self, Observation, Routes, Value};
+use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema};
+use vrf_bitio::BitReader;
+use vrf_container::parse_event_chunk;
+use vrf_net::field::FieldSink;
+use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache, NetworkGuid};
+use vrf_testkit::{BitWrite, BitWriter, pack, replay_preamble, unpack};
+
+const HERO: &str = "/Game/Characters/Vampire/Vampire_PC.Vampire_PC_C";
+const ABILITY: &str =
+    "/Game/Characters/Vampire/S0/Ability_Q/Ability_Vampire_Q_Heal.Ability_Vampire_Q_Heal_C";
+const COMPONENT: &str = "Comp_AbilityStatisticsReplicator";
+const SINGLE: &str = "/Script/ShooterGame.ItemSlot";
+const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
+const OWNER: (u32, &str, u32) = (11, "Owner", 1022089157);
+const INSTIGATOR: (u32, &str, u32) = (13, "Instigator", 220456479);
+const PLAYER: (u32, &str, u32) = (14, "PlayerState", 3964024390);
+const SPAWN: (u32, &str, u32) = (198, "SpawnedCharacter", 1413303948);
+const SLOT: (u32, &str, u32) = (6, "ItemSlots", 926099520);
+const MULTIPLE: (u32, &str, u32) = (1, "MultiContents", 3216223256);
+
+type Members = Vec<(u32, BitWriter)>;
+
+fn array(capacity: u32, writes: impl IntoIterator<Item = (u32, Members)>) -> BitWriter {
+    let mut bits = BitWriter::new();
+    bits.int_packed(capacity);
+    for (i, members) in writes {
+        bits.int_packed(i + 1);
+        for (h, b) in members {
+            bits.int_packed(h + 1)
+                .int_packed(b.bit_len())
+                .extend_bits(&b);
+        }
+        bits.int_packed(0);
+    }
+    bits.int_packed(0);
+    bits
+}
+
+fn one(h: u32, bits: BitWriter) -> BitWriter {
+    array(1, [(0, vec![(h, bits)])])
+}
+
+fn amount(n: f32) -> BitWriter {
+    unpack(&n.to_le_bytes())
+}
+
+fn guid(id: u32) -> BitWriter {
+    let mut b = BitWriter::new();
+    b.int_packed(id);
+    b
+}
+
+fn point() -> BitWriter {
+    unpack(&[0.25_f64, -13.5, 4.].map(f64::to_le_bytes).concat())
+}
+
+fn initial() -> Members {
+    vec![
+        (3, unpack(subject(12, "a").raw_bits.as_deref().unwrap())),
+        (4, unpack(&[4])),
+        (5, unpack(&0_i32.to_le_bytes())),
+        (6, unpack(&[3])),
+        (7, amount(1.5)),
+        (8, point()),
+        (12, unpack(&2_i32.to_le_bytes())),
+    ]
+}
+
+fn text(table: &str, key: &str) -> BitWriter {
+    let mut b = BitWriter::new();
+    b.i32(0)
+        .u8(11)
+        .bit(false)
+        .fstring(table)
+        .i32(0)
+        .fstring(key);
+    b
+}
+
+fn effect(total: f32) -> Members {
+    vec![
+        (14, unpack(&[9])[..7].to_vec()),
+        (15, text(window::REPORT, "HealingDone")),
+        (16, amount(total)),
+        (17, amount(0.25)),
+    ]
+}
+
+fn cast(total: f32) -> Members {
+    let mut members = initial();
+    members.insert(6, (9, one(10, point())));
+    let mut e = effect(total);
+    e.push((
+        18,
+        array(1, [(0, vec![(19, guid(12)), (20, amount(total))])]),
+    ));
+    members.push((13, array(1, [(0, e)])));
+    members
+}
+
+fn target(n: f32) -> BitWriter {
+    one(13, one(18, one(20, amount(n))))
+}
+
+fn actor(id: u32, class: &str) -> ActorRecord {
+    ActorRecord {
+        actor_net_guid: id,
+        channel_index: id,
+        class_path: Some(class.into()),
+        event: "open",
+        ..Default::default()
+    }
+}
+
+fn field(actor: u32, class: &str, (h, name, crc): (u32, &str, u32), value: u32) -> FieldRecord {
+    FieldRecord {
+        group_path: class.into(),
+        handle: h,
+        field_name: Some(name.into()),
+        compatible_checksum: Some(crc),
+        ..declaration(0, actor, value)
+    }
+}
+
+fn account(state: u32, digit: &str) -> FieldRecord {
+    let row = subject(state, digit);
+    let mut raw = vec![0xf8, 5, 0, 0, 0];
+    raw.extend(b"Riot\0");
+    raw.extend(row.raw_bits.unwrap());
+    FieldRecord {
+        raw_bits: Some(raw.into()),
+        value: FieldValue::None,
+        bit_count: 408,
+        ..field(state, STATE, (20, "UniqueId", 1496955607), 0)
+    }
+}
+
+fn round(ms: u32, number: u32) -> Vec<u8> {
+    let mut data = BitWriter::new();
+    data.u32(2)
+        .u32(number)
+        .fstring("EReplayEventGroup::RoundStart")
+        .f32(ms as f32 / 1000.);
+    let mut chunk = BitWriter::new();
+    chunk
+        .fstring("event")
+        .fstring("roundStarted")
+        .fstring("match")
+        .u32(ms)
+        .u32(ms)
+        .u32(data.bit_len() / 8)
+        .extend_bits(&data);
+    pack(&chunk)
+}
+
+struct Fixture {
+    summary: ReplaySummary,
+    cache: NetGuidCache,
+    actors: Vec<ActorRecord>,
+    fields: Vec<FieldRecord>,
+    calls: Vec<Observation>,
+    events: Vec<Vec<u8>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::schema(|_| {})
+    }
+    fn schema(edit: impl FnOnce(&mut NetFieldExportGroup)) -> Self {
+        let mut summary = ReplayReader
+            .read_with_options(
+                &replay_preamble(),
+                ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+        let mut cache = NetGuidCache::new();
+        let mut stats = NetFieldExportGroup::new(window::GROUP.into(), 1, 25);
+        for handle in 2..=20 {
+            if let Some((name, compatible_checksum)) = window::signature(handle, false) {
+                assert!(stats.set_field(NetFieldExport {
+                    handle,
+                    name: name.into(),
+                    compatible_checksum
+                }));
+            }
+        }
+        edit(&mut stats);
+        cache.add_export_group(stats).unwrap();
+        group(&mut cache, 2, HERO, &[PLAYER, OWNER]);
+        group(
+            &mut cache,
+            3,
+            STATE,
+            &[SPAWN, OWNER, (20, "UniqueId", 1496955607)],
+        );
+        group(&mut cache, 4, ABILITY, &[OWNER, INSTIGATOR]);
+        group(
+            &mut cache,
+            5,
+            ARES_INVENTORY,
+            &[SLOT, (7, "ItemSlots", 2408533797)],
+        );
+        group(&mut cache, 6, SINGLE, &[(0, "Contents", 914122246)]);
+        group(
+            &mut cache,
+            7,
+            MULTI,
+            &[MULTIPLE, (2, "MultiContents", 31807053)],
+        );
+        cache
+            .set_net_guid_path(4, COMPONENT, Some(NetworkGuid(2)))
+            .unwrap();
+        cache
+            .set_net_guid_path(10, "InventoryComponent", Some(NetworkGuid(2)))
+            .unwrap();
+        let actors = vec![actor(2, HERO), actor(12, STATE), actor(8, ABILITY)];
+        let fields = vec![
+            account(12, "a"),
+            field(2, HERO, PLAYER, 12),
+            field(12, STATE, SPAWN, 2),
+        ];
+        Self {
+            summary,
+            cache,
+            actors,
+            fields,
+            calls: Vec::new(),
+            events: vec![round(100, 0)],
+        }
+    }
+
+    fn add(&mut self, bits: BitWriter) -> u64 {
+        let mut records = RecordBuffers::default();
+        let mut state = ChannelState::default();
+        let mut stats = ExportStats::default();
+        let mut sink = ExportSink::new(&mut self.cache, &mut state, &mut records, &mut stats);
+        sink.set_array_routes(ArrayRoutePlan::for_branch(
+            &self.summary.metadata.header.replay_version.branch,
+        ));
+        sink.test_block(2, 4, window::GROUP);
+        sink.time_ms = 1000;
+        let raw = pack(&bits);
+        sink.on_field(
+            2,
+            bits.bit_len(),
+            BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
+        );
+        self.fields.extend(records.fields);
+        self.fields.len() as u64 - 1
+    }
+
+    fn collect(mut self) -> Result<History> {
+        let mut builder = Builder::default();
+        builder.observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
+        let records = ReplayRecords {
+            schema: PacketSchema(&self.cache),
+            actors: &self.actors,
+            fields: &self.fields,
+            wire_routes: Routes::only(Builder::WIRE_ROUTES),
+            wire_values: Some(&self.calls),
+            ..batch(&[], &[])
+        };
+        let event = ReplayEvent::Records(records);
+        if let Err(e) = builder.observe(&event) {
+            assert_eq!(builder.observe(&event), Err(e));
+            assert_eq!(builder.finish(&self.summary), Err(e));
+            return Err(e);
+        }
+        // Round declarations may follow the affected field callbacks.
+        for body in &self.events {
+            builder.observe(&ReplayEvent::ContainerEvent(
+                parse_event_chunk(body).unwrap(),
+            ))?;
+        }
+        for obs in &self.calls {
+            self.summary
+                .wire_counts
+                .as_mut()
+                .unwrap()
+                .get_mut(obs.route)
+                .observe(&self.fields[obs.fields.clone()], &obs.value);
+        }
+        self.summary.field_rows = self.fields.len() as u64;
+        self.summary.actor_rows = self.actors.len() as u64;
+        self.summary.event_chunks = self.events.len() as u64;
+        self.summary.packets = 1;
+        builder.finish(&self.summary)
+    }
+}
+
+#[test]
+fn actual_sink_children_preserve_ordinals_and_only_written_values_change() {
+    let mut f = Fixture::new();
+    let parent = f.add(array(1, [(0, cast(5.))]));
+    let next = f.add(target(0.));
+    let last = f.add(one(12, unpack(&0_i32.to_le_bytes())));
+    let h = f.collect().unwrap();
+    assert_eq!(h.updates[0].fields, 3..parent + 1);
+    assert_eq!(h.updates[1].fields, parent + 1..next + 1);
+    assert_eq!(h.updates[2].fields, next + 1..last + 1);
+    assert_eq!(h.coverage.cast_rows, last - 2);
+    assert!(h.coverage.projected_bits > h.coverage.parent_bits);
+    assert_eq!(h.coverage.empty_updates, 0);
+    assert_eq!(h.updates()[0].widths.last().unwrap().handle, 2);
+    assert_eq!(
+        h.updates()[1].widths[0],
+        FieldWidth {
+            handle: 20,
+            bit_count: 32
+        }
+    );
+    assert_eq!(h.rounds()[0].round_number, 0);
+    assert_eq!(h.unresolved(Reason::NoPrecedingCall), 1);
+    assert_eq!(h.unresolved(Reason::NoCaster), 0);
+    assert_eq!(h.unresolved(Reason::PriorUnresolved), 1);
+    assert_eq!(h.casts, [Cast { first: 0, last: 2 }]);
+    assert_eq!(h.updates[0].shapes.len(), 4);
+    assert_eq!(h.coverage.verified_frames, 3);
+    assert_eq!(
+        h.frames[0].values.player.value,
+        Some(Player {
+            player_state_net_guid: 12,
+            identity_row_ordinal: 0
+        })
+    );
+    let body = h.frames[0].source.unwrap();
+    assert_eq!(
+        (body.player_state_row_ordinal, body.spawned_row_ordinal),
+        (1, 2)
+    );
+    assert_eq!(h.changes.len(), 2);
+    let value = h.changes[1].targets[0].delta;
+    assert_eq!(value.difference(), Some(-5.));
+    assert_eq!(
+        value.current,
+        Write {
+            ordinal: next - 1,
+            value: 0.
+        }
+    );
+    assert_eq!(
+        h.frames[2].values.effects[0].targets[0].value,
+        value.current
+    );
+    assert_eq!(h.frames[2].values.locations, h.frames[0].values.locations);
+    assert_eq!(h.frames[2].values.destroyed.value, 0);
+    assert_eq!(h.coverage.healing_targets, 2);
+    assert!(!format!("{h:?}").contains(subject(12, "a").value_str().unwrap()));
+}
+
+#[test]
+fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() {
+    let mut f = Fixture::new();
+    f.add(array(1, [(0, cast(4.))]));
+    let mut second = initial();
+    second.push((13, array(1, [(0, effect(4.))])));
+    f.add(array(1, [(0, second)]));
+    f.add(array(0, []));
+    f.add(array(1, [(0, initial())]));
+    let h = f.collect().unwrap();
+    assert_eq!(h.updates[2].frames, 2..2);
+    assert_eq!(h.coverage.empty_updates, 1);
+    assert_eq!(
+        h.casts,
+        [Cast { first: 0, last: 1 }, Cast { first: 2, last: 2 }]
+    );
+    assert!(h.frames[1].values.locations.is_empty());
+    assert!(h.frames[1].values.effects[0].targets.is_empty());
+    assert_eq!(h.changes.len(), 2);
+    assert_eq!(h.changes[1].delta.difference(), Some(0.));
+    assert!(h.changes[1].targets.is_empty());
+
+    for clear in [true, false] {
+        let mut f = Fixture::new();
+        f.add(array(1, [(0, cast(3.))]));
+        if clear {
+            f.add(array(0, []));
+            f.add(target(4.));
+        } else {
+            let mut full = initial();
+            full.push((13, one(16, amount(5.))));
+            f.add(array(1, [(0, full)]));
+        }
+        assert_eq!(f.collect(), Err(Error::Baseline));
+    }
+}
+
+#[test]
+fn equal_identifiers_match_by_rank_from_the_end_and_follow_positions() {
+    let mut f = Fixture::new();
+    f.add(array(2, [(0, cast(2.)), (1, cast(6.))]));
+    f.add(array(1, [(0, cast(7.))]));
+    let h = f.collect().unwrap();
+    assert_eq!(
+        h.casts,
+        [Cast { first: 0, last: 0 }, Cast { first: 1, last: 2 }]
+    );
+    assert_eq!(
+        h.frames
+            .iter()
+            .map(|x| (x.cast, x.position, x.rank_from_end))
+            .collect::<Vec<_>>(),
+        [(0, 0, 1), (1, 1, 0), (1, 0, 0)]
+    );
+    assert_eq!(
+        h.cast_frames(1).map(|f| f.position).collect::<Vec<_>>(),
+        [1, 0]
+    );
+    assert_eq!(h.cast_frames(2).count(), 0);
+    assert_eq!(h.changes[2].delta.difference(), Some(1.));
+    assert_eq!(h.changes[2].targets[0].delta.difference(), Some(1.));
+}
+
+#[test]
+fn ambiguous_effect_or_target_never_supplies_a_predecessor() {
+    for duplicate_effect in [false, true] {
+        let mut f = Fixture::new();
+        f.add(array(1, [(0, cast(3.))]));
+        let mut e = effect(4.);
+        let vals = vec![(19, guid(12)), (20, amount(4.))];
+        let mut targets = vec![(0, vals.clone())];
+        if !duplicate_effect {
+            targets.push((1, vals))
+        }
+        e.push((18, array(targets.len() as u32, targets)));
+        let mut effects = vec![(0, e.clone())];
+        if duplicate_effect {
+            effects.push((1, e))
+        }
+        f.add(one(13, array(effects.len() as u32, effects)));
+        f.add(array(1, [(0, cast(5.))]));
+        let h = f.collect().unwrap();
+        assert_eq!(h.changes.len(), if duplicate_effect { 4 } else { 3 });
+        for change in &h.changes[1..] {
+            assert_eq!(change.delta.ambiguous, duplicate_effect);
+            assert_eq!(change.previous_effect.is_none(), duplicate_effect);
+            for t in &change.targets {
+                assert!(t.delta.ambiguous);
+                assert_eq!((t.delta.previous, t.previous_index), (None, None));
+            }
+        }
+    }
+}
+
+#[test]
+fn player_and_body_are_independent_and_only_earlier_claims_count() {
+    for variant in 0..5 {
+        let mut f = Fixture::new();
+        let mut later = None;
+        match variant {
+            0 => later = Some(f.fields.remove(0)),
+            1 => {
+                f.actors.push(actor(14, STATE));
+                f.fields.push(account(14, "a"));
+            }
+            2 => f.fields.push(account(12, "b")),
+            3 => f.fields.push(field(2, HERO, PLAYER, 0)),
+            _ => f.fields[0].time_ms = 1200,
+        }
+        f.add(array(1, [(0, cast(3.))]));
+        if let Some(row) = later {
+            f.fields.push(row)
+        }
+        f.add(one(12, amount(0.)));
+        let h = f.collect().unwrap();
+        assert_eq!(h.frames.len(), 2);
+        assert_eq!(h.casts.len(), if variant == 3 { 1 } else { 2 });
+        assert_eq!(h.updates[0].body.is_none(), variant == 3);
+        assert_eq!(h.frames[0].values.player.value.is_some(), variant == 3);
+        assert_eq!(h.coverage.verified_frames, 0);
+        assert!(matches!(
+            h.changes[0].targets[0].healing,
+            Some(Prefix::Unresolved(Reason::NoCaster, None))
+        ));
+    }
+}
+
+#[test]
+fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
+    const PAWN: &str = "/Game/Characters/Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C";
+    const BODY: &str = "/Game/Characters/Rift/Rift_PC.Rift_PC_C";
+    for invalid in 0..=5 {
+        let mut f = Fixture::new();
+        group(&mut f.cache, 8, PAWN, &[PLAYER, INSTIGATOR, OWNER]);
+        group(&mut f.cache, 9, BODY, &[PLAYER, OWNER]);
+        f.actors[0] = actor(2, PAWN);
+        f.actors.push(actor(14, BODY));
+        f.fields[1] = field(14, BODY, PLAYER, 12);
+        f.fields[2] = field(12, STATE, SPAWN, 14);
+        let mut writes = [
+            field(2, PAWN, PLAYER, 12),
+            field(2, PAWN, INSTIGATOR, 14),
+            field(2, PAWN, OWNER, 6),
+            field(14, BODY, OWNER, 6),
+            field(12, STATE, OWNER, 6),
+        ];
+        if invalid < writes.len() {
+            let row = &mut writes[invalid];
+            row.value = FieldValue::I64(0);
+            row.raw_bits = Some(vec![0].into());
+        }
+        f.fields.extend(writes);
+        f.add(array(1, [(0, cast(1.))]));
+        let h = f.collect().unwrap();
+        if invalid < 5 {
+            assert!(h.updates[0].possession.is_none());
+            assert!(h.frames[0].source.is_none());
+        } else {
+            assert_eq!(h.coverage.controlled_updates, 1);
+            let p = h.updates[0].possession.as_ref().unwrap();
+            assert_eq!(p.pawn_open_ordinal, 0);
+            assert_eq!(
+                (
+                    p.pawn_player_state_row_ordinal,
+                    p.instigator_row_ordinal,
+                    p.pawn_owner_row_ordinal
+                ),
+                (3, 4, 5)
+            );
+            assert_eq!(
+                (
+                    p.shared_owner.controller_net_guid,
+                    p.shared_owner.body_owner_row_ordinal,
+                    p.shared_owner.state_owner_row_ordinal
+                ),
+                (6, 6, 7)
+            );
+            assert_eq!(h.frames[0].source.unwrap().character_net_guid, 14);
+        }
+    }
+}

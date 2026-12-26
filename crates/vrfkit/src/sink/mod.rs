@@ -964,6 +964,14 @@ mod test_fixtures {
     use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 
     impl ExportSink<'_> {
+        /// Start a synthetic block with a resolved actor, subobject and group.
+        pub(crate) fn test_block(&mut self, actor: u32, object: u32, path: &str) {
+            self.current_channel = actor;
+            self.current_actor_guid = actor;
+            self.current_object_guid = Some(object);
+            self.set_current_group_path(path.into());
+        }
+
         pub(in crate::sink) fn set_retain_rows(&mut self, retain: bool) {
             self.mode = if retain {
                 super::SinkMode::Rows

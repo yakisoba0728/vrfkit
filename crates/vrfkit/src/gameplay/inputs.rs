@@ -15,6 +15,7 @@ use crate::wire::{InputCapture, InputEvent, Observation, Route, Value, input_row
 use crate::{FieldRecord, ReplayEvent, ReplaySummary};
 
 pub use inventory::{Inventory, SlotContents, SlotSelection};
+pub(super) use inventory::{MULTI, SINGLE};
 
 /// Latest observed SpawnedCharacter on the state, including an explicit clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

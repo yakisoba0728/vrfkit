@@ -271,7 +271,7 @@ fn read_subject(row: &FieldRecord) -> Result<Subject, RosterError> {
     read_account(row).ok_or(RosterError::Subject)
 }
 
-fn read_account(row: &FieldRecord) -> Option<Subject> {
+pub(super) fn read_account(row: &FieldRecord) -> Option<Subject> {
     let subject = Subject::from_fstring(row.raw_bits.as_deref()?, row.bit_count).ok()?;
     (row.value_str() == Some(subject.as_str())).then_some(subject)
 }

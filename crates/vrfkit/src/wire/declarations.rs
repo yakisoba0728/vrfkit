@@ -245,7 +245,7 @@ fn argument(
 
 // Compare without allocating another unaligned copy of a potentially
 // large array. The last byte of a retained child is always zero padded.
-fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
+pub(crate) fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
     if body.bits_remaining() != u64::from(bits) || raw.len() != (bits as usize).div_ceil(8) {
         return false;
     }

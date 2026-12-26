@@ -12,10 +12,13 @@
 //! preceding field writes. [`connections`] tracks independently owned AFK and
 //! status votes. [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
-//! [`targets`] links reusable target IDs to actor lifetimes and
-//! checkpoints. All observations remain provisional until the read
-//! ends successfully. File order need not be timestamp order.
+//! [`abilities`] follows sparse cast statistics and checks reported target
+//! increments against independently bound heals. [`targets`] links reusable
+//! target IDs to actor lifetimes and checkpoints. All observations remain
+//! provisional until the read ends successfully. File order need not be
+//! timestamp order.
 
+pub mod abilities;
 mod actors;
 pub mod connections;
 pub mod effects;

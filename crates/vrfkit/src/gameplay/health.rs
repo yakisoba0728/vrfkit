@@ -25,6 +25,7 @@ mod tests;
 
 pub use balances::{Balance, Sweep};
 pub use clocks::{Clock, ClockBasis, Interval, Reading};
+pub(super) use sources::Prior;
 pub use sources::{
     AssistSource, Body, Controller, Evidence, EvidenceKind, EvidenceValue, Links, Origin, Step,
 };
@@ -58,7 +59,7 @@ pub struct Call {
 }
 
 impl Call {
-    fn update(&self) -> Option<&Update> {
+    pub(super) fn update(&self) -> Option<&Update> {
         self.result.as_ref().ok().map(|call| &call.update)
     }
 
@@ -343,7 +344,18 @@ impl Builder {
     /// # Errors
     ///
     /// Returns the first callback error or inconsistent final evidence.
-    pub fn finish(mut self, replay: &ReplaySummary) -> Result<History, Error> {
+    pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
+        self.finish_with_actors(replay).map(|(history, _)| history)
+    }
+
+    pub(super) fn actors(&self) -> &Actors {
+        &self.actors
+    }
+
+    pub(super) fn finish_with_actors(
+        mut self,
+        replay: &ReplaySummary,
+    ) -> Result<(History, Actors), Error> {
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -368,7 +380,7 @@ impl Builder {
         self.history.compare(&replay.net_guids);
         self.history.link(&self.actors);
         self.history.compare_intervals();
-        Ok(self.history)
+        Ok((self.history, self.actors))
     }
 }
 

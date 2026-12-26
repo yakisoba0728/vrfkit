@@ -109,6 +109,7 @@ mod tests {
         let raw = &bytes[10..];
         let subject = Subject::from_fstring(raw, 328).unwrap();
         assert_eq!(subject.as_str(), decode(&bytes, 408).unwrap().subject());
+        assert_eq!(subject, Subject::from(decode(&bytes, 408).unwrap()));
         assert_eq!(format!("{subject:?}"), "Subject(<redacted>)");
         for bits in 0_u32..328 {
             assert_eq!(
