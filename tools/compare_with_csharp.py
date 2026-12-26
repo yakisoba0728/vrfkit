@@ -24,6 +24,7 @@ import math
 import statistics
 import sys
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -36,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from atomic_io import (atomic_write_text, console, iter_json_objects, load_manifest,  # noqa: E402
                        path_exists, refuse_input_path, run_file_cli)
 from summary_counters import is_u64_count  # noqa: E402
-from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
+from wire_bits import column_rows, column_values, read_parquet, require_u32_keys  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
     CLASS_NET_CACHE_SUFFIX,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
@@ -117,7 +118,7 @@ def compare_totals(cs_manifest: dict, vk_manifest: dict) -> str:
 
 
 def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
-                        vk_parquet_path: Path) -> str:
+                        vk_parquet_path: Path, *, groups=None) -> str:
     """Compare the set of export group paths between both manifests."""
     lines = ["## 2. Export group path set comparison\n"]
 
@@ -125,13 +126,12 @@ def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
     vk_paths = {g["path"] for g in vk_manifest.get("net_field_export_groups", [])}
 
     if path_exists(vk_parquet_path):
-        with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-            source.schema_arrow.field("group_path")  # required even on an empty table
-            groups = set()
-            for batch in source.iter_batches(columns=["group_path"], use_threads=False):
-                groups.update(column_values(pc.unique(batch.column("group_path"))))
-        distinct = len(groups)
-        lines.append(f"vrfkit parquet distinct group_path: {distinct}")
+        if groups is None:
+            with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
+                source.schema_arrow.field("group_path")  # required even on an empty table
+                groups = {g for batch in source.iter_batches(columns=["group_path"], use_threads=False)
+                          for g in column_values(pc.unique(batch.column("group_path")))}
+        lines.append(f"vrfkit parquet distinct group_path: {len(groups)}")
     else:
         lines.append("(fields.parquet not found \u2014 using manifest only)")
 
@@ -195,57 +195,93 @@ def coverage_lines(cs_pairs: set, vk_pairs: set) -> list[str]:
     return lines + listing("vrfkit only, sample", pairs(vk_only), 30)
 
 
-def _field_pairs(path):
-    # Keep local dictionaries and row pairing intact. Python lists live for
-    # at most one batch even when the replay has millions of fields.
-    columns = ["group_path", "field_name"]
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        table = source.read(columns=columns, use_threads=False).select(columns)
-    for batch in table.to_batches(max_chunksize=65536):
-        yield from column_rows(batch)
+@dataclass
+class _Coverage:
+    pairs: set = field(default_factory=set)
+    unnamed: int = 0
+    rpcs: Counter = field(default_factory=Counter)
 
 
-def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
-    """Compare (group_path, field_name) pairs between C# events and vrfkit
-    parquet: `(report text, problems)`."""
+class _Reference(_Coverage):
+    """Collect all three event sections in one pass, preserving first-seen tie order."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.records = 0
+        self.types = Counter()
+        self.blobs = defaultdict(set)
+        for obj in iter_json_objects(path, ("export_group_received", "rpc_received")):
+            if obj.get("type") == "rpc_received":
+                name = obj.get("function_name", "<unknown>")
+                if not isinstance(name, str):
+                    raise ValueError("invalid C# function_name")
+                self.rpcs[name] += 1
+            elif obj.get("type") == "export_group_received":
+                self.records += 1
+                self._payload(obj.get("export_group_path"), obj.get("payload"))
+
+    def _payload(self, group, payload):
+        if group is not None and not isinstance(group, str):
+            raise ValueError("invalid C# export_group_path")
+        if not isinstance(payload, dict):
+            return
+        for key, val in payload.items():
+            if group and key:
+                self.pairs.add((group, key))
+            else:
+                self.unnamed += 1
+            if isinstance(val, dict) and "TypeName" in val and "BitCount" in val:
+                name = val["TypeName"]
+                if not isinstance(name, str):
+                    raise ValueError("invalid C# blob TypeName")
+                self.types[name] += 1
+                self.blobs[name].add(group or "")
+
+
+class _Fields(_Coverage):
+    """Aggregate within each batch so local dictionary indices never cross a boundary."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.groups = set()
+        keys = ["group_path", "field_name"]
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            for key in keys:
+                source.schema_arrow.field(key)
+            for batch in source.iter_batches(columns=keys, use_threads=False):
+                grouped = pa.Table.from_batches([batch]).group_by(keys, use_threads=False)
+                for group, name, n in column_rows(grouped.aggregate([([], "count_all")])):
+                    if any(x is not None and not isinstance(x, str) for x in (group, name)):
+                        raise ValueError("invalid fields.parquet group or field name")
+                    self.groups.add(group)
+                    if name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME:
+                        continue
+                    if not group or not name:
+                        self.unnamed += n
+                        continue
+                    self.pairs.add((group, name))
+                    if CLASS_NET_CACHE_SUFFIX in group:
+                        self.rpcs[name.partition(".")[0]] += n
+
+
+def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path, *, cs=None, vk=None):
+    """Compare (group_path, field_name) pairs between C# events and vrfkit parquet."""
     lines = ["## 3. (Group, Field) coverage comparison\n",
              "Scanning C# events.ndjson for export_group_received..."]
-
-    cs_pairs: set[tuple[str, str]] = set()
-    count = cs_unnamed = 0
-    for obj in iter_ndjson(cs_events_path, "export_group_received"):
-        count += 1
-        group_path = obj.get("export_group_path", "")
-        payload = obj.get("payload", {})
-        if isinstance(payload, dict):
-            for key in payload:
-                if group_path and key:
-                    cs_pairs.add((group_path, key))
-                else:
-                    cs_unnamed += 1
-
-    lines.append(f"  Scanned {count:,} export_group_received records")
+    cs = cs or _Reference(cs_events_path)
+    cs_pairs = cs.pairs
+    lines.append(f"  Scanned {cs.records:,} export_group_received records")
     lines.append(f"  Distinct (group, field) pairs from C#: {len(cs_pairs):,}")
-    lines.append(f"  C# payload fields without a group/name: {cs_unnamed:,} (excluded)")
+    lines.append(f"  C# payload fields without a group/name: {cs.unnamed:,} (excluded)")
 
     if not path_exists(vk_parquet_path):
         lines.append("  fields.parquet not found \u2014 cannot compare.")
         return "\n".join(lines), [f"fields.parquet not found at {vk_parquet_path}"]
 
-    vk_pairs: set[tuple[str, str]] = set()
-    vk_unnamed = 0
-    for gp, fn in _field_pairs(vk_parquet_path):
-        # Neither a preserved whole-block payload nor an unnamed row is field
-        # coverage vrfkit has.
-        if fn == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME:
-            continue
-        if not gp or not fn:
-            vk_unnamed += 1
-            continue
-        vk_pairs.add((gp, fn))
-
+    vk = vk or _Fields(vk_parquet_path)
+    vk_pairs = vk.pairs
     lines.append(f"  Distinct (group, field) pairs from vrfkit: {len(vk_pairs):,}")
-    lines.append(f"  vrfkit rows without a group/name: {vk_unnamed:,} (excluded)")
+    lines.append(f"  vrfkit rows without a group/name: {vk.unnamed:,} (excluded)")
 
     lines += coverage_lines(cs_pairs, vk_pairs)
     lines.append("")
@@ -263,12 +299,7 @@ def vrfkit_rpc_names(vk_parquet_path: Path) -> Counter:
     (`ActiveGameplayEffects` on 02d4d478) counts among the functions, as the
     bundle publishes it.
     """
-    names: Counter = Counter()
-    for gp, fn in _field_pairs(vk_parquet_path):
-        if (gp and CLASS_NET_CACHE_SUFFIX in gp and fn
-                and fn != UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME):
-            names[fn.split(".", 1)[0]] += 1
-    return names
+    return _Fields(vk_parquet_path).rpcs
 
 
 def rpc_name_lines(cs_names: set, vk_names: set) -> list[str]:
@@ -288,16 +319,15 @@ def rpc_name_lines(cs_names: set, vk_names: set) -> list[str]:
     return lines + listing("vrfkit only, sample", vk_only, 30)
 
 
-def compare_rpc_names(cs_events_path: Path, vk_parquet_path: Path) -> str:
+def compare_rpc_names(cs_events_path: Path, vk_parquet_path: Path, *, cs=None, vk=None) -> str:
     """Compare RPC function names between the two parsers."""
     lines = ["## 4. RPC name comparison\n"]
-    cs_rpc_names = Counter(obj.get("function_name", "<unknown>")
-                           for obj in iter_ndjson(cs_events_path, "rpc_received"))
+    cs_rpc_names = (cs or _Reference(cs_events_path)).rpcs
     lines.append(f"  C# RPC distinct names: {len(cs_rpc_names)}")
     lines.append(f"  C# RPC total records: {sum(cs_rpc_names.values()):,}")
 
     if path_exists(vk_parquet_path):
-        vk_rpc_names = vrfkit_rpc_names(vk_parquet_path)
+        vk_rpc_names = (vk or _Fields(vk_parquet_path)).rpcs
         lines.append(f"  vrfkit RPC distinct names: {len(vk_rpc_names)} (field_name "
                      f"prefixes of {sum(vk_rpc_names.values()):,} ClassNetCache rows)")
         lines += rpc_name_lines(set(cs_rpc_names), set(vk_rpc_names))
@@ -329,7 +359,14 @@ def _has_identity(row: dict, identity_columns: bool) -> bool:
 def _movement_sample(cs_movement_path: Path, identity_columns: bool) -> list:
     """(time_ms, character, row) for the sampled C# rows that can be joined."""
     sample = []
-    for obj in itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE):
+    for i, obj in enumerate(itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE)):
+        for key in ("time_ms", "shooter_character_net_guid"):
+            if obj.get(key) is not None:
+                require_u32_keys(i, obj, "movement.ndjson", key)
+        if obj.get("packet_id") is not None and not is_u64_count(obj["packet_id"]):
+            raise ValueError(f"movement.ndjson row {i} has invalid packet_id")
+        if obj.get("timestamp") is not None and type(obj["timestamp"]) not in (int, float):
+            raise ValueError(f"movement.ndjson row {i} has invalid timestamp")
         time_ms, char_guid = obj.get("time_ms"), obj.get("shooter_character_net_guid")
         if char_guid is not None and (time_ms is not None or _has_identity(obj, identity_columns)):
             sample.append((time_ms, char_guid, obj))
@@ -345,22 +382,25 @@ def _movement_candidates(vk_movement_path: Path, sample: list, identity_columns:
                "vel_x", "vel_y", "vel_z"]
     candidate_filter = (((ds.field("time_ms") >= max(0, min(times) - 1))
                          & (ds.field("time_ms") <= max(times) + 1)) if times else ds.scalar(False))
-    if identity_columns:
+    strong_packet_ids = {row["packet_id"] for _t, _g, row in sample if _has_identity(row, identity_columns)}
+    if strong_packet_ids:
         columns += ["packet_id", "timestamp"]
-        strong_packet_ids = {row["packet_id"] for _t, _g, row in sample
-                             if _has_identity(row, identity_columns)}
-        if strong_packet_ids:
-            # Display time is not part of the strong identity. Retain every
-            # candidate packet even when its display timestamp disagrees.
-            candidate_filter |= ds.field("packet_id").isin(
-                pa.array(sorted(strong_packet_ids), type=pa.uint64()))
+        # Display time is not part of the strong identity. Retain every
+        # candidate packet even when its display timestamp disagrees.
+        candidate_filter |= ds.field("packet_id").isin(pa.array(sorted(strong_packet_ids), type=pa.uint64()))
     table = read_parquet(vk_movement_path, columns=columns, filters=candidate_filter)
+    for name in columns:
+        kind = table[name].type
+        numeric = pa.types.is_integer(kind) or pa.types.is_floating(kind)
+        if not numeric or name in ("time_ms", "character_net_guid", "packet_id") and not pa.types.is_integer(kind):
+            raise ValueError(f"invalid movement.parquet column {name}")
     vk = {name: column_values(table.column(name)) for name in columns}
     by_time: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
     by_identity: defaultdict[tuple, list[int]] = defaultdict(list)
     for i, key in enumerate(zip(vk["time_ms"], vk["character_net_guid"])):
-        by_time[key].append(i)
-        if identity_columns:
+        if times:
+            by_time[key].append(i)
+        if strong_packet_ids:
             by_identity[(vk["packet_id"][i], vk["character_net_guid"][i], vk["timestamp"][i])].append(i)
     return vk, by_time, by_identity
 
@@ -378,6 +418,8 @@ def _compare_row(cs_row: dict, vk: dict, index: int, errors: dict) -> bool:
         # A value the C# row lacks is not compared, never read as 0.
         if None in cs_vals:
             continue
+        if any(type(c) not in (int, float) for c in cs_vals):
+            raise ValueError(f"invalid C# movement {member}")
         diffs = [abs(c - vk[column][index]) for c, column in zip(cs_vals, columns)]
         if all(map(math.isfinite, diffs)):
             errors[label].append(max(diffs))
@@ -497,23 +539,13 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
     return "\n".join(lines)
 
 
-def compare_raw_blobs(cs_events_path: Path) -> str:
+def compare_raw_blobs(cs_events_path: Path, *, cs=None) -> str:
     """Count the C# side's {BitCount, Data, TypeName} blobs by TypeName; the
     vrfkit side is not measured here."""
     lines = ["## 6. C# raw blob TypeNames\n"]
 
-    typename_counts: Counter = Counter()
-    blob_groups: defaultdict = defaultdict(set)  # TypeName -> set of group_paths
-
-    for obj in iter_ndjson(cs_events_path, "export_group_received"):
-        payload = obj.get("payload", {})
-        if not isinstance(payload, dict):
-            continue
-        for val in payload.values():
-            if isinstance(val, dict) and "TypeName" in val and "BitCount" in val:
-                typename_counts[val["TypeName"]] += 1
-                blob_groups[val["TypeName"]].add(obj.get("export_group_path", ""))
-
+    cs = cs or _Reference(cs_events_path)
+    typename_counts, blob_groups = cs.types, cs.blobs
     lines.append(f"Distinct TypeName values in C# blobs: {len(typename_counts)}")
     lines.append(f"Total blob instances: {sum(typename_counts.values()):,}")
     lines.append(f"\n{'TypeName':<50} {'Count':>8}  Groups (sample)")
@@ -543,20 +575,22 @@ def _report(cs_dir, vk_dir):
     vk_fields = vk_dir / "fields.parquet"
     cs_manifest, vk_manifest = _manifest(cs_dir), _manifest(vk_dir)
 
+    cs = _Reference(cs_events)
+    vk = _Fields(vk_fields) if path_exists(vk_fields) else None
     report_parts = [
         "# vrfkit vs C# Parser Comparison Report\n",
         f"Replay: {cs_manifest.get('source_file', 'unknown')}",
         f"Build: {cs_manifest.get('replay_build', 'unknown')}",
         f"Duration: {cs_manifest.get('duration_ms', 'unknown')} ms\n",
         compare_totals(cs_manifest, vk_manifest),
-        compare_group_paths(cs_manifest, vk_manifest, vk_fields),
+        compare_group_paths(cs_manifest, vk_manifest, vk_fields, groups=vk and vk.groups),
     ]
-    coverage_text, problems = compare_group_field_coverage(cs_events, vk_fields)
+    coverage_text, problems = compare_group_field_coverage(cs_events, vk_fields, cs=cs, vk=vk)
     report_parts += [
         coverage_text,
-        compare_rpc_names(cs_events, vk_fields),
+        compare_rpc_names(cs_events, vk_fields, cs=cs, vk=vk),
         compare_movement(cs_dir / "movement.ndjson", vk_dir / "movement.parquet"),
-        compare_raw_blobs(cs_events),
+        compare_raw_blobs(cs_events, cs=cs),
     ]
 
     return "\n".join(report_parts), problems

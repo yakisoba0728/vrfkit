@@ -658,6 +658,7 @@ class AtomicOutputTests(TempDirTestCase):
         vrfkit.mkdir()
         (csharp / "manifest.json").write_text("{}", encoding="utf-8")
         (vrfkit / "manifest.json").write_text("{}", encoding="utf-8")
+        (csharp / "events.ndjson").touch()
         report = vrfkit / "comparison_report.txt"
 
         stubs = {"compare_totals": "totals", "compare_group_paths": "groups",

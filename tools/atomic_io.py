@@ -833,9 +833,9 @@ def _signed_integer(token):
     return -0.0 if token == "-0" else int(token)
 
 
-def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
-                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
-    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
+def _strict_options(error=ValueError, duplicate="duplicate JSON key", constant="nonfinite JSON value",
+                    preserve_negative_zero=False):
+    """Use the same JSON hooks for individual documents and streamed records."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -854,9 +854,15 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
             raise error(constant)
         return value
 
+    return dict(object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
+                parse_int=_signed_integer if preserve_negative_zero else None)
+
+
+def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
+                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
+    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
     try:
-        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
-                          parse_int=_signed_integer if preserve_negative_zero else None)
+        return json.loads(data, **_strict_options(error, duplicate, constant, preserve_negative_zero))
     except RecursionError as exc:
         raise error("JSON nesting is too deep") from exc
 
@@ -869,17 +875,22 @@ def load_manifest(export: Path) -> dict:
     return manifest
 
 
-def iter_json_objects(path: Path, contains: str = ""):
+def iter_json_objects(path: Path, contains: str | tuple[str, ...] = ""):
     """Read strict UTF-8 NDJSON, skipping unrelated lines before parsing.
 
-    The C# reference may start with a UTF-8 BOM. A substring is only
-    a prefilter. The caller checks the event type and payload it consumes.
+    The C# reference may start with a UTF-8 BOM. Any of the supplied
+    substrings passes the prefilter. The caller checks the event type.
     """
+    decode = json.JSONDecoder(**_strict_options()).decode
+    words = (contains,) if isinstance(contains, str) else contains
     with path.open(encoding="utf-8-sig") as source:
         for i, line in enumerate(source, 1):
-            if contains not in line or not line.strip():
+            if not any(map(line.__contains__, words)) or not line.strip():
                 continue
-            obj = strict_json_loads(line)
+            try:
+                obj = decode(line)
+            except RecursionError as exc:
+                raise ValueError("JSON nesting is too deep") from exc
             if not isinstance(obj, dict):
                 raise ValueError(f"expected a JSON object on line {i}")
             yield obj
