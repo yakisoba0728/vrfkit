@@ -787,6 +787,18 @@ class ReportTests(TempDirTestCase):
                 else:
                     self.assertEqual(event["transfers"], [])
 
+    def test_invalid_death_group_labels_cannot_hide_beam_evidence(self):
+        for values in ([b"characterDeath"], []):
+            root = self.tmp()
+            source = fixture(root, begin())
+            table = pa.table({"group": pa.array(values, pa.binary()), "time1": [100] * len(values),
+                              "word0": [20] * len(values), "word1": [24] * len(values)})
+            pq.write_table(table, source / "events.parquet")
+            with self.subTest(values=values):
+                with self.assertRaisesRegex(ValueError, "group"):
+                    tool.extract(source, root / "out")
+                self.assertFalse((root / "out").exists())
+
     def test_noninteger_death_keys_cannot_match_a_beam_owner(self):
         for key in ("time1", "word0", "word1"):
             root = self.tmp()

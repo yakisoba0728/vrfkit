@@ -224,6 +224,16 @@ class ToolTests(TempDirTestCase):
         self.assertEqual(result, 1)
         self.assertFalse(out.exists())
 
+    def test_plant_projection_checks_required_columns_on_empty_exports(self):
+        for corrupt, error in (({"group": pa.array([], pa.binary()), "time1": []}, ValueError),
+                               ({"group": pa.array([], pa.string())}, KeyError)):
+            src = normal(self.tmp(), history())
+            pq.write_table(pa.table(corrupt), src / "events.parquet")
+            with self.subTest(schema=corrupt.keys()):
+                with self.assertRaises(error):
+                    tool.extract(src, src.parent / "states")
+                self.assertFalse((src.parent / "states").exists())
+
     def test_independent_replay_record_plant_event_and_two_attempts(self):
         # A replay record names the bomb and its own clock. Two starts
         # can share the same physical millisecond as a stop.

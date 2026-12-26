@@ -36,8 +36,8 @@ from domain_report import source_files
 from export_scan import is_u32
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import (InputError, column_records, column_rows, indexed_member, load_net_guids, optional_scalar,
-                       owner_reference, read_parquet, read_selected, remember_component, require_projection,
+from wire_bits import (InputError, column_records, column_rows, event_table, indexed_member, load_net_guids,
+                       optional_scalar, owner_reference, read_selected, remember_component, require_projection,
                        require_selected_keys, require_text_columns, selected_batches, text_mask, valid_window)
 
 
@@ -182,10 +182,7 @@ def _value_at(timeline, time_ms: int, packet_id: int):
 
 def _event_times(path):
     times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
-    columns = ["group", "time1"]
-    events = read_parquet(path, columns=columns)
-    require_text_columns(events.schema, "group")
-    for ordinal, (group, time) in enumerate(column_rows(events.select(columns))):
+    for ordinal, (group, time) in enumerate(column_rows(event_table(path))):
         if group in times:
             if not is_u32(time):
                 raise InputError(f"events row {ordinal} has invalid time1")

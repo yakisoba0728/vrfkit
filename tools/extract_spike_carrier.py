@@ -44,8 +44,8 @@ from atomic_io import (atomic_write_file, console, export_inputs, load_manifest,
 from domain_lifetimes import actor_boundaries, lifetime_index
 from export_scan import is_u32, ordered_round_starts
 from player_identity import EARLIER_PROVENANCE, actor_references, player_bodies
-from wire_bits import (InputError, column_values, optional_scalar, owner_reference, remember_component,
-                       require_field_keys, require_projection, require_text_columns)
+from wire_bits import (InputError, column_values, event_table, optional_scalar, owner_reference,
+                       remember_component, require_field_keys)
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -55,8 +55,6 @@ HOLDER_KINDS = ("player", "proxy", "loose", "unknown")
 
 #: Owner classes that mean nobody carries it, matched on the leaf name.
 LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
-
-EVENT_COLUMNS = ("group", "time1", "metadata")
 
 
 def leaf(class_path: str | None) -> str:
@@ -115,11 +113,7 @@ def unresolved(rows, events) -> list[str]:
 
 
 def _read_events(path: Path):
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        columns = [k for k in (*EVENT_COLUMNS, "word0") if k in source.schema_arrow.names]
-        require_projection(source, ["group", "time1", *columns])
-        require_text_columns(source.schema_arrow, "group")
-        table = source.read(columns=columns, use_threads=False)
+    table = event_table(path, optional=("metadata", "word0"))
     events = {c: column_values(table[c]) for c in table.column_names}
     if "word0" not in events and "metadata" not in events:
         raise ValueError("events require word0 or legacy metadata")

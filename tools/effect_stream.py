@@ -24,7 +24,7 @@ from movement_evidence import snapshot_evidence
 from reload_evidence import CURRENT, EQUIP
 import spike_calls as spike
 import team_state as teams
-from wire_bits import iter_selected, text_mask
+from wire_bits import iter_selected, iter_text_matches, text_mask
 
 BODY = ("PlayerState", combat_actors.SPAWN)
 HISTORY = ("Owner", "Instigator", EQUIP, *BODY, *teams.BASE_NAMES, *teams.GAME_NAMES,
@@ -126,8 +126,7 @@ def main(export, reader):
 
 
 def plants(export):
-    for i, row in iter_selected(export / "events.parquet", ["group", "time1"],
-                                lambda b: text_mask(b, "group", pc.equal, "spikePlanted")):
+    for i, row in iter_text_matches(export / "events.parquet", ["time1"], group="spikePlanted"):
         yield i, row["time1"]
 
 

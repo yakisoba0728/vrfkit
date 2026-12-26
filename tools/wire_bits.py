@@ -766,12 +766,22 @@ def load_net_guids(export, *columns):
     return out
 
 
+def event_table(path, columns=("group", "time1"), *, optional=(), all_columns=False):
+    """Read projected event evidence in physical order, even for an empty export."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        names = source.schema_arrow.names
+        selected = names if all_columns else [*columns, *(key for key in optional if key in names)]
+        require_projection(source, [*columns, *selected])
+        require_text_columns(source.schema_arrow, "group")
+        return source.read(columns=selected, use_threads=False).select(selected)
+
+
 def event_rows(export, *, all_columns=False):
     """Full payload evidence for group validation in physical event order."""
     columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
                "payload_seconds", "raw_payload"]
-    table = read_parquet(export / "events.parquet", columns=None if all_columns else columns)
-    require_text_columns(table.schema, "group", "payload_name")
+    table = event_table(export / "events.parquet", columns, all_columns=all_columns)
+    require_text_columns(table.schema, "payload_name")
     return column_records(table)
 
 
@@ -781,10 +791,8 @@ def character_deaths(export):
     Callers account for missing evidence separately. A populated key must
     have the exported integer type and range before any match or subtraction.
     """
-    columns = ["group", "time1", "word1"]
-    table = read_parquet(export / "events.parquet", columns=columns)
-    require_text_columns(table.schema, "group")
-    for ordinal, row in enumerate(column_records(table.select(columns))):
+    table = event_table(export / "events.parquet", ["group", "time1", "word1"])
+    for ordinal, row in enumerate(column_records(table)):
         if row["group"] == "characterDeath":
             for key in ("time1", "word1"):
                 if row[key] is not None:

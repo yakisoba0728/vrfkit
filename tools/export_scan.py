@@ -349,9 +349,9 @@ def ordered_round_starts(rows):
 def read_round_starts(export: Path):
     """Return parallel start times and round numbers for time-based joins."""
     import pyarrow.compute as pc
-    from wire_bits import read_parquet, text_mask
+    from wire_bits import event_table, text_mask
 
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
+    table = event_table(export / "events.parquet", ["group", "time1", "word0"])
     starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
     rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]

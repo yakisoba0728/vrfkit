@@ -17,8 +17,8 @@ import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import (FIELDS as COLUMNS, WireError, column_records, iter_selected, load_net_guids, raw_hex,
-                       read_parquet, text_mask)
+from wire_bits import (FIELDS as COLUMNS, WireError, column_records, event_table, iter_selected, load_net_guids,
+                       raw_hex, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
 STREAMS = ("commands", "links", "writes", "reloads", "beam")
@@ -107,7 +107,7 @@ def write(export, stage):
             write_line(files["links"], link)
         for reload in evidence.reloads(counts):
             write_line(files["reloads"], reload)
-        events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0", "word1"])
+        events = event_table(export / "events.parquet", ["group", "time1", "word0", "word1"])
         for update in evidence.beam(column_records(events), counts):
             write_line(files["beam"], update)
     return report.receipt(stage, source_files(__file__), decoder.build,

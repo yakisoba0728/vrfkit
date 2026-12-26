@@ -75,8 +75,8 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (PROPERTY_SUFFIX, PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
-                       checkpoint_groups, indexed_member, iter_selected, optional_scalar, owner_reference,
-                       parse_array, read_parquet, remember_component, require_field_keys, selected_guid_names,
+                       checkpoint_groups, event_table, indexed_member, iter_selected, optional_scalar,
+                       owner_reference, parse_array, remember_component, require_field_keys, selected_guid_names,
                        text_mask, unique_names)
 
 SCHEMA_VERSION = 1
@@ -391,7 +391,7 @@ def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counte
 
 
 def _switch_times(export: Path) -> list:
-    events = read_parquet(export / "events.parquet", columns=["group", "time1"])
+    events = event_table(export / "events.parquet")
     times = events.filter(text_mask(events, "group", pc.equal, "switchTeams"))["time1"].to_pylist()
     for time in times:
         if not is_u32(time):

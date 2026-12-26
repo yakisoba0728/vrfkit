@@ -5,7 +5,7 @@ from collections import defaultdict
 
 import rpc_signatures as sig
 from domain_lifetimes import CHANNEL_COLUMNS, channel_opening
-from wire_bits import WireError, column_records, read_parquet, require_u32_keys
+from wire_bits import WireError, column_records, event_table, read_parquet, require_u32_keys
 
 
 def level_identity(key, actor, obj, leaf, registry, actors):
@@ -39,7 +39,7 @@ class LevelEvidence:
                    for name, _ in registry.values()):
             return cls((), ())
         actors = read_parquet(export / "actors.parquet", columns=CHANNEL_COLUMNS)
-        events = read_parquet(export / "events.parquet", columns=["time1", "group"])
+        events = event_table(export / "events.parquet")
         return cls(column_records(actors), column_records(events))
 
     def opening(self, row):

@@ -41,7 +41,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli
 from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named
-from wire_bits import (InputError, column_rows, finite_vector_text, indexed_member, iter_selected,
+from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
                        require_projection, require_text_columns, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
@@ -291,13 +291,9 @@ def _check_phase_rpcs(rounds: list, rpc_times: dict, counts: Counter, problems: 
 
 def _read_events(export: Path, counts: Counter) -> tuple:
     """`(roundStarted items, spike items, ultimate times, side switch times)` of events.parquet."""
-    columns = ["group", "time1", "word0"]
-    with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group")
-        events = source.read(columns=columns, use_threads=False)
+    events = event_table(export / "events.parquet", ["group", "time1", "word0"])
     ultimates, switches, round_started, spike_events = [], [], [], []
-    for ordinal, (group, t, word) in enumerate(column_rows(events.select(columns))):
+    for ordinal, (group, t, word) in enumerate(column_rows(events)):
         if group == "roundStarted":
             if word is not None and not is_u32(word):
                 raise InputError(f"events row {ordinal} has invalid word0")

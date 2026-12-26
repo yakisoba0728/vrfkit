@@ -1163,6 +1163,14 @@ class ParquetHelperTests(TempDirTestCase):
         with self.subTest("row iterator"), self.assertRaisesRegex(KeyError, "v"):
             list(wire.iter_selected(path, ["t", "v"], mask, require_columns=True))
 
+    def test_a_full_event_table_cannot_omit_a_payload_column_on_empty_exports(self):
+        root = self.tmp()
+        columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+                   "payload_seconds"]
+        pq.write_table(pa.table({k: [] for k in columns}), root / "events.parquet")
+        with self.assertRaisesRegex(KeyError, "raw_payload"):
+            list(wire.event_rows(root, all_columns=True))
+
     def test_empty_event_projection_still_needs_text_labels(self):
         root = self.tmp()
         names = ("group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
