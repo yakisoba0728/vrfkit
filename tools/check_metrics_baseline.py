@@ -325,7 +325,8 @@ def _preflight(args) -> tuple[dict, dict, dict] | None:
             if build not in replays:
                 console(f"FAILED: metrics.{build} has no replay", file=sys.stderr)
                 return None
-            problems = sc.metric_problems(build, stored[build])
+            problems = sc.metric_problems(build, stored[build]) or [
+                f"metrics.{build}: {msg}" for msg in invariants(stored[build])]
             if problems:
                 console(f"FAILED: {problems[0]}", file=sys.stderr)
                 return None
@@ -412,8 +413,7 @@ def main() -> int:
     for build, values in sorted(results.items()):
         for msg in invariants(values):
             broken.append(f"{build}: {msg}")
-        if args.update:
-            broken.extend(sc.metric_problems(build, values))
+        broken.extend(sc.metric_problems(build, values))
 
     if broken:
         print(f"\nFAILED: {len(broken)} invariant violation(s)", file=sys.stderr)

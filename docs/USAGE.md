@@ -898,7 +898,7 @@ and accepts only the measured packed zero velocity.
 | Script | What it watches |
 |---|---|
 | `validate_corpus.py` | Framing (preserved corpus, top level; `--recursive` for subdirectories), and every replay that still skips bits, most first. A replay with 0 content blocks is an error, an empty corpus exits 2 |
-| `validate_metrics_corpus.py` | Pin a copy outside the work folders and `out/xval_summary.json`; with `--expect-exact FILE`, every pinned section must still match on every replay, number types included (`1` is not `1.0`). References without a replay are counted |
+| `validate_metrics_corpus.py` | Keep inputs and pinned summaries outside the work folders and separate from `out/xval_summary.json`. Both sides must contain metric sections. `--expect-exact FILE` requires a nonempty list of distinct metric sections in `always_exact`. Each must match on every replay, including number types (`1` differs from `1.0`). References without a replay are counted |
 | `check_corpus_baseline.py` | Per-build corpus baseline (`--jobs` parallelizes). A `--corpus` that is not a directory exits 2 |
 | `check_export_baseline.py` | Export counters + per-file rows/bytes/SHA-256 content identity, and the `Sink tally` fields against the `fields.parquet` rows; with `--checkpoints`, also every checkpoint GUID path against the main stream's own declaration ([method](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)) |
 | `check_baseline_schemas.py` | All committed baseline schemas, measured SHA-256 hashes, and cross-file replay/counter/table identities |

@@ -644,6 +644,28 @@ class MainWiringTests(TempDirTestCase):
         written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(written["metrics"], {"test": guard.extract(RAW_METRICS), "other": HEALTHY})
 
+    def test_matching_single_team_scores_cannot_pass_as_a_healthy_run(self):
+        fresh = copy.deepcopy(RAW_METRICS)
+        fresh["objective"]["team_score"] = {"Blue": 6}
+        baseline = self.root / "missing_team.json"
+        baseline.write_text(json.dumps({"metrics": {"test": guard.extract(fresh)}}), encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(fresh, "ok", "")):
+            code, output = self.run_main(["--baseline", baseline])
+        self.assertEqual(code, 1, output)
+        self.assertIn("team_score", output)
+
+    def test_scoped_update_cannot_preserve_an_invariant_breach(self):
+        baseline = self.root / "bad_old_score.json"
+        replays = {"test": str(self.replay), "other": str(self.replay)}
+        original = json.dumps({"replays": replays, "metrics": {"other": dict(HEALTHY, rounds_rpc=0)}})
+        baseline.write_text(original, encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as work:
+            code, output = self.run_main(["--baseline", baseline, "--update"])
+        self.assertEqual(code, 2, output)
+        self.assertIn("R2", output)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), original)
+        work.assert_not_called()
+
     def test_update_refuses_a_malformed_fresh_team_score_shape(self):
         fresh = copy.deepcopy(RAW_METRICS)
         fresh["objective"]["team_score"] = {"Blue": 6}

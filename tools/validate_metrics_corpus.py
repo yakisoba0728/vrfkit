@@ -19,16 +19,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
 import re
 import sys
 import time
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import check_metrics_baseline as cmb
-from atomic_io import (atomic_write_text, console, is_dir, path_exists, remove_tree,
-                       require_descendant, run_file_cli, strict_json_loads)
+from atomic_io import (atomic_write_text, console, is_dir, is_link, path_exists, remove_tree,
+                       require_descendant, require_regular_output, run_file_cli, strict_json_loads)
 
 REPO = Path(__file__).resolve().parent.parent
 EXPORTS = cmb.valplay_path("pipeline", "exports")
@@ -39,6 +40,15 @@ VRFKIT = cmb.DEFAULT_EXE
 # because the two bundles live at different paths.
 NON_METRIC_KEYS = {"source"}
 REPLAY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def _valid_id(name):
+    if not isinstance(name, str) or not REPLAY_ID_RE.fullmatch(name):
+        return False
+    if sys.platform != "win32":
+        return True
+    return not name.endswith(".") and not (ntpath.isreserved(name) if hasattr(ntpath, "isreserved")
+                                            else PureWindowsPath(name).is_reserved())
 
 
 def discover():
@@ -92,6 +102,27 @@ def work_dirs(replay_id: str) -> tuple[Path, Path]:
     return out / "xval" / replay_id, out / "xval_bundle" / replay_id
 
 
+def _protect_work(ids, sources):
+    """Check the entire batch before any worker can clear another replay's input."""
+    inputs = {EXPORTS, VRF_DIR, VRFKIT, cmb.COMPUTE_METRICS, cmb.BUNDLE_TOOL, *sources}
+    roots = {EXPORTS.resolve(), VRF_DIR.resolve()}
+    targets = {require_regular_output(REPO / "out" / "xval_summary.json")}
+    for replay_id in ids:
+        inputs.add(EXPORTS / replay_id / "metrics.json")
+        for path in work_dirs(replay_id):
+            resolved = require_descendant(path, path.parent)
+            if is_link(path) or resolved in targets:
+                raise ValueError(f"linked or repeated work directory: {path}")
+            targets.add(resolved)
+    for path in targets:
+        if not targets.isdisjoint(path.parents) or any(path.is_relative_to(root) for root in roots):
+            raise ValueError(f"overlapping work directory: {path}")
+    for path in inputs - {None}:
+        resolved = path.resolve()
+        if resolved in targets or not targets.isdisjoint(resolved.parents):
+            raise ValueError(f"input overlaps a work directory or summary: {path}")
+
+
 def protect_expected(pinned: Path, summary: Path, ids: list[str]) -> None:
     """Keep both the pinned file and its directory entry out of worker cleanup."""
     paths = {pinned.resolve(), pinned.parent.resolve() / pinned.name, Path(os.path.abspath(pinned))}
@@ -107,7 +138,7 @@ def protect_expected(pinned: Path, summary: Path, ids: list[str]) -> None:
 def process(replay_id: str) -> dict:
     """Export, adapt and compute metrics for one replay. Returns a result dict."""
     t0 = time.time()
-    if not isinstance(replay_id, str) or not REPLAY_ID_RE.fullmatch(replay_id):
+    if not _valid_id(replay_id):
         return {"id": str(replay_id), "stage": "input", "error": "invalid replay id"}
 
     if VRF_DIR is None or EXPORTS is None:
@@ -127,20 +158,23 @@ def process(replay_id: str) -> dict:
         return {"id": replay_id, "stage": "input", "error": f"invalid reference: {exc}"}
     if not isinstance(ref, dict):
         return {"id": replay_id, "stage": "input", "error": "reference is not an object"}
+    if not ref.keys() - NON_METRIC_KEYS:
+        return {"id": replay_id, "stage": "input", "error": "reference has no metric sections"}
 
     export_dir, bundle_root = work_dirs(replay_id)
     try:
-        require_descendant(export_dir, export_dir.parent)
-        require_descendant(bundle_root, bundle_root.parent)
+        _protect_work([replay_id], [source])
         fresh_dir(export_dir, export_dir.parent)
         fresh_dir(bundle_root, bundle_root.parent)
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return {"id": replay_id, "stage": "input", "error": str(exc)}
 
     ours, stage, error = cmb.run_pipeline(VRFKIT, source, export_dir, bundle_root)
     if ours is None:
         return {"id": replay_id, "stage": stage, "error": error}
-    sections = sorted((set(ours) | set(ref)) - NON_METRIC_KEYS)
+    if not ours.keys() - NON_METRIC_KEYS:
+        return {"id": replay_id, "stage": "metrics", "error": "output has no metric sections"}
+    sections = sorted((ours.keys() | ref.keys()) - NON_METRIC_KEYS)
     # Serialized, because Python equates 1, 1.0 and True at any depth.
     status = {s: ("EXACT" if s in ours and s in ref
                   and json.dumps(ours[s], sort_keys=True) == json.dumps(ref[s], sort_keys=True)
@@ -173,8 +207,10 @@ def _load_expected(pinned: Path, summary: Path, ids: list[str]) -> list[str] | N
     try:
         protect_expected(pinned, summary, ids)
         expected = strict_json_loads(pinned.read_text(encoding="utf-8"))["always_exact"]
-        if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
-            raise TypeError("always_exact must be a list of section names")
+        if (not isinstance(expected, list) or not expected
+                or not all(isinstance(s, str) and s.strip() and s not in NON_METRIC_KEYS for s in expected)
+                or len(set(expected)) != len(expected)):
+            raise TypeError("always_exact must be a nonempty list of distinct metric section names")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         console(f"--expect-exact {pinned}: {exc!r}", file=sys.stderr)
         return None
@@ -237,6 +273,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
+    if sys.platform == "win32" and args.jobs > 61:
+        ap.error("process mode supports at most 61 workers on Windows")
     if args.limit is not None and args.limit < 0:
         ap.error("--limit must be non-negative")
 
@@ -248,7 +286,7 @@ def main() -> int:
               file=sys.stderr)
         return 2
     for replay_id in ids:
-        if not REPLAY_ID_RE.fullmatch(replay_id):
+        if not _valid_id(replay_id):
             console(f"invalid replay id: {replay_id!r}", file=sys.stderr)
             return 2
     if EXPORTS is None or VRF_DIR is None:
@@ -263,6 +301,12 @@ def main() -> int:
     if cmb.sc.no_exe(VRFKIT):
         return 2
 
+    try:
+        sources = (replay_path(name) for name in ids) if is_dir(VRF_DIR) else ()
+        _protect_work(ids, sources)
+    except (OSError, RuntimeError, ValueError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     results = _process_all(ids, args.jobs)
     ok = [r for r in results if r["stage"] == "ok"]
     if not ok:
