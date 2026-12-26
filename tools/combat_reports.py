@@ -8,6 +8,7 @@ keys 36 and 71. Physical rows must still use the handles of their own build.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from operator import itemgetter
 
 from check_unique_ids import SHAPE
 import continuous_values as payload
@@ -21,6 +22,7 @@ OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 PARENT = ("Rounds", 3363157907)
 ROUND_ONLY = {f"++Ares-Core+release-{version}" for version in ("12.10", "12.11", "13.00")}
 COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
+_coordinates = itemgetter(*COORDS)
 ICONS = (36, 71)
 NAMES = {
     2: PARENT, 3: ("RoundNum", 1435409732), 4: ("Reports", 385022507),
@@ -217,8 +219,9 @@ class Decoder:
                 or actor & 1 or not obj or obj & 1 or obj == actor):
             raise WireError("report_source")
         _typed(parent, None)
+        coordinates = _coordinates(parent)
         for j, (index, r) in enumerate(reversed(rows)):
-            if index != last - j or any(r[k] != parent[k] for k in COORDS):
+            if index != last - j or _coordinates(r) != coordinates:
                 raise WireError("report_coordinates")
         children = iter(rows[:-1])
         tree = self._array(2, PARENT[0], parent["raw_bits"], parent["bit_count"], children)

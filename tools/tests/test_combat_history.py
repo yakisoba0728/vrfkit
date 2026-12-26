@@ -135,6 +135,16 @@ class CounterTests(unittest.TestCase):
         self.assertIsNone(r["assist"]["killer_player_state_net_guid"])
         self.assertIsNone(member(observe(s, ordinal=220, patch=True, wall=False))["dealt"]["hit_change"])
 
+    def test_a_renamed_identity_row_is_still_the_same_participant(self):
+        s = history.History()
+        first = member(observe(s))
+        state = first["participant"]["player_state_net_guid"]
+        resent = {11: Write(181, {"player_state_net_guid": state, "identity_row_ordinal": 999}),
+                  18: Write(182, 80.), 19: Write(183, 2)}
+        tree = Patch(1, {0: {4: Patch(1, {0: {10: Patch(1, {0: resent})}})}})
+        dealt = member(s.apply(dict(actor_net_guid=40, object_net_guid=42), tree))["dealt"]
+        self.assertEqual((dealt["basis"], dealt["damage_change"], dealt["hit_change"]), ("prior", 30., 1))
+
     def test_replaced_damage_type_or_region_never_inherits_an_old_breakdown(self):
         for replaced in (35, 45):
             s = history.History()

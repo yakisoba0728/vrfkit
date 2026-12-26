@@ -5,16 +5,17 @@ import hashlib
 import json
 import unittest
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, rewrite_parquet, run_cli
+from support import TempDirTestCase, rewrite_parquet, run_cli, write_rows
 import test_combat_actors as a
 from test_combat_kills import DECL, GROUP, REGISTRY, killdata
 import test_combat_reports as r
 from test_combat_scores import death
 import test_damage_calls as d
 from wire_fixtures import FIELD_SCHEMA, field_row
+import domain_report
+from domain_report import source_files
 import extract_combat as tool
 
 
@@ -45,7 +46,7 @@ def fixture(root, fields=None, event=None, *, extra=(), declarations=None, regis
     src.mkdir()
 
     def table(key, rows, schema=None):
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / (key + ".parquet"), row_group_size=5)
+        write_rows(src / (key + ".parquet"), rows, schema, row_group_size=5)
 
     profiles = declarations or (a.declarations() | d.decl() | r.declaration(False) | {GROUP: DECL})
     groups = [{"path": group, "fields": [dict(handle=h, name=n, compatible_checksum=c)
@@ -74,7 +75,7 @@ class ExportTests(TempDirTestCase):
         self.assertEqual([doc["counts"], doc["rejection_reasons"]], list(map(json.loads, stdout.splitlines())))
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_after"]), set(tool.INPUTS))
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(set(doc["source_sha256"]), set(source_files(tool.__file__)))
         self.assertEqual(set(doc["output_sha256"]), {k + ".ndjson" for k in tool.OUTPUTS})
         for path in out.iterdir():
             raw = path.read_bytes()
@@ -262,7 +263,7 @@ class ExportTests(TempDirTestCase):
         with pq.ParquetFile(registry) as data:
             refs = data.read().to_pylist()
         next(x for x in refs if x["net_guid"] == 82)["outer_net_guid"] = 108
-        pq.write_table(pa.Table.from_pylist(refs), registry)
+        write_rows(registry, refs)
         c = tool.extract(inp, root / "out")["counts"]
         self.assertEqual((c["base"], c["no_life_array"], c["rejected"]), (1, 1, 0))
         row, = load(root / "out", "damage")
@@ -292,7 +293,7 @@ class ExportTests(TempDirTestCase):
 
     def test_failed_history_write_closes_the_reader(self):
         src = fixture(self.tmp())
-        with self.assert_failed_write_closes_readers(tool, "history.ndjson") as out:
+        with self.assert_failed_write_closes_readers(domain_report, "history.ndjson") as out:
             tool.extract(src, out)
 
 

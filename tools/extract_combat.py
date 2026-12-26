@@ -3,10 +3,16 @@
 Use one vrfkit export. Only main-stream observations contribute. Account
 bytes stay in the original input, identified by its hash and physical row.
 A rejected window is recorded, never used as a partial observation.
+
+A fall or Eradication hit can name another player as dealer while both reports
+book it to the victim. In comparisons.ndjson this can produce a row
+without reports, and a row without damage calls whose source equals its target.
+`self_booked_pairs` counts matching candidates. Avoid summing both rows.
+Missing wall parameters and comparisons without reliable counter bases
+remain null. The latter keep the affected report ordinals on each side.
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import closing
 from itertools import groupby
 from operator import itemgetter
@@ -14,30 +20,29 @@ from operator import itemgetter
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output
 import combat_actors as actors
-from combat_compare import Reports
+from combat_compare import COUNTS as COMPARISON_COUNTS, Reports, SelfBooked
 from combat_history import History
 import combat_kills as kills
 import combat_reports as reports
 from combat_scores import Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
+from domain_report import Report, source_files
 from extract_kill_observations import GROUP as KILL_GROUP
 from extract_section_observations import FIELDS
 from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
-SOURCES = (*stream.SOURCES, "extract_combat.py", "combat_history.py", "combat_compare.py", "combat_kills.py",
-           "combat_scores.py", "extract_kill_ledger.py")
 OUTPUTS = ("history", "damage", "reports", "kill_updates", "death_events", "deaths", "comparisons", "scores")
 COUNTS = (
-    *OUTPUTS, "selected_rows", "rejected", "damage_rows", "point", "base", "player_body", "no_life_array",
+    *OUTPUTS, *COMPARISON_COUNTS, "selected_rows", "rejected", "damage_rows", "point", "base", "player_body", "no_life_array",
     "balanced_life", "unbalanced_life", "assist_entries", "report_rows", "report_views", "report_interactions",
     "identified_interactions", "kill_rows", "complete_elements", "partial_elements", "fatal_body",
     "with_kill_data", "with_death_event", "plus_2s_kill_data", "plus_2s_death_event", "assist_reports",
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
-    "candidate_agrees", "raw_agrees", "after_last_score",
+    "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
 )
 EVENTS = ["group", "raw_payload", "word0", "word1", "time1", "payload_name", "payload_seconds",
           "payload_size", "payload_tag"]
@@ -78,10 +83,10 @@ def _array(rows):
             **{key: end[key] for key in stream.COORDS}}
 
 
-class Combat:
+class Combat(Report):
     def __init__(self, roster, files):
-        self.roster, self.files = roster, files
-        self.counts, self.reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
+        super().__init__(files, COUNTS)
+        self.roster = roster
         args = roster.build, roster.declared
         self.damage = damage.Decoder(*args, roster.registry, roster.actors)
         self.reports = reports.Decoder(*args, roster.actors, roster.resolve)
@@ -89,13 +94,6 @@ class Combat:
         self.links = kills.Links(roster, self.changes)
         self.events = Deaths()
         self.hits = []
-
-    def emit(self, name, record):
-        self.counts[name] += 1
-        if record.get("status", "decoded") != "decoded":
-            self.counts["rejected"] += 1
-            self.reasons[record["status"]] += 1
-        write_line(self.files[name], record)
 
     def _damage(self, rows):
         count = self.counts
@@ -192,14 +190,18 @@ class Combat:
             count["candidate_agrees"] += bool(row["candidate_agrees"])
             count["raw_agrees"] += bool(row["raw_agrees"])
             count["after_last_score"] += row["score_row_ordinal"] is None
+        booked = SelfBooked()
         for row in self.changes.groups(self.hits):
             self.emit("comparisons", row)
+            booked.add(row)
             sides = [bool(row[key]["report_row_ordinals"]) for key in ("dealt", "received")]
             count["regional"] += row["region"] is not None
             count["mirrored"] += bool(row["mirrored"])
             count["both_sides"] += all(sides)
             count["damage_only"] += not any(sides)
             count["report_only"] += not row["damage_row_ordinals"]
+        count["self_booked_pairs"] = booked.pairs()
+        count.update(self.changes.counts)
 
 
 def write(export, stage):
@@ -210,7 +212,7 @@ def write(export, stage):
         data.compare()
     return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
             "rejection_reasons": data.reasons,
-            **report_hashes(stage, SOURCES)}
+            **report_hashes(stage, source_files(__file__))}
 
 
 def extract(export, out):
