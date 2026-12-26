@@ -11,6 +11,10 @@ pub const MAX_ACTIVE_PARTIAL_BUNCHES: usize = 4_096;
 /// Maximum raw bits retained across all partial-bunch assemblies (64 MiB).
 pub const MAX_BUFFERED_PARTIAL_BITS: usize = 64 * 1024 * 1024 * 8;
 
+/// Bound the work one completed assembly can deliver in a single packet.
+/// The largest measured main or checkpoint assembly used under 27 KiB.
+pub const MAX_SINGLE_PARTIAL_BITS: usize = 256 * 1024 * 8;
+
 /// Parsed bunch header: every field that describes one bunch within a packet,
 /// in the bit layout `RawPacketReader::parse_bunch_header` ([`crate::packet`])
 /// documents.
@@ -108,7 +112,7 @@ pub struct PartialBunchResult {
 pub enum PartialResourceLimit {
     /// Too many channel assemblies were simultaneously active.
     ActiveStates,
-    /// The checked aggregate bit count overflowed or exceeded its memory cap.
+    /// The assembly or aggregate bit count overflowed or exceeded its cap.
     BufferedBits,
     /// Reserving the already-bounded destination buffer failed.
     Allocation,
@@ -287,7 +291,7 @@ impl PartialBunchAccumulator {
     }
 
     /// Append a sequence-valid fragment to its channel's assembly, completing
-    /// it on a clean final. Alignment and the aggregate cap are checked before
+    /// it on a clean final. Alignment and both byte budgets are checked before
     /// the buffer grows.
     fn append(
         &mut self,
@@ -307,7 +311,10 @@ impl PartialBunchAccumulator {
             return Ok(());
         };
         let partial = &mut state.partial;
-        let new_state_bits = partial.bit_count.checked_add(payload_bit_count);
+        let new_state_bits = partial
+            .bit_count
+            .checked_add(payload_bit_count)
+            .filter(|&bits| bits <= MAX_SINGLE_PARTIAL_BITS);
         let new_total_bits = self
             .total_buffered_bits
             .checked_add(payload_bit_count)
@@ -849,6 +856,26 @@ mod tests {
         assert_eq!(refused.discarded_bits, 8);
         assert_eq!(acc.active_count(), 1);
         assert_eq!(acc.total_buffered_bits(), 8);
+    }
+
+    #[test]
+    fn one_assembly_cannot_spend_the_whole_partial_budget() {
+        let mut acc = PartialBunchAccumulator::default();
+        let mut c = Counters::default();
+        let payload = vec![0; 256 * 1024];
+        let bits = payload.len() * 8;
+        let full = c.add(&mut acc, initial(1, 0, false), &payload, bits);
+        assert_eq!(full.resource_limit, None);
+        let other = c.add(&mut acc, initial(2, 0, false), &[0], 8);
+        assert_eq!(other.resource_limit, None);
+        let refused = c.add(&mut acc, continuation(1, 0, true), &[0], 1);
+        assert_eq!(
+            refused.resource_limit,
+            Some(PartialResourceLimit::BufferedBits)
+        );
+        assert_eq!(refused.discarded_bits, bits + 1);
+        assert_eq!(acc.total_buffered_bits(), 8);
+        assert_eq!(acc.active_count(), 1);
     }
 
     #[test]
