@@ -69,8 +69,8 @@ pub enum QuantumHeader {
     Uncompressed,
 }
 
-/// Decompresses Oodle data to a buffer. Methods are provided for various input types,
-/// depending on crate features.
+/// Decompresses one independent Oodle stream per read call. Adaptive
+/// probability models persist across quanta within that call only.
 pub struct Extractor {
     pos: usize,
     header: BlockHeader,
@@ -119,6 +119,9 @@ impl Extractor {
         input: &mut In,
         output: &mut [u8],
     ) -> Result<usize, OozError> {
+        self.pos = 0;
+        self.lzna_state = None;
+        self.bitknit_state = None;
         log::debug!("reading to buf with size {}", output.len());
         let mut bytes_written = 0;
         while bytes_written < output.len() {
@@ -164,11 +167,13 @@ impl Extractor {
             QuantumHeader::Compressed {
                 compressed_size, ..
             } => {
+                self.assert(
+                    !self.header.use_checksums,
+                    "checksummed quantum unsupported",
+                )?;
                 let slice = input.read_slice(&mut self.buf, compressed_size).await?;
                 let input = slice.as_ref();
-                if self.header.use_checksums {
-                    // If you can find a file with checksums enabled maybe you can figure out which algorithm to use here
-                }
+                self.pos += compressed_size;
                 let bytes_read = match self.header.decoder_type {
                     DecoderType::Kraken => {
                         self.decode_quantum(input, output, offset, dst_bytes_left, Kraken)
@@ -437,5 +442,37 @@ mod tests {
                 assert_eq!(out, expected);
             }
         }
+    }
+
+    #[test]
+    fn a_new_archive_cannot_reuse_the_previous_bitknit_model() {
+        let mut input = [0x8c, 11, 0, 7, 0x10, 0x04, 0x10, 0, 0xcd, 0xab, 0x34, 0x12];
+        let mut out = [0; 5];
+        let mut extractor = Extractor::new();
+        extractor.read_from_slice(&input, &mut out).unwrap();
+        input[0] = 0x0c;
+        assert!(extractor.read(&mut input.as_slice(), &mut out).is_err());
+    }
+
+    #[test]
+    fn a_new_archive_cannot_reuse_the_previous_lzna_model() {
+        let mut input = [0x8c, 5, 0, 5, 1, 2, 0xab, 0xcd, 0x12, 0x34];
+        let mut out = [0; 9];
+        let mut extractor = Extractor::new();
+        extractor.read(&mut input.as_slice(), &mut out).unwrap();
+        input[0] = 0x0c;
+        assert!(extractor.read_from_slice(&input, &mut out).is_err());
+    }
+
+    #[test]
+    fn an_unsupported_checksum_cannot_be_taken_for_payload() {
+        let mut input = vec![0x0c, 6, 0, 0, 7, 0x80, 0, 5];
+        input.extend(b"hello");
+        let mut out = [0; 5];
+        let mut extractor = Extractor::new();
+        extractor.read_from_slice(&input, &mut out).unwrap();
+        assert_eq!(&out, b"hello");
+        input[1] |= 0x80;
+        assert!(extractor.read_from_slice(&input, &mut out).is_err());
     }
 }

@@ -411,9 +411,8 @@ pub(crate) fn catch_codec_panic<T>(
 
 #[cfg(feature = "oodle")]
 fn inflate_unguarded(input: &mut impl Read, output: &mut [u8]) -> Result<(), ContainerError> {
-    // A fresh Extractor per archive: it keeps bitknit/lzna state across calls
-    // unless a block sets `restart_decoder`, so a reused one would turn a loud
-    // "Bitknit uninitialized" into a silent decode against the previous archive.
+    // Keep the codec workspace scoped to this archive. Adaptive
+    // small-block models are reset at the start of every read.
     let mut extractor = oozextract::Extractor::new();
     // Count unconsumed bytes on the input reader after this call. The
     // codec may stop as soon as the declared output is full.

@@ -35,6 +35,9 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   Overlapping matches grow their own history. Missing distance digits,
   oversized initial states and writes into the final state bytes return
   decode errors on both 32- and 64-bit targets.
+- Each read starts an independent archive. Bitknit and LZNA retain their
+  state only between quanta in the same call. Compressed quanta with
+  the unsupported checksum flag return a decode error.
 - `Core::with_entropy_level` limits compressed entropy dispatch to eight
   levels per path, including nested arrays and RLE. Refusal uses the
   decoder's ordinary error result. Successful siblings reuse the budget.
