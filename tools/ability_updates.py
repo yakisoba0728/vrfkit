@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from combat_reports import Write, _subject, _typed, main_children, physical_child
 import continuous_values as payload
-from extract_ability_stats import ARRAY, GROUP
+from extract_ability_stats import ARRAY, GROUP, nested_window
 from inventory_slots import BUILDS, LEGACY, reference
 from wire_bits import ExactBits, InputError, WireError, parse_array
 
@@ -113,13 +113,12 @@ class Decoder:
         self.valid = _layout(roster.build, self.fields)
 
     def _array(self, parent, prefix, raw, width, rows, ordinal=None):
-        # Only these two branches showed a second 0 after the terminator.
-        # Canonical parsing below also requires a single-byte capacity.
-        extra = parent in (9, 18) and width == 24 and len(raw) == 3 and raw[1:] == b"\0\0"
-        if extra:
-            raw, width = raw[:2], 16
         try:
-            size, count, leaves = parse_array(raw, width, CHILDREN[parent], canonical=True)
+            if parent in (9, 18):
+                (size, count, leaves), extra = nested_window(raw, width, CHILDREN[parent])
+            else:
+                size, count, leaves = parse_array(raw, width, CHILDREN[parent], canonical=True)
+                extra = False
         except InputError as exc:
             raise WireError("cast_array") from exc
         items = {}

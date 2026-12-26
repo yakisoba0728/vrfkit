@@ -136,11 +136,16 @@ def same_array_source(row, parent):
             and row.get("checkpoint_id") == parent.get("checkpoint_id"))
 
 
+def valid_array_index(index):
+    """Match a canonical child ordinal that can fit in a wire array."""
+    return (len(index) <= len(str(MAX_ELEMENTS)) and index.isascii() and index.isdecimal()
+            and (len(index) == 1 or index[0] != "0") and int(index) < MAX_ELEMENTS)
+
+
 def indexed_member(name, root):
     """Split a replicated array leaf. The wire index is canonical ASCII decimal."""
     index, _, member = name[len(root) + 1:].partition("].")
-    if (not member or len(index) > len(str(MAX_ELEMENTS)) or not index.isascii()
-            or not index.isdecimal() or index != str(int(index)) or int(index) >= MAX_ELEMENTS):
+    if not member or not valid_array_index(index):
         raise InputError(f"invalid {root} index or member")
     return int(index), member
 
