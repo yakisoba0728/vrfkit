@@ -400,12 +400,12 @@ mod tests {
     }
 
     /// A corrupt block must come back as an error, never as a panic that takes
-    /// the worker scope down. This Mermaid block makes oozextract 0.5.4 panic
+    /// the worker scope down. This block panics in upstream oozextract 0.5.4
     /// (its LZ table asserts `src_used >= 10`); whether it still panics is the
     /// codec's choice, so the boundary itself is pinned below with a closure
     /// that always does.
     #[test]
-    fn a_block_that_panics_the_codec_is_an_error() {
+    fn a_truncated_mermaid_table_is_an_error() {
         let body = [
             0x0C, 0x0A, 0x00, 0x00, 0x07, 0x88, 0x00, 0x05, 0, 0, 0, 0, 0,
         ];

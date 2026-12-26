@@ -281,8 +281,8 @@ fn archive_sizes(
 
 /// Run the Oodle codec over `input`, filling `out` with exactly
 /// `decompressed_size` bytes and advancing `input` by the bytes consumed.
-/// `out` is zeroed first because the codec can read output it has not written
-/// ([`zero_into`]).
+/// [`zero_into`] gives the codec the same initial bytes for fresh and reused
+/// output buffers.
 ///
 /// The framing is checked before `out` is sized: every 256 KiB of output
 /// starts with a 2-byte block header the codec must read, so an input shorter
@@ -291,8 +291,8 @@ fn archive_sizes(
 /// reservation is fallible, so a size the allocator cannot provide is an
 /// error rather than an abort.
 ///
-/// The codec panics on some malformed streams (asserts, `unwrap`, slice
-/// indexing; a single flipped byte in a real archive is enough), so the call
+/// A codec can panic on malformed streams (asserts, `unwrap`, slice
+/// indexing), so the call
 /// runs inside `catch_unwind` and a panic becomes
 /// [`ContainerError::OodleDecompression`]. The panic hook is left alone: the
 /// process-global hook belongs to the application, so the default one still
@@ -325,9 +325,9 @@ fn inflate_into(
 }
 
 /// Make `out` exactly `size` zero bytes, or fail if the allocator cannot
-/// provide them. Zeros, because an overlapping whole match (LZNA, Bitknit)
-/// copies output not yet written and still returns `Ok`: kept bytes would put
-/// an earlier chunk into the plaintext.
+/// provide them. The codec grows overlapping matches from emitted history.
+/// Starting from zeros also keeps untouched output independent of the
+/// previous archive if a decoder ever leaves a hole.
 ///
 /// A buffer too small is replaced by a fresh zeroed allocation, which the OS
 /// serves as untouched pages that become resident only as the codec fills them;

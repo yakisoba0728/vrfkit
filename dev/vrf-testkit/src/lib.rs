@@ -338,12 +338,11 @@ pub fn archive_with_unread_input(plain: &[u8], unread: usize) -> Vec<u8> {
     archive
 }
 
-/// An Oodle archive declaring 64 bytes of output whose one Mermaid quantum makes
-/// oozextract 0.5.4 panic instead of returning an error: block header
+/// A malformed Mermaid quantum that panics in upstream oozextract 0.5.4.
+/// The archive declares 64 output bytes and has block header
 /// `0x0C 0x0A` (Mermaid), quantum header `00 00 07` (8 bytes follow), chunk
-/// header `88 00 05` (LZ, mode 1, `src_used` 5), five zero bytes. Mermaid's LZ
-/// table asserts `src_used >= 10` (`mermaid.rs` `read_lz_table`), and nothing
-/// before it checks.
+/// header `88 00 05` (LZ, mode 1, `src_used` 5), five zero bytes. The vendored
+/// decoder rejects the short table before it attempts to read it.
 pub fn archive_that_panics_the_codec() -> Vec<u8> {
     let body = [
         0x0C, 0x0A, 0x00, 0x00, 0x07, 0x88, 0x00, 0x05, 0, 0, 0, 0, 0,

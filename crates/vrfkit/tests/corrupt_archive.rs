@@ -1,5 +1,5 @@
-//! An archive the Oodle codec panics on is a `ReadError::Replay`, never a
-//! panic: in memory, from a path (prefetch thread), bounded, inside a
+//! An archive that panicked upstream yields a `ReadError::Replay` in memory,
+//! from a path (prefetch thread), through a bounded reader, inside a
 //! checkpoint, and through the CLI subcommands.
 //!
 //! Only the error variant is asserted, not the `decoder panicked: ` wording:
@@ -31,14 +31,14 @@ fn preamble() -> Vec<u8> {
     data
 }
 
-/// The main stream's one ReplayData chunk is the codec-panicking archive.
+/// The main stream's one ReplayData chunk is the truncated Mermaid archive.
 fn corrupt_main_stream() -> Vec<u8> {
     let mut data = preamble();
     data.extend(chunk(1, &replay_data(&archive_that_panics_the_codec(), 64)));
     data
 }
 
-/// A clean compressed main stream, then a checkpoint whose archive panics the codec.
+/// A clean compressed main stream, then a checkpoint with a bad archive.
 fn corrupt_checkpoint() -> Vec<u8> {
     let frames = frame(1.0, &[], 0, &[]);
     let mut data = preamble();
@@ -106,7 +106,7 @@ fn caught(error: &ReplayError) -> bool {
 }
 
 #[test]
-fn a_codec_panic_in_the_main_stream_is_a_replay_error() {
+fn a_bad_archive_in_the_main_stream_is_a_replay_error() {
     let data = corrupt_main_stream();
     for checkpoints in [false, true] {
         let options = ReadOptions::default().with_checkpoints(checkpoints);
@@ -120,7 +120,7 @@ fn a_codec_panic_in_the_main_stream_is_a_replay_error() {
 }
 
 #[test]
-fn a_codec_panic_in_a_checkpoint_carries_the_checkpoint() {
+fn a_bad_archive_in_a_checkpoint_carries_the_checkpoint() {
     let data = corrupt_checkpoint();
     let options = ReadOptions::default().with_checkpoints(true);
     for (entry, error) in every_entry_point(&data, options, "checkpoint") {
@@ -140,7 +140,7 @@ fn a_codec_panic_in_a_checkpoint_carries_the_checkpoint() {
 /// the 101 of an escaped panic), and its panic hook keeps the codec's own
 /// `panicked at` report off stderr if the codec panicked.
 #[test]
-fn the_cli_reports_a_codec_panic_as_an_error() {
+fn the_cli_reports_a_corrupt_archive_as_an_error() {
     let dir = scratch("corrupt-archive", "cli");
     let main = dir.join("main.vrf");
     let snapshot = dir.join("checkpoint.vrf");
@@ -148,6 +148,7 @@ fn the_cli_reports_a_codec_panic_as_an_error() {
     std::fs::write(&snapshot, corrupt_checkpoint()).unwrap();
     let mut runs = vec![
         vec!["validate", path_arg(&main)],
+        vec!["gameplay", path_arg(&main), "--json"],
         vec!["diag", path_arg(&main)],
         vec!["diag", path_arg(&snapshot)],
     ];
