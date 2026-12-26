@@ -124,6 +124,33 @@ class GeneratedSiblingTests(TempDirTestCase):
         self.assertIn(".a.vrfkit-staging-1-0", note)
 
 
+class FieldScanTests(TempDirTestCase):
+    def test_unexpected_failure_cancels_pending_parallel_scans(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        release, calls = Event(), []
+        shutdown = ThreadPoolExecutor.shutdown
+
+        def scan(directory, before):
+            calls.append(directory)
+            if directory.name == "0":
+                raise RuntimeError("scan failed")
+            release.wait(5)
+
+        def cancel(pool, **kwargs):
+            shutdown(pool, wait=False, cancel_futures=kwargs["cancel_futures"])
+            release.set()
+            shutdown(pool, **kwargs)
+
+        root = self.tmp()
+        exports = [root / str(i) for i in range(15)]
+        with patch.object(ThreadPoolExecutor, "shutdown", cancel), self.assertRaisesRegex(RuntimeError, "scan failed"):
+            export_scan.scan_field_exports(scan, 2, exports)
+        self.assertLessEqual(len(calls), 3)
+
+
 class CheckpointDeclarationTests(TempDirTestCase):
     def tables(self, path_index):
         import pyarrow as pa

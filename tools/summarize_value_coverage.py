@@ -8,7 +8,6 @@ reported separately. Not a percentage of game facts understood.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 import json
 from pathlib import Path
@@ -18,13 +17,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import console, is_file, load_manifest, path_exists
-from export_scan import discover_exports, skipped_report
-from wire_bits import VALUE_COLUMNS, value_masks
+from atomic_io import console, load_manifest
+from export_scan import FIELD_TABLES as TABLES, discover_exports, field_sources, scan_field_exports, skipped_report
+from wire_bits import VALUE_COLUMNS, require_projection, value_masks
 
 #: Most export scanners at once, as in summarize_unresolved_fields.py.
 MAX_JOBS = 16
-TABLES = ("fields", "checkpoint_fields")
 
 #: Export directories named directly, or the direct child exports of a parent.
 discover = partial(discover_exports, include_manifest=True)
@@ -35,6 +33,10 @@ def count_table(path: Path) -> dict[str, int]:
         missing = set(VALUE_COLUMNS) - set(parquet.schema_arrow.names)
         if missing:
             raise ValueError(f"{path.name}: missing value columns {sorted(missing)}")
+        try:
+            require_projection(parquet, VALUE_COLUMNS)
+        except KeyError as exc:
+            raise ValueError(f"{path.name}: {exc}") from exc
         rows = typed = multi = 0
         for batch in parquet.iter_batches(batch_size=65536, columns=list(VALUE_COLUMNS), use_threads=False):
             populated, overlap = value_masks(batch, with_overlap=True)
@@ -46,13 +48,15 @@ def count_table(path: Path) -> dict[str, int]:
     return {"rows": rows, "typed_rows": typed, "untyped_rows": rows - typed, "multi_value_rows": multi}
 
 
-def count_export(directory: Path) -> dict[str, dict[str, int]]:
-    if not is_file(directory / "manifest.json"):
+def count_export(directory: Path, before=None) -> dict[str, dict[str, int]]:
+    if before is None:
+        before = field_sources(directory)
+    if before["manifest.json"] is None:
         raise ValueError(f"{directory}: no manifest.json -- not a finished export")
     load_manifest(directory)
     result = {"fields": count_table(directory / "fields.parquet")}
     checkpoint = directory / "checkpoint_fields.parquet"
-    if path_exists(checkpoint):
+    if before[checkpoint.name] is not None:
         result["checkpoint_fields"] = count_table(checkpoint)
     return result
 
@@ -64,23 +68,15 @@ def summarize(exports: list[Path], jobs: int) -> dict:
                      "untyped_rows": 0, "multi_value_rows": 0} for name in TABLES}
     errors = []
     successful = 0
-    pool = ThreadPoolExecutor(max_workers=jobs)
-    try:
-        pending = {pool.submit(count_export, p): p for p in exports}
-        for future in as_completed(pending):
-            try:
-                measured = future.result()
-            except (OSError, ValueError, pa.ArrowException) as exc:
-                errors.append({"export": str(pending[future]), "error": str(exc)})
-                continue
-            successful += 1
-            for name, counts in measured.items():
-                totals[name]["exports_with_table"] += 1
-                for key, value in counts.items():
-                    totals[name][key] += value
-    finally:
-        # An unexpected failure or Ctrl+C must not run the queued scans first.
-        pool.shutdown(wait=True, cancel_futures=True)
+    for measured, error in scan_field_exports(count_export, jobs, exports):
+        if error is not None:
+            errors.append(error)
+            continue
+        successful += 1
+        for name, counts in measured.items():
+            totals[name]["exports_with_table"] += 1
+            for key, value in counts.items():
+                totals[name][key] += value
     for counts in totals.values():
         counts["typed_fraction"] = counts["typed_rows"] / counts["rows"] if counts["rows"] else None
     return {"schema_version": 1, "complete": not errors, "export_count": len(exports), "successful_exports": successful,

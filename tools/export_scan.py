@@ -133,6 +133,53 @@ def leftover_note(skipped: Iterable[Path]) -> str:
             f"never exports: {', '.join(names)})")
 
 
+FIELD_TABLES = ("fields", "checkpoint_fields")
+
+
+def field_sources(directory: Path):
+    """Check for table replacements, edits and optional checkpoint arrivals."""
+    result = {}
+    for name in ("manifest.json", "fields.parquet", "checkpoint_fields.parquet"):
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            result[name] = None
+        else:
+            result[name] = {"size": info.st_size, "device": info.st_dev, "inode": info.st_ino,
+                            "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
+    return result
+
+
+def scan_field_exports(scan, jobs, exports, *extra):
+    """Read independent exports in parallel and report failures in input order."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import pyarrow as pa
+
+    def read(directory, *args):
+        try:
+            before = field_sources(directory)
+            item = scan(directory, before, *args)
+            if field_sources(directory) != before:
+                raise ValueError(f"{directory}: export changed during scan")
+            return item, None
+        except (OSError, ValueError, pa.ArrowException) as exc:
+            return None, {"export": str(directory), "error": str(exc)}
+
+    inputs = zip(exports, *extra, strict=True)
+    if jobs == 1:
+        return [read(*args) for args in inputs]
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    results = [None] * len(exports)
+    try:
+        pending = {pool.submit(read, *args): i for i, args in enumerate(inputs)}
+        for future in as_completed(pending):
+            results[pending[future]] = future.result()
+        return results
+    finally:
+        # On an unexpected failure or interruption only running scans finish.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 #: The join key of a checkpoint's field to its declaring group.
 CHECKPOINT_KEYS = ["checkpoint_index", "group_ordinal"]
 

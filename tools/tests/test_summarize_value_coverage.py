@@ -51,6 +51,28 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual(main["typed_fraction"], 0.8)
         self.assertEqual((cp["exports_with_table"], cp["rows"], cp["typed_rows"]), (1, 5, 4))
 
+    def test_source_swaps_cannot_combine_tables_from_different_exports(self):
+        self.write(self.root)
+        count = coverage.count_table
+        for name in ("fields.parquet", "manifest.json", "checkpoint_fields.parquet"):
+            def replace(path):
+                result = count(path)
+                if path.name == "fields.parquet":
+                    if name == "checkpoint_fields.parquet":
+                        pq.write_table(pq.read_table(path), self.root / name)
+                    else:
+                        src = self.root / name
+                        staging = self.root / "replacement"
+                        staging.write_bytes(src.read_bytes())
+                        staging.replace(src)
+                return result
+
+            with self.subTest(name=name), mock.patch.object(coverage, "count_table", replace):
+                report = coverage.summarize([self.root], 1)
+                self.assertFalse(report["complete"])
+                self.assertEqual(report["tables"]["fields"]["rows"], 0)
+                self.assertIn("changed", report["errors"][0]["error"])
+
     def test_inaccessible_checkpoint_excludes_the_whole_export(self):
         self.write(self.root)
         self.write(self.root, "checkpoint_fields.parquet")
@@ -209,6 +231,21 @@ class PhysicalCoverageTests(TempDirTestCase):
         with mock.patch.object(sys, "stdout", FullDiskStdout()), mock.patch.object(sys, "stderr", stderr):
             code = coverage.main([str(self.root)])
         self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
+
+    def test_duplicate_value_columns_are_per_export_errors_even_without_rows(self):
+        self.write(self.root / "good")
+        self.write(self.root / "bad")
+        path = self.root / "bad" / "fields.parquet"
+        table = pq.read_table(path)
+        for count in (0, table.num_rows):
+            rows = table.slice(0, count)
+            pq.write_table(rows.append_column("value_str", rows["value_str"]), path)
+            code, out, _ = run_cli(coverage.main, self.root, "--jobs", "1")
+            self.assertEqual(code, 1)
+            result = json.loads(out)
+            self.assertEqual(result["tables"]["fields"]["rows"], 5)
+            self.assertEqual(result["successful_exports"], 1)
+            self.assertIn("value_str", result["errors"][0]["error"])
 
     def test_empty_table_has_unknown_fraction_and_schema_is_required(self):
         empty = self.root / "fields.parquet"

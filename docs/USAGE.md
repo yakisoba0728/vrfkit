@@ -989,9 +989,16 @@ them. Procedure and limits: [DATA.md](DATA.md#reading-component-classes-out-of-t
 `summarize_unresolved_fields.py` inventories rows with all four value columns
 null, grouped by main/checkpoint table, build, exact group, name and checksum,
 reporting occurrences, declared and preserved bit sums, missing nonempty
-payloads, zero-bit markers and affected exports (raw parents can contain
-already decoded children, so recurrence is not a count of distinct game facts;
-per-export SQLite shards bound aggregation and `--jobs` parallelizes scanning).
+payloads, zero-bit markers and affected exports. Raw parents can contain
+already decoded children. Each worker combines repeated keys in bounded Arrow
+batches and spills to a private SQLite shard. The catalog lists an export
+once per key while retaining every physical occurrence.
+
+Both this catalog and `summarize_value_coverage.py` omit an export from the
+totals if required columns repeat, or if a file changes or appears during
+the scan. The report identifies that export under `errors`, sets `complete`
+to false and exits 1. Catalog paths and field names must be text or null.
+A populated checksum must fit an unsigned 32-bit integer.
 
 ```bash
 python tools/summarize_unresolved_fields.py out/exports --output-dir out/raw-audit --jobs 12

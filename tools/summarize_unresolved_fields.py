@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 import hashlib
 import json
@@ -25,14 +24,15 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import atomic_write_json, console, staged_pair, strict_json_loads
-from export_scan import discover_exports, skipped_report
-from wire_bits import VALUE_COLUMNS, column_rows, value_masks
+from export_scan import FIELD_TABLES as TABLES, discover_exports, scan_field_exports, skipped_report
+from wire_bits import (VALUE_COLUMNS, column_rows, require_projection, require_text_columns,
+                       uint32_column, value_masks)
 
 
 CATALOG_COLUMNS = ("group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits")
 REQUIRED_COLUMNS = CATALOG_COLUMNS + VALUE_COLUMNS
-TABLES = ("fields", "checkpoint_fields")
 BATCH_SIZE = 65_536
+GROUP_BUFFER_BYTES = 4 * 1024 * 1024
 AGGREGATE_COLUMNS = (
     "row_count", "declared_bit_sum", "raw_present_rows", "preserved_raw_rows",
     "preserved_raw_bit_sum", "missing_raw_nonempty_rows", "missing_declared_bit_sum",
@@ -81,6 +81,11 @@ def _require_schema(parquet: pq.ParquetFile, path: Path) -> None:
     missing = set(REQUIRED_COLUMNS) - set(parquet.schema_arrow.names)
     if missing:
         raise InputError(f"{path}: missing required columns {sorted(missing)}")
+    try:
+        require_projection(parquet, REQUIRED_COLUMNS)
+        require_text_columns(parquet.schema_arrow, "group_path", "field_name")
+    except (KeyError, ValueError) as exc:
+        raise InputError(f"{path}: {exc}") from exc
     bit_count = parquet.schema_arrow.field("bit_count")
     if bit_count.type != pa.uint32():
         raise InputError(f"{path}: bit_count must be uint32, got {bit_count.type}")
@@ -101,7 +106,7 @@ def _text_key(value: str | None) -> tuple[str, int]:
 
 
 def _uint_key(value: int | None) -> tuple[int, int]:
-    return (0, 1) if value is None else (int(value), 0)
+    return (0, 1) if value is None else (value, 0)
 
 
 def _upsert_groups(connection: sqlite3.Connection, table: str, build: str, grouped: pa.Table) -> None:
@@ -149,38 +154,56 @@ def _group_untyped(filtered: pa.RecordBatch) -> pa.Table:
     return grouped.rename_columns([*keys, *AGGREGATE_COLUMNS])
 
 
-def _scan_table(connection: sqlite3.Connection, directory: Path, export_id: str,
-                build: str, table: str) -> dict[str, int]:
+def _group_batches(parquet, path, table, totals):
+    """Fold repeated keys in a bounded buffer before the per-export SQLite merge."""
+    pending, size = [], 0
+    for batch in parquet.iter_batches(batch_size=BATCH_SIZE, columns=list(REQUIRED_COLUMNS), use_threads=False):
+        totals["physical_rows"] += batch.num_rows
+        if batch.column("bit_count").null_count:
+            raise InputError(f"{path}: bit_count contains null values")
+        uint32_column(batch["compatible_checksum"], "compatible_checksum", table)
+        typed, _ = value_masks(batch)
+        untyped = pc.invert(typed)
+        count = _scalar_sum(untyped)
+        totals["typed_rows"] += batch.num_rows - count
+        totals["untyped_rows"] += count
+        if count:
+            grouped = _group_untyped(batch.select(CATALOG_COLUMNS).filter(untyped))
+            pending.append(grouped)
+            size += grouped.nbytes
+            if size >= GROUP_BUFFER_BYTES:
+                yield _fold(pending)
+                pending, size = [], 0
+    if pending:
+        yield _fold(pending)
+
+
+def _fold(pending):
+    if len(pending) == 1:
+        return pending[0]
+    groups = pa.concat_tables(pending)
+    # Separate row groups can assign different indices to the same label.
+    keys = CATALOG_COLUMNS[:3]
+    for i, name in enumerate(keys):
+        if pa.types.is_dictionary(groups[name].type):
+            groups = groups.set_column(i, name, pc.dictionary_decode(groups[name]))
+    merged = groups.group_by(list(keys), use_threads=False).aggregate(
+        [(key, "sum") for key in AGGREGATE_COLUMNS])
+    return merged.rename_columns(groups.column_names)
+
+
+def _scan_table(connection: sqlite3.Connection, directory: Path, build: str, table: str) -> dict[str, int]:
     path = directory / f"{table}.parquet"
     with pq.ParquetFile(path, pre_buffer=False) as parquet:
         _require_schema(parquet, path)
         totals = dict.fromkeys(TOTALS, 0)
-        columns = list(REQUIRED_COLUMNS)
-        for batch in parquet.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
-            totals["physical_rows"] += batch.num_rows
-            if batch.column("bit_count").null_count:
-                raise InputError(f"{path}: bit_count contains null values")
-            typed, _ = value_masks(batch)
-            untyped = pc.invert(typed)
-            untyped_rows = _scalar_sum(untyped)
-            totals["typed_rows"] += batch.num_rows - untyped_rows
-            totals["untyped_rows"] += untyped_rows
-            if not untyped_rows:
-                continue
-            grouped = _group_untyped(batch.select(CATALOG_COLUMNS).filter(untyped))
+        for grouped in _group_batches(parquet, path, table, totals):
             for name in AGGREGATE_COLUMNS[1:]:
                 totals[f"untyped_{name}"] += _scalar_sum(grouped[name])
             _upsert_groups(connection, table, build, grouped)
             del grouped
         if totals["physical_rows"] != parquet.metadata.num_rows:
             raise InputError(f"{path}: scanned rows disagree with Parquet footer")
-        # Each worker owns one fresh shard for one export. Record its file
-        # once per key after all batches of this table have been merged.
-        connection.execute(
-            f"INSERT OR IGNORE INTO group_files({GROUP_KEY}, export_id) "
-            f"SELECT {GROUP_KEY}, ? FROM groups WHERE table_name = ?",
-            (export_id, table),
-        )
     # Empty tables historically record only the physical row count.
     return totals if totals["physical_rows"] else {"physical_rows": 0}
 
@@ -193,22 +216,26 @@ def _database(connection: sqlite3.Connection) -> None:
     aggregates = ", ".join(f"{name} INTEGER NOT NULL" for name in AGGREGATE_COLUMNS)
     connection.executescript(
         f"""CREATE TABLE groups ({key}, {aggregates}, PRIMARY KEY({GROUP_KEY}));
-            CREATE TABLE group_files ({key}, export_id TEXT NOT NULL, PRIMARY KEY({GROUP_KEY}, export_id));"""
+            CREATE TABLE group_files (
+                group_id INTEGER NOT NULL, export_id INTEGER NOT NULL,
+                PRIMARY KEY(group_id, export_id)
+            ) WITHOUT ROWID;"""
     )
 
 
-def _catalog(connection: sqlite3.Connection) -> list[dict]:
-    rows_cursor, files_cursor = connection.cursor(), connection.cursor()
-    rows = rows_cursor.execute(
-        f"""SELECT {GROUP_KEY}, {', '.join(AGGREGATE_COLUMNS)} FROM groups
+def _catalog(connection: sqlite3.Connection, paths: list[str]) -> list[dict]:
+    # The two integer IDs keep long paths and composite keys out of the
+    # association table. Only decimal IDs cross the group_concat delimiter.
+    rows = connection.execute(
+        f"""SELECT g.*, ids FROM groups AS g JOIN (
+                SELECT group_id, group_concat(export_id) AS ids FROM group_files GROUP BY group_id
+            ) ON group_id = g.rowid
             ORDER BY preserved_raw_bit_sum DESC, preserved_raw_rows DESC, row_count DESC, {GROUP_KEY}"""
     )
-    match = " AND ".join(f"{name} = ?" for name in KEY_COLUMNS)
     catalog = []
     for row in rows:
         key = dict(zip(KEY_COLUMNS, row))
-        files = [item[0] for item in files_cursor.execute(
-            f"SELECT export_id FROM group_files WHERE {match} ORDER BY export_id", row[:len(KEY_COLUMNS)])]
+        files = [paths[i] for i in sorted(map(int, row[-1].split(",")))]
         entry = {
             "table": key["table_name"], "replay_build": key["replay_build"],
             "group_path": None if key["group_is_null"] else key["group_path"],
@@ -222,26 +249,11 @@ def _catalog(connection: sqlite3.Connection) -> list[dict]:
     return catalog
 
 
-def _source_state(directory: Path):
-    """Detect replacements, additions and ordinary edits during a shard scan."""
-    state = {}
-    for name in ("manifest.json", *(f"{table}.parquet" for table in TABLES)):
-        try:
-            info = (directory / name).stat()
-        except FileNotFoundError:
-            state[name] = None
-        else:
-            state[name] = {"size": info.st_size, "device": info.st_dev, "inode": info.st_ino,
-                           "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
-    return state
-
-
-def _scan_export(directory: Path, shard: Path) -> tuple[dict | None, dict | None]:
+def _scan_export(directory: Path, before: dict, shard: Path) -> dict:
     """Scan one export into its own disk-backed shard, safe for a worker thread."""
     connection = sqlite3.connect(shard)
     try:
         _database(connection)
-        before = _source_state(directory)
         build, manifest_sha = _build_and_manifest_sha(directory)
         export_id = str(directory.resolve())
         record = {"export_id": export_id, "path": export_id, "replay_build": build,
@@ -253,15 +265,13 @@ def _scan_export(directory: Path, shard: Path) -> tuple[dict | None, dict | None
                     raise InputError(f"{directory}: required fields.parquet is missing")
                 record["tables"][table] = {"present": False}
                 continue
-            counts = _scan_table(connection, directory, export_id, build, table)
+            counts = _scan_table(connection, directory, build, table)
             record["tables"][table] = {"present": True, "parquet_size_bytes": info["size"],
                                        "physical_rows": counts["physical_rows"], "counts": counts}
-        if before != _source_state(directory):
-            raise InputError(f"{directory}: export changed during scan")
         connection.commit()
-        return record, None
-    except (OSError, pa.ArrowException, sqlite3.Error, InputError, ValueError) as exc:
-        return None, {"export": str(directory), "error": str(exc)}
+        return record
+    except sqlite3.Error as exc:
+        raise InputError(str(exc)) from exc
     finally:
         connection.close()
 
@@ -275,7 +285,10 @@ def _merge_shard(connection: sqlite3.Connection, path: Path, index: int) -> None
         with connection:
             # WHERE disambiguates the upsert's ON from a join constraint.
             connection.execute(f"INSERT INTO groups SELECT * FROM {alias}.groups WHERE 1 {MERGE_AGGREGATES}")
-            connection.execute(f"INSERT OR IGNORE INTO group_files SELECT * FROM {alias}.group_files")
+            connection.execute(
+                f"""INSERT OR IGNORE INTO group_files
+                    SELECT g.rowid, ? FROM {alias}.groups AS shard JOIN groups AS g USING ({GROUP_KEY})""",
+                (index,))
     finally:
         connection.execute(f"DETACH DATABASE {alias}")
 
@@ -290,16 +303,9 @@ def summarize(exports: list[Path], jobs: int = 1, top: int = 25) -> tuple[dict, 
     errors = []
     with tempfile.TemporaryDirectory(prefix="vrfkit-raw-priority-") as temp:
         shard_paths = [Path(temp) / f"shard-{index}.sqlite" for index in range(len(exports))]
-        results: list[tuple[dict | None, dict | None]] = [(None, None)] * len(exports)
-        pool = ThreadPoolExecutor(max_workers=jobs)
-        try:
-            pending = {pool.submit(_scan_export, directory, shard_paths[index]): index
-                       for index, directory in enumerate(exports)}
-            for future in as_completed(pending):
-                results[pending[future]] = future.result()
-        finally:
-            # An unexpected failure or Ctrl+C must not run the queued scans first.
-            pool.shutdown(wait=True, cancel_futures=True)
+        results = scan_field_exports(_scan_export, jobs, exports, shard_paths)
+        paths = sorted({record["export_id"] for record, _ in results if record is not None})
+        file_ids = {path: i for i, path in enumerate(paths)}
         connection = sqlite3.connect(Path(temp) / "aggregate.sqlite")
         try:
             _database(connection)
@@ -308,13 +314,13 @@ def summarize(exports: list[Path], jobs: int = 1, top: int = 25) -> tuple[dict, 
                     errors.append(error)
                     continue
                 assert record is not None
-                _merge_shard(connection, shard_paths[index], index)
+                _merge_shard(connection, shard_paths[index], file_ids[record["export_id"]])
                 provenance.append(record)
                 for table, detail in record["tables"].items():
                     for key, value in detail.get("counts", {}).items():
                         totals[table][key] += value
             connection.commit()
-            catalog = _catalog(connection)
+            catalog = _catalog(connection, paths)
         finally:
             connection.close()
     table_summary = {}
