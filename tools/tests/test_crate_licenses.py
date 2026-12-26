@@ -84,6 +84,9 @@ class CrateLicenseTests(unittest.TestCase):
         third_party = heading + rest.partition(DISCLAIMER_HEADING)[0]
         # An emptied section would be a substring of anything.
         self.assertIn(THIRD_PARTY_COPYRIGHT, third_party)
+        vendor = lf((REPO / "vendor" / "oozextract" / "LICENSE").read_bytes()).decode("utf-8")
+        self.assertIn("Permission is hereby granted", vendor)
+        self.assertIn(vendor, third_party)
         self.assertIn("Permission is hereby granted", third_party)
         for name in DERIVED_CRATES:
             with self.subTest(crate=name):
