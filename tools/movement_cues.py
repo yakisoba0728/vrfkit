@@ -96,7 +96,7 @@ class Decoder:
         if (row["group_path"] != effects.CNC or row["handle"] != 1
                 or self.declared.get(effects.CNC, {}).get(1) != (SHOT, 1392462116)):
             raise WireError("movement_shot_route")
-        fields = effects.parameters(rows, self.signature, REQUIRED)
+        fields = effects.command_parameters(rows, self.signature, REQUIRED)
         for tag in ("249", "Translation", "Scale3D"):
             values.transform(fields[tag])
         for kind in ("ObjectValues", "FloatValues"):
@@ -124,7 +124,7 @@ class Decoder:
         a, manager = row["actor_net_guid"], row["object_net_guid"]
         owner = self.actors.at(a, row)
         if (not owner or a & 1 or owner["channel_index"] != row["channel_index"] or not manager
-                or manager & 1 or self.registry.get(manager) != ("EffectManager", a)):
+                or manager == a or manager & 1 or self.registry.get(manager) != ("EffectManager", a)):
             raise WireError("movement_cue_manager")
         if rule.function == SHOT:
             clock = self._shot(rows)

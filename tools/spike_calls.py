@@ -11,7 +11,7 @@ from effect_updates import BOMB
 from hold_interactions import USER
 from inventory_slots import BUILDS, reference
 from team_state import GAME
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, same_coordinates
 
 EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
 CACHE = EVENTS + "_ClassNetCache"
@@ -35,6 +35,12 @@ SLOTS = {
     USER: {2: (USING, 2976205367), 5: (CLOCK, 2319860043)},
 }
 NAMES = {key for slots in SLOTS.values() for key, _ in slots.values()}
+PROJECTIONS = {
+    **dict.fromkeys(("Defuser", "BombPlanter", "PlantSite", "CheckpointNumber", "DefusingCharacter",
+                     SITE, STATE, SECTION, DEFUSER, USING), "value_i64"),
+    **dict.fromkeys(("Progress", PROGRESS, CLOCK), "value_f64"),
+    "PlantLocation": "value_str", FLAG: "value_bool",
+}
 HEADS = {fn + "." + row[0][0] for fn, row in ARGS.items()} | {STOP} | NAMES
 
 
@@ -79,17 +85,18 @@ class Decoder:
         h, obj = first["handle"], first["object_net_guid"]
         route = ROUTES.get(h)
         if (not route or self.declared.get(CACHE, {}).get(h) != route
-                or active["class_path"] not in GAME or not obj or obj & 1
+                or active["class_path"] not in GAME or not obj or obj == first["actor_net_guid"] or obj & 1
                 or self.registry.get(obj) != ("Comp_BombEvents", first["actor_net_guid"])):
             raise WireError("spike_event")
         fn = route[0]
         if fn == STOP:
             if (len(rows) != 1 or first["field_name"] != STOP or first["compatible_checksum"] is not None
-                    or first["bit_count"] != 0 or first["raw_bits"] is not None):
+                    or type(first["bit_count"]) is not int or first["bit_count"] != 0 or first["raw_bits"] is not None):
                 raise WireError("spike_stop")
+            check_typed_column(first, None, "spike_stop")
             return {"function": STOP}
         needed = {k for k, _ in ARGS[fn]} - {"PlantSite"}
-        args = effects.parameters(rows, self.layouts[fn], needed)
+        args = effects.command_parameters(rows, self.layouts[fn], needed, PROJECTIONS, reason="spike_projection")
         who = _ref(args[{PLANT: "BombPlanter", DONE: "DefusingCharacter"}.get(fn, "Defuser")])
         pawn = self._pawn(who, first)
         info = {"function": fn, "character_net_guid": who, "character_class": pawn["class_path"],
@@ -138,7 +145,7 @@ class Decoder:
         row = rows[0][1]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         opened = self.actors.at(actor, row)
-        if not opened or actor & 1 or opened["channel_index"] != row["channel_index"]:
+        if not same_coordinates(row, row) or not opened or actor & 1 or opened["channel_index"] != row["channel_index"]:
             raise WireError("spike_actor")
         group, h, name = row["group_path"], row["handle"], row["field_name"]
         if group == CACHE:
@@ -148,8 +155,9 @@ class Decoder:
                 or self.declared.get(group, {}).get(h) != pair):
             raise WireError("spike_field")
         if group == USER:
-            if not obj or obj & 1 or self.registry.get(obj) != ("InteractableUser", actor):
+            if not obj or obj == actor or obj & 1 or self.registry.get(obj) != ("InteractableUser", actor):
                 raise WireError("spike_component")
         elif obj is not None or opened["class_path"] != BOMB:
             raise WireError("spike_bomb")
+        check_typed_column(row, PROJECTIONS[name], "spike_projection")
         return {"property": name, "value": self._value(row, name)}

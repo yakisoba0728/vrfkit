@@ -7,7 +7,7 @@ import unittest
 import test_continuous_effects as fx
 from movement_evidence import Actors
 from wire_bits import WireError
-from wire_fixtures import array, field_row, packed
+from wire_fixtures import array, field_row, packed, rpc_key_aliases
 import communication_calls as wire
 
 ROOT = "/Game/Audio/VOComponent/"
@@ -166,6 +166,28 @@ class VoiceTests(unittest.TestCase):
                 self.assertEqual(cmd["character_net_guid"], 20)
                 self.assertEqual(cmd["character_open_ordinal"], 0)
 
+    def test_every_voice_argument_requires_its_own_projection(self):
+        flags = {"ToSelf", "ToAllies", "ToEnemies", "ToSpecificAllies", "WaitsOnAnnouncer"}
+        for fn in (TEAM, ALL):
+            rows = voice(fn=fn)
+            for _, row in rows:
+                key = row["field_name"].partition(".")[2]
+                bad = {"value_str": ""} if key in flags else {"value_bool": False}
+                with self.subTest(fn=fn, key=key), self.assertRaises(WireError):
+                    decode(mutate(rows, key, **bad))
+        for key, wrong in (("ToSelf", {"value_bool": 1}), ("Priority", {"value_i64": 3.0})):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(mutate(voice(), key, **wrong))
+        typed = mutate(mutate(voice(), "Priority", value_i64=3), "ToAllies", value_bool=True)
+        self.assertEqual(decode(typed), decode(voice()))
+
+    def test_component_is_distinct_from_its_character(self):
+        rows = [(i, r | {"object_net_guid": 20}) for i, r in voice()]
+        with self.assertRaises(WireError):
+            decode(rows, reg=REG | {20: ("TestVOComponent", 20)})
+        with self.assertRaises(WireError):
+            decode(mutate(voice(), "WaitOnCharacter", raw_bits=packed(24)), reg=REG | {24: REG[32]})
+
     def test_random_seed_keeps_unsigned_raw_and_validates_signed_overlay(self):
         cases = ((1732312, 1732312), (0x7FFFFFFF, 2147483647),
                  (0x80000000, -2147483648), (0xFFFFFFFF, -1))
@@ -321,6 +343,20 @@ class VoiceTests(unittest.TestCase):
 
 
 class HaloTests(unittest.TestCase):
+    def test_halo_preserves_omissions_and_validates_single_row_coordinates(self):
+        for action in (None, 0, 41):
+            i, row = halo(action)[0]
+            self.assertEqual(decode([(i, row)])["action"], action)
+            for key, rows in rpc_key_aliases([row]):
+                with self.subTest(action=action, key=key), self.assertRaises(WireError):
+                    decode([(i, rows[0])])
+            for wrong in ({"value_bool": False}, {"value_i64": float(action or 0)}):
+                with self.subTest(action=action, wrong=wrong), self.assertRaises(WireError):
+                    decode([(i, row | wrong)])
+        i, row = halo(None)[0]
+        with self.assertRaises(WireError):
+            decode([(i, row | {"value_i64": 0})])
+
     def test_code_omitted_and_adjacent_commands(self):
         self.assertEqual(decode(halo())["action"], 41)
         self.assertIsNone(decode(halo(None))["action"])

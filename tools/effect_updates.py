@@ -116,7 +116,7 @@ class Decoder:
         if not route or self.declared.get(group, {}).get(h) != route:
             raise WireError("effect_update_route")
         fn = route[0]
-        args = effects.parameters(rows, self.signatures[fn], REQUIRED[fn])
+        args = effects.command_parameters(rows, self.signatures[fn], REQUIRED[fn])
         loc = group == LOCATION
         target = manager(first, self.registry, self.actors, "LocationalEffectManager" if loc else "EffectManager")
         wait = args["WaitOnReplicationActor"]

@@ -49,8 +49,8 @@ NEEDED = {PLAY: PLAY_REQUIRED, CLIENT: PLAY_REQUIRED | {"EffectManagerComponent"
 PROJECTIONS = {
     **dict.fromkeys(("EffectContainer", "EffectManagerComponent", "ClientControllerThatTriggered",
                      "WaitOnReplicationActor", "EffectID", "AllianceFilter", "StopEffectType"), "value_i64"),
-    **dict.fromkeys(("bLocalEffect", "bTransient"), "value_bool"),
-    **dict.fromkeys(("StartMovementTime", "StopMovementTime"), "value_f64"),
+    **dict.fromkeys(("bLocalEffect", "bTransient", "bLocalOnly"), "value_bool"),
+    **dict.fromkeys(("StartMovementTime", "StopMovementTime", "TimeStamp"), "value_f64"),
     **dict.fromkeys(("AttachSocket", "SourceID", "248", "249", "Translation", "Scale3D", *INNER), "value_str"),
 }
 
@@ -118,11 +118,11 @@ def parameters(rows, sig, needed):
     return members
 
 
-def command_parameters(rows, sig, needed):
-    """Verify overlays and cached windows for location and manager commands."""
+def command_parameters(rows, sig, needed, columns=PROJECTIONS, *, reason="effect_projection"):
+    """Validate the projection of every argument, including optional members."""
     members = parameters(rows, sig, needed)
     for key, row in members.items():
-        check_typed_column(row, PROJECTIONS[key], "effect_projection")
+        check_typed_column(row, columns[key], reason)
         if key in INNER and not valid_window(row["raw_bits"], row["bit_count"]):
             raise WireError("invalid_window")
     return members

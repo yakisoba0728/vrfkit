@@ -46,6 +46,13 @@ class PulseTests(unittest.TestCase):
                          {**SCHEMA, key: {0: ("PlayerMovingInSlowField", 0)}}):
                 self.assertRaises(WireError, f.pulse, pulse(present), VERSION, decl, actor())
 
+    def test_marker_and_explicit_pulse_require_binary_payloads(self):
+        for present in (True, False):
+            row = pulse(present)
+            for raw in (bytearray(row["raw_bits"]), memoryview(row["raw_bits"])):
+                with self.subTest(present=present, kind=type(raw)), self.assertRaises(WireError):
+                    f.pulse(row | {"raw_bits": raw}, VERSION, SCHEMA, actor())
+
     def test_flag_and_envelope_require_exact_route_body_and_padding(self):
         for present in (True, False):
             width = 9 if present else 1
