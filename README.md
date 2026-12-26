@@ -281,7 +281,7 @@ then is under [Unreleased](CHANGELOG.md#unreleased).
 **Test suites.** A local `cargo +1.86.0 test --workspace --locked` run passed
 **1332 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
 select **1321 Rust tests (Windows)** and **1330 Rust tests (other Unix)**.
-The full Python suite has **4367 Python tests**. The documentation guard
+The full Python suite has **4368 Python tests**. The documentation guard
 measures the executing platform's suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)

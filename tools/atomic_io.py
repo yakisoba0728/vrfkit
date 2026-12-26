@@ -180,6 +180,11 @@ class InvalidOutputError(ValueError):
 
 def require_regular_output(path: Path) -> Path:
     """Return a new or regular file entry, without following a final link."""
+    return _checked_output(path)[0]
+
+
+def _checked_output(path: Path) -> tuple[Path, int | None]:
+    """Check the destination and get the existing file's permission bits together."""
     # Some Windows device aliases have no ordinary directory entry to stat.
     if os.name == "nt" and (os.path.isreserved(path) if hasattr(os.path, "isreserved")
                             else path.is_reserved()):
@@ -187,9 +192,16 @@ def require_regular_output(path: Path) -> Path:
     _check_parent_creation(path)
     path = output_entry(path)
     info = _lstat(path)
-    if info is not None and not stat.S_ISREG(info.st_mode):
+    if info is None:
+        return path, None
+    if not stat.S_ISREG(info.st_mode):
         raise InvalidOutputError(f"output must be a regular file: {path}")
-    return path
+    # Preflight the mode lookup too. Never copy permissions from another
+    # file or a link swapped in after the directory entry was checked.
+    current = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
+        raise InvalidOutputError(f"output changed while checking permissions: {path}")
+    return path, current.st_mode & 0o777
 
 
 def _same_entry(left: Path, right: Path) -> bool:
@@ -698,7 +710,7 @@ def atomic_write_file(path: Path, write) -> None:
 
     An existing file keeps its permission bits; a new one gets the umask's.
     Refuse links and special files, including device nodes and pipes."""
-    target = require_regular_output(path)
+    target, mode = _checked_output(path)
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
     # A short name, since the destination's may be at the limit. Not mkstemp, which is 0600.
@@ -706,10 +718,9 @@ def atomic_write_file(path: Path, write) -> None:
     handle = temporary.open("xb")
     try:
         with handle:
-            if os.name == "posix":
-                with suppress(FileNotFoundError):
-                    # Before the first byte, so the copy is never more readable than the original.
-                    os.fchmod(handle.fileno(), target.stat().st_mode & 0o777)
+            if os.name == "posix" and mode is not None:
+                # Before the first byte, so the copy is never more readable than the original.
+                os.fchmod(handle.fileno(), mode)
             write(handle)
             handle.flush()
             os.fsync(handle.fileno())
@@ -782,11 +793,10 @@ def staged_pair(out: Path, other: Path, *, label="output"):
         # The stage names record whether each rename took effect, even if a
         # signal arrives between the system call and its return to Python.
         for source, target in ((staged, out), (other_stage, other)):
-            require_regular_output(target)
+            _, mode = _checked_output(target)
             source.stat()
-            if os.name == "posix":
-                with suppress(FileNotFoundError):  # A new file keeps the umask's mode.
-                    source.chmod(target.stat().st_mode & 0o777)
+            if os.name == "posix" and mode is not None:
+                source.chmod(mode)
         backup = first.with_suffix(".previous")
         had_output = path_exists(out)
         # Keep a recovery copy by default, including during rollback itself.

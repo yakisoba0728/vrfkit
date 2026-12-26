@@ -15,7 +15,7 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
 
 - The workspace selects 1332 Rust tests (Linux), 1321 Rust tests (Windows)
   and 1330 Rust tests (other Unix). CI runs the five Rust example tests
-  separately. The tools suite has 4367 Python tests.
+  separately. The tools suite has 4368 Python tests.
 - `inspect --json --redact-identifiers` clears the friendly name, session
   GUID and timestamp ticks. Terminal reports escape control characters in
   replay text. Review local paths before sharing diagnostics.

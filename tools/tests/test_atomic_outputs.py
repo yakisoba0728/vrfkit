@@ -394,6 +394,30 @@ class AtomicOutputTests(TempDirTestCase):
             writer.assert_not_called()
             self.assertEqual(target.read_bytes(), b"previous")
 
+    def test_permission_lookup_must_still_identify_the_checked_output(self):
+        root = self.tmp()
+        target, other = root / "out", root / "other"
+        target.write_bytes(b"previous")
+        other.write_bytes(b"different")
+        original = Path.stat
+        writer = mock.Mock()
+
+        def changed(path, *args, **kwargs):
+            if path == target:
+                self.assertFalse(kwargs.get("follow_symlinks", True))
+                return original(other)
+            return original(path, *args, **kwargs)
+
+        # Keep lstat independent of Path.stat, as it is on Python 3.14.
+        with (mock.patch.object(Path, "lstat", lambda path: os.lstat(path)),
+              mock.patch.object(Path, "stat", changed),
+              self.assertRaisesRegex(atomic_io.InvalidOutputError, "output changed")):
+            atomic_io.atomic_write_file(target, writer)
+        writer.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"previous")
+        self.assertEqual(other.read_bytes(), b"different")
+        self.assertEqual(set(root.iterdir()), {target, other})
+
     def test_windows_device_aliases_are_refused_before_any_lookup(self):
         with (mock.patch.object(atomic_io, "os", wraps=os) as windows,
               mock.patch.object(atomic_io, "output_entry") as lookup):
