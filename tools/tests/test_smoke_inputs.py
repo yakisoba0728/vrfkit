@@ -79,7 +79,8 @@ class ButtonTests(TempDirTestCase):
             Edges.read(export, manifest, {802})
 
     def test_unusable_and_unavailable_controller_observations(self):
-        def source(export, manifest, counts, reasons):
+        def source(export, manifest, counts, reasons, *, collected):
+            self.assertIsNone(collected)
             reasons["state_id_handle"] += 1
             yield {"status": "missing_data"}
             yield event()

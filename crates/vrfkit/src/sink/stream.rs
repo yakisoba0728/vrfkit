@@ -30,6 +30,30 @@ use super::{ExportSink, FieldValues, MovementCapture};
 
 /// The RPC whose payload is a movement batch rather than a parameter list.
 const MOVEMENT_RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
+const MOVEMENT_PARAMS: &str = concat!(
+    "/Script/ShooterGame.ReplayPlayerController:",
+    "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous"
+);
+
+/// An exported parameter name can change while retaining the same handle.
+/// The measured type has six slots with up to four populated declarations.
+/// The fast-forward flag need not have appeared yet.
+fn movement_params_match(group: &vrf_schema::NetFieldExportGroup) -> bool {
+    let matches = |handle, name: &str, checksum| {
+        group
+            .get_field(handle)
+            .is_some_and(|field| field.name == name && field.compatible_checksum == checksum)
+    };
+    group.len() == 6
+        && (group.get_field(0).is_none()
+            || matches(0, "bIsReplayFastForwardImportant", 3_506_147_445))
+        && matches(1, "RemoteCharacterUpdates", 3_517_287_995)
+        && matches(2, "ShooterCharacterNetGuidValue", 1_346_155_746)
+        && matches(3, "ComponentDataStream", 639_077_222)
+        && group.get_field(4).is_none()
+        && group.get_field(5).is_none()
+}
+
 const ABILITIES_AND_BUFFS_COMPONENT: &str = "AbilitiesAndBuffsComponent";
 const CHAINED_CNC_H1_FIELD_NAME: &str = "__vrfkit_chained_cnc_h1__";
 const UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME: &str = "__vrfkit_unparsed_rep_layout_tail__";
@@ -191,14 +215,25 @@ impl FieldSink for ExportSink<'_> {
         if self.records.movement_capture != MovementCapture::Rows {
             self.next_rpc_index += 1;
         }
-        let field_name = self.resolve_field_info(handle).name;
+        let FieldPlan {
+            name: field_name,
+            checksum,
+            ..
+        } = self.resolve_field_info(handle);
 
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
-            let failed = self.decode_movement_rpc(reader, handle, rpc_index);
-            // A clean batch is movement.parquet row for row; a failed or partial
-            // one cannot reproduce its input, so the whole payload is kept.
-            // Unknown component headers or bodies follow the same failure path.
+            let failed = if checksum == Some(1_292_596_038) && self.movement_params_valid() {
+                self.decode_movement_rpc(reader, handle, rpc_index)
+            } else {
+                self.stats.movement_rpc_errors += 1;
+                self.stats.movement_first_error.get_or_insert_with(|| {
+                    "movement RPC or parameter declaration mismatch".to_owned()
+                });
+                true
+            };
+            // Preserve failed, partially understood and undeclared batches.
+            // Unknown properties can coexist with valid decoded moves.
             self.push_field(|_| FieldValues {
                 handle,
                 field_name,
@@ -266,6 +301,22 @@ pub(super) const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState
 const ABILITIES_AND_BUFFS_FC: u32 = 34;
 
 impl ExportSink<'_> {
+    fn movement_params_valid(&mut self) -> bool {
+        let generation = self.cache.declaration_generation();
+        let memo = &mut self.channel_state.movement_declaration;
+        if let Some((seen, matches)) = *memo {
+            if seen == generation {
+                return matches;
+            }
+        }
+        let matches = self
+            .cache
+            .get_group_by_path(MOVEMENT_PARAMS)
+            .is_some_and(movement_params_match);
+        *memo = Some((generation, matches));
+        matches
+    }
+
     /// Decode a movement RPC payload into `movement.parquet` rows.
     fn decode_movement_rpc(&mut self, reader: BitReader<'_>, handle: u32, rpc_index: u32) -> bool {
         let mut rpc_reader = reader;
@@ -323,25 +374,11 @@ impl ExportSink<'_> {
             })
         };
         let failed = match &result {
-            Ok(decoded) => decoded.error_count != 0,
+            Ok(decoded) => decoded.error_count != 0 || decoded.skipped_properties != 0,
             Err(_) => true,
         };
         self.stats.record_movement_decode(result.as_ref());
         failed
-    }
-
-    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor,
-    /// classifying it from the current group.
-    #[cfg(test)]
-    fn record_player_identity(
-        &mut self,
-        field_name: Option<&str>,
-        subject: Option<&str>,
-        character: Option<i64>,
-    ) {
-        let player =
-            super::blobs::classify_field_route(&self.current_group_path, field_name, None).player;
-        self.record_player_field(player, subject, character);
     }
 
     /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
@@ -713,21 +750,18 @@ impl ReplicationSink for ExportSink<'_> {
     /// failure also goes to the bounded
     /// [`FailureAggregate`](super::failure_stats::FailureAggregate).
     fn on_stream_failure(&mut self, failure: StreamFailure) {
-        // The line is only kept while the list has room; a stream that fails
-        // every block would otherwise format and drop one per block.
-        if self.channel_state.has_stream_failure_room() {
-            let line = format!(
-                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={}",
+        let group = &self.current_group_path;
+        self.channel_state.push_stream_failure(|| {
+            format!(
+                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={group}",
                 failure.kind,
                 failure.actor_net_guid.0,
                 failure.bit_count,
                 failure.function_count,
                 failure.consumed_bits,
                 failure.remaining_bits,
-                self.current_group_path,
-            );
-            self.channel_state.push_stream_failure(line);
-        }
+            )
+        });
         if let Some(failures) = self.channel_state.failures.as_mut() {
             failures.note_failure(&failure, Arc::clone(&self.current_group_path));
         }
@@ -742,6 +776,24 @@ mod tests {
     };
     use crate::sink::{ExportStats, RecordBuffers};
     use vrf_testkit::{BitWrite, pack, unpack};
+
+    impl ExportSink<'_> {
+        /// Capture one `PlayerIdentity` field of the current actor, classifying
+        /// it from the current group.
+        fn record_player_identity(
+            &mut self,
+            field_name: Option<&str>,
+            subject: Option<&str>,
+            character: Option<i64>,
+        ) {
+            let route = crate::sink::blobs::classify_field_route(
+                &self.current_group_path,
+                field_name,
+                None,
+            );
+            self.record_player_field(route.player, subject, character);
+        }
+    }
 
     /// The subobject GUID a block records for its fields: `None` for an actor
     /// block whatever the header says, `Some(0)` for a subobject whose GUID is
@@ -943,7 +995,8 @@ mod tests {
     /// actor 89, channel 3).
     fn abilities_block(rig: &mut Rig, has_rep_layout: bool) -> ExportSink<'_> {
         rig.cache
-            .set_net_guid_path(144, ABILITIES_AND_BUFFS_COMPONENT, None);
+            .set_net_guid_path(144, ABILITIES_AND_BUFFS_COMPONENT, None)
+            .unwrap();
         let mut sink = rig.sink();
         sink.on_content_block(3, NetworkGuid(89), &subobject_block(144, has_rep_layout));
         sink
@@ -1055,7 +1108,8 @@ mod tests {
         let tail_bytes = pack(&tail);
         let mut rig = Rig::default();
         rig.cache
-            .set_net_guid_path(145, ABILITIES_AND_BUFFS_COMPONENT, None);
+            .set_net_guid_path(145, ABILITIES_AND_BUFFS_COMPONENT, None)
+            .unwrap();
         let mut sink = rig.sink();
         let reader = BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap();
         let actor = NetworkGuid(89);
@@ -1518,12 +1572,7 @@ mod tests {
 
     fn movement_test_rig() -> Rig {
         let mut rig = Rig::default();
-        rig.declare_group(
-            7,
-            "/Script/Test.Movement_ClassNetCache",
-            1,
-            [(0, MOVEMENT_RPC, 0)],
-        );
+        rig.declare_movement();
         rig
     }
 
@@ -1591,6 +1640,85 @@ mod tests {
             .extend_bits(&array)
             .int_packed(0);
         rpc
+    }
+
+    #[test]
+    fn movement_unknown_property_keeps_exact_raw_rpc_and_later_moves() {
+        // Top-level one-bit handle 0 is known. The same handle with a
+        // longer payload, or any other unexpected handle, must stay raw.
+        for (handle, width, keep) in [(0, 1, false), (0, 2, true), (2, 1, true), (7, 0, true)] {
+            let mut bits = vec![false];
+            bits.int_packed(handle + 1)
+                .int_packed(width)
+                .repeat(true, width as usize);
+            bits.extend_from_slice(&movement_rpc_fixture(1, false)[1..]);
+            let packed = pack(&bits);
+            let mut rig = movement_test_rig();
+            let mut sink = rig.sink();
+            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+            sink.on_rpc(
+                0,
+                bits.len() as u32,
+                BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
+            );
+            assert_eq!(sink.records.movement.len(), 1);
+            assert_eq!(
+                sink.records.fields[0].raw_bits.as_deref(),
+                keep.then_some(packed.as_slice())
+            );
+            assert_eq!(sink.stats.movement_skipped_properties, u64::from(keep));
+            assert_eq!(
+                sink.stats.movement_skipped_property_bits,
+                if keep { u64::from(width) } else { 0 }
+            );
+            assert_eq!(sink.stats.movement_fast_forward_flags, u64::from(!keep));
+            assert_eq!(sink.stats.movement_rpc_errors, 0);
+        }
+    }
+
+    #[test]
+    fn movement_declaration_is_checked_again_after_in_place_changes() {
+        let bits = movement_rpc_fixture(1, false);
+        let packed = pack(&bits);
+        for (group, slot, name, checksum) in [
+            (7, 0, MOVEMENT_RPC, 0),
+            (8, 0, "UnexpectedFlag", 3_506_147_445),
+            (8, 1, "OtherArray", 3_517_287_995),
+            (8, 2, "ShooterCharacterNetGuidValue", 0),
+            (8, 3, "UnexpectedStream", 639_077_222),
+            (8, 4, "AdditionalParameter", 1),
+        ] {
+            let mut rig = movement_test_rig();
+            for valid in [true, false] {
+                if !valid {
+                    assert!(
+                        rig.cache
+                            .set_field_on_group(
+                                group,
+                                vrf_schema::NetFieldExport {
+                                    handle: slot,
+                                    name: name.into(),
+                                    compatible_checksum: checksum,
+                                }
+                            )
+                            .unwrap()
+                    );
+                }
+                let mut sink = rig.sink();
+                sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+                sink.on_rpc(
+                    0,
+                    bits.len() as u32,
+                    BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
+                );
+                assert_eq!(sink.records.movement.len(), usize::from(valid));
+                assert_eq!(sink.stats.movement_rpc_errors, u64::from(!valid));
+                assert_eq!(
+                    sink.records.fields.last().unwrap().raw_bits.as_deref(),
+                    (!valid).then_some(packed.as_slice())
+                );
+            }
+        }
     }
 
     #[test]
@@ -2498,7 +2626,9 @@ mod tests {
         let mut rig = Rig::default();
         // The actor's own GUID path -- an instance name, e.g. what a level
         // placement looks like on the wire -- must not read back as a class.
-        rig.cache.set_net_guid_path(42, "WindowShieldA1", None);
+        rig.cache
+            .set_net_guid_path(42, "WindowShieldA1", None)
+            .unwrap();
         let mut sink = rig.sink();
 
         // No archetype: `NetworkGuid(0)` is invalid, so `on_actor_open` never
@@ -2741,7 +2871,7 @@ mod tests {
     fn checkpoint_block_spans_include_every_emitted_child_and_empty_block() {
         let mut rig = Rig::default();
         rig.declare_group(1, "ActorGroup", 4, []);
-        rig.cache.set_net_guid_path(9, "ActorGroup", None);
+        rig.cache.set_net_guid_path(9, "ActorGroup", None).unwrap();
         let mut sink = rig.sink();
         sink.enable_checkpoint_block_context(
             vrf_export::CheckpointIdentity::new(2, "duplicate-id"),

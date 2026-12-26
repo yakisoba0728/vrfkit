@@ -5,6 +5,8 @@ it measured nothing.
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import unittest
 import unittest.mock
 from unittest.mock import patch
@@ -308,6 +310,20 @@ class CliTests(TempDirTestCase):
                 self.assertIn("aliases an input", stderr)
                 self.assertEqual(target.read_bytes() if target.exists() else None, before)
 
+    def test_an_unwritable_report_path_is_not_measured_nothing(self):
+        """Exit 1 means the comparison measured nothing; a failed write is 2."""
+        root, cs, vk = self.exports()
+        write_matching_pair(cs / "events.ndjson", vk / "fields.parquet")
+        (root / "report_dir").mkdir()
+        script = subprocess.run(
+            [sys.executable, "-W", "error", guard.__file__, str(cs), str(vk),
+             "--out", str(root / "report_dir")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(script.returncode, 2, script.stderr)
+        self.assertIn("FAILED:", script.stderr)
+        self.assertNotIn("Traceback", script.stderr)
+        self.assertNotIn("Report written", script.stdout)
+
     def test_help_documents_out_and_wrong_arity_is_a_usage_error(self):
         with self.assertRaises(SystemExit) as helped:
             run_cli(guard.main, "--help")
@@ -598,6 +614,24 @@ class MovementMultiplicityTests(TempDirTestCase):
             {"time_ms": 101, "character_net_guid": 42, "pos_x": 2}])
         self.assertIn("Joined: 0 / 1", report)
         self.assertIn("Ambiguous (multiple candidate rows): 1", report)
+
+    def test_a_non_finite_vrfkit_value_is_counted_and_kept_out_of_the_statistics(self):
+        """max() keeps its first value when a later one is NaN, so a NaN axis
+        would read as a perfect match."""
+        for bad in (float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                row = self.csharp_row(1)
+                row["position"]["y"] = 999999
+                report = self.compare([row], [{"time_ms": 100, "character_net_guid": 42,
+                                               "pos_x": 1, "pos_y": bad}])
+                self.assertIn("Position (max axis): no data", report)
+                self.assertIn("Yaw (1 rows): max=0.0000", report)
+                self.assertIn("Non-finite rows: 1", report)
+
+    def test_the_non_finite_row_count_is_printed_when_zero(self):
+        report = self.compare([self.csharp_row(1)], [
+            {"time_ms": 100, "character_net_guid": 42, "pos_x": 1}])
+        self.assertIn("Non-finite rows: 0", report)
 
     def test_exact_identity_rows_are_reserved_before_legacy_rows(self):
         legacy = self.csharp_row(2)

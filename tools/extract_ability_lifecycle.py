@@ -6,6 +6,10 @@ No cast-count claim. A candidate is admitted only when its class lives below
 Instigator are reported as replicated references, linked to a player only
 when an unambiguous one equals a ``SpawnedCharacter`` pawn
 (``player_identity.py``), which is still not proof of a cast.
+
+A wake from dormancy continues the lifetime (``domain_lifetimes.py``): the
+record keeps the first open's channel, time and class, and reads its rows from
+the channel the actor woke on. A wake under another class path is a conflict.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
+from domain_lifetimes import Dormancy
 from export_scan import is_u32
 from player_identity import FINAL_PROVENANCE, player_bodies
 from wire_bits import (InputError, column_records, iter_selected, read_parquet,
@@ -35,7 +40,7 @@ UNRESOLVED_REASONS = (
     "owner_missing", "owner_null_reference", "owner_conflicting_updates",
     "instigator_missing", "instigator_null_reference",
     "instigator_conflicting_updates", "owner_instigator_player_conflict",
-    "no_unambiguous_manifest_player_reference",
+    "no_unambiguous_manifest_player_reference", "wake_class_conflict",
 )
 
 
@@ -109,189 +114,220 @@ def _sources(export_dir):
     return bodies, actors, fields_by_actor
 
 
+def _channel_at(channels: list, position: tuple[int, int]) -> int:
+    """The channel the lifetime was on; `channels` holds (from position, channel)."""
+    return next(channel for start, channel in reversed(channels) if start <= position)
+
+
+def _bounded(rows: list[dict], instance: dict, end: tuple[int, int] | None,
+             before: tuple[int, int] | None) -> list[dict]:
+    """The actor's field rows on its channel, from this lifetime's open to its end."""
+    start = _position(instance)
+    return [row for row in rows
+            if _position(row) >= start
+            and row["channel_index"] == _channel_at(instance["channels"], _position(row))
+            and (end is None or _position(row) <= end)
+            and (before is None or _position(row) < before)]
+
+
+def _player_link(references: tuple, players: dict, ambiguous: bool) -> tuple[int | None, bool]:
+    """The one player the references name, and whether they name two."""
+    named = {ref["net_guid"] for ref in references
+             if ref["status"] == "resolved" and ref["net_guid"] in players}
+    blocked = ambiguous or any(ref["status"] == "conflicting_updates" for ref in references)
+    link = next(iter(named)) if len(named) == 1 and not blocked else None
+    return link, len(named) > 1
+
+
+def _record(instance: dict, close_row: dict | None, ended_by: str | None,
+            bounded: list[dict], bodies) -> dict:
+    """One candidate lifetime; `ended_by` is why a later open cut it off."""
+    related = [row for row in bounded if row["object_net_guid"] is None
+               and row.get("group_path") == instance["class_path"]]
+    owner = _reference(related, "Owner")
+    instigator = _reference(related, "Instigator")
+    link, two_players = _player_link((owner, instigator), bodies.subjects,
+                                     instance["same_packet_reopen"])
+    reasons = {
+        ended_by,
+        "wake_class_conflict" if instance["wake_class_conflict"] else None,
+        "same_packet_channel_reopen_ambiguous" if instance["same_packet_reopen"] else None,
+        "component_reference_rows_ignored" if len(related) != len(bounded) else None,
+        "owner_instigator_player_conflict" if two_players else None,
+        "no_unambiguous_manifest_player_reference" if link is None else None,
+    }
+    if any(ref["net_guid"] in bodies.conflicts
+           for ref in (owner, instigator) if ref["net_guid"] is not None):
+        reasons.add("manifest_character_guid_conflict")
+    for name, ref in (("owner", owner), ("instigator", instigator)):
+        if ref["status"] != "resolved":
+            reasons.add(f"{name}_{ref['status']}")
+    events = instance["following_events"]
+    return {
+        **instance["classification"],
+        "actor_net_guid": instance["actor_net_guid"],
+        "channel_index": instance["channel_index"],
+        "class_path": instance["class_path"],
+        "opened_time_ms": instance["time_ms"],
+        "opened_packet_id": instance["packet_id"],
+        "closed_time_ms": close_row["time_ms"] if close_row else None,
+        "closed_packet_id": close_row["packet_id"] if close_row else None,
+        "lifecycle_status": "closed" if close_row else "right_censored",
+        "last_seen_event_time_ms": max([instance["time_ms"]] + [row["time_ms"] for row in events]),
+        "dormant_observations": [{"time_ms": row["time_ms"], "packet_id": row["packet_id"]}
+                                 for row in events if row["event"] == "dormant"],
+        "replicated_owner": owner,
+        "replicated_instigator": instigator,
+        "linked_player_net_guid": link,
+        "linked_player_subject": bodies.subjects.get(link),
+        "player_reference_provenance": (
+            None if not link else
+            "manifest_character_net_guid_reference"
+            if bodies.provenance[link] == FINAL_PROVENANCE else
+            "spawned_character_history_reference"),
+        "unresolved_reasons": sorted(reasons - {None}),
+    }
+
+
+def _unlink_ambiguous(record: dict) -> None:
+    """Its channel reopened in the packet that closed it: keep no player link."""
+    record["linked_player_net_guid"] = None
+    record["linked_player_subject"] = None
+    record["player_reference_provenance"] = None
+    record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"] + [
+        "same_packet_channel_reopen_ambiguous",
+        "no_unambiguous_manifest_player_reference",
+    ]))
+
+
+class _Lifetimes:
+    """Follow lifecycle rows in physical order; only candidate lifetimes become records."""
+
+    def __init__(self, fields_by_actor: dict, bodies):
+        self.records = []
+        self.wakes = 0
+        self._fields, self._bodies = fields_by_actor, bodies
+        self._dormancy = Dormancy()
+        self._latest = {}  # actor -> (channel, class path) of its latest open
+        self._open = {}  # actor -> candidate lifetime
+        self._awake_on = {}  # channel -> actor of the awake candidate holding it
+        self._closed = {}  # channel -> (position, record index) of its latest close
+
+    def _finish(self, instance: dict, close_row: dict | None, ended_by: str | None,
+                before: tuple[int, int] | None) -> None:
+        end = _position(close_row) if close_row else None
+        bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, end, before)
+        self.records.append(_record(instance, close_row, ended_by, bounded, self._bodies))
+
+    def _release(self, actor: int) -> dict:
+        instance = self._open.pop(actor)
+        channel = instance["channels"][-1][1]
+        if self._awake_on.get(channel) == actor:
+            del self._awake_on[channel]
+        return instance
+
+    def opened(self, row: dict) -> None:
+        guid, channel, position = row["actor_net_guid"], row["channel_index"], _position(row)
+        class_path = row.get("class_path")
+        woke = self._dormancy.continues(guid, "open")
+        conflict = woke and self._latest[guid][1] != class_path
+        self._latest[guid] = channel, class_path
+        closed_at, closed_record = self._closed.get(channel, (None, None))
+        same_packet = closed_at == position
+        if same_packet:
+            _unlink_ambiguous(self.records[closed_record])
+        woken = None
+        # A sleeping actor holds no channel, so another actor's open leaves it alone.
+        for actor in dict.fromkeys((self._awake_on.get(channel), guid)):
+            if actor not in self._open:
+                continue
+            previous = self._release(actor)
+            ambiguous = same_packet or _position(previous) == position
+            # Reuse can be ambiguous at either end of a lifetime.
+            previous["same_packet_reopen"] |= ambiguous
+            if actor == guid and woke and not conflict:
+                woken = previous
+                continue
+            same_packet |= ambiguous
+            ended_by = "wake_class_conflict" if actor == guid and conflict else "channel_reused_without_close"
+            self._finish(previous, None, ended_by, position)
+        if woken is not None:
+            self.wakes += 1
+            if woken["channels"][-1][1] != channel:
+                woken["channels"].append((position, channel))
+            woken["following_events"].append(row)
+        else:
+            classification = classify_candidate(class_path)
+            if not classification:
+                return
+            woken = {**row, "classification": classification, "following_events": [],
+                     "channels": [(position, channel)], "same_packet_reopen": same_packet,
+                     "wake_class_conflict": conflict}
+        self._open[guid] = woken
+        self._awake_on[channel] = guid
+
+    def followed(self, row: dict) -> None:
+        """A `dormant` or `close` row; one on another channel says nothing about the actor."""
+        guid, channel = row["actor_net_guid"], row["channel_index"]
+        if self._latest.get(guid, (None, None))[0] != channel:
+            return
+        self._dormancy.continues(guid, row["event"])
+        instance = self._open.get(guid)
+        if instance is None:
+            return
+        instance["following_events"].append(row)
+        if row["event"] == "dormant":
+            if self._awake_on.get(channel) == guid:
+                del self._awake_on[channel]
+        elif row["event"] == "close":
+            self._finish(self._release(guid), row, None, None)
+            self._closed[channel] = (_position(row), len(self.records) - 1)
+
+    def finish_open(self) -> None:
+        for instance in self._open.values():
+            self._finish(instance, None, None, None)
+
+
+def _totals(records: list[dict], wakes: int, event_counts: Counter, bodies) -> dict:
+    linked = sum(row["linked_player_net_guid"] is not None for row in records)
+    closed = sum(row["lifecycle_status"] == "closed" for row in records)
+    reason_counts = Counter(reason for row in records for reason in row["unresolved_reasons"])
+    return {
+        "candidate_instances": len(records), "linked_player_reference": linked,
+        "linked_via_non_final_spawned_character": sum(
+            row["player_reference_provenance"] == "spawned_character_history_reference"
+            for row in records),
+        "unresolved_player_reference": len(records) - linked,
+        "conflicting_manifest_character_guids": len(bodies.conflicts),
+        "player_identity": bodies.counts,
+        "unresolved_reasons": {reason: reason_counts[reason] for reason in UNRESOLVED_REASONS},
+        "closed": closed, "right_censored": len(records) - closed,
+        "went_dormant": sum(bool(row["dormant_observations"]) for row in records),
+        "woke_from_dormancy": wakes,
+        "actor_events_seen": dict(sorted(event_counts.items())),
+    }
+
+
 def build(export_dir: Path) -> dict:
     bodies, actors, fields_by_actor = _sources(export_dir)
-    players = bodies.subjects
-    conflicting_player_guids = bodies.conflicts
-    open_instances: dict[tuple[int, int], dict] = {}
-    open_by_channel: dict[int, tuple[int, int]] = {}
-    open_by_actor: dict[int, tuple[int, int]] = {}
-    last_close_by_channel: dict[int, tuple[tuple[int, int], int, int]] = {}
-    records = []
+    lifetimes = _Lifetimes(fields_by_actor, bodies)
     event_counts = Counter({event: 0 for event in ACTOR_EVENTS})
-
-    def finish(open_row: dict, close_row: dict | None, superseded: bool = False,
-               evidence_end: tuple[int, int] | None = None) -> None:
-        start, end = _position(open_row), (_position(close_row) if close_row else None)
-        bounded = [row for row in fields_by_actor[open_row["actor_net_guid"]]
-                   if row["channel_index"] == open_row["channel_index"]
-                   and _position(row) >= start
-                   and (end is None or _position(row) <= end)
-                   and (evidence_end is None or _position(row) < evidence_end)]
-        related = [row for row in bounded if row["object_net_guid"] is None
-                   and row.get("group_path") == open_row["class_path"]]
-        owner = _reference(related, "Owner")
-        instigator = _reference(related, "Instigator")
-        player_refs = {ref["net_guid"] for ref in (owner, instigator)
-                       if ref["status"] == "resolved" and ref["net_guid"] in players}
-        unresolved = []
-        if superseded:
-            unresolved.append("channel_reused_without_close")
-        if open_row.get("same_packet_reopen"):
-            unresolved.append("same_packet_channel_reopen_ambiguous")
-        if len(related) != len(bounded):
-            unresolved.append("component_reference_rows_ignored")
-        if any(ref["net_guid"] in conflicting_player_guids
-               for ref in (owner, instigator) if ref["net_guid"] is not None):
-            unresolved.append("manifest_character_guid_conflict")
-        for name, ref in (("owner", owner), ("instigator", instigator)):
-            if ref["status"] != "resolved":
-                unresolved.append(f"{name}_{ref['status']}")
-        if len(player_refs) > 1:
-            unresolved.append("owner_instigator_player_conflict")
-        link_blocked = open_row.get("same_packet_reopen", False) or any(
-            ref["status"] == "conflicting_updates" for ref in (owner, instigator)
-        )
-        player_link = (next(iter(player_refs))
-                       if len(player_refs) == 1 and not link_blocked else None)
-        if player_link is None:
-            unresolved.append("no_unambiguous_manifest_player_reference")
-        dormant = [row for row in open_row["following_events"]
-                   if row["event"] == "dormant" and (end is None or _position(row) <= end)]
-        record = {
-            **open_row["classification"],
-            "actor_net_guid": open_row["actor_net_guid"],
-            "channel_index": open_row["channel_index"],
-            "class_path": open_row["class_path"],
-            "opened_time_ms": open_row["time_ms"],
-            "opened_packet_id": open_row["packet_id"],
-            "closed_time_ms": close_row["time_ms"] if close_row else None,
-            "closed_packet_id": close_row["packet_id"] if close_row else None,
-            "lifecycle_status": "closed" if close_row else "right_censored",
-            "last_seen_event_time_ms": max([open_row["time_ms"]] +
-                [row["time_ms"] for row in open_row["following_events"]]),
-            "dormant_observations": [{"time_ms": row["time_ms"],
-                                      "packet_id": row["packet_id"]} for row in dormant],
-            "replicated_owner": owner,
-            "replicated_instigator": instigator,
-            "linked_player_net_guid": player_link,
-            "linked_player_subject": players.get(player_link),
-            "player_reference_provenance": (
-                None if not player_link else
-                "manifest_character_net_guid_reference"
-                if bodies.provenance[player_link] == FINAL_PROVENANCE else
-                "spawned_character_history_reference"),
-            "unresolved_reasons": sorted(set(unresolved)),
-        }
-        records.append(record)
-
     actors.sort(key=itemgetter("time_ms", "packet_id", "channel_index"))
     for row in actors:
         event_counts[row["event"]] += 1
-        guid, channel = row["actor_net_guid"], row["channel_index"]
-        key = guid, channel
         if row["event"] == "open":
-            classification = classify_candidate(row.get("class_path"))
-            previous_close = last_close_by_channel.get(channel)
-            same_packet = bool(previous_close and previous_close[0] == _position(row))
-            if previous_close and previous_close[0] == _position(row):
-                closed_record = records[previous_close[2]]
-                closed_record["linked_player_net_guid"] = None
-                closed_record["linked_player_subject"] = None
-                closed_record["player_reference_provenance"] = None
-                closed_record["unresolved_reasons"] = sorted(set(
-                    closed_record["unresolved_reasons"] + [
-                        "same_packet_channel_reopen_ambiguous",
-                        "no_unambiguous_manifest_player_reference",
-                    ]
-                ))
-            prior_keys = []
-            for prior_key in (open_by_channel.get(channel), open_by_actor.get(guid)):
-                if prior_key is not None and prior_key in open_instances and prior_key not in prior_keys:
-                    prior_keys.append(prior_key)
-            wake = None
-            wake_same_packet = False
-            for prior_key in prior_keys:
-                previous = open_instances.pop(prior_key)
-                previous_channel = previous["channel_index"]
-                previous_guid = previous["actor_net_guid"]
-                same_actor = previous_guid == guid
-                same_channel = previous_channel == channel
-                prior_same_packet = same_packet or _position(previous) == _position(row)
-                if same_actor and same_channel and previous.get("pending_dormant"):
-                    wake = previous
-                    wake_same_packet = prior_same_packet
-                    if open_by_channel.get(previous_channel) == prior_key:
-                        open_by_channel.pop(previous_channel)
-                    if open_by_actor.get(previous_guid) == prior_key:
-                        open_by_actor.pop(previous_guid)
-                    continue
-                superseded = not (
-                    same_actor and not same_channel and previous.get("pending_dormant")
-                )
-                if open_by_channel.get(previous_channel) == prior_key:
-                    open_by_channel.pop(previous_channel)
-                if open_by_actor.get(previous_guid) == prior_key:
-                    open_by_actor.pop(previous_guid)
-                if superseded:
-                    # Reuse can be ambiguous at either end of this instance.
-                    previous["same_packet_reopen"] |= prior_same_packet
-                finish(previous, None, superseded, _position(row))
-                if prior_same_packet:
-                    same_packet = True
-            if wake is not None:
-                wake["same_packet_reopen"] |= wake_same_packet
-                wake["pending_dormant"] = False
-                wake["following_events"].append(row)
-                open_instances[key] = wake
-                open_by_channel[channel] = key
-                open_by_actor[guid] = key
-            elif classification:
-                open_instances[key] = {**row, "classification": classification,
-                                       "following_events": [],
-                                       "same_packet_reopen": same_packet,
-                                       "pending_dormant": False}
-                open_by_channel[channel] = key
-                open_by_actor[guid] = key
-        elif key in open_instances:
-            open_instances[key]["following_events"].append(row)
-            if row["event"] == "dormant":
-                open_instances[key]["pending_dormant"] = True
-            elif row["event"] == "close":
-                finish(open_instances.pop(key), row)
-                if open_by_channel.get(channel) == key:
-                    open_by_channel.pop(channel)
-                if open_by_actor.get(guid) == key:
-                    open_by_actor.pop(guid)
-                last_close_by_channel[channel] = (_position(row), guid, len(records) - 1)
-    for open_row in open_instances.values():
-        finish(open_row, None)
-
-    records.sort(key=lambda r: (r["opened_time_ms"], r["opened_packet_id"],
-                                r["channel_index"], r["actor_net_guid"]))
-    linked = sum(row["linked_player_net_guid"] is not None for row in records)
-    closed = sum(row["lifecycle_status"] == "closed" for row in records)
-    reason_counts = Counter(reason for row in records
-                            for reason in row["unresolved_reasons"])
+            lifetimes.opened(row)
+        else:
+            lifetimes.followed(row)
+    lifetimes.finish_open()
+    records = sorted(lifetimes.records, key=lambda r: (r["opened_time_ms"], r["opened_packet_id"],
+                                                       r["channel_index"], r["actor_net_guid"]))
     return {
         "schema_version": 1,
         "semantics": "candidate actor lifecycles; not an ability cast ledger",
         "source": str(export_dir.resolve()),
         "records": records,
-        "totals": {
-            "candidate_instances": len(records), "linked_player_reference": linked,
-            "linked_via_non_final_spawned_character": sum(
-                row["player_reference_provenance"] == "spawned_character_history_reference"
-                for row in records),
-            "unresolved_player_reference": len(records) - linked,
-            "conflicting_manifest_character_guids": len(conflicting_player_guids),
-            "player_identity": bodies.counts,
-            "unresolved_reasons": {reason: reason_counts[reason]
-                                   for reason in UNRESOLVED_REASONS},
-            "closed": closed, "right_censored": len(records) - closed,
-            "went_dormant": sum(bool(row["dormant_observations"]) for row in records),
-            "actor_events_seen": dict(sorted(event_counts.items())),
-        },
+        "totals": _totals(records, lifetimes.wakes, event_counts, bodies),
     }
 
 
@@ -310,6 +346,7 @@ def summary(document, out):
         json.dumps(totals["actor_events_seen"], sort_keys=True))
     yield "  went dormant: {}; conflicting manifest character guids: {}".format(
         totals["went_dormant"], totals["conflicting_manifest_character_guids"])
+    yield "  lifetimes continued by a wake: {}".format(totals["woke_from_dormancy"])
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -19,10 +19,11 @@ validate_type_evidence's reader:
 
 A class the overlay types (`table.rs`, `scoped_types.rs`) must measure clean
 at its declared level, with no row only the other rotator width consumes and
-a typed value (`value_str`) on every row. A typed class with no row in the
-input is counted, not failed -- one replay holds few of them -- unless
-`--require-all` is given. Exit 1 otherwise, 2 when there is no export or no
-`ReplicatedMovement` row.
+a typed value (`value_str`) on every row. `--require-all` also fails on
+missing classes and on typed classes with no usable spawn join. The three
+Paprika classes use world-space evidence from check_paprika_movement.py
+when they have no join. Exit 1 on a failed check and 2 when there is no
+export or no `ReplicatedMovement` row.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import math
 import re
 import statistics
 import sys
+from array import array
 from collections import Counter
 from pathlib import Path
 
@@ -38,6 +40,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
+from check_paprika_movement import CLASSES as PAPRIKA_CLASSES
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
 from validate_type_evidence import decode_exact
@@ -79,9 +82,15 @@ class ClassStats:
         self.stationary = 0
         self.rotator = Counter()
         self.checksums, self.builds, self.join_builds = Counter(), set(), set()
-        self.joins = []  # (packed, spawn) on scaled rows
+        # The level is only known after the last join. Retain the scalar
+        # ratios and reduce worst-axis error for each candidate online.
+        self.joins = array("d")
+        self.worst = dict.fromkeys(LEVELS, 0.0)
         self.unscaled = 0
-        self.steps = []  # (|packed step| / dt, |velocity|)
+        # Keep the operands separate so (step / dt) / scale / speed keeps
+        # the original floating-point rounding order.
+        self.steps = array("d")
+        self.speeds = array("d")
 
 
 def decode(raw: bytes | None, bits: int):
@@ -117,7 +126,9 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
             export / "fields.parquet", [*FIELD_COLUMNS, "field_name"],
             lambda batch: text_mask(batch, "field_name", pc.equal, FIELD), as_tuple=True):
         rows += 1
-        s = stats.setdefault(group, ClassStats())
+        s = stats.get(group)
+        if s is None:
+            stats[group] = s = ClassStats()
         s.rows += 1
         s.typed += text is not None
         s.checksums[checksum] += 1
@@ -140,38 +151,41 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
             if packed is None:
                 s.unscaled += 1
             else:
-                s.joins.append((packed, spawn))
+                s.joins.append(math.hypot(*packed) / math.hypot(*spawn))
+                for level in LEVELS:
+                    error = max(abs(p / level - q) for p, q in zip(packed, spawn))
+                    s.worst[level] = max(s.worst[level], error)
                 s.join_builds.add(build)
         previous = last.get((c, g))
         if previous and packed is not None and previous[1] is not None:
             dt, speed = (t - previous[0]) / 1000, math.hypot(*previous[2])
             if 0 < dt <= MAX_DT and speed >= MIN_SPEED:
                 step = math.dist(packed, previous[1])
-                s.steps.append((step / dt, speed))
+                s.steps.append(step / dt)
+                s.speeds.append(speed)
         last[(c, g)] = (t, packed, velocity)
     unjoined.update(cls for cls, _spawn in spawns.values())
     return rows
 
 
-def percentile(values: list[float], q: float) -> float:
-    ordered = sorted(values)
+def percentile(ordered: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
 
 
 def measure(s: ClassStats) -> dict:
     """The level, its ratio percentiles and worst join, speed and rotator width."""
     out = {"level": None, "clean": False, "ratio": None, "worst": None, "speed": None}
-    ratios = [math.hypot(*p) / math.hypot(*sp) for p, sp in s.joins]
+    ratios = sorted(s.joins)
     if ratios:
         median = statistics.median(ratios)
         scale = min(LEVELS, key=lambda k: abs(math.log(max(median, 1e-9) / k)))
-        worst = max(max(abs(p / scale - q) for p, q in zip(packed, spawn))
-                    for packed, spawn in s.joins)
+        worst = s.worst[scale]
         out.update(level=LEVELS[scale], worst=worst,
                    clean=worst <= 0.5 / scale + SPAWN_SLACK,
                    ratio=tuple(percentile(ratios, q) for q in (0.01, 0.5, 0.99)))
         if s.steps:
-            out["speed"] = statistics.median(v / scale / speed for v, speed in s.steps)
+            out["speed"] = statistics.median(v / scale / speed
+                                             for v, speed in zip(s.steps, s.speeds, strict=True))
     rotator = s.rotator
     only = [name for name in WIDTHS.values() if rotator[name]]
     out["width"] = (only[0] if len(only) == 1 and not rotator["neither"]
@@ -213,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--require-all", action="store_true",
-                        help="fail when a class the overlay types has no row in the input")
+                        help="require every typed class and a usable spawn join except for Paprika")
     args = parser.parse_args(argv)
     try:
         exports = discover_exports(args.roots)
@@ -245,12 +259,18 @@ def main(argv: list[str] | None = None) -> int:
               f"({len(s.join_builds)}) | {unjoined[group]} | {s.unscaled} | {ratio} | "
               f"{fmt(m['worst'], '.4f')} | {fmt(m['speed'], '.2f')} ({len(s.steps)}) | {rot} | "
               f"{sums} | {text} | {group}")
-    missing = sorted(g for g, d in declared.items() if isinstance(d, tuple) and g not in stats)
-    print(f"typed classes with no row: {len(missing)}; failed: {failed}")
-    if args.require_all and missing:
-        print(f"FAILED: --require-all, {len(missing)} typed classes with no row: "
-              + ", ".join(g.rsplit(".", 1)[-1] for g in missing), file=sys.stderr)
-        return 1
+    typed = {group for group, d in declared.items() if isinstance(d, tuple)}
+    missing = typed - stats.keys()
+    no_join = {group for group in typed & stats.keys() if not stats[group].joins}
+    independent = no_join.intersection(PAPRIKA_CLASSES)
+    print(f"typed classes with no row: {len(missing)}; typed classes with no join: {len(no_join)} "
+          f"({len(independent)} require check_paprika_movement.py); failed: {failed}")
+    if args.require_all:
+        for reason, groups in (("no row", missing), ("no join", no_join - independent)):
+            if groups:
+                console(f"FAILED: --require-all, {len(groups)} typed classes with {reason}: "
+                        + ", ".join(g.rsplit(".", 1)[-1] for g in sorted(groups)), file=sys.stderr)
+                failed += len(groups)
     return 1 if failed else 0
 
 

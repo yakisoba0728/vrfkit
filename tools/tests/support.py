@@ -1,7 +1,9 @@
 """Shared test scaffolding. Imports nothing from tools/; importing it puts tools/ on sys.path."""
 
+import ast
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -9,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from functools import cache
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +28,27 @@ CONSOLE_CASES = (
 # CPython 3.14 can parse 10,000 levels on a typical stack. Exercise the
 # JSON decoder recursion error without changing the process recursion limit.
 DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+
+@cache
+def expected_source_hashes(script):
+    """Compute receipt inputs independently from the import syntax tree."""
+    pending, found = [Path(script).name], {}
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        raw = (TOOLS / name).read_bytes()
+        found[name] = hashlib.sha256(raw).hexdigest()
+        for node in ast.walk(ast.parse(raw)):
+            if isinstance(node, ast.ImportFrom):
+                names = [node.module]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            pending.extend(f"{n}.py" for n in names if (TOOLS / f"{n}.py").is_file())
+    return found
 
 
 def malformed_manifests(valid):
@@ -58,33 +82,28 @@ def denied_stat(target):
         yield
 
 
+def _refusing(target, lookup):
+    """`lookup`, raising PermissionError when asked about `target`."""
+    def check(path=".", *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == target:
+            raise PermissionError(errno.EACCES, "Permission denied", str(target))
+        return lookup(path, *args, **kwargs)
+    return check
+
+
 @contextlib.contextmanager
 def denied_lstat(target):
     """Refuse the entry check used by lexists, including a dangling link."""
-    def deny(lookup):
-        def check(path, *args, **kwargs):
-            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
-                raise PermissionError(errno.EACCES, "Permission denied", str(target))
-            return lookup(path, *args, **kwargs)
-        return check
-
-    with (mock.patch.object(os, "lstat", deny(os.lstat)),
-          mock.patch.object(Path, "lstat", deny(Path.lstat))):
+    with (mock.patch.object(os, "lstat", _refusing(target, os.lstat)),
+          mock.patch.object(Path, "lstat", _refusing(target, Path.lstat))):
         yield
 
 
 @contextlib.contextmanager
 def denied_listing(target):
     """Allow direct access to known children but refuse to list this directory."""
-    def deny(listing):
-        def check(path="."):
-            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
-                raise PermissionError(errno.EACCES, "Permission denied", str(target))
-            return listing(path)
-        return check
-
-    with (mock.patch.object(os, "scandir", deny(os.scandir)),
-          mock.patch.object(os, "listdir", deny(os.listdir))):
+    with (mock.patch.object(os, "scandir", _refusing(target, os.scandir)),
+          mock.patch.object(os, "listdir", _refusing(target, os.listdir))):
         yield
 
 

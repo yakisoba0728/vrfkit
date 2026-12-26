@@ -279,7 +279,7 @@ class LearnTests(TempDirTestCase):
             ("/g", "Other"): "FieldType::Int32",
         }, {7})
         self.assertEqual((resolved, conflicts), ({8: "FieldType::Int32"}, {}))
-        self.assertIn(2035145197, gen.load_scoped_checksums())
+        self.assertIn(988169428, gen.load_scoped_checksums())
 
 
 class CliGuardTests(TempDirTestCase):
@@ -312,17 +312,72 @@ class CliGuardTests(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("SKIP:", result.stdout + result.stderr)
-        # returncode==0 and "OK:" are also what an EMPTY overlap prints --
-        # `verdict.ok` is vacuously True when nothing was compared. Confirm
-        # the fixture actually shares checksums with the committed table, or
-        # this gate is a guard over nothing.
+        # Verify the tiny offline smoke fixture independently. CI also checks
+        # the union of the pinned public exports with a larger minimum.
         table = gen.load_overlay_table()
         resolved, conflicts = gen.learn([export / "manifest.json"], table)
         overlap = gen.load_committed().keys() & resolved.keys()
-        self.assertGreater(
-            len(overlap), 0,
-            "fixture and committed table share no checksums -- the CI gate "
-            "is comparing nothing")
+        self.assertEqual(overlap, {24357661, 1992268157, 2035145197, 111823753, 1473289183})
+        self.assertFalse(overlap & gen.load_scoped_checksums())
+        self.assertFalse(conflicts)
+
+
+    def test_a_check_requires_real_overlap_and_honors_its_floor(self):
+        export = TOOLS / "fixtures" / "checksum_export"
+        out = self.tmp() / "table.rs"
+        with mock.patch.object(gen, "OUT_RS", out):
+            for table, options, status in [
+                ({123: "FieldType::Float"}, [], 1),
+                ({24357661: "FieldType::ObjectNetGuid"}, ["--min-overlap", "2"], 1),
+                ({24357661: "FieldType::ObjectNetGuid"}, ["--min-overlap", "1"], 0),
+                ({24357661: "FieldType::ObjectNetGuid"}, ["--min-overlap", "0"], 2),
+            ]:
+                with self.subTest(options=options):
+                    original = gen.render(table)
+                    out.write_text(original, encoding="utf-8")
+                    code, stdout, stderr = run_cli(gen.main, "--export", export, "--check",
+                                                   *options, prog="extract_checksum_types")
+                    self.assertEqual(code, status, stdout + stderr)
+                    self.assertIn("overlap", stdout + stderr)
+                    self.assertEqual(out.read_text(encoding="utf-8"), original)
+
+    def test_a_dropped_checksum_cannot_return_on_a_narrower_basis(self):
+        root = self.tmp()
+        out = root / "checksum_table.rs"
+        manifest = root / "manifest.json"
+        def teach(names):
+            fields = [{"name": name, "compatible_checksum": 7} for name in names]
+            fields.append({"name": "safe", "compatible_checksum": 8})
+            manifest.write_text(json.dumps({"net_field_export_groups": [
+                {"path": "/g", "fields": fields}]}), encoding="utf-8")
+
+        table = {("/g", "first"): "FieldType::Int32", ("/g", "other"): "FieldType::Float",
+                 ("/g", "safe"): "FieldType::Bool"}
+        with mock.patch.object(gen, "OUT_RS", out), \
+             mock.patch.object(gen, "load_overlay_table", return_value=table), \
+             mock.patch.object(gen, "load_scoped_checksums", return_value=set()):
+            out.write_text(gen.render({7: "FieldType::Int32"}), encoding="utf-8")
+            for names in (["first", "other"], ["first"], ["other"]):
+                teach(names)
+                code, stdout, stderr = run_cli(gen.main, "--export", root, prog="extract_checksum_types")
+                self.assertEqual(code, 0, stdout + stderr)
+                self.assertEqual(gen.load_committed(), {8: "FieldType::Bool"})
+                self.assertIn("7", out.read_text(encoding="utf-8"))
+                if len(names) == 1:
+                    self.assertIn(names[0], stdout)
+            before = out.read_bytes()
+            code, _, _ = run_cli(gen.main, "--export", root, "--retype", "7", prog="extract_checksum_types")
+            self.assertEqual(code, 1)
+            self.assertEqual(out.read_bytes(), before)
+
+    def test_a_check_that_learned_nothing_fails(self):
+        export = self.tmp()
+        (export / "manifest.json").write_text('{"net_field_export_groups": []}', encoding="utf-8")
+        code, stdout, stderr = run_cli(gen.main, "--export", str(export), "--check",
+                                       prog="extract_checksum_types")
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("teach no checksum", stderr)
+        self.assertNotIn("OK:", stdout)
 
 
 class MalformedEvidenceTests(TempDirTestCase):
@@ -468,6 +523,18 @@ class TableAccessTests(TempDirTestCase):
             self.assertIn("unreadable table", self.assert_refused("--check"))
         gen.OUT_RS.write_bytes(b"\xff")
         self.assert_refused("--check")
+
+    def test_a_missing_or_malformed_exclusion_list_cannot_be_forgotten_on_write(self):
+        text = gen.OUT_RS.read_text(encoding="utf-8")
+        marker = "// Ambiguous checksums: []"
+        self.assertIn(marker, text)
+        for value in ("", marker + "\n" + marker, "// Ambiguous checksums: [3, 3]",
+                      "// Ambiguous checksums: [true]", "// Ambiguous checksums: [-1]",
+                      "// Ambiguous checksums: [4294967296]"):
+            with self.subTest(value=value):
+                gen.OUT_RS.write_text(text.replace(marker, value), encoding="utf-8")
+                self.assert_refused()
+                self.assert_refused("--check")
 
     def test_missing_out_rs_bootstraps_in_write_mode(self):
         gen.OUT_RS.unlink()

@@ -182,29 +182,6 @@ pub enum CheckpointPathMode {
     LiteralPathTable,
 }
 
-/// A checkpoint GUID path, owned when read or indexed in decimal, shared when
-/// it comes from the literal path table.
-enum PathSource<'a> {
-    Owned(String),
-    Shared(&'a Arc<str>),
-}
-
-impl PathSource<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(path) => path.len(),
-            Self::Shared(path) => path.len(),
-        }
-    }
-
-    fn into_arc(self) -> Arc<str> {
-        match self {
-            Self::Owned(path) => Arc::from(path),
-            Self::Shared(path) => Arc::clone(path),
-        }
-    }
-}
-
 /// Read a checkpoint archive's guid cache and export-group map into `cache`,
 /// and report where its DemoFrame begins.
 ///
@@ -229,10 +206,14 @@ impl PathSource<'_> {
 /// cursor is still aligned. `PathIsString` accepts only 0 and 1; the FName
 /// kind and exported-slot flag accept any nonzero byte. Each export group
 /// must have its own index and path keys, including replay aliases.
+/// The cache's [`SchemaLimits`](crate::SchemaLimits) also apply, as
+/// [`SchemaError::ResourceLimit`]: its default 4,096 groups bind long before
+/// the 100,000 wire check.
 /// GUID paths also have a cumulative 256 MiB resolved UTF-8 byte budget per
 /// checkpoint, including repeated GUIDs and literal/legacy paths. Exceeding it
-/// returns [`SchemaError::ResourceLimit`] before cloning an indexed path,
-/// invoking that entry's observer or storing it. Prior callbacks are provisional.
+/// returns [`SchemaError::ResourceLimit`] before that entry's observer runs or
+/// its path is stored; indexed text is never copied. Prior callbacks are
+/// provisional.
 pub fn read_checkpoint_tables(data: &[u8], cache: &mut NetGuidCache) -> Result<CheckpointTables> {
     let mut sink = NoopCheckpointTableSink;
     match read_checkpoint_tables_with_sink(data, cache, &mut sink) {
@@ -277,102 +258,14 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
     max_path_bytes: usize,
 ) -> core::result::Result<CheckpointTables, CheckpointReadError<S::Error>> {
     let mut reader = BitReader::new(data);
-
-    let frame_offset_word = reader.read_u32()?;
-    for offset in [4usize, 8, 12] {
-        let value = reader.read_u32()?;
-        if value != 0 {
-            return Err(SchemaError::CheckpointReservedWordSet { offset, value }.into());
-        }
-    }
-    let guid_count = reader.read_u32()?;
-    if guid_count > MAX_GUID_ENTRIES {
-        return Err(SchemaError::CheckpointCountOverflow {
-            field: "guid entries",
-            count: guid_count,
-            max: MAX_GUID_ENTRIES,
-        }
-        .into());
-    }
-
-    // Each entry has at least two packed GUIDs, the kind, an index
-    // or a string length, and flags. Cap the hint even for a large body.
-    let hint = (guid_count as usize)
-        .min(GUID_RESERVE)
-        .min((reader.bits_remaining() / (5 * 8)) as usize);
-    cache.reserve_checkpoint_guids(hint);
-
-    let mut indexed_paths = 0u32;
-    let mut literal_paths: Vec<Arc<str>> = Vec::new();
-    let mut resolved_path_bytes = 0usize;
-    for entry in 0..guid_count {
-        let net_guid = reader.read_int_packed()?;
-        let outer_guid = reader.read_int_packed()?;
-        let path_kind = reader.read_u8()?;
-        let (path, name_index) = match path_kind {
-            1 => {
-                let path = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
-                (PathSource::Owned(path), None)
-            }
-            0 => {
-                indexed_paths += 1;
-                let index = reader.read_int_packed()?;
-                let path = match mode {
-                    CheckpointPathMode::LegacyDecimal => PathSource::Owned(index.to_string()),
-                    CheckpointPathMode::LiteralPathTable => {
-                        let Some(path) = literal_paths.get(index as usize) else {
-                            return Err(SchemaError::CheckpointPathIndexOutOfBounds {
-                                entry,
-                                index,
-                                literals: literal_paths.len() as u32,
-                            }
-                            .into());
-                        };
-                        PathSource::Shared(path)
-                    }
-                };
-                (path, Some(index))
-            }
-            byte => return Err(SchemaError::CheckpointBadPathKind { entry, byte }.into()),
-        };
-        // Preserve the flags byte without assigning unverified bit meanings.
-        let flags = reader.read_u8()?;
-
-        // A short index can expand to a long literal. Check before cloning;
-        // sharing only the cache would still amplify detached summary rows.
-        let requested = resolved_path_bytes.saturating_add(path.len());
-        if requested > max_path_bytes {
-            return Err(SchemaError::ResourceLimit {
-                resource: "checkpoint resolved GUID path bytes",
-                requested,
-                limit: max_path_bytes,
-            }
-            .into());
-        }
-        resolved_path_bytes = requested;
-        let path = path.into_arc();
-        let path_is_string = name_index.is_none();
-        if path_is_string && mode == CheckpointPathMode::LiteralPathTable {
-            literal_paths.push(Arc::clone(&path));
-        }
-
-        sink.on_guid_entry(
-            entry,
-            net_guid,
-            outer_guid,
-            path_is_string,
-            path_is_string.then_some(path.as_ref()),
-            name_index,
-            flags,
-        )
-        .map_err(CheckpointReadError::Sink)?;
-
-        cache.set_net_guid_path_arc(net_guid, path, Some(NetworkGuid(outer_guid)));
-    }
-
-    // Indices only refer to literals in the GUID section. Release the
-    // table before allocating the export groups and their fields.
-    drop(literal_paths);
+    let (frame_offset_word, guid_count) = read_prologue(&mut reader)?;
+    let paths = GuidPaths {
+        literals: Vec::new(),
+        resolved_bytes: 0,
+        max_bytes: max_path_bytes,
+        mode,
+    };
+    let indexed_paths = read_guid_section(&mut reader, cache, sink, guid_count, paths)?;
 
     let group_count = reader.read_u32()?;
     if group_count > MAX_GROUPS {
@@ -391,94 +284,14 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
     cache.reserve_checkpoint_groups(hint);
     let mut exported_fields = 0u32;
     for group_ordinal in 0..group_count {
-        let path = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
-        let path_name_index = reader.read_int_packed()?;
-        // IntPacked, not u32. See the module docs.
-        let declared = reader.read_int_packed()?;
-        if declared > MAX_FIELDS_PER_GROUP {
-            return Err(SchemaError::CheckpointCountOverflow {
-                field: "fields in a group",
-                count: declared,
-                max: MAX_FIELDS_PER_GROUP,
-            }
-            .into());
-        }
-
-        // A snapshot may not overwrite an earlier group. Probe every key
-        // registration would install, since aliases need not be symmetric.
-        if cache.get_group_by_index(path_name_index).is_some()
-            || find_replay_path_key(&path, |key| cache.group_index_by_path(key)).is_some()
-        {
-            return Err(SchemaError::CheckpointGroupCollision {
-                path,
-                path_name_index,
-            }
-            .into());
-        }
-
-        sink.on_export_group(group_ordinal, path_name_index, &path, declared)
-            .map_err(CheckpointReadError::Sink)?;
-
-        let group = cache.declare_export_group(path, path_name_index, declared)?;
-
-        for slot in 0..declared {
-            let exported_flag = reader.read_u8()?;
-            if exported_flag == 0 {
-                continue;
-            }
-            let handle = reader.read_int_packed()?;
-            if handle != slot {
-                return Err(SchemaError::CheckpointHandleNotSlot {
-                    group: cache.groups()[group].path.clone(),
-                    slot,
-                    handle,
-                }
-                .into());
-            }
-            let compatible_checksum = reader.read_u32()?;
-            let name = read_fname(&mut reader)?;
-            sink.on_export_field(
-                group_ordinal,
-                path_name_index,
-                slot,
-                handle,
-                compatible_checksum,
-                &name.rendered,
-                exported_flag,
-                name.kind,
-                name.base(),
-                name.index,
-                name.number,
-            )
-            .map_err(CheckpointReadError::Sink)?;
-            cache.set_field_on_group_at(
-                Some(group),
-                NetFieldExport {
-                    handle,
-                    compatible_checksum,
-                    name: name.rendered,
-                },
-            );
-            exported_fields += 1;
-        }
-    }
-
-    // The one end-to-end check.
-    let map_end = (reader.position() / 8) as usize;
-    // `usize::MAX` on overflow (32-bit targets) is never a reachable map end,
-    // so an out-of-range word reports the mismatch instead of wrapping.
-    let expected = (frame_offset_word as usize)
-        .checked_add(8)
-        .unwrap_or(usize::MAX);
-    if map_end != expected {
-        return Err(SchemaError::CheckpointFrameOffsetMismatch { map_end, expected }.into());
+        exported_fields += read_export_group(&mut reader, cache, sink, group_ordinal)?;
     }
 
     Ok(CheckpointTables {
         guid_count,
         group_count,
         exported_fields,
-        frame_offset: map_end,
+        frame_offset: check_frame_offset(&reader, frame_offset_word)?,
         indexed_paths,
         literal_paths: guid_count - indexed_paths,
         resolved_path_indices: match mode {
@@ -486,6 +299,225 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
             CheckpointPathMode::LiteralPathTable => indexed_paths,
         },
     })
+}
+
+/// The frame offset word, three zero reserved words and the GUID entry count,
+/// returned as `(frame offset word, count)`.
+fn read_prologue(reader: &mut BitReader<'_>) -> Result<(u32, u32)> {
+    let frame_offset_word = reader.read_u32()?;
+    for offset in [4usize, 8, 12] {
+        let value = reader.read_u32()?;
+        if value != 0 {
+            return Err(SchemaError::CheckpointReservedWordSet { offset, value });
+        }
+    }
+    let guid_count = reader.read_u32()?;
+    if guid_count > MAX_GUID_ENTRIES {
+        return Err(SchemaError::CheckpointCountOverflow {
+            field: "guid entries",
+            count: guid_count,
+            max: MAX_GUID_ENTRIES,
+        });
+    }
+    Ok((frame_offset_word, guid_count))
+}
+
+/// The GUID section's literal path table and cumulative path byte budget.
+struct GuidPaths {
+    /// Literal paths in wire order; stays empty in legacy mode.
+    literals: Vec<Arc<str>>,
+    resolved_bytes: usize,
+    max_bytes: usize,
+    mode: CheckpointPathMode,
+}
+
+impl GuidPaths {
+    /// One entry's path discriminator, path and flags byte, returned as `(path,
+    /// name index, flags)`; a literal has no index. The budget is charged after
+    /// the flags byte and before the path is handed out.
+    fn read(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        entry: u32,
+    ) -> Result<(Arc<str>, Option<u32>, u8)> {
+        let (path, name_index): (Arc<str>, _) = match reader.read_u8()? {
+            1 => (reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?.into(), None),
+            0 => {
+                let index = reader.read_int_packed()?;
+                let path = match self.mode {
+                    CheckpointPathMode::LegacyDecimal => index.to_string().into(),
+                    CheckpointPathMode::LiteralPathTable => {
+                        let Some(path) = self.literals.get(index as usize) else {
+                            return Err(SchemaError::CheckpointPathIndexOutOfBounds {
+                                entry,
+                                index,
+                                literals: self.literals.len() as u32,
+                            });
+                        };
+                        Arc::clone(path)
+                    }
+                };
+                (path, Some(index))
+            }
+            byte => return Err(SchemaError::CheckpointBadPathKind { entry, byte }),
+        };
+        // Preserve the flags byte without assigning unverified bit meanings.
+        let flags = reader.read_u8()?;
+
+        // A short index can expand to a long literal, and sharing only the
+        // cache copy would still amplify detached summary rows.
+        let requested = self.resolved_bytes.saturating_add(path.len());
+        if requested > self.max_bytes {
+            return Err(SchemaError::ResourceLimit {
+                resource: "checkpoint resolved GUID path bytes",
+                requested,
+                limit: self.max_bytes,
+            });
+        }
+        self.resolved_bytes = requested;
+        if name_index.is_none() && self.mode == CheckpointPathMode::LiteralPathTable {
+            self.literals.push(Arc::clone(&path));
+        }
+        Ok((path, name_index, flags))
+    }
+}
+
+/// Read the GUID entries, each to the observer and then the cache, and return
+/// how many paths arrived as an index. `paths` is dropped here, so the literal
+/// table is freed before the export groups are allocated.
+fn read_guid_section<S: CheckpointTableSink>(
+    reader: &mut BitReader<'_>,
+    cache: &mut NetGuidCache,
+    sink: &mut S,
+    guid_count: u32,
+    mut paths: GuidPaths,
+) -> core::result::Result<u32, CheckpointReadError<S::Error>> {
+    // Each entry has at least two packed GUIDs, the kind, an index
+    // or a string length, and flags. Cap the hint even for a large body.
+    let hint = (guid_count as usize)
+        .min(GUID_RESERVE)
+        .min((reader.bits_remaining() / (5 * 8)) as usize);
+    cache.reserve_checkpoint_guids(hint);
+
+    let mut indexed_paths = 0u32;
+    for entry in 0..guid_count {
+        let net_guid = reader.read_int_packed()?;
+        let outer_guid = reader.read_int_packed()?;
+        let (path, name_index, flags) = paths.read(reader, entry)?;
+        indexed_paths += u32::from(name_index.is_some());
+        let path_is_string = name_index.is_none();
+
+        sink.on_guid_entry(
+            entry,
+            net_guid,
+            outer_guid,
+            path_is_string,
+            path_is_string.then_some(path.as_ref()),
+            name_index,
+            flags,
+        )
+        .map_err(CheckpointReadError::Sink)?;
+
+        cache.register_guid(net_guid, path, Some(NetworkGuid(outer_guid)))?;
+    }
+    Ok(indexed_paths)
+}
+
+/// Read one export group and its field slots into `cache`, and return how many
+/// were exported. A collision is refused before the observer and admission.
+fn read_export_group<S: CheckpointTableSink>(
+    reader: &mut BitReader<'_>,
+    cache: &mut NetGuidCache,
+    sink: &mut S,
+    group_ordinal: u32,
+) -> core::result::Result<u32, CheckpointReadError<S::Error>> {
+    let path = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
+    let path_name_index = reader.read_int_packed()?;
+    // IntPacked, not u32. See the module docs.
+    let declared = reader.read_int_packed()?;
+    if declared > MAX_FIELDS_PER_GROUP {
+        return Err(SchemaError::CheckpointCountOverflow {
+            field: "fields in a group",
+            count: declared,
+            max: MAX_FIELDS_PER_GROUP,
+        }
+        .into());
+    }
+
+    // A snapshot may not overwrite an earlier group. Probe every key
+    // registration would install, since aliases need not be symmetric.
+    if cache.get_group_by_index(path_name_index).is_some()
+        || find_replay_path_key(&path, |key| cache.group_index_by_path(key)).is_some()
+    {
+        return Err(SchemaError::CheckpointGroupCollision {
+            path,
+            path_name_index,
+        }
+        .into());
+    }
+
+    sink.on_export_group(group_ordinal, path_name_index, &path, declared)
+        .map_err(CheckpointReadError::Sink)?;
+
+    let group = cache.declare_export_group(path, path_name_index, declared)?;
+
+    let mut exported_fields = 0u32;
+    for slot in 0..declared {
+        let exported_flag = reader.read_u8()?;
+        if exported_flag == 0 {
+            continue;
+        }
+        let handle = reader.read_int_packed()?;
+        if handle != slot {
+            return Err(SchemaError::CheckpointHandleNotSlot {
+                group: cache.groups()[group].path.clone(),
+                slot,
+                handle,
+            }
+            .into());
+        }
+        let compatible_checksum = reader.read_u32()?;
+        let name = read_fname(reader)?;
+        sink.on_export_field(
+            group_ordinal,
+            path_name_index,
+            slot,
+            handle,
+            compatible_checksum,
+            &name.rendered,
+            exported_flag,
+            name.kind,
+            name.base(),
+            name.index,
+            name.number,
+        )
+        .map_err(CheckpointReadError::Sink)?;
+        cache.set_field_on_group_at(
+            Some(group),
+            NetFieldExport {
+                handle,
+                compatible_checksum,
+                name: name.rendered,
+            },
+        )?;
+        exported_fields += 1;
+    }
+    Ok(exported_fields)
+}
+
+/// The one end-to-end check: the tables end where the prologue says the
+/// DemoFrame begins.
+fn check_frame_offset(reader: &BitReader<'_>, frame_offset_word: u32) -> Result<usize> {
+    let map_end = (reader.position() / 8) as usize;
+    // `usize::MAX` on overflow (32-bit targets) is never a reachable map end,
+    // so an out-of-range word reports the mismatch instead of wrapping.
+    let expected = (frame_offset_word as usize)
+        .checked_add(8)
+        .unwrap_or(usize::MAX);
+    if map_end != expected {
+        return Err(SchemaError::CheckpointFrameOffsetMismatch { map_end, expected });
+    }
+    Ok(map_end)
 }
 
 #[cfg(test)]
@@ -781,7 +813,16 @@ mod tests {
         );
     }
 
-    const RESOLVED: CheckpointPathMode = CheckpointPathMode::LiteralPathTable;
+    /// The default read under a `limit`-byte GUID path budget.
+    fn read_limited<S: CheckpointTableSink>(
+        archive: &[u8],
+        cache: &mut NetGuidCache,
+        sink: &mut S,
+        limit: usize,
+    ) -> core::result::Result<CheckpointTables, CheckpointReadError<S::Error>> {
+        let mode = CheckpointPathMode::LiteralPathTable;
+        read_checkpoint_tables_with_path_limit(archive, cache, sink, mode, limit)
+    }
 
     #[test]
     fn path_budget_rejects_before_observer_and_cache_mutation() {
@@ -789,10 +830,7 @@ mod tests {
             let archive = build(&[(7, 0, Some("AB"), 0), (8, 7, None, 0), last], &[], &[]);
             let mut cache = NetGuidCache::new();
             let mut sink = RecordingSink::default();
-            let error = read_checkpoint_tables_with_path_limit(
-                &archive, &mut cache, &mut sink, RESOLVED, 4,
-            )
-            .unwrap_err();
+            let error = read_limited(&archive, &mut cache, &mut sink, 4).unwrap_err();
             assert!(matches!(
                 error,
                 CheckpointReadError::Schema(SchemaError::ResourceLimit {
@@ -821,14 +859,8 @@ mod tests {
         let archive = build(&[(7, 0, Some("ABC"), 0), (8, 0, None, 0)], &[], &[0xa5]);
         for _ in 0..2 {
             let mut cache = NetGuidCache::new();
-            let tables = read_checkpoint_tables_with_path_limit(
-                &archive,
-                &mut cache,
-                &mut NoopCheckpointTableSink,
-                RESOLVED,
-                6,
-            )
-            .unwrap();
+            let tables =
+                read_limited(&archive, &mut cache, &mut NoopCheckpointTableSink, 6).unwrap();
             assert_eq!(tables.frame_offset, archive.len() - 1);
             assert_eq!(tables.guid_count, 2);
             assert_eq!(tables.literal_paths, 1);
@@ -842,9 +874,7 @@ mod tests {
         let archive = build(&[(7, 0, Some("\u{754c}"), 0)], &[], &[]);
         let mut cache = NetGuidCache::new();
         let mut sink = RecordingSink::default();
-        let error =
-            read_checkpoint_tables_with_path_limit(&archive, &mut cache, &mut sink, RESOLVED, 2)
-                .unwrap_err();
+        let error = read_limited(&archive, &mut cache, &mut sink, 2).unwrap_err();
         assert!(matches!(
             error,
             CheckpointReadError::Schema(SchemaError::ResourceLimit {
@@ -894,14 +924,8 @@ mod tests {
         let mut truncated = build(&[(7, 0, Some("ABC"), 0)], &[], &[]);
         truncated.truncate(truncated.len() - 5); // remove the flags and group count
         let mut cache = NetGuidCache::new();
-        let error = read_checkpoint_tables_with_path_limit(
-            &truncated,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-            0,
-        )
-        .unwrap_err();
+        let error =
+            read_limited(&truncated, &mut cache, &mut NoopCheckpointTableSink, 0).unwrap_err();
         assert!(matches!(
             error,
             CheckpointReadError::Schema(SchemaError::Bitio(_))
@@ -909,14 +933,8 @@ mod tests {
         assert!(cache.net_guid_entries().is_empty());
 
         let invalid_index = build(&[(7, 0, None, 0)], &[], &[]);
-        let error = read_checkpoint_tables_with_path_limit(
-            &invalid_index,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-            0,
-        )
-        .unwrap_err();
+        let error =
+            read_limited(&invalid_index, &mut cache, &mut NoopCheckpointTableSink, 0).unwrap_err();
         assert!(matches!(
             error,
             CheckpointReadError::Schema(SchemaError::CheckpointPathIndexOutOfBounds {
@@ -932,9 +950,7 @@ mod tests {
         let archive = build(&[(7, 0, Some("AB"), 0), (8, 0, None, 0)], &[], &[]);
         let mut cache = NetGuidCache::new();
         let mut sink = StopAfterFirstGuid(0);
-        let error =
-            read_checkpoint_tables_with_path_limit(&archive, &mut cache, &mut sink, RESOLVED, 2)
-                .unwrap_err();
+        let error = read_limited(&archive, &mut cache, &mut sink, 2).unwrap_err();
         assert!(matches!(error, CheckpointReadError::Sink("stop")));
         assert_eq!(sink.0, 1);
         assert!(cache.net_guid_entries().is_empty());
@@ -945,13 +961,7 @@ mod tests {
         for path in ["", "A"] {
             let archive = build(&[(7, 0, Some(path), 0)], &[], &[]);
             let mut cache = NetGuidCache::new();
-            let result = read_checkpoint_tables_with_path_limit(
-                &archive,
-                &mut cache,
-                &mut NoopCheckpointTableSink,
-                RESOLVED,
-                0,
-            );
+            let result = read_limited(&archive, &mut cache, &mut NoopCheckpointTableSink, 0);
             if path.is_empty() {
                 assert!(result.is_ok());
                 assert_eq!(cache.get_path_by_guid(7), Some(""));
@@ -1025,13 +1035,7 @@ mod tests {
             &[],
         );
         let mut cache = NetGuidCache::new();
-        let measured = read_checkpoint_tables_with_sink_mode(
-            &archive,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-        )
-        .unwrap();
+        let measured = read_checkpoint_tables(&archive, &mut cache).unwrap();
         assert_eq!(cache.get_path_by_guid(10), Some("B"));
         assert_eq!(
             (measured.literal_paths, measured.resolved_path_indices),
@@ -1053,13 +1057,7 @@ mod tests {
             &[],
         );
         let mut cache = NetGuidCache::new();
-        let measured = read_checkpoint_tables_with_sink_mode(
-            &archive,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-        )
-        .unwrap();
+        let measured = read_checkpoint_tables(&archive, &mut cache).unwrap();
         assert_eq!(cache.get_path_by_guid(10), Some("B"));
         assert_eq!(measured.literal_paths, 3);
     }
@@ -1077,13 +1075,7 @@ mod tests {
             &[],
         );
         let mut cache = NetGuidCache::new();
-        let measured = read_checkpoint_tables_with_sink_mode(
-            &archive,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-        )
-        .unwrap();
+        let measured = read_checkpoint_tables(&archive, &mut cache).unwrap();
         assert_eq!(cache.get_path_by_guid(7), Some("/Second"));
         assert_eq!(cache.get_path_by_guid(8), Some("/First"));
         assert_eq!(cache.get_path_by_guid(9), Some("/First"));
@@ -1102,27 +1094,15 @@ mod tests {
         let first = build(&[(7, 0, Some("A"), 0)], &[], &[]);
         let second = build(&[(8, 0, None, 0)], &[], &[]);
         let mut cache = NetGuidCache::new();
-        read_checkpoint_tables_with_sink_mode(
-            &first,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-        )
-        .unwrap();
-        let error = read_checkpoint_tables_with_sink_mode(
-            &second,
-            &mut cache,
-            &mut NoopCheckpointTableSink,
-            RESOLVED,
-        )
-        .unwrap_err();
+        read_checkpoint_tables(&first, &mut cache).unwrap();
+        let error = read_checkpoint_tables(&second, &mut cache).unwrap_err();
         assert!(matches!(
             error,
-            CheckpointReadError::Schema(SchemaError::CheckpointPathIndexOutOfBounds {
+            SchemaError::CheckpointPathIndexOutOfBounds {
                 entry: 0,
                 index: 0,
                 literals: 0
-            })
+            }
         ));
         assert!(cache.get_path_by_guid(8).is_none());
     }
@@ -1140,17 +1120,12 @@ mod tests {
             ),
         ] {
             let archive = build(&guids, &[], &[]);
-            let error = read_checkpoint_tables_with_sink_mode(
-                &archive,
-                &mut NetGuidCache::new(),
-                &mut NoopCheckpointTableSink,
-                RESOLVED,
-            )
-            .unwrap_err();
-            assert!(matches!(error, CheckpointReadError::Schema(
-                SchemaError::CheckpointPathIndexOutOfBounds {
+            let error = read_checkpoint_tables(&archive, &mut NetGuidCache::new()).unwrap_err();
+            assert!(
+                matches!(error, SchemaError::CheckpointPathIndexOutOfBounds {
                     entry: e, index: i, literals: l
-                }) if (e, i, l) == (entry, index, literals)));
+                } if (e, i, l) == (entry, index, literals))
+            );
         }
     }
 
@@ -1195,16 +1170,20 @@ mod tests {
             &[("/Script/G.Thing", 7, 2, &[(0, "A", 0)])],
             &[0u8; 16],
         );
-        // Move the declared frame offset one byte on: the tables still parse,
-        // and only the end-to-end check can tell.
+        // The tables still parse one byte on either side of the true offset.
         let w0 = u32::from_le_bytes(archive[0..4].try_into().unwrap());
-        archive[0..4].copy_from_slice(&(w0 + 1).to_le_bytes());
-        let mut cache = NetGuidCache::new();
-        let err = read_checkpoint_tables(&archive, &mut cache).unwrap_err();
-        assert!(
-            matches!(err, SchemaError::CheckpointFrameOffsetMismatch { .. }),
-            "expected a frame-offset mismatch, got {err}"
-        );
+        let end = archive.len() - 16;
+        for (word, expected) in [(w0 - 1, end - 1), (w0 + 1, end + 1)] {
+            archive[0..4].copy_from_slice(&word.to_le_bytes());
+            let mut cache = NetGuidCache::new();
+            assert_eq!(
+                read_checkpoint_tables(&archive, &mut cache).unwrap_err(),
+                SchemaError::CheckpointFrameOffsetMismatch {
+                    map_end: end,
+                    expected
+                }
+            );
+        }
     }
 
     /// Within one checkpoint (a fresh cache), two paths at one index are a

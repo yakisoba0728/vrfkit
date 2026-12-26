@@ -11,6 +11,10 @@ pub const MAX_ACTIVE_PARTIAL_BUNCHES: usize = 4_096;
 /// Maximum raw bits retained across all partial-bunch assemblies (64 MiB).
 pub const MAX_BUFFERED_PARTIAL_BITS: usize = 64 * 1024 * 1024 * 8;
 
+/// Bound the work one completed assembly can deliver in a single packet.
+/// The largest measured main or checkpoint assembly used under 27 KiB.
+pub const MAX_SINGLE_PARTIAL_BITS: usize = 256 * 1024 * 8;
+
 /// Parsed bunch header: every field that describes one bunch within a packet,
 /// in the bit layout `RawPacketReader::parse_bunch_header` ([`crate::packet`])
 /// documents.
@@ -108,7 +112,7 @@ pub struct PartialBunchResult {
 pub enum PartialResourceLimit {
     /// Too many channel assemblies were simultaneously active.
     ActiveStates,
-    /// The checked aggregate bit count overflowed or exceeded its memory cap.
+    /// The assembly or aggregate bit count overflowed or exceeded its cap.
     BufferedBits,
     /// Reserving the already-bounded destination buffer failed.
     Allocation,
@@ -212,93 +216,25 @@ impl PartialBunchAccumulator {
             };
         }
 
-        // Refuse the fragment: retire the channel's assembly and report it
-        // after whatever `validate_sequence` displaced -- unless this is an
-        // initial, whose assembly is the empty one just started for it: no
-        // bits, and the caller reports the fragment itself.
-        let mut refuse = |acc: &mut Self,
-                          mut header: RawBunchHeader,
-                          mut displaced: Vec<(PreservedPartial, PartialDiscardCause)>,
-                          cause: PartialDiscardCause|
-         -> PartialBunchResult {
-            *stats_partial_errors += 1;
-            header.has_partial_error = true;
-            let prior = acc
-                .retire_channel(ch_index)
-                .filter(|_| !header.b_partial_initial);
-            let discarded_bits = sequence_discarded_bits
-                .saturating_add(prior.as_ref().map_or(0, |p| p.bit_count))
-                .saturating_add(payload_bit_count);
-            displaced.extend(prior.map(|p| (p, cause)));
-            let (error_kind, resource_limit) = match cause {
-                PartialDiscardCause::Sequence(kind) => {
-                    header.partial_error_kind = Some(kind);
-                    (Some(kind), None)
-                }
-                PartialDiscardCause::Resource(limit) => (None, Some(limit)),
-            };
-            PartialBunchResult {
+        if let Err(cause) = self.append(
+            ch_index,
+            &mut header,
+            payload_data,
+            payload_bit_count,
+            stats_partial_fragments,
+            stats_partial_completed,
+        ) {
+            return self.refuse(
+                ch_index,
                 header,
-                resource_limit,
-                discarded_bits,
-                error_kind,
-                overlapping_initial,
                 displaced,
-                ..Default::default()
-            }
-        };
-
-        // Non-final fragments must be byte-aligned.
-        if !header.b_partial_final && payload_bit_count % 8 != 0 {
-            let cause = PartialDiscardCause::Sequence(PartialSequenceKind::NonByteAlignedFragment);
-            return refuse(self, header, displaced, cause);
+                cause,
+                payload_bit_count,
+                stats_partial_errors,
+            );
         }
 
-        if let Some(state) = self.fragments.get_mut(&ch_index) {
-            let partial = &mut state.partial;
-            let new_state_bits = partial.bit_count.checked_add(payload_bit_count);
-            let new_total_bits = self
-                .total_buffered_bits
-                .checked_add(payload_bit_count)
-                .filter(|&bits| bits <= self.max_buffered_bits);
-            let (Some(state_bits), Some(total_bits)) = (new_state_bits, new_total_bits) else {
-                let cause = PartialDiscardCause::Resource(PartialResourceLimit::BufferedBits);
-                return refuse(self, header, displaced, cause);
-            };
-            debug_assert!(partial.bit_count % 8 == 0, "appending after a final");
-            if !append_bytes(&mut partial.buffer, payload_data, payload_bit_count) {
-                let cause = PartialDiscardCause::Resource(PartialResourceLimit::Allocation);
-                return refuse(self, header, displaced, cause);
-            }
-            partial.bit_count = state_bits;
-            self.total_buffered_bits = total_bits;
-            *stats_partial_fragments += 1;
-
-            // An overlapping initial that is also final arrives here errored:
-            // marked complete it would be neither taken nor drained, its bits
-            // in no counter while `partial_completed` claimed success.
-            if header.b_partial_final && !header.has_partial_error {
-                state.is_complete = true;
-                header.is_partial_completed = true;
-                *stats_partial_completed += 1;
-            }
-        }
-
-        // The error-final case above: discard rather than leave it to leak,
-        // and fold its bits into what this call reports lost.
-        let error_final_bits = if header.b_partial_final && header.has_partial_error {
-            let kind = header
-                .partial_error_kind
-                .unwrap_or(PartialSequenceKind::OverlappingInitial);
-            // A zero-bit final can still retire an earlier payload. An
-            // empty assembly on a replacement initial carries no lost bits.
-            let removed = self.retire_channel(ch_index).filter(|p| p.bit_count != 0);
-            let bits = removed.as_ref().map_or(0, |p| p.bit_count);
-            displaced.extend(removed.map(|p| (p, PartialDiscardCause::Sequence(kind))));
-            bits
-        } else {
-            0
-        };
+        let error_final_bits = self.drop_errored_final(ch_index, &header, &mut displaced);
 
         PartialBunchResult {
             should_process: header.b_partial_final && !header.has_partial_error,
@@ -309,6 +245,124 @@ impl PartialBunchAccumulator {
             displaced,
             ..Default::default()
         }
+    }
+
+    /// Refuse an admitted fragment: retire the channel's assembly and report it
+    /// after whatever `validate_sequence` displaced -- unless this is an
+    /// initial, whose assembly is the empty one just started for it: no bits,
+    /// and the caller reports the fragment itself.
+    fn refuse(
+        &mut self,
+        ch_index: u32,
+        mut header: RawBunchHeader,
+        mut displaced: Vec<(PreservedPartial, PartialDiscardCause)>,
+        cause: PartialDiscardCause,
+        payload_bit_count: usize,
+        stats_partial_errors: &mut u64,
+    ) -> PartialBunchResult {
+        let displaced_bits = displaced.iter().map(|(p, _)| p.bit_count).sum::<usize>();
+        let overlapping_initial =
+            header.partial_error_kind == Some(PartialSequenceKind::OverlappingInitial);
+        *stats_partial_errors += 1;
+        header.has_partial_error = true;
+        let prior = self
+            .retire_channel(ch_index)
+            .filter(|_| !header.b_partial_initial);
+        let discarded_bits = displaced_bits
+            .saturating_add(prior.as_ref().map_or(0, |p| p.bit_count))
+            .saturating_add(payload_bit_count);
+        displaced.extend(prior.map(|p| (p, cause)));
+        let (error_kind, resource_limit) = match cause {
+            PartialDiscardCause::Sequence(kind) => {
+                header.partial_error_kind = Some(kind);
+                (Some(kind), None)
+            }
+            PartialDiscardCause::Resource(limit) => (None, Some(limit)),
+        };
+        PartialBunchResult {
+            header,
+            resource_limit,
+            discarded_bits,
+            error_kind,
+            overlapping_initial,
+            displaced,
+            ..Default::default()
+        }
+    }
+
+    /// Append a sequence-valid fragment to its channel's assembly, completing
+    /// it on a clean final. Alignment and both byte budgets are checked before
+    /// the buffer grows.
+    fn append(
+        &mut self,
+        ch_index: u32,
+        header: &mut RawBunchHeader,
+        payload_data: &[u8],
+        payload_bit_count: usize,
+        stats_partial_fragments: &mut u64,
+        stats_partial_completed: &mut u64,
+    ) -> Result<(), PartialDiscardCause> {
+        // Non-final fragments must be byte-aligned.
+        if !header.b_partial_final && payload_bit_count % 8 != 0 {
+            let kind = PartialSequenceKind::NonByteAlignedFragment;
+            return Err(PartialDiscardCause::Sequence(kind));
+        }
+        let Some(state) = self.fragments.get_mut(&ch_index) else {
+            return Ok(());
+        };
+        let partial = &mut state.partial;
+        let new_state_bits = partial
+            .bit_count
+            .checked_add(payload_bit_count)
+            .filter(|&bits| bits <= MAX_SINGLE_PARTIAL_BITS);
+        let new_total_bits = self
+            .total_buffered_bits
+            .checked_add(payload_bit_count)
+            .filter(|&bits| bits <= self.max_buffered_bits);
+        let (Some(state_bits), Some(total_bits)) = (new_state_bits, new_total_bits) else {
+            let limit = PartialResourceLimit::BufferedBits;
+            return Err(PartialDiscardCause::Resource(limit));
+        };
+        debug_assert!(partial.bit_count % 8 == 0, "appending after a final");
+        if !append_bytes(&mut partial.buffer, payload_data, payload_bit_count) {
+            let limit = PartialResourceLimit::Allocation;
+            return Err(PartialDiscardCause::Resource(limit));
+        }
+        partial.bit_count = state_bits;
+        self.total_buffered_bits = total_bits;
+        *stats_partial_fragments += 1;
+
+        // An overlapping initial that is also final arrives here errored:
+        // marked complete it would be neither taken nor drained, its bits in
+        // no counter while `partial_completed` claimed success.
+        if header.b_partial_final && !header.has_partial_error {
+            state.is_complete = true;
+            header.is_partial_completed = true;
+            *stats_partial_completed += 1;
+        }
+        Ok(())
+    }
+
+    /// An errored final is discarded rather than left to leak. Returns the
+    /// bits this adds to what the call reports lost.
+    fn drop_errored_final(
+        &mut self,
+        ch_index: u32,
+        header: &RawBunchHeader,
+        displaced: &mut Vec<(PreservedPartial, PartialDiscardCause)>,
+    ) -> usize {
+        if !(header.b_partial_final && header.has_partial_error) {
+            return 0;
+        }
+        let kind = header
+            .partial_error_kind
+            .unwrap_or(PartialSequenceKind::OverlappingInitial);
+        // A zero-bit final can still retire an earlier payload. An empty
+        // assembly on a replacement initial carries no lost bits.
+        let removed = self.retire_channel(ch_index).filter(|p| p.bit_count != 0);
+        let bits = removed.as_ref().map_or(0, |p| p.bit_count);
+        displaced.extend(removed.map(|p| (p, PartialDiscardCause::Sequence(kind))));
+        bits
     }
 
     /// The channel's completed payload: `(buffer, bit_count, stored_header)`.
@@ -336,6 +390,15 @@ impl PartialBunchAccumulator {
             .collect();
         unfinished.sort_unstable_by_key(|(ch_index, _)| *ch_index);
         unfinished.into_iter().map(|(_, partial)| partial).collect()
+    }
+
+    /// Let no pending assembly continue past a malformed packet. Each stays
+    /// buffered until its next fragment, a close or the end of the stream
+    /// reports it with the ordinary cause.
+    pub(crate) fn interrupt_pending(&mut self) {
+        for state in self.fragments.values_mut() {
+            state.sequence.interrupt();
+        }
     }
 
     /// Remove the channel's assembly, finished or not, and return it; its bits
@@ -422,16 +485,24 @@ impl Default for PartialBunchAccumulator {
 /// The packet tracker's advisory sequence and the accumulator's authoritative
 /// sequence have independent lifetimes but the same continuation rules.
 pub(crate) struct PartialSequence {
-    number: i32,
+    /// `None` once fragments may have been lost unseen; nothing follows it.
+    number: Option<i32>,
     reliable: bool,
 }
 
 impl PartialSequence {
     pub(crate) fn initial(header: &RawBunchHeader) -> Self {
         Self {
-            number: header.ch_sequence,
+            number: Some(header.ch_sequence),
             reliable: header.b_reliable,
         }
+    }
+
+    /// Refuse every later continuation: a malformed packet hides how many
+    /// bunches it carried, and a sequence that counts only the ones read shows
+    /// no gap.
+    pub(crate) fn interrupt(&mut self) {
+        self.number = None;
     }
 
     /// Only unreliable fragments may repeat the current sequence number.
@@ -441,12 +512,13 @@ impl PartialSequence {
     ) -> Result<(), PartialSequenceKind> {
         let state = previous.ok_or(PartialSequenceKind::MissingInitial)?;
         let next = header.ch_sequence;
-        let follows =
-            state.number.checked_add(1) == Some(next) || (!state.reliable && next == state.number);
+        let follows = state.number.is_some_and(|number| {
+            number.checked_add(1) == Some(next) || (!state.reliable && next == number)
+        });
         if state.reliable != header.b_reliable || !follows {
             return Err(PartialSequenceKind::MismatchedContinuation);
         }
-        state.number = next;
+        state.number = Some(next);
         Ok(())
     }
 }
@@ -784,6 +856,26 @@ mod tests {
         assert_eq!(refused.discarded_bits, 8);
         assert_eq!(acc.active_count(), 1);
         assert_eq!(acc.total_buffered_bits(), 8);
+    }
+
+    #[test]
+    fn one_assembly_cannot_spend_the_whole_partial_budget() {
+        let mut acc = PartialBunchAccumulator::default();
+        let mut c = Counters::default();
+        let payload = vec![0; 256 * 1024];
+        let bits = payload.len() * 8;
+        let full = c.add(&mut acc, initial(1, 0, false), &payload, bits);
+        assert_eq!(full.resource_limit, None);
+        let other = c.add(&mut acc, initial(2, 0, false), &[0], 8);
+        assert_eq!(other.resource_limit, None);
+        let refused = c.add(&mut acc, continuation(1, 0, true), &[0], 1);
+        assert_eq!(
+            refused.resource_limit,
+            Some(PartialResourceLimit::BufferedBits)
+        );
+        assert_eq!(refused.discarded_bits, bits + 1);
+        assert_eq!(acc.total_buffered_bits(), 8);
+        assert_eq!(acc.active_count(), 1);
     }
 
     #[test]

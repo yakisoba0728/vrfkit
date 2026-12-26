@@ -1,4 +1,4 @@
-//! Hand-rolled JSON for manifest.json: no serde; one member per line, written
+//! Hand-rolled output for manifest.json, one member per line, written
 //! straight into one buffer by [`Object`] and [`crate::json::write_array`].
 //!
 //! The header's game-specific data entries are JSON documents themselves (entry
@@ -9,6 +9,7 @@
 
 use std::fmt::Write;
 use std::fs;
+use std::io::{self, BufReader, Read as _, Write as _};
 use std::path::Path;
 
 use vrf_container::Preamble;
@@ -19,7 +20,7 @@ use vrf_schema::NetGuidCache;
 
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
-use crate::error::CliError;
+use crate::error::{CliError, io_at};
 use crate::json::{Object, Optional, verbatim};
 use crate::sink::{ExportStats, PlayerIdentity};
 
@@ -67,8 +68,7 @@ pub fn write_manifest(
         // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
         // 1601), raw: the wire records no timezone.
         .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy; the header's validated
-        // network_version (19) is not emitted.
+        // The info section's unvalidated copy.
         .add("info_network_version", info.network_version)
         // The header's own, validated copies (19 and 32): the unvalidated
         // `info_network_version` above is the one that differs between builds.
@@ -92,7 +92,7 @@ pub fn write_manifest(
             "valorant_header_extension",
             Optional(header.valorant_header_extension.as_deref().map(verbatim)),
         )
-        .guid(header.guid)
+        .guid(Some(header.guid))
         .add("ue4_version", header.ue4_version)
         .add("ue5_version", header.ue5_version)
         .add("package_version_license", header.package_version_license)
@@ -171,7 +171,81 @@ pub fn write_manifest(
     doc.finish();
     text.push('\n');
 
-    fs::write(path, text)?;
+    fs::File::create_new(path)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|error| io_at(path, error))?;
+    Ok(())
+}
+
+/// Recognise output written by vrfkit before replacing an existing directory.
+/// Parse the identifying keys and their types, ignoring the large bodies of
+/// the group declarations and any new keys a different version may add.
+pub(crate) fn check_prior(path: &Path) -> io::Result<()> {
+    // A derived struct alone also accepts a positional JSON array. Require
+    // objects so these named keys really were present in the document.
+    struct Named<T>(T);
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Named<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+            impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+                type Value = Named<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an object with vrfkit metadata")
+                }
+
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    map: M,
+                ) -> Result<Self::Value, M::Error> {
+                    T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+                }
+            }
+            reader.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PriorExport {
+        #[serde(rename = "source_file")]
+        _source: String,
+        #[serde(rename = "source_size_bytes")]
+        _size: u64,
+        #[serde(rename = "replay_build")]
+        _build: String,
+        #[serde(rename = "quality")]
+        _quality: Named<PriorQuality>,
+        #[serde(rename = "net_field_export_groups")]
+        _groups: Vec<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PriorQuality {
+        #[serde(rename = "movement_rows")]
+        _movement: u64,
+    }
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    // Bound work on an unrelated file, including a single large JSON string.
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "manifest exceeds 128 MiB");
+    if metadata.len() > LIMIT {
+        return Err(too_large());
+    }
+    let mut file = fs::File::open(path)?.take(LIMIT + 1);
+    serde_json::from_reader::<_, Named<PriorExport>>(BufReader::new(&mut file))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if file.limit() == 0 {
+        return Err(too_large());
+    }
     Ok(())
 }
 
@@ -200,8 +274,9 @@ fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
 
 fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     let run = quality.run;
-    // First: the verdict on whether anything is missing from the tables, from
-    // the function `validate` prints. Everything after it is evidence.
+    // First: the verdict on whether anything is missing from the main pass's
+    // tables, from the function `validate` prints. The snapshot pass's own
+    // failures are only in `checkpoints.net`. Everything after it is evidence.
     out.add("content_blocks_lost", quality.net.lost_content_blocks())
         .add("chunks_processed", run.chunks_processed)
         .add("unknown_chunks", run.unknown_chunks)
@@ -289,6 +364,12 @@ fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     .add("checkpoint_partial_bits", cp.partial_bits)
     .add("checkpoint_actor_rows_dropped", cp.actor_rows_dropped)
     .add("checkpoint_movement_rows_dropped", cp.movement_rows_dropped)
+    .add("checkpoint_dropped_field_exports", cp.dropped_field_exports)
+    .add(
+        "checkpoint_replaced_export_groups",
+        cp.replaced_export_groups,
+    )
+    .add("checkpoint_renamed_field_exports", cp.renamed_field_exports)
     .object("net", |net| write_net(net, &cp.net))
     .object("sink", |sink| write_sink(sink, &cp.sink));
 }
@@ -357,6 +438,150 @@ mod tests {
         let mut text = String::new();
         write_player(&mut text, guid, id);
         text
+    }
+
+    #[test]
+    fn manifest_keeps_the_top_level_and_schema_counts_independent() {
+        use vrf_schema::NetFieldExport;
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group("First".into(), 7, 1).unwrap();
+        for name in ["Second", "Third"] {
+            cache.declare_export_group(name.into(), 7, 1).unwrap();
+        }
+        for (handle, name) in [(3, "drop"), (0, "A"), (0, "B"), (0, "C"), (0, "D")] {
+            cache
+                .set_field_on_group(
+                    7,
+                    NetFieldExport {
+                        handle,
+                        name: name.into(),
+                        compatible_checksum: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        let directory = vrf_testkit::TestDir::temp();
+        let path = directory.path().join("manifest.json");
+        let run = RunTotals {
+            total_packets: 10,
+            ..Default::default()
+        };
+        let mut net = NetStats::default();
+        net.bunches = 11;
+        net.malformed_packets = 12;
+        net.partial_errors = 13;
+        net.partial_fragments = 14;
+        net.partial_completed = 15;
+        net.content_blocks = 16;
+        net.rep_layout_blocks = 17;
+        net.class_net_cache_blocks = 18;
+        net.deleted_blocks = 19;
+        net.fields = 20;
+        net.rpcs = 21;
+        net.actor_opens = 22;
+        net.actor_closes = 23;
+        net.exported_guids = 24;
+        net.skipped_bits = 25;
+        net.malformed_content_blocks = 26;
+        write_manifest(
+            &path,
+            "synthetic.vrf",
+            123,
+            &preamble,
+            &cache,
+            &[],
+            &ManifestQuality {
+                run: &run,
+                net: &net,
+                error_report: &OverlayErrorReport::default(),
+                checkpoints: None,
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        let (head, rest) = text.split_once("\"quality\": {").unwrap();
+        let (stats, counts) = head.split_once("\"counts\": {").unwrap();
+        for (start, object, names) in [
+            (
+                10,
+                stats.split_once("\"stats\": {").unwrap().1,
+                &[
+                    "packet_count",
+                    "bunch_count",
+                    "malformed_packet_count",
+                    "partial_error_count",
+                    "partial_fragments",
+                    "partial_completed",
+                ][..],
+            ),
+            (
+                16,
+                counts,
+                &[
+                    "content_blocks",
+                    "rep_layout_blocks",
+                    "class_net_cache_blocks",
+                    "deleted_blocks",
+                    "fields",
+                    "rpcs",
+                    "actor_opens",
+                    "actor_closes",
+                    "exported_guids",
+                    "skipped_bits",
+                    "malformed_content_blocks",
+                ][..],
+            ),
+            (
+                1,
+                rest.split_once("\"players\": [").unwrap().1,
+                &[
+                    "dropped_field_exports",
+                    "replaced_export_groups",
+                    "renamed_field_exports",
+                ][..],
+            ),
+        ] {
+            for (n, name) in (start..).zip(names) {
+                let expected = format!("\"{name}\": {n}");
+                assert_eq!(
+                    object
+                        .lines()
+                        .filter(|line| line.trim().trim_end_matches(',') == expected)
+                        .count(),
+                    1,
+                    "{expected} missing or duplicated in {object}"
+                );
+            }
+        }
+    }
+
+    /// The path says which export could not be finished.
+    #[test]
+    fn a_manifest_that_cannot_be_written_names_its_path() {
+        let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        let directory = vrf_testkit::TestDir::temp();
+        let path = directory.path().join("absent").join("manifest.json");
+        let error = write_manifest(
+            &path,
+            "match.vrf",
+            0,
+            &preamble,
+            &NetGuidCache::default(),
+            &[],
+            &ManifestQuality {
+                run: &RunTotals::default(),
+                net: &NetStats::default(),
+                error_report: &OverlayErrorReport::default(),
+                checkpoints: None,
+            },
+        )
+        .expect_err("the directory does not exist");
+        assert!(matches!(error, CliError::Io(_)), "{error:?}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]
@@ -463,6 +688,9 @@ mod tests {
             partial_bits: next("checkpoint_partial_bits"),
             actor_rows_dropped: next("checkpoint_actor_rows_dropped"),
             movement_rows_dropped: next("checkpoint_movement_rows_dropped"),
+            dropped_field_exports: next("checkpoint_dropped_field_exports"),
+            replaced_export_groups: next("checkpoint_replaced_export_groups"),
+            renamed_field_exports: next("checkpoint_renamed_field_exports"),
             sink: ExportStats::default(),
             net: NetStats::default(),
         };

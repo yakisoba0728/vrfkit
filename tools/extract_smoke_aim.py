@@ -11,8 +11,10 @@ from collections import Counter
 from ability_resources import AMOUNT, TARGETING
 from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import combat_stream
 import extract_ability_resources as resources
+import extract_input_actions as actions
 from smoke_aim import Aim, ZONE_WINDOW
 from smoke_fields import PAWNS, RELEASE
 from smoke_flights import Flights, OPEN_DELAY, OPEN_TOLERANCE
@@ -21,11 +23,9 @@ from smoke_links import AGAIN, CAST_LAG, SHIFT, SPEND_LAG, CastLinks, Machines
 import smoke_steps
 import smoke_stream
 
+PENDING_LIMIT = 64 << 20  # Shared by smoke observations and controller inputs.
 INPUTS = (*resources.INPUTS, "movement.parquet")
-SOURCES = (*resources.SOURCES, "effect_casts.py", "extract_input_actions.py", "extract_input_events.py",
-           "input_event.py", "input_releases.py", "firing_motion.py", "smoke_fields.py", "smoke_geometry.py",
-           "smoke_steps.py", "smoke_links.py", "smoke_flights.py", "smoke_stream.py", "smoke_inputs.py",
-           "smoke_aim.py", "extract_smoke_aim.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("observations", "steps", "inputs", "states", "controls", "releases", "aim",
            "projectiles", "zones", "paths", "shields")
 COUNTS = (*OUTPUTS, "rejected", "resource_rejected", "controller_calls", "input_rejected", "snapshot_steps",
@@ -105,17 +105,22 @@ class Report:
             self.counts["flag_only_matches"] += point["flag_only_matches"]
 
     def run(self, export, root, saved):
-        nested = resources.extract(export, root, with_checkpoints=saved)
+        # Resource decoding mutates its own roster. Keep a separate one for smoke evidence.
+        roster = combat_stream.roster(export)
+        pawns = {a for a, r in roster.actors.opens.items() if r["class_path"] in PAWNS.values()}
+        cap = max(1, PENDING_LIMIT // 2) if pawns else PENDING_LIMIT
+        smoke = smoke_stream.pending_rows(roster, cap)
+        inputs = actions.pending_rows(limit_bytes=cap) if pawns else None
+        collect = (smoke, inputs) if inputs is not None else (smoke,)
+        nested = resources.extract(export, root, with_checkpoints=saved, collect=collect)
         self.counts["resource_rejected"] = nested["counts"]["rejected"]
         for reason, n in nested["rejection_reasons"].items():
             self.reject("resources."+reason, n)
-        roster = combat_stream.roster(export)
         if roster.build != nested["replay_build"]:
             raise ValueError("inconsistent report build")
         items = {a for a, r in roster.actors.opens.items() if r["class_path"] in PAWNS}
-        pawns = {a for a, r in roster.actors.opens.items() if r["class_path"] in PAWNS.values()}
         spawns = smoke_stream.spawns(export, roster.actors)
-        rows = list(smoke_stream.observed(export, roster))
+        rows = list(smoke_stream.observed(export, roster, pending=smoke))
         for row in rows:
             self.emit("observations", row)
         with _load(root, "resources") as source:
@@ -129,7 +134,7 @@ class Report:
                     self.counts["reversal_values"] += bool(row["coordinate"] and row["coordinate"]["direct_error"])
 
         manifest = strict_json_loads((export / "manifest.json").read_bytes())
-        edges = Edges.read(export, manifest, pawns)
+        edges = Edges.read(export, manifest, pawns, collected=inputs)
         self.counts["controller_calls"] = edges.calls
         for reason, n in edges.rejected.items():
             self.reject("input."+reason, n)
@@ -152,7 +157,9 @@ class Report:
         with _load(root, "casts") as source, _load(root, "placements") as placements:
             casts = CastLinks(source, placements, machines.releases)
         if machines.releases:
-            aim = Aim(machines, flights, casts, smoke_stream.Samples.read(export))
+            points = ((r["character_net_guid"], r["time_ms"] + delta)
+                      for r in machines.releases if r["character_net_guid"] for delta in (0, SHIFT))
+            aim = Aim(machines, flights, casts, smoke_stream.Samples.read(export, queries=points))
             for row in flights.launches(machines.releases):
                 release = dict(row, **casts.compare(row))
                 self._compare(release, aim.compare(release))

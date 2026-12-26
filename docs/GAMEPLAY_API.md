@@ -204,7 +204,8 @@ fragment packet and no relevant reference write or lifetime change through
 the completion packet, inclusive. A change in that interval stays
 `Unresolved(ConcurrentChange)`, including an otherwise valid same-packet
 write. The Reader's separate row vectors cannot establish its order with the
-movement RPC. This deliberate loss of coverage prevents a plausible but
+movement RPC. An identity that was already unresolved before the interval keeps
+its own reason, such as `NoReference`. This deliberate loss of coverage prevents a plausible but
 unproven association. Native death chunks have no main packet identity;
 this layer provides no timestamp-based death/player join.
 
@@ -239,16 +240,47 @@ call them, and no row is changed.
 A frame is the run of rows of one canonical group and name prefix that share
 packet, channel, actor and subobject and arrive one after another; it ends
 where any of those changes, where an unrelated row of the same group appears,
-where a member repeats (the second invocation in a packet), or after a parent
-row that follows its child rows. Swiftplay's canonical bomb game state alias is
-read as `BombGameState`, and unknown nested members create no array element.
+where a member repeats, or after a parent row that follows its child rows. A
+repeated member is the only sign of a second invocation in one packet, because
+rows carry no invocation ordinal: a member the first invocation omitted and the
+second sends before its first repeated one joins the first. Swiftplay's
+canonical bomb game state alias is read as `BombGameState`, and unknown nested
+members create no array element.
+
 A member the wire did not send is `None`, never zero. A frame or element that
 carries a member this module reads with the wrong value type is refused whole
-and counted in `refused`: a partly read record would pass as a complete one. A
-reference stays a bare `ActorReference`; none is resolved to a player, no event
-is joined to another and no credit is assigned. `RecordProvenance` names the
-first row each record came from (`time_ms`, packet, channel, actor and the
-subobject GUID).
+and counted in `refused`: a partly read record would pass as a complete one. So
+is a damage call the reader could not walk whole, which it follows with a raw
+row named after the function alone (same packet, channel, actor, subobject and
+handle). `refused` counts only rows that matched. For array projections,
+`parents_without_elements` counts matched parent frames with no indexed
+children. That can mean an empty update or an unexpanded array. Both counters
+can be zero if the parent name is absent or the group changed. A reference stays a bare
+`ActorReference`; none is resolved to a player, no event is joined to another
+and no credit is assigned. `RecordProvenance` names the first row each record
+came from (`time_ms`, packet, channel, actor and the subobject GUID).
+
+Some values need care:
+
+- `RoundResultEvent.round_number` and `TeamEconomyEvent.index` are not wire
+  values. The reader derives those rows from the element index, so they equal
+  `index` and `element`.
+- A `KillEvent` is one update of a `KillData[]` element, not one kill: a later
+  packet can resend an element with only the finisher flag. Count the items that
+  carry a `victim`, or key them by `(source.object_net_guid, index)`.
+- `KillEvent.source.actor_net_guid` is the killer's PlayerState and `victim` the
+  victim's. `CharacterDeath` names pawns, so join the two through
+  `SpawnedCharacter`.
+- `RoundInfoEvent.start_of_round_money` and `start_of_round_loadout_value` are
+  filled on 11.06-12.03 only. From 12.04 to 13.11 the wire sends 0 on every row
+  (5,582 of 5,990 money rows nonzero before the change and 0 of 183,055
+  after, across 1,073 replays). Treat `Some(0)` on later builds as a
+  placeholder. Use the money component for starting credits.
+- `kill_events` is empty on 12.10, 12.11 and 13.00, with `refused` at zero: the
+  reader has no `KillData` route on those builds, and the sampled exports
+  had no named parent rows either.
+- An empty `DamageEvent.life_changes` or `KillEvent.assisting_players` can also
+  mean the nested array did not decode. Check the array walk counters.
 
 ```rust
 use vrfkit::{ReplayEvent, ReplayReader};
@@ -260,7 +292,8 @@ ReplayReader::new().read_path("match.vrf", |event| {
         let d = damage_events(batch.fields);
         let k = kill_events(batch.fields);
         damage += d.items.len() as u64;
-        kills += k.items.len() as u64;
+        // An element resent without its victim updates a kill already counted.
+        kills += k.items.iter().filter(|kill| kill.victim.is_some()).count() as u64;
         refused += d.refused + k.refused;
     }
     Ok::<(), std::convert::Infallible>(())
@@ -269,8 +302,8 @@ println!("{damage} damage, {kills} kills, {refused} refused");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The `gameplay_events` example prints the five counts and the refusal total,
-zeros included. The Python extractors remain the richer readers
+The `gameplay_events` example prints the five counts, refusal total and
+parent frames without elements, zeros included. The Python extractors remain the richer readers
 (`extract_damage_events.py`, `extract_rounds.py`, `extract_economy.py`); these
 projections are a typed Rust view of the same rows, not a replacement.
 

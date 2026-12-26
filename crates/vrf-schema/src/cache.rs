@@ -31,6 +31,15 @@ pub struct SchemaLimits {
     pub max_groups: usize,
     /// Maximum declared field slots across all registered groups.
     pub max_field_slots: usize,
+    /// Maximum declarations that rebuild every group lookup: a new spelling of
+    /// a group's path, or an index reused for a new path. A few wire bytes buy
+    /// milliseconds of work over a full table, and no measured replay does it.
+    pub max_lookup_rebuilds: usize,
+    /// Maximum live NetGUID mappings, including empty paths.
+    pub max_guids: usize,
+    /// Maximum UTF-8 bytes charged for group paths, aliases, leaves, field
+    /// names and NetGUID paths, including repeated strings.
+    pub max_retained_string_bytes: usize,
 }
 
 impl Default for SchemaLimits {
@@ -38,11 +47,28 @@ impl Default for SchemaLimits {
         Self {
             max_groups: 4_096,
             max_field_slots: 1_048_576,
+            max_lookup_rebuilds: 256,
+            max_guids: 1_000_000,
+            max_retained_string_bytes: 128 * 1024 * 1024,
         }
     }
 }
 
 impl SchemaLimits {
+    /// Limit simultaneous GUID entries even when every path is empty.
+    #[must_use]
+    pub const fn with_max_guids(mut self, max_guids: usize) -> Self {
+        self.max_guids = max_guids;
+        self
+    }
+
+    /// Bound the logical text retained by this cache.
+    #[must_use]
+    pub const fn with_max_retained_string_bytes(mut self, bytes: usize) -> Self {
+        self.max_retained_string_bytes = bytes;
+        self
+    }
+
     /// These limits with at most `max_groups` registered export groups.
     #[must_use]
     pub const fn with_max_groups(mut self, max_groups: usize) -> Self {
@@ -56,6 +82,13 @@ impl SchemaLimits {
         self.max_field_slots = max_field_slots;
         self
     }
+
+    /// These limits with at most `max_lookup_rebuilds` lookup rebuilds.
+    #[must_use]
+    pub const fn with_max_lookup_rebuilds(mut self, max_lookup_rebuilds: usize) -> Self {
+        self.max_lookup_rebuilds = max_lookup_rebuilds;
+        self
+    }
 }
 
 /// A registered NetGUID: its path and its outer GUID, if any.
@@ -66,10 +99,33 @@ struct GuidEntry {
     outer: Option<NetworkGuid>,
 }
 
+// Include the group's own path and every key it could own. Charging a
+// shared key to each claimant keeps the budget valid across index rebuilds.
+fn group_path_bytes(path: &str) -> usize {
+    let leaf = path.rsplit_once('.').map_or(0, |(_, leaf)| leaf.len());
+    let mut bytes = path.len().saturating_add(leaf);
+    for_each_replay_path_key(path, |key| bytes = bytes.saturating_add(key.len()));
+    bytes
+}
+
+fn check_string_bytes(group: usize, guid: usize, limit: usize) -> Result<()> {
+    if group.checked_add(guid).is_some_and(|total| total <= limit) {
+        return Ok(());
+    }
+    Err(SchemaError::ResourceLimit {
+        resource: "retained schema string bytes",
+        requested: group.saturating_add(guid),
+        limit,
+    })
+}
+
 struct GroupAdmission {
+    group_bytes: usize,
     existing_by_path: Option<usize>,
     existing_by_index: Option<usize>,
     field_slots: usize,
+    /// The declaration retires lookup keys only a rebuild can take back.
+    rebuilds: bool,
 }
 
 /// Replay-wide schema accumulator: hashed lookups, and fields indexed by
@@ -83,24 +139,30 @@ pub struct NetGuidCache {
     /// Leaf (the text after a path's last `.`) -> group index, or
     /// [`Self::AMBIGUOUS_LEAF`] when two or more groups claim it.
     by_leaf: FxHashMap<String, usize>,
+    /// Byte length of the longest key, including ambiguous leaves.
+    pub(crate) max_leaf_len: usize,
     /// Central storage for all groups.
     groups: Vec<NetFieldExportGroup>,
     limits: SchemaLimits,
-    /// Sum of declared slots, including holes, unless public mutable access
-    /// invalidated it. The wire readers never resize through that accessor.
+    /// Sum of declared slots across `groups`, including holes.
     field_slots: usize,
-    field_slots_dirty: bool,
+    /// Lookup rebuilds spent against [`SchemaLimits::max_lookup_rebuilds`].
+    lookup_rebuilds: usize,
     /// NetGUID value -> object path and outer NetGUID (containment hierarchy),
     /// in one table so a GUID costs one slot and one hash.
     guids: FxHashMap<u32, GuidEntry>,
-    /// Bumped whenever the set of group paths changes. See
+    group_bytes: usize,
+    guid_bytes: usize,
+    /// Bumped whenever the set of group paths may change. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
+    /// Individual slot writes, separate from group lookups and their indexes.
+    field_generation: u64,
     /// Bumped when a NetGUID gains its first path. See
     /// [`Self::guid_insert_generation`].
     guid_insert_generation: u64,
-    /// Bumped when an existing NetGUID's path or outer changes, and by
-    /// [`Self::clear`]. See [`Self::guid_mutate_generation`].
+    /// Bumped when an existing NetGUID's path or outer changes, or the maps
+    /// are dropped. See [`Self::guid_mutate_generation`].
     guid_mutate_generation: u64,
     /// See [`Self::dropped_field_exports`].
     dropped_field_exports: u64,
@@ -113,7 +175,7 @@ pub struct NetGuidCache {
 impl NetGuidCache {
     #[cfg(feature = "checkpoint")]
     pub(crate) fn reserve_checkpoint_guids(&mut self, capacity: usize) {
-        self.guids.reserve(capacity);
+        self.guids.reserve(capacity.min(self.limits.max_guids));
     }
 
     #[cfg(feature = "checkpoint")]
@@ -162,16 +224,17 @@ impl NetGuidCache {
         self.limits
     }
 
+    /// Logical byte charge including aliases and GUID paths. Releasing the
+    /// group indexes keeps their charge reserved so they can be rebuilt.
+    #[must_use]
+    pub fn retained_string_bytes(&self) -> usize {
+        self.group_bytes + self.guid_bytes
+    }
+
     /// Declared slots across all registered groups, including unpopulated ones.
     #[must_use]
     pub fn field_slot_count(&self) -> usize {
-        if self.field_slots_dirty {
-            self.groups
-                .iter()
-                .fold(0usize, |sum, group| sum.saturating_add(group.fields.len()))
-        } else {
-            self.field_slots
-        }
+        self.field_slots
     }
 
     /// The leaf index, for the resolvers in [`crate::resolve`].
@@ -179,22 +242,52 @@ impl NetGuidCache {
         &self.by_leaf
     }
 
-    /// Changes whenever the set of group paths may have: on every successful
-    /// [`Self::add_export_group`], [`Self::declare_export_group`] and
-    /// [`Self::clear`]. It never tracks field
-    /// mutations, so a memo of field contents must not key on it.
+    /// Changes on group registration, replacement, movement or growth.
+    /// Repeating an unchanged declaration does not invalidate lookups.
+    /// Also changes on
+    /// [`Self::clear`], [`Self::release_group_lookup_tables`] and
+    /// [`Self::release_lookup_tables`]. It does not track individual field writes, so a
+    /// memo of field contents must not key on it.
     #[must_use]
     pub fn schema_generation(&self) -> u64 {
         self.schema_generation
     }
 
-    /// Register a new export group or merge it into the one its path or index
-    /// already names, returning that group's index. A path and index naming
-    /// two different groups fail without mutating the cache. Resource limits
+    /// Cache key for a group lookup and its field names and checksums.
+    /// Includes group registration, slot updates, index release and resets.
+    /// Repeating an identical field has no effect.
+    #[must_use]
+    pub fn declaration_generation(&self) -> (u64, u64) {
+        (self.schema_generation, self.field_generation)
+    }
+
+    /// Register a new export group, or merge it into the one its path already
+    /// names, returning that group's index. An index reused for a path not yet
+    /// known replaces that group, counted in
+    /// [`Self::replaced_export_groups`]. A path and index naming two
+    /// different groups fail without mutating the cache. Resource limits
     /// are checked before mutation, but `group` is already allocated: wire
     /// readers should use [`Self::declare_export_group`] instead.
     pub fn add_export_group(&mut self, group: NetFieldExportGroup) -> Result<usize> {
-        let admission = self.admit_group(&group.path, group.path_name_index, group.fields.len())?;
+        if let Some(idx) =
+            self.unchanged_group(&group.path, group.path_name_index, group.fields.len())
+        {
+            let prior = &self.groups[idx];
+            if group
+                .fields
+                .iter()
+                .zip(&prior.fields)
+                .all(|(new, old)| new.is_none() || new == old)
+            {
+                return Ok(idx);
+            }
+        }
+        let admission = self.admit_group(
+            &group.path,
+            group.path_name_index,
+            group.fields.len(),
+            &group.fields,
+        )?;
         Ok(self.register_group(group, admission))
     }
 
@@ -207,16 +300,19 @@ impl NetGuidCache {
         path_name_index: u32,
         declared_slots: u32,
     ) -> Result<usize> {
-        let admission = self.admit_group(&path, path_name_index, declared_slots as usize)?;
+        if let Some(idx) = self.unchanged_group(&path, path_name_index, declared_slots as usize) {
+            return Ok(idx);
+        }
+        let admission = self.admit_group(&path, path_name_index, declared_slots as usize, &[])?;
         if let Some(idx) = admission.existing_by_path {
-            let group = &mut self.groups[idx];
-            if group.path == path && group.path_name_index == path_name_index {
+            if !admission.rebuilds {
                 // A declaration contains no populated fields to merge. Keep
                 // the existing slots and grow only when the declaration does.
-                // Identical identity leaves every lookup key unchanged.
-                if declared_slots as usize > group.fields.len() {
-                    group.fields.resize(declared_slots as usize, None);
+                let fields = &mut self.groups[idx].fields;
+                if declared_slots as usize > fields.len() {
+                    fields.resize(declared_slots as usize, None);
                 }
+                self.move_to_index(idx, path_name_index);
                 self.field_slots = admission.field_slots;
                 self.schema_generation = self.schema_generation.wrapping_add(1);
                 return Ok(idx);
@@ -226,11 +322,20 @@ impl NetGuidCache {
         Ok(self.register_group(group, admission))
     }
 
+    // Released indexes always miss, so even an identical declaration restores
+    // all lookups through admission and advances the generation.
+    fn unchanged_group(&self, path: &str, index: u32, slots: usize) -> Option<usize> {
+        let &idx = self.by_index.get(&index)?;
+        let current = &self.groups[idx];
+        (current.path == path && slots <= current.fields.len()).then_some(idx)
+    }
+
     fn admit_group(
         &mut self,
         path: &str,
         path_name_index: u32,
         slots: usize,
+        fields: &[Option<NetFieldExport>],
     ) -> Result<GroupAdmission> {
         // Every registered group contributes an index. Only an explicit
         // release can leave groups behind with no index at all.
@@ -238,7 +343,7 @@ impl NetGuidCache {
         if released {
             self.rebuild_group_indexes();
         }
-        let admission = self.check_admission(path, path_name_index, slots);
+        let admission = self.check_admission(path, path_name_index, slots, fields);
         if released && admission.is_err() {
             // A refusal must leave lookup results and the generation intact.
             self.drop_group_indexes();
@@ -247,10 +352,11 @@ impl NetGuidCache {
     }
 
     fn check_admission(
-        &mut self,
+        &self,
         path: &str,
         path_name_index: u32,
         slots: usize,
+        fields: &[Option<NetFieldExport>],
     ) -> Result<GroupAdmission> {
         let existing_by_path = self.by_path.get(path).copied();
         let existing_by_index = self.by_index.get(&path_name_index).copied();
@@ -279,10 +385,6 @@ impl NetGuidCache {
             });
         }
 
-        if self.field_slots_dirty {
-            self.field_slots = self.field_slot_count();
-            self.field_slots_dirty = false;
-        }
         let old_slots = existing.map_or(0, |idx| self.groups[idx].fields.len());
         let kept_slots = if existing_by_path.is_some() {
             old_slots.max(slots)
@@ -302,32 +404,69 @@ impl NetGuidCache {
         if field_slots > self.limits.max_field_slots {
             return Err(overflow());
         }
+        let rebuilds = match existing_by_path {
+            Some(idx) => self.groups[idx].path != path,
+            None => existing_by_index.is_some(),
+        };
+        if rebuilds && self.lookup_rebuilds >= self.limits.max_lookup_rebuilds {
+            return Err(SchemaError::ResourceLimit {
+                resource: "group lookup rebuilds",
+                requested: self.lookup_rebuilds.saturating_add(1),
+                limit: self.limits.max_lookup_rebuilds,
+            });
+        }
+        // Account for exactly the slots that survive the merge. A fresh
+        // declaration has no incoming fields and never scans retained slots.
+        let mut group_bytes = self.group_bytes;
+        if let Some(idx) = existing {
+            let old = &self.groups[idx];
+            group_bytes -= group_path_bytes(&old.path);
+            if existing_by_path.is_none() {
+                for f in old.populated_fields() {
+                    group_bytes -= f.name.len();
+                }
+            }
+        }
+        group_bytes = group_bytes.saturating_add(group_path_bytes(path));
+        for (slot, f) in fields.iter().enumerate() {
+            if let Some(f) = f {
+                if let Some(old) = existing_by_path
+                    .and_then(|i| self.groups[i].fields.get(slot))
+                    .and_then(Option::as_ref)
+                {
+                    group_bytes -= old.name.len();
+                }
+                group_bytes = group_bytes.saturating_add(f.name.len());
+            }
+        }
+        check_string_bytes(
+            group_bytes,
+            self.guid_bytes,
+            self.limits.max_retained_string_bytes,
+        )?;
         Ok(GroupAdmission {
+            group_bytes,
             existing_by_path,
             existing_by_index,
             field_slots,
+            rebuilds,
         })
     }
 
     fn register_group(&mut self, group: NetFieldExportGroup, admission: GroupAdmission) -> usize {
         let GroupAdmission {
+            group_bytes,
             existing_by_path,
             existing_by_index,
             field_slots,
+            rebuilds,
         } = admission;
         let idx = if let Some(idx) = existing_by_path {
             // The same class re-declaring or extending its group: its handle
             // slots stay valid and are kept.
-            let identity_changed = self.groups[idx].path != group.path
-                || self.groups[idx].path_name_index != group.path_name_index;
-            self.groups[idx].merge_slots(group.fields.into_iter());
+            self.groups[idx].merge_slots(group.fields);
             self.groups[idx].path = group.path;
-            self.groups[idx].path_name_index = group.path_name_index;
-            // Only a changed spelling or index retires lookup keys. Field
-            // updates leave the path, index and leaf indexes exactly intact.
-            if identity_changed {
-                self.rebuild_group_indexes();
-            }
+            self.move_to_index(idx, group.path_name_index);
             idx
         } else if let Some(idx) = existing_by_index {
             // The index was reused for a path never seen: replace the group,
@@ -335,8 +474,6 @@ impl NetGuidCache {
             // new class never declared.
             self.groups[idx] = group;
             self.replaced_export_groups += 1;
-            // The old class's spellings and leaf claim go with it.
-            self.rebuild_group_indexes();
             idx
         } else {
             // A new group retires no key, so it registers alone rather than by
@@ -346,10 +483,26 @@ impl NetGuidCache {
             self.index_group(idx);
             idx
         };
+        if rebuilds {
+            // The old spellings and leaf claim go with the old path.
+            self.lookup_rebuilds += 1;
+            self.rebuild_group_indexes();
+        }
 
+        self.group_bytes = group_bytes;
         self.field_slots = field_slots;
         self.schema_generation = self.schema_generation.wrapping_add(1);
         idx
+    }
+
+    /// Give group `idx` its new `path_name_index`. No two groups share one, so
+    /// this leaves what a rebuild would.
+    fn move_to_index(&mut self, idx: usize, path_name_index: u32) {
+        let old = std::mem::replace(&mut self.groups[idx].path_name_index, path_name_index);
+        if old != path_name_index {
+            self.by_index.remove(&old);
+            self.by_index.insert(path_name_index, idx);
+        }
     }
 
     /// Rebuild every lookup from `groups` after a merge or replacement, which
@@ -360,14 +513,16 @@ impl NetGuidCache {
         self.by_path.clear();
         self.by_index.clear();
         self.by_leaf.clear();
+        self.max_leaf_len = 0;
         for idx in 0..self.groups.len() {
             self.index_group(idx);
         }
     }
 
     /// Register group `idx` in the lookups: every spelling of its path, its
-    /// `path_name_index`, and its leaf. A later registration wins a spelling or
-    /// an index; a second claimant turns a leaf ambiguous.
+    /// `path_name_index`, and its leaf. A group's own path always wins its key;
+    /// between aliases the group later in `groups` does. A second claimant
+    /// turns a leaf ambiguous.
     ///
     /// For a group just pushed this leaves what a full rebuild would, since the
     /// maps already equal a rebuild of the older groups; the cache tests hold
@@ -375,10 +530,18 @@ impl NetGuidCache {
     fn index_group(&mut self, idx: usize) {
         let group = &self.groups[idx];
         for_each_replay_path_key(&group.path, |key| {
-            self.by_path.insert(key.to_owned(), idx);
+            // No two groups share a path, so only an alias can meet this.
+            let owners_path = self
+                .by_path
+                .get(key)
+                .is_some_and(|&owner| self.groups[owner].path == key);
+            if !owners_path {
+                self.by_path.insert(key.to_owned(), idx);
+            }
         });
         self.by_index.insert(group.path_name_index, idx);
-        register_leaf(&mut self.by_leaf, &group.path, idx);
+        let len = register_leaf(&mut self.by_leaf, &group.path, idx);
+        self.max_leaf_len = self.max_leaf_len.max(len);
     }
 
     /// Look up a group by its `path_name_index`.
@@ -393,20 +556,6 @@ impl NetGuidCache {
     /// [`Self::set_field_on_group_at`].
     pub(crate) fn group_position_by_index(&self, path_name_index: u32) -> Option<usize> {
         self.by_index.get(&path_name_index).copied()
-    }
-
-    /// A group by its `path_name_index`, mutably, for its field slots only:
-    /// changing its `path` or `path_name_index` would leave the lookups stale.
-    #[must_use]
-    pub fn get_group_by_index_mut(
-        &mut self,
-        path_name_index: u32,
-    ) -> Option<&mut NetFieldExportGroup> {
-        let index = *self.by_index.get(&path_name_index)?;
-        // The caller can resize the public fields vector. Recount before the
-        // next admission so that it cannot bypass or stale the slot budget.
-        self.field_slots_dirty = true;
-        Some(&mut self.groups[index])
     }
 
     /// Look up a group by its full path (ordinal, case-sensitive): the hottest
@@ -445,8 +594,9 @@ impl NetGuidCache {
     }
 
     /// Changes whenever a NetGUID that already had a path has its path or outer
-    /// replaced, and on [`Self::clear`]: a lookup that found a value may now
-    /// find another, so a memo over the maps forgets everything.
+    /// replaced, and on [`Self::clear`], [`Self::release_guid_lookup_tables`]
+    /// and [`Self::release_lookup_tables`]: a lookup that found a value may
+    /// now answer differently, so a memo over the maps forgets everything.
     #[must_use]
     pub fn guid_mutate_generation(&self) -> u64 {
         self.guid_mutate_generation
@@ -463,42 +613,46 @@ impl NetGuidCache {
         net_guid: u32,
         path: impl AsRef<str>,
         outer: Option<NetworkGuid>,
-    ) {
-        self.register_guid(net_guid, path.as_ref(), outer);
-    }
-
-    /// [`Self::set_net_guid_path`] from an already shared path: a reference
-    /// count instead of allocating and copying the text again.
-    #[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
-    pub(crate) fn set_net_guid_path_arc(
-        &mut self,
-        net_guid: u32,
-        path: Arc<str>,
-        outer: Option<NetworkGuid>,
-    ) {
-        self.register_guid(net_guid, path, outer);
+    ) -> Result<()> {
+        self.register_guid(net_guid, path.as_ref(), outer)
     }
 
     // Compare before converting. Unchanged borrowed paths need no allocation,
     // and an already shared path moves into the cache on a real write.
-    fn register_guid(
+    pub(crate) fn register_guid(
         &mut self,
         net_guid: u32,
         path: impl AsRef<str> + Into<Arc<str>>,
         outer: Option<NetworkGuid>,
-    ) {
+    ) -> Result<()> {
         let outer = outer.filter(|g| g.is_valid());
+        let count = self.guids.len();
+        let limit = self.limits.max_retained_string_bytes;
         match self.guids.entry(net_guid) {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
                 if existing.path.as_ref() == path.as_ref() && existing.outer == outer {
-                    return;
+                    return Ok(());
                 }
+                let bytes =
+                    (self.guid_bytes - existing.path.len()).saturating_add(path.as_ref().len());
+                check_string_bytes(self.group_bytes, bytes, limit)?;
+                self.guid_bytes = bytes;
                 existing.path = path.into();
                 existing.outer = outer;
                 self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
             }
             Entry::Vacant(entry) => {
+                if count >= self.limits.max_guids {
+                    return Err(SchemaError::ResourceLimit {
+                        resource: "NetGUID entries",
+                        requested: count.saturating_add(1),
+                        limit: self.limits.max_guids,
+                    });
+                }
+                let bytes = self.guid_bytes.saturating_add(path.as_ref().len());
+                check_string_bytes(self.group_bytes, bytes, limit)?;
+                self.guid_bytes = bytes;
                 entry.insert(GuidEntry {
                     path: path.into(),
                     outer,
@@ -506,6 +660,7 @@ impl NetGuidCache {
                 self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
             }
         }
+        Ok(())
     }
 
     /// Resolve a NetGUID to its object path.
@@ -565,9 +720,13 @@ impl NetGuidCache {
         group.get_field(tag_index).map(|f| f.name.as_str())
     }
 
-    /// Set a field on the group at `path_name_index`. `false`, counted in
+    /// Set a field on the group at `path_name_index`. `Ok(false)`, counted in
     /// [`Self::dropped_field_exports`], when the group or the handle is absent.
-    pub fn set_field_on_group(&mut self, path_name_index: u32, field: NetFieldExport) -> bool {
+    pub fn set_field_on_group(
+        &mut self,
+        path_name_index: u32,
+        field: NetFieldExport,
+    ) -> Result<bool> {
         let group = self.group_position_by_index(path_name_index);
         self.set_field_on_group_at(group, field)
     }
@@ -580,13 +739,28 @@ impl NetGuidCache {
         &mut self,
         group: Option<usize>,
         field: NetFieldExport,
-    ) -> bool {
-        let group = group.map(|i| &mut self.groups[i]);
-        let old = group.as_ref().and_then(|g| g.get_field(field.handle));
+    ) -> Result<bool> {
+        let Some(slot) = group.and_then(|i| self.groups[i].fields.get_mut(field.handle as usize))
+        else {
+            self.dropped_field_exports += 1;
+            return Ok(false);
+        };
+        let old = slot.as_ref();
+        if old == Some(&field) {
+            return Ok(true);
+        }
+        let bytes =
+            (self.group_bytes - old.map_or(0, |f| f.name.len())).saturating_add(field.name.len());
+        check_string_bytes(
+            bytes,
+            self.guid_bytes,
+            self.limits.max_retained_string_bytes,
+        )?;
+        self.group_bytes = bytes;
+        self.field_generation = self.field_generation.wrapping_add(1);
         self.renamed_field_exports += u64::from(old.is_some_and(|old| old.name != field.name));
-        let placed = group.is_some_and(|g| g.set_field(field));
-        self.dropped_field_exports += u64::from(!placed);
-        placed
+        *slot = Some(field);
+        Ok(true)
     }
 
     /// Net-field exports [`Self::set_field_on_group`] could not place (an
@@ -617,12 +791,14 @@ impl NetGuidCache {
         self.by_path = FxHashMap::default();
         self.by_index = FxHashMap::default();
         self.by_leaf = FxHashMap::default();
+        self.max_leaf_len = 0;
     }
 
     /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
     /// [`Self::guid_mutate_generation`], since every GUID lookup now misses.
     pub fn release_guid_lookup_tables(&mut self) {
         self.guids = FxHashMap::default();
+        self.guid_bytes = 0;
         self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
     }
 
@@ -634,7 +810,9 @@ impl NetGuidCache {
         self.release_guid_lookup_tables();
     }
 
-    /// Field exports that overwrote a populated handle with another name.
+    /// Field exports that overwrote a populated handle with another name,
+    /// counted by [`Self::set_field_on_group`] and the wire readers, not by
+    /// [`Self::add_export_group`]'s merge.
     #[must_use]
     pub fn renamed_field_exports(&self) -> u64 {
         self.renamed_field_exports
@@ -648,10 +826,13 @@ impl NetGuidCache {
         self.by_path.clear();
         self.by_index.clear();
         self.by_leaf.clear();
+        self.max_leaf_len = 0;
         self.groups.clear();
         self.field_slots = 0;
-        self.field_slots_dirty = false;
+        self.lookup_rebuilds = 0;
         self.guids.clear();
+        self.guid_bytes = 0;
+        self.group_bytes = 0;
     }
 
     /// Number of registered groups.
@@ -673,6 +854,22 @@ mod tests {
     use super::*;
     use crate::export::NetFieldExport;
 
+    fn field(handle: u32, name: &str) -> NetFieldExport {
+        NetFieldExport {
+            handle,
+            compatible_checksum: 0,
+            name: name.into(),
+        }
+    }
+
+    /// The (insert, mutate) NetGUID generations.
+    fn gens(cache: &NetGuidCache) -> (u64, u64) {
+        (
+            cache.guid_insert_generation(),
+            cache.guid_mutate_generation(),
+        )
+    }
+
     #[test]
     fn property_exports_never_shadow_the_class_net_cache_group() {
         const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
@@ -681,17 +878,9 @@ mod tests {
         for properties_first in [false, true] {
             let mut cache = NetGuidCache::new();
             let mut properties = NetFieldExportGroup::new(CLASS.into(), 1, 4);
-            properties.set_field(NetFieldExport {
-                handle: 0,
-                compatible_checksum: 11,
-                name: "Property".into(),
-            });
+            properties.set_field(field(0, "Property"));
             let mut functions = NetFieldExportGroup::new(RPC.into(), 2, 9);
-            functions.set_field(NetFieldExport {
-                handle: 0,
-                compatible_checksum: 22,
-                name: "MulticastNotifyDamage_Base".into(),
-            });
+            functions.set_field(field(0, "MulticastNotifyDamage_Base"));
 
             if properties_first {
                 cache.add_export_group(properties).unwrap();
@@ -722,6 +911,38 @@ mod tests {
         }
     }
 
+    /// `CORE`'s alias is `BASE`, not the reverse outside `/Game/Characters/`.
+    const BASE: &str = "/Game/X/A.A_C";
+    const CORE: &str = "/Game/X/_Core/A.A_C";
+
+    /// An alias must not displace a group from its own path, or a lookup gets
+    /// another class's handle capacity and names. The other order merges.
+    #[test]
+    fn an_alias_never_displaces_a_group_from_its_own_path() {
+        for [first, second] in [[BASE, CORE], [CORE, BASE]] {
+            let mut cache = NetGuidCache::new();
+            cache.declare_export_group(first.into(), 1, 2).unwrap();
+            cache.declare_export_group(second.into(), 2, 3).unwrap();
+            let base = cache.get_group_by_path(BASE).unwrap();
+            assert_eq!(base.path, BASE, "{first} then {second}");
+            let kept = if first == BASE { (2, 2) } else { (1, 3) };
+            assert_eq!(
+                (cache.group_count(), base.len()),
+                kept,
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// The path and its index still name one group after the `_Core` sibling.
+    #[test]
+    fn redeclaring_a_path_after_its_core_sibling_is_not_a_crossed_identity() {
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group(BASE.into(), 1, 2).unwrap();
+        cache.declare_export_group(CORE.into(), 2, 3).unwrap();
+        assert_eq!(cache.declare_export_group(BASE.into(), 1, 2), Ok(0));
+    }
+
     /// A `path_name_index` reused for another path must not hand the new class
     /// the old class's handle table.
     #[test]
@@ -730,14 +951,9 @@ mod tests {
         cache
             .add_export_group(NetFieldExportGroup::new("/Script/G.Old".into(), 7, 2))
             .unwrap();
-        cache.set_field_on_group(
-            7,
-            NetFieldExport {
-                handle: 0,
-                compatible_checksum: 111,
-                name: "OldFieldZero".into(),
-            },
-        );
+        cache
+            .set_field_on_group(7, field(0, "OldFieldZero"))
+            .unwrap();
 
         // A re-declaration of the same path merges: not a replacement.
         cache
@@ -767,12 +983,7 @@ mod tests {
             .add_export_group(NetFieldExportGroup::new("/Script/G.A".into(), 7, 2))
             .unwrap();
         for (handle, name, renamed) in [(0, "A", 0), (0, "A", 0), (1, "B", 0), (0, "C", 1)] {
-            let field = NetFieldExport {
-                handle,
-                compatible_checksum: 0,
-                name: name.into(),
-            };
-            assert!(cache.set_field_on_group(7, field));
+            assert!(cache.set_field_on_group(7, field(handle, name)).unwrap());
             assert_eq!(cache.renamed_field_exports(), renamed, "{handle} {name}");
         }
         let group = cache.get_group_by_index(7).unwrap();
@@ -790,14 +1001,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.dropped_field_exports(), 0);
 
-        let placed = cache.set_field_on_group(
-            8,
-            NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: "Orphan".into(),
-            },
-        );
+        let placed = cache.set_field_on_group(8, field(0, "Orphan")).unwrap();
 
         assert!(!placed);
         assert_eq!(cache.dropped_field_exports(), 1);
@@ -812,13 +1016,19 @@ mod tests {
     #[test]
     fn a_redundant_set_net_guid_path_call_does_not_bump_guid_generation() {
         let mut cache = NetGuidCache::new();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         let after_first = cache.guid_generation();
 
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         assert_eq!(cache.guid_generation(), after_first, "no change, no bump");
 
-        cache.set_net_guid_path(17, "/Game/Test.Other_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Other_C", None)
+            .unwrap();
         assert_ne!(
             cache.guid_generation(),
             after_first,
@@ -831,30 +1041,32 @@ mod tests {
     /// GUID maps relies on to keep answers that found a value.
     #[test]
     fn guid_generations_separate_inserts_from_changes() {
-        let gens = |cache: &NetGuidCache| {
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation(),
-            )
-        };
         let mut cache = NetGuidCache::new();
         let start = gens(&cache);
 
-        cache.set_net_guid_path(5, "/Game/A", None);
-        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        cache.set_net_guid_path(5, "/Game/A", None).unwrap();
+        cache
+            .set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)))
+            .unwrap();
         assert_eq!(gens(&cache), (start.0 + 2, start.1), "two inserts");
         assert_eq!(cache.guid_generation(), start.0 + start.1 + 2);
 
-        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        cache
+            .set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)))
+            .unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 2, start.1),
             "unchanged is no write"
         );
 
-        cache.set_net_guid_path(6, "/Game/B2", Some(NetworkGuid(5)));
-        cache.set_net_guid_path(6, "/Game/B2", None);
-        cache.set_net_guid_path(5, "/Game/A", Some(NetworkGuid(6)));
+        cache
+            .set_net_guid_path(6, "/Game/B2", Some(NetworkGuid(5)))
+            .unwrap();
+        cache.set_net_guid_path(6, "/Game/B2", None).unwrap();
+        cache
+            .set_net_guid_path(5, "/Game/A", Some(NetworkGuid(6)))
+            .unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 2, start.1 + 3),
@@ -864,7 +1076,7 @@ mod tests {
 
         cache.clear();
         assert_eq!(gens(&cache), (start.0 + 2, start.1 + 4), "clear mutates");
-        cache.set_net_guid_path(5, "/Game/A", None);
+        cache.set_net_guid_path(5, "/Game/A", None).unwrap();
         assert_eq!(
             gens(&cache),
             (start.0 + 3, start.1 + 4),
@@ -872,47 +1084,35 @@ mod tests {
         );
     }
 
-    /// The shared-path setter follows the same insert/mutate rules as the
-    /// owned-string one.
+    /// An already shared path follows the same insert/mutate rules as a
+    /// borrowed one.
     #[test]
     fn shared_guid_paths_follow_the_same_generation_rules() {
         let mut cache = NetGuidCache::new();
-        let start = (
-            cache.guid_insert_generation(),
-            cache.guid_mutate_generation(),
-        );
+        let start = gens(&cache);
         let shared: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
+        cache.register_guid(17, Arc::clone(&shared), None).unwrap();
+        assert_eq!(gens(&cache), (start.0 + 1, start.1));
+        cache.register_guid(17, Arc::clone(&shared), None).unwrap();
         assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
-            (start.0 + 1, start.1)
-        );
-        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
-        assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
+            gens(&cache),
             (start.0 + 1, start.1),
             "unchanged is no write"
         );
         let independent: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.set_net_guid_path_arc(17, independent, Some(NetworkGuid(0)));
+        cache
+            .register_guid(17, independent, Some(NetworkGuid(0)))
+            .unwrap();
         assert_eq!(cache.get_outer_guid(17), None);
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
-        cache.set_net_guid_path_arc(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
-        assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
-            (start.0 + 1, start.1 + 1)
-        );
+        cache
+            .register_guid(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)))
+            .unwrap();
+        assert_eq!(gens(&cache), (start.0 + 1, start.1 + 1));
         assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Other_C"));
         assert_eq!(cache.get_outer_guid(17), Some(NetworkGuid(1)));
     }
@@ -921,8 +1121,12 @@ mod tests {
     fn cache_outer_guid_chain() {
         let mut cache = NetGuidCache::new();
         let outer = NetworkGuid(11);
-        cache.set_net_guid_path(17, "Default__Test_C", Some(outer));
-        cache.set_net_guid_path(11, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "Default__Test_C", Some(outer))
+            .unwrap();
+        cache
+            .set_net_guid_path(11, "/Game/Test.Test_C", None)
+            .unwrap();
 
         assert_eq!(cache.get_outer_guid(17).unwrap(), outer);
         assert_eq!(cache.get_outer_path(17).unwrap(), "/Game/Test.Test_C");
@@ -931,8 +1135,12 @@ mod tests {
     #[test]
     fn cache_net_guid_entries_yields_guid_path_and_outer() {
         let mut cache = NetGuidCache::new();
-        cache.set_net_guid_path(11, "/Game/Test.Test_C", None);
-        cache.set_net_guid_path(17, "FiringState", Some(NetworkGuid(11)));
+        cache
+            .set_net_guid_path(11, "/Game/Test.Test_C", None)
+            .unwrap();
+        cache
+            .set_net_guid_path(17, "FiringState", Some(NetworkGuid(11)))
+            .unwrap();
 
         let mut entries = cache.net_guid_entries();
         entries.sort_by_key(|e| e.net_guid);
@@ -952,7 +1160,9 @@ mod tests {
         cache
             .declare_export_group("/Game/Test.Test_C".into(), 1, 4)
             .unwrap();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
         let schema = cache.schema_generation();
         let mutate = cache.guid_mutate_generation();
 
@@ -974,7 +1184,9 @@ mod tests {
         cache
             .add_export_group(NetFieldExportGroup::new("/Game/Test.Test_C".into(), 7, 2))
             .unwrap();
-        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        cache
+            .set_net_guid_path(17, "/Game/Test.Test_C", None)
+            .unwrap();
 
         cache.clear();
 
@@ -988,11 +1200,7 @@ mod tests {
     fn cache_gameplay_tag_lookup() {
         let mut cache = NetGuidCache::new();
         let mut group = NetFieldExportGroup::new("NetworkGameplayTagNodeIndex".into(), 99, 5);
-        group.set_field(NetFieldExport {
-            handle: 2,
-            compatible_checksum: 0,
-            name: "Ability.Active".into(),
-        });
+        group.set_field(field(2, "Ability.Active"));
         cache.add_export_group(group).unwrap();
 
         assert_eq!(cache.get_gameplay_tag_name(2).unwrap(), "Ability.Active");
@@ -1042,8 +1250,9 @@ mod tests {
     }
 
     /// `add_export_group`'s contract without an index: each lookup is a scan
-    /// that answers from the definition. A spelling or an index belongs to the
-    /// last group that has it, a leaf to its group only when exactly one group
+    /// that answers from the definition. A spelling belongs to the group whose
+    /// path it is, else to the last group that has it, an index to the last
+    /// group that has it, a leaf to its group only when exactly one group
     /// ends in it (else `AMBIGUOUS_LEAF`). Nothing depends on the order the
     /// cache wrote its maps, so agreeing means they hold what a rebuild would.
     #[derive(Default)]
@@ -1053,9 +1262,12 @@ mod tests {
 
     impl Model {
         fn owner_of_spelling(&self, key: &str) -> Option<usize> {
-            self.groups
-                .iter()
-                .rposition(|(path, _, _)| spellings(path).iter().any(|s| s == key))
+            let own = self.groups.iter().position(|(path, _, _)| path == key);
+            own.or_else(|| {
+                self.groups
+                    .iter()
+                    .rposition(|(path, _, _)| spellings(path).iter().any(|s| s == key))
+            })
         }
 
         fn owner_of_index(&self, index: u32) -> Option<usize> {
@@ -1110,16 +1322,18 @@ mod tests {
         arm: Arm,
         /// A new group that registers an alias spelling as well as its path.
         fresh_alias: bool,
-        /// A new group with a spelling an older group already had, so the
-        /// later-wins rule decided who keeps it.
-        took_older_spelling: bool,
+        /// A new group whose alias is an older group's path, which keeps it.
+        yielded_to_path: bool,
+        /// A new group whose alias was only an older group's alias, which it
+        /// takes.
+        took_older_alias: bool,
         leaves_turned_ambiguous: usize,
         leaves_disambiguated: usize,
     }
 
     /// Apply one registration to the cache and the model, and hold the
     /// cache to the model on all a caller can observe: the index or exact
-    /// error, the groups, one generation bump per success, and lookups equal
+    /// error, the groups, generation bumps on changes, and lookups equal
     /// to the model's and to a rebuild of the cache's own groups. An error
     /// must leave the groups and lookups untouched.
     fn apply(
@@ -1176,11 +1390,15 @@ mod tests {
             cache.add_export_group(NetFieldExportGroup::new(path.into(), index, slots))
         };
         assert_eq!(result, expected, "{what}: wrong outcome");
-        let bumps = u64::from(expected.is_ok());
+        assert_eq!(
+            cache.max_leaf_len,
+            cache.by_leaf.keys().map(String::len).max().unwrap_or(0)
+        );
+        let bumps = u64::from(model.groups != groups_before);
         assert_eq!(
             cache.schema_generation(),
             generation.wrapping_add(bumps),
-            "{what}: the generation must move exactly once per success"
+            "{what}: the generation must move exactly once per schema change"
         );
         if expected.is_err() {
             assert_eq!(
@@ -1195,6 +1413,13 @@ mod tests {
             );
         }
         assert_eq!(identities(cache), model.groups, "{what}: groups diverged");
+        let paths: std::collections::BTreeSet<&str> =
+            model.groups.iter().map(|group| group.0.as_str()).collect();
+        assert_eq!(
+            paths.len(),
+            model.groups.len(),
+            "{what}: two groups share a path"
+        );
         assert_eq!(
             cache.field_slot_count(),
             model.groups.iter().map(|group| group.2).sum::<usize>(),
@@ -1214,11 +1439,18 @@ mod tests {
         let ambiguous = |map: &BTreeMap<String, usize>, leaf: &String| {
             map.get(leaf) == Some(&NetGuidCache::AMBIGUOUS_LEAF)
         };
+        // Older groups' keys this new group's spellings also name.
+        let shared: Vec<(String, usize)> = spellings(path)
+            .into_iter()
+            .filter(|_| arm == Arm::Fresh)
+            .filter_map(|key| before.0.get(&key).map(|&owner| (key, owner)))
+            .collect();
+        let owners_path = |(key, owner): &(String, usize)| model.groups[*owner].0 == *key;
         Step {
             arm,
             fresh_alias: arm == Arm::Fresh && spellings(path).len() > 1,
-            took_older_spelling: arm == Arm::Fresh
-                && spellings(path).iter().any(|s| before.0.contains_key(s)),
+            yielded_to_path: shared.iter().any(owners_path),
+            took_older_alias: shared.iter().any(|hit| !owners_path(hit)),
             leaves_turned_ambiguous: after
                 .2
                 .keys()
@@ -1243,60 +1475,66 @@ mod tests {
         const JETT: &str = "/Game/Characters/Jett/Jett.Jett_C";
         const JETT_CORE: &str = "/Game/Characters/_Core/Jett/Jett.Jett_C";
         const JETT_ODD: &str = "/Game/_Core/Characters/Jett/Jett.Jett_C";
-        // (path, index, slots, arm, took an older spelling, leaves turned
-        // ambiguous, leaves disambiguated)
-        let script: &[(&str, u32, u32, Arm, bool, usize, usize)] = &[
+        // (path, index, slots, arm, yielded to a path, took an older alias,
+        // leaves turned ambiguous, leaves disambiguated)
+        type Call = (&'static str, u32, u32, Arm, bool, bool, usize, usize);
+        let script: &[Call] = &[
             // A new path.
-            ("/Script/A.Shared", 1, 1, Fresh, false, 0, 0),
+            ("/Script/A.Shared", 1, 1, Fresh, false, false, 0, 0),
             // A second claimant of the leaf `Shared`.
-            ("/Script/B.Shared", 2, 1, Fresh, false, 1, 0),
+            ("/Script/B.Shared", 2, 1, Fresh, false, false, 1, 0),
             // The same path again, with more slots.
-            ("/Script/A.Shared", 1, 3, Redeclared, false, 0, 0),
+            ("/Script/A.Shared", 1, 3, Redeclared, false, false, 0, 0),
             // The same path at a new index: index 1 must go.
-            ("/Script/A.Shared", 3, 3, NewIndex, false, 0, 0),
+            ("/Script/A.Shared", 3, 3, NewIndex, false, false, 0, 0),
             // Index 2 reused: `B.Shared` goes, and `Shared` is unique again.
-            ("/Script/C.Other", 2, 2, Replaced, false, 0, 1),
+            ("/Script/C.Other", 2, 2, Replaced, false, false, 0, 1),
             // A bare leaf: its `Default__` spelling is registered too.
-            ("Foo", 4, 1, Fresh, false, 0, 0),
+            ("Foo", 4, 1, Fresh, false, false, 0, 0),
             // Reached through that alias: the canonical path changes.
-            ("Default__Foo", 4, 1, NewSpelling, false, 0, 0),
-            // Its alias is the previous group's own path; the later one wins.
-            ("Default__Default__Foo", 5, 1, Fresh, true, 0, 0),
+            ("Default__Foo", 4, 1, NewSpelling, false, false, 0, 0),
+            // Its alias is the previous group's own path, which keeps it.
+            ("Default__Default__Foo", 5, 1, Fresh, true, false, 0, 0),
             // Its `/_Core/` spelling is registered too.
-            (JETT, 6, 1, Fresh, false, 0, 0),
+            (JETT, 6, 1, Fresh, false, false, 0, 0),
             // Its alias is the previous group's path, and it shares `Jett_C`.
-            (JETT_ODD, 7, 1, Fresh, true, 1, 0),
+            (JETT_ODD, 7, 1, Fresh, true, false, 1, 0),
             // Reached through the `/_Core/` alias, at a new index.
-            (JETT_CORE, 8, 2, NewSpelling, false, 0, 0),
+            (JETT_CORE, 8, 2, NewSpelling, false, false, 0, 0),
             // A third claimant of `Jett_C`.
-            ("/Script/B.Jett_C", 9, 1, Fresh, false, 0, 0),
+            ("/Script/B.Jett_C", 9, 1, Fresh, false, false, 0, 0),
             // One of three `Jett_C` claimants goes: still ambiguous. `Other`
             // gains its second claimant.
-            ("/Script/D.Other", 7, 1, Replaced, false, 1, 0),
+            ("/Script/D.Other", 7, 1, Replaced, false, false, 1, 0),
             // The path and the index name different groups: nothing changes.
-            ("/Script/A.Shared", 2, 1, Crossed, false, 0, 0),
+            ("/Script/A.Shared", 2, 1, Crossed, false, false, 0, 0),
             // One of two `Other` claimants goes: unique again.
-            ("/Script/E.Third", 7, 1, Replaced, false, 0, 1),
+            ("/Script/E.Third", 7, 1, Replaced, false, false, 0, 1),
             // An empty leaf is not filed at all.
-            ("/Game/Empty.", 10, 1, Fresh, false, 0, 0),
+            ("/Game/Empty.", 10, 1, Fresh, false, false, 0, 0),
+            // `/X/T` is only an alias of the first; the second takes it.
+            ("/X/_Core/T", 11, 1, Fresh, false, false, 0, 0),
+            ("Default__/X/T", 12, 1, Fresh, false, true, 0, 0),
         ];
 
         for declare in [false, true] {
             let mut cache = NetGuidCache::new();
             let mut model = Model::default();
-            for (n, &(path, index, slots, arm, older, turned, cleared)) in script.iter().enumerate()
+            for (n, &(path, index, slots, arm, yielded, took, turned, cleared)) in
+                script.iter().enumerate()
             {
                 let what = format!("declare={declare}, step {n}: {path:?} at index {index}");
                 let step = apply(&mut cache, &mut model, path, index, slots, &what, declare);
                 let effect = (
                     step.arm,
-                    step.took_older_spelling,
+                    step.yielded_to_path,
+                    step.took_older_alias,
                     step.leaves_turned_ambiguous,
                     step.leaves_disambiguated,
                 );
                 assert_eq!(
                     effect,
-                    (arm, older, turned, cleared),
+                    (arm, yielded, took, turned, cleared),
                     "{what}: the script no longer reaches its case"
                 );
             }
@@ -1354,8 +1592,8 @@ mod tests {
         for declare in [false, true] {
             let mut rng = SplitMix64(0x7672_666b_6974_0001);
             let mut arms: BTreeMap<Arm, usize> = BTreeMap::new();
-            let (mut fresh_alias, mut took_older, mut turned, mut cleared, mut clears) =
-                (0, 0, 0, 0, 0);
+            let (mut fresh_alias, mut yielded, mut took_older) = (0, 0, 0);
+            let (mut turned, mut cleared, mut clears) = (0, 0, 0);
             for sequence in 0..SEQUENCES {
                 let mut cache = NetGuidCache::new();
                 let mut model = Model::default();
@@ -1376,16 +1614,17 @@ mod tests {
                     let step = apply(&mut cache, &mut model, path, index, slots, &what, declare);
                     *arms.entry(step.arm).or_default() += 1;
                     fresh_alias += usize::from(step.fresh_alias);
-                    took_older += usize::from(step.took_older_spelling);
+                    yielded += usize::from(step.yielded_to_path);
+                    took_older += usize::from(step.took_older_alias);
                     turned += step.leaves_turned_ambiguous;
                     cleared += step.leaves_disambiguated;
                 }
             }
 
             let tallies = format!(
-                "arms {arms:?}, fresh with alias {fresh_alias}, took an older spelling \
-             {took_older}, leaves turned ambiguous {turned}, disambiguated {cleared}, \
-             clears {clears}"
+                "arms {arms:?}, fresh with alias {fresh_alias}, yielded to a path {yielded}, \
+             took an older alias {took_older}, leaves turned ambiguous {turned}, \
+             disambiguated {cleared}, clears {clears}"
             );
             for arm in [
                 Arm::Fresh,
@@ -1401,10 +1640,8 @@ mod tests {
                 );
             }
             assert!(fresh_alias > 0, "no new group had an alias: {tallies}");
-            assert!(
-                took_older > 0,
-                "no new group took an older spelling: {tallies}"
-            );
+            assert!(yielded > 0, "no alias met an older path: {tallies}");
+            assert!(took_older > 0, "no alias took an older alias: {tallies}");
             assert!(turned > 0, "no leaf turned ambiguous: {tallies}");
             assert!(cleared > 0, "no ambiguous leaf became unique: {tallies}");
             assert!(clears > 0, "clear was never exercised: {tallies}");

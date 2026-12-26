@@ -59,6 +59,12 @@ fn require_header(chunk_type: ChunkType) -> Result<(), ContainerError> {
 ///
 /// The source must remain unchanged for the duration of the read. This does
 /// not provide a snapshot of a concurrently modified file.
+///
+/// # Errors
+///
+/// As [`parse_preamble`], plus I/O failures and a source shorter than the
+/// length it reported. A Header chunk over 16 MiB is refused as
+/// [`ContainerError::CountOverflow`], which [`parse_preamble`] accepts.
 pub fn read_preamble<R: Read + Seek>(reader: &mut R) -> Result<Preamble, PreambleReadError> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;

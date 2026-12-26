@@ -92,6 +92,13 @@ class MinimapTests(TempDirTestCase):
         self.assertEqual(self.cli(*self.write_export(positions))[0], 0)
         self.assertEqual(self.cli(*self.write_export(positions + [(100, 5000, 0)]))[0], 1)
 
+    def test_no_live_rows_is_reported_without_an_invented_percentage(self):
+        for positions in ((), ((-50000, 0, -49900),)):
+            with self.subTest(positions=positions):
+                code, out, err = self.cli(*self.write_export(positions))
+                self.assertEqual((code, err), (1, "FAILED: no live movement rows\n"), out)
+                self.assertIn("  live rows inside [0,1]^2: 0 (?)\n", out)
+
     def test_malformed_maps_and_manifest_fail_cleanly(self):
         export, maps = self.write_export()
         deep = DEEP_JSON

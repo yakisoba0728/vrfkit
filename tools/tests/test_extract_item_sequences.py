@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 import extract_item_sequences as app
 from atomic_io import sha256_file
 from inventory_slots import INVENTORY
@@ -72,8 +71,7 @@ class SequenceTests(TempDirTestCase):
         self.assertEqual(receipt["replay_build"], EARLY)
         self.assertEqual(set(receipt["input_sha256_before"]), set(app.INPUTS))
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
-        source = Path(app.__file__).parent
-        self.assertEqual(receipt["source_sha256"], {k: sha256_file(source / k) for k in app.SOURCES})
+        self.assertEqual(receipt["source_sha256"], expected_source_hashes(app.__file__))
         self.assertEqual(receipt["output_sha256"], {"runs.ndjson": sha256_file(out / "runs.ndjson")})
         self.assertEqual(receipt["counts"], dict(calls=6, tag4=5, writes=2, clears=0, trailer1=3, runs=2))
         self.assertEqual(json.loads(stdout), receipt["counts"])

@@ -2,6 +2,7 @@
 writes: row counts, column names and order, nullability and dictionary types.
 Mismatches are collected, never asserted, so `python -O` checks the same."""
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -67,6 +68,26 @@ def problems_in(path: Path, rows, columns, nullable, dictionary) -> list[str]:
     return found
 
 
+def event_problems(directory: Path) -> list[str]:
+    """Rust's driver::tests::event_writer_interop sends these three synthetic chunks."""
+    path = directory / "events_interop.parquet"
+    if not path.is_file():
+        return ["missing event writer fixture"]
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        rows = source.read().to_pylist()
+    label = "EReplayEventGroup::CharacterDeath"
+    raw = struct.pack("<IIII", 8, 17, 29, len(label) + 1) + label.encode("ascii") + b"\0" + struct.pack("<f", 1.5)
+    expected = []
+    for group in ("characterDeath", "unknown", "roundStarted"):
+        known = group == "characterDeath"
+        expected.append(dict(id="synthetic", group=group, metadata="metadata", time1=1500, time2=1510,
+                             payload_size=len(raw), raw_payload=raw,
+                             word0=17 if known else None, word1=29 if known else None,
+                             payload_tag=8 if known else None, payload_name=label if known else None,
+                             payload_seconds=1.5 if known else None))
+    return [] if rows == expected else ["event rows differ from their wire values and nulls"]
+
+
 def main() -> int:
     directory = interop_dir()
     print(f"Interop dir: {directory}")
@@ -75,9 +96,12 @@ def main() -> int:
         return 1
     problems = [p for name, expected in EXPECTED.items()
                 for p in problems_in(directory / name, *expected)]
+    driver_events = "--driver-events" in sys.argv[2:]
+    if driver_events:
+        problems.extend(event_problems(directory))
     for problem in problems:
         print(f"FAIL {problem}")
-    print(f"{len(problems)} problem(s) in {len(EXPECTED)} files")
+    print(f"{len(problems)} problem(s) in {len(EXPECTED) + driver_events} files")
     return 1 if problems else 0
 
 

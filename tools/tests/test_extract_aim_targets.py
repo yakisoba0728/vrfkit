@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 from test_aim_targets import BODY, BUILD, GUIDS, declarations, expanded, fields, opens
 from wire_fixtures import FIELD_SCHEMA, CHECKPOINT_FIELD_SCHEMA, field_row, packed
 import extract_aim_targets as tool
@@ -86,7 +86,7 @@ class ToolTests(TempDirTestCase):
         doc = json.loads((out / "receipt.json").read_bytes())
         self.assertEqual([doc["counts"], doc["rejection_reasons"]], list(map(json.loads, report.splitlines())))
         self.assertEqual(doc["with_checkpoints"], cp)
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertEqual(set(doc["input_sha256_before"]), set(tool.INPUTS + (tool.CHECKPOINTS if cp else ())))
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["output_sha256"]), {s + ".ndjson" for s in tool.OUTPUTS})

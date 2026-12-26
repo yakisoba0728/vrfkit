@@ -7,7 +7,8 @@ second decoder to keep in sync.
 
 Available from source only: the workspace crates are not published to
 crates.io, and API compatibility follows the source revision you pin (this
-page describes 0.9.0). Moving from 0.8.2: [Migrating to 0.9.0](#migrating-from-082-to-090).
+page describes 0.9.0 and the [additions after it](#additions-after-090)).
+Moving from 0.8.2: [Migrating to 0.9.0](#migrating-from-082-to-090).
 From 0.5.x or earlier also read the
 [final consolidation migration](archive/FINAL_CONSOLIDATION_MIGRATION.md) and
 the [API and counter migration](archive/PHASE_C_MIGRATION.md). For a
@@ -473,8 +474,8 @@ cache; they do not impose a fixed total memory bound.
 Checkpoint GUID declarations also have a separate fixed 256 MiB cumulative
 resolved-path byte budget, including repeated/indexed paths. Excess is reported
 as a typed `SchemaError::ResourceLimit` before the refused entry's callback or
-cache insertion. It resets per checkpoint and does not change the two fields
-of `SchemaLimits`; see [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-guid-path-expansion).
+cache insertion. It resets per checkpoint independently of `SchemaLimits`.
+See [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-guid-path-expansion).
 
 ### Failure ordering and migration
 
@@ -558,12 +559,75 @@ custom schemas use multiple Arrow dictionaries.
 
 ## Additions after 0.9.0
 
-Existing `ReplayReader` calls still compile. Consumers matching every
-`vrf_decode::FieldType` variant need arms for `UniqueNetIdRepl` and
-`StationaryRepMovement { location }`. The latter accepts only the measured
-flags, absent rotation axes and zero velocity. Handle the new
-`vrf_decode::DecodeError::UnsupportedStationaryMovement` variant and
-keep the raw window on rejection.
+`ReplayReader`'s methods are unchanged, but some code written against 0.9.0
+needs edits: three public fields changed type and two enums gained variants.
+
+| Field | 0.9.0 | Now |
+|---|---|---|
+| `NetGuidRecord.path` (`vrfkit`, `vrf-export`), as in `ReplaySummary.net_guids` and `CheckpointSummary.net_guids` | `String` | `Arc<str>` |
+| `vrf_schema::NetGuidEntry.path` | `&str` | `&Arc<str>` |
+| `vrf_decode::FlattenedField.raw_bits` | `Vec<u8>` | `SmallVec<[u8; 16]>` |
+
+```rust
+// `NetGuidRecord.path`
+let owned: String = row.path.to_string(); // was: row.path.clone()
+let same = row.path.as_ref() == wanted; // was: row.path == wanted
+
+// `NetGuidEntry.path`: passing it where a `&str` is expected still compiles.
+let path: &str = entry.path;
+let same = entry.path.as_ref() == wanted; // was: entry.path == wanted
+
+// `FlattenedField.raw_bits`: still reads as a `[u8]` slice.
+let bytes: Vec<u8> = field.raw_bits.into_vec(); // was: field.raw_bits
+field.raw_bits = bytes.into(); // was: field.raw_bits = bytes
+```
+
+Neither `vrf_decode::FieldType` nor `vrf_decode::DecodeError` is
+`#[non_exhaustive]`, so a match listing every variant needs the new ones:
+
+```rust
+match field_type {
+    FieldType::UniqueNetIdRepl | FieldType::StationaryRepMovement { .. } => {}
+    _ => {} // your existing arms
+}
+match error {
+    DecodeError::UnsupportedStationaryMovement => {} // keep the raw window
+    _ => {} // your existing arms
+}
+```
+
+`StationaryRepMovement { location }` accepts only the measured flags, absent
+rotation axes and zero velocity; anything else is rejected with
+`UnsupportedStationaryMovement`.
+
+`structs::StructBlobError` gains `DuplicateIndex { index, context }` and
+`DuplicateMember { name, handle, context }`: a struct blob that repeats an
+element or a member is now an error where the later value used to win. Its
+`UnsupportedHandle` variant is gone with the decoder that produced it.
+
+These `vrf_decode` items had no caller in the workspace and were removed:
+
+| Removed | Use instead |
+|---|---|
+| `apply_overlay`, `apply_overlay_with_handle`, `apply_overlay_with_checksum` | `resolve_overlay`, then `apply_overlay_resolved` |
+| `resolve_field_type` | `resolve_field_type_with_checksum` with `None` as the checksum |
+| `structs::decode_team_economy` | `structs::decode_team_economy_declared` with the group's declared names |
+| `cnc::AbilitiesActivation`, `cnc::decode_abilities_and_buffs_inner` | `fastarray` or `gameplay_effects::decode` |
+| `cnc::brute_force_function_count`, `cnc::BruteForceResult`, `cnc::MAX_BRUTE_FORCE_BITS` | nothing; with a known count, `cnc::decode_cnc_payload` or `cnc::decode_cnc_reader` |
+
+Other removals include the unused little-endian helpers
+`vrf_transform::helpers::{read_u32, read_u64, write_u32, write_u64}` and the
+unconstructed `NetError` variants `MalformedPacket`, `PartialSequence` and
+`PayloadOverrun`. Use the standard integer byte conversions and remove dead
+match arms. Register declarations through `NetGuidCache` so its limits and
+lookup tables stay in sync. `NetGuidCache::get_group_by_index_mut` and
+`NetFieldExportGroup::merge_from` are gone. `SchemaLimits::with_max_lookup_rebuilds`
+sets the per-cache rebuild budget, which defaults to 256.
+`with_max_guids` and `with_max_retained_string_bytes` limit live GUID entries
+and text in each cache. `NetGuidCache::set_net_guid_path` now returns
+`Result<(), SchemaError>` and `set_field_on_group` returns `Result<bool, SchemaError>`.
+Propagate resource refusals with `?`. `Ok(false)` means a missing group or
+slot. `retained_string_bytes()` exposes the logical text charge.
 
 When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
 existing buckets. If the 4,096-bucket cap leaves room for only some new
@@ -612,6 +676,10 @@ or check values it has no reason to retain.
 | `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `OverlayResolution::is_typed` reports whether a typed decode will be attempted. `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
 | `vrf-decode` | `cnc::decode_cnc_reader(reader, function_count)` walks the remaining ClassNetCache bits, including unaligned windows. Payload offsets start at the supplied cursor. A malformed or empty stream yields `None`. The slice API `decode_cnc_payload` still returns a `Vec` on success. |
 | `vrf-decode` | With `effect`, `validate_effect_blob_reader(kind, reader)` checks every remaining bit in a borrowed window with the same error ordering as `decode_effect_blob_json`. Pass a sub-reader limited to the payload so byte padding stays outside the window. |
+| `vrf-decode` | `resolve_field_type_with_checksum_hashed` is `resolve_field_type_with_checksum` with the group's `GroupHashState` passed in, so a caller resolving many leaves of one group hashes its path once. |
+| `vrf-decode` | `StructArrayDecoder::decode_exact` (`array` feature) is the borrowing form of `decode_struct_array_exact`. `FlattenedField` and `OverlayResult` implement `Default`. |
+| `vrf-schema` | `NetGuidCache::release_group_lookup_tables`, `release_guid_lookup_tables` and `release_lookup_tables` drop lookup indexes once a walk is over ([what each keeps](SCHEMA_LIMITS.md)). `set_net_guid_path` accepts any `AsRef<str>` path. |
+| `vrf-net` | `stats::MAX_DIAGNOSTIC_PATH_BYTES` (8 MiB) names the byte budget for actor and archetype paths in the diagnostic event log. |
 | `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
 | `vrf-schema`, `vrf-frame` | [Field declaration observers](#field-declaration-chronology). Existing walks can continue without callbacks for field declarations. |
 | `vrf-decode` | `gameplay_effects::decode(raw, bit_count, Window::Body)` takes one complete handle-1 delta. Use `Window::ClassNetCache` for a window that includes the CNC handle and length. Select by [source route](GAS_AND_PATCHVOLUME_INVESTIGATION.md) before reading. |

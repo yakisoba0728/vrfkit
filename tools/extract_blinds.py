@@ -14,10 +14,11 @@ from ability_stream import Stream
 from ability_views import Casts
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 from blind_assets import CONFIGS
 import blind_bursts
 import blind_casts
-from blind_cues import Cues
+import blind_cues
 from blind_effects import Effects
 from blind_history import comparison
 import blind_motion
@@ -31,18 +32,14 @@ from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import PendingRows, WireError
+from wire_bits import PendingRows, PendingTuples, WireError
+
+PENDING_LIMIT = 16 << 20  # Per selection, with independent rereads on overflow.
 
 INPUTS = (*outcomes.INPUTS, "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
-SOURCES = (*outcomes.SOURCES, "extract_blinds.py", "blind_assets.py", "blind_manager.py",
-           "blind_history.py", "blind_populations.py", "blind_effects.py", "blind_cues.py", "blind_bursts.py",
-           "blind_sources.py", "blind_targets.py", "blind_casts.py", "blind_geometry.py", "blind_motion.py",
-           "team_history.py", "effect_participants.py", "resource_history.py", "resource_respawns.py",
-           "location_effects.py", "movement_effects.py", "movement_timeline.py", "movement_controls.py", "movement_wire.py",
-           "ability_resources.py", "charge_fields.py", "smoke_geometry.py", "smoke_fields.py", "firing_motion.py",
-           "extract_input_actions.py", "extract_input_events.py", "input_event.py", "input_releases.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("rounds", "phases", "clocks", "inventory", "teams", "references", "updates", "statistics", "amounts",
            "respawns", "ultimates", "source_references", "tracks", "cues", "bursts", "effects", "holds",
            "writes", "entries", "snapshot_writes", "snapshots")
@@ -97,15 +94,18 @@ class Report:
             self.emit("amounts", row)
         return timeline, signals, stats
 
-    def _sources(self, export, stream, entries, rows):
+    def _sources(self, export, stream, entries, rows, cue_hits):
         roster = stream.roster
         sources = Sources(roster, stream.slots, rows)
         for row in sources.references:
             self.emit("source_references", row)
         for row in sources.tracks.values():
             self.emit("tracks", row)
-        effects = Effects.read(export, roster, entries)
-        cues = Cues.read(export, roster)
+        # Cue packet IDs are already known. Capture their complete rows
+        # while locating effect IDs, then stream the effect packets alone.
+        packets = blind_cues.PendingCues(export, cue_hits, PENDING_LIMIT)
+        effects = Effects.read(export, roster, entries, collect=(packets,) if packets.markers else ())
+        cues = blind_cues.Cues.read(export, roster, pending=packets)
         for name, field, calls in (("effects", "effect_rows", effects.calls), ("cues", "cue_rows", cues.calls)):
             for row in calls:
                 self.counts[field] += len(row["windows"])
@@ -134,12 +134,14 @@ class Report:
     def _main(self, export, stream):
         managers = PendingRows(blind_populations.manager_mask)
         tracks = PendingRows(Sources.mask(stream.roster))
-        timeline, signals, stats = self._context(export, stream, managers, tracks)
+        cue_hits = blind_cues.pending_markers(stream.roster, PENDING_LIMIT)
+        holds = PendingTuples(blind_motion.hold_mask, blind_populations.COLUMNS, limit_bytes=PENDING_LIMIT)
+        timeline, signals, stats = self._context(export, stream, managers, tracks, cue_hits, holds)
         main = blind_populations.main_stream(export, stream.roster, rows=managers)
         for write in main.writes:
             self.counts["manager_rows"] += len(write["windows"])
             self.emit("writes", write)
-        sources, effects, cues = self._sources(export, stream, main.entries, tracks)
+        sources, effects, cues = self._sources(export, stream, main.entries, tracks, cue_hits)
         for entry in main.entries:
             rule = CONFIGS.get(entry["config_path"])
             i = entry["first_parent_ordinal"]
@@ -148,7 +150,7 @@ class Report:
             entry.update(phase=phase, source=source, effects=effects.connect(entry, rule),
                          participants=blind_targets.compare(stream.people, entry, source),
                          departure=blind_targets.departure(entry, signals))
-        motion = blind_motion.Motion.read(export, stream.roster, main.entries)
+        motion = blind_motion.Motion.read(export, stream.roster, main.entries, pending=holds)
         for hold in motion.holds:
             self.emit("holds", hold)
         valid = not self.reasons and all(e["status"] == "decoded" for e in main.entries)

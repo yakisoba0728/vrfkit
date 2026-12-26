@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from domain_report import source_files
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
 from input_item_evidence import Evidence
@@ -28,12 +29,7 @@ from wire_bits import WireError, column_records, iter_selected, load_net_guids, 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
           "payload_seconds", "raw_payload"]
-SOURCES = (
-    "extract_item_sequences.py", "input_equipment.py", "input_item_evidence.py", "input_item_runs.py",
-    "extract_input_actions.py", "extract_input_events.py", "input_event.py", "inventory_slots.py",
-    "replication_schema.py", "life_events.py", "ability_bindings.py", "extract_kill_ledger.py",
-    "wire_bits.py", "atomic_io.py", "movement_evidence.py",
-)
+SOURCES = source_files(__file__)
 
 
 def _writes(export, build, *, collect=()):

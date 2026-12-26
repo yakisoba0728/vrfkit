@@ -15,8 +15,8 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use crate::checkpoints::{
-    CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointTotals,
-    decode_checkpoint,
+    CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointSummary,
+    CheckpointTotals, decode_checkpoint,
 };
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
@@ -470,6 +470,56 @@ impl RowCounts {
     }
 }
 
+/// Decode one checkpoint chunk after the `seen` ones, handing `consumer` its
+/// events in the decoder's order and then its summary, which is returned.
+fn read_checkpoint(
+    payload: &[u8],
+    replay: &Replay<'_>,
+    options: ReadOptions,
+    seen: &CheckpointTotals,
+    snapshot: &mut Vec<u8>,
+    consumer: &mut impl FnMut(ReplayEvent<'_>) -> Result<(), CliError>,
+) -> Result<CheckpointSummary, CliError> {
+    let mut stats = ExportStats::default();
+    let decoded = decode_checkpoint(
+        payload,
+        replay,
+        seen.chunks,
+        CheckpointDecode {
+            schema_limits: options.schema_limits,
+            mode: CheckpointMode::Records {
+                movement_capture: options.movement_capture(),
+                field_row_offset: seen.field_rows,
+            },
+            scratch: snapshot,
+        },
+        &mut stats,
+        |output| {
+            let event = match &output {
+                CheckpointOutput::Metadata(metadata) => CheckpointEvent::Metadata(metadata),
+                CheckpointOutput::GuidEntry(row) => CheckpointEvent::GuidEntry(row),
+                CheckpointOutput::ExportGroup(row) => CheckpointEvent::ExportGroup(row),
+                CheckpointOutput::ExportField(row) => CheckpointEvent::ExportField(row),
+                CheckpointOutput::Records(checkpoint, buffers) => {
+                    let records = ReplayRecords::from_buffers(buffers);
+                    if records.is_empty() && buffers.checkpoint_blocks.is_empty() {
+                        return Ok(());
+                    }
+                    CheckpointEvent::Records {
+                        checkpoint,
+                        records,
+                        blocks: &buffers.checkpoint_blocks,
+                    }
+                }
+            };
+            consumer(ReplayEvent::Checkpoint(event))
+        },
+    )?;
+    let summary = decoded.into_summary(stats);
+    consumer(ReplayEvent::Checkpoint(CheckpointEvent::Summary(&summary)))?;
+    Ok(summary)
+}
+
 fn read_main_stream(
     metadata: Preamble,
     options: ReadOptions,
@@ -504,57 +554,14 @@ fn read_main_stream(
                 replay_data_trailing_bytes += unread as u64;
             }
             Chunk::Checkpoint(payload) if options.checkpoints => {
-                let mut checkpoint_stats = ExportStats::default();
-                let decoded = decode_checkpoint(
+                let summary = read_checkpoint(
                     payload,
                     &replay,
-                    checkpoints.chunks,
-                    CheckpointDecode {
-                        schema_limits: options.schema_limits,
-                        mode: CheckpointMode::Records {
-                            movement_capture: options.movement_capture(),
-                            field_row_offset: checkpoints.field_rows,
-                        },
-                        scratch: &mut snapshot,
-                    },
-                    &mut checkpoint_stats,
-                    |output| {
-                        let event = match output {
-                            CheckpointOutput::Metadata(metadata) => {
-                                CheckpointEvent::Metadata(metadata)
-                            }
-                            CheckpointOutput::GuidEntry(row) => {
-                                return consumer(ReplayEvent::Checkpoint(
-                                    CheckpointEvent::GuidEntry(&row),
-                                ));
-                            }
-                            CheckpointOutput::ExportGroup(row) => {
-                                return consumer(ReplayEvent::Checkpoint(
-                                    CheckpointEvent::ExportGroup(&row),
-                                ));
-                            }
-                            CheckpointOutput::ExportField(row) => {
-                                return consumer(ReplayEvent::Checkpoint(
-                                    CheckpointEvent::ExportField(&row),
-                                ));
-                            }
-                            CheckpointOutput::Records(checkpoint, buffers) => {
-                                let records = ReplayRecords::from_buffers(buffers);
-                                if records.is_empty() && buffers.checkpoint_blocks.is_empty() {
-                                    return Ok(());
-                                }
-                                CheckpointEvent::Records {
-                                    checkpoint,
-                                    records,
-                                    blocks: &buffers.checkpoint_blocks,
-                                }
-                            }
-                        };
-                        consumer(ReplayEvent::Checkpoint(event))
-                    },
+                    options,
+                    &checkpoints,
+                    &mut snapshot,
+                    &mut consumer,
                 )?;
-                let summary = decoded.into_summary(checkpoint_stats);
-                consumer(ReplayEvent::Checkpoint(CheckpointEvent::Summary(&summary)))?;
                 checkpoints.absorb(&summary);
             }
             Chunk::Checkpoint(_) => skipped_checkpoint_chunks += 1,

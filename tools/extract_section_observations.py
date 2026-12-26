@@ -17,6 +17,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, path_exists, run_json_cli, sha256_file as sha
+from domain_report import source_files
 from export_scan import declaration_members, grouped_declarations
 from wire_bits import (InputError, exact_ref, iter_selected, load_net_guids, parse_array,
                        raw_hex, text_mask, valid_window)
@@ -58,7 +59,7 @@ _CHECKSUM = FIELDS.index("compatible_checksum")
 _PACKET = FIELDS.index("packet_id")
 HEALTH_SECTION_PATH = "HealthDamageSection"
 INPUT_NAMES = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet", "net_guids.parquet")
-SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in ("wire_bits.py", "atomic_io.py"))]
+SOURCES = [Path(__file__).with_name(name) for name in source_files(__file__)]
 
 
 class IntegrityError(InputError):

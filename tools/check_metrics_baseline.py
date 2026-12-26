@@ -283,6 +283,110 @@ def compare(build: str, got: dict, want: dict) -> list[str]:
     return drift
 
 
+def _preflight(args) -> tuple[dict, dict, dict] | None:
+    """`(replays, stored document, selected builds)`, or None after saying why not."""
+    try:
+        replays, document = _inputs(args.baseline)
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return None
+    unknown = sorted(set(args.only or ()) - set(replays))
+    if unknown:
+        console(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
+        return None
+
+    if not args.exe.is_file():
+        console(f"executable not found: {args.exe}\n"
+                f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
+        return None
+    if COMPUTE_METRICS is None:
+        console(VALPLAY_HINT, file=sys.stderr)
+        return None
+    if not COMPUTE_METRICS.is_file():
+        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n{VALPLAY_HINT}", file=sys.stderr)
+        return None
+
+    builds = {k: v for k, v in replays.items()
+              if args.only is None or k in args.only}
+    if not builds:
+        console(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
+        return None
+    if not args.update and not args.baseline.is_file():
+        console(f"\nbaseline not found: {args.baseline}\n"
+                f"create it with --update", file=sys.stderr)
+        return None
+    if not args.update and sc.missing_sections(args.baseline, document, ("metrics",)):
+        return None
+    stored = document.get("metrics", {})
+    # Only a scoped update copies existing records. A full run can retire a
+    # build, and either kind of update can repair the records it replaces.
+    if args.update and args.only:
+        for build in sorted(stored.keys() - builds.keys()):
+            if build not in replays:
+                console(f"FAILED: metrics.{build} has no replay", file=sys.stderr)
+                return None
+            problems = sc.metric_problems(build, stored[build])
+            if problems:
+                console(f"FAILED: {problems[0]}", file=sys.stderr)
+                return None
+    return replays, document, builds
+
+
+def _run_builds(builds: dict, exe: Path, jobs: int) -> tuple[dict, list]:
+    """`({build: extracted metrics}, ["build: error"])`, printed as each finishes."""
+    print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
+          f"{jobs}-wide")
+    started = time.time()
+    results, failures = {}, []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for build, values, err in pool.map(
+            lambda kv: run_one(kv[0], sc.baseline_input(None, kv[1]), exe),
+            sorted(builds.items()),
+        ):
+            if values is None:
+                failures.append(f"{build}: {err}")
+                console(f"  {build}  PIPELINE FAILED  {err}")
+            else:
+                results[build] = values
+                console(f"  {build}  rounds={values['rounds_objective']:>3} "
+                        f"score={values['team_score']} "
+                        f"players={values['players']:>2} "
+                        f"kills={values['kills']:>4}")
+    print(f"elapsed {time.time() - started:.1f}s")
+    return results, failures
+
+
+def _update(args, replays: dict, stored: dict, results: dict) -> int:
+    metrics = merged_metrics(stored, results, args.only)
+    payload = {
+        "note": "Semantic metrics per build. See the module docstring: "
+                "framing counters cannot see a decoder that stops "
+                "producing values.",
+        "replays": replays,
+        "metrics": metrics,
+    }
+    atomic_write_text(
+        args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
+    kept = sorted(set(metrics) - set(results))
+    console(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
+            + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
+               if kept else ""))
+    return 0
+
+
+def _drift(want: dict, results: dict, only) -> list[str]:
+    drift = []
+    for build in sorted(results):
+        if build not in want:
+            drift.append(f"{build}: present in this run, absent from the baseline")
+        else:
+            drift.extend(compare(build, results[build], want[build]))
+    for build in sorted(want):
+        if build not in results and (only is None or build in only):
+            drift.append(f"{build}: in the baseline, MISSING from this run")
+    return drift
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
@@ -296,71 +400,12 @@ def main() -> int:
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
 
-    try:
-        replays, document = _inputs(args.baseline)
-    except ValueError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
+    ready = _preflight(args)
+    if ready is None:
         return 2
-    unknown = sorted(set(args.only or ()) - set(replays))
-    if unknown:
-        console(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
-        return 2
-
-    if not args.exe.is_file():
-        console(f"executable not found: {args.exe}\n"
-                f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
-        return 2
-    if COMPUTE_METRICS is None:
-        console(VALPLAY_HINT, file=sys.stderr)
-        return 2
-    if not COMPUTE_METRICS.is_file():
-        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n{VALPLAY_HINT}", file=sys.stderr)
-        return 2
-
-    builds = {k: v for k, v in replays.items()
-              if args.only is None or k in args.only}
-    if not builds:
-        console(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
-        return 2
-    if not args.update and not args.baseline.is_file():
-        console(f"\nbaseline not found: {args.baseline}\n"
-                f"create it with --update", file=sys.stderr)
-        return 2
-    if not args.update and sc.missing_sections(args.baseline, document, ("metrics",)):
-        return 2
+    replays, document, builds = ready
     stored = document.get("metrics", {})
-    # Only a scoped update copies existing records. A full run can retire a
-    # build, and either kind of update can repair the records it replaces.
-    if args.update and args.only:
-        for build in sorted(stored.keys() - builds.keys()):
-            if build not in replays:
-                console(f"FAILED: metrics.{build} has no replay", file=sys.stderr)
-                return 2
-            problems = sc.metric_problems(build, stored[build])
-            if problems:
-                console(f"FAILED: {problems[0]}", file=sys.stderr)
-                return 2
-
-    print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
-          f"{args.jobs}-wide")
-    started = time.time()
-    results, failures = {}, []
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for build, values, err in pool.map(
-            lambda kv: run_one(kv[0], sc.baseline_input(None, kv[1]), args.exe),
-            sorted(builds.items()),
-        ):
-            if values is None:
-                failures.append(f"{build}: {err}")
-                console(f"  {build}  PIPELINE FAILED  {err}")
-            else:
-                results[build] = values
-                console(f"  {build}  rounds={values['rounds_objective']:>3} "
-                        f"score={values['team_score']} "
-                        f"players={values['players']:>2} "
-                        f"kills={values['kills']:>4}")
-    elapsed = time.time() - started
-    print(f"elapsed {elapsed:.1f}s")
+    results, failures = _run_builds(builds, args.exe, args.jobs)
 
     # Invariants first: they are the point, and they apply even with --update.
     broken = []
@@ -384,36 +429,10 @@ def main() -> int:
         for msg in failures:
             console(f"    {msg}", file=sys.stderr)
         return 1
-
     if args.update:
-        metrics = merged_metrics(stored, results, args.only)
-        payload = {
-            "note": "Semantic metrics per build. See the module docstring: "
-                    "framing counters cannot see a decoder that stops "
-                    "producing values.",
-            "replays": replays,
-            "metrics": metrics,
-        }
-        atomic_write_text(
-            args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
-        kept = sorted(set(metrics) - set(results))
-        console(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
-                + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
-                   if kept else ""))
-        return 0
+        return _update(args, replays, stored, results)
 
-    want = stored
-
-    drift = []
-    for build in sorted(results):
-        if build not in want:
-            drift.append(f"{build}: present in this run, absent from the baseline")
-        else:
-            drift.extend(compare(build, results[build], want[build]))
-    for build in sorted(want):
-        if build not in results and (args.only is None or build in args.only):
-            drift.append(f"{build}: in the baseline, MISSING from this run")
-
+    drift = _drift(stored, results, args.only)
     if drift:
         console(f"\nFAILED: {len(drift)} metric(s) drifted from "
                 f"{args.baseline.name}", file=sys.stderr)

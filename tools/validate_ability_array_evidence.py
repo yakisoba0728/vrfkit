@@ -4,6 +4,9 @@ Usage: python tools/validate_ability_array_evidence.py EXPORT_DIR [...]
 The input directories contain fields.parquet. Every matching parent is checked
 for explicit array/element terminators, exact bit consumption, known member
 handles, and the member widths the descriptors declare (pinned in ROUTES).
+Blind member handles are read from each export's manifest by name and checksum
+(11.06 orders EffectID and SourceID differently). Exit 1 on any failure, else 2
+when no export holds a row of either route.
 """
 
 from __future__ import annotations
@@ -26,12 +29,13 @@ PATH = ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCa
         "MulticastSetPath.NetworkedProjectilePath", 2930105559)
 PATH_GROUP = "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath"
 
-#: route -> {member handle: (name, allowed widths, declared checksum)}
+#: route -> {member handle: (name, allowed widths, declared checksum)}. The blind
+#: handles are the 13.x order; `declared_specs` reads each export's own.
 ROUTES = {
     BLINDS: {
         3: ("BlindId", (32,), 2836858544),
         4: ("EffectID", (64,), 3321413110),
-        5: ("SourceID", (297,), 4130766059),
+        5: ("SourceID", (9, 297), 4130766059),  # an FName: hardcoded "None" or a string
         6: ("bLocalEffect", (1,), 2802682995),
         7: ("bTransient", (1,), 815378154),
         8: ("InitialDuration", (32,), 1370668337),
@@ -57,6 +61,11 @@ DECLARATIONS = {
         3: ("Velocity", 3164680651),
     }),
 }
+
+
+#: (path point?, member name) -> the handle `member_value` dispatches on.
+CANONICAL = {(route == PATH, name): handle for route, members in ROUTES.items()
+             for handle, (name, _, _) in members.items()}
 
 
 def member_value(handle: int, data: bytes, width: int, path_point: bool):
@@ -122,7 +131,7 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
             child_name = f"{row['field_name']}[{encoded_index - 1}].{name}"
             if child_name in children:
                 raise ValueError(f"duplicate child {child_name}")
-            column, value = member_value(handle, raw, width, path_point)
+            column, value = member_value(CANONICAL[path_point, name], raw, width, path_point)
             children[child_name] = (handle, width, raw, column, value)
             observations[(handle, width)] += 1
             fields += 1
@@ -140,16 +149,44 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
     return seen, observations, children
 
 
-def check_declarations(export: Path, rows: Counter) -> None:
-    paths = {group for route, (_, group, _) in DECLARATIONS.items() if rows[route]}
-    groups = main_declarations(load_manifest(export), paths=paths)
-    for route, (label, group, wanted) in DECLARATIONS.items():
-        if not rows[route]:
-            continue
-        observed = groups[group]
-        for handle, declaration in wanted.items():
-            if observed.get(handle) != declaration:
-                raise ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")
+def _blind_spec(members: dict) -> dict:
+    """`{wire handle: (name, widths, checksum)}` for one export's BlindManager."""
+    handles = {}
+    for handle, declaration in members.items():
+        handles.setdefault(declaration, []).append(handle)
+    wanted = [(BLINDS[1], None, BLINDS[2]), *ROUTES[BLINDS].values()]
+    spec = {}
+    for name, widths, checksum in wanted:
+        found = handles.get((name, checksum), [])
+        if len(found) != 1:
+            raise ValueError(f"BlindManager {name} (checksum {checksum}) declared {len(found)} times")
+        if widths:
+            spec[found[0]] = (name, widths, checksum)
+    return spec
+
+
+def declared_specs(export: Path) -> tuple[dict, dict]:
+    """`(specs, problems)`: the member spec each route of one export is read
+    with, and `{route, or None for the manifest: why}` for the unusable ones."""
+    specs = {PATH: ROUTES[PATH]}
+    try:
+        groups = main_declarations(load_manifest(export), paths={BLINDS[0], PATH_GROUP})
+    except (OSError, TypeError, ValueError) as exc:
+        return specs, {None: exc}
+    problems = {}
+    try:
+        specs[BLINDS] = _blind_spec(groups[BLINDS[0]])
+    except (KeyError, ValueError) as exc:
+        problems[BLINDS] = exc
+    label, group, wanted = DECLARATIONS[PATH[1]]
+    observed = groups.get(group)
+    if observed is None:
+        problems[PATH] = KeyError(group)
+    for handle, declaration in wanted.items():
+        if observed is not None and observed.get(handle) != declaration:
+            problems[PATH] = ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")
+            break
+    return specs, problems
 
 
 def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
@@ -207,6 +244,59 @@ def relevant_rows(export: Path, compare_typed: bool):
         yield row
 
 
+def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
+    """One export's report line; `(failed, inspected parent rows per route)`."""
+    failed = False
+    rows = Counter({key[1]: 0 for key in ROUTES})
+    elements = Counter()
+    members = Counter()
+    typed = Counter({key[1]: 0 for key in ROUTES})
+    pending = {key[1]: [] for key in ROUTES}
+    specs, problems = declared_specs(export)
+    seen = set()
+    for row in relevant_rows(export, compare_typed):
+        if compare_typed:
+            child_route = next(
+                (key[1] for key in ROUTES if row["group_path"] == key[0] and row["field_name"] is not None
+                 and row["field_name"].startswith(key[1] + "[")),
+                None,
+            )
+            if child_route:
+                pending[child_route].append(row)
+                continue
+        key = (row["group_path"], row["field_name"], row["compatible_checksum"])
+        if key not in ROUTES:
+            continue
+        seen.add(key)
+        if key not in specs:
+            pending[key[1]].clear()
+            continue
+        try:
+            count, observed, expected_children = inspect(row, specs[key])
+            if compare_typed:
+                compare_children(row, expected_children, pending[key[1]])
+                typed[key[1]] += len(expected_children)
+        except ValueError as exc:
+            failed = True
+            console(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
+            pending[key[1]].clear()
+            continue
+        pending[key[1]].clear()
+        rows[key[1]] += 1
+        elements[key[1]] += count
+        members.update({(key[1], handle, width): count for (handle, width), count in observed.items()})
+    if compare_typed and any(pending.values()):
+        failed = True
+        console(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
+    for route, why in problems.items():
+        if route is None or route in seen:
+            failed = True
+            console(f"{export}: declaration mismatch: {why}")
+    console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
+            f"typed_children={dict(typed)} members={dict(members)}")
+    return failed, rows
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exports", nargs="+", type=Path)
@@ -216,54 +306,21 @@ def main(argv=None) -> int:
     failed = False
     total_rows = Counter()
     for export in args.exports:
-        rows = Counter({key[1]: 0 for key in ROUTES})
-        elements = Counter()
-        members = Counter()
-        typed = Counter({key[1]: 0 for key in ROUTES})
-        pending = {key[1]: [] for key in ROUTES}
-        for row in relevant_rows(export, args.compare_typed):
-            if args.compare_typed:
-                child_route = next(
-                    (key[1] for key in ROUTES if row["group_path"] == key[0] and row["field_name"] is not None
-                     and row["field_name"].startswith(key[1] + "[")),
-                    None,
-                )
-                if child_route:
-                    pending[child_route].append(row)
-                    continue
-            key = (row["group_path"], row["field_name"], row["compatible_checksum"])
-            spec = ROUTES.get(key)
-            if spec is None:
-                continue
-            try:
-                count, observed, expected_children = inspect(row, spec)
-                if args.compare_typed:
-                    compare_children(row, expected_children, pending[key[1]])
-                    typed[key[1]] += len(expected_children)
-            except ValueError as exc:
-                failed = True
-                console(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
-                pending[key[1]].clear()
-                continue
-            pending[key[1]].clear()
-            rows[key[1]] += 1
-            elements[key[1]] += count
-            members.update({(key[1], handle, width): count for (handle, width), count in observed.items()})
-        if args.compare_typed and any(pending.values()):
-            failed = True
-            console(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
         try:
-            check_declarations(export, rows)
-        except (KeyError, OSError, TypeError, ValueError) as exc:
+            bad, rows = check_export(export, args.compare_typed)
+        except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
             failed = True
-            console(f"{export}: declaration mismatch: {exc}")
+            console(f"{export}: cannot read: {exc}")
+            continue
+        failed |= bad
         total_rows.update(rows)
-        console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
-                f"typed_children={dict(typed)} members={dict(members)}")
     if args.require_routes and any(total_rows[key[1]] == 0 for key in ROUTES):
         failed = True
         print(f"missing observed route: {dict(total_rows)}")
-    return 1 if failed else 0
+    if not failed and not sum(total_rows.values()):
+        print("no ActiveBlinds or projectile path row in any export: nothing was checked")
+        return 2
+    return int(failed)
 
 
 if __name__ == "__main__":

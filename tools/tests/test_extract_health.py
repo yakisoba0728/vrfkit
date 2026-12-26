@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, rewrite_parquet, run_cli
+from support import TempDirTestCase, expected_source_hashes, rewrite_parquet, run_cli
 import test_combat_actors as players
 import test_damage_calls as hits
 from test_extract_combat import call as hit, load
@@ -83,7 +83,7 @@ class HealthTests(TempDirTestCase):
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_before"]), {"manifest.json", "actors.parquet", "net_guids.parquet",
                                                           "fields.parquet"})
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"extract_health.py", "health_calls.py", "health_sources.py", "health_history.py",
                          "damage_calls.py", "damage_arrays.py", "reload_evidence.py"} <= set(tool.SOURCES))
         self.assertEqual(set(doc["output_sha256"]), {k + ".ndjson" for k in

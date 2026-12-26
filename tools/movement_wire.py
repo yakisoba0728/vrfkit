@@ -33,7 +33,9 @@ ROW = np.dtype([
 COUNTERS = ("movement_rpc_errors", "movement_component_streams", "movement_component_complete",
             "movement_component_errors", "movement_component_empty", "movement_component_envelopes",
             "movement_component_payload_bytes", "movement_component_unused_bits",
-            "movement_component_input_headers", "movement_component_discrepancy_headers")
+            "movement_component_input_headers", "movement_component_discrepancy_headers",
+            "movement_skipped_properties", "movement_skipped_property_bits", "movement_fast_forward_flags")
+_FOOTER = struct.Struct(f"<{2 + len(COUNTERS)}Q")
 
 
 def _take(stream, size):
@@ -69,7 +71,7 @@ def _compare(batch, rows):
 
 def consume(stream, export, manifest, visit):
     """Call visit(start_ordinal, rows) in bounded batches. Results stay provisional."""
-    if _take(stream, 8) != b"VRFMOV01":
+    if _take(stream, 8) != b"VRFMOV02":
         raise WireError("movement_pipe_version")
     length, = struct.unpack("<H", _take(stream, 2))
     if not length or _take(stream, length) != manifest["replay_build"].encode("utf-8"):
@@ -82,11 +84,11 @@ def consume(stream, export, manifest, visit):
             visit(count, rows)
             del rows  # Release up to 7.25 MiB of pipe data before the next read.
             count += len(batch)
-    if _take(stream, 8) != b"VRFEND01":
+    if _take(stream, 8) != b"VRFEND02":
         raise WireError("movement_pipe_footer")
     quality = manifest["quality"]
     expected = [quality["movement_rows"], quality["content_blocks_lost"], *(quality["sink"][k] for k in COUNTERS)]
-    observed = list(struct.unpack("<12Q", _take(stream, 96)))
+    observed = list(_FOOTER.unpack(_take(stream, _FOOTER.size)))
     if expected != observed or observed[0] != count or stream.read(1):
         raise WireError("movement_pipe_totals")
     return count

@@ -47,6 +47,27 @@ class IdentityTests(unittest.TestCase):
         index = ActorIdentityIndex([actor(),actor(20,2,'close'),actor(30,3)],[(0,prop())])
         self.assertEqual(index.resolve(100,40)['status'],'no_prior_player_state')
 
+    def test_a_wake_from_dormancy_keeps_the_lifetime(self):
+        rows = [actor(), actor(20, 2, 'dormant'), actor(30, 3)]
+        index = ActorIdentityIndex(rows, [(7, prop(15, 2))])
+        value = index.resolve(100, 40)
+        self.assertEqual((value['status'], value['player_state_ref'], value['actor_open_row']), ('resolved', 20, 0))
+        self.assertEqual(index.resolve(100, 30)['status'], 'resolved')
+        self.assertEqual(index.wakes, 1)
+
+    def test_a_second_open_without_dormancy_is_still_a_new_lifetime(self):
+        index = ActorIdentityIndex([actor(), actor(30, 3)], [(7, prop(15, 2))])
+        self.assertEqual(index.resolve(100, 40)['status'], 'no_prior_player_state')
+        self.assertEqual(index.wakes, 0)
+
+    def test_a_wake_as_another_class_is_a_conflict(self):
+        rows = [actor(), actor(20, 2, 'dormant'), actor(30, 3, group='/Game/Characters/Other')]
+        index = ActorIdentityIndex(rows, [(7, prop(15, 2))])
+        self.assertEqual(index.resolve(100, 25)['status'], 'resolved')
+        self.assertEqual(index.resolve(100, 40)['status'], 'ambiguous_actor_lifecycle')
+        closed = ActorIdentityIndex([*rows, actor(50, 5, 'close'), actor(60, 6)], [(7, prop(70, 7))])
+        self.assertEqual(closed.resolve(100, 80)['status'], 'resolved')
+
     def test_unknown_and_conflicting_latest_values_clear_identity(self):
         for extra,expected in [([(1,prop(20,2,None))],'untyped_player_state'),
                                ([(1,prop(20,2,20)),(2,prop(20,2,21))],'ambiguous_player_state')]:

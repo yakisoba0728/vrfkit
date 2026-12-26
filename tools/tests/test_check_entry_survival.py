@@ -22,6 +22,8 @@ SKIP = guard.normalize_type("FieldType::Skip")
 OLD = "/Game/Characters/Spy/S0/Ability_E/GameObject_Spy_E_Wire.GameObject_Spy_E_Wire_C"
 NEW = "/Game/Characters/Spy/S0/Ability_4/GameObject_Spy_4_Wire.GameObject_Spy_4_Wire_C"
 STATE = "/Script/ShooterGame.SomeStateComponent"
+BOMB = "/Game/GameModes/Bomb/BombGameState.BombGameState_C"
+ECONOMY = ("TeamEconomy", 338800366, 52)  # a committed table entry, so a run can judge it
 
 
 def table(group, name, ftype=BOOL):
@@ -47,6 +49,12 @@ def judge(replays, cat):
     overlay = guard.Overlay(cat)
     tally = guard.tally(replays, cat, overlay)
     return tally, guard.judge(tally, cat, overlay)
+
+
+def empty_expected(directory) -> Path:
+    path = directory / "empty.json"
+    path.write_text(json.dumps({"expected": []}), encoding="utf-8")
+    return path
 
 
 def run(replays, cat, expected=()):
@@ -204,7 +212,8 @@ class SamplingTests(unittest.TestCase):
         `MIN_CONTEXT` keeps a three-replay legacy build from failing."""
         cat = catalog(table(STATE, "bArmed"))
         reps = (many("12.08", 30, {STATE: [("bArmed", 11, 3)]})
-                + many("12.09", 3, {STATE: [("Other", 12, 4)]}))
+                + many("12.09", 3, {STATE: [("Other", 12, 4)]})
+                + many("12.10", 12, {STATE: [("bArmed", 11, 3)]}))  # judgeable, loses nothing
         _, judgement = judge(reps, cat)
         self.assertEqual(categories(judgement),
                          [("12.09", f"table|{STATE}|bArmed", "field-missing", False)])
@@ -214,7 +223,8 @@ class SamplingTests(unittest.TestCase):
     def test_a_move_seen_in_three_replays_is_weak(self):
         cat = catalog(table(OLD, "Deployed"))
         reps = (many("12.08", 30, {OLD: [("Deployed", 21, 17)]})
-                + many("12.09", 3, {NEW: [("Deployed", 21, 17)]}))
+                + many("12.09", 3, {NEW: [("Deployed", 21, 17)]})
+                + many("12.10", 12, {OLD: [("Deployed", 21, 17)]}))  # judgeable, loses nothing
         _, judgement = judge(reps, cat)
         self.assertEqual(categories(judgement),
                          [("12.09", f"table|{OLD}|Deployed", "moved", False)])
@@ -236,6 +246,26 @@ class SamplingTests(unittest.TestCase):
         # 1 + 1 + 20 = 22, then 12.01 brings it to 32: 12.00 stays out.
         self.assertEqual(guard.reference_window(builds, replays, 5), builds[4:0:-1])
         self.assertEqual(guard.reference_window(builds, replays, 1), [builds[0]])
+
+    def test_a_run_with_no_judgeable_build_has_nothing_to_judge(self):
+        cat = catalog(table(STATE, "bArmed"))
+        reps = many("13.01", 1, {STATE: [("bArmed", 11, 3)]}) + many("13.02", 1, {STATE: [("X", 1, 1)]})
+        code, out, err = run(reps, cat)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("judgeable builds (>= 10 replays, after the first): 0", out)
+        self.assertIn("nothing to judge", err)
+        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
+                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        code, out, err = run(reps, cat)
+        self.assertEqual(code, 0, err)
+        self.assertIn("judgeable builds (>= 10 replays, after the first): 1", out)
+
+    def test_judgeable_builds_that_judge_no_entry_have_nothing_to_judge(self):
+        cat = catalog(table(STATE, "bArmed"))
+        reps = many("13.01", 20, {STATE: []}) + many("13.02", 20, {STATE: []})
+        code, out, err = run(reps, cat)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("no (entry, build) pair was judged", err)
 
     def test_p_absent_is_the_hypergeometric_miss_probability(self):
         self.assertEqual(guard.p_absent(6, 3, 3), 1 / 20)
@@ -266,6 +296,33 @@ class ExpectedListTests(TempDirTestCase):
         code, _, err = run(reps, cat, expected=[dict(self.ITEM)])
         self.assertEqual(code, 1)
         self.assertIn("STALE", err)
+
+    def test_an_item_that_cannot_be_judged_is_not_applicable_not_stale(self):
+        """Absent build, or fewer replays than `MIN_CONTEXT`: nothing could match."""
+        cat = catalog(table(STATE, "bArmed"))
+        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
+                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]})
+                + many("13.03", 3, {STATE: [("Other", 12, 4)]}))
+        for build in ("14.00", "13.03", "13.01"):  # absent, too small, no reference window
+            with self.subTest(build=build):
+                code, out, err = run(reps, cat, expected=[dict(self.ITEM, build=build)])
+                self.assertEqual(code, 0, err)
+                self.assertIn("matched 0, stale 0, not applicable 1", out)
+        code, out, err = run(reps, cat, expected=[dict(self.ITEM)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("matched 0, stale 1, not applicable 0", out)
+        code, out, err = run(*self.scenario(), expected=[dict(self.ITEM)])
+        self.assertIn("matched 1, stale 0, not applicable 0", out)
+
+    def test_items_of_another_region_are_filtered_and_counted(self):
+        cat = catalog(table(STATE, "bArmed"))
+        reps = (many("china-13.01", 20, {STATE: [("bArmed", 11, 3)]})
+                + many("china-13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        items = [dict(self.ITEM), dict(self.ITEM, build="china-14.00")]
+        code, out, err = run_cli(lambda _: guard.run(reps, cat, items, guard.LoadStats(region="china")))
+        self.assertEqual(code, 0, err)
+        self.assertIn("expected list: 1 item(s): matched 0, stale 0, not applicable 1; "
+                      "1 of another region filtered", out)
 
     def test_an_item_without_a_reason_is_refused(self):
         tmp = self.tmp()
@@ -319,6 +376,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("0 field row(s) joining no group", out)
         self.assertIn("field(s) (0 without a name or checksum)", out)
         self.assertIn("OK:", out)
+
+    def test_a_wildcard_route_whose_checksum_changed_is_missing_not_vanished(self):
+        """Its context is the groups that carried the pair, not the pair itself,
+        or losing the declaration would also lose the evidence."""
+        route = guard.Entry("route", "*", "FocusProjectiles", 11)
+        reps = (many("13.01", 20, {STATE: [("FocusProjectiles", 11, 3)]})
+                + many("13.02", 20, {STATE: [("FocusProjectiles", 12, 3)]}))
+        _, judgement = judge(reps, catalog(route))
+        self.assertEqual(categories(judgement), [("13.02", route.key, "field-missing", True)])
+        self.assertEqual(run(reps, catalog(route))[0], 1)
 
     def test_checksum_and_group_only_contexts_count_every_replay(self):
         """Checksum contexts come from groups carried anywhere in the input,
@@ -429,7 +496,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(kinds["checksum"]), int(re.search(
             r"FieldType\); (\d+)\]", guard.CHECKSUM_RS.read_text(encoding="utf-8")).group(1)))
         self.assertEqual(len(kinds["route"]), int(re.search(
-            r"const ALL: \[Self; (\d+)\]", guard.ROUTES_RS.read_text(encoding="utf-8")).group(1)))
+            r"measured_routes!\s*\{\s*(\d+);", guard.ROUTES_RS.read_text(encoding="utf-8")).group(1)))
         self.assertGreater(len(kinds["alias"]), 0)
         self.assertGreater(len(kinds["remap"]), 0)
 
@@ -454,40 +521,27 @@ class ParseTests(unittest.TestCase):
                '/B.B_C",\n        "/Game/C.C_C",\n    ),\n];\n')
         self.assertEqual(guard.parse_group_aliases(src), [("/Game/A/B.B_C", "/Game/C.C_C")])
 
-    def test_routes_must_add_up_to_the_route_list(self):
-        routes = "pub(super) const ALL: [Self; 2] = [\n    Self::One,\n    Self::Two,\n];\n"
-        blobs = ('fn measured_array_route(\n) {\n    let route = match (a, b, c) {\n'
-                 '        ("/G", "P", Some(1_2)) => MeasuredArrayRoute::One,\n'
-                 "        _ => return None,\n    };\n}\n")
-        rpc = ('let x = self.admits(MeasuredArrayRoute::Two)\n'
-               '    && param_group_path_ref == Some("/G:F")\n'
-               '    && param_name == Some("N")\n    && param_checksum == Some(3);\n')
-        parsed = guard.parse_routes(blobs, rpc, routes)
-        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
-                         [("/G", "P", 12), ("/G:F", "N", 3)])
-        with self.assertRaises(guard.EntryParseError):
-            guard.parse_routes(blobs, "", routes)
+    ROUTES = """measured_routes! { 3;
+        One => route_children_one, "one", Property("*", "P", 1_2);
+        Two => route_children_two, "two", Rpc("/G:F", "N", 3);
+        Three => route_children_three, "three", Nested("/H", "S", 4);
+    }
+"""
 
-    def test_routes_follow_param_route_classify_and_string_consts(self):
-        routes = "pub(super) const ALL: [Self; 1] = [\n    Self::Two,\n];\n"
-        blobs = "fn measured_array_route() {\n}\n"
-        rpc = (
-            'const TWO_GROUP: &str = "/G:F";\n'
-            'impl ParamRoute {\n'
-            '    fn classify() -> Self {\n'
-            '        Self {\n'
-            '            two: param_group_path == Some(TWO_GROUP)\n'
-            '                && param_name == Some("N")\n'
-            '                && param_checksum == Some(3_4),\n'
-            '        }\n'
-            '    }\n'
-            '}\n'
-            'let x = route.two && self.admits(MeasuredArrayRoute::Two);\n'
-        )
-        parsed = guard.parse_routes(blobs, rpc, routes)
-        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed], [("/G:F", "N", 34)])
+    def test_property_rpc_and_nested_routes_use_the_same_descriptor_format(self):
+        parsed = guard.parse_routes(self.ROUTES)
+        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
+                         [("*", "P", 12), ("/G:F", "N", 3), ("/H", "S", 4)])
+
+    def test_routes_must_be_complete_unique_and_parse_in_full(self):
+        for before, after in [
+                ("3;", "4;"), ("Two =>", "One =>"), ("Rpc", "Invalid"),
+                ("route_children_one", "route_children_two"), ('"one"', '"two"'),
+                ("1_2", "4"), ("1_2", "CRC"), ("Nested(", "unparsed Nested(")]:
+            with self.subTest(before=before), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace(before, after))
         with self.assertRaises(guard.EntryParseError):
-            guard.parse_routes(blobs, rpc.replace("TWO_GROUP", "MISSING_GROUP", 1), routes)
+            guard.parse_routes(self.ROUTES * 2)
 
 
 def write_export(directory: Path, build: str, main: dict, checkpoint=None):
@@ -552,8 +606,8 @@ class RegionTests(TempDirTestCase):
         root = self.tmp() / "exports"
         write_committed_findings(root)
         for i in range(2):
-            write_export(root / f"cn{i}", "china-13.02", {STATE: [("bArmed", 11, 3)]})
-        write_export(root / "cn-old", "china-13.01", {STATE: [("bArmed", 11, 3)]})
+            write_export(root / f"cn{i}", "china-13.02", {BOMB: [ECONOMY]})
+        write_export(root / "cn-old", "china-13.01", {BOMB: [ECONOMY]})
         return root
 
     def test_a_china_export_in_the_root_does_not_fail_a_global_run(self):
@@ -592,14 +646,14 @@ class RegionTests(TempDirTestCase):
                 guard.parse_compare(values, region)
 
     def test_a_china_compare_selects_the_china_exports_not_the_global_ones(self):
+        self.enterContext(mock.patch.object(guard, "MIN_CONTEXT", 1))  # one replay a build
         self.enterContext(repo_catalog())
         root = self.write_mixed_root()
         code, out, err = run_cli(
             guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
             "china-13.02", "--expected", root.parent / "none.json")
         self.assertEqual(code, 1, out + err)  # the missing expected list is its own failure
-        empty = root.parent / "empty-expected.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(root.parent)
         code, out, err = run_cli(
             guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
             "china-13.02", "--expected", empty)
@@ -615,9 +669,9 @@ class RegionTests(TempDirTestCase):
         self.assertIn("names global releases but --region is china", err)
 
     def test_the_china_region_judges_only_china_and_reports_the_rest(self):
+        self.enterContext(mock.patch.object(guard, "MIN_CONTEXT", 1))  # one replay a build
         root = self.write_mixed_root()
-        empty = root.parent / "empty.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(root.parent)
         code, out, err = run_cli(guard.main, "--root", root, "--region", "china", "--expected", empty)
         self.assertEqual(code, 0, out + err)
         self.assertIn("region: china; exports skipped as another region: 36", out)
@@ -640,11 +694,10 @@ class RegionTests(TempDirTestCase):
                                      ("china-13.02", 15, "cn-b"),
                                      ("china-13.03", 15, "cn-c")):
             for i in range(count):
-                write_export(root / f"{prefix}{i}", build, {STATE: [("bArmed", 11, 3)]})
+                write_export(root / f"{prefix}{i}", build, {BOMB: [ECONOMY]})
         write_export(root / "global-old", "12.08", {STATE: [("bArmed", 11, 3)]})
         write_export(root / "global-a", "13.01", {STATE: [("bArmed", 11, 3)]})
-        empty = tmp / "empty.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(tmp)
         report = tmp / "report.json"
         code, out, err = run_cli(
             guard.main, "--root", str(root), "--root", str(root), "--region", "china",
@@ -725,8 +778,7 @@ class LoadTests(TempDirTestCase):
         root = tmp / "exports"
         write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
         self.write_incomplete(root / "b", "13.02")
-        empty = tmp / "empty.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(tmp)
         code, out, err = run_cli(guard.main, "--root", root, "--expected", empty)
         self.assertEqual(code, 1, out + err)
         self.assertIn("with 6 field(s) (4 without a name or checksum)", out)
@@ -765,6 +817,7 @@ class LoadTests(TempDirTestCase):
                     self.assertEqual(report.read_bytes(), b"keep")
 
     def test_compare_checks_group_shapes_only_in_selected_releases(self):
+        self.enterContext(mock.patch.object(guard, "MIN_CONTEXT", 1))  # one replay a build
         root = self.tmp()
         for build in ("13.00", "13.01", "13.02"):
             write_export(root / build, build, {STATE: []})
@@ -774,9 +827,13 @@ class LoadTests(TempDirTestCase):
             del group["fields"]
             if build == "13.00":
                 group["path"] = 123
+            else:  # something to judge in the two compared releases
+                name, checksum, handle = ECONOMY
+                data["net_field_export_groups"].append(
+                    {"path": BOMB, "path_name_index": 1, "fields": [
+                        {"handle": handle, "name": name, "compatible_checksum": checksum}]})
             path.write_text(json.dumps(data), encoding="utf-8")
-        expected = root / "empty.json"
-        expected.write_text('{"expected": []}', encoding="utf-8")
+        expected = empty_expected(root)
         code, out, err = run_cli(guard.main, "--root", root, "--compare", "13.01", "13.02",
                                  "--expected", expected)
         self.assertEqual(code, 0, out + err)
@@ -804,6 +861,30 @@ class LoadTests(TempDirTestCase):
         self.assertEqual([p.name for p in found], ["a"])
         self.assertEqual([p.name for p in stats.skipped], [".a.vrfkit-staging-12-3"])
 
+    def test_unfinished_child_directories_are_counted_and_listed(self):
+        self.enterContext(repo_catalog())
+        root = self.tmp() / "exports"
+        write_committed_findings(root)
+        code, out, _ = run_cli(guard.main, "--root", root)
+        self.assertIn("unfinished (tables without manifest.json): 0", out)
+        (root / "interrupted").mkdir()
+        (root / "interrupted" / "fields.parquet").write_bytes(b"")
+        (root / "empty").mkdir()
+        code, out, _ = run_cli(guard.main, "--root", root)
+        self.assertIn("unfinished (tables without manifest.json): 1", out)
+        self.assertIn("interrupted", out)
+
+    def test_unencodable_directory_names_print_on_a_strict_console(self):
+        self.enterContext(repo_catalog())
+        root = self.tmp() / "exports"
+        write_committed_findings(root)
+        (root / "\uacb0\uacfc").mkdir()
+        (root / "\uacb0\uacfc" / "fields.parquet").write_bytes(b"")
+        (root / ".\uacb0\uacfc.vrfkit-previous-4242-7").mkdir()
+        code, out, err = run_cli(guard.main, "--root", root, encoding="cp1252")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(r"\uacb0\uacfc.vrfkit-previous", out)
+
     def test_duplicate_version_and_compare_errors_keep_their_precedence(self):
         """A wrong compare set still reports the compare error before the
         duplicate-version error the same input raises on a normal run."""
@@ -818,8 +899,7 @@ class LoadTests(TempDirTestCase):
             "net_field_export_groups": [{"path": STATE, "fields": [
                 {"handle": 3, "name": "bArmed", "compatible_checksum": 11}]}]}),
             encoding="utf-8")
-        empty = tmp / "empty.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(tmp)
         code, _, err = run_cli(guard.main, "--root", str(root), "--expected", str(empty))
         self.assertEqual(code, 2)
         self.assertIn("two build strings carry the same version", err)
@@ -837,8 +917,7 @@ class LoadTests(TempDirTestCase):
         tmp = self.tmp()
         root = tmp / "exports"
         write_committed_findings(root)
-        empty = tmp / "empty.json"
-        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        empty = empty_expected(tmp)
         report = tmp / "report.json"
         focused = ["--root", str(root), "--compare", "13.01", "13.02"]
         self.assertEqual(run_cli(

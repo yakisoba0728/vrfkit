@@ -849,10 +849,11 @@ class MainTests(TempDirTestCase):
     when required."""
 
     def run_main(self, root: Path, *extra: str, corpus_dir: str | None = None,
-                 require: str | None = None, encoding=None):
-        current = measurement(actor_closes=0)
-        self.assertEqual(guard.cross_checks(current["counters"], current["parquet"]), [],
-                         "the stand-in measurement must reach the update")
+                 require: str | None = None, encoding=None, current=None):
+        if current is None:
+            current = measurement(actor_closes=0)
+            self.assertEqual(guard.cross_checks(current["counters"], current["parquet"]), [],
+                             "the stand-in measurement must reach the update")
         with patch.dict(os.environ), patch.object(guard, "measure", return_value=current) as measured:
             os.environ.pop("VRFKIT_CORPUS_DIR", None)
             os.environ.pop("VRFKIT_REQUIRE_CORPUS", None)
@@ -902,6 +903,47 @@ class MainTests(TempDirTestCase):
         self.assertEqual(measured.call_args.args[1], root / "match.vrf")
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["replay"], "match.vrf")
+
+    def test_a_figure_never_measured_is_not_pinned(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        code, output, measured = self.run_main(
+            root, "--replay", "match.vrf", "--update", corpus_dir=str(root),
+            current=measurement(actor_closes=0, struct_blobs_decoded=None))
+        measured.assert_called_once()
+        self.assertEqual(code, 1, output)
+        self.assertIn("struct_blobs_decoded", output)
+        self.assertFalse((root / "baseline.json").exists())
+
+    def test_update_cannot_pin_a_summary_that_disagrees_with_its_parquet(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        baseline = root / "baseline.json"
+        original = json.dumps(dict(measurement(actor_closes=0), replay="match.vrf")).encode()
+        baseline.write_bytes(original)
+        code, output, measured = self.run_main(
+            root, "--update", corpus_dir=str(root),
+            current=measurement(actor_closes=0, movement_rows=2))
+        measured.assert_called_once()
+        self.assertEqual(code, 1, output)
+        self.assertIn("CROSS-CHECK FAILED: 1", output)
+        self.assertIn("Movement rows: summary says 2, Parquet holds 1", output)
+        self.assertEqual(baseline.read_bytes(), original)
+
+    def test_another_replay_is_not_pinned_under_the_stored_name(self):
+        root = self.tmp()
+        for name in ("match.vrf", "other.vrf"):
+            (root / name).write_bytes(b"replay")
+        stored = json.dumps(dict(measurement(actor_closes=0), replay="match.vrf"))
+        for name, expected in (("other.vrf", 2), ("match.vrf", 0)):
+            (root / "baseline.json").write_text(stored, encoding="utf-8")
+            with self.subTest(name=name):
+                code, output, measured = self.run_main(root, "--replay", name, "--update",
+                                                       corpus_dir=str(root))
+                self.assertEqual((code, measured.called), (expected, not expected), output)
+                if expected:
+                    self.assertIn("pins match.vrf", output)
+                    self.assertEqual((root / "baseline.json").read_text(encoding="utf-8"), stored)
 
     def test_replay_name_survives_pinning_and_comparison_on_a_restricted_console(self):
         root = self.tmp()

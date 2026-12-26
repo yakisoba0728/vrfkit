@@ -48,7 +48,7 @@ fn main() {
         assert_eq!(group.fields.len(), 32);
     }
     assert_eq!(cache.field_slot_count(), GROUPS as usize * 32);
-    assert_eq!(cache.schema_generation(), u64::from(GROUPS * (ROUNDS + 1)));
+    assert_eq!(cache.schema_generation(), u64::from(GROUPS));
     println!(
         "{{\"mode\":\"{}\",\"groups\":{},\"redeclarations\":{},\"slots_per_group\":32,\"seconds\":{:.9}}}",
         mode,

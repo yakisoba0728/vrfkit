@@ -115,6 +115,42 @@ class BaselineSchemaTests(TempDirTestCase):
         problems = schemas.validate_repository(root)
         self.assertIn("build_1106.json: branch does not identify build 11.06", problems)
 
+    def test_each_disagreement_between_baselines_is_reported(self):
+        def corpus_total(doc):
+            doc["totals"]["blocks"] += 1
+
+        def corpus_branch(doc):
+            doc["branches"] = {name: n + 1 for name, n in doc["branches"].items()}
+
+        def replay(doc):
+            doc["replay"] = "other.vrf"
+
+        def counter(doc):
+            doc["counters"]["content_blocks"] += 1
+
+        def parquet(doc):
+            doc["parquet"]["fields"]["rows"] += 1
+
+        def metrics(build):
+            return lambda doc: doc["replays"].update({build: "other.vrf"})
+
+        self.assertIn("12.10", schemas.BUILDS)
+        for name, change, problem in (
+                ("build_1311.json", corpus_total, "build_1311.json: totals do not sum per_file entries"),
+                ("build_1311.json", corpus_branch, "build_1311.json: branches do not count per_file entries"),
+                ("checkpoint_02d4d478.json", replay, "export/checkpoint baselines name different replays"),
+                ("checkpoint_02d4d478.json", counter, "export/checkpoint counter content_blocks disagrees"),
+                ("checkpoint_02d4d478.json", parquet, "export/checkpoint fields.parquet disagrees"),
+                ("bench.json", replay, "bench/export baselines name different replays"),
+                ("metrics_builds.json", metrics("12.10"), "metrics/build baseline replay disagrees for 12.10"),
+                ("metrics_builds.json", metrics("13.01"), "metrics/export baseline replay disagrees for 13.01")):
+            with self.subTest(problem=problem):
+                root = self._copy_baselines()
+                doc = json.loads((root / name).read_text(encoding="utf-8"))
+                change(doc)
+                (root / name).write_text(json.dumps(doc), encoding="utf-8")
+                self.assertIn(problem, schemas.validate_repository(root))
+
     def test_unknown_baseline_json_fails_closed(self):
         root = self.tmp()
         (root / "unvalidated.json").write_text("{}", encoding="utf-8")

@@ -39,12 +39,17 @@ class CheckAsciiTests(TempDirTestCase):
             f"OK: {len(tracked)} tracked Rust file(s), ASCII only\n",
         )
         self.assertEqual(result.stderr, "")
+        default = self.run_checker()
+        self.assertEqual((default.returncode, default.stdout, default.stderr), (0, result.stdout, ""))
 
     def test_explicit_temporary_fixture_is_detected_from_nested_directory(self):
         directory = self.tmp()
         fixture = directory / "planted.rs"
         fixture.write_bytes(b"// planted: \xc3\xa9\n")
 
+        without_check = self.run_checker("--path", str(fixture))
+        self.assertEqual(without_check.returncode, 2)
+        self.assertIn("--path requires --check", without_check.stderr)
         result = self.run_checker("--check", "--path", str(fixture))
 
         self.assertEqual(result.returncode, 1)

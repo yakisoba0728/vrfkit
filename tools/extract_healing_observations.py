@@ -8,12 +8,12 @@ from __future__ import annotations
 import bisect, collections, json, re
 from contextlib import closing
 from operator import itemgetter
-from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_section_observations as sections
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
 from wire_bits import InputError, iter_selected, load_net_guids, text_mask
@@ -66,8 +66,7 @@ INPUT_NAMES = (
     "actors.parquet",
     "net_guids.parquet",
 )
-SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
-    "extract_section_observations.py", "wire_bits.py", "atomic_io.py", "player_identity.py"))]
+SOURCES = [TOOLS / name for name in source_files(__file__)]
 
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
@@ -584,8 +583,8 @@ def extract(export, *, array=list):
 
 def summary(d, out):
     yield f"wrote {out} ({d['counts']['main_coordinate_groups']} observations)"
-    for key in ("source_status", "recipient_lifecycle_status", "source_edge_status"):
-        yield f"  {key}: {json.dumps(d['counts'][key], sort_keys=True)}"
+    for key, value in d["counts"].items():
+        yield f"  {key}: {json.dumps(value, sort_keys=True)}"
 
 
 def main(argv=None):

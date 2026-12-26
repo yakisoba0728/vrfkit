@@ -34,8 +34,9 @@ only its declared bytes and leaves the rest of the buffer initialized for
 the next compressed chunk. The buffer is released before the checkpoint pass.
 
 For `export --checkpoints`, a third independent cursor reads only checkpoint
-bodies. The checkpoint decode pass still runs beside the main pass, starts a
-fresh parser state for each snapshot and writes separate checkpoint tables.
+bodies. The checkpoint decode pass runs beside the main pass, or after it
+under `--low-resource`. It starts a fresh parser state for each snapshot and
+writes separate checkpoint tables.
 It retains one reusable encoded checkpoint buffer, plus the current decoded
 snapshot. Main data, checkpoint identity and output ordering are unchanged.
 

@@ -1599,6 +1599,11 @@ mod tests {
                     &b"\xc3\x28"[..],
                     Err(BitError::InvalidString { position: offset }),
                 ),
+                // Cut inside a code point: no next scratch buffer completes it.
+                (
+                    &b"ab\xf0\x9f\x98"[..],
+                    Err(BitError::InvalidString { position: offset }),
+                ),
             ] {
                 let mut wire = (payload.len() as i32).to_le_bytes().to_vec();
                 wire.extend_from_slice(payload);

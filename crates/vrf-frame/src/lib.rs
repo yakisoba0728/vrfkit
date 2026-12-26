@@ -249,6 +249,109 @@ pub fn walk_frames_with_exports(
     )
 }
 
+/// The consumer bundle's rule: `seconds * 1000` in f64, rounded half away from
+/// zero. Outside u32 ms after rounding is refused, not saturated (-1.0 s would
+/// read as the first frame). `None` when not finite.
+#[inline]
+fn frame_time_ms(seconds: f32) -> Result<Option<u32>, FrameError> {
+    if !seconds.is_finite() {
+        return Ok(None);
+    }
+    let ms = (f64::from(seconds) * 1000.0).round();
+    if ms < 0.0 || ms > f64::from(u32::MAX) {
+        return Err(FrameError::TimeOutOfRange { seconds });
+    }
+    Ok(Some(ms as u32))
+}
+
+/// Everything between `timeSeconds` and the first packet, in wire order:
+/// ExportData (applied to `cache`), the level names (kept in `meta` when
+/// `DETAIL`) and the skipped sections, whose tallies it returns.
+#[inline]
+fn read_frame_sections<const DETAIL: bool>(
+    reader: &mut BitReader<'_>,
+    cache: &mut NetGuidCache,
+    flags: u32,
+    meta: &mut FrameMeta,
+    first_packet_index: u32,
+    on_export: &mut impl FnMut(FrameExport<'_>),
+) -> Result<FrameSkips, FrameError> {
+    let _ = vrf_schema::read_net_field_exports_with(reader, cache, |command| {
+        on_export(FrameExport {
+            frame_index: meta.frame_index,
+            time_ms: meta.time_ms,
+            first_packet_index,
+            command,
+        });
+    })?;
+    let _ = vrf_schema::read_export_guids(reader, cache)?;
+    meta.streaming_levels.clear();
+    read_streaming_level_fixes(
+        reader,
+        (flags & FLAG_HAS_STREAMING_FIXES) != 0,
+        DETAIL.then_some(&mut meta.streaming_levels),
+    )?;
+
+    let (external_data_blobs, external_data_bytes) = read_external_data(reader)?;
+    let game_specific_bytes =
+        read_game_specific_frame_data(reader, (flags & FLAG_GAME_SPECIFIC_FRAME_DATA) != 0)?;
+    Ok(FrameSkips {
+        external_data_blobs,
+        external_data_bytes,
+        game_specific_bytes,
+    })
+}
+
+/// A packet's `seenLevelIndex` and bytes.
+type WirePacket<'a> = (Option<u32>, &'a [u8]);
+
+/// One packet-loop entry: its `seenLevelIndex` (with streaming fixes) and its
+/// bytes, a slice of `data`, which `reader` reads; `None` at the zero-size
+/// terminator.
+#[inline]
+fn read_packet<'a>(
+    reader: &mut BitReader<'_>,
+    data: &'a [u8],
+    has_streaming_fixes: bool,
+) -> Result<Option<WirePacket<'a>>, FrameError> {
+    let seen_level_index = if has_streaming_fixes {
+        Some(reader.read_int_packed()?)
+    } else {
+        None
+    };
+
+    let packet_size = reader.read_i32()?;
+    if packet_size == 0 {
+        return Ok(None);
+    }
+    if packet_size < 0 {
+        return Err(FrameError::NegativePacketSize { size: packet_size });
+    }
+    if packet_size > MAX_PACKET_SIZE_BYTES {
+        return Err(FrameError::PacketTooLarge {
+            size: packet_size,
+            max: MAX_PACKET_SIZE_BYTES,
+        });
+    }
+
+    let packet_size_usize = packet_size as usize;
+    let bit_count = (packet_size_usize as u64) * 8;
+    if reader.bits_remaining() < bit_count {
+        return Err(FrameError::Truncated {
+            context: "packet data",
+            needed: packet_size_usize,
+            available: (reader.bits_remaining() / 8) as usize,
+        });
+    }
+
+    // Every frame read, ExportData included, is whole bytes.
+    debug_assert_eq!(reader.position() % 8, 0);
+    let byte_offset = (reader.position() / 8) as usize;
+    let packet_data = &data[byte_offset..byte_offset + packet_size_usize];
+    reader.skip_bits(bit_count)?;
+    Ok(Some((seen_level_index, packet_data)))
+}
+
 /// The one walk. `DETAIL` decides whether level names and the current level
 /// index are kept; the non-detailed walk skips the index instead of reading it.
 fn walk<const DETAIL: bool>(
@@ -259,7 +362,6 @@ fn walk<const DETAIL: bool>(
     mut on_packet: impl FnMut(DemoPacket<'_>, &FrameMeta, Option<u32>, &mut NetGuidCache),
 ) -> Result<FrameWalk, FrameError> {
     let has_streaming_fixes = (flags & FLAG_HAS_STREAMING_FIXES) != 0;
-    let has_game_specific = (flags & FLAG_GAME_SPECIFIC_FRAME_DATA) != 0;
 
     let mut reader = BitReader::new(data);
     let mut packet_index: u32 = 0;
@@ -280,85 +382,25 @@ fn walk<const DETAIL: bool>(
         } else {
             reader.skip_bits(32)?;
         }
-        let time_seconds = reader.read_f32()?;
-        meta.time_seconds = time_seconds;
-        // The consumer bundle's rule: `seconds * 1000` in f64, rounded half away
-        // from zero. Outside u32 ms after rounding is refused, not saturated
-        // (-1.0 s would read as the first frame); non-finite is 0 ms, counted.
-        let time_ms = if time_seconds.is_finite() {
-            let ms = (f64::from(time_seconds) * 1000.0).round();
-            if ms < 0.0 || ms > f64::from(u32::MAX) {
-                return Err(FrameError::TimeOutOfRange {
-                    seconds: time_seconds,
-                });
-            }
-            ms as u32
-        } else {
+        meta.time_seconds = reader.read_f32()?;
+        let time_ms = frame_time_ms(meta.time_seconds)?.unwrap_or_else(|| {
             non_finite_times += 1;
             0
-        };
+        });
         meta.time_ms = time_ms;
 
-        let _ = vrf_schema::read_net_field_exports_with(&mut reader, cache, |command| {
-            on_export(FrameExport {
-                frame_index: meta.frame_index,
-                time_ms,
-                first_packet_index: packet_index,
-                command,
-            });
-        })?;
-        let _ = vrf_schema::read_export_guids(&mut reader, cache)?;
-        meta.streaming_levels.clear();
-        read_streaming_level_fixes(
+        skipped.absorb(read_frame_sections::<DETAIL>(
             &mut reader,
-            has_streaming_fixes,
-            DETAIL.then_some(&mut meta.streaming_levels),
-        )?;
+            cache,
+            flags,
+            &mut meta,
+            packet_index,
+            &mut on_export,
+        )?);
 
-        let (blobs, bytes) = read_external_data(&mut reader)?;
-        skipped.external_data_blobs += blobs;
-        skipped.external_data_bytes += bytes;
-
-        skipped.game_specific_bytes +=
-            read_game_specific_frame_data(&mut reader, has_game_specific)?;
-
-        loop {
-            let seen_level_index = if has_streaming_fixes {
-                Some(reader.read_int_packed()?)
-            } else {
-                None
-            };
-
-            let packet_size = reader.read_i32()?;
-            if packet_size == 0 {
-                break;
-            }
-            if packet_size < 0 {
-                return Err(FrameError::NegativePacketSize { size: packet_size });
-            }
-            if packet_size > MAX_PACKET_SIZE_BYTES {
-                return Err(FrameError::PacketTooLarge {
-                    size: packet_size,
-                    max: MAX_PACKET_SIZE_BYTES,
-                });
-            }
-
-            let packet_size_usize = packet_size as usize;
-            let bit_count = (packet_size_usize as u64) * 8;
-            if reader.bits_remaining() < bit_count {
-                return Err(FrameError::Truncated {
-                    context: "packet data",
-                    needed: packet_size_usize,
-                    available: (reader.bits_remaining() / 8) as usize,
-                });
-            }
-
-            // Every frame read, ExportData included, is whole bytes.
-            debug_assert_eq!(reader.position() % 8, 0);
-            let byte_offset = (reader.position() / 8) as usize;
-            let packet_data = &data[byte_offset..byte_offset + packet_size_usize];
-            reader.skip_bits(bit_count)?;
-
+        while let Some((seen_level_index, packet_data)) =
+            read_packet(&mut reader, data, has_streaming_fixes)?
+        {
             let index = packet_index;
             packet_index = packet_index
                 .checked_add(1)
@@ -848,6 +890,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [(None, 4), (None, 4)]);
+    }
+
+    #[test]
+    fn packet_extent_checks_precede_reading_or_delivering_the_payload() {
+        let flags = FLAG_HAS_STREAMING_FIXES | FLAG_GAME_SPECIFIC_FRAME_DATA;
+        let data = build_frame(flags, 1.0, &[0, 0], &[], &[], &[&[0; 2048]]);
+        let mut sizes = Vec::new();
+        iter_demo_frames(&data, flags, &mut NetGuidCache::new(), |p, _| {
+            sizes.push(p.data.len())
+        })
+        .unwrap();
+        assert_eq!(sizes, [2048]);
+
+        let prefix = build_frame(flags, 1.0, &[0, 0], &[], &[], &[]);
+        for size in [2048i32, 2049] {
+            let mut frame = prefix[..prefix.len() - 4].to_vec();
+            frame.extend_from_slice(&size.to_le_bytes());
+            frame.extend_from_slice(&[0; 5]);
+            let error = iter_demo_frames(&frame, flags, &mut NetGuidCache::new(), |_, _| {
+                panic!("invalid packet delivered")
+            })
+            .unwrap_err();
+            if size == 2048 {
+                assert!(matches!(
+                    error,
+                    FrameError::Truncated {
+                        context: "packet data",
+                        needed: 2048,
+                        available: 5
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    FrameError::PacketTooLarge {
+                        size: 2049,
+                        max: 2048
+                    }
+                ));
+            }
+        }
     }
 
     #[test]

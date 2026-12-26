@@ -5,6 +5,8 @@ main stream and snapshots. Every selected UniqueId contributes one result.
 Observers must agree with their own Subject and be absent from the player
 list. Observer counts are a subset of the totals.
 Use checkpoint_index to distinguish snapshots with repeated checkpoint IDs.
+Exit 1 on any rejected row, when no main-stream UniqueId is checked, or when a
+listed player has none verified (`unverified_players`, main stream only).
 The source retains all raw windows. Keep the export and all decoded IDs private.
 """
 from __future__ import annotations
@@ -136,6 +138,7 @@ def _check_stream(path, checkpoint, declarations, players, build):
                     value = None
                 subjects[key].append(value)
     reasons = Counter()
+    verified = set()
     decoded = other = observer_checked = observer_verified = 0
     listed = {value for subjects_ in players.values() for value in subjects_}
     for key, row in ids:
@@ -164,11 +167,13 @@ def _check_stream(path, checkpoint, declarations, players, build):
                 observer_verified += 1
             elif players.get(actor) != [account]:
                 raise WireError("manifest_mismatch")
+            else:
+                verified.add((actor, account))
         except WireError as error:
             reasons[str(error)] += 1
     return {"checked": len(ids), "decoded": decoded, "verified": len(ids) - sum(reasons.values()),
             "observer_checked": observer_checked, "observer_verified": observer_verified,
-            "other_state_matches": other, "reasons": reasons}
+            "other_state_matches": other, "reasons": reasons}, verified
 
 
 def check(export):
@@ -177,9 +182,14 @@ def check(export):
     players = defaultdict(list)
     for row in manifest["players"]:
         players[row["actor_net_guid"]].append(row["subject"])
-    return {name: _check_stream(export / f"{name}.parquet", name == "checkpoint_fields",
-                                declared, players, manifest["replay_build"])
-            for name in ("fields", "checkpoint_fields")}
+    report, verified = {}, {}
+    for name in ("fields", "checkpoint_fields"):
+        report[name], verified[name] = _check_stream(
+            export / f"{name}.parquet", name == "checkpoint_fields", declared, players,
+            manifest["replay_build"])
+    report["unverified_players"] = sum(
+        (row["actor_net_guid"], row["subject"]) not in verified["fields"] for row in manifest["players"])
+    return report
 
 
 def main(argv=None):
@@ -193,7 +203,9 @@ def main(argv=None):
         print("Could not read the export or its PlayerState declarations.", file=sys.stderr)
         return 1
     print(json.dumps(report, sort_keys=True))
-    return int(any(stream["reasons"] for stream in report.values()))
+    streams = (report["fields"], report["checkpoint_fields"])
+    return int(any(stream["reasons"] for stream in streams) or not report["fields"]["checked"]
+               or bool(report["unverified_players"]))
 
 
 if __name__ == "__main__":

@@ -275,7 +275,7 @@ pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
     let detailed = sink.wants_stream_failure_details();
     let mut walk = field::WalkContext::default();
     let context = detailed.then_some(&mut walk);
-    let (kind, walked) = match function_count {
+    let walked = match function_count {
         None => {
             let (count, walked) = field::parse_rep_layout_content_block(&mut reader, sink, context);
             stage.stats.fields += u64::from(count);
@@ -290,10 +290,7 @@ pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
                 );
                 return true;
             }
-            (
-                StreamKind::RepLayout,
-                walked.map(RepLayoutRemainder::bit_count),
-            )
+            walked.map(RepLayoutRemainder::bit_count)
         }
         Some(function_count) => {
             let (count, walked) = field::parse_class_net_cache_content_block(
@@ -303,12 +300,40 @@ pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
                 context,
             );
             stage.stats.rpcs += u64::from(count);
-            (StreamKind::Rpc, walked)
+            walked
         }
     };
-    let whole = bit_count as u64;
+    if !matches!(walked, Ok(0)) {
+        report_walk_failure(
+            walked,
+            &reader,
+            block,
+            actor_net_guid,
+            function_count,
+            detailed.then_some(&walk),
+            stage.stats,
+            sink,
+        );
+    }
+    true
+}
+
+/// Report a walk that errored or abandoned bits, then lend the sink the
+/// decoded block. `walk` is `Some` when the sink wants failure details.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn report_walk_failure<S: ReplicationSink + ?Sized>(
+    walked: Result<u64, NetError>,
+    reader: &BitReader<'_>,
+    block: &[u8],
+    actor_net_guid: NetworkGuid,
+    function_count: Option<u32>,
+    walk: Option<&field::WalkContext>,
+    stats: &mut NetStats,
+    sink: &mut S,
+) {
+    let whole = reader.len_bits();
     let (remaining, cause, charge) = match walked {
-        Ok(0) => return true,
         Ok(abandoned) => (abandoned, StreamFailureCause::AbandonedTail, abandoned),
         Err(NetError::UnresolvedFunctionCount) => (
             reader.bits_remaining(),
@@ -323,24 +348,26 @@ pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
     };
     let preserved = cause == StreamFailureCause::UnresolvedFunctionCount;
     let failure = StreamFailure {
-        kind,
+        kind: match function_count {
+            None => StreamKind::RepLayout,
+            Some(_) => StreamKind::Rpc,
+        },
         actor_net_guid,
-        bit_count: bit_count as u32,
+        bit_count: whole as u32,
         function_count: function_count.unwrap_or(0),
         consumed_bits: whole - remaining,
         remaining_bits: remaining,
         cause,
-        record_handle: walk.last_handle,
-        record_offset: detailed.then_some(walk.record_offset),
+        record_handle: walk.and_then(|walk| walk.last_handle),
+        record_offset: walk.map(|walk| walk.record_offset),
         payload_preserved: preserved,
     };
-    report(stage.stats, sink, failure, charge);
+    report(stats, sink, failure, charge);
     if preserved {
         sink.on_unresolved_class_net_cache_payload(failure, block);
-    } else if detailed {
+    } else if walk.is_some() {
         sink.on_stream_failure_payload(failure, block);
     }
-    true
 }
 
 /// Hand the ClassNetCache tail after a RepLayout terminator to the sink, and

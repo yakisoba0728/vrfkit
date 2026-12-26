@@ -2,10 +2,11 @@
 //! `compatible_checksum` -> [`FieldType`], learned from the fields the overlay table types;
 //! checksums whose donors disagree on the type are omitted.
 
+// Ambiguous checksums: [2749104612]
 use crate::decode::FieldType;
 
 /// Sorted by checksum; binary-searched by `lookup_checksum`.
-pub static CHECKSUM_TYPES: [(u32, FieldType); 716] = [
+pub static CHECKSUM_TYPES: [(u32, FieldType); 720] = [
     (1959830, FieldType::ObjectNetGuid),
     (5646457, FieldType::Float),
     (6302035, FieldType::EnumByte),
@@ -27,6 +28,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 716] = [
     (106995534, FieldType::ObjectNetGuid),
     (107481604, FieldType::EnumByte),
     (108597674, FieldType::ObjectNetGuid),
+    (111823753, FieldType::VectorNetQuantize { scale: 100 }),
     (115065496, FieldType::EnumByte),
     (124864170, FieldType::Float),
     (131271902, FieldType::Bool),
@@ -235,6 +237,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 716] = [
     (1442788979, FieldType::Float),
     (1449763166, FieldType::Float),
     (1460746053, FieldType::Float),
+    (1473289183, FieldType::RotationShort),
     (1476346269, FieldType::Float),
     (1477578271, FieldType::ObjectNetGuid),
     (1482599241, FieldType::SerializedInt { max: 65536 }),
@@ -334,9 +337,11 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 716] = [
     (1975676705, FieldType::ObjectNetGuid),
     (1977845933, FieldType::Int32),
     (1985392790, FieldType::Bool),
+    (1992268157, FieldType::VectorNetQuantize { scale: 100 }),
     (2019258095, FieldType::Int32),
     (2026678879, FieldType::ObjectNetGuid),
     (2032464971, FieldType::ObjectNetGuid),
+    (2035145197, FieldType::ObjectNetGuid),
     (2037285509, FieldType::Bool),
     (2038623359, FieldType::Bool),
     (2044522569, FieldType::Float),

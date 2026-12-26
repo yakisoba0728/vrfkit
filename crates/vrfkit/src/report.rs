@@ -17,27 +17,15 @@ pub fn frame_skips(skips: &FrameSkips) -> String {
 /// Every measured array route's child rows, zeros included.
 #[cfg(feature = "export")]
 pub fn route_children(sink: &crate::sink::ExportStats) -> String {
-    format!(
-        "{} player info / {} rewards / {} selected / {} kills / {} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / {} visible overrides / {} using characters / {} spawned attributes / {} spotted characters / {} effect locations / {} actor list actors / {} playspace auth playspaces / {} attach children / {} attachment data assets",
-        sink.route_children_player_information,
-        sink.route_children_tracked_rewards,
-        sink.route_children_selected_v2,
-        sink.route_children_kill_data,
-        sink.route_children_server_active_effects,
-        sink.route_children_requested_ignore_actors,
-        sink.route_children_active_blinds,
-        sink.route_children_projectile_path,
-        sink.route_children_focus_projectiles,
-        sink.route_children_visible_character_overrides,
-        sink.route_children_auth_using_characters,
-        sink.route_children_spawned_attributes,
-        sink.route_children_spotted_characters,
-        sink.route_children_ability_effect_locations,
-        sink.route_children_actor_list_actors,
-        sink.route_children_playspace_auth_playspaces,
-        sink.route_children_attach_children,
-        sink.route_children_attachment_data_assets
-    )
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (label, count) in sink.route_counts() {
+        if !out.is_empty() {
+            out.push_str(" / ");
+        }
+        write!(out, "{count} {label}").expect("writing to a String cannot fail");
+    }
+    out
 }
 
 /// A count, or `?` where none exists: a missing value never prints as 0.

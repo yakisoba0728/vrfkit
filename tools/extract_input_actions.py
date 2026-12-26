@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
@@ -181,9 +182,10 @@ def _mask(batch):
                      pc.is_in, MASK_NAMES)
 
 
-def pending_rows():
+def pending_rows(*, limit_bytes=None):
     """Collect input rows during a wider fields scan without decoding them yet."""
-    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT, presence=OTHER_TYPED)
+    limit = PENDING_LIMIT if limit_bytes is None else limit_bytes
+    return PendingTuples(_mask, COLUMNS, limit_bytes=limit, presence=OTHER_TYPED)
 
 
 def _observations(export, build, declared, counts, reasons, collected):
@@ -301,9 +303,7 @@ def write(export, stage):
         "associations": associations, "slot_observations": slots,
         "rejection_reasons": reasons, "association_errors": state_errors,
         "actions_sha256": sha(out), "release_batches_sha256": sha(batches), "release_counts": dict(releases),
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
-            "extract_input_actions.py", "extract_input_events.py", "input_event.py",
-            "inventory_slots.py", "input_releases.py", "wire_bits.py")},
+        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in source_files(__file__)},
         "scope": "Main-stream captures and preceding state observations. No completed-action counts.",
     }
 

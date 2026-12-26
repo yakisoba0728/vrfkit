@@ -4,6 +4,9 @@ Use one export or a parent of exports. By default read the main stream.
 The proxy opens at the origin and the two projectiles start attached.
 Compare only coordinates related by a specific NetGUID and timestamp.
 With --checkpoints also test the proxy's own snapshot spawn coordinates.
+Exit 1 on a rejected row, a typed mismatch, a contradiction, or an anchor that
+no whole-unit fit explains: `anchor_unmatched` above `anchor_bracketed` (a Pull
+indicator between its last two moving samples).
 See docs/DATA.md for the timing tolerance and negative controls.
 """
 from __future__ import annotations
@@ -44,7 +47,8 @@ COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_ne
 SCALES = (1, 10, 100)
 COUNTS = ("rows", "one_width", "compared", "typed_mismatches", "tracks", "aims", "anchors", "older_pickups",
           "pairs", "pair_1", "pair_10", "pair_100", "segments", "segment_1", "segment_10", "segment_100", "overlap_1",
-          "aim_1", "aim_10", "aim_100", "anchor_1", "anchor_10", "anchor_100", "contradictions")
+          "aim_1", "aim_10", "aim_100", "anchor_1", "anchor_10", "anchor_100", "anchor_unmatched",
+          "anchor_bracketed", "contradictions")
 
 
 def impact_fit(p, velocity, indicator, scale, gap_ms):
@@ -110,6 +114,8 @@ def _measure(counts, predicate, kind="anchor"):
     for scale in matches:
         counts[f"{kind}_{scale}"] += 1
     counts["contradictions"] += bool(matches and 1 not in matches)
+    if kind == "anchor":
+        counts["anchor_unmatched"] += 1 not in matches
     return matches
 
 
@@ -147,6 +153,7 @@ def _track(group, rows, counts):
         pair = _measure(counts, lambda s: impact_fit(q, u, point, s, stop - earlier), "pair")
         segment = _measure(counts, lambda s: s in pair and segment_fit(q, p, point, s), "segment")
         counts["overlap_1"] += 1 in segment and 1 in final
+        counts["anchor_bracketed"] += 1 in segment and 1 not in final
 
 
 def _movement(group, row, counts, compare):
@@ -300,8 +307,9 @@ def main(argv=None):
         any(not c["one_width"] or not c["anchor_1"] for c in counts.values())
         or any(not counts[g]["aim_1"] for g in PROJECTILES)
         or (args.checkpoints and not snapshot["anchor_1"]))
-    return int(bool(rejected or insufficient or any(c["contradictions"] or c["typed_mismatches"]
-                                                     for c in all_counts)))
+    return int(bool(rejected or insufficient or any(
+        c["contradictions"] or c["typed_mismatches"] or c["anchor_unmatched"] > c["anchor_bracketed"]
+        for c in all_counts)))
 
 
 if __name__ == "__main__":

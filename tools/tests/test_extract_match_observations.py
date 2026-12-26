@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
@@ -329,6 +330,66 @@ class MatchObservationTests(TempDirTestCase):
                         observations.main, root, root / "report.json", prior=b"previous")
                     self.assertIn(column, error)
 
+    def test_untyped_writes_break_scalar_history_and_owner_joins(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (15, 20, 0, 300, "EquippableStateMachineComponent", "CurrentState", None, None),
+            (15, 20, 0, 100, "AmmoComponent", "AuthResourceAmount", None, None),
+            (15, 20, 701, 700, "AresInventory", "CurrentEquippable", None, None),
+            (45, 20, 800, 0, "TimedBomb_C", "DefuseProgress", None, None),
+            (70, 20, 601, 0, "OwnerExclusivePlayerInfo", "Owner", None, None),
+            (95, 20, 0, 500, "MoneyManagementComponent", "Money", None, None),
+        ])
+        report = observations.build(root)
+        self.assertEqual(report["ammo_changes"], [])
+        self.assertEqual(report["money_decreases"], [])
+        self.assertEqual(len(report["defuse_progress_transitions"]), 1)
+        self.assertIsNone(report["round_balances"][1]["player_state_guid"])
+        self.assertEqual(report["reload_intervals"][0]["end_boundary"], "untyped_value")
+        self.assertIsNone(report["reload_intervals"][0]["duration_ms"])
+        self.assertEqual(report["equip_intervals"][0]["end_boundary"], "untyped_value")
+        self.assertEqual(report["equip_intervals"][0]["to_ms"], 15)
+        for name in ("CurrentState", "AuthResourceAmount", "CurrentEquippable", "DefuseProgress",
+                     "Owner", "Money"):
+            self.assertEqual(report["untyped_value_counts"][name], 1, name)
+        self.assertEqual(report["untyped_value_counts"]["NewCurrentEquippable"], 0)
+        self.assertFalse(any(report["ambiguous_same_packet_counts"].values()))
+
+    def test_missing_component_guids_do_not_join_disjoint_actors(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (110, 1, 600, None, "MoneyManagementComponent", "Money", 5000, None),
+            (120, 2, 602, None, "MoneyManagementComponent", "Money", 800, None),
+            (110, 1, 600, None, "EquippableStateMachineComponent", "CurrentState", 400, None),
+            (120, 2, 602, None, "EquippableStateMachineComponent", "CurrentState", 401, None),
+            (125, 2, 601, None, "AmmoComponent", "AuthResourceAmount", 17, None),
+        ])
+        report = observations.build(root)
+        self.assertEqual(report["missing_component_guid"], 5)
+        self.assertEqual(len(report["reload_intervals"]), 1)
+        self.assertEqual([x["amount"] for x in report["money_decreases"]], [300])
+
+    def test_cli_brackets_optional_actors_and_all_input_tables(self):
+        root = self.tmp()
+        write_export(root)
+        output = root / "match.json"
+        report = observations.extract(root)
+        proof = report["provenance"]
+        self.assertEqual(set(proof["input_sha256"]), {"net_guids.parquet", "fields.parquet", "events.parquet"})
+        self.assertTrue({"extract_match_observations.py", "atomic_io.py", "export_scan.py",
+                         "wire_bits.py", "player_identity.py"} <= proof["source_sha256"].keys())
+        original = observations.build
+
+        def changing(export):
+            result = original(export)
+            (export / "actors.parquet").write_bytes(b"appeared")
+            return result
+
+        with mock.patch.object(observations, "build", changing):
+            self.assert_export_refused(observations.main, root, output, prior=b"safe")
+
     def test_optional_integer_key_nulls_remain_valid(self):
         root = self.tmp()
         write_export(root)
@@ -478,6 +539,35 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(len(result["transaction_snapshots"]), 1)
         self.assertEqual(balance["owner_controller_guid"], 42)
         self.assertEqual(balance["player_state_guid"], 600)
+
+    def test_all_zero_starts_are_counted_without_publishing_a_balance(self):
+        root = self.tmp()
+        write_export(root)
+        path = root / "fields.parquet"
+        fields = read_parquet(path)
+        values = fields["value_i64"].to_pylist()
+        values[fields["field_name"].to_pylist().index("RoundInfos[3].StartOfRoundMoney")] = 0
+        pq.write_table(fields.set_column(fields.schema.get_field_index("value_i64"),
+                                         "value_i64", pa.array(values)), path)
+        result = observations.build(root)
+        self.assertEqual([r["money"] for r in result["round_balances"]], [900, 1000])
+        self.assertEqual(result["suppressed_zero_round_starts"], 1)
+        self.assertEqual(result["attribution_coverage"]["round_balance_player"]["total"], 2)
+        self.assertIn("  suppressed zero round starts: 1", list(observations.summary(result, path)))
+
+    def test_zero_start_is_evidence_in_a_populated_export_and_zero_ends_always_are(self):
+        root = self.tmp()
+        write_export(root)
+        info = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+        append_field_rows(root, [
+            (93, 1, 601, 0, info, "RoundInfos[5].StartOfRoundMoney", 0, None),
+            (94, 2, 601, 0, info, "RoundInfos[5].EndOfRoundMoney", 0, None),
+        ])
+        result = observations.build(root)
+        self.assertEqual([(r["value_kind"], r["money"]) for r in result["round_balances"][-2:]],
+                         [("StartOfRoundMoney", 0), ("EndOfRoundMoney", 0)])
+        self.assertEqual(result["suppressed_zero_round_starts"], 0)
+        self.assertIn("  suppressed zero round starts: 0", list(observations.summary(result, root)))
 
     def test_a_cleared_owner_ends_the_round_balance_join(self):
         """Owner 43 is cleared to 0 on both links (a disconnect), then a
@@ -691,6 +781,72 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIn("  ambiguous same-packet owner_info: 0", stdout)
         self.assertIn("  ambiguous same-packet purchased_item: 0", stdout)
         self.assertIn("  non-finite defuse_progress: 0", stdout)
+        self.assertIn("  untyped Money: 0", stdout)
+        self.assertIn("  missing component GUID: 0", stdout)
+        self.assertIn('"actors_unavailable": 2', stdout)
+
+
+class EquipIntervalEndTests(TempDirTestCase):
+    """The fixture's inventory actor 701 writes at (5, 1) and (30, 1)."""
+
+    def intervals(self, *closes) -> dict:
+        root = self.tmp()
+        write_export(root)
+        if closes:
+            pq.write_table(pa.Table.from_pylist(
+                [{"time_ms": time, "packet_id": packet, "actor_net_guid": actor, "event": event}
+                 for time, packet, actor, event in closes]), root / "actors.parquet")
+        result = observations.build(root)
+        self.counts = result.get("equip_end_boundary_counts")
+        return {row["source_field"]: (row["to_ms"], row["duration_ms"], row.get("end_boundary"))
+                for row in result["equip_intervals"]}
+
+    def test_an_interval_without_a_later_write_ends_at_the_actors_close(self):
+        rows = self.intervals((45, 9, 701, "close"), (46, 9, 700, "close"))
+        self.assertEqual(rows["CurrentEquippable"], (45, 40, "actor_close"))
+        self.assertEqual(rows["NewCurrentEquippable"], (45, 15, "actor_close"))
+        self.assertEqual(self.counts["actor_close"], 2)
+        self.assertEqual(self.counts["end_of_stream"], 0)
+
+    def test_a_reopened_actor_uses_the_close_that_follows_the_start(self):
+        rows = self.intervals((4, 1, 701, "close"), (60, 1, 701, "close"), (8, 1, 701, "open"))
+        self.assertEqual(rows["CurrentEquippable"], (60, 55, "actor_close"))
+
+    def test_the_next_write_ends_an_interval_before_a_later_close(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [(35, 1, 701, 700, "/Script/ShooterGame.AresInventory",
+                                  "CurrentEquippable", 0, None)])
+        pq.write_table(pa.table({"time_ms": [45], "packet_id": [1], "actor_net_guid": [701],
+                                 "event": ["close"]}), root / "actors.parquet")
+        rows = [(row["from_ms"], row["to_ms"], row.get("end_boundary"))
+                for row in observations.build(root)["equip_intervals"]
+                if row["source_field"] == "CurrentEquippable"]
+        self.assertEqual(rows, [(5, 35, "inventory_change"), (35, 45, "actor_close")])
+
+    def test_without_a_close_the_end_stays_open_and_says_why(self):
+        rows = self.intervals((45, 9, 999, "close"))
+        self.assertEqual(rows["CurrentEquippable"], (None, None, "end_of_stream"))
+        rows = self.intervals()
+        self.assertEqual(rows["CurrentEquippable"], (None, None, "actors_unavailable"))
+        self.assertEqual(self.counts["actors_unavailable"], 2)
+
+
+class CoverageSourceTests(TempDirTestCase):
+    def test_the_round_balance_source_names_the_player_state_that_joined(self):
+        root = self.tmp()
+        write_export(root)
+        table = read_parquet(root / "fields.parquet")
+        swiftplay = observations.PLAYER_STATE_GROUPS[1]
+        groups = [swiftplay if "BombPlayerState" in group else group
+                  for group in table["group_path"].to_pylist()]
+        table = table.set_column(table.schema.get_field_index("group_path"), "group_path",
+                                 pa.array(groups).dictionary_encode())
+        pq.write_table(table, root / "fields.parquet")
+        coverage = observations.build(root)["attribution_coverage"]["round_balance_player"]
+        self.assertEqual(coverage["joined"], 3)
+        self.assertEqual(coverage["source"], "OwnerExclusivePlayerInfo.Owner@time -> "
+                                             "Swiftplay_EoRCredits_PlayerState.Owner@time")
 
 
 class StableRowsTests(unittest.TestCase):

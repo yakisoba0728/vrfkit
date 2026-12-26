@@ -20,6 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
@@ -40,7 +41,7 @@ COUNTS = ("windows", "decoded", "rejected", "managers", "checkpoint_managers", "
           "force_applies", "force_removals", "force_deaths_within_50",
           "pickups", "pickups_with_single_zone", "releases", "landings",
           "reciprocal_items", "inventory_transfers",
-          "motion_rows", "unbound_motion_rows", "ambiguous_motion_rows")
+          "motion_rows", "unbound_motion_rows", "ambiguous_motion_rows", "actor_wakes")
 BUFF = "Default__Buff_Paprika_X_BigLevitate_C"
 
 
@@ -50,7 +51,7 @@ def _events(export, checkpoint):
                           columns=[*columns, "actor_net_guid", "channel_index", "class_path", "event",
                                    "packet_id", "time_ms", "spawn_x", "spawn_y", "spawn_z"])
     for ordinal, row in enumerate(column_records(source)):
-        if row["event"] in ("open", "close"):
+        if row["event"] in ("open", "close", "dormant"):
             row["position"] = [row.pop("spawn_" + axis) for axis in "xyz"]
             row["actor_row_ordinal"] = ordinal
             yield row
@@ -191,6 +192,7 @@ def write(export, stage, with_effects):
     windows = [row for stream in ("fields", "checkpoint_fields")
                for row in _windows(export, stream, build, declared, include_pickups)]
     scene = Scene(events, windows)
+    counts["actor_wakes"] = sum(map(len, scene.woken.values()))
     zones = list(scene.zones())
     add_movement(export, zones, scene, counts)
     guids = load_net_guids(export, "path", "outer_net_guid")
@@ -199,11 +201,12 @@ def write(export, stage, with_effects):
     levitation_force.attach(export, zones, scene, guids, declared.get(None), windows, counts)
     levitation_items.attach(export, manifest, pickups, scene, guids, windows, counts)
     windows.sort(key=lambda r: (r["checkpoint_index"] is not None, r["physical_row_ordinal"]))
-    effects = None
+    effects = effect_receipt = None
     if with_effects:
         report = gas.extract(export, stage / "effects")
         reasons.update({"effects_" + k: v for k, v in report["rejection_reasons"].items()})
         effects = add_effects(zones, stage / "effects")
+        effect_receipt = sha(stage / "effects" / "receipt.json")
 
     for row in windows:
         counts["windows"] += 1
@@ -240,12 +243,8 @@ def write(export, stage, with_effects):
                 write_line(file, record)
         hashes[name + "_sha256"] = sha(dest)
     return {"schema_version": 1, "replay_build": build, "counts": counts, "effects": effects,
-            "rejection_reasons": reasons, **hashes, "source_sha256": {
-                name: sha(Path(__file__).with_name(name)) for name in (
-                    "extract_levitation.py", "levitation.py", "levitation_tracks.py", "levitation_force.py",
-                    "levitation_items.py", "effect_links.py",
-                    "check_paprika_movement.py", "replication_schema.py", "wire_bits.py", "inventory_slots.py",
-                    "check_checksum_types.py", "validate_type_evidence.py")}}
+            "effect_receipt_sha256": effect_receipt, "rejection_reasons": reasons, **hashes,
+            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
 
 
 def extract(export: Path, out: Path, *, with_effects=False):

@@ -101,7 +101,8 @@ class WireTests(unittest.TestCase):
     def test_checksums_distinguish_section_float_from_double_pool(self):
         for name, kind, crc in [("Life", "float", 962760191), ("CurrentRegenPool", "double", 2095197785),
                                 ("RegenPool", "double", 3985044800),
-                                ("LastKnownDamageOwner", "UDamageableComponent*", 205313645)]:
+                                ("LastKnownDamageOwner", "UDamageableComponent*", 205313645),
+                                ("NewDamageOwner", "UDamageableComponent*", 860202361)]:
             self.assertEqual(compatible_checksum(name, kind), crc)
 
     def test_parameter_body_and_full_envelope_agree_without_inventing_a_header(self):
@@ -123,6 +124,33 @@ class WireTests(unittest.TestCase):
         for row in (source(NATIVE + CNC, 0), preserved(command(0, 2))):
             record = event(decoder(), row)
             self.assertEqual((record["kind"], record["value"]), ("clear_owner", 0))
+
+    def test_blueprint_calls_require_exact_names_raw_parameters_and_slots(self):
+        path = BASIC + CNC
+        clear = source(path, 0, "MulticastClearDamageOwner")
+        owner = source(path, 1, "MulticastSetNewDamageOwner.NewDamageOwner",
+                       860202361, packed(200), value_i64=200)
+        amount, flag = ({**r, "group_path": path} for r in lives(16.25))
+        declarations = {k: v for k, v in DECL.items() if k != NATIVE + CNC}
+        reader = decoder(declarations=declarations)
+        self.assertEqual(event(reader, clear)["kind"], "clear_owner")
+        actual = event(reader, owner)
+        self.assertEqual((actual["kind"], actual["value"], actual["character_net_guid"],
+                          actual["source"], actual["parameter_bit_offset"]),
+                         ("set_owner", 200, 26, "blueprint_parameters", 0))
+        self.assertEqual(event(reader, amount, flag)["value"], 16.25)
+        self.assertEqual(len(list(wire.grouped([(20, amount), (21, flag)]))), 1)
+        self.assertIsNone(reader.decode([(20, flag)], previous=(19, full_pool()))["value"])
+        for row in (dict(owner, field_name=None), dict(owner, compatible_checksum=0),
+                    dict(owner, value_i64=202), dict(owner, raw_bits=packed(202)),
+                    dict(owner, raw_bits=packed(0), bit_count=8), dict(clear, field_name=None),
+                    dict(clear, raw_bits=b"\0"), dict(owner, handle=0), dict(flag, handle=3)):
+            with self.subTest(field=row["field_name"]), self.assertRaises(WireError):
+                event(reader, row)
+        with self.assertRaises(WireError):
+            event(decoder(slots={**SLOTS, path: 4}), owner)
+        with self.assertRaises(WireError):
+            event(reader, amount, lives(10.)[1])
 
     def test_native_body_requires_exact_declarations_and_window(self):
         good = body((0, BitWriter().packed(200)))

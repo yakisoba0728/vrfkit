@@ -1,6 +1,7 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,6 +58,34 @@ class DiscoverTests(TempDirTestCase):
         self.assertCountEqual((p.name for p in scan.files), expected)
         self.assertEqual(scan.files, sorted(scan.files))
 
+    def test_a_linked_directory_is_counted_rather_than_silently_skipped(self):
+        elsewhere = self.tmp()
+        (elsewhere / "f.vrf").touch()
+        linked = 0
+        try:
+            for link in (self.root / "link", self.root / "old" / "link"):
+                link.symlink_to(elsewhere, target_is_directory=True)
+                linked += 1
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        for recursive in (False, True):
+            with self.subTest(recursive=recursive):
+                scan = corpus_scan.discover(self.root, recursive)
+                self.assertTrue(corpus_scan.scope_line(scan).endswith(
+                    f"; {linked} linked directories not followed"), corpus_scan.scope_line(scan))
+                self.assertNotIn("f.vrf", [p.name for p in scan.files])
+
+    def test_a_link_whose_target_cannot_be_examined_is_counted_as_not_followed(self):
+        link = self.root / "link"
+        link.touch()
+        links = mock.patch.object(corpus_scan, "is_link", side_effect=lambda path: path == link)
+        with links, denied_stat(link):
+            for recursive in (False, True):
+                with self.subTest(recursive=recursive):
+                    scan = corpus_scan.discover(self.root, recursive)
+                    self.assertEqual((len(scan.files), scan.linked_dirs), (5 if recursive else 2, 1))
+
     def test_non_recursive_discovery_checks_top_level_files_once(self):
         with (mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as checked,
               mock.patch.object(os, "scandir", wraps=os.scandir) as walk):
@@ -97,6 +126,26 @@ class DiscoverTests(TempDirTestCase):
             scan = corpus_scan.discover(root, recursive=True)
         self.assertEqual(scan.files, sorted([lower, upper]))
 
+    def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
+        # mklink /J works without symbolic-link privileges on Windows runners.
+        # The in-root target exercises the explicit removal guard independently
+        # of the separate out-of-root containment check.
+        link = self.root / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
+                           cwd=self.root, check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to("old", target_is_directory=True)
+        self.assertTrue(atomic_io.is_link(link))
+        for recursive in (False, True):
+            scan = corpus_scan.discover(self.root, recursive)
+            self.assertEqual(scan.linked_dirs, 1)
+            self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
+        with self.assertRaisesRegex(ValueError, "linked directory"):
+            atomic_io.remove_tree(link, self.root)
+        self.assertTrue((self.root / "old/c.vrf").is_file())
+
     def test_windows_junctions_are_not_traversed_including_on_python_311(self):
         for modern in (False, True):
             entries = []
@@ -129,11 +178,12 @@ class ScopeLineTests(unittest.TestCase):
                                      scanned_root=root, recursive=False, excluded=27)
         self.assertEqual(corpus_scan.scope_line(top),
                          f"corpus scope: 2 .vrf file(s) under {root} (top-level only); "
-                         f"27 more in subdirectories excluded (pass --recursive to include)")
+                         f"27 more in subdirectories excluded (pass --recursive to include); "
+                         f"0 linked directories not followed")
         deep = corpus_scan.CorpusScan(files=[], scanned_root=root, recursive=True, excluded=0)
         self.assertEqual(corpus_scan.scope_line(deep, redact_identifiers=True),
                          "corpus scope: 0 .vrf file(s) under <private corpus> (recursive); "
-                         "0 more in subdirectories excluded")
+                         "0 more in subdirectories excluded; 0 linked directories not followed")
 
 
 class ReplayLabelTests(unittest.TestCase):

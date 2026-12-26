@@ -11,6 +11,7 @@ from test_extract_aim_targets import write
 from test_smoke_geometry import movement
 from wire_bits import WireError
 from wire_fixtures import FIELD_SCHEMA, field_row
+from movement_evidence import Actors
 from smoke_stream import Samples, observed, spawns
 
 
@@ -71,6 +72,16 @@ class Stream(TempDirTestCase):
         with self.assertRaises(WireError):
             spawns(src, root.actors)
 
+    def test_waking_on_a_new_channel_preserves_the_initial_spawn_position(self):
+        src, root = self.tmp(), f.roster()
+        initial = dict(root.actors.opens[30], spawn_x=3., spawn_y=9., spawn_z=-1.)
+        rows = [initial, dict(initial, event="dormant", packet_id=20, time_ms=400),
+                dict(initial, packet_id=30, time_ms=650, channel_index=80, spawn_x=None)]
+        write(src, "actors", rows)
+        self.assertEqual(spawns(src, Actors(rows)), {30: (3., 9., -1.)})
+        with self.assertRaises(WireError):
+            spawns(src, Actors(rows[::2]))
+
     def test_dictionary_columns_match_plain_strings(self):
         root = f.roster()
         rows = [f.ref(20, 2, 26, obj=22, g=f.MACHINE), f.motion(30), f.field(10, 58, b"\1", 1, value_bool=True),
@@ -108,6 +119,30 @@ class Stream(TempDirTestCase):
         q = trace(movement(1, 192), movement(1, 192), movement(2, 200))
         self.assertIsNone(q.pick(at())[2])
         self.assertEqual(trace(movement(1, 2200), movement(2, 2200)).pick(at(), shifted=True)[0], [0, 1])
+
+    def test_filtered_windows_keep_latest_shift_prior_ties_and_physical_indices(self):
+        rows = [movement(1, 0), movement(2, 1), movement(3, 2), movement(4, 3),
+                movement(5, 4), movement(6, 16), movement(7, 16), movement(8, 200),
+                movement(9, 200), movement(10, 2192), movement(11, 2201)]
+        root = self.tmp()
+        for duplicate in (False, True):
+            if duplicate:
+                rows[6]["packet_id"] = rows[5]["packet_id"]
+            write(root, "movement", rows)
+            all_rows = Samples.read(root)
+            subset = Samples.read(root, queries=[(10, 200), (10, 2200)])
+            self.assertLess(len(subset.order), len(all_rows.order))
+            for p, shifted in ((26, False), (28, False), (26, True)):
+                want = all_rows.pick(at(p=p), shifted=shifted)
+                self.assertEqual(subset.pick(at(p=p), shifted=shifted), want)
+            self.assertEqual(subset.pick(at(p=26))[0], [7])
+            self.assertEqual(subset.pick(at(p=26))[2] is None, duplicate)
+
+    def test_unordered_unselected_character_still_fails(self):
+        root = self.tmp()
+        write(root, "movement", [movement(1, 300), movement(2, 200)])
+        with self.assertRaisesRegex(WireError, "smoke_movement_order"):
+            Samples.read(root, queries=[(12, 100)])
 
     def test_nonfinite_values_backwards_clocks_and_empty_history(self):
         with self.assertRaises(WireError):

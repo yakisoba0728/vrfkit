@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use crate::reader::{Error, Result, fail};
 use crate::toc::{Toc, parse_toc};
 
+/// The most bytes [`Container::read_prefix`] assembles: the lengths are the
+/// file's claims, and many blocks may name the same stored bytes. A policy for
+/// package headers and the script object map, not a format limit.
+const MAX_PREFIX_BYTES: u64 = 64 << 20;
+
 pub struct Container {
     /// File stem, e.g. `pakchunk0-WindowsClient`.
     pub name: String,
@@ -71,6 +76,9 @@ impl Container {
             return fail(format!("{}: chunk {entry} out of range", self.name));
         };
         let size = limit.unwrap_or(chunk.length).min(chunk.length);
+        if limit.is_some() {
+            check_prefix(size)?;
+        }
         if size == 0 {
             return Ok(Vec::new());
         }
@@ -107,6 +115,7 @@ impl Container {
                         chunk.length
                     ));
                 }
+                check_prefix(header_size)?;
                 end = start + header_size;
             }
             if through < end && decoded != stride {
@@ -167,13 +176,22 @@ impl Container {
     }
 }
 
+fn check_prefix(size: u64) -> Result<()> {
+    if size > MAX_PREFIX_BYTES {
+        return fail(format!(
+            "{size} bytes to assemble is over the {MAX_PREFIX_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
+
 /// Decode one Oodle block to exactly `size` bytes and count the input bytes the
 /// codec never read. The codec panics on some corrupt streams (asserts, slice
 /// indexing), and a panic here would abort the scan's whole worker scope, so
 /// the call is a `catch_unwind` boundary: the output buffer and extractor
 /// live inside it, a panic becomes an error naming it, and no half-written
-/// buffer escapes. The reservation is fallible for the same reason the rest of
-/// this file's are: `size` is the TOC's claim.
+/// buffer escapes. The vendored decoder bounds compressed entropy nesting
+/// before descent. The reservation is fallible because the TOC supplies `size`.
 fn inflate_oodle(raw: &[u8], size: usize) -> std::result::Result<(Vec<u8>, usize), String> {
     guard_codec(|| {
         let mut decoded = Vec::new();
@@ -247,15 +265,36 @@ mod tests {
         assert_eq!(c.read_chunk(&mut f, 0, 3).unwrap(), [4, 5, 6]);
     }
 
-    /// The TOC's chunk length is untrusted: a 40-bit length must fail on the
-    /// blocks actually present, never size a buffer from the claim.
+    /// The TOC's chunk length is untrusted: the largest one accepted must fail
+    /// on the blocks actually present, never size a buffer from the claim.
     #[test]
     fn a_huge_declared_chunk_length_is_an_error_not_an_allocation() {
         let (mut c, ucas) = stored();
-        c.toc.chunks[0].length = (1 << 40) - 1;
+        c.toc.chunks[0].length = MAX_PREFIX_BYTES;
         let mut f = IoCursor::new(ucas);
         let err = c.read_chunk(&mut f, 0, u64::MAX).unwrap_err();
         assert!(err.0.contains("out of range"), "{err}");
+    }
+
+    /// Every block may name the same stored bytes, so a small TOC can back a
+    /// header or chunk of any size: only a fixed cap bounds what is assembled.
+    #[test]
+    fn a_header_or_chunk_over_the_cap_is_refused_before_it_is_assembled() {
+        const BLOCK: u32 = 1 << 20;
+        let size = (65 * u64::from(BLOCK), 65 * BLOCK);
+        let blocks = [(0, BLOCK, BLOCK, 0); 65];
+        let c = container(&one_chunk_toc(1, (0, size.0), BLOCK, vec![], &blocks));
+        let mut ucas = vec![0u8; BLOCK as usize];
+        ucas[4..8].copy_from_slice(&size.1.to_le_bytes());
+        let mut f = IoCursor::new(ucas);
+        for result in [
+            c.read_package_header(&mut f, 0),
+            c.read_chunk(&mut f, 0, u64::MAX),
+        ] {
+            let error = result.map(|bytes| bytes.len()).unwrap_err();
+            assert!(error.0.contains("over the 67108864-byte limit"), "{error}");
+        }
+        assert_eq!(c.read_chunk(&mut f, 0, 8).unwrap().len(), 8);
     }
 
     #[test]

@@ -76,7 +76,7 @@ def run_check(paths: list[Path], *, tracked: bool) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="scan Rust sources")
+    parser.add_argument("--check", action="store_true", help="scan tracked Rust sources (default)")
     parser.add_argument(
         "--path",
         action="append",
@@ -87,8 +87,6 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.path and not args.check:
         parser.error("--path requires --check")
-    if not args.check:
-        parser.error("--check is required")
     return args
 
 

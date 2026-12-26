@@ -188,9 +188,9 @@ class UpdateCorpusNameTests(TempDirTestCase):
     put one machine's directory into a committed file. check_export_baseline.py
     refuses the same for --replay."""
 
-    def run_update(self, root: Path, corpus: str, corpus_dir: str | None):
+    def run_update(self, root: Path, corpus: str, corpus_dir: str | None, entries=None):
         with mock.patch.dict(os.environ), mock.patch.object(
-                guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
+                guard, "measure", return_value=measurement(entries or {"a.vrf": CLEAN_ENTRY})) as measured:
             os.environ.pop("VRFKIT_CORPUS_DIR", None)
             os.environ.pop("VRFKIT_REQUIRE_CORPUS", None)
             if corpus_dir is not None:
@@ -207,6 +207,16 @@ class UpdateCorpusNameTests(TempDirTestCase):
         self.assertIn("VRFKIT_CORPUS_DIR", output)
         self.assertIn("--corpus build_9999", output)
         measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
+
+    def test_a_figure_never_measured_is_not_pinned(self):
+        root = self.tmp()
+        (root / "build_9999").mkdir()
+        entries = {"a.vrf": dict(CLEAN_ENTRY, malformed=None)}
+        code, output, measured = self.run_update(root, "build_9999", str(root), entries)
+        measured.assert_called_once()
+        self.assertEqual(code, 1, output)
+        self.assertIn("malformed", output)
         self.assertFalse((root / "baseline.json").exists())
 
     def test_a_relative_corpus_is_pinned_as_given_not_as_resolved(self):
@@ -384,6 +394,19 @@ class BaselineInputTests(TempDirTestCase):
                 self.assertIn("--update", output)
                 measured.assert_not_called()
                 self.assertFalse(baseline.exists())
+
+    def test_a_corpus_naming_a_file_fails_instead_of_skipping(self):
+        root = self.tmp()
+        corpus = root / "a.vrf"
+        corpus.write_bytes(b"replay")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps(measurement({"a.vrf": CLEAN_ENTRY})), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            code, output, measured = self.run_main(baseline, "--corpus", corpus)
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        measured.assert_not_called()
 
     def test_an_empty_corpus_without_a_baseline_still_uses_the_skip_policy(self):
         root = self.tmp()

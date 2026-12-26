@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 import test_ability_bindings as inv
 import test_ability_updates as casts
 import test_combat_actors as players
@@ -132,7 +132,7 @@ class OutcomeTests(TempDirTestCase):
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_before"]),
                          {"fields.parquet", "actors.parquet", "events.parquet", "net_guids.parquet", "manifest.json"})
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"ability_healing.py", "phase_samples.py", "phase_clocks.py", "extract_health.py",
                          "extract_ability_outcomes.py", "ability_views.py", "ability_stream.py",
                          "ability_history.py", "ability_updates.py", "ability_bindings.py", "ability_totals.py",
@@ -160,6 +160,11 @@ class OutcomeTests(TempDirTestCase):
                 self.assertEqual(doc["counts"][path.stem], len(data.splitlines()))
         return SimpleNamespace(doc=doc, counts=doc["counts"], path=dst,
                                **{name: load(dst, name) for name in tool.OUTPUTS})
+
+    def test_ability_scan_collects_health_calls_and_fallback_matches(self):
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            tool.extract, fixture(self.tmp(), sequence()), 2, 3, limit="extract_ability_outcomes.PENDING_LIMIT")
+        self.assertGreater(receipt["counts"]["heals"], 0)
 
     def test_sparse_target_changes_preserve_exact_scope_and_first_clock(self):
         rows = sequence()

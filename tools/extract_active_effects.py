@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Derive a table of persistent ability effects from an export.
 
-Persistent abilities (smokes, walls, slows, traps, molly/decay zones, recon
-bolts, ult orbs) spawn an actor with a class, a spawn location and an
+Persistent abilities (smokes, walls, slows, traps and trapwires, molly, decay
+and explosive patches, recon and reveal bolts, ult orbs) spawn an actor with a class, a spawn location and an
 open/close lifetime, all in actors.parquet. This filters the effect actors,
 pairs each open with its close into a lifetime, classifies the effect and
-writes one row per effect instance.
+writes one row per effect instance. A `close` with no open before it, and every
+unmapped game object, patch, projectile or zone class, are counted and
+printed. A trapwire's second endpoint is counted separately. A sonar pulse
+and the bolt that emitted it are different actors.
 
 `spawn_x/y/z` is the spawn transform: a placed effect's world location.
 `--tracks` also writes actor_tracks.parquet, one row per `ReplicatedMovement`
@@ -56,10 +59,21 @@ EFFECT_KEYWORDS = (
     "recon",
     "nanoswarm",
     "alarmbot",
+    "tripwire",
+    "sonarbolt",
+    "sonarping",
+    "patch_nox_barbedwire",
+    "patch_cable_4_nettoss",
+    "patch_nettoss",
+    "revealbolt",
+    # Not "explodeypatch": `Reclaim_Orb_ExplodeyPatch` is an orb.
+    "c_explodeypatch",
+    "pandemic_x_circular",
 )
 
-# Removed before matching; Phoenix's `FlameWall_ThroughWall` stays a wall.
-NOT_EFFECT_TOKENS = ("throughwall",)
+# Removed before matching. Phoenix's `FlameWall_ThroughWall` stays a wall; a
+# `TripWire_SecondWire` is the other end of a trapwire already counted.
+NOT_EFFECT_TOKENS = ("throughwall", "tripwire_secondwire")
 
 #: Every `effect_type` value, in the order the summary prints them.
 EFFECT_TYPES = ("smoke", "wall", "slow", "trap", "damage_zone", "orb", "recon", "other")
@@ -77,20 +91,20 @@ def _keyword_text(class_path: str) -> str:
 # "OrbitalStrike" a damage zone before "orb" can claim it.
 def classify(class_path: str) -> str:
     c = _keyword_text(class_path)
-    if "smoke" in c or "smokezone" in c:
+    if "smoke" in c or "smokezone" in c or "pandemic_x_circular" in c:
         return "smoke"
     if "wall" in c or "barrier" in c or "toxicscreen" in c:
         return "wall"
-    if "slow" in c:
+    if "slow" in c or "patch_cable_4_nettoss" in c or "patch_nettoss" in c:
         return "slow"
-    if "trap" in c or "cage" in c:
+    if "trap" in c or "cage" in c or "tripwire" in c:
         return "trap"
     if ("molotov" in c or "fire" in c or "decay" in c or "nanoswarm" in c
-            or "orbitalstrike" in c):
+            or "orbitalstrike" in c or "c_explodeypatch" in c or "patch_nox_barbedwire" in c):
         return "damage_zone"
     if "orb" in c:
         return "orb"
-    if "drone" in c or "scout" in c or "recon" in c or "alarmbot" in c:
+    if any(k in c for k in ("drone", "scout", "recon", "alarmbot", "sonarbolt", "sonarping", "revealbolt")):
         return "recon"
     return "other"
 
@@ -134,74 +148,70 @@ def is_effect_class(class_path: str) -> bool:
     return True
 
 
+#: Leaf prefixes an effect could hide behind: what the filter leaves out is tallied.
+SKIPPED_PREFIXES = ("GameObject_", "Patch_", "Projectile_", "Zone_")
+
+
+def _read_events(actors_path: Path, tally: dict) -> dict:
+    """{actor GUID: [(time_ms, event, x, y, z, class_path)]} of the effect actors."""
+    wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]
+    with pq.ParquetFile(actors_path, pre_buffer=False) as source:
+        table = source.read(columns=wanted, use_threads=False)
+    columns = [table.column(c).to_pylist() for c in wanted]
+    events, skipped, endpoints = {}, {}, set()
+    for time_ms, guid, event, cp, x, y, z in zip(*columns):
+        if is_effect_class(cp):
+            events.setdefault(guid, []).append((time_ms, event, x, y, z, cp))
+            continue
+        leaf = cp.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if cp else ""
+        if "tripwire_secondwire" in leaf.lower():
+            endpoints.add(guid)
+        elif leaf.startswith(SKIPPED_PREFIXES):
+            skipped.setdefault(leaf, set()).add(guid)
+    tally["skipped"] = {leaf: len(guids) for leaf, guids in skipped.items()}
+    tally["companion_ends"] = len(endpoints)
+    return events
+
+
+def _instances(guid: int, events: list, tally: dict) -> list:
+    """One actor's rows: each open paired with the close after it, never first
+    open to last close."""
+    rows, pending = [], None  # pending = (open_ms, x, y, z, class_path)
+    asleep = went_dormant = False
+    for t, event, x, y, z, cp in sorted(events, key=lambda e: e[0]):
+        if event == "open":
+            if pending is not None and asleep:
+                asleep = False  # A wake after dormancy keeps the same instance.
+                continue
+            if pending is not None:  # Reopened before closing: the earlier instance stays open-ended.
+                rows.append(_row(guid, pending, None))
+            pending, asleep, went_dormant = (t, x, y, z, cp), False, False
+        elif event == "close":
+            if pending is None:  # Opened before the export began.
+                tally["closes_without_open"] += 1
+                continue
+            rows.append(_row(guid, pending, t))
+            pending = None
+        elif event == "dormant" and pending is not None:
+            # Dormancy is not destruction: the instance stays open, and the
+            # tally tells it from one the export cut off.
+            asleep = True
+            if not went_dormant:
+                went_dormant = True
+                tally["went_dormant"] += 1
+    if pending is not None:
+        rows.append(_row(guid, pending, None))
+    return rows
+
+
 def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     actors_path = out_dir / "actors.parquet"
     if not path_exists(actors_path):
         raise SystemExit(f"no actors.parquet in {out_dir} -- run `vrfkit export` first")
-
-    wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]
-    with pq.ParquetFile(actors_path, pre_buffer=False) as source:
-        table = source.read(columns=wanted, use_threads=False)
-    cols = {c: table.column(c).to_pylist() for c in table.column_names}
-    guid = cols["actor_net_guid"]
-    event = cols["event"]
-    time_ms = cols["time_ms"]
-    class_path = cols["class_path"]
-    sx = cols["spawn_x"]
-    sy = cols["spawn_y"]
-    sz = cols["spawn_z"]
-
-    # Pair each open with the close after it, never first open to last close.
-    events: dict[int, list[tuple]] = {}
-    for i in range(len(guid)):
-        cp = class_path[i]
-        if not is_effect_class(cp):
-            continue
-        events.setdefault(guid[i], []).append(
-            (time_ms[i], event[i], sx[i], sy[i], sz[i], cp)
-        )
-
-    # Instances that saw a `dormant` event, once each, however they end.
-    tally = {"went_dormant": 0}
-    rows: list[dict] = []
-    for g, evs in events.items():
-        evs.sort(key=lambda e: e[0])
-        pending = None  # (open_ms, sx, sy, sz, class_path)
-        pending_went_dormant = False
-        pending_dormant = False
-        for t, ev, x, y, z, cp in evs:
-            if ev == "open":
-                if pending is None:
-                    pending = (t, x, y, z, cp)
-                    pending_went_dormant = False
-                    pending_dormant = False
-                elif pending_dormant:
-                    # A wake after dormancy keeps the same instance.
-                    pending_dormant = False
-                else:
-                    # Reopened before closing: keep the earlier instance open-ended.
-                    rows.append(_row(g, pending, None))
-                    pending = (t, x, y, z, cp)
-                    pending_went_dormant = False
-                    pending_dormant = False
-            elif ev == "close":
-                if pending is not None:
-                    rows.append(_row(g, pending, t))
-                    pending = None
-                    pending_went_dormant = False
-                    pending_dormant = False
-                # A close with no open (opened before the export) is dropped.
-            elif ev == "dormant":
-                # Dormancy is not destruction: the instance stays open, and
-                # the tally tells it from one the export cut off.
-                if pending is not None:
-                    pending_dormant = True
-                    if not pending_went_dormant:
-                        pending_went_dormant = True
-                        tally["went_dormant"] += 1
-        if pending is not None:
-            rows.append(_row(g, pending, None))
-
+    # `went_dormant` counts each instance that saw a `dormant` event once, however it ends.
+    tally = {"went_dormant": 0, "closes_without_open": 0}
+    rows = [row for guid, events in _read_events(actors_path, tally).items()
+            for row in _instances(guid, events, tally)]
     rows.sort(key=lambda r: (r["open_ms"], r["actor_net_guid"]))
     return rows, tally
 
@@ -377,6 +387,14 @@ def main(argv=None) -> int:
     print(f"  {'open-ended':12s} {open_ended}")
     print(f"  {'':12s} ({tally['went_dormant']} instance(s) went dormant at "
           f"some point, open-ended or not)")
+    print(f"  closes without an open, dropped: {tally['closes_without_open']}")
+    skipped = tally["skipped"]
+    print(f"  unmapped effect candidate classes: {len(skipped)}")
+    print(f"  companion tripwire ends: {tally['companion_ends']}")
+    for prefix in SKIPPED_PREFIXES:
+        print(f"  {prefix} actors left out: {sum(n for leaf, n in skipped.items() if leaf.startswith(prefix))}")
+    for leaf, count in sorted(skipped.items(), key=lambda kv: (-kv[1], kv[0])):
+        console(f"    {leaf}: {count}")
     if args.tracks:
         console(f"wrote {args.tracks} ({len(track_rows)} track rows)")
         for field in TRACK_FIELDS:

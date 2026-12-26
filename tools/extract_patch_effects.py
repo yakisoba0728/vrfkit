@@ -20,20 +20,23 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, column_records, iter_selected, read_parquet, text
+from wire_bits import PendingTuples, WireError, column_records, read_parquet, text_mask
+
+PENDING_LIMIT = 16 << 20
 
 INPUTS = sorted(set(ground.INPUTS) | set(gas.INPUTS) | {"movement.parquet"})
 COUNTERS = (
     "patches", "patches_with_cells", "ground_windows", "changed_cells", "replacements",
     "final_counts", "final_counts_equal", "effects", "damage_references",
     "source_equals_instigator", "source_equals_associated_owner", "associated_equals_patch_owner",
-    "with_position", "with_geometry", "tested_xy", "inside_xy", "rejected",
+    "with_position", "with_geometry", "tested_xy", "inside_xy", "rejected", "actor_wakes",
 )
 
 
@@ -63,7 +66,7 @@ def volumes(directory):
             raise WireError("ground_report_long")
 
 
-def fields(export, actors, items):
+def _pending_fields(actors, items):
     wanted = pa.array(sorted(set(actors) | items), type=pa.uint32())
     damage = patches.DAMAGE
     volumes = pa.array(list(ground.ROUTE_BY_GROUP))
@@ -71,16 +74,21 @@ def fields(export, actors, items):
 
     def mask(batch):
         actor = pc.is_in(batch.column("actor_net_guid"), value_set=wanted)
-        name, group = text(batch, "field_name"), text(batch, "group_path")
-        detail = pc.or_(pc.is_in(name, value_set=names), pc.is_in(group, value_set=volumes))
-        return pc.or_kleene(pc.equal(name, damage), pc.and_(actor, detail))
+        detail = pc.or_(text_mask(batch, "field_name", pc.is_in, names),
+                        text_mask(batch, "group_path", pc.is_in, volumes))
+        return pc.or_kleene(text_mask(batch, "field_name", pc.equal, damage), pc.and_(actor, detail))
 
-    for ordinal, row in iter_selected(export / "fields.parquet", [*ground.COLUMNS, "value_i64"], mask):
-        name, actor = row["field_name"], row["actor_net_guid"]
-        if name in ground.WINDOW_KINDS:
-            continue
-        if name == damage or actor in actors or name == "Owner":
-            yield ordinal, "field", row, None
+    return PendingTuples(mask, [*ground.COLUMNS, "value_i64"], limit_bytes=PENDING_LIMIT)
+
+
+def fields(export, actors, pending):
+    with closing(pending.dict_rows(export / "fields.parquet")) as rows:
+        for ordinal, row in rows:
+            name, actor = row["field_name"], row["actor_net_guid"]
+            if name in ground.WINDOW_KINDS:
+                continue
+            if name == patches.DAMAGE or actor in actors or name == "Owner":
+                yield ordinal, "field", row, None
 
 
 class Links:
@@ -177,7 +185,6 @@ def write(export, stage):
     if manifest["replay_build"] not in BUILDS:
         raise WireError("unvalidated_build")
     a = gas.extract(export, stage / "effects")
-    b = ground.extract(export, stage / "ground")
     records = read_parquet(export / "actors.parquet",
                            columns=["event", "actor_net_guid", "time_ms", "class_path"])
     actors = patches.actors(column_records(records))
@@ -187,9 +194,14 @@ def write(export, stage):
     changes = list(effects(stage / "effects", actors))
     items = {item["context"]["associated_net_guid"] for _, _, _, item in changes}
     items.discard(None)
-    source = closing(fields(export, actors, items)) if actors else nullcontext(())
+    # The effect report determines which owners to collect with the ground windows.
+    pending = _pending_fields(actors, items) if actors else None
+    b = ground._extract(export, stage / "ground", {"fields": pending})
+    source = closing(fields(export, actors, pending)) if actors else nullcontext(())
     counts = Counter(dict.fromkeys(COUNTERS, 0))
+    counts["actor_wakes"] = sum(len(p.woken) for p in actors.values())
     errors = Counter()
+    twice = 0  # windows the ground report already counts as rejected
     with (source as writes, closing(volumes(stage / "ground")) as windows,
           (stage / "rejections.ndjson").open("w", encoding="utf-8", newline="\n") as out):
         for ordinal, kind, row, data in merge(writes, changes, windows, key=itemgetter(0)):
@@ -197,11 +209,12 @@ def write(export, stage):
                 links.apply(ordinal, kind, row, data)
             except WireError as exc:
                 errors[str(exc)] += 1
+                twice += kind == "volume" and data[0]["status"] != "decoded_exact"
                 error = {"physical_row_ordinal": ordinal, "origin": kind, "reason": str(exc)}
                 if kind == "field":
                     error["write"] = witness(row, ordinal, None)
                 write_line(out, error)
-    counts["rejected"] = sum(errors.values()) + a["counts"]["rejected"] + b["counts"]["rejected"]
+    counts["rejected"] = sum(errors.values()) - twice + a["counts"]["rejected"] + b["counts"]["rejected"]
     with (stage / "patches.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         for patch in actors.values():
             stats = patch.summary()
@@ -225,8 +238,7 @@ def write(export, stage):
         "artifacts_sha256": {name: sha(stage / name) for name in (
             "effects/receipt.json", "ground/receipt.json", "patches.ndjson",
             "observations.ndjson", "rejections.ndjson")},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in (
-            "extract_patch_effects.py", "patch_effects.py", "effect_links.py", "inventory_slots.py")},
+        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "scope": ("Main-stream causer references with preceding cell and actor state. "
                   f"Last movement at or before the packet, age 0 to {patches.AGE_MS} ms. "
                   "XY containment only. No inferred hits, damage totals or player credit."),
@@ -240,6 +252,8 @@ def extract(export: Path, out: Path):
 def report_failures(receipt):
     if receipt["join_rejections"]:
         print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)
+    if any(receipt["window_rejections"].values()):
+        print(json.dumps(receipt["window_rejections"], sort_keys=True), file=sys.stderr)
     return receipt["counts"]["rejected"]
 
 

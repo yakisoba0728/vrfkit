@@ -10,10 +10,10 @@
 use std::io::Write;
 
 use vrf_export::{
-    CheckpointActorRecord, CheckpointActorWriter, CheckpointBlockWriter,
-    CheckpointExportFieldWriter, CheckpointExportGroupWriter, CheckpointFieldRecord,
-    CheckpointFieldWriter, CheckpointGuidEntryWriter, CheckpointNetGuidRecord,
-    CheckpointNetGuidWriter, PartialRecord,
+    CheckpointActorRecord, CheckpointActorsTable, CheckpointBlocksTable,
+    CheckpointExportFieldsTable, CheckpointExportGroupsTable, CheckpointFieldRecord,
+    CheckpointFieldsTable, CheckpointGuidEntriesTable, CheckpointNetGuidRecord,
+    CheckpointNetGuidsTable, PartialRecord, PartialsTable, Table,
 };
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
@@ -62,6 +62,11 @@ pub(crate) struct CheckpointStats {
     pub sink: ExportStats,
     /// Replication/framing counters from every finalized checkpoint reader.
     pub net: NetStats,
+    /// The three schema-loss counts of [`vrf_schema::NetGuidCache`], summed
+    /// over each chunk's own cache; the main pass's cache sees none of them.
+    pub dropped_field_exports: u64,
+    pub replaced_export_groups: u64,
+    pub renamed_field_exports: u64,
 }
 
 impl CheckpointStats {
@@ -75,13 +80,13 @@ impl CheckpointStats {
 }
 
 pub(super) struct CheckpointWriters<W: Write + Send> {
-    pub fields: TableSink<vrf_export::CheckpointFieldsTable, W>,
-    pub actors: CheckpointActorWriter<W>,
-    pub net_guids: CheckpointNetGuidWriter<W>,
-    pub blocks: CheckpointBlockWriter<W>,
-    pub guid_entries: CheckpointGuidEntryWriter<W>,
-    pub export_groups: CheckpointExportGroupWriter<W>,
-    pub export_fields: CheckpointExportFieldWriter<W>,
+    pub fields: TableSink<CheckpointFieldsTable, W>,
+    pub actors: TableSink<CheckpointActorsTable, W>,
+    pub net_guids: TableSink<CheckpointNetGuidsTable, W>,
+    pub blocks: TableSink<CheckpointBlocksTable, W>,
+    pub guid_entries: TableSink<CheckpointGuidEntriesTable, W>,
+    pub export_groups: TableSink<CheckpointExportGroupsTable, W>,
+    pub export_fields: TableSink<CheckpointExportFieldsTable, W>,
 }
 
 impl<W: Write + Send + 'static> CheckpointWriters<W> {
@@ -93,23 +98,13 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
         Ok(Self {
             // The one checkpoint table large enough to take off the decode
             // thread, for the reason `writers` gives for fields and movement.
-            fields: TableSink::new(
-                "checkpoint_fields",
-                CheckpointFieldWriter::new(create("checkpoint_fields.parquet")?)?,
-                serial,
-            ),
-            actors: CheckpointActorWriter::new(create("checkpoint_actors.parquet")?)?,
-            net_guids: CheckpointNetGuidWriter::new(create("checkpoint_net_guids.parquet")?)?,
-            blocks: CheckpointBlockWriter::new(create("checkpoint_blocks.parquet")?)?,
-            guid_entries: CheckpointGuidEntryWriter::new(create(
-                "checkpoint_guid_entries.parquet",
-            )?)?,
-            export_groups: CheckpointExportGroupWriter::new(create(
-                "checkpoint_export_groups.parquet",
-            )?)?,
-            export_fields: CheckpointExportFieldWriter::new(create(
-                "checkpoint_export_fields.parquet",
-            )?)?,
+            fields: TableSink::open(&mut create, "checkpoint_fields", serial)?,
+            actors: TableSink::open(&mut create, "checkpoint_actors", true)?,
+            net_guids: TableSink::open(&mut create, "checkpoint_net_guids", true)?,
+            blocks: TableSink::open(&mut create, "checkpoint_blocks", true)?,
+            guid_entries: TableSink::open(&mut create, "checkpoint_guid_entries", true)?,
+            export_groups: TableSink::open(&mut create, "checkpoint_export_groups", true)?,
+            export_fields: TableSink::open(&mut create, "checkpoint_export_fields", true)?,
         })
     }
 
@@ -127,6 +122,26 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
     }
 }
 
+// These rows wait until all main partials are written. Cap their cumulative
+// size across snapshots, including the row structs even for empty payloads.
+const MAX_CHECKPOINT_PARTIAL_BYTES: usize = 64 * 1024 * 1024;
+
+fn reserve_partial_rows(used: &mut usize, incoming: &[PartialRecord]) -> Result<(), CliError> {
+    let mut bytes = *used;
+    for row in incoming {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<PartialRecord>())
+            .saturating_add(PartialsTable::retained_bytes(row));
+        if bytes > MAX_CHECKPOINT_PARTIAL_BYTES {
+            return Err(CliError::Usage(format!(
+                "checkpoint partial rows exceed the {MAX_CHECKPOINT_PARTIAL_BYTES}-byte buffer limit"
+            )));
+        }
+    }
+    *used = bytes;
+    Ok(())
+}
+
 /// What the checkpoint pass hands back to the main thread.
 #[derive(Default)]
 pub(super) struct CheckpointPass {
@@ -134,6 +149,7 @@ pub(super) struct CheckpointPass {
     /// Labelled with their checkpoint, for the main thread's
     /// `partials.parquet` writer, which counts them.
     pub partials: Vec<PartialRecord>,
+    partial_bytes: usize,
 }
 
 /// Decode every Checkpoint chunk in file order into `writers`, then close
@@ -163,7 +179,11 @@ fn process_chunk<W: Write + Send>(
     out: &mut CheckpointPass,
     plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
-    let CheckpointPass { stats, partials } = out;
+    let CheckpointPass {
+        stats,
+        partials,
+        partial_bytes,
+    } = out;
     let decoded = decode_checkpoint(
         payload,
         replay,
@@ -184,9 +204,7 @@ fn process_chunk<W: Write + Send>(
                 CheckpointOutput::ExportGroup(row) => writers.export_groups.push(row)?,
                 CheckpointOutput::ExportField(row) => writers.export_fields.push(row)?,
                 CheckpointOutput::Records(metadata, buffers) => {
-                    writers
-                        .blocks
-                        .push_batch(buffers.checkpoint_blocks.drain(..))?;
+                    writers.blocks.append(&mut buffers.checkpoint_blocks)?;
                     writers
                         .fields
                         .extend(buffers.fields.drain(..).map(|field| CheckpointFieldRecord {
@@ -195,12 +213,11 @@ fn process_chunk<W: Write + Send>(
                         }))?;
                     writers
                         .actors
-                        .push_batch(buffers.actors.drain(..).map(|actor| {
-                            CheckpointActorRecord {
-                                checkpoint: metadata.identity.clone(),
-                                actor,
-                            }
+                        .extend(buffers.actors.drain(..).map(|actor| CheckpointActorRecord {
+                            checkpoint: metadata.identity.clone(),
+                            actor,
                         }))?;
+                    reserve_partial_rows(partial_bytes, &buffers.partials)?;
                     partials.append(&mut buffers.partials);
                 }
             }
@@ -219,6 +236,9 @@ fn process_chunk<W: Write + Send>(
     stats.actor_rows_written += decoded.rows.actors;
     stats.movement_rows_dropped += decoded.rows.movement;
     stats.absorb_chunk_net(&mut pass.reader.into_stats(), decoded.rows.actors);
+    stats.dropped_field_exports += pass.cache.dropped_field_exports();
+    stats.replaced_export_groups += pass.cache.replaced_export_groups();
+    stats.renamed_field_exports += pass.cache.renamed_field_exports();
     // The snapshot's group declarations are no longer needed; release their
     // lookup tables before building and writing the final GUID rows.
     pass.cache.release_group_lookup_tables();
@@ -227,7 +247,7 @@ fn process_chunk<W: Write + Send>(
     stats.net_guid_rows_written += net_guids.len() as u64;
     writers
         .net_guids
-        .push_batch(net_guids.iter().map(|entry| CheckpointNetGuidRecord {
+        .extend(net_guids.iter().map(|entry| CheckpointNetGuidRecord {
             checkpoint: checkpoint.clone(),
             net_guid: net_guid_record(entry),
         }))?;
@@ -277,6 +297,19 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let cost = out
+            .partials
+            .iter()
+            .map(|row| {
+                std::mem::size_of::<PartialRecord>() + row.raw_bits.len() + "checkpoint0".len()
+            })
+            .sum::<usize>();
+        assert_eq!(out.partial_bytes, cost);
+        let mut used = MAX_CHECKPOINT_PARTIAL_BYTES - cost;
+        reserve_partial_rows(&mut used, &out.partials).unwrap();
+        assert_eq!(used, MAX_CHECKPOINT_PARTIAL_BYTES);
+        assert!(reserve_partial_rows(&mut used, &out.partials).is_err());
+        assert_eq!(used, MAX_CHECKPOINT_PARTIAL_BYTES);
         let labels: Vec<_> = (out.partials.iter())
             .map(|row| (row.source, row.checkpoint_id.as_deref()))
             .collect();

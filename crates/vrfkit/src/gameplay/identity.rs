@@ -51,9 +51,6 @@ pub fn spawned_character_observation(
         .value_i64()
         .and_then(|value| u32::try_from(value).ok())
         .ok_or(IdentityError::FieldValue)?;
-    if field.value_f64().is_some() || field.value_bool().is_some() || field.value_str().is_some() {
-        return Err(IdentityError::FieldValue);
-    }
     let raw = field
         .raw_bits
         .as_deref()
@@ -206,6 +203,8 @@ fn last_before<T>(history: &[T], packet: u32, at: impl Fn(&T) -> u32) -> Option<
 #[derive(Debug, Default)]
 pub struct MainIdentityTimeline {
     declarations: BTreeMap<u32, Vec<FieldRecord>>,
+    /// Packet of the newest row in `declarations`.
+    latest_declaration: Option<u32>,
     actors: BTreeMap<u32, ActorHistory>,
     channels: BTreeMap<u32, u32>,
     latest_packet: Option<u32>,
@@ -274,6 +273,7 @@ impl MainIdentityTimeline {
                     .entry(field.actor_net_guid)
                     .or_default()
                     .push(field.clone());
+                self.latest_declaration = Some(packet);
             }
         }
         self.latest_packet = Some(packet);
@@ -518,16 +518,21 @@ impl MainIdentityTimeline {
             let in_range = |packet: u32| {
                 source.initial_packet_id <= packet && packet <= source.completion_packet_id
             };
-            let reference_change = self.declarations.values().any(|rows| {
-                rows.iter()
-                    .rev()
-                    .take_while(|row| row.packet_id >= source.initial_packet_id)
-                    .any(|row| {
-                        in_range(row.packet_id)
-                            && (row.actor_net_guid == body.player_state_net_guid
-                                || row.value_i64() == Some(i64::from(body.character_net_guid)))
-                    })
-            });
+            // Declarations are rare (10 in a whole 13.01 match), so almost
+            // every movement row can skip the histories.
+            let reference_change = self
+                .latest_declaration
+                .is_some_and(|packet| packet >= source.initial_packet_id)
+                && self.declarations.values().any(|rows| {
+                    rows.iter()
+                        .rev()
+                        .take_while(|row| row.packet_id >= source.initial_packet_id)
+                        .any(|row| {
+                            in_range(row.packet_id)
+                                && (row.actor_net_guid == body.player_state_net_guid
+                                    || row.value_i64() == Some(i64::from(body.character_net_guid)))
+                        })
+                });
             // Completion is the latest observed packet. Any lifetime newer
             // than the resolved one must therefore open inside this range.
             let lifecycle_change = [body.character_net_guid, body.player_state_net_guid]

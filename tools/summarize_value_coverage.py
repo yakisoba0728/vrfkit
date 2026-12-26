@@ -64,7 +64,8 @@ def summarize(exports: list[Path], jobs: int) -> dict:
                      "untyped_rows": 0, "multi_value_rows": 0} for name in TABLES}
     errors = []
     successful = 0
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
         pending = {pool.submit(count_export, p): p for p in exports}
         for future in as_completed(pending):
             try:
@@ -77,6 +78,9 @@ def summarize(exports: list[Path], jobs: int) -> dict:
                 totals[name]["exports_with_table"] += 1
                 for key, value in counts.items():
                     totals[name][key] += value
+    finally:
+        # An unexpected failure or Ctrl+C must not run the queued scans first.
+        pool.shutdown(wait=True, cancel_futures=True)
     for counts in totals.values():
         counts["typed_fraction"] = counts["typed_rows"] / counts["rows"] if counts["rows"] else None
     return {"schema_version": 1, "complete": not errors, "export_count": len(exports), "successful_exports": successful,

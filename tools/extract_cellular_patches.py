@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
@@ -23,14 +24,9 @@ from movement_evidence import Actors, Movement
 from replication_schema import main_declarations
 from wire_bits import WireError, column_records, load_net_guids, read_parquet
 
+PENDING_LIMIT = 16 << 20  # Per population.
 INPUTS = (*gas.INPUTS, "movement.parquet")
-SOURCES = (
-    "extract_cellular_patches.py", "cellular_grid.py", "cellular_neighbors.py", "cellular_footsteps.py",
-    "cellular_stream.py", "cellular_activity.py", "continuous_effects.py", "continuous_values.py",
-    "movement_evidence.py", "inventory_slots.py", "effect_links.py", "extract_patch_effects.py",
-    "extract_gameplay_effects.py", "gameplay_effects.py", "check_checksum_types.py",
-    "replication_schema.py", "wire_bits.py", "atomic_io.py",
-)
+SOURCES = source_files(__file__)
 CALLS = ("grids", "pulses", "footsteps")
 OUTPUTS = (*CALLS, "causers")
 COUNTS = (
@@ -116,8 +112,9 @@ def write(export, stage):
     actors = Actors(column_records(read_parquet(export / "actors.parquet", columns=ACTORS)))
     targets = {None: {n for n, (path, _) in registry.items() if path == steps.FOOT}}
     reports = {k: [] for k in CALLS}
+    pending = {name: gas._pending(name, PENDING_LIMIT) for name in gas.STREAMS}
     for population, ids in (("fields", targets), ("checkpoint_fields", stream.checkpoints(export))):
-        for kind, rows in stream.groups(export, population, ids):
+        for kind, rows in stream.groups(export, population, ids, collect=(pending[population],)):
             reports[kind].append(_record(population, kind, rows, build, declared, actors, registry))
     activity = Activity(reports)
     counts = Counter(dict.fromkeys(COUNTS, 0))
@@ -126,7 +123,7 @@ def write(export, stage):
     with (stage / "causers.ndjson").open("w", encoding="utf-8", newline="\n") as output:
         if activity.patches:
             folder = stage / "effects"
-            receipt = gas.extract(export, folder)
+            receipt = gas._extract(export, folder, pending)
             source = sha(folder / "receipt.json")
             nested = receipt["rejection_reasons"]
             counts["effect_rejections"] = receipt["counts"]["rejected"]
@@ -134,7 +131,10 @@ def write(export, stage):
                 for i, _, row, item in records:
                     write_line(output, activity.effect(i, row, item, actors))
                     counts["causers"] += 1
-    activity.compare(Movement.read(export) if activity.steps else None)
+    del pending
+    points = ((row["event"]["recipient_net_guid"], row["time_ms"])
+              for rows in activity.steps.values() for row in rows)
+    activity.compare(Movement.read(export, queries=points) if activity.steps else None)
     for kind, records in reports.items():
         with (stage / (kind + ".ndjson")).open("w", encoding="utf-8", newline="\n") as output:
             for r in records:

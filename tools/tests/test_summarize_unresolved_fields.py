@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -45,6 +46,13 @@ def fail_replace_once(target: Path, message: str):
         real_replace(source, destination)
 
     return mock.patch.object(os, "replace", side_effect=replace)
+
+
+class FullDiskStdout(io.StringIO):
+    """A stream that cannot be written to."""
+
+    def write(self, text):
+        raise OSError("disk full")
 
 
 class RawPriorityTests(TempDirTestCase):
@@ -94,12 +102,27 @@ class RawPriorityTests(TempDirTestCase):
         self.assertTrue(stderr.startswith("FAILED:"), stderr)
         self.assertIn("missing-\\uacb0\\uacfc", stderr)
 
+    def test_an_unexpected_failure_cancels_the_queued_scans(self):
+        calls = []
+
+        def scan(directory, *args):
+            calls.append(directory)
+            if len(calls) == 1:
+                raise RuntimeError("scanner broke")
+            time.sleep(0.2)
+            raise RuntimeError("scanner broke")
+
+        exports = [self.tmp() for _ in range(6)]
+        with mock.patch.object(priority, "_scan_export", scan), self.assertRaisesRegex(RuntimeError, "scanner broke"):
+            priority.summarize(exports, 1)
+        # The one running when the failure surfaced may finish; the rest never start.
+        self.assertLessEqual(len(calls), 2)
+
     def test_stdout_write_error_is_a_controlled_failure(self):
         root = self.tmp()
         self.write_export(root / "one", [field("/A", "raw", 9, 8, b"\x01")])
         stderr = io.StringIO()
-        stdout = mock.Mock(write=mock.Mock(side_effect=OSError("disk full")))
-        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+        with mock.patch.object(sys, "stdout", FullDiskStdout()), mock.patch.object(sys, "stderr", stderr):
             code = priority.main([str(root / "one"), "--output-dir", str(root / "out"), "--jobs", "1"])
         self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
 

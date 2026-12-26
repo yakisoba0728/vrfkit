@@ -45,12 +45,14 @@ def validate_identity(tag: str, commit: str) -> bool:
 def crate_sources(repository: Path) -> list[Path]:
     """Rust sources followed by crate manifests, in the order hashed by the build audit."""
     sources, manifests = [], []
-    for _, paths, _ in walk_directories(repository / "crates"):
-        for path in paths:
-            if path.match("*.rs"):
-                sources.append(path)
-            elif path.match("Cargo.toml"):
-                manifests.append(path)
+    # A path dependency has no registry checksum in Cargo.lock.
+    for directory in ("crates", "vendor/oozextract"):
+        for _, paths, _ in walk_directories(repository / directory):
+            for path in paths:
+                if path.match("*.rs"):
+                    sources.append(path)
+                elif path.match("Cargo.toml"):
+                    manifests.append(path)
     return sorted(sources) + sorted(manifests)
 
 
@@ -91,12 +93,15 @@ def archive_name(tag: str) -> str:
 
 
 def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = False,
-                   repository: Path = REPO) -> Path:
+                   repository: Path = REPO, expected_sha256: str | None = None) -> Path:
     validate_identity(tag, commit)
     require_workspace_version(tag, repository)
     archive = directory / archive_name(tag)
-    expected = f"{sha256_file(archive)}  {archive.name}\n"
-    if archive.with_suffix(".zip.sha256").read_text(encoding="ascii") != expected:
+    digest = sha256_file(archive)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("ZIP does not match the independent build SHA-256")
+    expected = f"{digest}  {archive.name}\n"
+    if archive.with_suffix(".zip.sha256").read_bytes() != expected.encode("ascii"):
         raise ValueError("ZIP checksum or checksum filename does not match")
     with zipfile.ZipFile(archive) as bundle:
         names = bundle.namelist()
@@ -163,9 +168,12 @@ def main(argv=None) -> int:
     parser.add_argument("--commit")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--exe", type=Path)
+    parser.add_argument("--expected-sha256", help="verify against the original build job's ZIP SHA-256")
     parser.add_argument("--smoke", action="store_true", help="run the extracted EXE (Windows only)")
     args = parser.parse_args(argv)
     try:
+        if args.expected_sha256 is not None and args.command != "verify":
+            parser.error("--expected-sha256 applies only to verify")
         if args.command == "version":
             print(workspace_version())
             return 0
@@ -177,7 +185,8 @@ def main(argv=None) -> int:
                 parser.error("create requires --exe")
             archive = create_package(args.exe, args.directory, args.tag, args.commit)
         else:
-            archive = verify_package(args.directory, args.tag, args.commit, smoke=args.smoke)
+            archive = verify_package(args.directory, args.tag, args.commit, smoke=args.smoke,
+                                     expected_sha256=args.expected_sha256)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"release package: {display_text(error, sys.stderr)}\n")
     print(f"Verified: {archive.name}")

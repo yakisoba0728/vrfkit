@@ -14,7 +14,8 @@ elements) from each raw window with the member handles the export declares.
 An empty AffectedTargetsArray update can carry a second zero byte after
 the capacity. Its length still bounds the previously observed targets.
 On a complete cast initializer an occupied index can still hold the
-previous round's effects and locations. An omitted array starts empty.
+previous round's effects and locations. An omitted array starts empty,
+including a target list omitted from a newly supplied effect.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -26,6 +27,10 @@ the end of the array) among elements sharing them: two casts of one slot at one
 instant stay two. A later state of the same cast replaces an
 earlier one, so effects added after the cast are kept. An element missing an
 identity member is counted, not emitted.
+
+An array window that does not parse drops the component's replayed array: a
+later sparse write has an unknown predecessor, so its element lacks an identity
+until the game sends one again. Casts already emitted keep their last state.
 
 Three short 13.01 recordings declare no target array. Two of those also
 declare no effects array. For those two exact declaration layouts the
@@ -96,11 +101,13 @@ def _finite(value):
 class ActorState:
     """The AbilityCastsThisRound array of one component, as replayed."""
 
-    __slots__ = ("casts", "last_ms")
+    __slots__ = ("casts", "last_ms", "effect_writes")
 
     def __init__(self):
         self.casts: list[dict] = []
         self.last_ms = None
+        # Children arrive before the parent tells us which slots are new.
+        self.effect_writes = defaultdict(list)
 
     def cast(self, index):
         while len(self.casts) <= index:
@@ -191,10 +198,12 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
     for index, widths in initializers.items():
         if index >= len(state.casts) or widths != INITIAL_WIDTHS:
             continue
-        if index not in explicit:
-            state.casts[index]["effects"].clear()
+        # Rebuild the entire branch from this window's children. A target
+        # capacity on its own supplies neither a player nor a value.
+        state.casts[index]["effects"] = state.effect_writes[index] if index in explicit else []
         if index not in located:
             state.casts[index]["locations"].clear()
+    state.effect_writes.clear()
     del state.casts[capacity:]
     for index, effects, targets in nested:
         if index < len(state.casts):
@@ -277,6 +286,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
             cast[key] = _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"]
         return
     effect = ActorState.element(cast["effects"], int(effect_i), lambda: {"targets": []})
+    fresh = ActorState.element(state.effect_writes[int(cast_i)], int(effect_i), lambda: {"targets": []})
     if target_i is None:
         key = EFFECT_MEMBERS.get(member)
         if key is None:
@@ -286,6 +296,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
             effect[key] = _finite(row["value_f64"])
         else:
             effect[key] = row["value_i64"] if key == "statistic" else row["value_str"]
+        fresh[key] = effect[key]
         return
     key = TARGET_MEMBERS.get(member)
     if key is None:
@@ -293,6 +304,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         return
     target = ActorState.element(effect["targets"], int(target_i), dict)
     target[key] = row["value_i64"] if key == "affected_player" else _finite(row["value_f64"])
+    ActorState.element(fresh["targets"], int(target_i), dict)[key] = target[key]
 
 
 def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> None:
@@ -322,30 +334,70 @@ def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> Non
                                          for effect in cast["effects"]]}
 
 
-def build(export: Path) -> dict:
-    return _build(export)
+def _mask(batch):
+    return pc.and_(text_mask(batch, "group_path", pc.equal, GROUP),
+                   text_mask(batch, "field_name", pc.starts_with, ARRAY))
 
 
-def _build(export: Path, *, collect=()) -> dict:
-    manifest = load_manifest(export)
-    handles = _handles(export, manifest)  # None when the build has no component
-    subjects = manifest_subjects(manifest)
-    known_subjects = set(subjects.values())
-    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    counts["exports whose build declares no ability statistics component"] = int(handles is None)
+def _apply_window(state: ActorState, row: dict, handles: dict, counts: Counter) -> bool:
+    """Apply a raw array window's lengths; False when it does not parse."""
+    counts["array windows"] += 1
+    try:
+        trailers = _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
+    except InputError:
+        if handles["targets"] is None:
+            raise ValueError("cannot verify the short 13.01 layout against its raw window") from None
+        counts["array windows that did not parse"] += 1
+        return False
+    counts["AffectedTargetsArray windows with a zero trailer"] += trailers
+    return True
 
-    def mask(batch):
-        return pc.and_(text_mask(batch, "group_path", pc.equal, GROUP),
-                       text_mask(batch, "field_name", pc.starts_with, ARRAY))
 
+def _apply_location_row(state: ActorState, index: int, row: dict, handles: dict, counts: Counter) -> None:
+    counts["EffectLocations windows"] += 1
+    raw, bit_count = row["raw_bits"], row["bit_count"]
+    try:
+        if _spared_empty_delta(raw, bit_count):
+            counts["EffectLocations windows with a spared empty trailer"] += 1
+            raw, bit_count = raw[: (bit_count - 8 + 7) // 8], bit_count - 8
+        _apply_locations(state, index, raw, bit_count, handles)
+    except InputError:
+        counts["EffectLocations windows that did not decode"] += 1
+
+
+def _apply_member(state: ActorState, row: dict, handles: dict, counts: Counter) -> bool:
+    """Replay one named member row; True when it is a changed member (a child row)."""
+    match = _PATH.match(row["field_name"])
+    if match is None:
+        counts["unrecognised member rows"] += 1
+        return False
+    if match.group(5) is not None:
+        # A typed element of an EffectLocations window (never a scalar member).
+        if match.group(4) != "EffectLocations" or match.group(2) is not None:
+            counts["unrecognised member rows"] += 1
+            return False
+        counts["EffectLocations element rows"] += 1
+        counts["EffectLocations element rows that disagree with their window"] += not \
+            _element_agrees(state, int(match.group(1)), int(match.group(5)), row)
+        return False
+    counts["child rows"] += 1
+    if match.group(4) == "EffectLocations" and match.group(2) is None:
+        _apply_location_row(state, int(match.group(1)), row, handles, counts)
+    else:
+        _write(state, match, row, counts)
+    return True
+
+
+def _replay(export: Path, handles: dict, counts: Counter, collect) -> dict:
+    """{cast key: {first_ms, last_ms, cast}} of every cast the component ever held."""
     states, seen, current, children = defaultdict(ActorState), {}, None, 0
-    columns = [*_COLUMNS, "group_path"]
 
     def close(key):
         if key is not None:
             _snapshot(key[0], states[key[0]], seen, counts)
+            states[key[0]].effect_writes.clear()
 
-    for _, row in iter_selected(export / "fields.parquet", columns, mask, collect=collect):
+    for _, row in iter_selected(export / "fields.parquet", [*_COLUMNS, "group_path"], _mask, collect=collect):
         if handles is None:
             raise ValueError("the export has AbilityCastsThisRound rows but declares no "
                              "Comp_AbilityStatisticsReplicator_C group")
@@ -359,85 +411,69 @@ def _build(export: Path, *, collect=()) -> dict:
         if handles["targets"] is None and (".AffectedTargetsArray" in name or
                                            (handles["effects"] is None and ".Effects" in name)):
             raise ValueError("undeclared child in short 13.01 layout")
-        if name == ARRAY:
-            counts["array windows"] += 1
-            try:
-                trailers = _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
-                counts["AffectedTargetsArray windows with a zero trailer"] += trailers
-            except InputError:
-                if handles["targets"] is None:
-                    raise ValueError("cannot verify the short 13.01 layout against its raw window") from None
-                counts["array windows that did not parse"] += 1
-            counts["array windows with no child rows"] += children == 0 and row["bit_count"] > 16
+        if name != ARRAY:
+            children += _apply_member(state, row, handles, counts)
             continue
-        match = _PATH.match(name)
-        if match is None:
-            counts["unrecognised member rows"] += 1
-            continue
-        if match.group(5) is not None:
-            # A typed element of an EffectLocations window (never a scalar member).
-            if match.group(4) != "EffectLocations" or match.group(2) is not None:
-                counts["unrecognised member rows"] += 1
-                continue
-            counts["EffectLocations element rows"] += 1
-            counts["EffectLocations element rows that disagree with their window"] += not \
-                _element_agrees(state, int(match.group(1)), int(match.group(5)), row)
-            continue
-        counts["child rows"] += 1
-        children += 1
-        if match.group(4) == "EffectLocations" and match.group(2) is None:
-            counts["EffectLocations windows"] += 1
-            raw, bit_count = row["raw_bits"], row["bit_count"]
-            try:
-                if _spared_empty_delta(raw, bit_count):
-                    counts["EffectLocations windows with a spared empty trailer"] += 1
-                    _apply_locations(state, int(match.group(1)), raw[: (bit_count - 8 + 7) // 8],
-                                     bit_count - 8, handles)
-                else:
-                    _apply_locations(state, int(match.group(1)), raw, bit_count, handles)
-            except InputError:
-                counts["EffectLocations windows that did not decode"] += 1
-            continue
-        _write(state, match, row, counts)
+        counts["array windows with no child rows"] += children == 0 and row["bit_count"] > 16
+        children = 0
+        if not _apply_window(state, row, handles, counts):
+            del states[actor]
     close(current)
+    return seen
 
-    casts = []
-    for key in sorted(seen, key=lambda k: (str(k[1]), k[2], k[4], k[3], k[0], k[6])):
-        entry = seen[key]
-        cast = entry["cast"]
-        if cast["player"] not in known_subjects:
-            counts["player ids not in the manifest"] += 1
-        effects = []
-        for effect in cast["effects"]:
-            targets = []
-            for target in effect["targets"]:
-                guid = target.get("affected_player")
-                subject = subjects.get(guid)
-                counts["affected players without a subject"] += subject is None
-                targets.append({"player_state_net_guid": guid, "subject": subject,
-                                "value": target.get("value")})
-            effects.append({"statistic": effect.get("statistic"),
-                            "localized_stat": effect.get("localized_stat"),
-                            "value": effect.get("value"), "time": effect.get("time"),
-                            "affected_targets": targets})
-        where = cast["cast_location"]
-        casts.append({
-            "component_actor_net_guid": key[0], "player_uuid": cast["player"],
-            "slot": cast["slot"], "round": cast["round"], "round_phase": cast["round_phase"],
-            "cast_time": cast["cast_time"], "cast_x": where[0] if where else None,
-            "cast_y": where[1] if where else None, "cast_z": where[2] if where else None,
-            "destroyed_count": cast["destroyed_count"], "effects": effects,
-            "effect_locations": [None if v is None else {"x": v[0], "y": v[1], "z": v[2]}
-                                 for v in cast["locations"]],
-            "first_seen_ms": entry["first_ms"], "last_seen_ms": entry["last_ms"]})
+
+def _effect_record(effect: dict, subjects: dict, counts: Counter) -> dict:
+    targets = []
+    for target in effect["targets"]:
+        guid = target.get("affected_player")
+        subject = subjects.get(guid)
+        counts["affected players without a subject"] += subject is None
+        targets.append({"player_state_net_guid": guid, "subject": subject, "value": target.get("value")})
+    return {"statistic": effect.get("statistic"), "localized_stat": effect.get("localized_stat"),
+            "value": effect.get("value"), "time": effect.get("time"), "affected_targets": targets}
+
+
+def _cast_record(actor: int, entry: dict, subjects: dict, counts: Counter) -> dict:
+    cast = entry["cast"]
+    if cast["player"] not in set(subjects.values()):
+        counts["player ids not in the manifest"] += 1
+    where = cast["cast_location"]
+    effects = [_effect_record(effect, subjects, counts) for effect in cast["effects"]]
+    return {
+        "component_actor_net_guid": actor, "player_uuid": cast["player"],
+        "slot": cast["slot"], "round": cast["round"], "round_phase": cast["round_phase"],
+        "cast_time": cast["cast_time"], "cast_x": where[0] if where else None,
+        "cast_y": where[1] if where else None, "cast_z": where[2] if where else None,
+        "destroyed_count": cast["destroyed_count"], "effects": effects,
+        "effect_locations": [None if v is None else {"x": v[0], "y": v[1], "z": v[2]}
+                             for v in cast["locations"]],
+        "first_seen_ms": entry["first_ms"], "last_seen_ms": entry["last_ms"]}
+
+
+def _summary(casts: list) -> dict:
     stats = Counter(e["localized_stat"] for c in casts for e in c["effects"])
-    summary = {"casts": len(casts), "effects": sum(len(c["effects"]) for c in casts),
-               "affected_targets": sum(len(e["affected_targets"]) for c in casts for e in c["effects"]),
-               "effect_locations": sum(len(c["effect_locations"]) for c in casts),
-               "players": len({c["player_uuid"] for c in casts}),
-               "effects_by_localized_stat": dict(sorted(stats.items(), key=lambda kv: str(kv[0])))}
+    return {"casts": len(casts), "effects": sum(len(c["effects"]) for c in casts),
+            "affected_targets": sum(len(e["affected_targets"]) for c in casts for e in c["effects"]),
+            "effect_locations": sum(len(c["effect_locations"]) for c in casts),
+            "players": len({c["player_uuid"] for c in casts}),
+            "effects_by_localized_stat": dict(sorted(stats.items(), key=lambda kv: str(kv[0])))}
+
+
+def build(export: Path) -> dict:
+    return _build(export)
+
+
+def _build(export: Path, *, collect=()) -> dict:
+    manifest = load_manifest(export)
+    handles = _handles(export, manifest)  # None when the build has no component
+    subjects = manifest_subjects(manifest)
+    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
+    counts["exports whose build declares no ability statistics component"] = int(handles is None)
+    seen = _replay(export, handles, counts, collect)
+    casts = [_cast_record(key[0], seen[key], subjects, counts)
+             for key in sorted(seen, key=lambda k: (str(k[1]), k[2], k[4], k[3], k[0], k[6]))]
     result = {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
-              "casts": casts, "summary": summary, "counts": {k: counts[k] for k in COUNT_KEYS}}
+              "casts": casts, "summary": _summary(casts), "counts": {k: counts[k] for k in COUNT_KEYS}}
     if handles is not None and handles["targets"] is None:
         result["undeclared_arrays"] = (["Effects"] if handles["effects"] is None else []) + ["AffectedTargetsArray"]
     return result

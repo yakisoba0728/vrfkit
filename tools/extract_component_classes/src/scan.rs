@@ -361,6 +361,15 @@ mod tests {
         classes.into_iter().map(|(h, c)| (h, c.path)).collect()
     }
 
+    /// One package's candidates, and its classes under its name's id.
+    fn scanned(bytes: &[u8]) -> (Vec<Candidate>, ClassTable) {
+        let pkg = parse_package_header(bytes).unwrap();
+        let id = hash_package_name(&pkg.name);
+        let (cands, classes) = scan_header(&pkg, id, &script());
+        let table = classes.into_iter().map(|(hash, c)| ((id, hash), c));
+        (cands, table.collect())
+    }
+
     /// A character Blueprint: its class (export 0), its CDO (export 1), one
     /// SCS component whose class is native (export 2), one whose class is a
     /// Blueprint in another package (export 3), a C++ default subobject on the
@@ -428,20 +437,10 @@ mod tests {
     #[test]
     fn components_are_found_by_both_shapes_and_resolved() {
         let script = script();
-        let agent = parse_package_header(&character()).unwrap();
-        let agent_id = hash_package_name(&agent.name);
-        let (cands, agent_classes) = scan_header(&agent, agent_id, &script);
-        let cd = parse_package_header(&cooldown()).unwrap();
-        let cd_id = hash_package_name(&cd.name);
-        let (none, cd_classes) = scan_header(&cd, cd_id, &script);
+        let (cands, mut table) = scanned(&character());
+        let (none, cooldown_classes) = scanned(&cooldown());
         assert!(none.is_empty());
-
-        let mut table = ClassTable::new();
-        for (id, list) in [(agent_id, agent_classes), (cd_id, cd_classes)] {
-            for (hash, class) in list {
-                table.insert((id, hash), class);
-            }
-        }
+        table.extend(cooldown_classes);
         let got: Vec<(&str, String, Resolved)> = cands
             .iter()
             .map(|c| {
@@ -481,9 +480,7 @@ mod tests {
     #[test]
     fn an_unreadable_import_is_a_visible_absence() {
         let script = script();
-        let agent = parse_package_header(&character()).unwrap();
-        let id = hash_package_name(&agent.name);
-        let (cands, _) = scan_header(&agent, id, &script);
+        let (cands, _) = scanned(&character());
         let r = resolve(&cands[1].class, &script, &ClassTable::new());
         assert_eq!(r.class, "?");
         assert_eq!(r.class_kind, "package_import_unresolved");
@@ -625,14 +622,8 @@ mod tests {
     #[test]
     fn a_child_blueprint_class_resolves_up_two_supers_to_the_native_class() {
         let script = script();
-        let mut table = ClassTable::new();
-        for bytes in [cooldown(), build_package(&cooldown_child())] {
-            let pkg = parse_package_header(&bytes).unwrap();
-            let id = hash_package_name(&pkg.name);
-            for (hash, class) in scan_header(&pkg, id, &script).1 {
-                table.insert((id, hash), class);
-            }
-        }
+        let mut table = scanned(&cooldown()).1;
+        table.extend(scanned(&build_package(&cooldown_child())).1);
         let child = "/Game/Abilities/Comp_Cooldown_Child";
         let r = resolve(
             &ClassRef::Package(hash_package_name(child), child.to_owned(), 0x5555),

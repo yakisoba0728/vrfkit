@@ -28,7 +28,7 @@ from pathlib import Path
 
 import check_metrics_baseline as cmb
 from atomic_io import (atomic_write_text, console, is_dir, path_exists, remove_tree,
-                       require_descendant, strict_json_loads)
+                       require_descendant, run_file_cli, strict_json_loads)
 
 REPO = Path(__file__).resolve().parent.parent
 EXPORTS = cmb.valplay_path("pipeline", "exports")
@@ -52,12 +52,22 @@ def discover():
     if not is_dir(VRF_DIR):
         console(f"{cmb.VALPLAY_HINT}; corpus dir not found at {VRF_DIR}", file=sys.stderr)
         return []
-    have_vrf = {p.stem for p in VRF_DIR.iterdir() if p.match("*.vrf")}
-    out = []
-    for d in sorted(EXPORTS.iterdir()):
-        if is_dir(d) and path_exists(d / "metrics.json") and d.name in have_vrf:
-            out.append(d.name)
+    have_vrf = _replay_files()
+    references = [d.name for d in sorted(EXPORTS.iterdir()) if is_dir(d) and path_exists(d / "metrics.json")]
+    out = [name for name in references if name in have_vrf]
+    print(f"references: {len(references)}, without replay: {len(references) - len(out)}")
     return out
+
+
+def _replay_files() -> dict:
+    """`{stem: path}` of the replays in VRF_DIR; the suffix matches in any case."""
+    return {p.stem: p for p in sorted(VRF_DIR.iterdir()) if p.suffix.casefold() == ".vrf"}
+
+
+def replay_path(replay_id: str) -> Path:
+    """The replay for `replay_id`: `<id>.vrf`, else any-case suffix, else the absent `<id>.vrf`."""
+    exact = VRF_DIR / f"{replay_id}.vrf"
+    return exact if exact.is_file() else _replay_files().get(replay_id, exact)
 
 
 def fresh_dir(path: Path, root: Path | None = None) -> Path:
@@ -102,7 +112,10 @@ def process(replay_id: str) -> dict:
 
     if VRF_DIR is None or EXPORTS is None:
         return {"id": replay_id, "stage": "input", "error": cmb.VALPLAY_HINT}
-    source = VRF_DIR / f"{replay_id}.vrf"
+    try:
+        source = replay_path(replay_id)
+    except OSError as exc:
+        return {"id": replay_id, "stage": "input", "error": str(exc)}
     reference = EXPORTS / replay_id / "metrics.json"
     if not source.is_file():
         return {"id": replay_id, "stage": "input", "error": f"missing replay: {source}"}
@@ -128,7 +141,10 @@ def process(replay_id: str) -> dict:
     if ours is None:
         return {"id": replay_id, "stage": stage, "error": error}
     sections = sorted((set(ours) | set(ref)) - NON_METRIC_KEYS)
-    status = {s: ("EXACT" if s in ours and s in ref and ours[s] == ref[s] else "differs")
+    # Serialized, because Python equates 1, 1.0 and True at any depth.
+    status = {s: ("EXACT" if s in ours and s in ref
+                  and json.dumps(ours[s], sort_keys=True) == json.dumps(ref[s], sort_keys=True)
+                  else "differs")
               for s in sections}
     return {
         "id": replay_id,
@@ -136,6 +152,77 @@ def process(replay_id: str) -> dict:
         "elapsed_s": round(time.time() - t0, 1),
         "sections": status,
     }
+
+
+def _selected_ids(args) -> list[str] | None:
+    """The requested or discovered ids, deduplicated before `--limit`; None on a failed discovery."""
+    unique = {}
+    try:
+        selected = args.only or discover()
+    except OSError as exc:
+        console(f"FAILED: cannot discover replay inputs: {exc}", file=sys.stderr)
+        return None
+    for replay_id in selected:
+        unique.setdefault(os.path.normcase(replay_id), replay_id)
+    ids = list(unique.values())
+    return ids if args.limit is None else ids[: args.limit]
+
+
+def _load_expected(pinned: Path, summary: Path, ids: list[str]) -> list[str] | None:
+    """The pinned always_exact names, or None after saying why they are unusable."""
+    try:
+        protect_expected(pinned, summary, ids)
+        expected = strict_json_loads(pinned.read_text(encoding="utf-8"))["always_exact"]
+        if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
+            raise TypeError("always_exact must be a list of section names")
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        console(f"--expect-exact {pinned}: {exc!r}", file=sys.stderr)
+        return None
+    return expected
+
+
+def _process_all(ids: list[str], jobs: int) -> list[dict]:
+    print(f"cross-validating {len(ids)} replays with {jobs} workers")
+    results = []
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(process, r): r for r in ids}
+        try:
+            for fut in as_completed(futures):
+                try:
+                    res = fut.result()
+                except (BrokenExecutor, OSError) as exc:
+                    res = {"id": futures[fut], "stage": "worker",
+                           "error": f"{type(exc).__name__}: {exc}"}
+                results.append(res)
+                if res["stage"] != "ok":
+                    console(f"  {res['id']}  FAILED at {res['stage']}: {res['error'][:160]}")
+                else:
+                    n_exact = sum(1 for v in res["sections"].values() if v == "EXACT")
+                    console(f"  {res['id']}  {n_exact}/{len(res['sections'])} exact"
+                            f"  ({res['elapsed_s']}s)")
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    return results
+
+
+def _print_matrix(order: list[dict], all_sections: list[str]) -> list[str]:
+    """The section-by-replay table; the sections EXACT on every replay."""
+    print()
+    console(f"{'section':18s} " + " ".join(r["id"][:8] for r in order) + "   all-exact")
+    print("-" * (19 + 9 * len(order) + 12))
+    always = []
+    for s in all_sections:
+        marks = []
+        for r in order:
+            v = r["sections"].get(s)
+            marks.append("   ok    " if v == "EXACT" else ("   --    " if v else "   ?     "))
+        every = all(r["sections"].get(s) == "EXACT" for r in order)
+        if every:
+            always.append(s)
+        console(f"{s:18s} " + "".join(marks) + ("   YES" if every else "   no"))
+    return always
 
 
 def main() -> int:
@@ -153,23 +240,13 @@ def main() -> int:
     if args.limit is not None and args.limit < 0:
         ap.error("--limit must be non-negative")
 
-    # Resolve duplicate selections before --limit and before any workers start.
-    unique = {}
-    try:
-        selected = args.only or discover()
-    except OSError as exc:
-        console(f"FAILED: cannot discover replay inputs: {exc}", file=sys.stderr)
+    ids = _selected_ids(args)
+    if ids is None:
         return 2
-    for replay_id in selected:
-        unique.setdefault(os.path.normcase(replay_id), replay_id)
-    ids = list(unique.values())
-    if args.limit is not None:
-        ids = ids[: args.limit]
     if not ids:
         print("no replays with both a reference bundle and a source .vrf",
               file=sys.stderr)
         return 2
-
     for replay_id in ids:
         if not REPLAY_ID_RE.fullmatch(replay_id):
             console(f"invalid replay id: {replay_id!r}", file=sys.stderr)
@@ -180,35 +257,13 @@ def main() -> int:
     summary = REPO / "out" / "xval_summary.json"
     expected = []
     if args.expect_exact:
-        try:
-            protect_expected(args.expect_exact, summary, ids)
-            expected = strict_json_loads(args.expect_exact.read_text(encoding="utf-8"))["always_exact"]
-            if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
-                raise TypeError("always_exact must be a list of section names")
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            console(f"--expect-exact {args.expect_exact}: {exc!r}", file=sys.stderr)
+        expected = _load_expected(args.expect_exact, summary, ids)
+        if expected is None:
             return 2
     if cmb.sc.no_exe(VRFKIT):
         return 2
 
-    print(f"cross-validating {len(ids)} replays with {args.jobs} workers")
-    results = []
-    with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(process, r): r for r in ids}
-        for fut in as_completed(futures):
-            try:
-                res = fut.result()
-            except (BrokenExecutor, OSError) as exc:
-                res = {"id": futures[fut], "stage": "worker",
-                       "error": f"{type(exc).__name__}: {exc}"}
-            results.append(res)
-            if res["stage"] != "ok":
-                console(f"  {res['id']}  FAILED at {res['stage']}: {res['error'][:160]}")
-            else:
-                n_exact = sum(1 for v in res["sections"].values() if v == "EXACT")
-                console(f"  {res['id']}  {n_exact}/{len(res['sections'])} exact"
-                        f"  ({res['elapsed_s']}s)")
-
+    results = _process_all(ids, args.jobs)
     ok = [r for r in results if r["stage"] == "ok"]
     if not ok:
         print("\nno replay completed", file=sys.stderr)
@@ -216,20 +271,7 @@ def main() -> int:
 
     all_sections = sorted({s for r in ok for s in r["sections"]})
     order = sorted(ok, key=lambda r: r["id"])
-
-    print()
-    console(f"{'section':18s} " + " ".join(r["id"][:8] for r in order) + "   all-exact")
-    print("-" * (19 + 9 * len(order) + 12))
-    always = []
-    for s in all_sections:
-        marks = []
-        for r in order:
-            v = r["sections"].get(s)
-            marks.append("   ok    " if v == "EXACT" else ("   --    " if v else "   ?     "))
-        every = all(r["sections"].get(s) == "EXACT" for r in order)
-        if every:
-            always.append(s)
-        console(f"{s:18s} " + "".join(marks) + ("   YES" if every else "   no"))
+    always = _print_matrix(order, all_sections)
 
     print()
     print(f"replays compared        : {len(ok)} of {len(ids)}")
@@ -261,4 +303,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

@@ -68,7 +68,8 @@ def time_export(exe: Path, replay: Path, repeats: int,
         out = Path(tempfile.mkdtemp(prefix="vrfkit-bench-"))
         try:
             start = time.perf_counter()
-            code, text = sc.export_or_exit(exe, replay, out, checkpoints, timeout=1800)
+            # The CLI stages beside --out. Keep both paths under the private root.
+            code, text = sc.export_or_exit(exe, replay, out / "export", checkpoints, timeout=1800)
             elapsed = time.perf_counter() - start
             if code != 0:
                 raise SystemExit(f"export failed ({code}):\n{text[-2000:]}")
@@ -78,7 +79,7 @@ def time_export(exe: Path, replay: Path, repeats: int,
     return samples
 
 
-def main() -> int:
+def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", type=Path, required=True,
                     help="release vrfkit binary (a debug build measures nothing)")
@@ -99,7 +100,60 @@ def main() -> int:
         ap.error(str(exc))
     if args.repeats < 1:
         ap.error("--repeats must be at least 1: no sample is not a zero")
+    return args
 
+
+def refuse_baseline(args, stored: dict, same_replay: bool, key: str) -> int | None:
+    """The exit code when the stored baseline cannot serve this run, else None."""
+    if not args.update and (not same_replay or key not in stored):
+        return sc.missing_input(
+            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
+            f"{stored.get('replay')!r}); record one with --update", False)
+    if args.update and args.checkpoints and not (same_replay and "export" in stored):
+        # check_baseline_schemas rejects a bench.json without `export`.
+        console(f"record the export slot for {args.replay.name} first (--update without "
+                f"--checkpoints)", file=sys.stderr)
+        return 2
+    return None
+
+
+def measure(args, stored: dict, same_replay: bool, key: str) -> list[float]:
+    """The run's timings. The timing it compares or retains is checked first; an
+    update can repair its own slot."""
+    slot = TIMINGS[not args.checkpoints] if args.update else key
+    if same_replay and slot in stored:
+        if type(stored[slot]) is not float:
+            raise ValueError(f"baseline {slot} must be a positive and finite float")
+        positive_finite(stored[slot], f"baseline {slot}")
+    samples = time_export(args.exe, args.replay, args.repeats, args.checkpoints)
+    if len(samples) != args.repeats:
+        raise ValueError("benchmark returned the wrong number of samples")
+    for sample in samples:
+        positive_finite(sample, "measured time")
+    return samples
+
+
+def judge(seconds: float, baseline: float, tolerance: float) -> int:
+    verdict, ratio = compare(seconds, baseline, tolerance)
+    print(f"  baseline {baseline:.3f}s, ratio {ratio:.2f}x -> {verdict}")
+    if verdict == "ok":
+        print(f"\nOK: within {tolerance:.0%} of the baseline")
+        return 0
+    if verdict == "faster":
+        print(f"\nFASTER than the baseline by more than {tolerance:.0%}. "
+              f"Good news, but the baseline no longer describes the code -- "
+              f"re-record it with --update so the next regression is visible.",
+              file=sys.stderr)
+        return 1
+    print(f"\nSLOWER than the baseline by more than {tolerance:.0%}. "
+          f"Re-run before believing it -- wall clock is noisy -- and if it "
+          f"holds, find the change before recording a new baseline.",
+          file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    args = parse_args()
     if sc.no_exe(args.exe):
         return 2
     if not path_exists(args.replay):
@@ -111,27 +165,11 @@ def main() -> int:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     same_replay = stored.get("replay") == args.replay.name
-    if not args.update and (not same_replay or key not in stored):
-        return sc.missing_input(
-            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
-            f"{stored.get('replay')!r}); record one with --update", False)
-    if args.update and args.checkpoints and not (same_replay and "export" in stored):
-        # check_baseline_schemas rejects a bench.json without `export`.
-        console(f"record the export slot for {args.replay.name} first (--update without "
-                f"--checkpoints)", file=sys.stderr)
-        return 2
+    refused = refuse_baseline(args, stored, same_replay, key)
+    if refused is not None:
+        return refused
     try:
-        # Check the timing we compare or retain. An update can repair its own slot.
-        slot = TIMINGS[not args.checkpoints] if args.update else key
-        if same_replay and slot in stored:
-            if type(stored[slot]) is not float:
-                raise ValueError(f"baseline {slot} must be a positive and finite float")
-            positive_finite(stored[slot], f"baseline {slot}")
-        samples = time_export(args.exe, args.replay, args.repeats, args.checkpoints)
-        if len(samples) != args.repeats:
-            raise ValueError("benchmark returned the wrong number of samples")
-        for sample in samples:
-            positive_finite(sample, "measured time")
+        samples = measure(args, stored, same_replay, key)
     except ValueError as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
@@ -146,22 +184,7 @@ def main() -> int:
         atomic_write_json(args.baseline, dict(sorted(data.items())), indent=2, ensure_ascii=True)
         console(f"wrote {args.baseline}")
         return 0
-    verdict, ratio = compare(seconds, stored[key], args.tolerance)
-    print(f"  baseline {stored[key]:.3f}s, ratio {ratio:.2f}x -> {verdict}")
-    if verdict == "ok":
-        print(f"\nOK: within {args.tolerance:.0%} of the baseline")
-        return 0
-    if verdict == "faster":
-        print(f"\nFASTER than the baseline by more than {args.tolerance:.0%}. "
-              f"Good news, but the baseline no longer describes the code -- "
-              f"re-record it with --update so the next regression is visible.",
-              file=sys.stderr)
-        return 1
-    print(f"\nSLOWER than the baseline by more than {args.tolerance:.0%}. "
-          f"Re-run before believing it -- wall clock is noisy -- and if it "
-          f"holds, find the change before recording a new baseline.",
-          file=sys.stderr)
-    return 1
+    return judge(seconds, stored[key], args.tolerance)
 
 
 if __name__ == "__main__":

@@ -37,10 +37,9 @@ def valid_manifest(checkpoints=False):
                "overlay_errors_unattributed": 0, "checkpoints_enabled": checkpoints, "checkpoints": None}
     if checkpoints:
         quality["checkpoints"] = {**scope(), "checkpoint_chunks": 1,
-                                  "checkpoint_actor_rows_dropped": 0,
-                                  "checkpoint_trailing_bytes": 0, "checkpoint_frame_non_finite_times": 0}
+                                  **dict.fromkeys(sc.CHECKPOINT_ZERO, 0)}
         quality["checkpoints"]["sink"]["rpc_suffix_bits_dropped"] = 0
-    return {"source_file": "/private/example.vrf", "elapsed_ms": 1,
+    return {**dict.fromkeys(sc.MANIFEST_ZERO, 0), "source_file": "/private/example.vrf", "elapsed_ms": 1,
             "source_size_bytes": 6, "quality": quality,
             "players": [{"subject": "private-player-marker"}], "replay_build": "synthetic"}
 

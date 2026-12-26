@@ -289,7 +289,17 @@ def _state(members: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
 
 
 def _state_token(state: dict[str, Any]) -> Any:
-    return (_typed_token(state["members"]), _typed_token(state["raw_members"]))
+    # Validation has already checked the decoded values against these
+    # windows, including signed zeros and nested player references.
+    # Resolution labels depend on the table available in each scope.
+    return tuple((name, row["handle"], row["bit_count"], bytes.fromhex(row["raw_bits_hex"]))
+                 for name, row in sorted(state["raw_members"].items()))
+
+
+def _resolutions(state):
+    members = state["members"]
+    return (tuple(members[k] for k in _REFERENCE_RESOLUTION.values()),
+            tuple(item["actor_resolution"] for item in members["assisting_players"] or ()))
 
 
 def project_kill_state(document: Any) -> dict[str, Any]:
@@ -422,7 +432,10 @@ def project_kill_state(document: Any) -> dict[str, Any]:
             token = _state_token(snapshot)
             matched = [revision_index for revision_index, state in versions if token_of(state) == token]
             if matched:
-                snapshot_matches.append({**common, "matched_revision_indices": matched})
+                labels = _resolutions(snapshot)
+                changed = [i for i, state in versions if token_of(state) == token and _resolutions(state) != labels]
+                snapshot_matches.append({**common, "matched_revision_indices": matched,
+                                         "resolution_difference_revision_indices": changed})
                 counts["checkpoint_matches"] += 1
                 continue
             reason = "state_signature_unmatched"

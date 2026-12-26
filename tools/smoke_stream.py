@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from contextlib import closing
 import math
 
 import numpy as np
@@ -13,7 +14,7 @@ from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
@@ -27,7 +28,8 @@ def spawns(export, actors):
     for i, row in iter_selected(
             export / "actors.parquet", columns,
             lambda b: text_mask(b, "class_path", pc.is_in, mobile)):
-        if row["event"] != "open":
+        # A wake changes the channel without supplying a new spawn.
+        if row["event"] != "open" or i in actors.wake_ordinals:
             continue
         a = row["actor_net_guid"]
         point = tuple(row["spawn_"+k] for k in "xyz")
@@ -89,10 +91,18 @@ def _mask(roster):
     return select
 
 
-def observed(export, roster):
+def pending_rows(roster, limit_bytes):
+    return PendingTuples(_mask(roster), FIELDS, limit_bytes=limit_bytes)
+
+
+def observed(export, roster, *, pending=None):
     reader = Decoder(roster)
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(roster), probe_columns=PROBE):
-        yield reader.observe(i, row)
+    path = export / "fields.parquet"
+    rows = (iter_selected(path, FIELDS, _mask(roster), probe_columns=PROBE)
+            if pending is None else pending.dict_rows(path))
+    with closing(rows):
+        for i, row in rows:
+            yield reader.observe(i, row)
 
 
 class Samples(Movement):
@@ -117,7 +127,7 @@ class Samples(Movement):
         start = bisect_left(self.times, target)
         indices = [i for i in range(start, end) if self.times[i] >> np.uint64(32) == a
                    and (shifted or self.keys[i] < (a << 32) + row["packet_id"])]
-        candidates = [int(self.order[i]) for i in indices]
+        candidates = [self._ordinal(self.order[i]) for i in indices]
         if len(indices) != 1:
             return candidates, None, None
         i = indices[0]

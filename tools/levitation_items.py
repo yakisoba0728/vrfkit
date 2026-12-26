@@ -49,7 +49,7 @@ def _inventory(export, build, targets, scene, declared, guids, windows, counts):
             continue
         try:
             if (not obj or not scene.live_class(actor, row).endswith("_PC_C")
-                    or scene.opening(actor)["channel_index"] != row["channel_index"]
+                    or scene.channel(actor, row) != row["channel_index"]
                     or declared.get(group, {}).get(h) != (name, row["compatible_checksum"])):
                 raise WireError("transfer_identity")
             index, decoded = slot_value(row, build)
@@ -112,7 +112,7 @@ def attach(export, manifest, pickups, scene, guids, windows, counts):
                     raise WireError("transfer_ambiguous")
                 (pickup, actor), = expected[item, time]
                 if (scene.live_class(item, row) != row["group_path"]
-                        or scene.opening(item)["channel_index"] != row["channel_index"]):
+                        or scene.channel(item, row) != row["channel_index"]):
                     raise WireError("transfer_item")
                 owner = actor_ref(row, declared)
                 if actor:

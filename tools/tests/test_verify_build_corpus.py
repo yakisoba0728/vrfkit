@@ -8,6 +8,7 @@ from unittest.mock import patch
 import json
 import subprocess
 import tempfile
+import time
 from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 
@@ -43,7 +44,7 @@ def manifest():
                 rpc_suffix_bits_dropped=4, overlay_handle_conflicts_refused=1,
                 cnc_bruteforce_payloads_attempted=6, cnc_bruteforce_payloads_unwalked=0,
                 movement_component_streams=3, movement_component_complete=3,
-                movement_component_errors=0, movement_component_empty=0,
+                movement_component_errors=0, movement_component_empty=0, movement_fast_forward_flags=2,
                 movement_component_envelopes=3, movement_component_payload_bytes=90,
                 movement_component_unused_bits=5, movement_component_input_headers=3,
                 movement_component_discrepancy_headers=2,
@@ -56,12 +57,18 @@ def manifest():
     quality = dict.fromkeys(("content_blocks_lost", "event_trailing_bytes",
                             "replay_data_trailing_bytes", "event_layout_mismatches",
                             "overlay_error_buckets", "overlay_errors_reported",
-                            "overlay_errors_unattributed", "unknown_chunks"), 0)
+                            "overlay_errors_unattributed", "unknown_chunks", "frame_non_finite_times"), 0)
     quality.update(checkpoints_enabled=True, net=net, sink=sink,
                    checkpoints={"net": deepcopy(net),
                                 "sink": dict(deepcopy(sink), rpc_suffix_bits_dropped=0),
-                                "checkpoint_chunks": 1, "checkpoint_trailing_bytes": 0})
-    return {"quality": quality}
+                                "checkpoint_chunks": 1, "checkpoint_trailing_bytes": 0,
+                                "checkpoint_frame_non_finite_times": 0,
+                                "checkpoint_dropped_field_exports": 0,
+                                "checkpoint_replaced_export_groups": 0,
+                                "checkpoint_renamed_field_exports": 0,
+                                "checkpoint_actor_rows_dropped": 0})
+    return {"quality": quality, "header_trailing_bytes": 0, "dropped_field_exports": 0,
+            "replaced_export_groups": 0, "renamed_field_exports": 0}
 
 
 def assert_no_private_root(case, text, root):
@@ -71,6 +78,42 @@ def assert_no_private_root(case, text, root):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_network_zero_contract_is_independent_of_the_implementation(self):
+        expected = {
+            "malformed_packets", "partial_errors", "unfinished_partials", "unfinished_partial_bits",
+            "bunch_header_failures", "content_block_framing_failures", "malformed_content_blocks",
+            "transform_failures", "field_stream_failures", "channel_reopens_while_open",
+            "actor_opens_missing_spawn", "channel_state_limit_failures", "partial_resource_limit_failures",
+            "failed_reopens_while_open", "bunches_on_unopened_channel", "unopened_channel_bits",
+            "package_map_exports", "rep_layout_export_bunches",
+        }
+        self.assertCountEqual(audit.NET_ZERO, expected)
+
+    def test_schema_frame_header_and_checkpoint_losses_are_required_and_zero(self):
+        data = manifest()
+        for scope, names in (
+            (data, ("header_trailing_bytes", "dropped_field_exports", "replaced_export_groups",
+                    "renamed_field_exports")),
+            (data["quality"], ("frame_non_finite_times",)),
+            (data["quality"]["checkpoints"], (
+                "checkpoint_frame_non_finite_times", "checkpoint_trailing_bytes",
+                "checkpoint_dropped_field_exports", "checkpoint_replaced_export_groups",
+                "checkpoint_renamed_field_exports", "checkpoint_actor_rows_dropped")),
+        ):
+            for name in names:
+                with self.subTest(name=name):
+                    scope[name] = 9
+                    counts, failures = audit.manifest_counts(data)
+                    self.assertEqual(counts[name], 9)
+                    self.assertEqual(failures, [f"{name}=9"])
+                    scope[name] = True
+                    with self.assertRaisesRegex(ValueError, name):
+                        audit.manifest_counts(data)
+                    del scope[name]
+                    with self.assertRaises(KeyError):
+                        audit.manifest_counts(data)
+                    scope[name] = 0
+
     def test_obsolete_movement_contract_is_refused_in_each_pass(self):
         for scope in ("main", "checkpoint"):
             for key in audit.summary_counters.LEGACY_MOVEMENT_COUNTERS:
@@ -402,9 +445,13 @@ class AuditExecutionTests(TempDirTestCase):
 
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2
+        self.data["quality"]["sink"]["array_leaf_refusals"] = 4
+        self.data["quality"]["checkpoints"]["sink"]["array_leaf_refusals"] = 3
         self.data["quality"]["checkpoints"]["sink"]["array_leaf_decode_errors"] = 1
         result, _ = self.run_audit()
         self.assertIn("main_array_errors=2", result["failures"])
+        self.assertIn("main_array_leaf_refusals=4", result["failures"])
+        self.assertIn("checkpoint_array_leaf_refusals=3", result["failures"])
         self.assertIn("checkpoint_array_leaf_decode_errors=1", result["failures"])
 
     def test_a_sink_tally_mismatch_fails_the_replay(self):
@@ -510,15 +557,30 @@ class CheckExportTests(unittest.TestCase):
     """`check_export` runs every export check with checkpoints on and surfaces
     the GUID cross-check's counts; the checks are the baseline guard's."""
 
+    def test_missing_summary_and_inconsistent_overlay_fail_before_parquet(self):
+        sc = audit.summary_counters
+        counters = dict.fromkeys(sc.WHERE, 0)
+        counters["overlay_rows_offered"] = 1
+        text = "\n".join(sc.render(line, counters) for line in sc.SPEC)
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ValueError, "export omits counter"):
+                audit.check_export("\n".join(text.splitlines()[1:]), Path(temp))
+            with self.assertRaisesRegex(ValueError, "rows offered = 1"):
+                audit.check_export(text, Path(temp))
+
     def run_check_export(self, counts, errors=(), lies=()):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             directory = Path(temp)
-            printed = {key: i for i, key in enumerate(audit.summary_counters.WHERE, 1)}
+            printed = {key: i % 100 for i, key in enumerate(audit.summary_counters.WHERE, 1)}
+            # render() uses thousands separators that the CLI never emits.
+            printed["overlay_decoded_ok"] = 1
+            printed["overlay_rows_offered"] = sum(printed[k] for k in (
+                "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
+                "overlay_not_in_table", "overlay_no_field_name"))
             text = "\n".join(audit.summary_counters.render(line, printed)
                              for line in audit.summary_counters.SPEC)
             for name in audit.baseline.PARQUET_FILES + audit.baseline.CHECKPOINT_PARQUET_FILES:
                 pq.write_table(pa.table({"value": [1]}), directory / f"{name}.parquet")
-            stack.enter_context(patch.object(audit.overlay, "reconcile", return_value=None))
             stack.enter_context(patch.object(audit.baseline, "cross_checks",
                                              return_value=list(lies)))
             checks = stack.enter_context(patch.object(
@@ -588,6 +650,14 @@ class AuditCommandTests(TempDirTestCase):
             code = audit.main(self.args)
         return code, json.loads(self.output.read_text(encoding="utf-8"))
 
+    def test_each_checkpoint_work_counter_is_required_independently(self):
+        for blocks, decoded in ((0, 1), (1, 0), (1, 1)):
+            row = {"branch": "test", "sha256": "a" * 64, "failures": [],
+                   "counts": {"checkpoint_content_blocks": blocks,
+                              "checkpoint_overlay_decoded_ok": decoded}}
+            expected = "observed" if blocks and decoded else "absent"
+            self.assertEqual(audit.summarize([row])["test"]["checkpoint_evidence"], expected)
+
     def test_content_duplicates_are_checked_once_including_nested_uppercase_vrf(self):
         nested = self.corpus / "nested"
         nested.mkdir()
@@ -622,6 +692,12 @@ class AuditCommandTests(TempDirTestCase):
             code, report = self.run_command()
         self.assertEqual(code, 0)
         self.assertEqual(report["provenance"]["evidence_sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_provenance_includes_the_vendored_decoder(self):
+        sources = audit.crate_sources(audit.REPO)
+        decoder = audit.REPO / "vendor" / "oozextract"
+        self.assertIn(decoder / "Cargo.toml", sources)
+        self.assertIn(decoder / "src" / "decoder" / "mod.rs", sources)
 
     def test_denied_crate_subfolder_cannot_omit_the_source_digest(self):
         repo = self.tmp()
@@ -778,7 +854,7 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(list(work.iterdir()), [keep])
         self.assertFalse(self.output.exists())
 
-    def progress_run(self, count, *, fail_at=None, jobs=1):
+    def progress_run(self, count, *, fail_at=None, fail_write=None, jobs=1):
         for number in range(count - 1):  # setUp already wrote a.vrf
             (self.corpus / f"r{number:03d}.vrf").write_bytes(f"sample-{number}".encode())
         calls = []
@@ -787,6 +863,8 @@ class AuditCommandTests(TempDirTestCase):
         def write(path, text):
             if path.name == "progress.json":
                 calls.append(sum(b["replays"] for b in json.loads(text).values()))
+                if len(calls) == fail_write:
+                    raise OSError("disk full")
             real_write(path, text)
 
         def inspect(entry, *args):
@@ -821,6 +899,54 @@ class AuditCommandTests(TempDirTestCase):
         code, writes, final = self.progress_run(6, fail_at=3)
         self.assertIsNone(code)
         self.assertEqual((writes, final), ([1, 3], 3))
+
+    def test_a_failed_last_progress_write_is_retried(self):
+        # The 26th replay is both the last one and a throttled rewrite.
+        with redirect_stderr(StringIO()) as errors:
+            code, writes, final = self.progress_run(26, fail_write=2)
+        self.assertEqual((code, writes, final), (0, [1, 26, 26], 26))
+        self.assertEqual(errors.getvalue().count("cannot write progress.json"), 1)
+
+    def test_unusable_progress_destination_does_not_abort_the_audit(self):
+        occupied = self.root / "progress.json"
+        occupied.mkdir()
+        with redirect_stderr(StringIO()) as errors:
+            self.assertFalse(audit._write_progress(occupied, []))
+        self.assertIn("warning: cannot write progress.json", errors.getvalue())
+        self.assertTrue(occupied.is_dir())
+
+    def test_a_progress_write_failure_is_a_warning_and_the_report_is_written(self):
+        real_write = audit.atomic_write_text
+
+        def write(path, text):
+            if path.name == "progress.json":
+                raise OSError("disk full")
+            real_write(path, text)
+
+        errors = StringIO()
+        with patch.object(audit, "atomic_write_text", side_effect=write), redirect_stderr(errors):
+            code, _ = self.run_command()
+        self.assertEqual(code, 0, errors.getvalue())
+        self.assertIn("warning: cannot write progress.json: OSError", errors.getvalue())
+        self.assertEqual(json.loads(self.output.read_bytes())["failures"], [])
+
+    def test_an_interrupted_sweep_cancels_the_queued_replays(self):
+        for number in range(5):
+            (self.corpus / f"r{number}.vrf").write_bytes(f"sample-{number}".encode())
+        calls = []
+
+        def inspect(entry, *args):
+            calls.append(entry[0])
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            time.sleep(0.2)
+            return {"sha256": entry[0], "branch": "b", "failures": [], "counts": {}}
+
+        with patch.object(audit, "audit_one", side_effect=inspect), \
+                patch.object(audit, "as_completed", side_effect=iter), \
+                self.assertRaises(KeyboardInterrupt):
+            audit.main(self.args + ["--jobs", "1"])
+        self.assertLessEqual(len(calls), 2)
 
     def test_progress_throttle_decisions(self):
         now = [0.0]

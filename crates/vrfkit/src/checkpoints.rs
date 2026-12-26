@@ -399,7 +399,7 @@ fn decode_records(
     {
         return Err(CliError::Usage(format!(
             "checkpoint {} declaration row counts disagree with parsed tables",
-            metadata.identity.checkpoint_id
+            crate::terminal::safe(&metadata.identity.checkpoint_id)
         )));
     }
     pass.block_scope = Some((metadata.identity.clone(), field_row_offset, 0));
@@ -407,7 +407,7 @@ fn decode_records(
     let mut emit = |buffers: &mut RecordBuffers| {
         for partial in &mut buffers.partials {
             partial.source = "checkpoint";
-            partial.checkpoint_id = Some(metadata.identity.checkpoint_id.to_string());
+            partial.checkpoint_id = Some(metadata.identity.checkpoint_id.clone());
         }
         rows.fields += buffers.fields.len() as u64;
         rows.movement += buffers.movement.len() as u64;

@@ -178,8 +178,11 @@ class Tests(TempDirTestCase):
         self.assertEqual([x["identity"]["packet_id"] for x in expected["observations"]],
                          list(range(1, 41)))
         path = p / "result.json"
-        code, _, err = run_cli(tool.main, "--export", p, "--out", path)
+        code, stdout, err = run_cli(tool.main, "--export", p, "--out", path)
         self.assertEqual((code, err), (0, ""))
+        for name, value in expected["counts"].items():
+            self.assertIn(f"  {name}: {json.dumps(value, sort_keys=True)}", stdout.splitlines())
+        self.assertIn("export_scan.py", expected["provenance"]["implementation_sha256"])
         self.assertEqual(path.read_bytes(), (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode())
 
     def test_signed_zero_missing_causer_keeps_valid_amount_and_edges(self):
@@ -227,6 +230,10 @@ class Tests(TempDirTestCase):
         obs = tool.extract(p)["observations"]
         target = next(x for x in obs if x["identity"]["actor_net_guid"] == 40)
         self.assertIn("duplicate_same_coordinate_member", target["ambiguity_reasons"])
+        code, stdout, err = run_cli(tool.main, "--export", p, "--out", p / "ambiguous.json")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  ambiguous_groups: 2", stdout.splitlines())
+        self.assertIn("  amount_invalid: 2", stdout.splitlines())
         self.assertIn("disjoint_physical_segments", target["ambiguity_reasons"])
         rows = fixture()
         rows.insert(6, row("Unrelated", raw=b"\0", bits=1))

@@ -16,14 +16,17 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
-from recovered_rpcs import Schema, decode
+from recovered_rpcs import ARMOR_CACHE, Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import ExactBits, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
+from wire_bits import ExactBits, PendingTuples, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
+
+PENDING_LIMIT = 64 << 20  # Four independent selections at most.
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
@@ -152,13 +155,8 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
     return record
 
 
-def observations(export, schema, registry, actors):
+def _command_mask():
     leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
-    evidence = LevelEvidence.read(export, registry)
-    evidence.objects = ObjectEvidence.read(export, registry, COLUMNS)
-    state_evidence = StateEvidence.read(export, registry, actors, COLUMNS)
-    if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
-        evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors)
 
     def routes(group):
         selected = pc.or_(pc.is_in(group, value_set=leaves), pc.starts_with(group, sig.SHOOTABLE_PREFIX))
@@ -169,14 +167,54 @@ def observations(export, schema, registry, actors):
                             text_mask(batch, "group_path", routes))
         state = pc.and_(text_mask(batch, "group_path", pc.equal, sig.STATE),
                         text_mask(batch, "field_name", pc.equal, "CurrentState"))
-        return pc.or_(candidate, state)
+        # Resolved armour parameters belong to extract_armor. Report how many
+        # such rows were present without decoding them as full RPC envelopes.
+        armor = text_mask(batch, "group_path", pc.equal, ARMOR_CACHE)
+        return pc.or_(pc.or_(candidate, state), armor)
 
-    with closing(iter_selected(export / "fields.parquet", COLUMNS, mask)) as rows:
+    return mask
+
+
+def _commands(export, schema, registry, actors, evidence, state_evidence):
+    """Gather independent evidence before interpreting any command, even in the first packet."""
+    path = export / "fields.parquet"
+    cap = max(1, PENDING_LIMIT // 4)
+    names = {name for name, _ in registry.values() if name in sig.OBJECT_LEVELS}
+    states = state_evidence.prepare(export, COLUMNS, cap)
+    panels = None
+    if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
+        panels = PanelEvidence.pending(schema, registry, cap)
+    if not names and states is None and panels is None:
+        evidence.objects = ObjectEvidence()
+        return iter_selected(path, COLUMNS, _command_mask())
+
+    commands = PendingTuples(_command_mask(), COLUMNS, limit_bytes=cap)
+    collect = [commands]
+    if states is not None:
+        collect.append(states)
+    if panels is not None:
+        collect.extend(selection for selection in panels if selection is not None)
+    evidence.objects = ObjectEvidence.read(export, names, COLUMNS, collect=collect)
+    if states is not None:
+        with closing(states.dict_rows(path)) as rows:
+            state_evidence.observe(rows)
+    if panels is not None:
+        evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors, pending=panels)
+    return commands.dict_rows(path)
+
+
+def observations(export, schema, registry, actors, *, counts=None):
+    evidence = LevelEvidence.read(export, registry)
+    state_evidence = StateEvidence(registry, actors)
+    with closing(_commands(export, schema, registry, actors, evidence, state_evidence)) as rows:
         for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
             calls = []
             states = {}
             for ordinal, row in frame:
-                if row["field_name"] == "CurrentState":
+                if row["group_path"] == ARMOR_CACHE:
+                    if counts is not None:
+                        counts["armor_cache_rows"] += 1
+                elif row["field_name"] == "CurrentState":
                     states.setdefault(_state_key(row), []).append((ordinal, row))
                 else:
                     calls.append((ordinal, row))
@@ -191,12 +229,12 @@ def observations(export, schema, registry, actors):
 def write(export, stage):
     schema = schema_for(export)
     registry, actors = registries(export, False)
-    counts = Counter(dict.fromkeys(("windows", "decoded", "rejected", "raw_bits", "parameters",
+    counts = Counter(dict.fromkeys(("windows", "decoded", "rejected", "raw_bits", "parameters", "armor_cache_rows",
                                     "empty_bodies", "empty_parameter_lists", "state_observations"), 0))
     reasons, functions, leaves, levels, slots, children, relations = (Counter() for _ in range(7))
     path = stage / "calls.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as output:
-        for record in observations(export, schema, registry[None], actors[None]):
+        for record in observations(export, schema, registry[None], actors[None], counts=counts):
             write_line(output, record)
             counts["windows"] += 1
             counts["raw_bits"] += record["identity"]["bit_count"]
@@ -226,12 +264,7 @@ def write(export, stage):
         "rejection_reasons": reasons, "functions": functions, "components": leaves, "level_actors": levels,
         "child_actors": children, "machine_relations": relations,
         "slot_evidence": slots, "calls_sha256": sha(path),
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
-            "extract_recovered_rpcs.py", "rpc_signatures.py", "recovered_rpcs.py",
-            "replication_schema.py", "level_evidence.py", "level_panels.py", "level_objects.py",
-            "state_rpc_evidence.py", "state_rpc_signatures.py", "extract_input_actions.py",
-            "extract_input_events.py", "input_event.py", "inventory_slots.py", "hold_interactions.py",
-            "wire_bits.py")},
+        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "scope": "Selected unresolved ClassNetCache rows in fields.parquet. No deduplication or kill credit.",
     }
 

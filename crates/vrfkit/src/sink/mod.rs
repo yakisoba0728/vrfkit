@@ -2,11 +2,16 @@
 //!
 //! # Design: no skipping
 //!
-//! Every field and RPC is emitted, even when its group path or field name does
-//! not resolve: then `group_path = "<unknown:{guid}>"` and `field_name = None`.
-//! A block an unresolved ClassNetCache function table leaves unsplittable is
-//! emitted whole as one marked preservation row, never as fabricated fields, so
-//! the Parquet output stays a **lossless** representation of the stream.
+//! Every walked field and RPC is emitted, even when its group path or field name
+//! does not resolve: then `group_path = "<unknown:{guid}>"` and
+//! `field_name = None`. A block an unresolved ClassNetCache function table leaves
+//! unsplittable is emitted whole as one marked preservation row, never as
+//! fabricated fields.
+//!
+//! The output is not unconditionally lossless. A block whose walk fails part way
+//! (`ReadError`, `AbandonedTail`) keeps the rows emitted before the failure and
+//! gets no raw row for the rest, and framing failures drop bits too. Read the
+//! stream-failure and framing counters.
 //!
 //! Validation performs the same walks and counts the same rows. Where no
 //! other pass consumes a field, it checks the original bits in place and
@@ -81,6 +86,9 @@ pub struct ChannelState {
     /// Shared by block and RPC parameter lookups on memo misses.
     path_scratch: String,
     field_names: FieldNameMemo,
+    /// The RPC parameter declaration is shared across controllers. Slot
+    /// writes can change a checksum without moving the containing group.
+    movement_declaration: Option<((u64, u64), bool)>,
     /// Reused via `ExportSink::with_array_decoders`, including after a refusal.
     arrays: ArrayDecoders,
     names: NameInterner,
@@ -98,18 +106,13 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
-    /// Record one stream failure, up to the cap.
-    pub fn push_stream_failure(&mut self, line: String) {
+    /// Record one stream failure, up to the cap. `line` is built only while the
+    /// list has room: a stream that fails every block would otherwise format
+    /// and drop one line per block.
+    pub fn push_stream_failure(&mut self, line: impl FnOnce() -> String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
-            self.stream_failures.push(line);
+            self.stream_failures.push(line());
         }
-    }
-
-    /// Whether [`Self::push_stream_failure`] would keep another line, so a caller
-    /// can skip formatting one that would be dropped.
-    #[must_use]
-    pub fn has_stream_failure_room(&self) -> bool {
-        self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS
     }
 
     #[must_use]
@@ -122,8 +125,10 @@ impl ChannelState {
         self.failures = Some(FailureAggregate::new(retain_payloads));
     }
 
-    /// Take the failure aggregate out, leaving it empty: the checkpoint pass
-    /// drains each chunk's channel state into the caller's totals.
+    /// Take the failure aggregate out, which turns aggregation off: later
+    /// failures are not recorded and `wants_stream_failure_details` reads false.
+    /// The checkpoint pass drains each chunk's channel state into the caller's
+    /// totals, and both callers are finished with the state by then.
     #[must_use]
     pub fn take_failure_aggregate(&mut self) -> FailureAggregate {
         self.failures.take().unwrap_or_default()
@@ -256,6 +261,12 @@ pub struct ExportStats {
     /// The first movement-decode problem verbatim, for the summary to name.
     pub movement_first_error: Option<String>,
 
+    /// Unexpected properties at either movement framing level and their
+    /// payload bits. The one-bit fast-forward flag is counted separately.
+    pub movement_skipped_properties: u64,
+    pub movement_skipped_property_bits: u64,
+    pub movement_fast_forward_flags: u64,
+
     /// Native component attempts, completions, failures and empty envelopes.
     /// Hard RPC framing errors return no RpcDecodeResult and count above.
     pub movement_component_streams: u64,
@@ -295,12 +306,18 @@ pub struct ExportStats {
     /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
+    /// Measured leaf handles refused by a name, checksum, width or overlay
+    /// guard. Count each failed rule selection, including on a strict route
+    /// that also counts the entire refused walk as a decode error.
+    pub array_leaf_refusals: u64,
+
     /// Typed world-location children emitted from the guarded map-click array.
     pub targeting_world_locations_decoded: u64,
 
     /// Child rows each measured array route emitted ([`Self::route_children`]):
-    /// a route whose layout moved refuses every leaf while the others keep the
-    /// array totals up.
+    /// a route that refuses its array falls to zero here while the others keep
+    /// the array totals up. A leaf that fits no rule is still emitted, untyped,
+    /// and counted, except on the routes that require exact members.
     pub route_children_player_information: u64,
     pub route_children_tracked_rewards: u64,
     pub route_children_selected_v2: u64,
@@ -366,12 +383,13 @@ export_counters! {
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
         cnc_bruteforce_payloads_attempted, cnc_bruteforce_payloads_unwalked,
         rep_layout_cnc_tails_decoded, rep_layout_cnc_tails_preserved, struct_blobs_failed,
-        movement_rpc_errors, movement_component_streams, movement_component_complete,
+        movement_rpc_errors, movement_skipped_properties, movement_skipped_property_bits,
+        movement_fast_forward_flags, movement_component_streams, movement_component_complete,
         movement_component_errors, movement_component_empty, movement_component_envelopes,
         movement_component_payload_bytes, movement_component_unused_bits,
         movement_component_input_headers, movement_component_discrepancy_headers,
         truncated_rpcs, rpc_param_walks, rpc_suffix_bits_dropped,
-        array_leaf_decode_errors, targeting_world_locations_decoded,
+        array_leaf_decode_errors, array_leaf_refusals, targeting_world_locations_decoded,
         route_children_player_information, route_children_tracked_rewards,
         route_children_selected_v2, route_children_kill_data, route_children_server_active_effects,
         route_children_requested_ignore_actors, route_children_active_blinds,
@@ -426,49 +444,6 @@ impl ExportStats {
         self.fields_emitted += 1;
     }
 
-    /// `route`'s child-row counter; no wildcard, so a new route does not
-    /// compile until it has one.
-    fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
-        match route {
-            MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation => {
-                &mut self.route_children_player_information
-            }
-            MeasuredArrayRoute::TrackedRewards => &mut self.route_children_tracked_rewards,
-            MeasuredArrayRoute::SelectedV2 => &mut self.route_children_selected_v2,
-            MeasuredArrayRoute::KillData => &mut self.route_children_kill_data,
-            MeasuredArrayRoute::ServerActiveEffects => {
-                &mut self.route_children_server_active_effects
-            }
-            MeasuredArrayRoute::RequestedIgnoreActors => {
-                &mut self.route_children_requested_ignore_actors
-            }
-            MeasuredArrayRoute::ActiveBlinds => &mut self.route_children_active_blinds,
-            MeasuredArrayRoute::NetworkedProjectilePath => &mut self.route_children_projectile_path,
-            MeasuredArrayRoute::FocusProjectiles => &mut self.route_children_focus_projectiles,
-            MeasuredArrayRoute::VisibleCharacterOverrides => {
-                &mut self.route_children_visible_character_overrides
-            }
-            MeasuredArrayRoute::AuthUsingCharacters => {
-                &mut self.route_children_auth_using_characters
-            }
-            MeasuredArrayRoute::SpawnedAttributes => &mut self.route_children_spawned_attributes,
-            MeasuredArrayRoute::SpottedCharactersOnDeath => {
-                &mut self.route_children_spotted_characters
-            }
-            MeasuredArrayRoute::AbilityEffectLocations => {
-                &mut self.route_children_ability_effect_locations
-            }
-            MeasuredArrayRoute::ActorListActors => &mut self.route_children_actor_list_actors,
-            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
-                &mut self.route_children_playspace_auth_playspaces
-            }
-            MeasuredArrayRoute::AttachChildren => &mut self.route_children_attach_children,
-            MeasuredArrayRoute::AttachmentDataAssets => {
-                &mut self.route_children_attachment_data_assets
-            }
-        }
-    }
-
     /// Record a movement-RPC decode outcome: soft per-update errors and hard
     /// `Err`s both count, and the first is kept verbatim for the summary.
     pub fn record_movement_decode(
@@ -483,6 +458,9 @@ impl ExportStats {
                     total_moves: _,
                     update_count: _,
                     error_count,
+                    skipped_properties,
+                    skipped_property_bits,
+                    fast_forward_flags,
                     component_streams,
                     component_complete,
                     component_errors,
@@ -493,6 +471,9 @@ impl ExportStats {
                     component_input_headers,
                     component_discrepancy_headers,
                 } = *r;
+                self.movement_skipped_properties += u64::from(skipped_properties);
+                self.movement_skipped_property_bits += skipped_property_bits;
+                self.movement_fast_forward_flags += u64::from(fast_forward_flags);
                 self.movement_component_streams += u64::from(component_streams);
                 self.movement_component_complete += u64::from(component_complete);
                 self.movement_component_errors += u64::from(component_errors);
@@ -507,9 +488,9 @@ impl ExportStats {
                     self.movement_rpc_errors = self
                         .movement_rpc_errors
                         .saturating_add(u64::from(error_count));
-                    self.movement_first_error.get_or_insert(format!(
-                        "{error_count} movement decode error(s) in one RPC batch"
-                    ));
+                    self.movement_first_error.get_or_insert_with(|| {
+                        format!("{error_count} movement decode error(s) in one RPC batch")
+                    });
                 }
             }
             Err(e) => {
@@ -536,16 +517,7 @@ mod stats_tests {
         let data = [0x08, 0x20, 0x04, 0, 0];
         let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = Rig::default();
-        rig.declare_group(
-            7,
-            path,
-            1,
-            [(
-                0,
-                "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
-                0,
-            )],
-        );
+        rig.declare_movement();
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(path));
         let reader = vrf_bitio::BitReader::with_bit_len(&data, 33).unwrap();
@@ -645,7 +617,7 @@ mod stats_tests {
             compatible_checksum: 0,
             name: "RoundResults".into(),
         };
-        assert!(rig.cache.set_field_on_group(7, field));
+        assert!(rig.cache.set_field_on_group(7, field).unwrap());
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(group));
         for bits in [3u32, 40] {
@@ -691,12 +663,20 @@ pub struct RecordBuffers {
     pub checkpoint_blocks: Vec<CheckpointBlockRecord>,
 }
 
+// One packet can deliver several independently reassembled bunches. Bound
+// the rows retained until the pass can call the drain, including their text.
+const MAX_PACKET_FIELD_BYTES: usize = 64 * 1024 * 1024;
+
 /// The export sink: turns `vrf-net` events into records for the Parquet
 /// writers. It borrows the `NetGuidCache` mutably because `vrf-net` calls
 /// `GuidPathSink::register_path` mid-packet, for package-map export bunches
 /// that declare GUID -> path mappings inline.
 pub struct ExportSink<'a> {
     pub cache: &'a mut NetGuidCache,
+    /// A refusal from an infallible sink callback. The pass returns it
+    /// before exposing a packet built with missing schema or rows.
+    pub(crate) schema_error: Option<vrf_schema::SchemaError>,
+    packet_field_bytes: usize,
     channel_state: &'a mut ChannelState,
     pub time_ms: u32,
     pub packet_id: u32,
@@ -759,6 +739,8 @@ impl<'a> ExportSink<'a> {
             records,
             stats,
             retain_rows: true,
+            schema_error: None,
+            packet_field_bytes: 0,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -773,12 +755,6 @@ impl<'a> ExportSink<'a> {
             current_movement_context: None,
             next_rpc_index: 0,
         }
-    }
-
-    /// Admit the structured-array routes measured for `branch` ([`measured_routes`]).
-    #[cfg(test)]
-    pub(super) fn enable_measured_array_routes(&mut self, branch: &str) {
-        self.set_array_routes(ArrayRoutePlan::for_branch(branch));
     }
 
     /// Admit a replay's routes and layout, resolved once by
@@ -844,11 +820,11 @@ impl<'a> ExportSink<'a> {
     /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_rows {
+        if !self.retain_rows || self.schema_error.is_some() {
             return;
         }
         let row = build(&mut self.channel_state.names);
-        self.records.fields.push(FieldRecord {
+        let record = FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,
             channel_index: self.current_channel,
@@ -862,7 +838,21 @@ impl<'a> ExportSink<'a> {
             bit_count: row.bit_count,
             raw_bits: row.raw_bits,
             value: row.value,
-        });
+        };
+        let requested = self
+            .packet_field_bytes
+            .saturating_add(std::mem::size_of::<FieldRecord>())
+            .saturating_add(record.variable_bytes());
+        if requested > MAX_PACKET_FIELD_BYTES {
+            self.schema_error = Some(vrf_schema::SchemaError::ResourceLimit {
+                resource: "packet field bytes",
+                requested,
+                limit: MAX_PACKET_FIELD_BYTES,
+            });
+            return;
+        }
+        self.packet_field_bytes = requested;
+        self.records.fields.push(record);
         if self.checkpoint_block_scope.is_some() {
             if let Some(block) = self.records.checkpoint_blocks.last_mut() {
                 block.field_row_count += 1;
@@ -901,7 +891,12 @@ fn empty_group() -> (Arc<str>, GroupHashState) {
 impl GuidPathSink for ExportSink<'_> {
     /// Record a GUID -> path mapping the wire declared inline.
     fn register_path(&mut self, guid: u32, path: &str, outer_guid: NetworkGuid) {
-        self.cache.set_net_guid_path(guid, path, Some(outer_guid));
+        if self.schema_error.is_none() {
+            self.schema_error = self
+                .cache
+                .set_net_guid_path(guid, path, Some(outer_guid))
+                .err();
+        }
     }
 
     fn path_for_guid(&self, guid: u32) -> Option<&str> {
@@ -909,15 +904,41 @@ impl GuidPathSink for ExportSink<'_> {
     }
 }
 
-/// Builders shared by the sink's test modules.
+/// Builders and adapters shared by the sink's test modules.
 #[cfg(test)]
 mod test_fixtures {
+    use std::sync::Arc;
+
+    use vrf_bitio::BitReader;
     use vrf_net::content::ContentBlockHeader;
     use vrf_net::pipeline::ActorChannelState;
     use vrf_net::types::NetworkGuid;
     use vrf_schema::NetGuidCache;
 
-    use super::{ChannelState, ExportSink, ExportStats, RecordBuffers};
+    use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+
+    impl ExportSink<'_> {
+        /// Admit the structured-array routes measured for `branch`.
+        pub(in crate::sink) fn enable_measured_array_routes(&mut self, branch: &str) {
+            self.set_array_routes(ArrayRoutePlan::for_branch(branch));
+        }
+
+        /// [`Self::try_parse_rpc_params_retaining`] with a borrowed function
+        /// name, reporting whether the walk produced a parameter.
+        pub(in crate::sink) fn try_parse_rpc_params(
+            &mut self,
+            rpc_handle: u32,
+            reader: BitReader<'_>,
+            function_name: Option<&str>,
+        ) -> bool {
+            self.try_parse_rpc_params_retaining(
+                rpc_handle,
+                reader,
+                function_name.map(Arc::from).as_ref(),
+            )
+            .is_ok()
+        }
+    }
 
     /// What a sink borrows, owned by one test.
     #[derive(Default)]
@@ -929,6 +950,33 @@ mod test_fixtures {
     }
 
     impl Rig {
+        pub(super) fn declare_movement(&mut self) {
+            self.declare_group(
+                7,
+                "/Script/Test.Movement_ClassNetCache",
+                1,
+                [(
+                    0,
+                    "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
+                    1_292_596_038,
+                )],
+            );
+            self.declare_group(
+                8,
+                concat!(
+                    "/Script/ShooterGame.ReplayPlayerController:",
+                    "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous"
+                ),
+                6,
+                [
+                    (0, "bIsReplayFastForwardImportant", 3_506_147_445),
+                    (1, "RemoteCharacterUpdates", 3_517_287_995),
+                    (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+                    (3, "ComponentDataStream", 639_077_222),
+                ],
+            );
+        }
+
         /// Install the group and its (handle, name, checksum) declarations.
         pub(super) fn declare_group<'a>(
             &mut self,
@@ -945,14 +993,18 @@ mod test_fixtures {
                 ))
                 .unwrap();
             for (handle, name, compatible_checksum) in fields {
-                assert!(self.cache.set_field_on_group(
-                    index,
-                    vrf_schema::NetFieldExport {
-                        handle,
-                        name: name.into(),
-                        compatible_checksum
-                    },
-                ));
+                assert!(
+                    self.cache
+                        .set_field_on_group(
+                            index,
+                            vrf_schema::NetFieldExport {
+                                handle,
+                                name: name.into(),
+                                compatible_checksum
+                            },
+                        )
+                        .unwrap()
+                );
             }
         }
 
@@ -964,6 +1016,54 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    #[test]
+    fn a_packet_field_budget_includes_names_and_stops_allocating_after_refusal() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        sink.packet_field_bytes =
+            super::MAX_PACKET_FIELD_BYTES - std::mem::size_of::<vrf_export::FieldRecord>() - 2;
+        sink.push_field(|_| super::FieldValues {
+            field_name: Some("AB".into()),
+            ..Default::default()
+        });
+        assert_eq!(sink.packet_field_bytes, super::MAX_PACKET_FIELD_BYTES);
+        sink.push_field(|_| super::FieldValues::default());
+        assert!(matches!(
+            sink.schema_error,
+            Some(vrf_schema::SchemaError::ResourceLimit {
+                resource: "packet field bytes",
+                ..
+            })
+        ));
+        sink.push_field(|_| panic!("packet must not retain further records"));
+        assert_eq!(sink.records.fields.len(), 1);
+    }
+
+    #[test]
+    fn inline_guid_registration_retains_the_first_refusal() {
+        use vrf_net::net_guid::GuidPathSink;
+        use vrf_schema::{SchemaError, SchemaLimits};
+
+        let mut rig = Rig {
+            cache: NetGuidCache::with_limits(SchemaLimits::default().with_max_guids(1)),
+            ..Rig::default()
+        };
+        let mut sink = rig.sink();
+        sink.register_path(2, "A", NetworkGuid(0));
+        sink.register_path(4, "B", NetworkGuid(0));
+        sink.register_path(2, "Changed", NetworkGuid(0));
+        assert_eq!(sink.path_for_guid(2), Some("A"));
+        assert_eq!(sink.path_for_guid(4), None);
+        assert_eq!(
+            sink.schema_error,
+            Some(SchemaError::ResourceLimit {
+                resource: "NetGUID entries",
+                requested: 2,
+                limit: 1,
+            })
+        );
     }
 
     /// One RPC parameter with the checksum flag clear and a zero handle terminator.

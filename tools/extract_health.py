@@ -7,11 +7,13 @@ reported amount. A rejection is recorded and makes the command exit 1.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from domain_report import source_files
 import combat_stream as stream
 from continuous_effects import split_calls
 from damage_arrays import LIFE
@@ -20,11 +22,10 @@ from extract_section_observations import FIELDS
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
-SOURCES = (*stream.SOURCES, "extract_health.py", "health_calls.py", "health_history.py", "health_sources.py",
-           "reload_evidence.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("calls", "history", "links", "balances", "sweeps", "intervals")
 COUNTS = (*OUTPUTS, "selected_rows", "rejected", "call_rows", "placed_heals",
           "compared_amounts", "different_amounts", "recipients", "senders", "controllers", "origins",
@@ -43,7 +44,7 @@ def _slots(roster):
     return known
 
 
-def _groups(export, roster):
+def _call_mask(roster):
     # Collect by either route or name. Dropping an unrecognised parameter
     # could turn a corrupt call into a convincing shorter call.
     slots = pa.array(sorted(_slots(roster)), pa.uint32())
@@ -55,7 +56,18 @@ def _groups(export, roster):
         return pc.or_kleene(route, text_mask(batch, "field_name",
                                              pc.match_substring_regex, pattern))
 
-    yield from split_calls(iter_selected(export / "fields.parquet", FIELDS, mask), HEADS)
+    return mask
+
+
+def pending_calls(roster, limit_bytes):
+    return PendingTuples(_call_mask(roster), FIELDS, limit_bytes=limit_bytes)
+
+
+def _groups(export, roster, pending=None):
+    path = export / "fields.parquet"
+    rows = iter_selected(path, FIELDS, _call_mask(roster)) if pending is None else pending.dict_rows(path)
+    with closing(rows):
+        yield from split_calls(rows, HEADS)
 
 
 def _history(export, reader):
@@ -130,10 +142,10 @@ class Health:
             self.counts["rejected"] += 1
         write_line(self.files[name], item)
 
-    def _read(self, export):
+    def _read(self, export, pending):
         args = self.roster.build, self.roster.declared, self.roster.registry, self.roster.actors
         component, hits = health.Decoder(*args), damage.Decoder(*args)
-        for rows in _groups(export, self.roster):
+        for rows in _groups(export, self.roster, pending):
             call = _call(rows, component, hits)
             self.counts["call_rows"] += len(rows)
             self.emit("calls", dict(call, windows=_windows(rows, call)))
@@ -177,8 +189,8 @@ class Health:
         if diff:
             self.emit("intervals", diff)
 
-    def run(self, export):
-        calls = list(self._read(export))
+    def run(self, export, pending=None):
+        calls = list(self._read(export, pending))
         reader = Sources(self.roster, (call for call, _ in calls))
         for item in _history(export, reader):
             self.emit("history", item)
@@ -192,18 +204,22 @@ class Health:
         self.counts["selected_rows"] = self.counts["history"] + self.counts["call_rows"]
 
 
-def write(export, stage):
+def write(export, stage, *, pending=None):
     roster = stream.roster(export)
     with ndjson_files(stage, OUTPUTS) as files:
         report = Health(roster, files)
-        report.run(export)
+        report.run(export, pending)
     return {"schema_version": 1, "replay_build": roster.build, "counts": report.counts,
             "rejection_reasons": report.reasons, "decoded_functions": report.functions, "balance_tolerance": EPSILON,
             **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".health-")
+    return _extract(export, out, None)
+
+
+def _extract(export, out, pending):
+    return staged_output(export, out, INPUTS, lambda stage: write(export, stage, pending=pending), prefix=".health-")
 
 
 def main(argv=None):

@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::checksum_table::CHECKSUM_TYPES;
 use crate::decode::{DecodeError, FieldType, decode_field};
 use crate::overlay::{
-    OverlayEntry, OverlayHandleEntry, OverlayResult, OverlayStats, OverlayTable, apply_overlay,
-    apply_overlay_with_checksum, canonical_group, group_hash_state, lookup_checksum,
-    resolve_field_type, resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed,
+    OverlayEntry, OverlayHandleEntry, OverlayResult, OverlayStats, OverlayTable,
+    apply_overlay_resolved, canonical_group, group_hash_state, lookup_checksum,
+    resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed, resolve_overlay,
 };
 use crate::scoped_types::SCOPED_TYPES;
 use crate::types::{RotatorQuantization, VectorQuantization};
@@ -24,7 +24,7 @@ pub(super) static TABLE: OverlayTable =
 /// Compare a copied field with a view starting at each bit offset. A
 /// shorter view models copy_raw_bits declining a width the reader lacks.
 fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, available: u32) {
-    let resolved = crate::resolve_overlay(
+    let resolved = resolve_overlay(
         table,
         "/test",
         group_hash_state("/test"),
@@ -33,7 +33,7 @@ fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, ava
         None,
     );
     let mut expected = OverlayStats::default();
-    let applied = crate::apply_overlay_resolved(
+    let applied = apply_overlay_resolved(
         resolved,
         "/test",
         Some(name),
@@ -116,8 +116,8 @@ const fn at(handle: u32, field_name: &'static str) -> OverlayHandleEntry {
     }
 }
 
-/// One field through `table` as the export path applies it, into fresh stats;
-/// no `handle` is the name-only [`apply_overlay`] path.
+/// One field through `table` as the export path applies it, into fresh stats.
+/// No `handle` means name-only: a handle no table declares and no checksum.
 fn run(
     table: &OverlayTable,
     group: &str,
@@ -129,16 +129,12 @@ fn run(
 ) -> (Option<OverlayResult>, OverlayStats) {
     let mut stats = OverlayStats::default();
     let state = group_hash_state(group);
-    let result = match handle {
-        None => apply_overlay(table, group, state, name, raw, bits, &mut stats),
-        Some(handle) => apply_overlay_with_checksum(
-            table, group, state, name, handle, checksum, raw, bits, &mut stats,
-        ),
+    let resolution = match handle {
+        None => resolve_overlay(table, group, state, name, u32::MAX, None),
+        Some(handle) => resolve_overlay(table, group, state, name, handle, checksum),
     };
-    if let Some(handle) = handle {
-        let resolution = crate::resolve_overlay(table, group, state, name, handle, checksum);
-        assert_eq!(resolution.is_typed(), result.is_some(), "{group} {name:?}");
-    }
+    let result = apply_overlay_resolved(resolution, group, name, raw, bits, &mut stats);
+    assert_eq!(resolution.is_typed(), result.is_some(), "{group} {name:?}");
     (result, stats)
 }
 
@@ -255,10 +251,10 @@ fn no_scoped_identity_is_shadowed_by_the_table() {
 }
 
 /// Payloads an independent parser's tests recorded from replay 42e03082 (not
-/// in the local corpus), decoded through the scoped identities: exact widths,
+/// in the local corpus), decoded through the overlay: exact widths,
 /// exact values.
 #[test]
-fn recorded_raze_payloads_decode_through_their_scoped_identities() {
+fn recorded_raze_payloads_decode_through_the_overlay() {
     let mut stats = OverlayStats::default();
     let seed = apply_scoped(
         &mut stats,
@@ -370,8 +366,8 @@ fn canonical_group_maps_only_the_swiftplay_siblings() {
 #[test]
 fn a_swiftplay_field_resolves_through_its_bomb_twin() {
     for field in ["ChosenCeremonyForRound", "RoundResults", "BombState"] {
-        let bomb = resolve_field_type(&TABLE, BOMB_GS, Some(field), None);
-        let swift = resolve_field_type(&TABLE, SWIFT_GS, Some(field), None);
+        let bomb = resolve_field_type_with_checksum(&TABLE, BOMB_GS, Some(field), None, None);
+        let swift = resolve_field_type_with_checksum(&TABLE, SWIFT_GS, Some(field), None, None);
         assert_eq!(swift, bomb, "{field} must resolve the same on both classes");
         assert!(bomb.is_some(), "{field} should be in the table at all");
     }
@@ -381,15 +377,16 @@ fn a_swiftplay_field_resolves_through_its_bomb_twin() {
 #[test]
 fn the_alias_does_not_invent_a_type() {
     assert_eq!(
-        resolve_field_type(&TABLE, SWIFT_GS, Some("NoSuchFieldAnywhere"), None),
+        resolve_field_type_with_checksum(&TABLE, SWIFT_GS, Some("NoSuchFieldAnywhere"), None, None),
         None,
     );
     // and an unaliased group gains nothing
     assert_eq!(
-        resolve_field_type(
+        resolve_field_type_with_checksum(
             &TABLE,
             "/Game/Nope.Nope_C",
             Some("ChosenCeremonyForRound"),
+            None,
             None
         ),
         None,
@@ -417,12 +414,34 @@ fn table_is_sorted() {
     );
 }
 
+#[test]
+fn weapon_scale_requires_the_measured_checksum() {
+    let weapons: BTreeSet<_> = OVERLAY_TABLE
+        .iter()
+        .filter(|e| e.group_path.starts_with("/Game/Equippables/") && e.field_name == "215")
+        .map(|e| e.group_path)
+        .collect();
+    assert_eq!(weapons.len(), 18);
+    for group in weapons {
+        for (checksum, want) in [
+            (
+                Some(1_992_268_157),
+                Some(FieldType::VectorNetQuantize { scale: 100 }),
+            ),
+            (Some(1_992_268_158), None),
+            (None, None),
+        ] {
+            assert_eq!(resolve(group, "RelativeScale3D", checksum), want, "{group}");
+        }
+    }
+}
+
 /// Pins no other guard holds. The rows are what `apply_type_corrections.py
 /// --check` does not verify: descriptor-declared types, the bare `EffectID`
 /// donor (its EXPECTED substring also matches the RPC groups), and receivers
 /// typed only by checksum, where a same-name entry (`None` here) would shadow
-/// the checksum. The checksums are learned types CI's one-group checksum guard
-/// cannot see; `None` where the donors disagree, so the checksum stays dropped.
+/// the checksum. The checksums include learned types outside CI's public
+/// fixtures and a disagreement that must stay dropped.
 #[test]
 fn pins_no_other_guard_holds() {
     use FieldType::{Bool, Double, EnumByte, FName, Int32, Int64, ObjectNetGuid, VectorDouble};
@@ -520,9 +539,14 @@ Ability_Gumshoe_E_TripWire.Ability_Gumshoe_E_TripWire_C";
         (3151779304, Some(EnumByte)),
         (3198546915, Some(Int32)),
         (1076231069, Some(Int32)),
-        // Cypher's trap fields other than `Deployed`.
-        (2035145197, None),
-        (1992268157, None),
+        // Shared attachment members and creator, including the satchel offsets.
+        (2035145197, Some(ObjectNetGuid)),
+        (
+            1992268157,
+            Some(FieldType::VectorNetQuantize { scale: 100 }),
+        ),
+        (111823753, Some(FieldType::VectorNetQuantize { scale: 100 })),
+        (1473289183, Some(FieldType::RotationShort)),
         (2749104612, None), // ReplicatedMovement: short and byte donors
     ] {
         assert_checksum(checksum, want);
@@ -653,7 +677,8 @@ fn combat_report_damage_icons_decode_by_name_at_both_handles() {
         "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
     // Hand-encoded IntPacked values: seven payload bits per byte, low bit continues.
     for (handle, raw, expected) in [(36, [0xc7, 0x40], 4195), (72, [0x29, 0x48], 4628)] {
-        let field_type = resolve_field_type(&TABLE, GROUP, Some("DamageIcon"), Some(handle));
+        let field_type =
+            resolve_field_type_with_checksum(&TABLE, GROUP, Some("DamageIcon"), Some(handle), None);
         assert_eq!(field_type, Some(FieldType::ObjectNetGuid));
         assert_eq!(
             decode_field(field_type.unwrap(), &raw, 16)
@@ -1079,7 +1104,7 @@ fn the_engine_fallback_covers_every_one_of_the_four_names() {
     for group in ["/Game/NeverSeen.NeverSeen_C", BOMB_EQUIPPABLE] {
         for name in ["Owner", "Instigator", "AttachParent", "Controller"] {
             assert_eq!(
-                resolve_field_type(&TABLE, group, Some(name), None),
+                resolve_field_type_with_checksum(&TABLE, group, Some(name), None, None),
                 Some(FieldType::ObjectNetGuid),
                 "{name} should resolve by name on {group}",
             );
@@ -1092,7 +1117,13 @@ fn the_engine_fallback_covers_every_one_of_the_four_names() {
 fn the_engine_fallback_does_not_invent_other_names() {
     for name in ["OwnerId", "Owner2", "MyOwner", "Parent", "Target"] {
         assert_eq!(
-            resolve_field_type(&TABLE, "/Game/NeverSeen.NeverSeen_C", Some(name), None),
+            resolve_field_type_with_checksum(
+                &TABLE,
+                "/Game/NeverSeen.NeverSeen_C",
+                Some(name),
+                None,
+                None
+            ),
             None,
             "{name} must stay unresolved",
         );
@@ -1140,7 +1171,7 @@ fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
     for (entries, field_type) in [(&RAW, FieldType::Raw), (&SKIP, FieldType::Skip)] {
         let table = OverlayTable::new(entries);
         assert_eq!(
-            resolve_field_type(&table, "/test", Some("Owner"), None),
+            resolve_field_type_with_checksum(&table, "/test", Some("Owner"), None, None),
             Some(field_type)
         );
         // This checksum types an undeclared `PlayerID` as `Int32` elsewhere.
@@ -1447,6 +1478,20 @@ fn stationary_rep_movement_accepts_only_absent_rotation_on_the_three_scoped_grou
             }
         }
     }
+}
+
+/// This pickup reference has no typed donor in the three public exports.
+/// Pin the fallback independently of the generator's overlap check.
+#[test]
+fn pickup_equippable_reference_resolves_only_by_checksum() {
+    let group =
+        "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C";
+    let field = "MyEquippable_0";
+    assert_eq!(resolve(group, field, None), None);
+    assert_eq!(
+        resolve(group, field, Some(3_821_026_743)),
+        Some(FieldType::ObjectNetGuid)
+    );
 }
 
 /// The map is only useful if it holds something; a silently empty generated

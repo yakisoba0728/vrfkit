@@ -15,6 +15,7 @@ import sys
 import pyarrow as pa
 
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from domain_report import source_files
 from check_connection_status import main_history
 from connection_changes import changes
 from connection_controllers import Assignments
@@ -22,13 +23,7 @@ from connection_scope import roster
 from replication_schema import Declarations, main_declarations
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
-SOURCES = (
-    "extract_connection_changes.py", "connection_changes.py", "connection_votes.py", "connection_controllers.py",
-    "check_connection_status.py", "connection_history.py", "connection_predictions.py",
-    "connection_windows.py", "connection_children.py", "connection_scope.py", "team_state.py",
-    "check_unique_ids.py", "player_identity.py", "inventory_slots.py", "movement_evidence.py",
-    "replication_schema.py", "hold_interactions.py", "continuous_values.py", "wire_bits.py", "atomic_io.py",
-)
+SOURCES = source_files(__file__)
 
 
 class Conflicts:

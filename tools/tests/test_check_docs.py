@@ -1,14 +1,11 @@
 """Guards for the doc guard: nothing else catches a wrong number in prose, so
 its detection logic must not rot into something that passes everything."""
-import ast
-import inspect
 import json
 import os
 import re
 import select
 import signal
 import sys
-import textwrap
 import unittest
 from contextlib import ExitStack, suppress
 from unittest.mock import MagicMock, Mock, patch
@@ -163,6 +160,37 @@ class LinkTests(TempDirTestCase):
         self.assertFalse(guard.broken_markdown_anchors(doc, link))
         doc.write_text("## Gone\n", encoding="utf-8")
         self.assertTrue(guard.broken_markdown_anchors(doc, link))
+
+
+class WrappedLinkTests(unittest.TestCase):
+    def test_a_link_whose_text_wraps_over_a_line_end_is_checked(self):
+        text = "see [the movement\nevidence](no_such_file.md) and [ok](USAGE.md)\n\nand [x\ny\nz](gone.md)"
+        self.assertEqual([(n, target) for n, target in guard.local_links(text)],
+                         [(1, "no_such_file.md"), (2, "USAGE.md"), (4, "gone.md")])
+        self.assertEqual(len(guard.check_links(guard.USAGE, text)), 2)
+
+    def test_an_unclosed_bracket_hides_no_later_link(self):
+        text = "range [0,1) here\n| [a](a.md) |\n\n```\n[s](sample.md)\n```\n[b](b.md)"
+        self.assertEqual([target for _, target in guard.local_links(text)], ["a.md", "b.md"])
+
+
+class CrateRowTests(unittest.TestCase):
+    def test_a_mention_outside_a_table_row_is_not_a_row(self):
+        usage = "`vrf-bitio` is used by `vrfkit`.\n\n| Layer | Crate |\n|---|---|\n| CLI | `vrfkit` |"
+        self.assertEqual(guard.check_crates(usage, {"vrf-bitio", "vrfkit"}),
+                         ["crate vrf-bitio has no row in the docs/USAGE.md layer table"])
+
+
+class RouteCountTests(unittest.TestCase):
+    def test_each_doc_states_the_live_route_count(self):
+        live = len(guard.summary_counters.ROUTES)
+        good = {name: f"There are {live} measured\nroutes." for name in ("README.md", "USAGE.md", "DATA.md")}
+        self.assertEqual(guard.check_route_count(good), [])
+        for bad in (f"{live - 2} measured routes", "no figure", f"{live} measured routes, or 16 measured routes"):
+            with self.subTest(bad=bad):
+                problems = guard.check_route_count({**good, "DATA.md": bad})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith("DATA.md:"), problems)
 
 
 class AnchorTests(TempDirTestCase):
@@ -418,48 +446,11 @@ class TableSizeTests(unittest.TestCase):
         self.assertFalse(guard.quotes_number("11,133", "1,133"))
 
 
-class SourceTableSizeTests(TempDirTestCase):
-    """Rust prose and Cargo.toml quote the table size too."""
-
-    LIVE = {"1188", "1,188"}
-
-    def test_an_unlistable_crate_tree_is_not_reported_as_clean(self):
-        root = self.tmp()
-        table = root / "crates" / "vrf-decode" / "src" / "table.rs"
-        table.parent.mkdir(parents=True)
-        table.write_text("OVERLAY_TABLE: [OverlayEntry; 5]\n"
-                         "OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 2]\n",
-                         encoding="utf-8")
-        blocked = root / "crates" / "blocked" / "src"
-        blocked.mkdir(parents=True)
-        (blocked / "lib.rs").write_text("// 9-entry table\n", encoding="utf-8")
-        with patch.object(guard, "REPO", root):
-            problems = guard.check_source_table_size()
-            self.assertTrue(any("blocked/src/lib.rs" in p for p in problems), problems)
-            for target in (root / "crates", root / "crates" / "blocked"):
-                with self.subTest(target=target.name), denied_listing(target):
-                    with self.assertRaises(PermissionError):
-                        guard.check_source_table_size()
-
-    def test_a_stale_size_is_reported_with_its_line(self):
-        text = "one\n// the 1,185-entry generated table\nthree"
-        self.assertEqual(guard.stale_entry_phrases(text, self.LIVE), [(2, "1,185")])
-
-    def test_both_comma_and_plain_forms_are_accepted(self):
-        for spelling in ("1,188-entry table", "1188-entry table"):
-            self.assertEqual(guard.stale_entry_phrases(spelling, self.LIVE), [])
-
-    def test_the_optional_generated_word_is_matched_either_way(self):
-        """`N-entry table` and `N-entry generated table` are both in the tree."""
-        for phrase in ("999-entry table", "999-entry generated table"):
-            self.assertEqual(guard.stale_entry_phrases(phrase, self.LIVE),
-                             [(1, "999")], phrase)
-
-    def test_a_bare_entry_count_is_not_a_size_claim(self):
-        """Dated measurements legitimately say "1,054 entries" about a table
-        that no longer exists; only "N-entry table" claims the live size."""
-        self.assertEqual(
-            guard.stale_entry_phrases("measured over 1,054 entries", self.LIVE), [])
+    def test_a_stale_size_in_the_sum_of_both_tables_is_reported(self):
+        n, h = guard.table_lengths()
+        for size, stale in ((int(n), 0), (int(n) + 66, 1)):
+            problems = guard.stale_table_size_claims({"USAGE.md": f"({size:,} + {h} handles)"}, (n, h))
+            self.assertEqual(len(problems), stale, problems)
 
 
 class SuiteMeasurementTests(unittest.TestCase):
@@ -581,6 +572,10 @@ class SubprocessDecodingTests(unittest.TestCase):
         self.assertIn("UTF-8", output)
 
     def test_missing_executable_is_reported_as_127(self):
+        with patch.dict("os.environ", {"FORCE_COLOR": "1", "PYTHON_COLORS": "1"}):
+            _, output = guard._run(
+                [sys.executable, "-c", "import os; print(os.environ['PYTHON_COLORS'])"], 60)
+        self.assertEqual(output.strip(), "0")
         code, output = guard._run(["vrfkit-no-such-command"], 60)
         self.assertEqual(code, 127, output)
         self.assertIn("could not run vrfkit-no-such-command", output)
@@ -772,6 +767,25 @@ class PlatformTestCountTests(unittest.TestCase):
         "USAGE.md": "387 passing (Windows)\n386 passing (non-Windows)\n120 passing",
     }
 
+    def test_linux_devices_add_cases_beyond_other_unix_suites(self):
+        text = ("387 Rust tests (Windows)\n398 Rust tests (Linux)\n"
+                "396 Rust tests (other Unix)\n120 Python tests")
+        self.assertEqual(guard.contradicting_test_counts({"a": text}), [])
+        for name, platform, rust in (("win32", "Windows", 387), ("linux", "Linux", 398),
+                                     ("darwin", "other Unix", 396), ("freebsd14", "other Unix", 396)):
+            with self.subTest(name=name):
+                self.assertEqual(guard.suite_platform(name), platform)
+                self.assertEqual(guard.stale_test_counts(
+                    text, {str(rust), "120"}, platform=platform), [])
+                self.assertEqual(guard.unquoted_test_counts(
+                    {"a": text}, {"rust": rust, "tools": 120}, platform=platform), [])
+
+    def test_non_windows_claim_still_applies_to_each_unix_suite(self):
+        text = "386 Rust tests (non-Windows)\n388 Rust tests (Linux)\n120 Python tests"
+        self.assertTrue(guard.contradicting_test_counts({"a": text}))
+        self.assertEqual(guard.stale_test_counts(text, {"388", "120"}, platform="Linux"), [(1, "386")])
+        self.assertEqual(guard.stale_test_counts(text, {"386", "120"}, platform="other Unix"), [])
+
     def test_each_platform_checks_its_own_live_suite_counts(self):
         for platform, rust in (("Windows", 387), ("non-Windows", 386)):
             with self.subTest(platform=platform):
@@ -936,7 +950,7 @@ class MeasuredCountTests(unittest.TestCase):
 
     def test_live_correction_count_is_pinned(self):
         # Pinned on purpose: a verified typing change must change it visibly.
-        self.assertEqual(guard.measured_counts()["corrections"], 346)
+        self.assertEqual(guard.measured_counts()["corrections"], 349)
 
     def test_decimal_and_malformed_comma_are_not_suffix_matched(self):
         for text, live in (("12.5 corrections", 5), ("1,,2 corrections", 2), ("-12 corrections", 12)):
@@ -1024,6 +1038,13 @@ class OverlayCounterTests(unittest.TestCase):
                 self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
         self.assertEqual(guard.stale_overlay_counters(
             {"README.md": "Decoded OK: 12\nTyped: 100.0%\nTyped: ."}, self.COUNTERS), [])
+
+    def test_well_formed_stale_counts_and_typed_percentages_both_fail(self):
+        problems = guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 13\nTyped: 99.90%"}, self.COUNTERS)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("README.md:1: says Decoded OK 13", problems[0])
+        self.assertIn("README.md:2: says Typed 99.90%", problems[1])
 
     def test_leading_zeros_are_the_same_counter(self):
         self.assertEqual(guard.stale_overlay_counters(
@@ -1211,40 +1232,49 @@ class DocCoverageTests(unittest.TestCase):
 
 
 class CheckCountTests(unittest.TestCase):
-    """The printed `N checks` is the number of results check_docs() combines, read
-    from its source: the elements of the `checks` list plus each
-    `checks.append` (the suite measurement)."""
+    # The contract is independent of the implementation's current list.
+    FAST = (
+        "check_tools", "check_crates", "check_route_count", "check_table_sizes",
+        "stale_table_size_claims", "contradicting_test_counts", "measured_counts",
+        "stale_measured_counts", "check_generated_inventory", "check_baseline_figures",
+        "overlay_partition_problems", "stale_overlay_counters",
+        "check_overlay_counters_present", "unresolved_links", "check_release_version",
+        "check_build_verification", "check_transform_evidence", "anchor_problems",
+        "check_mojibake",
+    )
 
-    def checks_in_main(self) -> tuple[int, int]:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.check_docs)))
-        listed = [node.value for node in ast.walk(tree)
-                  if isinstance(node, ast.Assign)
-                  and [getattr(t, "id", None) for t in node.targets] == ["checks"]
-                  and isinstance(node.value, ast.List)]
-        self.assertEqual(len(listed), 1, "check_docs() must combine its checks in one "
-                         "`checks` list, or its printed count is not derived from them")
-        appended = sum(1 for node in ast.walk(tree)
-                       if isinstance(node, ast.Call)
-                       and isinstance(node.func, ast.Attribute)
-                       and node.func.attr == "append"
-                       and getattr(node.func.value, "id", None) == "checks")
-        return len(listed[0].elts), appended
+    def test_each_check_reaches_the_cli_even_if_another_has_failed(self):
+        def missing_measurement(problems):
+            problems.append("missing/measured_counts")
+            return {}
 
-    def printed_count(self, *argv: str) -> int:
+        for args in (("--fast",), ("--fast", "--check-mojibake"), ()):
+            with self.subTest(args=args), ExitStack() as stack:
+                for name in self.FAST:
+                    if name == "measured_counts":
+                        stack.enter_context(patch.object(guard, name, side_effect=missing_measurement))
+                    else:
+                        stack.enter_context(patch.object(guard, name, return_value=[f"missing/{name}"]))
+                suite = stack.enter_context(patch.object(
+                    guard, "measure_tests", return_value=(1, 1, ["missing/measure_tests"])))
+                code, out, err = run_cli(guard.main, *args, prog="check_docs.py")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"{19 if args else 20} checks\n", out)
+                for name in self.FAST:
+                    self.assertIn(f"missing/{name}\n", err)
+                if args:
+                    suite.assert_not_called()
+                    self.assertNotIn("missing/measure_tests", err)
+                else:
+                    suite.assert_called_once_with()
+                    self.assertIn("missing/measure_tests", err)
+
+    def test_full_mode_rejects_successful_suites_with_stale_quoted_counts(self):
         with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
                 patch.object(guard, "anchor_problems", return_value=[]):
-            _, output, _ = run_cli(guard.main, *argv, prog="check_docs.py")
-        found = re.search(r"(\d+) checks$", output, re.M)
-        self.assertIsNotNone(found, output)
-        return int(found.group(1))
-
-    def test_the_printed_count_is_the_number_of_checks_combined(self):
-        listed, appended = self.checks_in_main()
-        # One optional check is appended: the suite run.
-        self.assertEqual(appended, 1)
-        self.assertEqual(self.printed_count("--fast"), listed)
-        self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed)
-        self.assertEqual(self.printed_count(), listed + appended)
+            code, out, err = run_cli(guard.main, prog="check_docs.py")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("the suites are 1 (Rust) and 1 (Python)", err)
 
 
 class CliInputTests(TempDirTestCase):
@@ -1258,6 +1288,12 @@ class CliInputTests(TempDirTestCase):
         self.assertEqual(code, expected, err)
         self.assertIn(substring, err)
         self.assertNotIn("Traceback", err)
+
+    def test_a_doc_without_the_route_count_fails_the_run(self):
+        never = guard.re.compile("a^")
+        code, out, err = self.run_fast(ROUTE_COUNT_RE=never)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("DATA.md: states no measured route count", out + err)
 
     def test_missing_or_malformed_required_inputs_exit_2(self):
         root = self.tmp()

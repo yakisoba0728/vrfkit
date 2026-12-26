@@ -72,7 +72,8 @@ class PlayerEffectTests(TempDirTestCase):
         totals = doc["totals"]
         self.assertEqual(totals["blind_coverage"], "children_observed")
         self.assertEqual(totals["blind_coverage_counts"],
-                         {"verified": 1, "empty_delta": 1, "missing_or_partial": 2, "unknown": 2})
+                         {"verified": 1, "empty_delta": 1, "missing_or_partial": 2, "unknown": 2,
+                          "unsupported_build": 0})
         self.assertEqual(sum(totals["blind_coverage_counts"].values()), totals["blind_parent_rows"])
         self.assertEqual(totals["blind_orphan_child_rows"], 0)
         self.assertEqual([r["values"] for r in doc["records"]],
@@ -103,6 +104,26 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["blind_coverage_counts"]["missing_or_partial"], 2)
         self.assertEqual(doc["totals"]["blind_orphan_child_rows"], 3)
         self.assertEqual([r["target_subject"] for r in doc["records"]], ["target", None, "target"])
+
+    def test_legacy_parent_only_builds_point_to_the_raw_blind_reader_even_without_parents(self):
+        for build, parents in (("11.06", []), ("12.04", [self.wire_blind()[-1]]),
+                               ("12.09", [self.row(20, "ActiveBlinds")])):
+            with self.subTest(build=build):
+                self.export(parents)
+                path = self.root / "manifest.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["replay_build"] = "++Ares-Core+release-" + build
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                code, stdout, stderr = run_cli(effects.main, "--export", self.root,
+                                               "--out", self.root / "effects.json")
+                self.assertEqual(code, 0)
+                totals = json.loads(stdout)
+                self.assertEqual(totals["blind_coverage"], "unsupported_build")
+                counts = totals["blind_coverage_counts"]
+                self.assertEqual(counts["unsupported_build"], len(parents))
+                self.assertEqual(sum(counts.values()), len(parents))
+                self.assertIn("extract_blinds.py", stderr)
+                self.assertNotIn("Re-export", stderr)
 
     def test_cli_warns_on_missing_children_and_preserves_json_stdout(self):
         parent = self.wire_blind()[-1]

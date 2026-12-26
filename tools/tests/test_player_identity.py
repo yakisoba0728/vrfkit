@@ -102,6 +102,17 @@ class PlayerBodiesTests(unittest.TestCase):
         self.assertEqual(bodies.subjects, {})
         self.assertEqual(bodies.conflicts, {20})
 
+    def test_two_subjects_for_one_player_state_reject_the_roster(self):
+        players = [{"actor_net_guid": 256, "subject": s, "character_net_guid": 1510} for s in "ab"]
+        with self.assertRaisesRegex(ValueError, "conflicting manifest subjects"):
+            self.bodies([spawned(256, 1510, 66)], {"players": players})
+
+    def test_a_zero_player_state_is_no_identity(self):
+        players = [{"actor_net_guid": 0, "subject": s} for s in "ab"]
+        bodies = identity.player_bodies({"players": players}, [spawned(0, 500, 10)])
+        self.assertEqual(
+            (bodies.subjects, bodies.counts["spawned_character_player_states_not_in_manifest"]), ({}, 1))
+
     def test_a_player_without_a_character_contributes_no_pawn_at_all(self):
         """A None key would make an owner with no Instigator (`.get()` -> None)
         test as a carrier; the 11-player exports carry such a player."""

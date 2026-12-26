@@ -22,15 +22,22 @@ use crate::path::{has_path_separator, with_joined};
 /// leaf is 61 bytes and the longest suffix 23.
 const JOIN_STACK_CAP: usize = 128;
 
+/// Bound the work even when a replay also declares an unusually long leaf.
+const MAX_INSTANCE_NAME_BYTES: usize = 4096;
+
 /// File a group path under its leaf (the text after its last `.`) in
 /// `by_leaf`, turning the leaf ambiguous if another group already claims it.
-pub(crate) fn register_leaf(by_leaf: &mut FxHashMap<String, usize>, path: &str, idx: usize) {
+pub(crate) fn register_leaf(
+    by_leaf: &mut FxHashMap<String, usize>,
+    path: &str,
+    idx: usize,
+) -> usize {
     let leaf = match path.rfind('.') {
         Some(dot_pos) => &path[dot_pos + 1..],
-        None => return, // not a qualified path
+        None => return 0, // not a qualified path
     };
     if leaf.is_empty() {
-        return;
+        return 0;
     }
     if let Some(existing) = by_leaf.get_mut(leaf) {
         if *existing != idx {
@@ -39,6 +46,7 @@ pub(crate) fn register_leaf(by_leaf: &mut FxHashMap<String, usize>, path: &str, 
     } else {
         by_leaf.insert(leaf.to_owned(), idx);
     }
+    leaf.len()
 }
 
 impl NetGuidCache {
@@ -67,9 +75,10 @@ impl NetGuidCache {
     /// (`WindowShieldA1` -> `WindowShieldA`), then one trailing uppercase
     /// letter (-> `WindowShield`), so the longer stem goes first. The capacity
     /// is the matched group's [`NetFieldExportGroup::len`], never guessed.
+    /// Names over 4096 UTF-8 bytes remain unresolved.
     #[must_use]
     pub fn resolve_cnc_for_instance_name(&self, bare_name: &str) -> Option<&NetFieldExportGroup> {
-        if has_path_separator(bare_name) {
+        if bare_name.len() > MAX_INSTANCE_NAME_BYTES || has_path_separator(bare_name) {
             return None;
         }
 
@@ -127,6 +136,10 @@ impl NetGuidCache {
     /// The first claim among a stem's three `_ClassNetCache` candidates, in this
     /// order, which decides a stem declared under more than one convention.
     fn try_cnc_leaf_candidates(&self, stem: &str) -> Option<Option<&NetFieldExportGroup>> {
+        // Test the shortest suffix before touching scratch or hashing a stem.
+        if stem.len() + "_ClassNetCache".len() > self.max_leaf_len {
+            return None;
+        }
         let mut scratch = [0; JOIN_STACK_CAP];
         [
             "_ClassNetCache",
@@ -134,6 +147,7 @@ impl NetGuidCache {
             "_C_ClassNetCache",
         ]
         .into_iter()
+        .filter(|suffix| stem.len() + suffix.len() <= self.max_leaf_len)
         .find_map(|suffix| with_joined(&mut scratch, stem, suffix, |k| self.leaf_claim(k)))
     }
 }
@@ -156,6 +170,21 @@ mod tests {
                 .unwrap();
         }
         cache
+    }
+
+    #[test]
+    fn oversized_instance_names_are_not_resolved_through_a_short_prefix() {
+        let cache = cache_of(&["/Script/A.Door_ClassNetCache"]);
+        assert!(
+            cache
+                .resolve_cnc_for_instance_name(&format!("Door{}", "_".repeat(4092)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .resolve_cnc_for_instance_name(&format!("Door{}", "_".repeat(4093)))
+                .is_none()
+        );
     }
 
     #[test]

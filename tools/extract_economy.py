@@ -11,13 +11,33 @@ handles the export declares (manifest net_field_export_groups, or
 checkpoint_export_fields.parquet). Where a window has both they must agree, or
 the run fails.
 
-The `Start*` members are 0 on every row of every measured export (13.01-13.11,
-12.10: 0 of 1,000+ rows non-zero), so they are not reported: `start_money` is the
-`MoneyManagementComponent.StartOfRoundMoney` write of the round and
-`start_loadout_value` is null. A start member that ever turns non-zero is
-reported as `round_infos_start_money` / `_loadout_value` instead of dropped.
+The `Start*` members were populated on 11.06-12.03 and zero on every observed
+row from 12.04 through 13.11. Once any element of an export carries a non-zero value
+for one, every value of that member is reported as `round_infos_start_money` /
+`_loadout_value`, explicit zeros included; a member that is zero everywhere stays
+null. `start_money` is the `MoneyManagementComponent.StartOfRoundMoney` write of
+the round and `start_loadout_value` is null. The two start columns are not
+interchangeable: on 12.03 they differ on 194 of the 200 snapshots, all of which
+have both.
 A round whose component write was not sent (an unchanged value is never resent)
 takes the last earlier write and is counted.
+
+For each RoundInfos update, join the info actor to the PlayerState that
+shares its nonzero `Owner` at that time and packet. A clear ends that link.
+The match must be unique in both directions and agree across all updates to
+the element. Count and leave unassigned any snapshot that fails those checks.
+
+`money_low` is the minimum of the component's `start_money`, the last
+`Money` value before the round's roundStarted (the carry-in) and every
+write in [roundStarted, next
+roundStarted), except the writes in [switchTeams, next roundStarted), which are
+the side switch's credit reset and are counted. An overtime reset without
+`switchTeams` requires a zero start and 5000 grant in one packet and a
+5000 start in the next round. The reset value is the next
+round's carry-in. A carry-in or a write without a value is never guessed: the
+first is left out, the second keeps `money_low` null.
+`start_money` and `total_money_granted` leave the reset out in the same way: 8 ms
+after the switch the replay writes 0 and 800 to them, which describe the next half.
 
 `purchases` are the equippable actors that carry a `PurchasedItemComponent`
 (`Purchaseable` resolved through net_guids.parquet, `PurchasingPlayerState`
@@ -28,11 +48,12 @@ teammate's purchase (17 of 17 on 13.01/13.11 had buyer != owner), 12 and 14 are
 the buyer's own.
 
 `end_money` is the money `RoundInfos` closes the round with: after the round's
-rewards on 13.01/13.10/13.11 (equal to the round's last `Money` write on 170 of
-170, 40 of 40 and 230 of 230 snapshots) but not on china-13.11 (0 of 50) or all
-of 13.08 (109 of 160), so it is reported with `end_money_before_rewards` (the
-scalar `EndOfRoundBeforeRewardsMoney`) and never summed or compared across
-builds; the tally of `Money` agreement is in the counts.
+rewards on 13.01/13.05/13.10/13.11 and one china-13.11 export (equal to the
+round's last `Money` write on every snapshot, the credit reset included, which
+the replay also writes to the half's `EndOfRoundMoney`) but not on another china-13.11
+export (0 of 50) or all of 13.08 (109 of 160), so it is reported with
+`end_money_before_rewards` (the scalar `EndOfRoundBeforeRewardsMoney`) and never
+summed or compared across builds; the tally of `Money` agreement is in the counts.
 
 Rounds are the `roundStarted` events; the buy phase follows the event, so a
 purchase belongs to the round whose event precedes it.
@@ -43,16 +64,18 @@ from __future__ import annotations
 import bisect
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli
+from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
 from wire_bits import (PROPERTY_SUFFIX, InputError, checkpoint_groups, iter_selected, parse_array,
-                       selected_guid_names, text)
+                       read_parquet, selected_guid_names, text, text_mask)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -71,7 +94,6 @@ PURCHASE_FIELDS = ("Purchaseable", "PurchasingPlayerState", "PurchasableTransact
 MEMBER_WIDTH = 32
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
             "handle", "bit_count", "raw_bits", "value_i64", "value_bool"]
-_OWNER_GROUPS = (OEPI_GROUP, *PLAYER_STATE_GROUPS)
 
 COUNT_KEYS = (
     "RoundInfos child rows", "RoundInfos child rows without a value", "RoundInfos raw windows",
@@ -80,13 +102,19 @@ COUNT_KEYS = (
     "RoundInfos windows with both (disagreeing)", "RoundInfos windows that did not decode",
     "RoundInfos start members non-zero", "RoundInfos elements without a RoundNumber",
     "RoundInfos actors without a player", "RoundInfos actors whose controller names two players",
+    "RoundInfos actors with more than one owner",
+    "RoundInfos elements without a current player", "ambiguous Owner updates",
+    "untyped Owner updates", "overtime credit resets without switchTeams",
+    "RoundInfos actors sharing a player with another info actor",
     "roundStarted events without a round number",
     "before rewards rows without a time",
     "money component rows", "money component rows without a value", "money rows without a time",
     "money component actors without a player",
     "start money carried from an earlier round",
     "end money before rewards carried from an earlier round",
-    "money rows before the first round", "end money equals the last Money write",
+    "money rows before the first round",
+    "Money writes excluded from money_low as the side-switch credit reset",
+    "end money equals the last Money write",
     "end money differs from the last Money write", "end money without a Money write",
     "end money with an untyped last Money write",
     "purchase actors", "purchases without a buyer", "purchases with an unknown buyer",
@@ -174,51 +202,36 @@ def _latest(writes):
     return best
 
 
-def _owners(rows: dict, groups: tuple) -> dict:
-    return {actor: value for (group, actor), value in rows.items() if group in groups}
+class _Reads(NamedTuple):
+    """The selected fields.parquet rows, filed by what they feed."""
+
+    info_owners: defaultdict  # info actor -> (time, packet) -> Owner writes
+    state_owners: defaultdict  # player state -> (time, packet) -> Owner writes
+    first_owner: dict  # equippable actor -> the first Owner it names
+    windows: defaultdict  # (info actor, time, packet) -> {"child": {}, "raw": []}, in wire order
+    money: defaultdict  # money actor -> [(time_ms, packet_id, field, value)]
+    before_rewards: defaultdict  # info actor -> [(time_ms, packet_id, value)]
+    purchase: dict  # equippable actor -> {field: value, "time_ms"}
 
 
-def build(export: Path) -> dict:
-    manifest = load_manifest(export)
-    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
-                               names=set(ROUND_INFO_MEMBERS))
-    subjects = manifest_subjects(manifest)
-    starts, round_numbers = read_round_starts(export)
-    counts["roundStarted events without a round number"] = round_numbers.count(None)
-
-    owner, windows = {}, defaultdict(lambda: {"child": {}, "raw": []})
-    order, money, purchase, first_owner = [], defaultdict(list), {}, {}
-    before_rewards = defaultdict(list)
+def _read(export: Path, counts: Counter) -> _Reads:
+    reads = _Reads(defaultdict(dict), defaultdict(dict), {},
+                   defaultdict(lambda: {"child": {}, "raw": []}), defaultdict(list),
+                   defaultdict(list), {})
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
         name, actor, group = row["field_name"], row["actor_net_guid"], row["group_path"]
         if name == "Owner":
-            if group in _OWNER_GROUPS:
-                owner[(group, actor)] = row["value_i64"]
-            else:  # the first Owner an equippable names, kept for the purchases
-                first_owner.setdefault(actor, row["value_i64"])
+            _add_owner(reads, row, counts)
         elif name == BEFORE_REWARDS:
             if group == OEPI_GROUP:
                 if type(row["time_ms"]) is not int:
                     counts["before rewards rows without a time"] += 1
                 else:
-                    before_rewards[actor].append(
+                    reads.before_rewards[actor].append(
                         (row["time_ms"], row["packet_id"], row["value_i64"]))
         elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
-            if group != OEPI_GROUP:
-                continue
-            key = (actor, row["packet_id"])
-            if key not in windows:
-                order.append(key)
-            if name == ROUND_INFOS:
-                counts["RoundInfos raw windows"] += 1
-                windows[key]["raw"].append((row["raw_bits"], row["bit_count"]))
-            else:
-                counts["RoundInfos child rows"] += 1
-                if row["value_i64"] is None:
-                    counts["RoundInfos child rows without a value"] += 1
-                index, _, member = name[len(ROUND_INFOS) + 1:].partition("].")
-                windows[key]["child"][(int(index), member)] = row["value_i64"]
+            if group == OEPI_GROUP:
+                _add_round_infos(reads.windows[(actor, *_coordinate(row))], row, counts)
         elif group == MONEY_GROUP:
             counts["money component rows"] += 1
             if row["value_i64"] is None:
@@ -226,15 +239,53 @@ def build(export: Path) -> dict:
             if type(row["time_ms"]) is not int:
                 counts["money rows without a time"] += 1
                 continue
-            money[actor].append((row["time_ms"], row["packet_id"], name, row["value_i64"]))
+            reads.money[actor].append((row["time_ms"], row["packet_id"], name, row["value_i64"]))
         elif group == PURCHASED_GROUP:
-            record = purchase.setdefault(actor, {})
+            record = reads.purchase.setdefault(actor, {})
             record.setdefault("time_ms", row["time_ms"])
-            record[name] = row["value_bool"] if name == "bIsCurrentSessionPurchase" else row["value_i64"]
+            record[name] = row["value_bool" if name == "bIsCurrentSessionPurchase" else "value_i64"]
+    return reads
 
-    state = defaultdict(dict)  # (actor, index) -> {member: value}
-    for key in order:
-        window = windows[key]
+
+def _coordinate(row):
+    point = row["time_ms"], row["packet_id"]
+    if not all(map(is_u32, point)):
+        raise InputError("Owner or RoundInfos update lacks a valid time and packet")
+    return point
+
+
+def _add_owner(reads: _Reads, row: dict, counts: Counter) -> None:
+    group, actor, controller = row["group_path"], row["actor_net_guid"], row["value_i64"]
+    if group == OEPI_GROUP:
+        owners = reads.info_owners
+    elif group in PLAYER_STATE_GROUPS:
+        owners = reads.state_owners
+    else:  # the first Owner an equippable names, kept for the purchases
+        reads.first_owner.setdefault(actor, controller)
+        return
+    if controller is not None and not is_u32(controller):
+        raise InputError("invalid Owner controller")
+    counts["untyped Owner updates"] += controller is None
+    owners[actor].setdefault(_coordinate(row), set()).add(controller)
+
+
+def _add_round_infos(window: dict, row: dict, counts: Counter) -> None:
+    name = row["field_name"]
+    if name == ROUND_INFOS:
+        counts["RoundInfos raw windows"] += 1
+        window["raw"].append((row["raw_bits"], row["bit_count"]))
+        return
+    counts["RoundInfos child rows"] += 1
+    if row["value_i64"] is None:
+        counts["RoundInfos child rows without a value"] += 1
+    index, _, member = name[len(ROUND_INFOS) + 1:].partition("].")
+    window["child"][(int(index), member)] = row["value_i64"]
+
+
+def _round_state(windows: dict, members: dict, counts: Counter) -> tuple[dict, dict]:
+    """Return the final members and all update positions of each element."""
+    state, positions = defaultdict(dict), defaultdict(set)
+    for (actor, time_ms, packet), window in sorted(windows.items()):
         decoded = None
         if window["raw"]:
             try:
@@ -246,8 +297,7 @@ def build(export: Path) -> dict:
                 decoded = None
         child = window["child"]
         if child and decoded is not None:
-            agree = child == decoded
-            counts["RoundInfos windows with both (agreeing)" if agree
+            counts["RoundInfos windows with both (agreeing)" if child == decoded
                    else "RoundInfos windows with both (disagreeing)"] += 1
         if child:
             counts["RoundInfos windows from child rows"] += 1
@@ -258,43 +308,186 @@ def build(export: Path) -> dict:
         else:
             continue
         for (index, member), value in writes.items():
-            state[(key[0], index)][member] = value
+            state[(actor, index)][member] = value
+            positions[(actor, index)].add((time_ms, packet))
     if counts["RoundInfos windows with both (disagreeing)"]:
         raise ValueError("RoundInfos child rows disagree with their raw windows in "
                          f"{counts['RoundInfos windows with both (disagreeing)']} window(s)")
+    return state, positions
 
-    controllers = defaultdict(set)
-    for actor, controller in _owners(owner, PLAYER_STATE_GROUPS).items():
-        if actor in subjects and controller:
-            controllers[controller].add(actor)
-    oepi_player = {}
-    for actor, controller in _owners(owner, (OEPI_GROUP,)).items():
-        candidates = controllers.get(controller, set())
-        if len(candidates) == 1:
-            oepi_player[actor] = next(iter(candidates))
-        elif len(candidates) > 1:
-            counts["RoundInfos actors whose controller names two players"] += 1
 
-    def window_of(t):
-        index = bisect.bisect_right(starts, t) - 1
-        return index if index >= 0 else None
+def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counter) -> dict:
+    """Match each element at its own updates, including clears and reconnects."""
+    changes = []
+    for side, histories in enumerate((reads.info_owners, reads.state_owners)):
+        for actor, history in histories.items():
+            if side == 0:
+                owners = {v for values in history.values() for v in values if v}
+                counts["RoundInfos actors with more than one owner"] += len(owners) > 1
+            for point, values in history.items():
+                counts["ambiguous Owner updates"] += len(values) > 1
+                changes.append((point, side, actor, next(iter(values)) if len(values) == 1 else None))
+    changes.sort(key=lambda item: item[0])
+    current = {}
+    linked = (defaultdict(set), defaultdict(set))
+    candidates = defaultdict(set)
+    shared, multiple = set(), set()
+    cursor = 0
+    for point, key in sorted((point, key) for key, points in positions.items() for point in points):
+        while cursor < len(changes) and changes[cursor][0] <= point:
+            _, side, actor, controller = changes[cursor]
+            cursor += 1
+            if previous := current.get((side, actor)):
+                linked[side][previous].discard(actor)
+            current[(side, actor)] = controller
+            if controller:
+                linked[side][controller].add(actor)
+        info = key[0]
+        controller = current.get((0, info))
+        states = linked[1].get(controller, ())
+        player = None
+        if len(states) > 1:
+            multiple.add(info)
+        elif states:
+            if len(linked[0][controller]) > 1:
+                shared.add(info)
+            elif (state := next(iter(states))) in subjects:
+                player = state
+        candidates[key].add(player)
 
-    per_round = defaultdict(lambda: defaultdict(list))  # (state actor, round index) -> field -> [(t, packet, v)]
+    counts["RoundInfos actors whose controller names two players"] += len(multiple)
+    counts["RoundInfos actors sharing a player with another info actor"] += len(shared)
+    players = {key: next(iter(states)) for key, states in candidates.items()
+               if len(states) == 1 and None not in states}
+    counts["RoundInfos elements without a current player"] += len(positions) - len(players)
+    return players
+
+
+def _switch_times(export: Path) -> list:
+    events = read_parquet(export / "events.parquet", columns=["group", "time1"])
+    times = events.filter(text_mask(events, "group", pc.equal, "switchTeams"))["time1"].to_pylist()
+    for time in times:
+        if not is_u32(time):
+            raise ValueError(f"switchTeams event has no usable time: {time!r}")
+    return sorted(times)
+
+
+def _in_credit_reset(time_ms: int, switches: list, starts: list) -> bool:
+    """Whether `time_ms` is in [a switchTeams, the first roundStarted after it)."""
+    latest = bisect.bisect_right(switches, time_ms) - 1
+    return latest >= 0 and bisect.bisect_right(starts, time_ms) == bisect.bisect_right(starts, switches[latest])
+
+
+def _money_by_round(money: dict, subjects: dict, starts: list, counts: Counter) -> dict:
+    """{(player state, round index): {field: [(time_ms, packet_id, value)]}};
+    index -1 holds the writes before the first round."""
+    per_round = defaultdict(lambda: defaultdict(list))
     for actor, rows in money.items():
         if actor not in subjects:
             counts["money component actors without a player"] += 1
             continue
         for t, packet, name, value in rows:
-            index = window_of(t)
-            if index is None:
-                counts["money rows before the first round"] += 1
-            else:
-                per_round[(actor, index)][name].append((t, packet, value))
+            index = bisect.bisect_right(starts, t) - 1
+            counts["money rows before the first round"] += index < 0
+            per_round[(actor, index)][name].append((t, packet, value))
+    return per_round
 
-    snapshots = []
-    seen_actors = set()
+
+def _overtime_resets(per_round, switches, starts):
+    """A paired reset and the next start can bracket OT without switchTeams."""
+    resets = set()
+    for (player, window), fields in per_round.items():
+        if window < 0 or window + 1 >= len(starts):
+            continue
+        zeroes = {(t, p) for t, p, v in fields.get("StartOfRoundMoney", ()) if v == 0}
+        if not zeroes:
+            continue
+        grants = {(t, p) for t, p, v in fields.get("TotalMoneyGranted", ()) if v == 5000}
+        following = per_round.get((player, window + 1), {}).get("StartOfRoundMoney", ())
+        if following and min(following, key=lambda v: _position(*v[:2]))[2] == 5000:
+            resets.update((player, t, p) for t, p in zeroes & grants
+                          if not _in_credit_reset(t, switches, starts))
+    return resets
+
+
+def _writes(per_round: dict, player: int, window: int, field: str, reset) -> tuple[list, list]:
+    """(earlier writes, those of round `window`); `reset` marks the side switch's
+    writes, which reach only the rounds after it."""
+    earlier = [write for index in range(-1, window)
+               for write in per_round.get((player, index), {}).get(field, ())]
+    written = per_round.get((player, window), {}).get(field, ())
+    return earlier, [write for write in written if not reset(player, *write[:2])]
+
+
+def _money_low(per_round: dict, player: int, window: int, reset, start) -> int | None:
+    """The lowest balance held during round `window`, or None."""
+    carried, writes = _writes(per_round, player, window, "Money", reset)
+    values = [_latest(carried)[2]] if carried else []
+    values = [value for value in [start, *values] if value is not None]
+    written = [value for _, _, value in writes]
+    if any(value is None for value in written):
+        return None
+    return min(values + written, default=None)
+
+
+def _fill_money(row: dict, per_round: dict, player: int, window: int, reset, counts: Counter) -> None:
+    """The component-money columns of one snapshot."""
+    earlier, written = _writes(per_round, player, window, "StartOfRoundMoney", reset)
+    # An unchanged property is not sent again: its last value stands.
+    if start := _latest(written or earlier):
+        if start[2] != 0 or not reset(player, *start[:2]):
+            row["start_money"] = start[2]
+            counts["start money carried from an earlier round"] += not written
+    row["money_low"] = _money_low(per_round, player, window, reset, row["start_money"])
+    # RoundInfos closes the half with the reset balance too, so compare every write.
+    money_writes = per_round.get((player, window), {}).get("Money")
+    if money_writes:
+        last = _latest(money_writes)[2]
+        if row["end_money"] is not None:
+            if last is None:
+                counts["end money with an untyped last Money write"] += 1
+            else:
+                counts["end money equals the last Money write" if last == row["end_money"]
+                       else "end money differs from the last Money write"] += 1
+    elif row["end_money"] is not None:
+        counts["end money without a Money write"] += 1
+    earlier, written = _writes(per_round, player, window, "TotalMoneyGranted", reset)
+    if granted := _latest(earlier + written):
+        row["total_money_granted"] = granted[2]
+
+
+def _fill_before_rewards(row: dict, writes: list, starts: list, window: int,
+                         counts: Counter) -> None:
+    hi = starts[window + 1] if window + 1 < len(starts) else None
+    written = [write for write in writes if hi is None or write[0] < hi]
+    if written:  # an unchanged value is not resent: the last write stands
+        latest = _latest(written)
+        row["end_money_before_rewards"] = latest[2]
+        counts["end money before rewards carried from an earlier round"] += (
+            latest[0] < starts[window])
+
+
+def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds: tuple,
+               switches: list, counts: Counter) -> list:
+    """One row per (info actor, RoundInfos element), in publication order."""
+    starts, round_numbers = rounds
+    per_round = _money_by_round(reads.money, subjects, starts, counts)
+
+    overtime = _overtime_resets(per_round, switches, starts)
+    counts["overtime credit resets without switchTeams"] = len(overtime)
+
+    def reset(player, time_ms, packet):
+        return ((player, time_ms, packet) in overtime
+                or _in_credit_reset(time_ms, switches, starts))
+
+    counts["Money writes excluded from money_low as the side-switch credit reset"] = sum(
+        _in_credit_reset(t, switches, starts)
+        for fields in per_round.values() for t, _, _ in fields.get("Money", ()))
+    filled = {member for member in START_MEMBERS
+              if any(values.get(member) for values in state.values())}
+    snapshots, seen_actors = [], set()
     for (actor, index), values in sorted(state.items()):
-        player = oepi_player.get(actor)
+        player = players.get((actor, index))
         if player is None and actor not in seen_actors:
             counts["RoundInfos actors without a player"] += 1
         seen_actors.add(actor)
@@ -309,46 +502,14 @@ def build(export: Path) -> dict:
                "end_money_before_rewards": None, "total_money_granted": None, "money_low": None,
                "round_infos_start_money": None, "round_infos_start_loadout_value": None}
         for member, column in START_MEMBERS.items():
-            if values.get(member):
-                counts["RoundInfos start members non-zero"] += 1
-                row[column] = values[member]
+            counts["RoundInfos start members non-zero"] += bool(values.get(member))
+            if member in filled:
+                row[column] = values.get(member)
         window = window_of_round(starts, round_numbers, number)
         if window is not None:
-            hi = starts[window + 1] if window + 1 < len(starts) else None
-            written = [(t, p, v) for t, p, v in before_rewards.get(actor, ())
-                       if hi is None or t < hi]
-            if written:  # an unchanged value is not resent: the last write stands
-                latest = _latest(written)
-                row["end_money_before_rewards"] = latest[2]
-                counts["end money before rewards carried from an earlier round"] += (
-                    latest[0] < starts[window])
-        if player is not None and window is not None:
-            fields = per_round.get((player, window), {})
-            starts_now = fields.get("StartOfRoundMoney")
-            if starts_now:
-                row["start_money"] = _latest(starts_now)[2]
-            else:  # an unchanged property is not sent again: its last value stands
-                earlier = [(t, p, v) for w in range(window)
-                           for t, p, v in per_round.get((player, w), {}).get("StartOfRoundMoney", ())]
-                if earlier:
-                    row["start_money"] = _latest(earlier)[2]
-                    counts["start money carried from an earlier round"] += 1
-            money_writes = fields.get("Money")
-            if money_writes:
-                values = [v for _, _, v in money_writes]
-                row["money_low"] = None if any(v is None for v in values) else min(values)
-                last = _latest(money_writes)[2]
-                if row["end_money"] is not None:
-                    if last is None:
-                        counts["end money with an untyped last Money write"] += 1
-                    else:
-                        counts["end money equals the last Money write" if last == row["end_money"]
-                               else "end money differs from the last Money write"] += 1
-            elif row["end_money"] is not None:
-                counts["end money without a Money write"] += 1
-            granted = [(t, p, v) for w in range(window + 1)
-                       for t, p, v in per_round.get((player, w), {}).get("TotalMoneyGranted", ())]
-            row["total_money_granted"] = _latest(granted)[2] if granted else None
+            _fill_before_rewards(row, reads.before_rewards.get(actor, ()), starts, window, counts)
+            if player is not None:
+                _fill_money(row, per_round, player, window, reset, counts)
         snapshots.append(row)
     snapshots.sort(key=lambda r: (
         r["subject"] or "",
@@ -356,9 +517,23 @@ def build(export: Path) -> dict:
         r["owner_info_net_guid"] is not None,
         r["owner_info_net_guid"] if r["owner_info_net_guid"] is not None else 0,
         r["round_index"]))
+    return snapshots
 
-    purchases = _purchases(export, manifest, subjects, purchase, first_owner, starts, round_numbers,
-                           counts)
+
+def build(export: Path) -> dict:
+    manifest = load_manifest(export)
+    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
+    members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
+                               names=set(ROUND_INFO_MEMBERS))
+    subjects = manifest_subjects(manifest)
+    rounds = read_round_starts(export)
+    counts["roundStarted events without a round number"] = rounds[1].count(None)
+
+    reads = _read(export, counts)
+    state, positions = _round_state(reads.windows, members, counts)
+    players = _info_players(reads, positions, subjects, counts)
+    snapshots = _snapshots(state, players, subjects, reads, rounds, _switch_times(export), counts)
+    purchases = _purchases(export, manifest, subjects, reads, rounds, counts)
     summary = {"round_snapshots": len(snapshots), "purchases": len(purchases),
                "players": len({r["subject"] for r in snapshots if r["subject"]}),
                "purchases_by_transaction_source": dict(sorted(Counter(
@@ -367,7 +542,7 @@ def build(export: Path) -> dict:
                "start_members_reported": bool(counts["RoundInfos start members non-zero"])}
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "round_snapshots": snapshots, "purchases": purchases, "summary": summary,
-            "counts": {key: counts[key] for key in COUNT_KEYS}}
+            "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def window_of_round(starts, numbers, number):
@@ -378,8 +553,9 @@ def window_of_round(starts, numbers, number):
     return matches[0] if len(matches) == 1 else None
 
 
-def _purchases(export, manifest, subjects, purchase, first_owner, starts, round_numbers,
-               counts) -> list:
+def _purchases(export, manifest, subjects, reads: _Reads, rounds: tuple, counts) -> list:
+    purchase, first_owner = reads.purchase, reads.first_owner
+    starts, round_numbers = rounds
     counts["purchase actors"] = len(purchase)
     bodies = load_player_bodies(export, manifest).subjects
     classes = {}

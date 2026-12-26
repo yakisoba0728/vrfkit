@@ -16,6 +16,7 @@ import pyarrow.compute as pc
 
 import extract_section_observations
 from atomic_io import run_json_cli, sha256_file as sha
+from domain_report import source_files
 from wire_bits import iter_selected, text_mask
 
 RESET = "MulticastSectionLifeChange"
@@ -26,8 +27,7 @@ REMOVED_STRICT_REASONS = {"same_time_tie", "prior_tie_censor", "lifecycle_unreso
                           "prior_lifecycle_unresolved", "actor_channel_instance_changed"}
 INPUT_NAMES = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
                "net_guids.parquet", "actors.parquet")
-SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
-    "extract_section_observations.py", "wire_bits.py", "atomic_io.py"))]
+SOURCES = [Path(__file__).with_name(name) for name in source_files(__file__)]
 
 
 class _History(list):

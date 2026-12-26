@@ -20,8 +20,8 @@ cargo +1.86.0 build --release -p vrfkit --no-default-features --locked # inspect
 
 Edition 2024. `#![forbid(unsafe_code)]` is in every crate — do not add `unsafe`.
 
-Python tooling under `tools/` needs Python 3.11 or newer (CI tests 3.12 and
-3.13) and `pip install -r requirements.txt` (pyarrow, numpy) -- without it most
+Python tooling under `tools/` needs Python 3.11 or newer (CI tests 3.11 through
+3.14) and `pip install -r requirements.txt` (pyarrow, numpy) -- without it most
 tools test modules fail to import.
 
 **MSRV is 1.86, and the main Rust CI job pins exactly that.** A newer local
@@ -44,10 +44,13 @@ line before the command, and run `python` from a Python 3.11+ environment:
 cargo +1.86.0 fmt --check
 cargo +1.86.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +1.86.0 test -p vrfkit --no-default-features --locked
+cargo +1.86.0 test -p vrfkit --examples --locked
+cargo +1.86.0 test -p oozextract --lib --locked
 cargo +1.86.0 test -p vrf-container --no-default-features --locked
 RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --all-features --no-deps --locked
 VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrf-export --test roundtrip write_interop_files --locked -- --exact
-python -W error crates/vrf-export/tests/python_interop.py "<private-root>/interop"
+VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrfkit --lib --locked driver::tests::event_writer_interop -- --exact
+python -W error crates/vrf-export/tests/python_interop.py "<private-root>/interop" --driver-events
 python -W error tools/check_ascii.py --check
 python -W error tools/apply_type_corrections.py --check
 python -W error tools/extract_checksum_types.py --export tools/fixtures/checksum_export --check
@@ -67,10 +70,10 @@ checked doc; `--check-mojibake` is accepted and does nothing extra.
 The tests use real links when permitted. If link creation is unavailable, they
 simulate symlink detection or check replacement against an existing file.
 Enable Developer Mode for native symlink coverage. `--fast` skips the suites.
-Suite-size claims distinguish `(Windows)` and `(non-Windows)`
-(one publication test exercises a Windows-only filesystem refusal); an
-unqualified claim applies everywhere, and a local count is not a Windows runtime
-check.
+Suite-size claims distinguish `(Windows)`, `(Linux)` and `(other Unix)`.
+Two CLI tests exercise `/dev/full` on Linux. Permission, link and publication
+tests also vary by platform. An unqualified count applies everywhere. Run the
+full check on each target to verify its count.
 
 `VRFKIT_INTEROP_DIR` is a private root: the Rust test writes its `interop`
 child, which is passed exactly to Python. The script refuses to search the
@@ -115,19 +118,20 @@ only after explaining each changed line. Those need a corpus; see
   and logs are kept 14 days (failures included), replays and Parquet are never
   uploaded.
 - **`linux-rust`** (Ubuntu 24.04, Rust 1.86): all-feature workspace tests,
-  core-only CLI tests, `check_docs.py` in full (the non-Windows counts), and the
+  core-only CLI tests, `check_docs.py` in full (the Linux counts), and the
   same three pinned public fixtures, corpus baselines, main and checkpoint
   export audit and typed/raw evidence comparison. Aggregate reports are kept
   14 days; the `vrfkit-source` artifact keeps a tracked source snapshot, its
   commit ID and SHA-256 for 3 days, with replay and Parquet paths excluded.
-- **`python-checks`** (Python 3.12 and 3.13, Windows and Ubuntu): the ASCII,
-  generator and baseline-schema checks, the tools suite and
-  `check_docs.py --fast`.
+- **`python-checks`** runs the ASCII, generator and baseline-schema checks,
+  the tools suite and `check_docs.py --fast` on Windows and Ubuntu with
+  Python 3.12 and 3.13. Ubuntu also tests Python 3.11 with PyArrow 15.0.2
+  and NumPy 1.26.4. Windows also tests Python 3.14.
 - **`rust-stable`** (Windows): all-feature workspace tests and core-only CLI tests.
 - **`workflow-lint`**: checksum-pinned actionlint. Actions are pinned to commit
   IDs, permissions are read-only, superseded runs are cancelled and every job
   has a time limit.
-- **`windows-package`**: see [Tagged Windows releases](#tagged-windows-releases).
+- **`windows-package`** and **`windows-package-smoke`** run the [Windows release checks](#tagged-windows-releases).
 
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
@@ -170,7 +174,8 @@ refuses a mismatch when creating and verifying the package, and
 `python tools/package_release.py version` prints the version to tag. Untagged CI
 runs package as `v<version>+ci.<commit-sha>`, so the check runs on every PR. The
 release job runs only after all checks succeed for that exact tagged commit, and
-only it receives `contents: write`.
+only it receives `contents: write`. It refuses a commit that is not an ancestor
+of `origin/main`, so after a squash merge tag the merged commit, not the branch's.
 
 Version numbers follow the CLI, which is what a release ships. A release bumps
 the patch version unless it breaks how `vrfkit` is invoked or what it writes;
@@ -185,15 +190,22 @@ first crates.io release.
 The Windows package job is also required on every PR and manual CI run. It
 builds and tests the optimized CLI for `x86_64-pc-windows-msvc` (and
 `vrf-movement`, whose width assertion must hold without debug assertions),
-creates a ZIP with `tools/package_release.py`, runs the extracted executable,
-and audits the pinned public 12.10 replay with the packaged binary, including
-checkpoints and independent typed/raw comparisons. The ZIP (`vrfkit.exe`,
-`LICENSE`, `NOTICE.md`, `build-info.json`) and its SHA-256 sidecar are retained
-14 days as `windows-release`; the replay report and logs use a separate artifact.
+creates a ZIP with `tools/package_release.py`, runs the extracted executable
+and uploads the ZIP and its SHA-256 sidecar as `windows-release` for 14 days.
+The packaging runner has no Rust cache and installs no Python packages.
+It passes the ZIP digest separately through the reusable workflow's output.
 
-On tag pushes the publishing job downloads those verified assets, checks the ZIP
-checksum and embedded provenance again, and publishes them without a second
-build. Prerelease tags produce GitHub prereleases, release notes are generated
+A separate Windows runner verifies that digest before extracting a copy.
+It installs the Python dependencies and audits the pinned public 12.10 replay
+with the packaged binary, including checkpoints and independent typed/raw
+comparisons. The replay report and logs use a separate artifact.
+
+On tag pushes the publishing job verifies the original ZIP against the build
+digest and checks its sidecar and embedded provenance. Immediately before
+publishing it resolves the remote tag to a commit and compares it with
+`GITHUB_SHA`. Configure required reviewers for the `release` environment
+and protect release tags in repository settings. The job publishes the same
+`vrfkit.exe`, `LICENSE`, `NOTICE.md` and `build-info.json` ZIP without rebuilding. Prerelease tags produce GitHub prereleases, release notes are generated
 automatically, runs for one tag are serialized, and an existing release is not
 overwritten. To validate a release commit before tagging, run the **CI**
 workflow manually on its branch and inspect the `windows-release` and
@@ -204,14 +216,16 @@ workflow manually on its branch and inspect the `windows-release` and
 The corpus guards read their inputs from environment variables rather than
 hardcoded paths, so nothing in the tree points at one person's disk. The
 sweep above needs only `VRFKIT_INTEROP_DIR`, a private scratch root; the
-corpus variables are needed for §6 and nothing else.
+corpus variables are needed only for the regression guards in
+[docs/USAGE.md](docs/USAGE.md#regression-guards----after-non-trivial-changes).
 
 | Variable | What it points at | Read by |
 |---|---|---|
-| `VRFKIT_CORPUS_DIR` | Directory of `.vrf` replays; a bare filename in a baseline resolves against it | `check_export_baseline.py`, `check_corpus_baseline.py`, `check_metrics_baseline.py` |
+| `VRFKIT_CORPUS_DIR` | Directory of `.vrf` replays; a bare filename in a baseline resolves against it | `check_export_baseline.py`, `check_corpus_baseline.py`, `check_metrics_baseline.py`, `crates/vrf-container/tests/corpus.rs` |
 | `VRFKIT_INTEROP_DIR` | Private scratch root: the `write_interop_files` test writes `<root>/interop`, which `python_interop.py` reads (it also takes that directory as its argument). Unset, the Rust test falls back to the target directory and the script refuses to guess | `crates/vrf-export/tests/roundtrip.rs`, `crates/vrf-export/tests/python_interop.py` |
 | `VRFKIT_VALPLAY_DIR` | valplay checkout root | `check_metrics_baseline.py`, `validate_metrics_corpus.py` |
-| `VRFKIT_JOBS` | Worker count for the corpus sweeps; default is cores - 2, capped at 16 | `validate_corpus.py` |
+| `VRFKIT_JOBS` | Worker count for the corpus sweeps; default is cores - 2, capped at 16 | `validate_corpus.py`, `check_docs.py` |
+| `VRFKIT_CARGO_TOOLCHAIN` | Toolchain selector for the suite `check_docs.py` runs; default `+1.86.0`, empty means the default toolchain | `check_docs.py` |
 | `VRFKIT_REQUIRE_CORPUS` | Set (to a non-empty value for the Python tools) to turn "corpus absent, skipping" into a failure | `crates/vrf-container/tests/corpus.rs`, `check_export_baseline.py`, `check_corpus_baseline.py`, `bench_export.py` |
 
 `compare_combat_report.py` and `compare_rpc_params.py` take `--reference` and
@@ -253,8 +267,9 @@ These corrupt downstream consumers silently — no test fails when they break.
 - **No skip path.** Every walkable field emits `raw_bits` even when its type is
   unknown or decoding fails. Typed `value_*` columns are an *additive* overlay;
   a decode failure leaves them null with the raw bits intact.
-- **No silent success.** A block whose group cannot be resolved fails loudly
-  (counted in `validate`'s `RPC payload lost` line), never guessed.
+- **No silent success.** A block whose group cannot be resolved is never guessed:
+  it is kept whole as one raw row and counted in `validate`'s
+  `RPC unresolved/raw` line. `RPC payload lost` counts what was not kept.
 - **Byte-identical output.** Exported Parquet is reproducible run to run. If you
   change row buffering, batch sizes, or iteration order, verify the output is
   byte-identical (the baselines pin this).
@@ -277,7 +292,11 @@ into `tools/apply_type_corrections.py` with its evidence; run it
 (`python tools/apply_type_corrections.py`), rebuild, re-export, and only then
 run `extract_checksum_types.py` against that **fresh** export: it learns from
 what the table declares, so an earlier run leaves the new entries' siblings
-raw. `generate_scoped_types.py` also owns
+raw. Each write remembers disputed checksums in the table header. Keep those
+exclusions when narrowing the input set. The CI jobs on the three public
+fixtures require `--check --min-overlap 373` and also run
+`tools/check_checksum_types.py` against those same exports.
+`generate_scoped_types.py` also owns
 `tools/fixtures/scoped_type_evidence.json`'s layout: write mode rewrites the
 fixture into it, and `--check` fails on any other layout.
 

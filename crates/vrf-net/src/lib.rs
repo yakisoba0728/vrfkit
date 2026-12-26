@@ -120,6 +120,15 @@ mod test_bits {
         bits.extend_from_slice(payload);
     }
 
+    /// The bunches, in order, in one packet.
+    pub fn packet_of(bunches: &[(BunchSpec, &[bool])]) -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        for (spec, payload) in bunches {
+            write_bunch(&mut bits, spec, payload);
+        }
+        build_packet(&bits)
+    }
+
     /// One bunch, one packet.
     pub fn build_bunch_packet(spec: &BunchSpec, payload: &[bool]) -> Vec<u8> {
         let mut bits = BitWriter::new();

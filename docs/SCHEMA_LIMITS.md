@@ -14,13 +14,39 @@ exports and checkpoint schema tables:
 | --- | ---: |
 | Registered groups per cache | 4,096 |
 | Declared field slots across those groups, including holes | 1,048,576 |
+| Declarations that rebuild every group lookup | 256 |
+| Simultaneous NetGUID mappings, including empty paths | 1,000,000 |
+| UTF-8 group paths, lookup keys, leaves, field names and GUID paths | 128 MiB |
 
-These are configurable resource policies, not assertions about the game's wire
-format. The existing per-group wire checks remain separate. One million slots
+These limits are configurable resource policies. Each group pays for its own
+path, all aliases and its leaf even when another group shares a key. Replacing
+a mapping refunds the prior string length. Releasing group lookup tables
+keeps the charge reserved for rebuilding them. Releasing the GUID table
+refunds its path bytes. The separate per-checkpoint expansion budget still
+applies to cumulative path input. The existing per-group wire checks remain separate. One million slots
 represent 32 MiB of logical field-slot storage on the measured x86_64 target;
-this is **not a total memory limit**. Strings, hash maps, temporary incoming
-groups, allocator overhead and spare vector capacity need additional memory.
-GUID mappings and other parser components have their own resource behavior.
+the string budget measures logical UTF-8 lengths. Hash maps, temporary
+incoming groups, allocator overhead and spare vector capacity need additional
+memory. The limits are independent of total resident memory.
+
+## Packet and export limits
+
+A partial assembly can hold 256 KiB of payload. All assemblies together can
+hold 64 MiB. The largest observed across 1,073 main streams and their
+checkpoints was 213,062 bits. Either refusal follows the existing partial
+payload preservation and resource counter path. In an export, a single
+packet can stage at most 64 MiB of field records, including their struct
+sizes, raw bytes, text values and repeated names. The checkpoint pass can
+hold 64 MiB of partial records while waiting for the main pass, counting
+each row, payload and checkpoint ID. Exceeding either staging limit fails
+the export before publication.
+
+Main and checkpoint actor tables charge 8 MiB of paths per row group.
+Their field tables charge 32 MiB of names, text and payloads. The writer
+queue also enforces each table's budget per batch. A single oversized row
+travels alone. Shared paths and checkpoint IDs are charged per occurrence
+because Arrow stores each occurrence. Path lookup caches evict entries
+at 8 MiB of text per map. Eviction affects only lookup cost.
 
 ## Admission and error behavior
 
@@ -29,13 +55,25 @@ allocating the field-slot vector. The existing `add_export_group` API enforces
 the same admission policy, but its caller has already allocated the supplied
 group. Prefer the declaration API for untrusted declared counts.
 
-An exact re-declaration costs no additional retained slots. Growing a group
+Bare instance names over 4,096 UTF-8 bytes stay unresolved. The resolver
+also skips a candidate before building or hashing it when it would exceed
+the longest registered leaf. A sample of one replay per supported build had
+a maximum bare GUID path of 78 bytes across both streams and a maximum
+main-stream group leaf of 88 bytes.
+
+An exact re-declaration leaves the schema generation and retained slots unchanged. Growing a group
 charges only the growth; declaring fewer slots keeps the old slots. Replacing
 an index with a new group releases the old group's charge. Alias and index
-changes retain their existing merge behavior. `clear` resets usage and keeps
-the configured limits. Mutable access to a group's public fields invalidates
-the cached count, so the next admission recomputes it; wire field updates do
-not take that path.
+changes retain their existing merge behavior. An alias never takes a key from
+the group whose own path it is. `clear` resets usage and keeps the configured
+limits.
+
+A new spelling of a registered path, and an index reused for a new path, each
+rebuild every group lookup. With 4,096 groups that takes about 2 ms per
+12-byte command, so an unbounded run of them could hold the parser for hours. The
+budget counts both and refuses the next one. A path that only moves to a new
+index is updated in place and costs nothing. Exporting 57 replays with
+`--checkpoints`, up to 8 from each of 29 builds, rebuilt the lookups 0 times.
 
 `release_group_lookup_tables` and `release_lookup_tables` retain the groups
 and their slot charges. Group lookups miss until the next successful
@@ -77,9 +115,7 @@ fn main() -> Result<(), vrf_schema::SchemaError> {
 
 Zero is permitted: a zero group budget rejects every group, and a zero slot
 budget permits only empty groups subject to the group limit. Raising a budget
-raises the allocation an input can request. Direct mutation through the public
-mutable group accessor is a trusted caller operation; admission limits cannot
-prevent that caller from allocating outside the declaration APIs.
+raises the allocation an input can request.
 
 `SchemaError` is `#[non_exhaustive]`: downstream matches need a wildcard arm
 beside the new `ResourceLimit` variant. No exported column or valid-value decoding changes.
@@ -106,9 +142,9 @@ Each checkpoint permits at most **256 MiB of cumulative resolved UTF-8 GUID
 path bytes**. A short indexed reference can name a long literal, so the
 encoded archive size and GUID count alone do not bound expanded strings.
 The parser charges every declaration, including literal, indexed, legacy
-decimal and repeated-GUID entries, before cloning an indexed path, invoking
-that entry's observer or inserting it into the cache. The exact boundary is
-accepted; the next excess byte returns `SchemaError::ResourceLimit` for
+decimal and repeated-GUID entries, before invoking that entry's observer or
+inserting it into the cache; indexed text is shared, never copied. The exact
+boundary is accepted; the next excess byte returns `SchemaError::ResourceLimit` for
 `checkpoint resolved GUID path bytes`.
 
 Earlier observer calls remain provisional. A refused GUID entry is not
@@ -146,6 +182,6 @@ of the slot budget. These observations do not establish
 the maxima for untested builds or transient live-stream states.
 
 Regression tests use small explicit budgets for growth, replacement, aliases,
-cache resets, mutation, truncation precedence and checkpoint observations.
+cache resets, truncation precedence and checkpoint observations.
 The default group-limit regression uses empty groups, keeping test allocations
 small even when the limit is deliberately disabled during verification.

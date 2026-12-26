@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 import test_charge_fields as ch
 import test_communication_calls as vo
 import test_continuous_effects as fx
@@ -90,7 +90,7 @@ class ToolTests(TempDirTestCase):
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_after"]), set(tool.INPUTS + (tool.CHECKPOINTS if cp else ())))
         self.assertEqual(doc["with_checkpoints"], cp)
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertEqual(set(doc["output_sha256"]), {n + ".ndjson" for n in tool.OUTPUTS})
         counts = doc["counts"]
         self.assertEqual(counts["selected_rows"], sum(counts[k] for k in

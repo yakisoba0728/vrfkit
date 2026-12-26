@@ -47,7 +47,7 @@ def split_args(text: str) -> list[str]:
 
 def printed_lines() -> list[tuple[str, list[str], bool]]:
     """`(format, argument expressions, in print_checkpoints)` for every
-    `eprintln!` in summary.rs, whitespace collapsed, each `report::` formatter
+    `report_line!` in summary.rs, whitespace collapsed, each `report::` formatter
     expanded into its own format string and arguments, inline `{name}`
     placeholders taking `name` as their argument."""
     source = SUMMARY_RS.read_text(encoding="utf-8")
@@ -55,10 +55,16 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
         r'pub fn (\w+)\([^)]*\) -> String \{\s*format!\(\s*"([^"]*)",(.*?)\)\s*\}',
         REPORT_RS.read_text(encoding="utf-8"), re.S)}
     assert "frame_skips" in formatters, "report.rs formatters were not found"
+    # route_counts() uses the descriptor order, shared by both passes.
+    routes = (DRIVER / "sink" / "measured_routes.rs").read_text(encoding="utf-8")
+    rows = re.findall(r'=>\s*(route_children_\w+),\s*"([^"]+)",', routes)
+    assert len(rows) == len(sc.ROUTES), "measured routes were not found"
+    formatters["route_children"] = (" / ".join("{} " + label for _, label in rows),
+                                    ["sink." + field for field, _ in rows])
     start = source.index("fn print_checkpoints(")
     end = source.index("\nfn ", start + 1)
     out = []
-    for m in re.finditer(r'eprintln!\(\s*"((?:[^"\\]|\\.)*)"(.*?)\);', source, re.S):
+    for m in re.finditer(r'report_line!\(\s*out,\s*"((?:[^"\\]|\\.)*)"(.*?)\);', source, re.S):
         fmt, args = " ".join(m.group(1).split()), split_args(m.group(2))
         if args and args[0].startswith("report::"):
             call = re.match(r"report::(\w+)\(", args[0]).group(1)
@@ -72,7 +78,8 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
 
 
 def rust_name(expr: str) -> str:
-    expr = re.sub(r"^&?(totals|net_stats|cp)\.", "", expr)
+    expr = re.sub(r"^report::count_or_unknown\((.*)\(\)\)$", r"\1", expr)
+    expr = re.sub(r"^&?(totals|net_stats|stats|cp)\.", "", expr)
     expr = re.sub(r"^(sink|net)\.", "", expr).replace("skips.", "frame_")
     return expr.replace(".", "_")
 

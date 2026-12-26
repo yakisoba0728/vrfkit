@@ -383,6 +383,19 @@ class ExtractionTests(TempDirTestCase):
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(extractor.extract, fixture(self.tmp(), []))
 
+    def test_blueprint_rows_are_counted_separately_from_preserved_envelopes(self):
+        root = self.tmp()
+        envelope = unresolved("AttachedDamageSection", command(0, 2), 42)
+        marker = dict(envelope, group_path=ARMOR, field_name="MulticastClearDamageOwner",
+                      handle=0, bit_count=0, raw_bits=None)
+        src = fixture(root, [marker, envelope])
+        receipt = extractor.extract(src, root / "out")
+        self.assertEqual(receipt["counts"]["armor_cache_rows"], 1)
+        self.assertEqual(receipt["counts"]["windows"], 1)
+        recovered, = calls(root / "out")
+        self.assertEqual(recovered["physical_row_ordinal"], 1)
+        self.assertEqual(recovered["call"]["function"], "MulticastClearDamageOwner")
+
     def test_dictionary_routes_keep_physical_ordinals_and_state_joins(self):
         root = self.tmp()
         rows = [unresolved("UnsupportedGroup", command(0, 1)),

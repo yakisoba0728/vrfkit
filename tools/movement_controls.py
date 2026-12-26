@@ -76,7 +76,7 @@ def _bounds(actors, actor, owner):
     start = actors.opens.get(actor)
     end = actors.closes.get(actor)
     if (not start or not actor or actor & 1 or actor in actors.conflicts or not start["class_path"]
-            or end and end["channel_index"] != start["channel_index"]):
+            or end and end["channel_index"] != actors.last_channel(actor)):
         return (0, 0, 0, 0, -1, -1, 0, 0)
     path = start["class_path"]
     return (start["physical_row_ordinal"], start["channel_index"], start["packet_id"],
@@ -84,7 +84,21 @@ def _bounds(actors, actor, owner):
             end["time_ms"] if end else 0xFFFFFFFF, path == owner, body(path))
 
 
+def _woken_channels(rows, actors, key, channel):
+    """The channel column, with a woken actor's rows moved to the channel in force at each row."""
+    values = np.asarray(rows[key])
+    for actor in np.unique(values).tolist():
+        if not actors.woken(actor):
+            continue
+        for i in np.flatnonzero(values == actor).tolist():
+            found = actors.at(actor, {"packet_id": int(rows["packet_id"][i]), "time_ms": int(rows["time_ms"][i])})
+            if found:
+                channel[i] = found["channel_index"]
+    return channel
+
+
 def _openings(rows, actors, key, owner=None):
+    """(valid, open ordinal, channel, is owner class, is body) per row."""
     # Size by unique actors in the batch, never by the largest wire GUID.
     values = np.asarray(rows[key])
     packets = rows["initial_packet_id"] if owner else rows["packet_id"]
@@ -93,8 +107,11 @@ def _openings(rows, actors, key, owner=None):
         valid = ((packets >= np.int64(p0)) & (rows["packet_id"] <= np.int64(p1))
                  & (rows["time_ms"] >= np.int64(t0)) & (rows["time_ms"] <= np.int64(t1)))
         n = len(values)
-        return (valid, np.full(n, ix, dtype=np.int64), np.full(n, channel, dtype=np.int64),
-                np.full(n, same, dtype=bool), np.full(n, primary, dtype=bool))
+        channels = np.full(n, channel, dtype=np.int64)
+        if actors.wakes:
+            _woken_channels(rows, actors, key, channels)
+        flags = np.full(n, same, dtype=bool), np.full(n, primary, dtype=bool)
+        return (valid, np.full(n, ix, dtype=np.int64), channels, *flags)
     ids, which = np.unique(values, return_inverse=True)
     bounds = [_bounds(actors, actor, owner) for actor in ids.tolist()]
     ix, channel, p0, t0, p1, t1, same, primary = (
@@ -102,7 +119,10 @@ def _openings(rows, actors, key, owner=None):
     same, primary = same.astype(bool), primary.astype(bool)
     valid = ((packets >= p0[which]) & (rows["packet_id"] <= p1[which])
              & (rows["time_ms"] >= t0[which]) & (rows["time_ms"] <= t1[which]))
-    return valid, ix[which], channel[which], same[which], primary[which]
+    channels = channel[which]
+    if actors.wakes:
+        _woken_channels(rows, actors, key, channels)
+    return valid, ix[which], channels, same[which], primary[which]
 
 
 def direction(rows):

@@ -215,7 +215,9 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Flush any remaining buffered rows and finalise the Parquet file. This
     /// **must** be called: a writer dropped without it leaves a truncated,
-    /// unreadable file.
+    /// unreadable file. This includes the final `Write::flush` after the
+    /// footer. For durable file output, keep a cloned file handle and call
+    /// `File::sync_all` on it after this returns successfully.
     pub fn finish(mut self) -> Result<(), ExportError> {
         if !self.buffer.is_empty() {
             self.flush_buffer()?;
@@ -441,6 +443,26 @@ mod tests {
             )
             .map_err(|e| ExportError::Parquet(e.into()))
         }
+    }
+
+    #[test]
+    fn finish_propagates_a_flush_failure_after_the_footer() {
+        #[derive(Default)]
+        struct RefuseFooter(Vec<u8>);
+        impl Write for RefuseFooter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.0.len() > 4 && self.0.ends_with(b"PAR1") {
+                    return Err(std::io::Error::other("footer flush failed"));
+                }
+                Ok(())
+            }
+        }
+        let writer = TableWriter::<Budgeted, _>::new(RefuseFooter::default()).unwrap();
+        let error = writer.finish().unwrap_err();
+        assert!(error.to_string().contains("footer flush failed"), "{error}");
     }
 
     #[test]

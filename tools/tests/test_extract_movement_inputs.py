@@ -103,7 +103,7 @@ class InputReportTests(unittest.TestCase):
         self.assertEqual(r["input_sha256_before"], {k: sha256_file(self.export / k) for k in app.INPUTS})
         self.assertEqual(r["input_sha256_before"], r["input_sha256_after"])
         self.assertEqual(r["output_sha256"], {k: sha256_file(self.out / k) for k in app.OUTPUTS})
-        self.assertEqual(r["source_sha256"], {k: sha256_file(Path(app.__file__).with_name(k)) for k in app.SOURCES})
+        self.assertEqual(r["source_sha256"], support.expected_source_hashes(app.__file__))
         self.assertEqual(r["comparisons"], {"bCrouchHeld": {"edge": 1}, "ReplicatedMovementMode": {"edge": 1},
                                             fx.SLIDE: {"matched": 1}, fx.PORTAL: {"matched": 1, "flag_set": 1}})
         rows = read_parquet(self.out / "movement_inputs.parquet").to_pylist()
@@ -160,7 +160,9 @@ class InputReportTests(unittest.TestCase):
     def test_cli_does_not_hide_a_failed_original_decode(self):
         for damaged in ({"content_blocks_lost": 1},
                         {"movement_counters": pipe.COUNTS | {"movement_rpc_errors": 1}},
-                        {"movement_counters": pipe.COUNTS | {"movement_component_errors": 1}}):
+                        {"movement_counters": pipe.COUNTS | {"movement_component_errors": 1}},
+                        {"movement_counters": pipe.COUNTS | {"movement_skipped_properties": 1}},
+                        {"movement_counters": pipe.COUNTS | {"movement_skipped_property_bits": 1}}):
             r = {"content_blocks_lost": 0, "movement_counters": pipe.COUNTS, "counts": {},
                  "comparisons": {}, "rejection_reasons": {}} | damaged
             with patch.object(app, "extract", return_value=r):

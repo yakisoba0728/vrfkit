@@ -67,6 +67,21 @@ class MainTests(TempDirTestCase):
     """What `--update` writes, checked against the validator that reads it,
     and what a run compares against."""
 
+    def test_each_export_and_its_staging_sibling_share_a_private_root(self):
+        roots = []
+
+        def export(_exe, _replay, out, checkpoints, *, timeout):
+            self.assertEqual(out.name, "export")
+            self.assertFalse(out.exists())
+            roots.append(out.parent)
+            (out.parent / "sibling").mkdir()
+            return 0, ""
+
+        with mock.patch.object(bench.sc, "export_or_exit", side_effect=export):
+            bench.time_export(Path("vrfkit"), Path("test.vrf"), 2, True)
+        self.assertEqual(len(set(roots)), 2)
+        self.assertFalse(any(p.exists() for p in roots))
+
     def setUp(self):
         self.root = self.tmp()
         self.exe = self.root / "vrfkit"

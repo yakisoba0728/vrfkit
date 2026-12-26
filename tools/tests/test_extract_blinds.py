@@ -7,8 +7,9 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 from blind_report_fixtures import actors, checkpoint, fixture
+from test_blind_motion import hold
 import test_phase_samples as clocks
 from test_resource_respawns import respawn
 import extract_blinds as tool
@@ -44,7 +45,7 @@ class BlindReport(TempDirTestCase):
             inputs.update("checkpoint_"+x+".parquet" for x in ("actors", "net_guids", "fields",
                                                                 "export_groups", "export_fields"))
         self.assertEqual(set(receipt["input_sha256_before"]), inputs)
-        self.assertEqual(set(receipt["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(receipt["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"blind_assets.py", "blind_bursts.py", "blind_history.py", "blind_manager.py",
                          "blind_cues.py", "blind_motion.py", "blind_geometry.py", "blind_casts.py",
                          "ability_views.py", "ability_stream.py", "blind_targets.py", "blind_effects.py",
@@ -64,6 +65,16 @@ class BlindReport(TempDirTestCase):
         self.assertEqual(set(files), set(tool.OUTPUTS))
         self.assertEqual(len(files), len(hashes))
         return files, counts
+
+    def test_effect_and_cue_windows_share_scans_and_preserve_every_output_on_fallback(self):
+        source = fixture(self.tmp())
+        path = source / "fields.parquet"
+        table = read_parquet(path)
+        extra = pa.Table.from_pylist([hold(), hold(actor_net_guid=20, channel_index=3)], schema=table.schema)
+        pq.write_table(pa.concat_tables([table, extra]), path)
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            tool.extract, source, 3, 6, limit="extract_blinds.PENDING_LIMIT")
+        self.assertEqual(receipt["counts"]["holds"], 1)
 
     def test_sources_snapshots_clocks_and_controls(self):
         files, counts = self.report(saved=True)

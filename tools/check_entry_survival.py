@@ -18,9 +18,8 @@ with the array length its source declares fails):
   handle    `OVERLAY_HANDLE_TABLE` (table.rs): (group, handle) -> field name
   scoped    `SCOPED_TYPES` (scoped_types.rs): (name, group, checksum) -> type
   checksum  `CHECKSUM_TYPES` (checksum_table.rs): checksum -> type
-  route     the measured array routes: the arms of `measured_array_route`
-            (sink/blobs.rs) and the `NetworkedProjectilePath` gate
-            (sink/rpc.rs), checked against `MeasuredArrayRoute::ALL`
+  route     measured property, RPC parameter and nested array declarations
+            in `measured_routes!` (sink/measured_routes.rs)
   remap     the class groups `KNOWN_SUBOBJECT_CLASS_PATHS` (sink/paths.rs)
             routes components to, read through `check_component_remaps`
   alias     the source groups of `GROUP_ALIASES` (overlay.rs)
@@ -55,12 +54,16 @@ weak and never fails. On the 1,018-replay corpus (24 builds) the largest
 evidenced p was 1.9e-4 and the smallest weak one 0.0165.
 
 Exit 1 on an evidenced field-missing entry or lost move not listed with its
-reason in `tools/fixtures/entry_survival_expected.json`, on a listed item that
-matches nothing (STALE), a checkpoint field joining no one group, a main-stream
-field without a name or checksum, and a Rust table that does not parse. Exit 2
-when there is nothing to judge: no export, no declarations, a build with no
-version, or fewer than two builds. A new build is judged against the builds
-before it, so export it into the same --root as they are.
+reason in `tools/fixtures/entry_survival_expected.json`, on a listed item for a
+judgeable build that matches nothing (STALE), a checkpoint field joining no one
+group, a main-stream field without a name or checksum, and a Rust table that
+does not parse. A build is judgeable when it is after the first and has
+`MIN_CONTEXT` replays; a listed item naming any other build is not applicable,
+and one naming a build of another region is filtered out and counted.
+Exit 2 when there is nothing to judge: no export, no declarations, a build with
+no version, fewer than two builds, no judgeable build, or no (entry, build)
+pair judged. A new build is judged
+against the builds before it, so export it into the same --root as they are.
 
 A regional build (`release-china-13.11`) is a separate lineage: it is not
 judged against the global builds, and the two cannot be ordered together. A run
@@ -86,18 +89,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import overlay_mirror as mirror
-from atomic_io import atomic_write_text, export_inputs, is_dir, is_file, load_manifest, refuse_input_path
+from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, load_manifest,
+                       refuse_input_path, strict_json_loads)
 from check_component_remaps import remap_entries, table_source, unparsed_entries
-from export_scan import (child_exports, declaration_groups, join_checkpoint_declarations,
-                         read_checkpoint_declarations)
+from export_scan import (child_exports, declaration_groups, is_generated_sibling,
+                         join_checkpoint_declarations, read_checkpoint_declarations)
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
 SCOPED_RS = REPO / "crates" / "vrf-decode" / "src" / "scoped_types.rs"
 CHECKSUM_RS = REPO / "crates" / "vrf-decode" / "src" / "checksum_table.rs"
 OVERLAY_RS = REPO / "crates" / "vrf-decode" / "src" / "overlay.rs"
-BLOBS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "blobs.rs"
-RPC_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "rpc.rs"
 ROUTES_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "measured_routes.rs"
 EXPECTED_JSON = REPO / "tools" / "fixtures" / "entry_survival_expected.json"
 
@@ -181,91 +183,34 @@ def parse_overlay_table(src: str) -> list[Entry]:
 parse_group_aliases = mirror.group_aliases
 
 
-def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
-    """The (group, parent, checksum) of every measured array route.
-
-    `MeasuredArrayRoute::ALL` is the list both halves must add up to: the
-    arms of `measured_array_route` in blobs.rs, the RPC-parameter routes that
-    rpc.rs gates on its own, and the nested `ABILITY_EFFECT_LOCATIONS_ROUTE`
-    triple in blobs.rs. A route added anywhere else fails here.
-    """
-    m = re.search(r"const ALL: \[Self; (\d+)\] = \[([^\]]*)\];", routes)
-    if m is None:
-        raise EntryParseError("MeasuredArrayRoute::ALL: not found")
-    variants = re.findall(r"Self::(\w+)", m.group(2))
-    mirror.check_count("MeasuredArrayRoute::ALL", int(m.group(1)), len(variants),
-                       len(set(variants)))
-
-    start = blobs.find("fn measured_array_route(")
-    end = blobs.find("\n}\n", start)
-    if start < 0 or end < 0:
-        raise EntryParseError("measured_array_route: not found")
-    body = blobs[start:end]
-    group_pattern = r'(?:"((?:[^"\\]|\\.)*)"|_)'
-    arms = re.findall(
-        r"\(\s*" + group_pattern + r",\s*" + STR + r",\s*Some\(([\d_]+)\),?\s*\)\s*=>\s*\{?\s*"
-        r"MeasuredArrayRoute::(\w+)", body, re.S)
-    literal = body.count("MeasuredArrayRoute::")
-    mirror.check_count("measured_array_route", literal, literal, len(arms))
-    found = {v: Entry("route", unescape(g) if g else "*", unescape(n),
-                      int(c.replace("_", "")))
-             for g, n, c, v in arms}
-
-    consts = {
-        cm.group(1): unescape(cm.group(2))
-        for cm in re.finditer(r"const\s+(\w+)\s*:\s*&str\s*=\s*" + STR + r"\s*;", rpc, re.S)
-    }
-
-    def extract_rpc_gate(text: str) -> tuple[list[str], list[str], list[str]]:
-        groups = [unescape(g) for g in re.findall(
-            r"param_group_path(?:_ref)?\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
-        for const_name in re.findall(
-                r"param_group_path(?:_ref)?\s*==\s*Some\(\s*([A-Z][A-Z0-9_]*)\s*\)", text):
-            if const_name not in consts:
-                raise EntryParseError(f"rpc.rs gate references unknown const {const_name}")
-            groups.append(consts[const_name])
-        names = [unescape(n) for n in re.findall(
-            r"param_name\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
-        checksums = re.findall(r"param_checksum\s*==\s*Some\(([\d_]+)\)", text)
-        return groups, names, checksums
-
-    for gate in re.finditer(r"self\.admits\(MeasuredArrayRoute::(\w+)\)", rpc):
-        stmt_start = rpc.rfind(";", 0, gate.start()) + 1
-        stmt_end = rpc.find(";", gate.start())
-        statement = rpc[stmt_start:stmt_end if stmt_end >= 0 else len(rpc)]
-        group, name, checksum = extract_rpc_gate(statement)
-        if not (group or name or checksum):
-            # Follow a ParamRoute.<field> flag back to ParamRoute::classify.
-            route_fields = re.findall(r"\broute\.(\w+)\b", statement)
-            c_start = rpc.find("fn classify(")
-            c_end = rpc.find("\n    }\n", c_start) if c_start >= 0 else -1
-            if len(route_fields) == 1 and c_start >= 0 and c_end >= 0:
-                classify_body = rpc[c_start:c_end]
-                fm = re.search(
-                    r"\b" + re.escape(route_fields[0]) + r"\s*:\s*([^,]+),", classify_body, re.S)
-                if fm is not None:
-                    group, name, checksum = extract_rpc_gate(fm.group(1))
-        if not (len(group) == len(name) == len(checksum) == 1):
-            raise EntryParseError(
-                f"rpc.rs gate for {gate.group(1)}: expected one group, name and checksum")
-        if gate.group(1) in found:
-            raise EntryParseError(f"route {gate.group(1)} is gated twice")
-        found[gate.group(1)] = Entry("route", group[0], name[0],
-                                     int(checksum[0].replace("_", "")))
-    # A nested route inside a flattened array has no arm of its own: its
-    # identity is the triple blobs.rs declares for it.
-    nested = re.search(
-        r"const\s+ABILITY_EFFECT_LOCATIONS_ROUTE\s*:\s*\(&str,\s*&str,\s*u32\)\s*=\s*\(\s*"
-        + STR + r",\s*" + STR + r",\s*([\d_]+),?\s*\)\s*;", blobs, re.S)
-    if nested is not None:
-        found["AbilityEffectLocations"] = Entry(
-            "route", unescape(nested.group(1)), unescape(nested.group(2)),
-            int(nested.group(3).replace("_", "")))
-    if sorted(found) != sorted(variants):
-        raise EntryParseError(
-            f"routes parsed {sorted(found)} but MeasuredArrayRoute::ALL lists "
-            f"{sorted(variants)}")
-    return [found[v] for v in variants]
+def parse_routes(routes: str) -> list[Entry]:
+    """Read the same property, RPC and nested identities as the decoder."""
+    blocks = re.findall(r"^measured_routes!\s*\{\s*(\d+);(.*?)^[ \t]*\}", routes, re.S | re.M)
+    if len(blocks) != 1:
+        raise EntryParseError("expected one measured_routes! declaration")
+    declared, body = blocks[0]
+    row = re.compile(
+        r'\s*(\w+)\s*=>\s*(route_children_\w+),\s*"([^"]+)",\s*'
+        r'(?:Property|Rpc|Nested)\(\s*' + STR + r',\s*' + STR + r',\s*([\d_]+)\s*\);',
+        re.S)
+    entries = []
+    seen = set()
+    cursor = 0
+    while body[cursor:].strip():
+        match = row.match(body, cursor)
+        if match is None:
+            raise EntryParseError(f"unreadable measured route at entry {len(entries) + 1}")
+        variant, counter, label, group, name, checksum = match.groups()
+        crc = int(checksum.replace("_", ""))
+        for field, value in (("route", variant), ("counter", counter), ("label", label),
+                             ("checksum", crc)):
+            if (field, value) in seen:
+                raise EntryParseError(f"duplicate measured {field}: {value!r}")
+            seen.add((field, value))
+        entries.append(Entry("route", unescape(group), unescape(name), crc))
+        cursor = match.end()
+    mirror.check_count("measured_routes!", int(declared), body.count("=>"), len(entries))
+    return entries
 
 
 def parse_remap_targets(src: str) -> list[Entry]:
@@ -286,8 +231,6 @@ class Sources:
     scoped: str
     checksum: str
     overlay: str
-    blobs: str
-    rpc: str
     routes: str
     paths: str
 
@@ -295,7 +238,7 @@ class Sources:
     def from_repo(cls) -> "Sources":
         read = lambda p: p.read_text(encoding="utf-8")  # noqa: E731
         return cls(read(TABLE_RS), read(SCOPED_RS), read(CHECKSUM_RS), read(OVERLAY_RS),
-                   read(BLOBS_RS), read(RPC_RS), read(ROUTES_RS), table_source())
+                   read(ROUTES_RS), table_source())
 
 
 @dataclass
@@ -323,7 +266,7 @@ def load_catalog(sources: Sources) -> Catalog:
                   for n, g, c, t in mirror.scoped_entries(sources.scoped)]
                + [Entry("checksum", checksum=c, ftype=normalize_type(t))
                   for c, t in mirror.checksum_entries(sources.checksum)]
-               + parse_routes(sources.blobs, sources.rpc, sources.routes)
+               + parse_routes(sources.routes)
                + parse_remap_targets(sources.paths)
                + [Entry("alias", src) for src, _ in aliases])
     seen = collections.Counter(e.key for e in entries)
@@ -413,6 +356,7 @@ class LoadStats:
     path_index_mismatches: int = 0
     repeated_checkpoint_groups: int = 0
     skipped: list = field(default_factory=list)
+    unfinished: list = field(default_factory=list)
     region: str = "global"
     #: build -> exports left out because they belong to another region
     other_region: collections.Counter = field(default_factory=collections.Counter)
@@ -426,6 +370,13 @@ class Replay:
     fields: frozenset   # (group, name, checksum, handle)
 
 
+def unfinished_exports(root: Path) -> list[Path]:
+    """Child directories holding tables but no `manifest.json` (written last):
+    an interrupted export or a partial copy."""
+    return sorted(c for c in root.iterdir() if is_dir(c) and not is_generated_sibling(c.name)
+                  and not is_file(c / "manifest.json") and any(c.glob("*.parquet")))
+
+
 def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[Path]:
     """Children of each root holding `manifest.json`, then the named exports.
     Staging and backup siblings are skipped and listed (export_scan.py); a
@@ -437,6 +388,7 @@ def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[P
         children, skipped = child_exports(root, "manifest.json")
         found += children
         stats.skipped += skipped
+        stats.unfinished += unfinished_exports(root)
     for export in exports:
         if not is_file(export / "manifest.json"):
             raise InputError(f"--export {export} holds no manifest.json")
@@ -603,6 +555,65 @@ class Tally:
         return {(n, c) for b in builds for (n, c, _) in self.by_group(b).get(group, ())}
 
 
+def _declared_entries(r: Replay, overlay: Overlay) -> tuple[set, set, list]:
+    """One replay's `(declared entries, conflicted handle entries,
+    [(entry, wire name, checksum), ...])`."""
+    conflicted: set = set()
+    notes: list = []
+    for group, name, checksum, handle in r.fields:
+        resolved = overlay.resolve(group, name, checksum, handle)
+        if resolved is not None and resolved.step in ("table", "alias"):
+            notes.append((resolved.entry, name, checksum))
+        if handle is not None:
+            via, state = overlay.handle_state(group, name, handle)
+            if state == "hit":
+                notes.append((via, name, checksum))
+            elif state == "conflict":
+                conflicted.add(via)
+        if checksum is not None:
+            for entry in (overlay.scoped.get((name, group, checksum)), overlay.checksums.get(checksum),
+                          overlay.routes.get((group, name, checksum))
+                          or overlay.routes.get(("*", name, checksum))):
+                if entry is not None:
+                    notes.append((entry, name, checksum))
+    hit = {entry for entry, _, _ in notes}
+    for group in r.groups:
+        for table in (overlay.remaps, overlay.alias_entries):
+            if group in table:
+                hit.add(table[group])
+    return hit, conflicted, notes
+
+
+def _group_contexts(r: Replay, overlay: Overlay, group_keyed: list, literal_keyed: list):
+    """The entries whose group this replay declares."""
+    effective = set(r.groups)
+    effective.update(overlay.aliases[g] for g in r.groups if g in overlay.aliases)
+    yield from (entry for entry in group_keyed if entry.group in effective)
+    yield from (entry for entry in literal_keyed if entry.group in r.groups)
+
+
+def _carrier_contexts(entries: list, declarations: dict, groups_by_build: dict, builds: list,
+                      contexts: dict) -> None:
+    """The context of an entry that names no group (a checksum, or a `*` route's
+    name and checksum): replays declaring any group that ever carried it."""
+    def key(entry):
+        return entry.checksum if entry.kind == "checksum" else (entry.name, entry.checksum)
+
+    carriers = {key(entry): set() for entry in entries}
+    for fields in declarations.values():
+        for group, name, checksum, _ in fields:
+            for carried in (checksum, (name, checksum)):
+                if carried in carriers:
+                    carriers[carried].add(group)
+    for entry in entries:
+        paths = carriers[key(entry)]
+        if paths:
+            for build in builds:
+                count = sum(not paths.isdisjoint(groups) for groups in groups_by_build[build])
+                if count:
+                    contexts[entry][build] = count
+
+
 def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tally:
     kinds = catalog.by_kind()
     # A checksum's carriers can first appear in a later export. Keep only
@@ -615,62 +626,23 @@ def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tall
     group_replays = collections.defaultdict(collections.Counter)
     declarations = collections.defaultdict(collections.Counter)
     group_keyed = kinds["table"] + kinds["handle"]
-    literal_keyed = kinds["scoped"] + kinds["route"]
+    literal_keyed = kinds["scoped"] + [e for e in kinds["route"] if e.group != "*"]
+    carried = kinds["checksum"] + [e for e in kinds["route"] if e.group == "*"]
 
     for r in replays:
         build = r.build
         groups_by_build[build].append(r.groups)
         group_replays[build].update(r.groups)
         declarations[build].update(r.fields)
-        effective = set(r.groups)
-        effective.update(overlay.aliases[g] for g in r.groups if g in overlay.aliases)
-        hit: set = set()
-        conflicted: set = set()
-
-        def note(entry, name, checksum):
-            hit.add(entry)
+        hit, conflicted, notes = _declared_entries(r, overlay)
+        for entry, name, checksum in notes:
             identities[entry][build].add((name, checksum))
-
-        for group, name, checksum, handle in r.fields:
-            resolved = overlay.resolve(group, name, checksum, handle)
-            if resolved is not None and resolved.step in ("table", "alias"):
-                note(resolved.entry, name, checksum)
-            if handle is not None:
-                via, state = overlay.handle_state(group, name, handle)
-                if state == "hit":
-                    note(via, name, checksum)
-                elif state == "conflict":
-                    conflicted.add(via)
-            if checksum is not None:
-                scoped = overlay.scoped.get((name, group, checksum))
-                if scoped is not None:
-                    note(scoped, name, checksum)
-                learned = overlay.checksums.get(checksum)
-                if learned is not None:
-                    note(learned, name, checksum)
-                route = (overlay.routes.get((group, name, checksum))
-                         or overlay.routes.get(("*", name, checksum)))
-                if route is not None:
-                    note(route, name, checksum)
-        for group in r.groups:
-            for table in (overlay.remaps, overlay.alias_entries):
-                if group in table:
-                    hit.add(table[group])
-
         for entry in hit:
             hits[entry][build] += 1
         for entry in conflicted:
             conflicts[entry][build] += 1
-        for entry in group_keyed:
-            if entry.group in effective:
-                contexts[entry][build] += 1
-        for entry in literal_keyed:
-            if entry.group == "*":
-                if any(n == entry.name and c == entry.checksum
-                       for _, n, c, _ in r.fields):
-                    contexts[entry][build] += 1
-            elif entry.group in r.groups:
-                contexts[entry][build] += 1
+        for entry in _group_contexts(r, overlay, group_keyed, literal_keyed):
+            contexts[entry][build] += 1
     versions = {b: build_version(b) for b in groups_by_build}
     if len(set(versions.values())) != len(versions):
         raise InputError("two build strings carry the same version; cannot order them")
@@ -678,18 +650,7 @@ def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tall
     replay_count = {b: len(groups_by_build[b]) for b in builds}
     for entry in kinds["remap"] + kinds["alias"]:
         contexts[entry].update(replay_count)
-    carriers = collections.defaultdict(set)
-    for fields in declarations.values():
-        for group, _, checksum, _ in fields:
-            if checksum in overlay.checksums:
-                carriers[checksum].add(group)
-    for entry in kinds["checksum"]:
-        paths = carriers.get(entry.checksum)
-        if paths:
-            for build in builds:
-                count = sum(not paths.isdisjoint(groups) for groups in groups_by_build[build])
-                if count:
-                    contexts[entry][build] = count
+    _carrier_contexts(carried, declarations, groups_by_build, builds, contexts)
     return Tally(builds, replay_count, hits, contexts, identities, conflicts,
                  {b: group_replays[b] for b in builds}, {b: declarations[b] for b in builds})
 
@@ -900,83 +861,103 @@ class Judgement:
     windows: dict             # build -> reference builds
 
 
+def _state_counts(tally_: Tally, catalog: Catalog, build: str) -> collections.Counter:
+    counts = collections.Counter()
+    for entry in catalog.entries:
+        k = tally_.hits[entry][build]
+        c = tally_.contexts[entry][build] if entry.kind not in GROUP_ONLY else 0
+        counts[f"{entry.kind}:" + ("declared" if k else "missing" if c else "unobserved")] += 1
+        if entry.kind == "handle":
+            counts["conflicts"] += tally_.conflicts[entry][build]
+    return counts
+
+
+def _checksum_drift(tally_: Tally, overlay: Overlay, entry: Entry, build: str, window: list) -> list:
+    """The `(name, checksum)` pairs a surviving table or handle entry is newly declared under."""
+    if entry.kind not in ("table", "handle"):
+        return []
+    # One reference checksum only: flattened struct members (`G`, `R` on
+    # BombPlayerState, `CurrentValue` on AresAttributeSet) carry several by
+    # design and would list every build. A new checksum `checksum_table.rs`
+    # types the same way is a second property of that name.
+    seen = set().union(*(tally_.identities[entry].get(b, set()) for b in window))
+    old = {cs for _, cs in seen}
+    if len(old) != 1:
+        return []
+    new = {(n, cs) for n, cs in tally_.identities[entry].get(build, set())
+           if cs not in old and not (cs in overlay.checksums and
+                                     overlay.checksums[cs].ftype == entry.ftype)}
+    return sorted(new, key=str)
+
+
+def _successor_finder(tally_: Tally, build: str, window: list):
+    """`find_successors` for one build, cached per group."""
+    cache: dict = {}
+    index = None
+
+    def find(group: str) -> list:
+        nonlocal index
+        if group not in cache:
+            if index is None:
+                index = _successor_index(tally_, build, window)
+            cache[group] = find_successors(tally_, group, build, window, index=index)
+        return cache[group]
+    return find
+
+
+def _judge_absence(tally_: Tally, overlay: Overlay, entry: Entry, build: str, window: list,
+                   k_ref: int, successors_of) -> Finding:
+    """The finding for an entry the window declares and `build` does not."""
+    n_ref = sum(tally_.replays[b] for b in window)
+    n_cur = tally_.replays[build]
+    contexts = tally_.contexts[entry]
+    c_ref = sum(contexts[b] for b in window)
+    c = contexts[build]
+    if entry.kind in GROUP_ONLY:
+        # Keyed on the group alone: its presence IS the entry, so the group's
+        # reference count is `k_ref` and it is absent now.
+        c_ref, c = k_ref, 0
+    if c:
+        p = p_absent(c_ref + c, k_ref, c)
+        f = Finding(build, window, entry, "field-missing", k_ref, c_ref, n_ref, c,
+                    n_cur, p, c >= MIN_CONTEXT and p <= ALPHA)
+        if entry.group is not None:
+            before = {n for b in window for (n, _, _) in tally_.by_group(b).get(entry.group, ())}
+            f.new_fields = sorted({str(n) for (n, _, _) in tally_.by_group(build).get(entry.group, ())
+                                   if n not in before})
+        return f
+    p = p_absent(n_ref + n_cur, c_ref, n_cur)
+    evidenced = n_cur >= MIN_CONTEXT and p <= ALPHA
+    successors = [] if entry.group is None else successors_of(entry.group)
+    f = Finding(build, window, entry, "moved" if successors else "vanished", k_ref,
+                c_ref, n_ref, c, n_cur, p, evidenced, successors)
+    if successors:
+        f.coverage, f.coverage_detail = coverage(overlay, tally_, f)
+    return f
+
+
 def judge(tally_: Tally, catalog: Catalog, overlay: Overlay) -> Judgement:
     findings, drift, windows, per_build = [], [], {}, {}
     builds = tally_.builds
     for i, build in enumerate(builds):
-        counts = collections.Counter()
-        per_build[build] = counts
-        for entry in catalog.entries:
-            k = tally_.hits[entry][build]
-            c = tally_.contexts[entry][build] if entry.kind not in GROUP_ONLY else 0
-            counts[f"{entry.kind}:" + ("declared" if k else "missing" if c else "unobserved")] += 1
-            if entry.kind == "handle":
-                counts["conflicts"] += tally_.conflicts[entry][build]
+        counts = per_build[build] = _state_counts(tally_, catalog, build)
         if i == 0:
             continue
-        window = reference_window(builds, tally_.replays, i)
-        windows[build] = window
-        n_ref = sum(tally_.replays[b] for b in window)
-        n_cur = tally_.replays[build]
-        successor_cache: dict = {}
-        index = None
+        window = windows[build] = reference_window(builds, tally_.replays, i)
+        successors_of = _successor_finder(tally_, build, window)
         for entry in catalog.entries:
             hits = tally_.hits[entry]
             k_ref = sum(hits[b] for b in window)
             if k_ref == 0:
                 continue
             counts["judged"] += 1
-            contexts = tally_.contexts[entry]
-            c_ref = sum(contexts[b] for b in window)
-            k = hits[build]
-            c = contexts[build]
-            if k:
+            if hits[build]:
                 counts["survived"] += 1
-                if entry.kind in ("table", "handle"):
-                    # One reference checksum only: flattened struct members
-                    # (`G`, `R` on BombPlayerState, `CurrentValue` on
-                    # AresAttributeSet) carry several by design and would list
-                    # every build. A new checksum `checksum_table.rs` types the
-                    # same way is a second property of that name.
-                    seen = set().union(*(tally_.identities[entry].get(b, set()) for b in window))
-                    old = {cs for _, cs in seen}
-                    new = {(n, cs) for n, cs in tally_.identities[entry].get(build, set())
-                           if cs not in old and not (cs in overlay.checksums and
-                                                     overlay.checksums[cs].ftype == entry.ftype)}
-                    if new and len(old) == 1:
-                        drift.append((build, entry, sorted(new, key=str)))
+                new = _checksum_drift(tally_, overlay, entry, build, window)
+                if new:
+                    drift.append((build, entry, new))
                 continue
-            if entry.kind in GROUP_ONLY:
-                # Keyed on the group alone: its presence IS the entry, so the
-                # group's reference count is `k_ref` and it is absent now.
-                c_ref, c = k_ref, 0
-            if c:
-                p = p_absent(c_ref + c, k_ref, c)
-                f = Finding(build, window, entry, "field-missing", k_ref, c_ref, n_ref, c,
-                            n_cur, p, c >= MIN_CONTEXT and p <= ALPHA)
-                if entry.group is not None:
-                    before = {n for b in window
-                              for (n, _, _) in tally_.by_group(b).get(entry.group, ())}
-                    f.new_fields = sorted({str(n) for (n, _, _)
-                                           in tally_.by_group(build).get(entry.group, ())
-                                           if n not in before})
-                findings.append(f)
-                continue
-            p = p_absent(n_ref + n_cur, c_ref, n_cur)
-            evidenced = n_cur >= MIN_CONTEXT and p <= ALPHA
-            successors = []
-            if entry.group is not None:
-                if entry.group not in successor_cache:
-                    if index is None:
-                        index = _successor_index(tally_, build, window)
-                    successor_cache[entry.group] = find_successors(
-                        tally_, entry.group, build, window, index=index)
-                successors = successor_cache[entry.group]
-            f = Finding(build, window, entry, "moved" if successors else "vanished", k_ref,
-                        c_ref, n_ref, c, n_cur, p, evidenced, successors)
-            if successors:
-                f.coverage, f.coverage_detail = coverage(overlay, tally_, f)
-            findings.append(f)
+            findings.append(_judge_absence(tally_, overlay, entry, build, window, k_ref, successors_of))
     return Judgement(findings, per_build, drift, windows)
 
 
@@ -985,7 +966,7 @@ EXPECTED_KEYS = {"entry", "build", "finding", "reason", "evidence"}
 
 def load_expected(path: Path) -> list[dict]:
     """The reasoned exceptions. Malformed items are a failure, not a skip."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = strict_json_loads(path.read_text(encoding="utf-8"))
     items = data.get("expected") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"{path}: no `expected` list")
@@ -1005,14 +986,16 @@ def load_expected(path: Path) -> list[dict]:
     return items
 
 
-def apply_expected(findings: list, items: list[dict]) -> list[dict]:
-    """Attach each item to the failing finding it names; return the stale ones."""
+def apply_expected(findings: list, items: list[dict], judgeable: set | None = None) -> list[dict]:
+    """Attach each item to the failing finding it names; return the stale ones.
+    Given `judgeable` releases, an item naming any other is not applicable, not stale."""
     index = {(f.entry.key, short(f.build), f.category): f for f in findings if f.failing}
     stale = []
     for item in items:
         f = index.get((item["entry"], item["build"], item["finding"]))
         if f is None:
-            stale.append(item)
+            if judgeable is None or item["build"] in judgeable:
+                stale.append(item)
         else:
             f.expected = item
     return stale
@@ -1204,12 +1187,18 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
               f"between builds, so nothing was judged", file=sys.stderr)
         return 2
     judgement = judge(t, catalog, overlay)
-    stale = apply_expected(judgement.findings, expected)
+    judgeable = {short(b) for b in t.builds[1:] if t.replays[b] >= MIN_CONTEXT}
+    listed = len(expected)
+    expected = [item for item in expected
+                if ("china" if item["build"].startswith("china-") else "global") == stats.region]
+    stale = apply_expected(judgement.findings, expected, judgeable)
+    matched = sum(f.expected is not None for f in judgement.findings)
 
     kinds = catalog.by_kind()
     print(f"entry survival: {stats.exports} export(s), {len(t.builds)} builds; "
           f"reference window >= {REFERENCE_REPLAYS} replays, alpha {ALPHA:g}, "
           f"at least {MIN_CONTEXT} replays to judge an absence")
+    print(f"judgeable builds (>= {MIN_CONTEXT} replays, after the first): {len(judgeable)}")
     print("entries: " + ", ".join(f"{len(kinds[k])} {k}" for k in KINDS)
           + f" = {len(catalog.entries)}")
     print(f"declarations: {stats.main_groups} main-stream group(s) with {stats.main_fields} "
@@ -1221,7 +1210,10 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
           f"{stats.repeated_checkpoint_groups} repeated group key(s)")
     print(f"skipped generated directories: {len(stats.skipped)}")
     for s in stats.skipped:
-        print(f"  {s}")
+        console(f"  {s}")
+    print(f"unfinished (tables without manifest.json): {len(stats.unfinished)}")
+    for s in stats.unfinished:
+        console(f"  {s}")
     print(f"region: {stats.region}; exports skipped as another region: "
           f"{sum(stats.other_region.values())}")
     for build, count in sorted(stats.other_region.items()):
@@ -1247,6 +1239,10 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
     if json_path is not None:
         atomic_write_text(json_path, json.dumps(to_json(t, catalog, judgement, stale), indent=1))
 
+    print()
+    print(f"expected list: {len(expected)} item(s): matched {matched}, stale {len(stale)}, "
+          f"not applicable {len(expected) - matched - len(stale)}; "
+          f"{listed - len(expected)} of another region filtered")
     failing = [f for f in judgement.findings if f.fails]
     problems = []
     if failing:
@@ -1269,7 +1265,14 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
         for p in problems:
             print(f"FAILED: {p}", file=sys.stderr)
         return 1
+    if not judgeable:
+        print(f"\nFAILED: nothing to judge: no build after the first has {MIN_CONTEXT} replays",
+              file=sys.stderr)
+        return 2
     judged = sum(judgement.per_build[b]["judged"] for b in t.builds[1:])
+    if not judged:
+        print("\nFAILED: nothing to judge: no (entry, build) pair was judged", file=sys.stderr)
+        return 2
     print()
     print(f"OK: {judged} (entry, build) pair(s) judged against their reference windows; "
           f"every evidenced loss is covered or listed with its reason")

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import runpy
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -199,6 +200,47 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual((backup.read_bytes(), second.read_bytes()), (b"old", b"other"))
         self.assertIn(str(backup), errors.getvalue())
 
+    def test_pair_interrupted_while_rolling_back_keeps_the_backup(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if Path(dst) == second:
+                raise OSError("busy")
+            replace(src, dst)
+
+        with (mock.patch.object(os, "replace", side_effect=fail_second),
+              mock.patch.object(atomic_io, "_roll_back", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        backup, = root.glob("*.previous")
+        self.assertEqual((first.read_bytes(), backup.read_bytes()), (b"new", b"old"))
+
+    def test_a_pair_rewrite_keeps_each_targets_permissions(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        for modes in ((0o600, 0o600), (0o600, None), (0o664, 0o640)):
+            expected = []
+            for path, mode in zip((first, second), modes):
+                path.unlink(missing_ok=True)
+                path.write_bytes(b"old")
+                if mode is not None:
+                    path.chmod(mode)
+                expected.append(permissions(path))
+                if mode is None:
+                    path.unlink()  # A new file gets the umask's bits.
+            with self.subTest(modes=modes):
+                with atomic_io.staged_pair(first, second) as (left, right):
+                    left.write_bytes(b"new")
+                    atomic_io.atomic_write_text(right, "new")
+                self.assertEqual([permissions(first), permissions(second)], expected)
+
     def test_remove_tree_denied_stat_keeps_the_tree(self):
         root = self.tmp()
         victim = root / "victim"
@@ -334,6 +376,81 @@ class AtomicOutputTests(TempDirTestCase):
                 self.assertEqual(saved.read_bytes(), b"previous")
                 self.assertFalse((root / "missing").exists())
 
+    def test_an_atomic_file_never_replaces_a_special_entry(self):
+        root = self.tmp()
+        target = root / "special"
+        target.write_bytes(b"previous")
+        real_stat = Path.lstat
+        for kind in (stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK):
+            def special(path, *args, **kwargs):
+                if path == target:
+                    return mock.Mock(st_mode=kind | 0o600, st_reparse_tag=0)
+                return real_stat(path, *args, **kwargs)
+
+            writer = mock.Mock()
+            with (self.subTest(kind=kind), mock.patch.object(Path, "lstat", special),
+                  self.assertRaisesRegex(ValueError, "regular file")):
+                atomic_io.atomic_write_file(target, writer)
+            writer.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"previous")
+
+    def test_permission_lookup_must_still_identify_the_checked_output(self):
+        root = self.tmp()
+        target, other = root / "out", root / "other"
+        target.write_bytes(b"previous")
+        other.write_bytes(b"different")
+        original = Path.stat
+        writer = mock.Mock()
+
+        def changed(path, *args, **kwargs):
+            if path == target:
+                self.assertFalse(kwargs.get("follow_symlinks", True))
+                return original(other)
+            return original(path, *args, **kwargs)
+
+        # Keep lstat independent of Path.stat, as it is on Python 3.14.
+        with (mock.patch.object(Path, "lstat", lambda path: os.lstat(path)),
+              mock.patch.object(Path, "stat", changed),
+              self.assertRaisesRegex(atomic_io.InvalidOutputError, "output changed")):
+            atomic_io.atomic_write_file(target, writer)
+        writer.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"previous")
+        self.assertEqual(other.read_bytes(), b"different")
+        self.assertEqual(set(root.iterdir()), {target, other})
+
+    def test_windows_device_aliases_are_refused_before_any_lookup(self):
+        with (mock.patch.object(atomic_io, "os", wraps=os) as windows,
+              mock.patch.object(atomic_io, "output_entry") as lookup):
+            windows.name = "nt"
+            windows.path = mock.Mock()
+            windows.path.isreserved.return_value = True
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                atomic_io.require_regular_output(Path("NUL"))
+            lookup.assert_not_called()
+
+    def test_an_atomic_file_refuses_same_directory_links_including_dangling_links(self):
+        root = self.tmp()
+        target = root / "ordinary"
+        target.write_bytes(b"private")
+        for destination in (target, root / "absent"):
+            with (self.subTest(destination=destination.name),
+                  refused_symlink(root / "output", destination, "lstat"),
+                  self.assertRaisesRegex(ValueError, "regular file")):
+                atomic_io.atomic_write_text(root / "output", "unexpected")
+        self.assertEqual(target.read_bytes(), b"private")
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_a_pair_cannot_publish_twice_to_one_case_insensitive_entry(self):
+        root = self.tmp()
+        source, other = root / "a.json", root / "A.JSON"
+        source.write_bytes(b"one")
+        if not other.exists():
+            other.touch()
+        with (mock.patch.object(os.path, "samefile", return_value=True),
+              self.assertRaisesRegex(ValueError, "separate files")):
+            with atomic_io.staged_pair(source, other):
+                self.fail("paired aliases must be refused before staging")
+
     def test_a_valid_long_filename_leaves_room_for_the_temporary_file(self):
         # 252 UTF-8 bytes, but only 84 characters on Windows.
         root = self.tmp()
@@ -341,6 +458,36 @@ class AtomicOutputTests(TempDirTestCase):
         atomic_io.atomic_write_text(output, "new")
         self.assertEqual(output.read_bytes(), b"new")
         self.assertEqual(list(root.iterdir()), [output])
+
+    def test_new_outputs_get_the_umask_permissions_of_an_ordinary_file_or_directory(self):
+        self.addCleanup(os.umask, os.umask(0o027))
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        (root / "file").write_bytes(b"")
+        (root / "directory").mkdir()
+        atomic_io.atomic_write_text(root / "new", "x")
+        atomic_io.staged_output(source, root / "report", (), lambda _: {}, prefix=".test-")
+        self.assertEqual(
+            [permissions(root / name) for name in ("new", "report/receipt.json", "report")],
+            [permissions(root / name) for name in ("file", "file", "directory")])
+
+    def test_a_rewrite_keeps_the_targets_permissions_from_the_first_byte(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        out = self.tmp() / "out"
+        for mode in (0o600, 0o664):
+            out.write_bytes(b"old")
+            out.chmod(mode)
+            expected, staged = permissions(out), []
+
+            def write(handle):
+                staged.append(stat.S_IMODE(os.fstat(handle.fileno()).st_mode))
+                handle.write(b"new")
+
+            with self.subTest(mode=oct(mode)):
+                atomic_io.atomic_write_file(out, write)
+                self.assertEqual((permissions(out), staged, out.read_bytes()),
+                                 (expected, [expected], b"new"))
 
     def test_a_failed_unlink_does_not_hide_a_write_or_replace_error(self):
         for step in ("write", "replace"):
@@ -409,6 +556,59 @@ class AtomicOutputTests(TempDirTestCase):
         with mock.patch.object(atomic_io.os, "replace", side_effect=OSError("simulated")):
             self.assertEqual(run(out), 1)
         self.assertEqual(out.read_text(encoding="utf-8"), self.OLD)
+
+    def test_a_case_only_alias_of_an_input_is_refused(self):
+        """A case-insensitive file system gives one file both spellings."""
+        root = self.tmp()
+        source, alias = root / "fields.parquet", root / "Fields.PARQUET"
+        source.write_bytes(b"input")
+        try:
+            os.link(source, alias)
+        except FileExistsError:
+            pass  # already case-insensitive
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+            alias.write_bytes(b"input")
+            self.enterContext(mock.patch.object(os.path, "samefile", return_value=True))
+        with self.assertRaisesRegex(ValueError, "aliases an input"):
+            atomic_io.refuse_input_path(alias, [source])
+        # The same name elsewhere is not an alias, hard link or not.
+        (root / "copy").mkdir()
+        with linked_output(source, root / "copy" / "fields.parquet"):
+            atomic_io.refuse_input_path(root / "copy" / "fields.parquet", [source])
+            atomic_io.atomic_write_text(root / "copy" / "fields.parquet", "new")
+        self.assertEqual(source.read_bytes(), b"input")
+
+    def test_case_and_normalization_aliases_also_protect_implementation_files(self):
+        root = self.tmp()
+        source = root / "Caf\u00e9" / "tool.py"
+        alias = root / "CAFE\u0301" / "TOOL.PY"
+        source.parent.mkdir()
+        source.write_bytes(b"source")
+        alias.parent.mkdir(exist_ok=True)
+        alias.touch(exist_ok=True)
+        # Simulate the volume reporting both spellings as the same entry.
+        with mock.patch.object(os.path, "samefile", return_value=True):
+            with self.assertRaisesRegex(ValueError, "aliases an input"):
+                atomic_io.refuse_input_path(alias, [source])
+            with (mock.patch.object(atomic_io, "__file__", str(source)),
+                  self.assertRaisesRegex(ValueError, "aliases an input")):
+                atomic_io.refuse_input_path(alias, ())
+        self.assertEqual(source.read_bytes(), b"source")
+
+    def test_special_entry_created_while_writing_is_preserved(self):
+        root = self.tmp()
+        destination = root / "output"
+
+        def write(handle):
+            handle.write(b"new")
+            destination.mkdir()
+
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            atomic_io.atomic_write_file(destination, write)
+        self.assertEqual(list(root.iterdir()), [destination])
+        self.assertTrue(destination.is_dir())
 
     def test_benchmark_baseline_update_preserves_previous_file(self):
         root = self.tmp()
@@ -596,6 +796,16 @@ class SharedCliGuardTests(TempDirTestCase):
     """The shared CLIs refuse to write over the helper that implements them,
     and every Parquet view takes `parquet_cli` from one place."""
 
+    def test_file_cli_reports_a_refused_output_without_masking_other_value_errors(self):
+        directory = self.tmp()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = atomic_io.run_file_cli(lambda: atomic_io.atomic_write_text(directory, "x"), error_code=2)
+        self.assertEqual(code, 2)
+        self.assertIn("regular file", err.getvalue())
+        self.assertEqual(list(directory.iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "other"):
+            atomic_io.run_file_cli(mock.Mock(side_effect=ValueError("other")))
+
     def test_the_parquet_cli_is_one_function_shared_by_every_view(self):
         import extract_damage_events
         import extract_round_rewards
@@ -694,6 +904,10 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("output aliases an input or implementation file", err)
         self.assertEqual(source.read_bytes(), before)
+
+
+def permissions(path):
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 def pa_schema():

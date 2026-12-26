@@ -17,6 +17,7 @@ from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from movement_evidence import Actors, checkpoint_registries
@@ -27,9 +28,7 @@ INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parque
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 OUTPUTS = ("registrations", "snapshots", "allocations", "ticks")
-SOURCES = ("extract_aim_targets.py", "aim_history.py", "aim_targets.py", "atomic_io.py", "effect_links.py",
-           "extract_section_observations.py", "inventory_slots.py", "movement_evidence.py",
-           "replication_schema.py", "wire_bits.py")
+SOURCES = source_files(__file__)
 COUNTS = (*OUTPUTS, "main_rows", "checkpoint_rows", "rejected", "missing", "skeletal", "points",
           "matches", "reordered", "reuses", "closed_before_reuse", "skipped", "without_skips_match",
           "arrival_mod_256_match", "linked_snapshots", "matching_snapshots", "multi_ticks",

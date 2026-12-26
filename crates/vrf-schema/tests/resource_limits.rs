@@ -8,6 +8,78 @@ use vrf_schema::{
 use vrf_testkit::{BitWrite, BitWriter, pack};
 
 #[test]
+fn string_budget_charges_paths_aliases_fields_and_guids_together() {
+    // "X.Y" charges the group (3), lookup key (3), and leaf (1).
+    let mut cache =
+        NetGuidCache::with_limits(SchemaLimits::default().with_max_retained_string_bytes(12));
+    cache.declare_export_group("X.Y".into(), 4, 2).unwrap();
+    assert_eq!(cache.retained_string_bytes(), 7);
+    let field = |name: &str| NetFieldExport {
+        handle: 1,
+        name: name.into(),
+        compatible_checksum: 0,
+    };
+    assert!(cache.set_field_on_group(4, field("Age")).unwrap());
+    cache.set_net_guid_path(9, "xy", None).unwrap();
+    assert_eq!(cache.retained_string_bytes(), 12);
+    assert_eq!(
+        cache.set_field_on_group(4, field("Paid")),
+        Err(SchemaError::ResourceLimit {
+            resource: "retained schema string bytes",
+            requested: 13,
+            limit: 12,
+        })
+    );
+    let mut group = NetFieldExportGroup::new("X.Y".into(), 4, 2);
+    assert!(group.set_field(field("Paid")));
+    assert!(cache.add_export_group(group).is_err());
+    assert_eq!(cache.renamed_field_exports(), 0);
+    assert_eq!(
+        cache.get_group_by_index(4).unwrap().get_field(1),
+        Some(&field("Age"))
+    );
+    let generation = cache.guid_generation();
+    assert!(cache.set_net_guid_path(9, "xyz", None).is_err());
+    assert_eq!(cache.guid_generation(), generation);
+    assert_eq!(cache.get_path_by_guid(9), Some("xy"));
+    cache.set_net_guid_path(9, "x", None).unwrap();
+    assert!(cache.set_field_on_group(4, field("Paid")).unwrap());
+    assert_eq!(cache.retained_string_bytes(), 12);
+    cache.release_lookup_tables();
+    assert_eq!(cache.retained_string_bytes(), 11);
+    assert!(
+        cache
+            .declare_export_group("X.LongName".into(), 4, 2)
+            .is_err()
+    );
+    assert!(cache.get_group_by_index(4).is_none());
+    cache.declare_export_group("X.Z".into(), 4, 2).unwrap();
+    assert_eq!(cache.retained_string_bytes(), 7);
+    cache.clear();
+    assert_eq!(cache.retained_string_bytes(), 0);
+    cache.declare_export_group("G".into(), 4, 1).unwrap();
+    assert_eq!(cache.retained_string_bytes(), 12); // Includes "Default__G".
+}
+
+#[test]
+fn even_empty_guid_paths_obey_the_entry_limit() {
+    let mut cache = NetGuidCache::with_limits(SchemaLimits::default().with_max_guids(1));
+    cache.set_net_guid_path(4, "", None).unwrap();
+    assert_eq!(
+        cache.set_net_guid_path(5, "", None),
+        Err(SchemaError::ResourceLimit {
+            resource: "NetGUID entries",
+            requested: 2,
+            limit: 1,
+        })
+    );
+    cache.set_net_guid_path(4, "new", None).unwrap();
+    cache.release_guid_lookup_tables();
+    cache.set_net_guid_path(5, "new", None).unwrap();
+    assert_eq!(cache.retained_string_bytes(), 3);
+}
+
+#[test]
 fn tiny_declarations_cannot_grow_default_cache_without_bound() {
     // Empty groups keep this regression's allocation small on the old parser.
     let mut wire = BitWriter::new();
@@ -118,7 +190,7 @@ fn redeclarations_charge_only_growth_and_cannot_shrink_existing_slots() {
         compatible_checksum: 42,
         name: "Preserved".into(),
     };
-    assert!(cache.set_field_on_group(1, descriptor.clone()));
+    assert!(cache.set_field_on_group(1, descriptor.clone()).unwrap());
     cache.declare_export_group("Same".into(), 1, 4).unwrap();
     cache.declare_export_group("Same".into(), 1, 2).unwrap();
     assert_eq!(cache.field_slot_count(), 4);
@@ -169,6 +241,38 @@ fn alias_and_index_changes_merge_without_double_charging_slots() {
     assert_eq!(cache.get_group_by_index(2).unwrap().len(), 4);
 }
 
+/// A new spelling and a replaced group rebuild every lookup, milliseconds of
+/// work for a command of a few bytes, so a stream gets only so many.
+#[test]
+fn declarations_that_rebuild_every_lookup_are_budgeted() {
+    for paths in [["A", "Default__A"], ["B", "C"]] {
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group(paths[1].into(), 1, 2).unwrap();
+        for step in 0..256 {
+            cache
+                .declare_export_group(paths[step % 2].into(), 1, 2)
+                .unwrap();
+        }
+        let generation = cache.schema_generation();
+        assert_eq!(
+            cache.declare_export_group(paths[0].into(), 1, 2),
+            Err(SchemaError::ResourceLimit {
+                resource: "group lookup rebuilds",
+                requested: 257,
+                limit: 256,
+            })
+        );
+        assert_eq!(cache.get_group_by_index(1).unwrap().path, paths[1]);
+        assert_eq!(cache.schema_generation(), generation);
+        // What rebuilds nothing is still accepted, and `clear` starts over.
+        cache.declare_export_group(paths[1].into(), 1, 3).unwrap();
+        cache.declare_export_group("New".into(), 2, 1).unwrap();
+        cache.clear();
+        cache.declare_export_group(paths[1].into(), 1, 2).unwrap();
+        cache.declare_export_group(paths[0].into(), 1, 2).unwrap();
+    }
+}
+
 #[test]
 fn crossed_identity_errors_still_precede_resource_refusals() {
     let mut cache = cache(2, 2);
@@ -198,6 +302,29 @@ fn preallocated_groups_use_the_same_budget() {
 }
 
 #[test]
+fn only_a_changed_declaration_invalidates_lookups() {
+    let mut cache = cache(1, 5);
+    let declare = |cache: &mut NetGuidCache, slots| {
+        cache.declare_export_group("One".into(), 7, slots).unwrap();
+    };
+    declare(&mut cache, 4);
+    let first = cache.schema_generation();
+    declare(&mut cache, 4);
+    declare(&mut cache, 2);
+    cache
+        .add_export_group(NetFieldExportGroup::new("One".into(), 7, 4))
+        .unwrap();
+    assert_eq!(cache.schema_generation(), first);
+    declare(&mut cache, 5);
+    assert_eq!(cache.schema_generation(), first + 1);
+    cache.release_group_lookup_tables();
+    let released = cache.schema_generation();
+    declare(&mut cache, 5);
+    assert_eq!(cache.schema_generation(), released + 1);
+    assert!(cache.get_group_by_index(7).is_some());
+}
+
+#[test]
 fn owned_group_merge_overwrites_only_populated_slots() {
     let field = |handle: u32, name: &str| NetFieldExport {
         handle,
@@ -206,43 +333,21 @@ fn owned_group_merge_overwrites_only_populated_slots() {
     };
     let mut cache = cache(1, 5);
     cache.declare_export_group("Same".into(), 1, 3).unwrap();
-    assert!(cache.set_field_on_group(1, field(0, "Old")));
-    assert!(cache.set_field_on_group(1, field(1, "Kept")));
+    assert!(cache.set_field_on_group(1, field(0, "Old")).unwrap());
+    assert!(cache.set_field_on_group(1, field(1, "Kept")).unwrap());
     let mut incoming = NetFieldExportGroup::new("Same".into(), 1, 5);
     assert!(incoming.set_field(field(0, "New")));
     assert!(incoming.set_field(field(4, "Grown")));
 
-    let mut expected = cache.groups()[0].clone();
-    expected.merge_from(&incoming);
-    assert_eq!(expected.get_field(0), Some(&field(0, "New")));
-    assert_eq!(expected.get_field(1), Some(&field(1, "Kept")));
-    assert_eq!(expected.get_field(4), Some(&field(4, "Grown")));
     let generation = cache.schema_generation();
     assert_eq!(cache.add_export_group(incoming), Ok(0));
     let actual = cache.get_group_by_index(1).unwrap();
-    assert_eq!(actual.fields, expected.fields);
+    assert_eq!(actual.get_field(0), Some(&field(0, "New")));
+    assert_eq!(actual.get_field(1), Some(&field(1, "Kept")));
+    assert_eq!(actual.get_field(4), Some(&field(4, "Grown")));
+    assert_eq!(actual.populated_fields().count(), 3);
     assert_eq!(cache.field_slot_count(), 5);
     assert_eq!(cache.schema_generation(), generation + 1);
-}
-
-#[test]
-fn public_mutable_fields_do_not_leave_stale_budget_accounting() {
-    let mut cache = cache(2, 7);
-    cache.declare_export_group("A".into(), 1, 2).unwrap();
-    cache
-        .get_group_by_index_mut(1)
-        .unwrap()
-        .fields
-        .resize(5, None);
-    assert_eq!(cache.field_slot_count(), 5);
-    assert_eq!(
-        cache.declare_export_group("B".into(), 2, 3),
-        Err(slot_limit(8, 7))
-    );
-    cache.get_group_by_index_mut(1).unwrap().fields.truncate(2);
-    assert_eq!(cache.field_slot_count(), 2);
-    cache.declare_export_group("B".into(), 2, 3).unwrap();
-    assert_eq!(cache.field_slot_count(), 5);
 }
 
 #[test]
@@ -250,7 +355,6 @@ fn clear_resets_usage_and_preserves_configured_limits() {
     let mut cache = cache(1, 4);
     let limits = cache.limits();
     cache.declare_export_group("A".into(), 1, 4).unwrap();
-    cache.get_group_by_index_mut(1).unwrap().fields.truncate(1);
     cache.clear();
     assert_eq!(cache.group_count(), 0);
     assert_eq!(cache.field_slot_count(), 0);
@@ -268,7 +372,7 @@ fn redeclaring_after_lookup_release_reuses_the_original_slots() {
         compatible_checksum: 17,
         name: "Kept".into(),
     };
-    assert!(cache.set_field_on_group(1, field.clone()));
+    assert!(cache.set_field_on_group(1, field.clone()).unwrap());
     cache.release_group_lookup_tables();
     let generation = cache.schema_generation();
     assert_eq!(cache.declare_export_group("Thing".into(), 1, 4), Ok(0));

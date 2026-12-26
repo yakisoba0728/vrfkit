@@ -19,6 +19,12 @@ def _ordinal(item, h):
     return item[h].ordinal if h in item else None
 
 
+def _identity(item, h):
+    """What tells items apart: a participant is its player state, not the row that last named it."""
+    value = _value(item, h)
+    return value["player_state_net_guid"] if h == 11 and value is not None else value
+
+
 @dataclass
 class Change:
     prior: dict
@@ -36,7 +42,7 @@ def _apply(earlier, array):
         old = saved.get(index, {})
         # Participant, damage type and region identify the corresponding
         # items. A previously missing identity cannot prove continuity.
-        if old and any(h in patch and (patch[h].value is None or _value(old, h) != patch[h].value)
+        if old and any(h in patch and (patch[h].value is None or _identity(old, h) != _identity(patch, h))
                        for h in (11, 35, 70, 45, 80)):
             old = {}
         current, children = old.copy(), {}

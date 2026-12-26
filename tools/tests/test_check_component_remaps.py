@@ -155,6 +155,19 @@ class ClassNetCachePairTests(TempDirTestCase):
         entries = self.ENTRY + ENTRIES + [("EffectManager", "/X", "ClassNetCache")]
         self.assertEqual(guard.class_net_cache_leaf_rep_layout_rows(rows, entries), 5)
 
+    def test_dual_mapping_checks_each_stream_independently(self):
+        leaf = "AttachedDamageSection"
+        entries = [e for e in guard.remap_entries() if e[0] == leaf]
+        self.assertEqual(sorted(e[2] for e in entries), ["ClassNetCache", "RepLayout"])
+        self.assertEqual(len({e[1] for e in entries}), 1)
+        target = entries[0][1]
+        counts = {leaf: 1, target: 2, target + "_ClassNetCache": 3}
+        self.assertEqual(guard.class_net_cache_leaf_rep_layout_rows(counts, entries), 0)
+        self.assertEqual(sorted(v.state for v in guard.verdicts(entries, counts)), ["broken", "ok"])
+        counts[leaf] = 0
+        self.assertEqual(sorted(v.state for v in guard.verdicts(entries, counts, {leaf: 1})),
+                         ["broken", "ok"])
+
 
 class RenameSignalTests(unittest.TestCase):
     """A rename never reads `broken`: the old leaf stops being declared, so the
@@ -263,6 +276,20 @@ class MainTests(TempDirTestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn("1 RepLayout row(s) under the leaves of the ClassNetCache "
                       "pairs", out)
+
+    def test_unclaimed_class_net_cache_rows_have_a_separate_rename_signal(self):
+        routed = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
+        # A layout-only top ten would hide both the empty and the tiny layout.
+        for layout in ([], [("RenamedHandler", None)]):
+            rows = [(routed, "MulticastNotifyHeal.HealTaken")]
+            rows += [(f"Other{n}", "X") for n in range(12)] * 10
+            rows += [("RenamedHandler", CNC_PAYLOAD)] * 7 + layout
+            rows += [("ZoomStateMachine", CNC_PAYLOAD)] * 25
+            code, out, err = self.run_main(rows)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("1 unclaimed ClassNetCache group(s)", out)
+            self.assertRegex(out, r"(?m)^ +7  RenamedHandler$")
+            self.assertNotIn("  ZoomStateMachine", out)
 
     def test_main_fails_a_class_net_cache_remap_that_did_not_fire(self):
         """`main` must hand the leaf's ClassNetCache rows to `verdicts`: whole

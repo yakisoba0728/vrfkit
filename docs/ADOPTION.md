@@ -5,8 +5,8 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.9.0. For changes since 0.7.0,
-read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
+This guide describes release 0.9.0. For changes since 0.7.0, and for what only
+a `main` checkout has, read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
 the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md) and the
 [error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
 The crates are not published to crates.io, so a dependency is always an exact
@@ -27,7 +27,9 @@ instructions for pinning.
 
 ## Select and record the source
 
-Select the `v0.9.0` tag when cloning to match the API and examples in this guide.
+This guide describes the source tree it ships in. Select the `v0.9.0` tag for the
+last release and then read that tag's own copy of the docs: anything under
+[Unreleased](../CHANGELOG.md#unreleased) is only on `main`.
 
 ```bash
 git clone --branch v0.9.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
@@ -213,7 +215,7 @@ native Event count or JSONL row count does not establish match completeness.
 ## Support and preservation limits
 
 The [supported-build table](../README.md#supported-valorant-builds) describes
-exact registered global branch strings and links revision-specific audits.
+exact registered branch strings (global, and China for 13.11) and links revision-specific audits.
 It is not a promise that an arbitrary later build, other region or game mode
 has the same layout. Historical private-corpus results remain historical;
 consult the dated implementation report for the exact source and replay set

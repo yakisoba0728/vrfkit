@@ -539,6 +539,16 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(baseline.read_text(encoding="utf-8"), original,
                          "a broken run must not be pinned")
 
+    def test_a_build_that_did_not_finish_is_not_pinned(self):
+        baseline = self.root / "baseline.json"
+        original = json.dumps({"metrics": {}})
+        baseline.write_text(original, encoding="utf-8")
+        with mock.patch.object(guard, "_run_builds", return_value=({}, ["test: export exited 1"])):
+            code, output = self.run_main(["--baseline", str(baseline), "--update"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("export exited 1", output)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), original)
+
     def test_drift_from_the_baseline_fails_the_run(self):
         self.stage_metrics(RAW_METRICS)
         stored = guard.extract(RAW_METRICS)

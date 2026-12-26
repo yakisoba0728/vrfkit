@@ -1,0 +1,19 @@
+[package]
+name = "oozextract"
+description = "Portable oozextract with bounded entropy dispatch for vrfkit"
+repository = "https://github.com/lvlvllvlvllvlvl/oozextract"
+version = "0.5.4"
+edition = "2024"
+rust-version = "1.86"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytemuck = "1.19.0"
+bytes = "1.8.0"
+futures = "0.3.31"
+log = "0.4.22"
+wide = "0.7.28"
+
+[features]
+verbose_errors = []

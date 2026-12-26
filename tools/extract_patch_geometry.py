@@ -15,7 +15,8 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, report_hashes, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from effect_links import witness
 import extract_ground_volumes as ground
 from extract_patch_effects import volumes
@@ -28,18 +29,12 @@ from wire_bits import PendingTuples, WireError, column_records, iter_selected, r
 INPUTS = ground.INPUTS
 PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
 OUTPUTS = ("components", "prefix", "fragments")
-SOURCES = (
-    "extract_patch_geometry.py", "patch_components.py", "patch_fragments.py", "patch_geometry.py",
-    "patch_profile.py", "fragment_paths.py", "extract_patch_effects.py", "patch_effects.py",
-    "extract_ground_volumes.py", "effect_links.py", "inventory_slots.py", "replication_schema.py",
-    "wire_bits.py", "atomic_io.py",
-)
 COUNTERS = (
     "components", "unobserved", "prefix_rows", "prefix_decoded", "components_with_cells",
     "windows", "cell_writes", "network_items", "pairs", "first_seen_status_3", "resends",
     "flag_true", "final_counts", "final_matches", "status_01", "status_01_agree",
     "point_means", "point_means_match", "corner_distances", "step_counts", "origin_paths", "off_grid_distances",
-    "one_matching_ray", "multiple_matching_rays", "no_matching_ray", "rejected",
+    "one_matching_ray", "multiple_matching_rays", "no_matching_ray", "rejected", "actor_wakes",
 )
 ACTOR_COLUMNS = ["actor_net_guid", "class_path", "event", "time_ms", "packet_id", "channel_index",
                  "spawn_x", "spawn_y", "spawn_z", "spawn_yaw"]
@@ -82,7 +77,7 @@ def _write_prefix(build, stream, row, i, patches, opened, declared, guids, confl
     patch = patches.get(actor)
     if patch is None:
         raise WireError("component_actor")
-    if (row["channel_index"] != opened[actor]["channel_index"]
+    if (row["channel_index"] != patch.channel(row, opened[actor])
             or row["packet_id"] < opened[actor]["packet_id"]):
         raise WireError("component_prefix_channel")
     record = components.decode(build, patch, row, i, declared, guids)
@@ -156,10 +151,13 @@ def write(export, stage):
     guids = registries(export, False)[0][None]
     events = list(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
     patches = actors(events)
-    opened = {r["actor_net_guid"]: r for r in events
-              if r["event"] == "open" and r["actor_net_guid"] in patches}
+    opened = {}
+    for r in events:
+        if r["event"] == "open" and r["actor_net_guid"] in patches:
+            opened.setdefault(r["actor_net_guid"], r)  # a later open here is a wake-up
     del events
     counts = Counter(dict.fromkeys(COUNTERS, 0))
+    counts["actor_wakes"] = sum(len(p.woken) for p in patches.values())
     reasons, bad = Counter(), set()
     with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink, \
             closing(prefixes(export, pending=pending)) as rows:
@@ -195,8 +193,7 @@ def write(export, stage):
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "rejection_reasons": dict(reasons), "ground_rejection_reasons": source["rejection_reasons"],
         "unassigned_window_ordinals": unassigned, "ground_receipt_sha256": sha(stage / "ground" / "receipt.json"),
-        "output_sha256": {k + ".ndjson": sha(stage / (k + ".ndjson")) for k in OUTPUTS},
-        "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
+        **report_hashes(stage, source_files(__file__)),
         "scope": ("Main-stream retrospective comparisons. Paths and fitted grids can use later rows "
                   "and different heights. No inferred time of application or player contact."),
     }

@@ -154,6 +154,17 @@ pub struct FieldRecord {
 }
 
 impl FieldRecord {
+    /// Logical text and payload bytes, charging shared names on every row.
+    /// Arrow materializes each reference in its string columns.
+    #[must_use]
+    pub fn variable_bytes(&self) -> usize {
+        self.group_path
+            .len()
+            .saturating_add(self.field_name.as_deref().map_or(0, str::len))
+            .saturating_add(self.raw_bits.as_ref().map_or(0, |raw| raw.len()))
+            .saturating_add(self.value_str().map_or(0, str::len))
+    }
+
     /// The `value_i64` column; `None` when the typed value is not an integer.
     #[must_use]
     pub fn value_i64(&self) -> Option<i64> {
@@ -181,7 +192,7 @@ impl FieldRecord {
 
 /// A single movement sample ready for export: one decoded move, nothing
 /// merged. Every field is set; a variant-0 move carries no velocity and gets
-/// 0.0 (none in the 157,457,629 measured, `vrf_movement` crate docs).
+/// 0.0. Use `move_type == 0` to distinguish that case.
 #[derive(Debug, Clone, Copy)]
 pub struct MovementRecord {
     /// Replay time in milliseconds when the packet was read.
@@ -285,9 +296,9 @@ pub struct ActorRecord {
     /// re-open as a second spawn.
     pub event: &'static str,
     /// Resolved class path; `None` when the GUID cache lacks the mapping.
-    pub class_path: Option<String>,
+    pub class_path: Option<Arc<str>>,
     /// Archetype path; `None` for static actors or when unknown.
-    pub archetype_path: Option<String>,
+    pub archetype_path: Option<Arc<str>>,
     /// Spawn location (only for dynamic actor opens).
     pub spawn_x: Option<f32>,
     /// Spawn location, Y.
@@ -307,6 +318,17 @@ pub struct ActorRecord {
     pub spawn_vy: Option<f32>,
     /// Spawn velocity, Z.
     pub spawn_vz: Option<f32>,
+}
+
+impl ActorRecord {
+    /// Logical path bytes, counting shared paths once per occurrence.
+    #[must_use]
+    pub fn variable_bytes(&self) -> usize {
+        self.class_path
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(self.archetype_path.as_deref().map_or(0, str::len))
+    }
 }
 
 /// A single NetGUID registration ready for export.
@@ -555,7 +577,7 @@ pub struct PartialRecord {
     /// `main` or `checkpoint`.
     pub source: &'static str,
     /// Wire id of the checkpoint; `None` on main rows.
-    pub checkpoint_id: Option<String>,
+    pub checkpoint_id: Option<Arc<str>>,
     /// `current_fragment` (one fragment) or `accumulated_payload` (an assembly buffer).
     pub payload_kind: &'static str,
     /// Rejection cause: a `PartialPayloadReason` in snake case.

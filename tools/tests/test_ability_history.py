@@ -150,6 +150,14 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(updated.values["effects"], [])
         self.assertEqual([f.values["effects"][0]["value"] for f in old], [2.5] * 4)
 
+    def test_reused_cast_with_a_new_effect_cannot_inherit_its_predecessors_targets(self):
+        h = History()
+        old, = step(h, {0: signal()})
+        new_cast = cast(60, rnd=3, effects={0: effect(70, stat=7, key="EnemiesBlocked")})
+        new, = step(h, {0: new_cast}, at=90, t=200)
+        self.assertEqual(new.values["effects"][0]["affected_targets"], [])
+        self.assertEqual(old.values["effects"][0]["affected_targets"][0]["player_state_net_guid"], 82)
+
     def test_partial_initializer_uses_prior_effects_at_each_position(self):
         for omit in (3, 4, 5, 6, 7, 8, 12):
             h = History()

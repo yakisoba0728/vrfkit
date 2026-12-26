@@ -40,13 +40,14 @@ use super::{ChannelState, ExportSink};
 /// the block kind each applies to: the fallback when no `class_net_guid` names
 /// the class.
 ///
-/// The first four pairs are the ClassNetCache effect entries. The rest are
-/// RepLayout-only: VALORANT replicates components under bare instance names but
-/// declares their layouts under the class (native, or the `/Game/` Blueprint
-/// class the replay declares), and the AbilitySystem `_ClassNetCache` group is
-/// declared with an incomplete function table, so its RPC stream stays
-/// unresolved and is brute-forced at fc=34; every remapped component's RPC rows
-/// stay bare.
+/// A bare instance can have independent RepLayout and ClassNetCache targets.
+/// Only the listed ClassNetCache pairs can route RPCs through this table.
+/// In particular, the AbilitySystem cache has an incomplete function table,
+/// so its RPC stream stays unresolved. The armour Blueprint declares two
+/// functions that its native parent lacks, as well as the inherited life RPC.
+///
+/// The resolver uses the replay's declaration for the function count. A bare
+/// armour section with no Blueprint declaration must keep its raw envelope.
 ///
 /// The pairs are read from the shipped game by `tools/extract_component_classes`
 /// (docs/DATA.md, "Reading component classes out of the game", has the
@@ -58,6 +59,7 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("EffectManager", "/Script/ShooterGame.EffectManagerComponent", GroupKind::ClassNetCache),
     ("LocationalEffectManager", "/Script/ShooterGame.LocationalEffectManagerComponent", GroupKind::ClassNetCache),
     ("DamageHandlerComponent", "/Script/ShooterGame.DamageableComponent", GroupKind::ClassNetCache),
+    ("AttachedDamageSection", "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C", GroupKind::ClassNetCache),
     ("InventoryComponent", "/Script/ShooterGame.AresInventory", GroupKind::RepLayout),
     ("AbilitiesAndBuffsComponent", "/Script/ShooterGame.AresAbilitySystemComponent", GroupKind::RepLayout),
     ("ZoomStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
@@ -130,12 +132,12 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("AresAttributeSet_2", "/Script/ShooterGame.AresAttributeSet", GroupKind::RepLayout),
 ];
 
-/// Everything a block's resolution reads that is not cache state. All six
-/// header fields stay in the key though each branch ignores some, and the
-/// channel's archetype joins them: it is the one thing the resolution reads from
-/// `ChannelState`, so keying on it is what lets an actor open or close leave the
-/// memo standing. Dropping a field the resolution does read is silent byte
-/// movement, while an over-precise key costs entries.
+/// Everything a block's resolution reads that is not cache state. The channel,
+/// the actor and four header fields stay in the key though each branch ignores
+/// some, and the channel's archetype joins them: it is the one thing the
+/// resolution reads from `ChannelState`, so keying on it is what lets an actor
+/// open or close leave the memo standing. Dropping a field the resolution does
+/// read is silent byte movement, while an over-precise key costs entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlockKey {
     channel_index: u32,
@@ -164,6 +166,7 @@ struct Resolution {
 /// number in the thousands, and the bound stops a
 /// hostile stream of fresh GUIDs from growing the table without limit.
 const MAX_ENTRIES: usize = 16_384;
+const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Memo for [`ExportSink::resolve_block`]; see the module docs.
 #[derive(Debug, Clone, Default)]
@@ -175,9 +178,11 @@ pub(super) struct BlockPathMemo {
     /// Resolutions whose every GUID lookup found a value, or can only change
     /// when the GUID's own entry is rewritten.
     settled: FxHashMap<BlockKey, Resolution>,
+    settled_bytes: usize,
     /// Resolutions that saw a GUID with no path (or an outer with none): a new
     /// GUID can change them.
     provisional: FxHashMap<BlockKey, Resolution>,
+    provisional_bytes: usize,
 }
 
 impl BlockPathMemo {
@@ -186,13 +191,16 @@ impl BlockPathMemo {
         let (schema, mutate, insert) = stamps;
         if self.stamps != (schema, mutate) {
             self.settled.clear();
+            self.settled_bytes = 0;
             self.provisional.clear();
+            self.provisional_bytes = 0;
             self.stamps = (schema, mutate);
             self.insert_stamp = insert;
             return None;
         }
         if self.insert_stamp != insert {
             self.provisional.clear();
+            self.provisional_bytes = 0;
             self.insert_stamp = insert;
         }
         self.settled
@@ -203,15 +211,23 @@ impl BlockPathMemo {
 
     /// Remember a resolution made under the stamps `get` last saw.
     fn insert(&mut self, key: BlockKey, resolution: Resolution, saw_missing_guid: bool) {
-        let table = if saw_missing_guid {
-            &mut self.provisional
+        let (table, bytes) = if saw_missing_guid {
+            (&mut self.provisional, &mut self.provisional_bytes)
         } else {
-            &mut self.settled
+            (&mut self.settled, &mut self.settled_bytes)
         };
-        if table.len() >= MAX_ENTRIES {
-            table.clear();
+        let charge = resolution.path.len();
+        if charge > MAX_PATH_BYTES {
+            return;
         }
-        table.insert(key, resolution);
+        if table.len() >= MAX_ENTRIES || charge > MAX_PATH_BYTES - *bytes {
+            table.clear();
+            *bytes = 0;
+        }
+        *bytes += charge;
+        if let Some(old) = table.insert(key, resolution) {
+            *bytes -= old.path.len();
+        }
     }
 }
 
@@ -484,16 +500,25 @@ impl<'a> BlockLookup<'a> {
 
 impl ExportSink<'_> {
     /// Actor opens and closes carry the same class and archetype paths.
-    /// Build only the strings owned by the record.
+    /// Share the cache's exact paths and intern composed class names.
     pub(super) fn actor_paths(
-        &self,
+        &mut self,
         archetype: Option<NetworkGuid>,
-    ) -> (Option<String>, Option<String>) {
-        let (outer, path) = traced_archetype_paths(self.cache, archetype, &mut false);
-        let class = combined_candidate(outer, path)
-            .map(|parts| parts.concat())
-            .or_else(|| outer.map(str::to_owned));
-        (class, path.map(str::to_owned))
+    ) -> (Option<Arc<str>>, Option<Arc<str>>) {
+        let Some(guid) = archetype.filter(|guid| guid.is_valid()) else {
+            return (None, None);
+        };
+        let path = self.cache.get_path_arc_by_guid(guid.0);
+        let outer = self.cache.get_outer_path_arc(guid.0);
+        let class = match combined_candidate(outer.as_deref(), path.as_deref()) {
+            Some(parts) if !parts[1].is_empty() => Some(
+                self.channel_state
+                    .names
+                    .intern_fmt(|name| name.extend(parts)),
+            ),
+            _ => outer,
+        };
+        (class, path)
     }
 
     /// A ClassNetCache block's function count: its group's declared slot count,
@@ -513,7 +538,11 @@ impl ExportSink<'_> {
         // GUID on the wire: match it against the replay's own `_ClassNetCache`
         // groups by Unreal naming conventions and rebind the block to that
         // group, or its RPCs are named by handle.
-        if is_bare_instance_name(&self.current_group_path) {
+        // The inherited cache can appear before the armour Blueprint. Its
+        // slot count cannot frame the Blueprint's own calls.
+        if &*self.current_group_path != "AttachedDamageSection"
+            && is_bare_instance_name(&self.current_group_path)
+        {
             if let Some(group) = self
                 .cache
                 .resolve_cnc_for_instance_name(&self.current_group_path)
@@ -698,7 +727,7 @@ mod tests {
                     4,
                 ));
         }
-        rig.cache.set_net_guid_path(guid, guid_path, None);
+        rig.cache.set_net_guid_path(guid, guid_path, None).unwrap();
         let mut sink = rig.sink();
 
         // No archetype is registered, so only the actor-GUID path is left.
@@ -721,12 +750,9 @@ mod tests {
         );
     }
 
-    /// Every RepLayout pair reaches its target from a RepLayout block and stays
-    /// bare on a ClassNetCache block (fails if the remap stops asking the block
-    /// kind). Only the four effect entries remap a ClassNetCache block: another
-    /// would bind that leaf's RPC stream to `<target>_ClassNetCache`, the
-    /// AbilitySystem mis-parse. The row count pins deletions, which
-    /// `tools/check_component_remaps.py` only reports.
+    /// A RepLayout declaration alone cannot frame an RPC. The armour section
+    /// also has an independent ClassNetCache mapping. Pin the permitted list to
+    /// catch accidental remaps such as the incomplete AbilitySystem table.
     #[test]
     fn every_rep_layout_remap_reaches_its_group_and_only_from_rep_layout() {
         let mut rep_layout = 0;
@@ -743,8 +769,8 @@ mod tests {
             );
             assert_eq!(
                 resolve_known_subobject_class_path(leaf, GroupKind::ClassNetCache),
-                None,
-                "{leaf} is RepLayout-only",
+                (*leaf == "AttachedDamageSection").then_some(*target),
+                "{leaf} ClassNetCache mapping",
             );
         }
         assert_eq!(rep_layout, 55);
@@ -760,8 +786,41 @@ mod tests {
                 "EffectManager",
                 "LocationalEffectManager",
                 "DamageHandlerComponent",
+                "AttachedDamageSection",
             ],
         );
+    }
+
+    #[test]
+    fn armor_rpcs_wait_for_the_blueprint_and_use_its_declared_width() {
+        const NATIVE: &str = "/Script/ShooterGame.AttachedDamageSectionComponent_ClassNetCache";
+        const BLUEPRINT: &str = "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C_ClassNetCache";
+        let mut rig = Rig::default();
+        rig.cache
+            .set_net_guid_path(12, "AttachedDamageSection", None)
+            .unwrap();
+        let block = ContentBlockHeader {
+            object_net_guid: NetworkGuid(12),
+            ..ContentBlockHeader::default()
+        };
+        rig.cache
+            .add_export_group(NetFieldExportGroup::new(NATIVE.into(), 1, 3))
+            .unwrap();
+        {
+            let mut sink = rig.sink();
+            assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 0);
+            assert_eq!(&*sink.current_group_path, "AttachedDamageSection");
+        }
+        // A later Blueprint revision can have more slots than its parent.
+        rig.cache
+            .add_export_group(NetFieldExportGroup::new(BLUEPRINT.into(), 2, 5))
+            .unwrap();
+        let mut sink = rig.sink();
+        for cached in [false, true] {
+            assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 5);
+            assert_eq!(&*sink.current_group_path, BLUEPRINT);
+            assert_eq!(sink.current_resolution_memo_hit, cached);
+        }
     }
 
     /// A component the table does not list keeps its bare path rather than
@@ -823,16 +882,19 @@ mod tests {
                 4,
             ));
         rig.cache
-            .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)));
-        rig.cache.set_net_guid_path(9, "/Game/Effects/Smoke", None);
+            .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)))
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(9, "/Game/Effects/Smoke", None)
+            .unwrap();
         rig
     }
 
     #[test]
     fn a_block_miss_borrows_the_path_until_it_is_interned() {
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(10, "Smoke_C", None);
-        rig.cache.set_net_guid_path(11, "Unmapped", None);
+        rig.cache.set_net_guid_path(10, "Smoke_C", None).unwrap();
+        rig.cache.set_net_guid_path(11, "Unmapped", None).unwrap();
         let lookup = BlockLookup {
             cache: &rig.cache,
             kind: GroupKind::RepLayout,
@@ -870,7 +932,9 @@ mod tests {
         let mut rig = smoke_rig();
         // GUID 77 is a static actor that opens later on the same channel and
         // brings no archetype with it.
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
 
         let mut sink = rig.sink();
         let header = actor_block(true);
@@ -898,7 +962,9 @@ mod tests {
     #[test]
     fn a_different_actor_after_a_dormant_close_does_not_inherit_the_archetype() {
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
 
         let mut sink = rig.sink();
         let header = actor_block(true);
@@ -960,7 +1026,9 @@ mod tests {
             if through_sink {
                 sink.register_path(42, "AresWorldSettings", NetworkGuid(0));
             } else {
-                rig.cache.set_net_guid_path(42, "AresWorldSettings", None);
+                rig.cache
+                    .set_net_guid_path(42, "AresWorldSettings", None)
+                    .unwrap();
             }
             let mut sink = rig.sink();
             sink.on_content_block(3, NetworkGuid(42), &header);
@@ -969,6 +1037,34 @@ mod tests {
                 "through the sink: {through_sink}"
             );
         }
+    }
+
+    #[test]
+    fn provisional_path_bytes_are_released_at_the_same_boundaries_as_the_memo() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        let header = actor_block(true);
+        sink.on_content_block(3, NetworkGuid(42), &header);
+        let bytes = sink.current_group_path.len();
+        let memo = &mut sink.channel_state.block_paths;
+        assert_eq!(memo.provisional_bytes, bytes);
+        let key = *memo.provisional.keys().next().unwrap();
+        let same = memo.provisional[&key].clone();
+        memo.insert(key, same.clone(), true);
+        assert_eq!(memo.provisional_bytes, bytes);
+        memo.provisional_bytes = MAX_PATH_BYTES;
+        memo.insert(
+            BlockKey {
+                channel_index: 8,
+                ..key
+            },
+            same,
+            true,
+        );
+        assert_eq!(memo.provisional_bytes, bytes);
+        assert_eq!(memo.provisional.len(), 1);
+        assert!(memo.get(&key, (0, 0, 1)).is_none());
+        assert_eq!(memo.provisional_bytes, 0);
     }
 
     /// A repeat registration that changes nothing leaves the memo standing (if
@@ -1086,9 +1182,12 @@ mod tests {
         use vrf_net::net_guid::GuidPathSink;
 
         let mut rig = smoke_rig();
-        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
         rig.cache
-            .set_net_guid_path(200, "/Game/Effects/Smoke.Smoke_C", None);
+            .set_net_guid_path(77, "SomeStaticProp", None)
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(200, "/Game/Effects/Smoke.Smoke_C", None)
+            .unwrap();
         let probes = probes();
         let all = |rig: &mut Rig, step: &str| -> Vec<bool> {
             probes
@@ -1110,8 +1209,11 @@ mod tests {
         rig.sink().on_actor_open(&channel_open(9, 90, 55));
         // A known archetype whose outer GUID has no path yet.
         rig.cache
-            .set_net_guid_path(60, "Default__Smoke_C", Some(NetworkGuid(61)));
-        rig.cache.set_net_guid_path(110, "SomeOtherProp", None);
+            .set_net_guid_path(60, "Default__Smoke_C", Some(NetworkGuid(61)))
+            .unwrap();
+        rig.cache
+            .set_net_guid_path(110, "SomeOtherProp", None)
+            .unwrap();
         rig.sink().on_actor_open(&channel_open(11, 110, 60));
         assert_eq!(all(&mut rig, "cold"), [false; 6], "nothing is memoised yet");
         assert_eq!(all(&mut rig, "warm"), [true; 6], "every repeat is a hit");
@@ -1173,7 +1275,9 @@ mod tests {
                 4,
             ));
         assert_eq!(all(&mut rig, "schema update"), [false; 6]);
-        rig.cache.set_net_guid_path(90, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(90, "SomeStaticProp", None)
+            .unwrap();
         all(&mut rig, "actor guid path inserted");
     }
 
@@ -1194,11 +1298,15 @@ mod tests {
                     .unwrap();
             }
             rig.cache
-                .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)));
-            rig.cache.set_net_guid_path(9, &package, None);
+                .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)))
+                .unwrap();
+            rig.cache.set_net_guid_path(9, &package, None).unwrap();
             let mut sink = rig.sink();
             sink.on_actor_open(&channel_open(5, 42, 8));
-            assert_eq!(sink.records.actors[0].class_path.as_ref(), Some(&combined));
+            assert_eq!(
+                sink.records.actors[0].class_path.as_deref(),
+                Some(combined.as_str())
+            );
             sink.on_content_block(5, NetworkGuid(42), &actor_block(true));
             (
                 sink.current_group_path.to_string(),

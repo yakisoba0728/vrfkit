@@ -19,9 +19,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
-from atomic_io import atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
+from atomic_io import InvalidOutputError, atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
@@ -57,10 +58,15 @@ def manifest_counts(manifest):
     if not isinstance(checkpoints, dict):
         raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
-    for key in summary_counters.QUALITY_ZERO:
-        counts[key] = require_count(quality, key)
-        if counts[key]:
-            failures.append(f"{key}={counts[key]}")
+    for source, required in (
+        (manifest, summary_counters.MANIFEST_ZERO),
+        (quality, summary_counters.QUALITY_ZERO),
+        (checkpoints, summary_counters.CHECKPOINT_ZERO),
+    ):
+        for key in required:
+            counts[key] = require_count(source, key)
+            if counts[key]:
+                failures.append(f"{key}={counts[key]}")
     for prefix, scope in (("main", quality), ("checkpoint", checkpoints)):
         if not isinstance(scope["net"], dict) or not isinstance(scope["sink"], dict):
             raise ValueError(f"manifest {prefix} net and sink must be JSON objects")
@@ -80,7 +86,7 @@ def manifest_counts(manifest):
                              "struct_blobs_decoded", "rpc_suffix_bits_dropped",
                              "overlay_handle_conflicts_refused",
                              "cnc_bruteforce_payloads_attempted",
-                             *summary_counters.MOVEMENT_COUNTERS,
+                             *summary_counters.MOVEMENT_COUNTERS, "movement_fast_forward_flags",
                              "active_blinds_empty_trailers",
                              "visible_character_overrides_empty_trailers",
                              *summary_counters.ROUTES,
@@ -108,10 +114,6 @@ def manifest_counts(manifest):
             ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
              "overlay_not_in_table", "overlay_no_field_name"))
     counts["checkpoint_chunks"] = require_count(checkpoints, "checkpoint_chunks")
-    # The checkpoint twin of replay_data_trailing_bytes; 0 in every measured archive.
-    counts["checkpoint_trailing_bytes"] = require_count(checkpoints, "checkpoint_trailing_bytes")
-    if counts["checkpoint_trailing_bytes"]:
-        failures.append(f"checkpoint_trailing_bytes={counts['checkpoint_trailing_bytes']}")
     if not counts["main_content_blocks"]:
         failures.append("no main content blocks")
     return counts, failures
@@ -294,6 +296,16 @@ class ProgressThrottle:
         self.written, self.last_time = completed, self.clock()
 
 
+def _write_progress(path: Path, rows: list) -> bool:
+    """Progress is advisory: a failed write warns and the audit goes on."""
+    try:
+        atomic_write_text(path, json.dumps(summarize(rows), indent=2) + "\n")
+    except (OSError, InvalidOutputError) as exc:
+        print(f"warning: cannot write progress.json: {type(exc).__name__}", file=sys.stderr)
+        return False
+    return True
+
+
 def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
@@ -335,7 +347,7 @@ def main(argv=None):
         parser.error("an existing evidence file is required")
     try:
         return _verify(args, parser)
-    except OSError:
+    except (OSError, InvalidOutputError):
         parser.error("cannot read verification inputs or write audit files")
 
 
@@ -381,24 +393,30 @@ def _verify(args, parser):
     rows = []
     progress = ProgressThrottle()
     progress_path = args.work_dir / "progress.json"
+    stale = False
     try:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
                                  specifications, args.strict_guid_case)
                      for entry in sorted(unique.items())]
-            for task in as_completed(tasks):
-                row = task.result()
-                rows.append(row)
-                if len(rows) % 10 == 0 or len(rows) == len(unique):
-                    print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
-                if progress.due(len(rows)):
-                    atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
-                    progress.wrote(len(rows))
+            try:
+                for task in as_completed(tasks):
+                    row = task.result()
+                    rows.append(row)
+                    if len(rows) % 10 == 0 or len(rows) == len(unique):
+                        print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
+                    if progress.due(len(rows)):
+                        stale = not _write_progress(progress_path, rows)
+                        progress.wrote(len(rows))
+            except BaseException:
+                # Leaving the pool would otherwise run every queued replay first.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
     finally:
         # Throttled writes can leave the file behind the last completed
         # replay; a finished or aborted sweep must never leave it stale.
-        if rows and progress.written != len(rows):
-            atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
+        if rows and (stale or progress.written != len(rows)):
+            _write_progress(progress_path, rows)
     changed = sha256_file(args.exe) != exe_hash
     rows.sort(key=lambda row: row["sha256"])
     builds = summarize(rows)

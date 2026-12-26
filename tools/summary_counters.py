@@ -79,7 +79,14 @@ OBSOLETE_MOVEMENT_CONTRACT = (
 #: Decoder error counters that must be 0 in every pass of a clean export; one
 #: definition shared by verify_build_corpus.py and benchmark_resources.py.
 #: `net` counts come from the parser, `sink` counts from the Parquet sink.
+SCHEMA_ZERO = ("dropped_field_exports", "replaced_export_groups", "renamed_field_exports")
+MANIFEST_ZERO = ("header_trailing_bytes", *SCHEMA_ZERO)
+CHECKPOINT_ZERO = (
+    "checkpoint_frame_non_finite_times", "checkpoint_trailing_bytes",
+    "checkpoint_actor_rows_dropped", *("checkpoint_" + key for key in SCHEMA_ZERO),
+)
 QUALITY_ZERO = (
+    "frame_non_finite_times",
     "content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
     "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
     "overlay_errors_unattributed", "unknown_chunks",
@@ -99,11 +106,11 @@ SINK_ZERO = (
     "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
     "array_truncations", "array_errors", "array_unconsumed_nested_bits",
     "array_unconsumed_root_bits", "array_implicit_terminations",
-    "array_leaf_decode_errors", "truncated_rpcs",
+    "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
     # The brute force rests on one empirical constant (fc=34). Native
     # component errors include malformed envelopes and unrepresented bodies.
     "cnc_bruteforce_payloads_unwalked",
-    "movement_component_errors",
+    "movement_component_errors", "movement_skipped_properties", "movement_skipped_property_bits",
 )
 # Main-pass suffix bits include a measured ActiveGameplayEffects delta.
 # No checkpoint RPC has carried one.
@@ -142,16 +149,28 @@ LINES = (
     ("Sink tally: {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
      "fields_emitted rpcs_emitted sink_actor_opens sink_actor_closes sink_content_blocks", "P"),
     ("Bunches: {}", "bunches", "PG"),
-    ("Malformed pkts: {}", "malformed_packets", "P"),
+    ("Malformed pkts: {}", "malformed_packets", "PG"),
+    ("Partial bunches: {} attempted / {} errors / {} accepted fragments / {} completed",
+     "partial_bunches partial_errors partial_fragments partial_completed", "G"),
+    ("Bunch header fails: {}", "bunch_header_failures", "G"),
     # `unresolved RPC raw` is preserved whole, legitimately nonzero; the four
     # before it are loss. `?` RPC loss (more preserved than failed) reads as None.
     ("Content failures: {} malformed / {} transform / {} field / {} RPC loss / "
      "{} unresolved RPC raw",
      "malformed_content_blocks transform_failures field_stream_failures rpc_payloads_lost "
      "unresolved_rpc_payloads_preserved", "PG"),
+    ("Content framing fails: {}", "content_block_framing_failures", "G"),
+    ("Unfinished partials: {} ({} bits)", "unfinished_partials unfinished_partial_bits", "G"),
+    ("Channel reopens: {}", "channel_reopens_while_open", "G"),
+    ("Opens w/o spawn: {}", "actor_opens_missing_spawn", "G"),
     ("Failed reopens: {}", "failed_reopens_while_open", "PG"),
     ("Unopened channel: {} bunches / {} bits",
      "bunches_on_unopened_channel unopened_channel_bits", "PG"),
+    ("Resource limits: {} channel / {} partial reassembly",
+     "channel_state_limit_failures partial_resource_limit_failures", "G"),
+    ("RepLayout exports: {}", "rep_layout_export_bunches", "G"),
+    ("GUID mapping: {} package maps / {} exported / {} required",
+     "package_map_exports exported_guids must_be_mapped_guids", "G"),
     ("Skipped bits: {}", "skipped_bits", "P"),
     ("Movement rows: {}", "movement_rows", "PG"),
     ("NetGUID rows: {}", "net_guid_rows", "P"),
@@ -159,6 +178,8 @@ LINES = (
     # `decoded` keeps a stopped decoder (0 decoded, 0 failed) from reading clean.
     ("Struct blobs: {} decoded / {} failed", "struct_blobs_decoded struct_blobs_failed", "PG"),
     ("Movement errors: {}", "movement_rpc_errors", "G"),
+    ("Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+     "movement_skipped_properties movement_skipped_property_bits movement_fast_forward_flags", "G"),
     ("Movement components: {} attempted / {} complete / {} errors / {} empty",
      "movement_component_streams movement_component_complete movement_component_errors "
      "movement_component_empty", "PG"),
@@ -172,6 +193,7 @@ LINES = (
     ("Array residual: {} root bits / {} nested bits / {} implicit ends",
      "array_unconsumed_root_bits array_unconsumed_nested_bits array_implicit_terminations", "G"),
     ("Array leaf errs: {}", "array_leaf_decode_errors", "G"),
+    ("Array leaf refusals: {}", "array_leaf_refusals", "G"),
     ("Target locations: {} array children", "targeting_world_locations_decoded", "P"),
     # One count per measured array route: a route that stops typing shows here
     # while the others keep the array totals up.
@@ -236,6 +258,28 @@ LINES = (
     ("Checkpoint GUID entries: {} rows", "cp_guid_entry_rows_written", "P"),
     ("Checkpoint export groups: {} rows", "cp_export_group_rows_written", "P"),
     ("Checkpoint export fields: {} rows", "cp_export_field_rows_written", "P"),
+    ("Checkpoint net: {} bunches / {} blocks / {} fields / {} RPCs",
+     "cp_bunches cp_content_blocks cp_fields cp_rpcs", "G"),
+    ("Checkpoint partial:{} attempted / {} errors / {} accepted fragments / {} completed",
+     "cp_partial_bunches cp_partial_errors cp_partial_fragments cp_partial_completed", "G"),
+    # `skipped bits` covers a preserved unresolved RPC, legitimately nonzero.
+    ("Checkpoint loss: {} malformed packets / {} bunch headers / {} malformed blocks / "
+     "{} transform / {} field / {} RPC / {} unfinished partials ({} bits) / {} skipped bits",
+     "cp_malformed_packets cp_bunch_header_failures cp_malformed_content_blocks "
+     "cp_transform_failures cp_field_stream_failures cp_rpc_payloads_lost "
+     "cp_unfinished_partials cp_unfinished_partial_bits cp_skipped_bits", "G"),
+    ("Checkpoint framing fails: {}", "cp_content_block_framing_failures", "G"),
+    ("Checkpoint life: {} deleted / {} opens / {} closes / {} live reopens / "
+     "{} opens without spawn",
+     "cp_deleted_blocks cp_actor_opens cp_actor_closes cp_channel_reopens_while_open "
+     "cp_actor_opens_missing_spawn", "G"),
+    ("Checkpoint unopened: {} bunches / {} bits / {} failed reopens",
+     "cp_bunches_on_unopened_channel cp_unopened_channel_bits cp_failed_reopens_while_open", "G"),
+    ("Checkpoint limits: {} channel / {} partial reassembly",
+     "cp_channel_state_limit_failures cp_partial_resource_limit_failures", "G"),
+    ("Checkpoint GUIDs: {} package maps / {} RepLayout exports / {} exported / {} required",
+     "cp_package_map_exports cp_rep_layout_export_bunches cp_exported_guids "
+     "cp_must_be_mapped_guids", "G"),
     ("Overlay: {} decoded / {} errors / {} raw-skip / {} not-in-table / {} unnamed / "
      "{} conflicts / {} effect blobs",
      "cp_overlay_decoded_ok cp_overlay_decode_errors cp_overlay_raw_skip "
@@ -254,6 +298,7 @@ LINES = (
      "cp_array_unconsumed_root_bits cp_array_unconsumed_nested_bits "
      "cp_array_implicit_terminations", "G"),
     ("Checkpoint leaf: {} typed decode errors", "cp_array_leaf_decode_errors", "G"),
+    ("Checkpoint leaf refusals: {}", "cp_array_leaf_refusals", "G"),
     ("Checkpoint targets: {} array children", "cp_targeting_world_locations_decoded", "P"),
     ("Checkpoint r" + ROUTE_CHILDREN[1:],
      " ".join("cp_" + key for key in ROUTES), "PG"),
@@ -286,6 +331,8 @@ LINES = (
      "cp_attach_children_declaration_refusals", "PG"),
     ("Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
      "cp_attachment_data_assets_declaration_refusals", "PG"),
+    ("Checkpoint movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+     "cp_movement_skipped_properties cp_movement_skipped_property_bits cp_movement_fast_forward_flags", "G"),
     ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
      "cp_movement_component_streams cp_movement_component_complete "
      "cp_movement_component_errors cp_movement_component_empty", "PG"),
@@ -433,7 +480,8 @@ def label(key: str) -> str:
 
 
 def render(line: Line, values: dict[str, int]) -> str:
-    """`line` as summary.rs prints it, with `values` and thousands separators."""
+    """`line` with `values`, thousands separated for people: summary.rs prints
+    no separators, and `read` does not accept them."""
     parts = PLACEHOLDER.split(line.fmt)
     return parts[0] + "".join(f"{values[key]:,}{part}" for key, part in zip(line.keys, parts[1:]))
 
@@ -448,6 +496,11 @@ def tail(text: str, lines: int = 3, width: int = 200) -> str:
 # While Popen is starting, the child may already exist but the caller still
 # has no handle to stop it. Only the launching context defers interruption.
 _launching = ContextVar("launching", default=None)
+
+
+def _stop_signals() -> tuple:
+    others = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
+    return (signal.SIGINT, *others)
 
 
 @contextmanager
@@ -469,12 +522,41 @@ def termination_signals():
             raise error
         pending.append(error)
 
-    signals = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
     previous = {}
     try:
-        for signum in (signal.SIGINT, *signals):
+        for signum in _stop_signals():
             current = signal.getsignal(signum)
             if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
+                previous[signum] = current
+                signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextmanager
+def rearmed_signals():
+    """Let one more signal raise, for a cleanup wait inside `termination_signals`.
+
+    Ignored signals stay ignored, as does every signal after that one.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    raised = False
+
+    def stop(signum, frame):
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for signum in _stop_signals():
+            current = signal.getsignal(signum)
+            if callable(current):
                 previous[signum] = current
                 signal.signal(signum, stop)
         yield

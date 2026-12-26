@@ -14,7 +14,7 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use vrf_frame::FrameSkips;
@@ -27,6 +27,7 @@ use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
+use crate::terminal::safe;
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -52,37 +53,74 @@ struct DiagCheckpointStats {
     failures: FailureAggregate,
 }
 
+/// Everything one diag walk counted, ready to render.
+struct DiagRun {
+    file_size: u64,
+    include_payloads: bool,
+    replay_data_chunks: u64,
+    replay_data_frames: u32,
+    replay_data_trailing_bytes: u64,
+    frame_skips: FrameSkips,
+    non_finite_frame_times: u64,
+    event_chunks: u64,
+    unknown_chunks: u64,
+    net_main: NetStats,
+    sink_main: ExportStats,
+    main_failures: FailureAggregate,
+    checkpoint: DiagCheckpointStats,
+}
+
 /// Run the diag pass over one replay, writing the aggregate JSON to
 /// `json_path` when given, to stdout otherwise.
 pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Result<(), CliError> {
-    if let Some(output) = json_path {
-        reject_input_output_alias(path, output)?;
-    }
-    eprintln!("reading {path}...");
+    // Settled before anything is decoded.
+    let destination = json_path
+        .map(|output| {
+            reject_input_output_alias(path, output)?;
+            resolve_json_destination(Path::new(output))
+        })
+        .transpose()?;
+    eprintln!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
-    let file_size = input.len();
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
-    eprintln!("branch: {branch}");
+    eprintln!("branch: {}", safe(branch));
     eprintln!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
-    let mut main = Pass::new(&replay)?;
+    let run = walk_replay(input, &replay, include_payloads)?;
+    let json = render_document(path, branch, &run);
+    match destination {
+        Some(out) => write_json_file(out, &json)?,
+        None => println!("{json}"),
+    }
+    print_receipt(&run);
+    Ok(())
+}
+
+/// Walk ReplayData and every Checkpoint chunk, keeping the two apart.
+fn walk_replay(
+    input: FileInput,
+    replay: &Replay<'_>,
+    include_payloads: bool,
+) -> Result<DiagRun, CliError> {
+    let file_size = input.len();
+    let mut main = Pass::new(replay)?;
     main.channels.enable_failure_aggregate(include_payloads);
     let mut replay_data_chunks: u64 = 0;
     let mut event_chunks: u64 = 0;
     let mut replay_data_trailing_bytes: u64 = 0;
     let mut sink_main = ExportStats::default();
-    let mut cp_stats = DiagCheckpointStats {
+    let mut checkpoint = DiagCheckpointStats {
         failures: FailureAggregate::new(include_payloads),
         ..DiagCheckpointStats::default()
     };
 
-    let unknown_chunks = input.for_each_chunk_with_checkpoints(&replay, true, &mut |chunk| {
+    let unknown_chunks = input.for_each_chunk_with_checkpoints(replay, true, &mut |chunk| {
         match chunk {
             // Independent of replication, with no stream-failure signal.
             Chunk::Event(_) => event_chunks += 1,
             Chunk::Checkpoint(payload) => {
-                process_checkpoint_chunk(payload, &replay, include_payloads, &mut cp_stats)?;
+                process_checkpoint_chunk(payload, replay, include_payloads, &mut checkpoint)?;
             }
             Chunk::ReplayData(frames, unread) => {
                 replay_data_trailing_bytes += unread as u64;
@@ -94,14 +132,34 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
     })?;
 
     main.reader.finish();
-    let net_main = main.reader.into_stats();
-    let main_failures = main.channels.take_failure_aggregate();
+    Ok(DiagRun {
+        file_size,
+        include_payloads,
+        replay_data_chunks,
+        replay_data_frames: main.frames,
+        replay_data_trailing_bytes,
+        frame_skips: main.frame_skips,
+        non_finite_frame_times: main.non_finite_frame_times,
+        event_chunks,
+        unknown_chunks,
+        net_main: main.reader.into_stats(),
+        sink_main,
+        main_failures: main.channels.take_failure_aggregate(),
+        checkpoint,
+    })
+}
+
+/// The one JSON document, newline terminated. Its key order is part of the
+/// output, so a new member belongs beside its group.
+fn render_document(path: &str, branch: &str, run: &DiagRun) -> String {
+    let include_payloads = run.include_payloads;
+    let checkpoint = &run.checkpoint;
     let mut json = String::with_capacity(1 << 16);
     let mut doc = Object::begin(&mut json, 0);
     doc.add("schema_version", 4)
         .add("tool", ascii("vrfkit diag"))
         .add("file", ascii(path))
-        .add("file_size", file_size)
+        .add("file_size", run.file_size)
         .add("branch", ascii(branch))
         .add("build", ascii(build_label(branch)))
         .add(
@@ -111,53 +169,13 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
                  \"include_payloads\": {include_payloads}}}"
             ),
         );
-    let (main_skips, cp_skips) = (&main.frame_skips, &cp_stats.frame_skips);
-    let chunks = vec![
-        ("replay_data", replay_data_chunks),
-        ("replay_data_frames", u64::from(main.frames)),
-        ("event", event_chunks),
-        ("unknown", unknown_chunks),
-        ("replay_data_trailing_bytes", replay_data_trailing_bytes),
-        (
-            "replay_data_external_data_blobs",
-            main_skips.external_data_blobs,
-        ),
-        (
-            "replay_data_external_data_bytes",
-            main_skips.external_data_bytes,
-        ),
-        (
-            "replay_data_game_specific_bytes",
-            main_skips.game_specific_bytes,
-        ),
-        (
-            "replay_data_non_finite_frame_times",
-            main.non_finite_frame_times,
-        ),
-    ];
-    let checkpoint_meta = vec![
-        ("chunks", cp_stats.chunks),
-        ("frames", cp_stats.frames),
-        ("packets", cp_stats.packets),
-        ("trailing_bytes", cp_stats.trailing_bytes),
-        ("external_data_blobs", cp_skips.external_data_blobs),
-        ("external_data_bytes", cp_skips.external_data_bytes),
-        ("game_specific_bytes", cp_skips.game_specific_bytes),
-        ("non_finite_frame_times", cp_stats.non_finite_frame_times),
-        ("guid_entries", cp_stats.guid_entries),
-        ("group_records", cp_stats.group_records),
-        ("exported_fields", cp_stats.exported_fields),
-        ("field_rows_dropped", cp_stats.field_rows_dropped),
-        ("actor_rows_dropped", cp_stats.actor_rows_dropped),
-        ("movement_rows_dropped", cp_stats.movement_rows_dropped),
-    ];
     for (name, members) in [
-        ("chunks", chunks),
-        ("net_main", net_members(&net_main)),
-        ("sink_main", sink_main.counters()),
-        ("checkpoint_meta", checkpoint_meta),
-        ("net_checkpoint", net_members(&cp_stats.net)),
-        ("sink_checkpoint", cp_stats.sink.counters()),
+        ("chunks", chunk_members(run)),
+        ("net_main", net_members(&run.net_main)),
+        ("sink_main", run.sink_main.counters()),
+        ("checkpoint_meta", checkpoint_members(checkpoint)),
+        ("net_checkpoint", net_members(&checkpoint.net)),
+        ("sink_checkpoint", checkpoint.sink.counters()),
     ] {
         doc.object(name, |object| {
             for (key, value) in members {
@@ -166,36 +184,74 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         });
     }
     doc.object("failures", |failures| {
-        push_failure_aggregate(failures.key("main"), &main_failures, &net_main);
+        push_failure_aggregate(failures.key("main"), &run.main_failures, &run.net_main);
         push_failure_aggregate(
             failures.key("checkpoint"),
-            &cp_stats.failures,
-            &cp_stats.net,
+            &checkpoint.failures,
+            &checkpoint.net,
         );
     });
     doc.finish();
     json.push('\n');
+    json
+}
 
-    match json_path {
-        Some(out) => write_json_file(out, &json)?,
-        None => println!("{json}"),
-    }
+/// The `chunks` object: the chunk counts and what ReplayData's frames skipped.
+fn chunk_members(run: &DiagRun) -> Vec<(&'static str, u64)> {
+    let skips = &run.frame_skips;
+    vec![
+        ("replay_data", run.replay_data_chunks),
+        ("replay_data_frames", u64::from(run.replay_data_frames)),
+        ("event", run.event_chunks),
+        ("unknown", run.unknown_chunks),
+        ("replay_data_trailing_bytes", run.replay_data_trailing_bytes),
+        ("replay_data_external_data_blobs", skips.external_data_blobs),
+        ("replay_data_external_data_bytes", skips.external_data_bytes),
+        ("replay_data_game_specific_bytes", skips.game_specific_bytes),
+        (
+            "replay_data_non_finite_frame_times",
+            run.non_finite_frame_times,
+        ),
+    ]
+}
 
-    // A one-line stderr receipt wherever the JSON went, so a caller sees the
-    // reconciliation without parsing JSON.
+/// The `checkpoint_meta` object.
+fn checkpoint_members(cp: &DiagCheckpointStats) -> Vec<(&'static str, u64)> {
+    let skips = &cp.frame_skips;
+    vec![
+        ("chunks", cp.chunks),
+        ("frames", cp.frames),
+        ("packets", cp.packets),
+        ("trailing_bytes", cp.trailing_bytes),
+        ("external_data_blobs", skips.external_data_blobs),
+        ("external_data_bytes", skips.external_data_bytes),
+        ("game_specific_bytes", skips.game_specific_bytes),
+        ("non_finite_frame_times", cp.non_finite_frame_times),
+        ("guid_entries", cp.guid_entries),
+        ("group_records", cp.group_records),
+        ("exported_fields", cp.exported_fields),
+        ("field_rows_dropped", cp.field_rows_dropped),
+        ("actor_rows_dropped", cp.actor_rows_dropped),
+        ("movement_rows_dropped", cp.movement_rows_dropped),
+    ]
+}
+
+/// A one-line stderr receipt wherever the JSON went, so a caller sees the
+/// reconciliation without parsing JSON.
+fn print_receipt(run: &DiagRun) {
+    let (main, cp) = (&run.main_failures, &run.checkpoint.failures);
     eprintln!(
         "diag: main failures {} (payloads preserved {}, real loss {}, reconciled {}) | \
          checkpoint failures {} (payloads preserved {}, real loss {}, reconciled {})",
-        main_failures.total_failures(),
-        main_failures.preserved_unresolved(),
-        main_failures.real_loss(),
-        main_failures.reconciles(&net_main),
-        cp_stats.failures.total_failures(),
-        cp_stats.failures.preserved_unresolved(),
-        cp_stats.failures.real_loss(),
-        cp_stats.failures.reconciles(&cp_stats.net),
+        main.total_failures(),
+        main.preserved_unresolved(),
+        main.real_loss(),
+        main.reconciles(&run.net_main),
+        cp.total_failures(),
+        cp.preserved_unresolved(),
+        cp.real_loss(),
+        cp.reconciles(&run.checkpoint.net),
     );
-    Ok(())
 }
 
 /// Refuse an output path that resolves to the replay itself: the JSON is built
@@ -214,12 +270,37 @@ fn reject_input_output_alias(input: &str, output: &str) -> Result<(), CliError> 
 fn canonicalize_destination(path: &str) -> Result<PathBuf, CliError> {
     match fs::canonicalize(path) {
         Ok(path) => Ok(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
             let (parent, name) = json_parent_and_name(Path::new(path))?;
             let parent = fs::canonicalize(parent).map_err(|error| io_at(parent, error))?;
             Ok(parent.join(name))
         }
         Err(error) => Err(io_at(Path::new(path), error).into()),
+    }
+}
+
+/// The path `--json` publishes to. Publishing renames over it, which would swap
+/// a symbolic link for a file (its target keeping the old JSON) and, for a
+/// privileged user, a device node for a regular file. So a link is resolved and
+/// written through; a link to nothing, and anything that exists but is not a
+/// regular file, is refused.
+fn resolve_json_destination(path: &Path) -> Result<PathBuf, CliError> {
+    let is_link = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_symlink(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(error) => return Err(io_at(path, error).into()),
+    };
+    let refuse = |why| {
+        let message = format!("--json {}: {why}", safe(&path.to_string_lossy()));
+        Err(CliError::Usage(message))
+    };
+    // This follows a link, so it describes what the link points at.
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => refuse("not a regular file"),
+        Ok(_) if is_link => Ok(fs::canonicalize(path).map_err(|error| io_at(path, error))?),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == ErrorKind::NotFound => refuse("a symbolic link to nothing"),
+        Err(error) => Err(io_at(path, error).into()),
     }
 }
 
@@ -241,8 +322,8 @@ pub(crate) fn usable_parent(path: &Path) -> &Path {
 /// Publish JSON through a new sibling file rather than opening the destination
 /// for truncation, so a `--json` that is a hard link to the replay replaces the
 /// directory entry instead of writing through it.
-fn write_json_file(path: &str, json: &str) -> Result<(), CliError> {
-    let path = Path::new(path);
+fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
+    let path = path.as_ref();
     let (parent, name) = json_parent_and_name(path)?;
 
     let mut created = None;
@@ -257,13 +338,13 @@ fn write_json_file(path: &str, json: &str) -> Result<(), CliError> {
                 created = Some((file, temp));
                 break;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_at(path, error).into()),
         }
     }
     let Some((mut file, temp)) = created else {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
+            ErrorKind::AlreadyExists,
             "could not reserve a temporary diagnostic output file",
         )
         .into());
@@ -327,7 +408,7 @@ fn process_checkpoint_chunk(
     cp.trailing_bytes += decoded.metadata.trailing_bytes;
     cp.net.absorb(&mut decoded.pass.reader.into_stats());
     cp.failures
-        .absorb(&mut decoded.pass.channels.take_failure_aggregate());
+        .absorb(decoded.pass.channels.take_failure_aggregate());
 
     cp.chunks += 1;
     cp.frames += u64::from(decoded.pass.frames);
@@ -520,5 +601,84 @@ mod tests {
             Some(b"previous complete report".as_slice())
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// A replay with a preamble and no chunk: `run` reaches publication.
+    #[cfg(unix)]
+    fn chunkless_replay(dir: &vrf_testkit::TestDir) -> std::path::PathBuf {
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, vrf_testkit::replay_preamble()).unwrap();
+        source
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_output_publishes_through_a_symlink() {
+        let dir = vrf_testkit::TestDir::temp();
+        let source = chunkless_replay(&dir);
+        let target = dir.join("target.json");
+        let link = dir.join("link.json");
+        std::fs::write(&target, b"previous report").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        super::run(source.to_str().unwrap(), link.to_str(), false).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        let published = std::fs::read(&target).unwrap();
+        assert!(
+            published.starts_with(b"{"),
+            "the target kept the old report"
+        );
+    }
+
+    /// The input is no replay, so any decode attempt would report that instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_json_destination_is_refused_before_decoding() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, b"not a replay").unwrap();
+        let directory = dir.join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let to_directory = dir.join("to-directory");
+        symlink(&directory, &to_directory).unwrap();
+        let to_fifo = dir.join("to-fifo");
+        symlink(&fifo, &to_fifo).unwrap();
+
+        for destination in [&directory, &fifo, &to_directory, &to_fifo] {
+            let error = super::run(source.to_str().unwrap(), destination.to_str(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("not a regular file"),
+                "{destination:?}: {error}"
+            );
+        }
+        assert!(std::fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        assert!(std::fs::symlink_metadata(&to_fifo).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_json_link_is_refused_before_decoding() {
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, b"not a replay").unwrap();
+        let missing = dir.join("missing.json");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        let error = super::run(source.to_str().unwrap(), link.to_str(), false)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("link to nothing"), "{error}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(!missing.exists());
     }
 }

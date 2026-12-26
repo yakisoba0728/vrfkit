@@ -125,6 +125,59 @@ class ComparisonTests(unittest.TestCase):
                 self.assertIsNone(empty[key][name])
                 self.assertIsNone(piece[key][name])
 
+    def test_missing_wall_parameter_is_unknown_unless_another_hit_proves_it(self):
+        e = compare.Reports()
+        e.add(report(False, wall=False))
+        base = hit(11)
+        del base["parameters"]["bIsWallPenetration"]
+        for batch, expected in (([base], None), ([hit(12, wall=False), base], None),
+                                ([base, hit(13)], True), ([hit(14, wall=False)], False)):
+            overall, region = e.groups(batch)
+            for row in (overall, region):
+                self.assertIs(row["any_wall_penetration"], expected)
+            self.assertIs(region["dealt"]["wall_agrees"], None if expected is None else not expected)
+
+    def test_unknown_participants_and_reporters_have_distinct_counts(self):
+        e = compare.Reports()
+        e.add(report(False, target=None))
+        e.add(dict(report(False), reporter=None))
+        self.assertEqual(list(e.groups([])), [])
+        self.assertEqual(e.counts["unidentified_participants"], 1)
+        self.assertEqual(e.counts["unidentified_reporters"], 1)
+
+    def test_unreliable_counters_keep_their_rows_and_give_no_sum(self):
+        for basis, pts in (("decreased", 40.), ("unknown", 70.)):
+            s, e = history.History(), compare.Reports()
+            e.add(report(False, stream=s, pts=50.))
+            later = report(False, stream=s if basis == "decreased" else history.History(), patch=True,
+                           first=250, time=200, pts=pts)
+            self.assertEqual(later["views"][0]["interactions"][0]["dealt"]["basis"], basis)
+            e.add(later)
+            e.add(report(False, first=350, time=200, pts=35.))
+            row = next(r for r in e.groups([hit(201, time=200)]) if r["time_ms"] == 200 and r["region"] is None)
+            self.assertEqual(row["dealt"]["report_row_ordinals"], [250, 350])
+            self.assertEqual((row["dealt"]["hit_change"], row["dealt"]["damage_change"]), (None, None))
+            self.assertIsNone(row["dealt"]["hit_count_agrees"])
+            self.assertIsNone(row["dealt"]["kill_agrees"])
+            self.assertEqual(row["dealt"][basis + "_row_ordinals"], [250])
+            self.assertGreaterEqual(e.counts[basis + "_counter_bases"], 1)
+
+    def test_a_hit_booked_to_its_victim_pairs_with_its_damage_call_once(self):
+        e, booked = compare.Reports(), compare.SelfBooked()
+        e.add(report(False, source=90, target=90))
+        e.add(report(True, source=90, target=90, first=160))
+        for row in e.groups([hit(70, source=30, target=90)]):
+            booked.add(row)
+        self.assertEqual(booked.pairs(), 2)
+        for changed in (dict(source=90), dict(dealt=49.), dict(taken=49.)):
+            other, unpaired = compare.Reports(), compare.SelfBooked()
+            other.add(report(False, source=90, target=90))
+            other.add(report(True, source=90, target=90, first=160))
+            damage = [hit(70, target=90, **changed)]
+            for row in other.groups(damage):
+                unpaired.add(row)
+            self.assertEqual(unpaired.pairs(), 0, changed)
+
     def test_assists_do_not_filter_disagreement_or_use_an_unrelated_victim(self):
         e = compare.Reports()
         e.add(report(False, source=200, assist=14))

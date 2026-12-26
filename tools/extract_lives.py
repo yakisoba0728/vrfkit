@@ -12,6 +12,7 @@ import sys
 from ability_bindings import event_rows
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import combat_stream
 from inventory_slots import BUILDS
 from life_calls import RAISE, RESET
@@ -30,12 +31,7 @@ from wire_bits import PendingRows
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
-SOURCES = (*combat_stream.SOURCES, "extract_lives.py", "life_calls.py", "life_history.py", "life_events.py",
-           "life_links.py", "life_damage.py", "life_motion.py", "life_reports.py", "life_snapshots.py",
-           "life_stream.py", "temporary_deaths.py", "temporary_sections.py", "temporary_signatures.py",
-           "resource_history.py", "resource_respawns.py", "team_state.py", "armor_wire.py", "ability_bindings.py",
-           "extract_kill_ledger.py", "kill_state.py", "recovered_rpcs.py", "reload_evidence.py",
-           "rpc_signatures.py", "state_rpc_signatures.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("events", "references", "inventory", "reports", "calls", "damage", "episodes", "snapshots")
 COUNTS = (*OUTPUTS, "rejected", "call_rows", "damage_rows", "resets", "reset_writes", "following_movement",
           "yaw_matches", "revivals", "self_revivals", "revival_reports", "revival_ultimates", "revival_kills",

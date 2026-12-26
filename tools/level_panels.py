@@ -7,6 +7,7 @@ stop needs its partner. A play needs a mapped interaction and user update.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -16,8 +17,9 @@ from atomic_io import load_manifest
 from hold_interactions import CHANGES, USER, user_values
 from level_evidence import level_identity
 import rpc_signatures as sig
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
+COLUMNS = [*actions.COLUMNS, "value_f64", "value_bool"]
 PHASE = "MulticastSetPhase.NewPhase"
 CLIENT_PHASE = "ClientGamePhaseBegin.NewPhase"
 STATES = {
@@ -38,9 +40,8 @@ class PanelEvidence:
         self.updates = defaultdict(list)
         self.inputs = defaultdict(list)
 
-    @classmethod
-    def read(cls, export, timeline, schema, registry, actors):
-        evidence = cls(timeline, schema, registry, actors)
+    @staticmethod
+    def _mask(schema, registry):
         ids = pa.array([i for i, (name, _) in registry.items() if (name or "").startswith(sig.PANEL_PREFIX)],
                        pa.uint32())
         has_play = 0 in schema.declarations.get(sig.GYM + sig.CNC, {})
@@ -54,25 +55,49 @@ class PanelEvidence:
                 select = pc.or_kleene(select, text_mask(batch, "group_path", pc.equal, USER))
             return select
 
-        for i, r in iter_selected(export / "fields.parquet", [*actions.COLUMNS, "value_f64", "value_bool"], mask):
-            actor = r["actor_net_guid"]
-            if r["field_name"] == PHASE:
-                evidence.phases.append((i, r))
-            elif r["field_name"] == CLIENT_PHASE:
-                evidence.client_phases[r["time_ms"]].append((i, r))
-            elif r["group_path"] == USER:
-                evidence.updates[r["time_ms"]].append((i, r))
-            elif r["field_name"] == sig.UNRESOLVED:
-                evidence.calls[r["time_ms"]].append((i, r))
-            else:
-                evidence.openings[actor, r["packet_id"]].append((i, r))
+        return mask, has_play
+
+    @classmethod
+    def pending(cls, schema, registry, limit_bytes):
+        mask, has_play = cls._mask(schema, registry)
+        fields = PendingTuples(mask, COLUMNS, limit_bytes=limit_bytes)
+        inputs = actions.pending_rows(limit_bytes=limit_bytes) if has_play else None
+        return fields, inputs
+
+    @classmethod
+    def read(cls, export, timeline, schema, registry, actors, *, pending=None):
+        evidence = cls(timeline, schema, registry, actors)
+        path = export / "fields.parquet"
+        if pending is None:
+            mask, has_play = cls._mask(schema, registry)
+            rows, inputs = iter_selected(path, COLUMNS, mask), None
+        else:
+            fields, inputs = pending
+            rows, has_play = fields.dict_rows(path), inputs is not None
+        with closing(rows):
+            evidence._observe(rows)
         if has_play:
             manifest = load_manifest(export)
-            for record in actions.observations(export, manifest, Counter(), Counter()):
-                data, mapped = record["input"], record["association"]
-                if data and data["tag"] == 10 and mapped["status"] == "mapped":
-                    evidence.inputs[mapped["character_net_guid"]].append(record)
+            with closing(actions.observations(export, manifest, Counter(), Counter(), collected=inputs)) as records:
+                for record in records:
+                    data, mapped = record["input"], record["association"]
+                    if data and data["tag"] == 10 and mapped["status"] == "mapped":
+                        evidence.inputs[mapped["character_net_guid"]].append(record)
         return evidence
+
+    def _observe(self, rows):
+        for i, r in rows:
+            actor = r["actor_net_guid"]
+            if r["field_name"] == PHASE:
+                self.phases.append((i, r))
+            elif r["field_name"] == CLIENT_PHASE:
+                self.client_phases[r["time_ms"]].append((i, r))
+            elif r["group_path"] == USER:
+                self.updates[r["time_ms"]].append((i, r))
+            elif r["field_name"] == sig.UNRESOLVED:
+                self.calls[r["time_ms"]].append((i, r))
+            else:
+                self.openings[actor, r["packet_id"]].append((i, r))
 
     def _opening(self, row, start):
         actor, packet = row["actor_net_guid"], start["packet_id"]

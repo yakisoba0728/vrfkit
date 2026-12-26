@@ -13,6 +13,8 @@ layouts and route-specific coverage.
 
 ## Work from one export
 
+These tools are newer than the 0.9.0 tag. Use a `main` checkout.
+
 ```bash
 vrfkit export match.vrf --out match-export --checkpoints
 python tools/check_preserved_windows.py --export-dir match-export

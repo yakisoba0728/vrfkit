@@ -76,7 +76,7 @@ A runnable Python read of an export is in
 Resolved, point-in-time records. Each is a snapshot at the revision it names;
 none is a claim that the current tree still matches it. Their facts that still
 matter live in the active docs above (for example, the `FocusProjectiles` route
-is summarized in [`DATA.md`](DATA.md#focusprojectiles-route-in-brief)).
+is summarized in [`DATA.md`](DATA.md#structured-array-children)).
 
 | Document | What it covers |
 |---|---|

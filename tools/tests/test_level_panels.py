@@ -74,7 +74,7 @@ def panels(play=False, early=False):
     return rows
 
 
-def report(root, rows, *, registry=REG, declarations=DECL, build=BUILD):
+def source(root, rows, *, registry=REG, declarations=DECL, build=BUILD):
     src = fixture(root, rows, declarations=declarations)
     manifest = src / "manifest.json"
     doc = json.loads(manifest.read_text(encoding="utf-8"))
@@ -90,7 +90,11 @@ def report(root, rows, *, registry=REG, declarations=DECL, build=BUILD):
                                          for a, (n, p) in registry.items()]), src / "net_guids.parquet")
     pq.write_table(pa.table({"group_path": list(SLOTS), "declared_slots": [2, 15, 9]}),
                    src / "checkpoint_export_groups.parquet")
-    receipt = reader.extract(src, root / "report")
+    return src
+
+
+def report(root, rows, **kwargs):
+    receipt = reader.extract(source(root, rows, **kwargs), root / "report")
     return receipt, calls(root / "report")
 
 
@@ -114,6 +118,16 @@ class SignatureTests(unittest.TestCase):
 
 
 class PanelTests(TempDirTestCase):
+    def test_objects_states_panels_controls_and_commands_share_one_scan(self):
+        # The barrier tracks phases and the state machine tracks commands
+        # on actor 101. Neither changes the panel's independent evidence.
+        registry = {**REG, 211: ("SoundBarrierMarker7", 103),
+                    212: ("StartTeleportAndCheckDestination_TeleportExecute", 101)}
+        src = source(self.tmp(), panels(True), registry=registry)
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            reader.extract, src, 1, 5, limit="extract_recovered_rpcs.PENDING_LIMIT")
+        self.assertEqual(receipt["functions"], {"PlaySequence": 1, "StopSequence": 2})
+
     def test_malformed_manifest_is_refused_and_absent_is_fine_without_play(self):
         src = fixture(self.tmp(), [], declarations=DECL)
         manifest, play = src / "manifest.json", reader.Schema(BUILD, DECL, {})

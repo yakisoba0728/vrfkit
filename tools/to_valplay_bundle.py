@@ -4,7 +4,8 @@ Writes the events.ndjson, movement.ndjson and manifest.json that valplay's
 compute_metrics.py consumes; only the serialization is bridged, no metric is
 reimplemented. Replicated properties group by (packet_id, actor, object,
 group_path) into export_group_received events; RPCs (group_path contains
-'_ClassNetCache') by (packet_id, actor, object, group_path, handle) into rpc_received.
+'_ClassNetCache') use the same identity plus handle, time and channel. Repeated
+parameter declarations or a restart at a known first parameter split calls.
 A shot RPC also becomes a valorant_shot_received event: its effect blobs are
 decoded with the manifest's gameplay-tag table, and the gun is the
 FiringState subobject's outer (net_guids.parquet) named from its class path
@@ -29,7 +30,7 @@ import struct as _struct
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, deque
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
@@ -48,7 +49,7 @@ from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_file, is_link,  # noqa: E402
                        load_manifest, path_exists, path_lexists, remove_tree, require_descendant,
                        strict_json_loads)
-from export_scan import declaration_groups  # noqa: E402
+from export_scan import declaration_groups, is_u32  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, finite_vector_text,  # noqa: E402
                        read_net_guids, read_parquet, require_projection, uint32_column, valid_window)
 
@@ -189,6 +190,14 @@ class _Tally(dict):
     REASONS = {
         "unnamed_property_rows":
             "property rows with no field name (value dropped)",
+        "empty_property_rows":
+            "named property rows with neither a value nor raw bits",
+        "empty_rpc_parameters":
+            "named RPC parameters with neither a value nor raw bits",
+        "untyped_shot_booleans":
+            "shot flags still represented by a raw blob",
+        "effect_framing_deviations":
+            "shot effect arrays with invalid framing or unreadable declared members",
         "unnamed_rpc_rows":
             "RPC rows with no field name (parameter dropped)",
         "unnamed_rpc_invocations":
@@ -233,6 +242,13 @@ class _Tally(dict):
         "damaged_bone_undecoded":
             "DamagedBone values the parser could not decode (published as "
             "null, never guessed from the raw bytes)",
+        "non_finite_event_values":
+            "NaN/Infinity numbers written to events.ndjson (strict JSON "
+            "parsers reject their lines)",
+        "effect_duplicate_tags":
+            "shot effect values replaced by a later value of the same tag",
+        "shot_attack_vectors_unpublished":
+            "shot attack vectors numbered outside 1 to 15 (not published)",
     }
 
     def __init__(self):
@@ -284,6 +300,22 @@ def _f32_shortest(value):
 
 #: One reused encoder: `json.dumps` with kwargs builds one per call (1.8 s).
 _JSON = json.JSONEncoder(separators=(',', ':'), ensure_ascii=True)
+#: `_JSON` that raises ValueError on NaN and Infinity: detecting them costs nothing.
+_FINITE_JSON = json.JSONEncoder(separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+
+
+def _event_json(value, tally: "_Tally") -> str:
+    """`_JSON.encode(value)` for events.ndjson, counting its non-finite numbers
+    one by one; the same letters inside a string do not count."""
+    try:
+        return _FINITE_JSON.encode(value)
+    except ValueError:
+        text = _JSON.encode(value)
+        found = []
+        json.loads(text, parse_constant=found.append)
+        tally.bump("non_finite_event_values", len(found))
+        return text
+
 
 #: The movement record as `_JSON.encode` wrote its dict, one `%s` per slot:
 #: time_ms, character_net_guid, then `_MOVEMENT_COLUMNS[3:]` in order.
@@ -544,16 +576,25 @@ _EFFECT_VECTORS = _EffectArraySpec(11, 12, _read_effect_vector)
 _EFFECT_OBJECTS = _EffectArraySpec(15, 16, _BitReader.read_int_packed)
 
 
+def _read_leaf(read, payload: _BitReader):
+    """The value that exactly fills its declared window, else None: Rust rejects
+    an under-read (a widened member) as it does an over-read."""
+    try:
+        value = read(payload)
+    except (EOFError, ValueError):
+        return None
+    return value if payload.pos == payload.end else None
+
+
 def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
                             tally=None):
     """Decode one effect value array -> list of (tag_index, value) tuples.
 
     ``spec.read_value`` must raise on a short read, not return a sentinel:
-    a failed read leaves the earlier value untouched. Each leaf reader ends
-    at its declared payload boundary. An independent port of effect.rs over the raw
-    blob: where Rust rejects a blob whole, this keeps what it decoded and
-    counts the two shapes that fabricate values downstream, a half-read pair
-    (dropped by `_decode_effect_blob`) and any bit left after the loop.
+    a failed read leaves the earlier value untouched. Each leaf reader must
+    end at its declared payload boundary. Keep usable pairs on malformed
+    input. Count the affected blob once, independently of incomplete pairs
+    and residual bits.
     """
     r = _BitReader(data, bit_count)
     try:
@@ -564,30 +605,45 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
     # residual check; count 0 enters the loop to consume Rust's terminator.
     framed = count is not None and count <= 256
     elements = [(None, None)] * count if framed else []
+    deviation = not framed
+    array_end = count == 0
+    previous = -1
     while framed and r.pos < r.end:
         try:
             enc_idx = r.read_int_packed()
         except (EOFError, ValueError):
+            deviation = True
             break
         if enc_idx == 0:
+            array_end = True
             if r.end - r.pos == 8:
                 try:
-                    r.read_int_packed()
+                    if r.read_int_packed() != 0:
+                        deviation = True
                 except (EOFError, ValueError):
-                    pass
+                    deviation = True
             break
         idx = enc_idx - 1
         if idx >= count:
+            deviation = True
             break
-        tag = None
-        val = None
+        if idx <= previous:
+            deviation = True
+        previous = idx
+        tag = val = None
+        fields = 0
+        element_end = False
         while r.pos < r.end:
             try:
                 enc_h = r.read_int_packed()
             except (EOFError, ValueError):
                 break
             if enc_h == 0:
+                element_end = True
                 break
+            fields += 1
+            if fields > 8:  # vrf-decode MAX_FIELDS_PER_ELEMENT
+                deviation = True
             handle = enc_h - 1
             try:
                 payload_bits = r.read_int_packed()
@@ -597,16 +653,22 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
                 break
             payload = r.take(payload_bits)
             if handle == spec.tag_handle:
-                try:
-                    tag = payload.read_int_packed()
-                except (EOFError, ValueError):
-                    pass
+                read = _read_leaf(_BitReader.read_int_packed, payload)
+                if read is None:
+                    deviation = True
+                else:
+                    tag = read
             elif handle == spec.value_handle:
-                try:
-                    val = spec.read_value(payload)
-                except (EOFError, ValueError):
-                    pass
+                read = _read_leaf(spec.read_value, payload)
+                if read is None:
+                    deviation = True
+                else:
+                    val = read
+        if not element_end:
+            deviation = True
         elements[idx] = (tag, val)
+    if deviation or not array_end or r.pos < r.end:
+        _bump(tally, "effect_framing_deviations")
     # A declared slot missing either half, never visited or lost mid-read, is
     # a pair `_decode_effect_blob` drops.
     half_read = sum(1 for tag, val in elements if tag is None or val is None)
@@ -631,7 +693,10 @@ def _decode_effect_blob(blob: _EffectBlob | None, spec: _EffectArraySpec,
     for tag_idx, val in _decode_effect_elements(blob.data, blob.bit_count, spec,
                                                 tally):
         if tag_idx is not None and val is not None:
-            decoded[tag_table.get(tag_idx, str(tag_idx))] = val
+            tag = tag_table.get(tag_idx, str(tag_idx))
+            if tag in decoded:
+                _bump(tally, "effect_duplicate_tags")
+            decoded[tag] = val
     return decoded
 
 
@@ -691,7 +756,88 @@ class _ShotContext(NamedTuple):
     guid_class: dict = {}
 
 
-_ATTACK_KEYS = tuple(f"FiringState.AttackVector.{i}" for i in range(1, 16))
+_ATTACK_PREFIX = "FiringState.AttackVector."
+_ATTACK_KEYS = tuple(f"{_ATTACK_PREFIX}{i}" for i in range(1, 16))
+
+
+def _wire_bool(value, absent: bool, tally):
+    """A wire bool, `absent` when not sent; an untyped {BitCount, Data} blob
+    passes through, since bool() of it would publish a zero bit as true."""
+    if value is None:
+        return absent
+    if isinstance(value, dict):
+        _bump(tally, "untyped_shot_booleans")
+    return bool(value) if isinstance(value, int) else value
+
+
+def _shot_call_values(params: dict, tally) -> dict:
+    """The shot members taken from the RPC's own parameters, in output order."""
+    start_time = params.get("StartMovementTime")
+    alliance = params.get("AllianceFilter")
+    # Only an int is an enum ordinal; anything else (the {BitCount, Data} blob
+    # of an untyped field) passes through unchanged, like every shot param.
+    if isinstance(alliance, int):
+        alliance = ALLIANCE_MAP.get(alliance, f"alliance_unknown_{alliance}")
+    return {
+        "effect_id": params.get("EffectID"),
+        # Float32 (as is random_seed): the reference prints the shortest
+        # round-trip (12.780108), not the widened value.
+        "start_movement_time": _f32_shortest(start_time)
+        if isinstance(start_time, float) else start_time,
+        "source_id": params.get("SourceID"),
+        "is_local_effect": _wire_bool(params.get("bLocalEffect"), False, tally),
+        "is_transient": _wire_bool(params.get("bTransient"), True, tally),
+        "wait_on_replication_actor": params.get("WaitOnReplicationActor") or 0,
+        # Null when absent, as in the reference: a default merges two states.
+        "alliance_filter": alliance,
+        "location": _parse_vector_or_zero(_shot_geometry(params, "248"), tally),
+        "rotation": _parse_rotation(_shot_geometry(params, "249"), tally),
+    }
+
+
+def _shot_effect_values(floats: dict, objects: dict, vectors: dict, tally) -> dict:
+    """The shot members decoded from the three effect blobs, in output order."""
+    def integral(key):
+        value = floats.get(key)
+        return None if value is None else int(value)
+
+    attack = [{"x": x, "y": y, "z": z} for x, y, z in
+              (vectors[key] for key in _ATTACK_KEYS if key in vectors)]
+    if len(vectors) > len(attack):
+        _bump(tally, "shot_attack_vectors_unpublished", sum(
+            key.startswith(_ATTACK_PREFIX) and key not in _ATTACK_KEYS for key in vectors))
+    random_seed = floats.get("FiringState.RandomSeed")
+    tracer_opt = floats.get("FiringState.TracerOption")
+    if tracer_opt is not None:
+        tracer_opt = int(tracer_opt) if tracer_opt == int(tracer_opt) else tracer_opt
+    return {
+        "ammo_remaining": integral("FiringState.AmmoRemaining"),
+        # Null when absent: a default of 1 would rewrite a genuine 0, and
+        # compute_metrics.py reads it with no default of its own.
+        "num_projectiles": integral("FiringState.NumProjectiles"),
+        "random_seed": _f32_shortest(random_seed)
+        if isinstance(random_seed, float) else random_seed,
+        "tracer_option": tracer_opt,
+        "burst_shot_number": floats.get("FiringState.BurstShotNumber"),
+        "yaw_switch": floats.get("FiringState.YawSwitch"),
+        "firing_player_state": objects.get("FiringState.FiringPlayerState"),
+        "firing_state": objects.get("FiringState.FiringState"),
+        "attack_vectors": attack,
+    }
+
+
+def _shot_equippable(ctx: _ShotContext, firing_state) -> dict | None:
+    """FiringState's outer is the gun; null, never guessed, when the chain does
+    not reach a known equippable."""
+    if not firing_state:
+        return None
+    hit = _resolve_equippable(firing_state, ctx.guid_outer, ctx.guid_path,
+                              ctx.guid_class)
+    if hit is None:
+        return None
+    owner_guid, name, category, class_path = hit
+    return {"net_guid": owner_guid, "name": name, "category": category,
+            "class_path": class_path}
 
 
 def _build_shot_event(
@@ -709,94 +855,18 @@ def _build_shot_event(
     objects = _decode_effect_blob(blobs.objects, _EFFECT_OBJECTS, tag_table, tally)
     vectors = _decode_effect_blob(blobs.vectors, _EFFECT_VECTORS, tag_table, tally)
 
-    location = _shot_geometry(scalar_params, "248")
-    rotation = _shot_geometry(scalar_params, "249")
-    effect_id = scalar_params.get("EffectID")
-    source_id = scalar_params.get("SourceID")
-    start_time = scalar_params.get("StartMovementTime")
-    is_local = scalar_params.get("bLocalEffect")
-    is_transient = scalar_params.get("bTransient")
-    wait_on = scalar_params.get("WaitOnReplicationActor")
-    alliance = scalar_params.get("AllianceFilter")
-
-    loc_obj = _parse_vector_or_zero(location, tally)
-    rot_obj = _parse_rotation(rotation, tally)
-
-    attack_vectors = [{"x": x, "y": y, "z": z} for x, y, z in
-                      (vectors[key] for key in _ATTACK_KEYS if key in vectors)]
-
-    burst = floats.get("FiringState.BurstShotNumber")
-    yaw_switch = floats.get("FiringState.YawSwitch")
-
-    ammo = floats.get("FiringState.AmmoRemaining")
-    if ammo is not None:
-        ammo = int(ammo)
-
-    num_proj = floats.get("FiringState.NumProjectiles")
-    if num_proj is not None:
-        num_proj = int(num_proj)
-
-    random_seed = floats.get("FiringState.RandomSeed")
-    tracer_opt = floats.get("FiringState.TracerOption")
-    if tracer_opt is not None:
-        tracer_opt = int(tracer_opt) if tracer_opt == int(tracer_opt) else tracer_opt
-
-    firing_player = objects.get("FiringState.FiringPlayerState")
-    firing_state = objects.get("FiringState.FiringState")
-
-    # FiringState's outer is the gun; null, never guessed, when the chain does
-    # not reach a known equippable.
-    equippable = None
-    if firing_state:
-        hit = _resolve_equippable(firing_state, ctx.guid_outer, ctx.guid_path,
-                                  ctx.guid_class)
-        if hit is not None:
-            owner_guid, name, category, class_path = hit
-            equippable = {
-                "net_guid": owner_guid,
-                "name": name,
-                "category": category,
-                "class_path": class_path,
-            }
-
+    call = _shot_call_values(scalar_params, tally)
+    effect = _shot_effect_values(floats, objects, vectors, tally)
+    firing_state = effect["firing_state"]
     fire_mode, fire_mode_evidence = _resolve_fire_mode(
-        firing_state, source_id, ctx.guid_outer, ctx.guid_path)
-
-    # Only an int is an enum ordinal; anything else (the {BitCount, Data} blob
-    # of an untyped field) passes through unchanged, like every shot param.
-    alliance_str = alliance
-    if isinstance(alliance, int):
-        alliance_str = ALLIANCE_MAP.get(alliance, f"alliance_unknown_{alliance}")
+        firing_state, call["source_id"], ctx.guid_outer, ctx.guid_path)
 
     shot = {
-        "effect_id": effect_id,
-        # Float32 (as is random_seed): the reference prints the shortest
-        # round-trip (12.780108), not the widened value.
-        "start_movement_time": _f32_shortest(start_time)
-        if isinstance(start_time, float) else start_time,
-        "source_id": source_id,
-        "is_local_effect": bool(is_local),
-        "is_transient": True if is_transient is None else bool(is_transient),
-        "wait_on_replication_actor": wait_on or 0,
-        # Null when absent, as in the reference: a default merges two states.
-        "alliance_filter": alliance_str,
-        "location": loc_obj,
-        "rotation": rot_obj,
-        "ammo_remaining": ammo,
-        # Null when absent: a default of 1 would rewrite a genuine 0, and
-        # compute_metrics.py reads it with no default of its own.
-        "num_projectiles": num_proj,
-        "random_seed": _f32_shortest(random_seed)
-        if isinstance(random_seed, float) else random_seed,
-        "tracer_option": tracer_opt,
-        "burst_shot_number": burst,
-        "yaw_switch": yaw_switch,
-        "firing_player_state": firing_player,
-        "firing_state": firing_state,
-        "attack_vectors": attack_vectors,
+        **call,
+        **effect,
         # An equippable GUID in the blob: never populated (0 of 2,647 shots).
         "effect_equippable": None,
-        "equippable": equippable,
+        "equippable": _shot_equippable(ctx, firing_state),
         "fire_mode": fire_mode,
         "fire_mode_evidence": fire_mode_evidence,
     }
@@ -889,7 +959,7 @@ def _declared_names(manifest: dict, *, include_tags=False) -> dict[str, dict[int
     safely use the legacy table since adding a member shifts later handles.
     """
     names = {}
-    if "net_field_export_groups" not in manifest:
+    if manifest.get("net_field_export_groups") is None:
         return names
     for path, fields in declaration_groups(manifest, allow_missing_fields=True):
         if COMBAT_REPORT_GROUP not in path and not (include_tags and path == TAG_GROUP):
@@ -1145,13 +1215,6 @@ _DAMAGE_PARAM_RENAMES = {
 }
 
 
-def _normalize_rpc_param(rpc_name: str, param: str, value, is_raw: bool,
-                         tally=None) -> dict | None:
-    """`_rpc_param_pair` as the one-member dict it describes."""
-    pair = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
-    return None if pair is None else {pair[0]: pair[1]}
-
-
 def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
                     tally=None) -> tuple | None:
     """Rename/reshape one RPC parameter to the reference format as
@@ -1305,6 +1368,7 @@ class _FieldColumns(NamedTuple):
     handle: object
     field_name: list
     rpc_keys: dict
+    checksums: object
     bit_count: object
     raw_bits: list
     typed: list
@@ -1316,8 +1380,8 @@ class _FieldColumns(NamedTuple):
     flat_number: bytearray
 
 
-#: The columns `_load_field_columns` reads: not `compatible_checksum`, which
-#: nothing here consumes, and not whatever a future export adds.
+#: Required projection. Compatible checksums disambiguate repeated parameter
+#: names on current exports. Legacy tables can omit the column.
 _FIELD_COLUMNS = (
     "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
     "group_path", "handle", "field_name", "bit_count", "raw_bits",
@@ -1430,6 +1494,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     ints = {name: array.array("I") for name in
             ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
     obj = array.array("q")
+    checksums = array.array("q")
     group_ids = array.array("q")
     bit_count = array.array("I")
     bit_count_nulls = None
@@ -1469,6 +1534,9 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         if guids.null_count:
             guids = pc.fill_null(guids, -1)
         obj.frombytes(_column_bytes(guids))
+        if "compatible_checksum" in batch.schema.names:
+            crc = uint32_column(batch.column("compatible_checksum"), "compatible_checksum", "fields")
+            checksums.frombytes(_column_bytes(pc.fill_null(pc.cast(crc, pa.int64()), -1)))
         group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index, flags))
         raw = batch.column("raw_bits")
         # A fallback blob for an untyped field, or a name that requests
@@ -1492,12 +1560,64 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         obj=obj,
         channel=ints["channel_index"],
         group_id=group_ids, group_names=list(group_index), handle=ints["handle"],
-        field_name=lists["field_name"], rpc_keys=rpc_keys,
+        field_name=lists["field_name"], rpc_keys=rpc_keys, checksums=checksums,
         bit_count=bit_count_nulls if bit_count_nulls is not None else bit_count,
         raw_bits=lists["raw_bits"],
         typed=lists["typed"], has_bool=bool_flags, multiple=multiple,
         class_net_cache=flags, unresolved=unresolved_flags, named=named_flags, flat_number=flat_numbers,
     )
+
+
+def _rpc_first_parameters(manifest):
+    """Keys known only at parameter handle zero, even across inherited calls."""
+    first, other = set(), set()
+    if manifest.get("net_field_export_groups") is None:
+        return first
+    for path, fields in declaration_groups(manifest, allow_missing_fields=True):
+        _, colon, function = path.rpartition(":")
+        if not colon or not function:
+            continue
+        for field in fields:
+            name, crc = field.get("name"), field.get("compatible_checksum")
+            handle = field.get("handle")
+            if isinstance(name, str) and is_u32(crc):
+                key = (function + "." + name, crc)
+                (first if is_u32(handle) and handle == 0 else other).add(key)
+    return first - other
+
+
+def _split_rpc_rows(cols, rows, change, first_parameters):
+    """Mark observable call boundaries within each packet/object/function.
+
+    The export has no invocation number. Distinct declarations can share a
+    name, but a repeated declaration begins a new call. A parameter's array
+    children precede it, and a truncated call can end in a bare raw row.
+    """
+    starts = numpy.flatnonzero(change)
+    ends = numpy.append(starts[1:], len(rows))
+    multi = ends - starts > 1
+    indices = memoryview(rows)
+    names, checksums = cols.field_name, cols.checksums
+    for begin, end in zip(starts[multi].tolist(), ends[multi].tolist()):
+        seen = set()
+        children = None
+        for pos in range(begin, end):
+            i = indices[pos]
+            name = names[i]
+            if not name:
+                children = None
+                continue
+            if "[" in name:
+                parent = name.split("[", 1)[0]
+                if children is None or children[0] != parent:
+                    children = (parent, pos)
+                continue
+            key = (name, checksums[i] if checksums else -1)
+            if key in seen or (seen and key in first_parameters):
+                change[children[1] if children and children[0] == name else pos] = True
+                seen.clear()
+            seen.add(key)
+            children = None
 
 
 class _RowGroups:
@@ -1508,7 +1628,7 @@ class _RowGroups:
 
     __slots__ = ("rows", "starts", "order", "_ordered_starts", "_ordered_ends", "_view")
 
-    def __init__(self, rows, keys):
+    def __init__(self, rows, keys, *, rpc=None, first_parameters=()):
         # lexsort is stable, so a group's rows stay ascending and its first
         # element is its first row; the last key is the primary one.
         sorted_at = numpy.lexsort(keys[::-1]) if len(rows) else numpy.empty(0, dtype=numpy.intp)
@@ -1519,6 +1639,8 @@ class _RowGroups:
             for key in keys:
                 key = key[sorted_at]
                 change[1:] |= key[1:] != key[:-1]
+        if rpc is not None and len(rows):
+            _split_rpc_rows(rpc, self.rows, change, first_parameters)
         self.starts = numpy.flatnonzero(change)
         ends = numpy.append(self.starts[1:], len(rows)).astype(numpy.int64)
         self.order = numpy.argsort(self.rows[self.starts], kind="stable")
@@ -1554,7 +1676,7 @@ def _packed_key(high, low) -> numpy.ndarray:
     return (high.astype(numpy.uint64) << numpy.uint64(32)) | low.astype(numpy.uint64)
 
 
-def _group_rows(cols: _FieldColumns):
+def _group_rows(cols: _FieldColumns, first_parameters=()):
     """Group field rows into property and RPC (group_path contains
     '_ClassNetCache') groups of row indices, in one pass: the groups' first-row
     order decides how events tying on (packet_id, time_ms) are written."""
@@ -1578,7 +1700,10 @@ def _group_rows(cols: _FieldColumns):
                 | group[rows].astype(numpy.uint64)]
         if with_handle:
             keys.append(handle[rows].astype(numpy.uint64))
-        groups.append(_RowGroups(rows, keys))
+            keys.append(_packed_key(numpy.asarray(cols.time_ms)[rows],
+                                    numpy.asarray(cols.channel)[rows]))
+        groups.append(_RowGroups(rows, keys, rpc=cols if with_handle else None,
+                                 first_parameters=first_parameters))
     return groups[0], groups[1], int(numpy.count_nonzero(unresolved))
 
 
@@ -1608,16 +1733,24 @@ class _EventPlan:
         self.kinds += bytes([kind]) * len(packets)
         self.slots.frombytes(numpy.arange(len(packets), dtype=numpy.int64).view(numpy.uint8))
 
-    def add_encoded(self, entries, through) -> None:
-        """Drain the packet-ordered actor or timeline entries through this window."""
+    def add_encoded(self, entries, through, counts=None) -> None:
+        """Drain the packet-ordered actor or timeline entries through this window;
+        with `counts`, each line written adds to `timeline_written`."""
         packets, times, lines = [], [], []
         while entries and (through is None or entries[0][0] <= through):
             packet, time_ms, line = entries.popleft()
             packets.append(packet)
             times.append(time_ms)
             lines.append(line)
-        if lines:
-            self.add_source(lambda slot: [lines[slot]], packets, times)
+        if not lines:
+            return
+
+        def build(slot):
+            if counts is not None:
+                counts.timeline_written += 1
+            return [lines[slot]]
+
+        self.add_source(build, packets, times)
 
 #: `actors.event` -> the bundle event type (`open` is actor_spawned). `dormant`
 #: suspends replication of a live actor, NOT a despawn: valplay pairs
@@ -1818,7 +1951,7 @@ def _spawn_axes(values, axes):
     static actor, which {0,0,0} would merge with real origin spawns)."""
     if all(value is None for value in values):
         return None
-    return {axis: 0 if value is None else _f32_shortest(value)
+    return {axis: None if value is None else _f32_shortest(value)
             for axis, value in zip(axes, values)}
 
 
@@ -1856,7 +1989,7 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
             event["archetype_path"] = archetype
             event["location"] = _spawn_axes((x, y, z), ("x", "y", "z"))
             event["rotation"] = _spawn_axes((pitch, yaw, roll), ("pitch", "yaw", "roll"))
-        entries.append((packet, time_ms, _JSON.encode(event)))
+        entries.append((packet, time_ms, _event_json(event, tally)))
     if verbose:
         print(f"  {len(entries):,} actor lifecycle events from actors.parquet")
         for name, count in sorted(counts.items()):
@@ -1865,11 +1998,11 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     return guid_class, deque(entries)
 
 
-def _number_text(value):
+def _number_text(value, tally):
     # JSON uses repr for finite floats and has distinct non-finite tokens.
     if type(value) is int or type(value) is float and math.isfinite(value):
         return repr(value)
-    return _JSON.encode(value)
+    return _event_json(value, tally)
 
 
 def _flat_payload_text(cols, row_indices, tally, quote):
@@ -1877,15 +2010,48 @@ def _flat_payload_text(cols, row_indices, tally, quote):
     names, values = cols.field_name, cols.typed
     if len(row_indices) == 1:
         i = row_indices[0]
-        return '{' + quote(names[i]) + ':' + _number_text(values[i]) + '}'
+        return '{' + quote(names[i]) + ':' + _number_text(values[i], tally) + '}'
     # A repeated key keeps its first position and its last value.
     payload = {names[i]: values[i] for i in row_indices}
     if len(payload) != len(row_indices):
         tally.bump("property_key_collisions", len(row_indices) - len(payload))
     # The C encoder is faster for larger objects.
     if len(payload) > 6:
-        return _JSON.encode(payload)
-    return '{' + ','.join([quote(k) + ':' + _number_text(v) for k, v in payload.items()]) + '}'
+        return _event_json(payload, tally)
+    return '{' + ','.join([quote(k) + ':' + _number_text(v, tally) for k, v in payload.items()]) + '}'
+
+
+def _indexed_containers(names, row_indices) -> set | None:
+    """Container rows' names: a row ("Rounds", "Sel[1].Att") arrives beside its
+    decoded elements, before or after them; every prefix ending at a '[' names
+    one, and the payload pass skips it at any depth."""
+    found = None
+    for ri in row_indices:
+        fn = names[ri]
+        if fn and '[' in fn:
+            if found is None:
+                found = set()
+            found.update(_container_names(fn))
+    return found
+
+
+def _publish_preferred_blob(payload, blob_state, name, value, is_raw, raw, bits, tally):
+    """One RAW_BLOB_PREFERRED row: publish its blob, or stand in for it."""
+    # A second row of this name replaces the first one's blob or
+    # stand-in below, or is dropped behind its blob.
+    if name in payload:
+        tally.bump("property_key_collisions")
+    if raw is not None:
+        blob = value if is_raw else _raw_blob(raw, bits)
+        blob["TypeName"] = RAW_BLOB_PREFERRED[name]
+        payload[name] = blob
+        blob_state[name] = True
+    else:
+        # Counted when the event is complete; a typed value goes
+        # in the blob's place (skipped visibly) unless one was built.
+        blob_state.setdefault(name, False)
+        if value is not None and not blob_state[name]:
+            payload[name] = value
 
 
 def _property_payload(cols, row_indices, tally, gp, combat_report_names):
@@ -1897,20 +2063,10 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
     col_raw = cols.raw_bits
     typed, multiple = cols.typed, cols.multiple
 
-    # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
-    # elements, before or after them; every prefix ending at a '[' names
-    # one, and the second pass skips it at any depth.
-    indexed_names = None
+    indexed_names = _indexed_containers(col_fn, row_indices)
     needs_padding_check = False
-    for ri in row_indices:
-        fn = col_fn[ri]
-        if fn and '[' in fn:
-            if indexed_names is None:
-                indexed_names = set()
-            indexed_names.update(_container_names(fn))
-
     payload = {}
-    blob_state = None  # {RAW_BLOB_PREFERRED name: blob built?}
+    blob_state = {}  # {RAW_BLOB_PREFERRED name: blob built?}
     for ri in row_indices:
         fn = col_fn[ri]
         if fn is None:
@@ -1919,29 +2075,15 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
         value, is_raw = _get_value(
             typed[ri], multiple[ri], col_raw[ri], col_bits[ri], tally
         )
-        type_name = RAW_BLOB_PREFERRED.get(fn)
-        if type_name is not None:
-            if blob_state is None:
-                blob_state = {}
-            # A second row of this name replaces the first one's blob or
-            # stand-in below, or is dropped behind its blob.
-            if fn in payload:
-                tally.bump("property_key_collisions")
-            raw = col_raw[ri]
-            if raw is not None:
-                blob = value if is_raw else _raw_blob(raw, col_bits[ri])
-                blob["TypeName"] = type_name
-                payload[fn] = blob
-                blob_state[fn] = True
-            else:
-                # Counted when the event is complete; a typed value goes
-                # in the blob's place (skipped visibly) unless one was built.
-                blob_state.setdefault(fn, False)
-                if value is not None and not blob_state[fn]:
-                    payload[fn] = value
+        if fn in RAW_BLOB_PREFERRED:
+            _publish_preferred_blob(payload, blob_state, fn, value, is_raw,
+                                    col_raw[ri], col_bits[ri], tally)
             continue
         # A container is skipped raw or typed: its elements carry the data.
-        if (indexed_names is not None and fn in indexed_names) or (value is None and not is_raw):
+        if indexed_names is not None and fn in indexed_names:
+            continue
+        if value is None and not is_raw:
+            tally.bump("empty_property_rows")
             continue
 
         # See "Combat report leaf labels".
@@ -1974,8 +2116,6 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
                 _count_overwrite(tally, payload[bare_name])
             payload[bare_name] = value
         elif parts[0][0] in RAW_BLOB_PREFERRED:
-            if blob_state is None:
-                blob_state = {}
             # A decoded member of a raw-blob field is not published (the
             # blob carries it), so one whose event built no blob is a loss.
             blob_state.setdefault(parts[0][0], False)
@@ -1983,8 +2123,7 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
             needs_padding_check = True
             _set_nested(payload, parts, value, tally)
 
-    if blob_state is not None:
-        _count_unbuilt_blobs(blob_state, tally)
+    _count_unbuilt_blobs(blob_state, tally)
     # Only a nested assignment or a decoded JSON value can introduce a list.
     if needs_padding_check:
         _drop_padding_elements(payload)
@@ -2002,22 +2141,57 @@ def _property_event(cols, row_indices, tally, quote, flat_number, combat_report_
     if flat_number and COMBAT_REPORT_GROUP not in gp:
         payload_text = _flat_payload_text(cols, row_indices, tally, quote)
     else:
-        payload_text = _JSON.encode(_property_payload(cols, row_indices, tally, gp, combat_report_names))
+        payload_text = _event_json(_property_payload(cols, row_indices, tally, gp, combat_report_names), tally)
     return ('{"type":"export_group_received","time_ms":%d,"export_group_path":%s,'
             '"actor_net_guid":%d,"object_net_guid":%d,"payload":%s}'
             % (ms, quote(gp), actor, obj if obj >= 0 else actor, payload_text))
+
+
+def _expected_blobs(names, row_indices) -> dict:
+    """{parent parameter: False} for every decoded array child, pre-scanned so a
+    parent row before or after its children marks the same state."""
+    expected = {}
+    for ri in row_indices:
+        fn = names[ri]
+        if fn is not None and "[" in fn:
+            _, dot, param = fn.partition(".")
+            if dot and "[" in param:
+                expected.setdefault(param.split("[", 1)[0], False)
+    return expected
+
+
+def _source_blob(cols, ri, name, sourced, param, value, is_raw, effect_blobs, blob_state):
+    """The RAW_BLOB_PREFERRED rule for `_RAW_SOURCED_RPC_PARAMS`: (value,
+    is_raw), noting in `blob_state` which blobs were built."""
+    if param in sourced:
+        raw = cols.raw_bits[ri]
+        if raw is None:
+            # Counted when the invocation is complete.
+            blob_state.setdefault(param, False)
+        else:
+            bits = cols.bit_count[ri]
+            if not is_raw:
+                value = _raw_blob(raw, bits)
+            if name == "ReplayPlayContinuousEffectAtLocation":
+                effect_blobs[param] = _EffectBlob(bytes(raw), bits)
+            is_raw = True
+            blob_state[param] = True
+    elif "[" in param:
+        member_of = param.split("[", 1)[0]
+        if member_of in sourced:
+            # A decoded member, dropped by `_rpc_param_pair`
+            # because the blob carries it: the blob is expected.
+            blob_state.setdefault(member_of, False)
+    return value, is_raw
 
 
 def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                 tally: _Tally) -> tuple:
     """Return (shot event or None, RPC name, payload).
 
-    Counted, not fixed: a function invoked TWICE on one object in one packet
-    is one group whose second call overwrites the first's parameters (nothing
-    marks an invocation's end), and a group of only unnamed rows cannot name
-    its function, so it is dropped whole.
+    A group of only unnamed rows cannot name its function, so it is dropped
+    whole. Within a call, count collisions after parameter name normalization.
     """
-    col_time = cols.time_ms
     col_fn = cols.field_name
     col_bits = cols.bit_count
     col_raw = cols.raw_bits
@@ -2025,19 +2199,8 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
 
     rpc_name = None
     payload = {}
-    effect_blobs = None  # shot array parameter -> _EffectBlob
-    blob_state = None  # {raw-sourced parameter: blob built?}
-    # Every decoded array child expects its parent parameter's blob. Pre-scan
-    # lazily (allocating blob_state only when a bracketed child is present) so
-    # a parent row before or after its children marks the same state.
-    for ri in row_indices:
-        fn = col_fn[ri]
-        if fn is not None and "[" in fn:
-            _, dot, param = fn.partition(".")
-            if dot and "[" in param:
-                if blob_state is None:
-                    blob_state = {}
-                blob_state.setdefault(param.split("[", 1)[0], False)
+    effect_blobs = {}  # shot array parameter -> _EffectBlob
+    blob_state = _expected_blobs(col_fn, row_indices)  # {raw-sourced parameter: blob built?}
     for ri in row_indices:
         fn = col_fn[ri]
         if fn is None:
@@ -2061,56 +2224,28 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                     tally.bump("rpc_param_collisions")
                 payload[name] = value
             continue
-        # The RAW_BLOB_PREFERRED rule for `_RAW_SOURCED_RPC_PARAMS`;
         # `_get_value` ran above, so multi_typed_rows still sees the row.
         sourced = _RAW_SOURCED_RPC_PARAMS.get(name)
         if sourced is not None:
-            if param in sourced:
-                raw = col_raw[ri]
-                if raw is not None:
-                    bits = col_bits[ri]
-                    if not is_raw:
-                        value = _raw_blob(raw, bits)
-                    if name == "ReplayPlayContinuousEffectAtLocation":
-                        if effect_blobs is None:
-                            effect_blobs = {}
-                        effect_blobs[param] = _EffectBlob(bytes(raw), bits)
-                    is_raw = True
-                    if blob_state is None:
-                        blob_state = {}
-                    blob_state[param] = True
-                else:
-                    # Counted when the invocation is complete.
-                    if blob_state is None:
-                        blob_state = {}
-                    blob_state.setdefault(param, False)
-            elif "[" in param:
-                member_of = param.split("[", 1)[0]
-                if member_of in sourced:
-                    if blob_state is None:
-                        blob_state = {}
-                    # A decoded member, dropped by `_normalize_rpc_param`
-                    # because the blob carries it: the blob is expected.
-                    blob_state.setdefault(member_of, False)
-        if blob_state is not None and param in blob_state and is_raw and isinstance(value, dict):
+            value, is_raw = _source_blob(cols, ri, name, sourced, param, value, is_raw,
+                                         effect_blobs, blob_state)
+        if param in blob_state and is_raw and isinstance(value, dict):
             blob_state[param] = True
         if value is None and not is_raw:
+            if param not in blob_state:
+                tally.bump("empty_rpc_parameters")
             continue
-        if rpc_name not in DAMAGE_RPC_NAMES:
-            if "[" in param:
-                param_out = None
-            else:
-                param_out = (param, value)
-        else:
+        if rpc_name in DAMAGE_RPC_NAMES:
             param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+        else:
+            param_out = None if "[" in param else (param, value)
         if param_out is not None:
             k, v = param_out
             if k in payload:
                 tally.bump("rpc_param_collisions")
             payload[k] = v
 
-    if blob_state is not None:
-        _count_unbuilt_blobs(blob_state, tally)
+    _count_unbuilt_blobs(blob_state, tally)
 
     if rpc_name is None:
         tally.bump("unnamed_rpc_invocations")
@@ -2123,9 +2258,9 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
         first = row_indices[0]
         obj = cols.obj[first]
         shot = _build_shot_event(
-            shot_ctx, col_time[first], cols.packet_id[first], cols.actor[first],
+            shot_ctx, cols.time_ms[first], cols.packet_id[first], cols.actor[first],
             None if obj < 0 else obj, cols.channel[first], payload,
-            _EffectBlobs(*map((effect_blobs or {}).get, (
+            _EffectBlobs(*map(effect_blobs.get, (
                 "FloatValues", "ObjectValues", "VectorValues"))),
             tally=tally,
         )
@@ -2133,14 +2268,16 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     return shot, rpc_name, payload or None
 
 
-class _RpcCounts:
-    """The shots the RPC events turned up, for the manifest and the summary."""
+class _EventCounts:
+    """What writing events.ndjson measured, for the manifest and the summary."""
 
-    __slots__ = ("shots", "resolved_weapons")
+    __slots__ = ("field_rows", "unresolved_cnc_rows", "net_guid_rows_read",
+                 "events_written", "time_ms_regressions",
+                 "timeline_rows_read", "timeline_written", "shots", "resolved_weapons")
 
     def __init__(self):
-        self.shots = 0
-        self.resolved_weapons = 0
+        for name in self.__slots__:
+            setattr(self, name, 0)
 
 
 def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
@@ -2162,7 +2299,7 @@ def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
 
 
 def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
-                     shot_ctx: _ShotContext, tally: _Tally, plan: _EventPlan, counts: _RpcCounts):
+                     shot_ctx: _ShotContext, tally: _Tally, plan: _EventPlan, counts: _EventCounts):
     """Register the rpc_received events (and a shot's valorant_shot_received)
     of the RPC invocation groups, as `_plan_property_events` does. A group no
     row names is dropped here, counted as its rows and its invocation; the
@@ -2176,9 +2313,8 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     tally.bump("unnamed_rpc_rows", int(sizes[dropped].sum()))
     tally.bump("unnamed_rpc_invocations", int(dropped.sum()))
     keep = numpy.flatnonzero(group_named)
-    encode = _JSON.encode
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
-    quote = lru_cache(maxsize=4096)(encode)
+    quote = lru_cache(maxsize=4096)(_JSON.encode)
 
     keys, names, typed, multiple = cols.rpc_keys, cols.field_name, cols.typed, cols.multiple
     raw, widths = cols.raw_bits, cols.bit_count
@@ -2188,6 +2324,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
         # their exact output key. Defer counters until every row qualifies.
         payload = {}
         count = len(rows)
+        empty = 0
         for i in rows:
             parts = keys.get(names[i])
             if parts is None or multiple[i]:
@@ -2196,9 +2333,12 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
             if value is None:
                 if raw[i] is None:
                     count -= 1
+                    empty += "." in names[i]
                     continue
                 value = _raw_blob(raw[i], widths[i])
             payload[parts[1]] = value
+        if empty:
+            tally.bump("empty_rpc_parameters", empty)
         if count != len(payload):
             tally.bump("rpc_param_collisions", count - len(payload))
         return None, keys[names[rows[0]]][0], payload or None
@@ -2225,13 +2365,13 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
                '"actor_net_guid":%d,"object_net_guid":%s,"payload":%s}'
                % (cols.time_ms[row], quote(name), cols.actor[row],
                   "null" if obj < 0 else obj,
-                  "null" if payload is None else encode(payload)))
+                  "null" if payload is None else _event_json(payload, tally)))
         if shot is None:
             return [rpc]
         counts.shots += 1
         if shot["shot"]["equippable"] is not None:
             counts.resolved_weapons += 1
-        return [encode(shot), rpc]
+        return [_event_json(shot, tally), rpc]
 
     plan.add_source(
         build,
@@ -2374,22 +2514,16 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
 # ---------------------------------------------------------------------------
 # Main conversion
 # ---------------------------------------------------------------------------
-def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
-                  source_key: str, *, verbose: bool = False):
-    """Read vrfkit Parquet export and write valplay-compatible bundle."""
-    tally = _Tally()
-    upstream_quality = manifest.get("quality")
-    if not isinstance(upstream_quality, dict):
-        # Published as `"quality": null` ("nobody counted"), never a zero.
-        upstream_quality = None
-
+def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
+                       tally: _Tally, verbose: bool) -> _EventCounts:
+    """Write events.ndjson; the lookup tables end with this call, before the
+    movement conversion needs the memory."""
+    counts = _EventCounts()
     t0 = time.time()
-    guid_outer, guid_path, net_guid_rows_read = _load_net_guids(export_dir)
+    guid_outer, guid_path, counts.net_guid_rows_read = _load_net_guids(export_dir)
     guid_class, actors = _build_actor_events(export_dir, verbose, tally)
     combat_report_names = _declared_names(manifest, include_tags=True)
     shot_ctx = _ShotContext(combat_report_names.pop(TAG_GROUP, {}), guid_outer, guid_path, guid_class)
-    rpc_counts = _RpcCounts()
-    field_count = unresolved_cnc_rows = events_written = time_ms_regressions = 0
     previous_time = None
     group_index = {}
     if verbose:
@@ -2399,85 +2533,92 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
         # Future frames can regress in time or in packet order. Read the two
         # sort keys first to place every server event and check whether it is
         # safe to release groups at packet boundaries.
-        require_projection(source, _FIELD_COLUMNS)
+        projection = _FIELD_COLUMNS
+        if "compatible_checksum" in source.schema_arrow.names:
+            projection += ("compatible_checksum",)
+        require_projection(source, projection)
+        first_parameters = _rpc_first_parameters(manifest)
         ordered, timeline = _build_server_timeline_events(export_dir, source, verbose)
-        timeline_count = server_timeline_rows_read = len(timeline)
-        for batches, through in _packet_windows(source, _FIELD_COLUMNS, _FIELD_BATCH_ROWS, ordered):
+        counts.timeline_rows_read = len(timeline)
+        for batches, through in _packet_windows(source, projection, _FIELD_BATCH_ROWS, ordered):
             cols = _load_field_columns(batches, group_index)
             if ordered:
                 # Release the completed slices held by the suspended window iterator.
                 batches.clear()
-            prop_groups, rpc_groups, unresolved = _group_rows(cols)
-            field_count += cols.n_rows
-            unresolved_cnc_rows += unresolved
+            prop_groups, rpc_groups, unresolved = _group_rows(cols, first_parameters)
+            counts.field_rows += cols.n_rows
+            counts.unresolved_cnc_rows += unresolved
             # Every tied packet stays in one window, in conversion phase order.
             plan = _EventPlan()
             plan.add_encoded(actors, through)
             _plan_property_events(cols, prop_groups, tally, plan, combat_report_names)
-            _plan_rpc_events(cols, rpc_groups, shot_ctx, tally, plan, rpc_counts)
-            plan.add_encoded(timeline, through)
+            _plan_rpc_events(cols, rpc_groups, shot_ctx, tally, plan, counts)
+            plan.add_encoded(timeline, through, counts)
             written, regressions, previous_time = _write_events(plan, handle, previous_time)
-            events_written += written
-            time_ms_regressions += regressions
+            counts.events_written += written
+            counts.time_ms_regressions += regressions
             del plan, cols, prop_groups, rpc_groups, batches
     if verbose:
-        print(f"  {field_count:,} field rows, {events_written:,} events written in "
+        print(f"  {counts.field_rows:,} field rows, {counts.events_written:,} events written in "
               f"{time.time()-t0:.1f}s")
-    shot_count, resolved_weapon_count = rpc_counts.shots, rpc_counts.resolved_weapons
-    if shot_count and not shot_ctx.tag_table:
+    if counts.shots and not shot_ctx.tag_table:
         tally.bump("empty_gameplay_tag_table")
-    del shot_ctx, guid_outer, guid_path, guid_class, group_index
-
     if verbose:
-        print(f"  {shot_count:,} valorant_shot_received events")
-        pct = 100 * resolved_weapon_count / shot_count if shot_count else 0
-        print(f"  {resolved_weapon_count:,} with a resolved weapon ({pct:.2f}%)")
+        print(f"  {counts.shots:,} valorant_shot_received events")
+        pct = 100 * counts.resolved_weapons / counts.shots if counts.shots else 0
+        print(f"  {counts.resolved_weapons:,} with a resolved weapon ({pct:.2f}%)")
+    # Not a loss (every event is written), but a time regression breaks the
+    # consumer's (time_ms, line index) tie-break.
+    tally.bump("events_time_ms_regressions", counts.time_ms_regressions)
+    return counts
 
-    if time_ms_regressions:
-        # Not a loss (every event is written), but it breaks the consumer's
-        # (time_ms, line index) tie-break, so it is surfaced with the losses.
-        tally.bump("events_time_ms_regressions", time_ms_regressions)
 
+def _upstream_row_counts(upstream_quality: dict, observed: dict, tally: _Tally) -> dict:
+    """Declared vs read back, only for exact table heights: `quality.net.fields`
+    is not one (fields.parquet adds leaves), and a permanent false alarm is how a
+    real one stops being read."""
+    checks = {name: _upstream_row_check(upstream_quality.get(name), count)
+              for name, count in observed.items()}
+    # Which side is wrong is not knowable here: counted, never repaired.
+    tally.bump("upstream_row_count_disagreement",
+               sum(1 for check in checks.values() if check["agrees"] is False))
+    return checks
+
+
+def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
+                  source_key: str, *, verbose: bool = False):
+    """Read vrfkit Parquet export and write valplay-compatible bundle."""
+    tally = _Tally()
+    upstream_quality = manifest.get("quality")
+    if not isinstance(upstream_quality, dict):
+        # Published as `"quality": null` ("nobody counted"), never a zero.
+        upstream_quality = {}
+
+    counts = _write_events_file(export_dir, output_dir, manifest, tally, verbose)
     movement_rows_read, movement_written, non_finite_movement_rows = _write_movement(
         export_dir / "movement.parquet", output_dir, verbose
     )
     # Not a loss either, but a strict parser rejects the line.
     tally.bump("non_finite_movement_rows", non_finite_movement_rows)
 
-    # Declared vs read back, only for exact table heights: `quality.net.fields`
-    # is not one (fields.parquet adds leaves), and a permanent false alarm is
-    # how a real one stops being read.
-    declared = upstream_quality or {}
-    upstream_row_counts = {
-        "movement_rows": _upstream_row_check(
-            declared.get("movement_rows"), movement_rows_read
-        ),
-        "net_guid_rows": _upstream_row_check(
-            declared.get("net_guid_rows"), net_guid_rows_read
-        ),
-        "event_rows": _upstream_row_check(
-            declared.get("event_rows"), server_timeline_rows_read
-        ),
-    }
-    disagreements = sum(
-        1 for check in upstream_row_counts.values() if check["agrees"] is False
-    )
-    if disagreements:
-        # Which side is wrong is not knowable here: counted, never repaired.
-        tally.bump("upstream_row_count_disagreement", disagreements)
+    upstream_row_counts = _upstream_row_counts(upstream_quality, {
+        "movement_rows": movement_rows_read,
+        "net_guid_rows": counts.net_guid_rows_read,
+        "event_rows": counts.timeline_rows_read,
+    }, tally)
 
     adapter_accounting = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "source_key": source_key,
-        "events_written": events_written,
-        "events_time_ms_regressions": time_ms_regressions,
+        "events_written": counts.events_written,
+        "events_time_ms_regressions": counts.time_ms_regressions,
         "movement_rows_read": movement_rows_read,
         "movement_rows_written": movement_written,
-        "net_guid_rows_read": net_guid_rows_read,
-        "server_timeline_rows_read": server_timeline_rows_read,
-        "server_timeline_events_written": timeline_count,
-        "field_rows_read": field_count,
-        "field_rows_unresolved_class_net_cache": unresolved_cnc_rows,
+        "net_guid_rows_read": counts.net_guid_rows_read,
+        "server_timeline_rows_read": counts.timeline_rows_read,
+        "server_timeline_events_written": counts.timeline_written,
+        "field_rows_read": counts.field_rows,
+        "field_rows_unresolved_class_net_cache": counts.unresolved_cnc_rows,
         "upstream_row_counts": upstream_row_counts,
         # Every counter, zeros included.
         "losses": dict(tally),
@@ -2485,7 +2626,7 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
     _write_manifest(manifest, output_dir, adapter_accounting)
 
     return {
-        "events_written": events_written,
+        "events_written": counts.events_written,
         "movement_written": movement_written,
         "tally": tally,
     }
@@ -2638,16 +2779,25 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
             )
 
 
+def _input_generation(export_dir: Path) -> dict:
+    """Detect in-place changes and same-sized replacements between table reads."""
+    files = {}
+    for name in ("manifest.json", "fields.parquet", "actors.parquet",
+                 "net_guids.parquet", "events.parquet", "movement.parquet"):
+        path = export_dir / name
+        if not is_file(path):
+            raise FileNotFoundError(f"{name} not found in {export_dir}")
+        info = path.stat()
+        files[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return files
+
+
 def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
     """Transactionally convert one export without modifying either old tree."""
     export_dir, output_dir = _validate_separate_trees(export_dir, output_dir)
     # `vrfkit export` writes all six in one transaction: an export missing one
     # is regenerated, never converted with stand-ins.
-    for name in ("manifest.json", "fields.parquet", "actors.parquet",
-                 "net_guids.parquet", "events.parquet", "movement.parquet"):
-        if not (export_dir / name).is_file():
-            raise FileNotFoundError(f"{name} not found in {export_dir}")
-
+    before = _input_generation(export_dir)
     manifest = load_manifest(export_dir)
     source_key = _source_key(export_dir, manifest)
     _check_destination(output_dir, source_key)
@@ -2661,6 +2811,8 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
             raise ValueError("temporary bundle directory collides with output")
         staging.mkdir()
         result = _convert_into(export_dir, staging, manifest, source_key, verbose=verbose)
+        if _input_generation(export_dir) != before:
+            raise ValueError("input changed during bundle conversion")
         _publish_bundle(transaction, output_dir, source_key)
     finally:
         # Remove only our own staging tree. A failed rollback or a late

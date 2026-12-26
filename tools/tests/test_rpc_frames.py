@@ -4,6 +4,9 @@ from dataclasses import replace
 import io
 import unittest
 
+from contextlib import redirect_stderr, redirect_stdout
+import sys
+from unittest import mock
 from support import CONSOLE_CASES, TempDirTestCase, malformed_manifests, run_cli
 from check_rpc_frames import Trace, check, check_calls, main
 import rpc_signatures as sig
@@ -252,6 +255,18 @@ class FrameTraceTests(TempDirTestCase):
         z["identity"]["packet_id"] = -1
         with self.assertRaises(ValueError):
             check_calls(read(), [z])
+
+
+class NothingCheckedTests(unittest.TestCase):
+    def test_a_trace_with_no_recovered_call_is_not_a_pass(self):
+        for calls, expected in ((0, 2), (1, 0)):
+            with self.subTest(calls=calls), mock.patch("check_rpc_frames.check", return_value={"calls": calls}), \
+                    mock.patch.object(sys, "argv", ["rpc", "--export-dir", "e", "--trace", "t"]):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = main()
+                self.assertEqual(code, expected, err.getvalue())
+                self.assertIn('"calls": ', out.getvalue())
 
 
 if __name__ == "__main__":

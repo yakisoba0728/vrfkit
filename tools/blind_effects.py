@@ -24,6 +24,7 @@ from wire_bits import WireError, iter_selected, packed_guid, text_mask
 LOCATION = "FXC.FinalLocation"
 CONTAINER = fx.PLAY + ".EffectContainer"
 IDS = (fx.PLAY + ".EffectID", fx.STOP + ".EffectID")
+MARKER_COLUMNS = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
 TYPES = {
     "EffectContainer": "value_i64", "WaitOnReplicationActor": "value_i64", "VectorValues": "value_str",
     "249": "value_str", "Translation": "value_str", "Scale3D": "value_str", "EffectID": "value_i64",
@@ -47,11 +48,11 @@ def _selector(names, checksum, numbers, encode):
     return matches
 
 
-def selected(export, roster, entries):
+def selected(export, roster, entries, *, collect=()):
     """Seek by either representation, then recover the complete contiguous calls."""
     ids = {e["values"]["EffectID"] for e in entries if e["checkpoint_index"] is None}
     assets = {n for n, (name, _) in roster.registry.items() if name in EFFECTS}
-    if not ids and not assets:
+    if not ids and not assets and not collect:
         return
     asset = _selector([CONTAINER], fx.BEFORE[0][1], assets, packed_guid)
     effect = _selector(IDS, fx.ID[0][1], ids, lambda n: struct.pack("<q", n))
@@ -59,30 +60,34 @@ def selected(export, roster, entries):
     def mask(batch):
         return pc.or_kleene(asset(batch), effect(batch))
 
-    yield from _packets(export, mask, lambda rows: fx.grouped(rows, roster.build))
+    yield from _packets(export, mask, lambda rows: fx.grouped(rows, roster.build), collect=collect)
 
 
-def _packets(export, mask, split):
-    """Resolve selector hits to whole RPC windows without reading unrelated packets."""
-    path = export / "fields.parquet"
-    columns = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
-    markers = {i: row[-1] for i, row in iter_selected(path, columns, mask, as_tuple=True)}
-    if not markers:
-        return
+def packet_mask(markers):
     packets = pa.array(sorted(set(markers.values())), pa.uint32())
+    return lambda batch: pc.is_in(batch.column("packet_id"), packets)
 
-    def packet(batch):
-        return pc.is_in(batch.column("packet_id"), packets)
 
-    with closing(iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])) as rows:
-        for group in split(rows):
-            found = [i for i, _ in group if i in markers]
-            if found:
-                for i in found:
-                    del markers[i]
-                yield group
+def marked_groups(rows, markers, split):
+    """Packet selection is broad. Keep only calls containing actual markers."""
+    for group in split(rows):
+        found = [i for i, _ in group if i in markers]
+        if found:
+            for i in found:
+                del markers[i]
+            yield group
     if markers:
         raise WireError("blind_effect_boundary")
+
+
+def _packets(export, mask, split, *, collect=()):
+    """Resolve selector hits to whole RPC windows without reading unrelated packets."""
+    path = export / "fields.parquet"
+    with closing(iter_selected(path, MARKER_COLUMNS, mask, collect=collect)) as hits:
+        markers = {i: row["packet_id"] for i, row in hits}
+    if markers:
+        with closing(iter_selected(path, COLUMNS, packet_mask(markers), probe_columns=["packet_id"])) as rows:
+            yield from marked_groups(rows, markers, split)
 
 
 def _decode(decoder, rows):
@@ -180,8 +185,8 @@ class Effects:
                     self.by_entry[index, fn].append(record)
 
     @classmethod
-    def read(cls, export, roster, entries):
-        with closing(selected(export, roster, entries)) as groups:
+    def read(cls, export, roster, entries, *, collect=()):
+        with closing(selected(export, roster, entries, collect=collect)) as groups:
             return cls(roster, entries, groups)
 
     def connect(self, entry, rule):

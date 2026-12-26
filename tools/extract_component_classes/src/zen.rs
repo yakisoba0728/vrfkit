@@ -57,66 +57,18 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
     }
     let bytes = &bytes[..header_size as usize];
     let mut c = Cursor::new(bytes, "package summary");
-    c.skip(8)?;
-    let name = MappedName::read(&mut c)?;
-    let _package_flags = c.u32()?;
-    let _cooked_header_size = c.u32()?;
-    let mut offsets = [0usize; 7];
-    for slot in offsets.iter_mut() {
-        let v = c.i32()?;
-        if v < 0 {
-            return fail(format!("package summary: negative offset {v}"));
-        }
-        *slot = v as usize;
-    }
+    let (name, offsets) = read_summary(&mut c, bytes.len())?;
     let [
         public_hashes_at,
         import_map_at,
         export_map_at,
         bundle_entries_at,
-        dep_headers_at,
-        dep_entries_at,
+        _,
+        _,
         imported_names_at,
     ] = offsets;
-    debug_assert_eq!(c.pos(), SUMMARY_SIZE);
-    let mut previous = SUMMARY_SIZE;
-    for (label, at) in [
-        ("imported public export hashes", public_hashes_at),
-        ("import map", import_map_at),
-        ("export map", export_map_at),
-        ("export bundle entries", bundle_entries_at),
-        ("dependency bundle headers", dep_headers_at),
-        ("dependency bundle entries", dep_entries_at),
-        ("imported package names", imported_names_at),
-    ] {
-        if at < previous || at > bytes.len() {
-            return fail(format!(
-                "package summary: {label} offset {at} is out of order (after {previous}, header {})",
-                bytes.len()
-            ));
-        }
-        previous = at;
-    }
 
-    let names = read_name_batch(&mut c)?;
-    let bulk_size = c.i64()?;
-    if bulk_size < 0 {
-        return fail(format!(
-            "package summary: negative bulk data map size {bulk_size}"
-        ));
-    }
-    let Ok(bulk_size) = usize::try_from(bulk_size) else {
-        return fail(format!(
-            "package summary: bulk data map size {bulk_size} exceeds the address space"
-        ));
-    };
-    c.skip(bulk_size)?;
-    if c.pos() != public_hashes_at {
-        return fail(format!(
-            "package summary: name map and bulk data map end at {}, but the next region starts at {public_hashes_at}",
-            c.pos()
-        ));
-    }
+    let names = read_name_map(&mut c, public_hashes_at)?;
 
     let mut hashes = u64_map(
         &bytes[public_hashes_at..import_map_at],
@@ -130,28 +82,100 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
     // so a whole-record length proves that every entry fits.
     u64_map(&bytes[import_map_at..export_map_at], "import map")?;
 
-    let export_bytes = export_map_at..bundle_entries_at;
-    if export_bytes.len() % EXPORT_ENTRY_SIZE != 0 {
+    let exports = read_export_map(&bytes[..bundle_entries_at], export_map_at, &names)?;
+    let imported_package_names = read_imported_package_names(bytes, imported_names_at)?;
+    Ok(PackageHeader {
+        name: name.render(&names)?,
+        names,
+        imported_public_export_hashes,
+        exports,
+        imported_package_names,
+    })
+}
+
+/// The package name and the seven region offsets, in order inside the header.
+fn read_summary(c: &mut Cursor<'_>, header_size: usize) -> Result<(MappedName, [usize; 7])> {
+    c.skip(8)?;
+    let name = MappedName::read(c)?;
+    let _package_flags = c.u32()?;
+    let _cooked_header_size = c.u32()?;
+    let mut offsets = [0usize; 7];
+    for slot in offsets.iter_mut() {
+        let v = c.i32()?;
+        if v < 0 {
+            return fail(format!("package summary: negative offset {v}"));
+        }
+        *slot = v as usize;
+    }
+    debug_assert_eq!(c.pos(), SUMMARY_SIZE);
+    let mut previous = SUMMARY_SIZE;
+    let labels = [
+        "imported public export hashes",
+        "import map",
+        "export map",
+        "export bundle entries",
+        "dependency bundle headers",
+        "dependency bundle entries",
+        "imported package names",
+    ];
+    for (label, at) in labels.into_iter().zip(offsets) {
+        if at < previous || at > header_size {
+            return fail(format!(
+                "package summary: {label} offset {at} is out of order (after {previous}, header {header_size})"
+            ));
+        }
+        previous = at;
+    }
+    Ok((name, offsets))
+}
+
+/// The name batch and the bulk data map after it, which must end at `end`.
+fn read_name_map(c: &mut Cursor<'_>, end: usize) -> Result<Vec<String>> {
+    let names = read_name_batch(c)?;
+    let bulk_size = c.i64()?;
+    if bulk_size < 0 {
         return fail(format!(
-            "package summary: export map is {} bytes, not a multiple of {EXPORT_ENTRY_SIZE}",
-            export_bytes.len()
+            "package summary: negative bulk data map size {bulk_size}"
         ));
     }
-    let mut ec = Cursor::at(&bytes[..bundle_entries_at], export_map_at, "export map")?;
-    let mut exports = Vec::with_capacity(export_bytes.len() / EXPORT_ENTRY_SIZE);
-    while ec.remaining() > 0 {
-        let _serial_offset = ec.u64()?;
-        let _serial_size = ec.u64()?;
-        let object_name = MappedName::read(&mut ec)?;
-        let outer_index = ec.u64()?;
-        let class_index = ec.u64()?;
-        let super_index = ec.u64()?;
-        let _template_index = ec.u64()?;
-        let public_export_hash = ec.u64()?;
-        let _object_flags = ec.u32()?;
-        let _filter_flags = ec.u8()?;
-        ec.skip(3)?;
-        object_name.base(&names)?;
+    let Ok(bulk_size) = usize::try_from(bulk_size) else {
+        return fail(format!(
+            "package summary: bulk data map size {bulk_size} exceeds the address space"
+        ));
+    };
+    c.skip(bulk_size)?;
+    if c.pos() != end {
+        return fail(format!(
+            "package summary: name map and bulk data map end at {}, but the next region starts at {end}",
+            c.pos()
+        ));
+    }
+    Ok(names)
+}
+
+/// The export records from `at` to the end of `bytes`, each name in `names`.
+fn read_export_map(bytes: &[u8], at: usize, names: &[String]) -> Result<Vec<ExportEntry>> {
+    let mut c = Cursor::at(bytes, at, "export map")?;
+    if c.remaining() % EXPORT_ENTRY_SIZE != 0 {
+        return fail(format!(
+            "package summary: export map is {} bytes, not a multiple of {EXPORT_ENTRY_SIZE}",
+            c.remaining()
+        ));
+    }
+    let mut exports = Vec::with_capacity(c.remaining() / EXPORT_ENTRY_SIZE);
+    while c.remaining() > 0 {
+        let _serial_offset = c.u64()?;
+        let _serial_size = c.u64()?;
+        let object_name = MappedName::read(&mut c)?;
+        let outer_index = c.u64()?;
+        let class_index = c.u64()?;
+        let super_index = c.u64()?;
+        let _template_index = c.u64()?;
+        let public_export_hash = c.u64()?;
+        let _object_flags = c.u32()?;
+        let _filter_flags = c.u8()?;
+        c.skip(3)?;
+        object_name.base(names)?;
         exports.push(ExportEntry {
             object_name,
             outer_index,
@@ -160,29 +184,25 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
             public_export_hash,
         });
     }
+    Ok(exports)
+}
 
-    let mut nc = Cursor::at(bytes, imported_names_at, "imported package names")?;
-    let imported_base = read_name_batch(&mut nc)?;
-    let mut imported_package_names = Vec::with_capacity(imported_base.len());
-    for base in &imported_base {
-        let number = nc.u32()?;
-        imported_package_names.push(with_number(base, number));
+/// A name batch and one instance number per name, ending where `bytes` does.
+fn read_imported_package_names(bytes: &[u8], at: usize) -> Result<Vec<String>> {
+    let mut c = Cursor::at(bytes, at, "imported package names")?;
+    let bases = read_name_batch(&mut c)?;
+    let mut names = Vec::with_capacity(bases.len());
+    for base in &bases {
+        let number = c.u32()?;
+        names.push(with_number(base, number));
     }
-    if nc.remaining() != 0 {
+    if c.remaining() != 0 {
         return fail(format!(
             "package summary: {} bytes after the imported package names, before the header ends",
-            nc.remaining()
+            c.remaining()
         ));
     }
-
-    let rendered = name.render(&names)?;
-    Ok(PackageHeader {
-        name: rendered,
-        names,
-        imported_public_export_hashes,
-        exports,
-        imported_package_names,
-    })
+    Ok(names)
 }
 
 fn u64_map<'a>(bytes: &'a [u8], what: &'static str) -> Result<Cursor<'a>> {
@@ -342,14 +362,18 @@ pub(crate) mod tests {
         assert!(parse_package_header(&shifted).is_err());
     }
 
+    /// Add `by` to the little-endian `i32` at byte `at` of the summary.
+    fn move_offset(bytes: &mut [u8], at: usize, by: i32) {
+        let v = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) + by;
+        bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
     #[test]
     fn a_region_that_does_not_meet_the_next_offset_is_refused() {
         let mut bytes = build_package(&sample());
         // Move the imported-public-export-hash offset (the first of the seven,
         // after 24 bytes of fixed fields) one byte later.
-        let at = 24;
-        let v = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) + 1;
-        bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        move_offset(&mut bytes, 24, 1);
         assert!(parse_package_header(&bytes).is_err());
     }
 
@@ -357,8 +381,7 @@ pub(crate) mod tests {
     fn a_map_length_that_is_not_a_multiple_of_eight_is_refused() {
         for (at, map) in [(28, "public export hashes"), (32, "import map")] {
             let mut bytes = build_package(&sample());
-            let old = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            bytes[at..at + 4].copy_from_slice(&(old + 1).to_le_bytes());
+            move_offset(&mut bytes, at, 1);
             let err = parse_package_header(&bytes).unwrap_err();
             assert!(
                 err.0
@@ -376,10 +399,7 @@ pub(crate) mod tests {
         let header_size = declared_header_size(&bytes).unwrap() as i32;
         // The import map offset, second of the seven, moved by a multiple of 8
         // so only the order check stands between it and an out-of-range slice.
-        let at = 28;
-        let v = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let past = v + 8 * (header_size / 8 + 1);
-        bytes[at..at + 4].copy_from_slice(&past.to_le_bytes());
+        move_offset(&mut bytes, 28, 8 * (header_size / 8 + 1));
         let err = parse_package_header(&bytes).unwrap_err();
         assert!(err.0.contains("import map offset"), "{err}");
     }

@@ -42,6 +42,7 @@ from pathlib import Path
 import corpus_scan
 import summary_counters as sc
 from atomic_io import console
+from validate_corpus import add_corpus_args, select_replays
 
 #: Counters that must be zero on every replay: verify_build_corpus.py's
 #: SINK_ZERO read off the summary (the test pins the correspondence).
@@ -50,18 +51,15 @@ from atomic_io import console
 FAILURES = (
     "overlay_decode_errors", "struct_blobs_failed", "movement_rpc_errors", "array_errors",
     "array_truncations", "array_unconsumed_root_bits", "array_unconsumed_nested_bits",
-    "array_implicit_terminations", "array_leaf_decode_errors", "truncated_rpcs",
+    "array_implicit_terminations", "array_leaf_decode_errors", "array_leaf_refusals", "truncated_rpcs",
     "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
+    "movement_skipped_properties", "movement_skipped_property_bits",
 )
-CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES)
-#: Main-pass network loss, zero on every replay: verify_build_corpus.py's
-#: NET_ZERO terms the summary prints, and its `rpc_loss` (the test pins both).
-#: The checkpoint pass prints these on its own `Checkpoint loss:` line.
-NET_FAILURES = (
-    "malformed_content_blocks", "transform_failures", "field_stream_failures",
-    "rpc_payloads_lost", "failed_reopens_while_open", "bunches_on_unopened_channel",
-    "unopened_channel_bits",
-)
+#: Network loss, zero on every replay: verify_build_corpus.py's NET_ZERO and
+#: its `rpc_loss`. Both passes gate on all of it.
+NET_FAILURES = (*sc.NET_ZERO, "rpc_payloads_lost")
+CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES + sc.CHECKPOINT_SINK_ZERO)
+CHECKPOINT_NET_FAILURES = tuple("cp_" + key for key in NET_FAILURES)
 
 #: `(work counter, the FAILURES it backs)`: corpus totals that cannot stay at
 #: zero, or every gate they back reads 0 vacuously. The array walker, leaf
@@ -71,7 +69,7 @@ NET_FAILURES = (
 #: parameter walks, so a one-replay corpus passes. A corpus total cannot catch
 #: a walker stopped on one build. The
 #: per-route child counts print but gate nothing: routes are admitted per build
-#: (four on the 12.10-13.00 fixtures, three on 11.06), so a one-build corpus
+#: (six on the 12.10-13.00 fixtures, 13 on 11.06), so a one-build corpus
 #: can total 0 on a route; check_export_baseline.py pins each on the reference
 #: replay.
 MUST_MOVE = (
@@ -79,23 +77,29 @@ MUST_MOVE = (
     ("struct_blobs_decoded", ("struct_blobs_failed",)),
     ("array_elements_decoded", ("array_errors", "array_truncations", "array_unconsumed_root_bits",
                                 "array_unconsumed_nested_bits", "array_implicit_terminations")),
-    ("array_fields_emitted", ("array_leaf_decode_errors",)),
-    ("movement_rows", ("movement_rpc_errors", "movement_component_errors")),
+    ("array_fields_emitted", ("array_leaf_decode_errors", "array_leaf_refusals")),
+    ("movement_rows", ("movement_rpc_errors", "movement_component_errors",
+                       "movement_skipped_properties", "movement_skipped_property_bits")),
     ("rpc_param_walks", ("truncated_rpcs",)),
 )
 #: The network reader's work: a reader that stopped frames nothing, and every
 #: loss counter beside it reads 0.
 NET_MUST_MOVE = (
     ("content_blocks", ("malformed_content_blocks", "transform_failures",
-                        "field_stream_failures")),
+                        "field_stream_failures", "content_block_framing_failures")),
     ("rpcs", ("rpc_payloads_lost",)),
-    ("actor_opens", ("failed_reopens_while_open",)),
-    ("bunches", ("bunches_on_unopened_channel", "unopened_channel_bits")),
+    ("actor_opens", ("failed_reopens_while_open", "channel_reopens_while_open",
+                     "actor_opens_missing_spawn")),
+    ("bunches", ("bunches_on_unopened_channel", "unopened_channel_bits", "malformed_packets",
+                 "bunch_header_failures", "channel_state_limit_failures", "package_map_exports",
+                 "rep_layout_export_bunches")),
+    ("partial_fragments", ("partial_errors", "unfinished_partials", "unfinished_partial_bits",
+                           "partial_resource_limit_failures")),
 )
-#: The checkpoint pass: the same minus movement (at least 2,054 decoded
-#: fields, 16 blobs, 30 array elements and 255 array fields per replay).
+#: The checkpoint pass: the same minus movement and parameter walks (at least
+#: 2,054 decoded fields, 16 blobs, 30 array elements and 255 array fields per replay).
 CHECKPOINT_MUST_MOVE = tuple(("cp_" + work, tuple("cp_" + g for g in gates))
-                             for work, gates in MUST_MOVE[:4])
+                             for work, gates in MUST_MOVE[:4] + NET_MUST_MOVE)
 
 #: `(failure counter, why no work counter backs it)`.
 UNBACKED = (
@@ -108,12 +112,16 @@ UNBACKED = (
 CHECKPOINT_UNBACKED = (
     ("cp_movement_rpc_errors", "no checkpoint RPC reaches the movement decoder"),
     ("cp_truncated_rpcs", "no checkpoint RPC reaches the parameter walk"),
+    ("cp_rpc_suffix_bits_dropped", "no checkpoint RPC reaches the parameter walk"),
     ("cp_movement_component_errors", "no checkpoint RPC reaches the movement decoder"),
+    ("cp_movement_skipped_properties", "no checkpoint RPC reaches the movement decoder"),
+    ("cp_movement_skipped_property_bits", "no checkpoint RPC reaches the movement decoder"),
     ("cp_cnc_bruteforce_payloads_unwalked",
      "no checkpoint RPC reaches the fc=34 brute-force walk (attempted is 0)"),
 )
 PASSES = {False: (FAILURES + NET_FAILURES, MUST_MOVE + NET_MUST_MOVE, UNBACKED),
-          True: (CHECKPOINT_FAILURES, CHECKPOINT_MUST_MOVE, CHECKPOINT_UNBACKED)}
+          True: (CHECKPOINT_FAILURES + CHECKPOINT_NET_FAILURES, CHECKPOINT_MUST_MOVE,
+                 CHECKPOINT_UNBACKED)}
 
 
 def read_counters(
@@ -194,7 +202,8 @@ def _export_one(
     except OSError as exc:
         return None, f"could not create temporary directory: {exc}"
     try:
-        code, text = sc.vrfkit(exe, "export", replay, out, with_checkpoints, timeout=600)
+        # The CLI stages beside --out. Keep both paths under the private root.
+        code, text = sc.vrfkit(exe, "export", replay, out / "export", with_checkpoints, timeout=600)
         return read_counters(text, code, require_checkpoints=with_checkpoints, redact=redact)
     except subprocess.TimeoutExpired:
         return None, "timeout"
@@ -210,16 +219,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("corpus", type=Path)
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0, help="only the first N replays")
-    ap.add_argument("--recursive", action="store_true",
-                    help="also walk subdirectories of <corpus> -- see "
-                         "corpus_scan.py for why this is opt-in")
+    add_corpus_args(ap)
     ap.add_argument("--checkpoints", action="store_true",
                     help="also pass --checkpoints to vrfkit export and check "
                          "the checkpoint counters (opt-in: real extra time "
                          "and disk per replay)")
-    ap.add_argument("--redact-identifiers", action="store_true",
-                    help="replace corpus paths and replay filenames in output "
-                         "with private, run-local labels")
     args = ap.parse_args(argv)
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
@@ -228,64 +232,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main() -> int:
-    args = parse_args()
-
-    if not args.exe.is_file():
-        exe = "<vrfkit>" if args.redact_identifiers else args.exe
-        console(f"executable not found: {exe}", file=sys.stderr)
-        return 2
-
-    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, args.redact_identifiers)
-    if scan is None:
-        return 2
-    console(corpus_scan.scope_line(scan, args.redact_identifiers))
-    files = scan.files
-    if args.limit:
-        files = files[: args.limit]
-        print(f"limited to the first {len(files)} of {len(scan.files)} discovered")
-    if not files:
-        where = "<private corpus>" if args.redact_identifiers else str(args.corpus)
-        console(f"no .vrf files under {where}", file=sys.stderr)
-        return 2
-
-    if args.checkpoints:
-        print("also decoding Checkpoint chunks (--checkpoints); this costs "
-              "real extra time and disk per replay")
-
-    print(f"exporting {len(files)} replays {args.jobs}-wide to read the overlay counters")
-    started = time.time()
+def _sweep(exe: Path, files: list[Path], jobs: int, checkpoints: bool, redact: bool):
+    """Export every replay: `(unreadable, failing, corpus totals)`."""
     unreadable: list[tuple[str, str]] = []
     failing: list[tuple[str, list[tuple[str, int]]]] = []
-    passes = (False, True) if args.checkpoints else (False,)
-    totals = dict.fromkeys((k for cp in passes for k in sc.keys("G", cp)), 0)
-    done = 0
-
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for counters, err in pool.map(
-            lambda f: _export_one(args.exe, f, with_checkpoints=args.checkpoints,
-                                  redact=args.redact_identifiers),
-            files,
-        ):
-            done += 1
-            name = corpus_scan.replay_label(
-                files[done - 1], done, args.redact_identifiers)
-            err = corpus_scan.diagnostic(err, args.redact_identifiers)
+    totals = dict.fromkeys((k for cp in (False, True)[:1 + checkpoints] for k in sc.keys("G", cp)), 0)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = pool.map(
+            lambda f: _export_one(exe, f, with_checkpoints=checkpoints, redact=redact), files)
+        for done, (counters, err) in enumerate(results, 1):
+            name = corpus_scan.replay_label(files[done - 1], done, redact)
+            err = corpus_scan.diagnostic(err, redact)
             if counters is None:
                 unreadable.append((name, err))
             else:
                 for k, v in counters.items():
                     totals[k] += v
-                failures = replay_failures(counters, args.checkpoints)
+                failures = replay_failures(counters, checkpoints)
                 if failures:
                     failing.append((name, failures))
             if done % 25 == 0 or done == len(files):
                 print(f"  [{done}/{len(files)}] unreadable={len(unreadable)} "
                       f"failing={len(failing)}")
+    return unreadable, failing, totals
 
-    elapsed = time.time() - started
-    print(f"\nelapsed {elapsed:.1f}s ({elapsed / len(files):.2f}s per replay)")
-    print(f"replays read: {len(files) - len(unreadable)}/{len(files)}")
+
+def _report(unreadable: list, failing: list, totals: dict, count: int, passes: tuple) -> int:
+    """Print every counter and the verdict; the exit code."""
+    checkpoints = len(passes) > 1
+    print(f"replays read: {count - len(unreadable)}/{count}")
     # Every total, zeros included: a line printed only when nonzero could not
     # tell "clean" from "never read".
     for cp in passes:
@@ -305,7 +280,7 @@ def main() -> int:
               f"counter", file=sys.stderr)
         for name, failures in failing[:20]:
             console(f"    {name}: " + ", ".join(
-                f"{sc.label(key)}={count:,}" for key, count in failures), file=sys.stderr)
+                f"{sc.label(key)}={value:,}" for key, value in failures), file=sys.stderr)
         print("  Re-run one by hand and read its summary: the 'Struct blob err:', "
               "'Movement err:' and 'Checkpoint blob error:' lines name the "
               "first failure of their kind.", file=sys.stderr)
@@ -327,14 +302,43 @@ def main() -> int:
     print(f"reconciles: decoded OK + decode errors + raw/skip + not in table + no "
           f"field name = rows offered ({totals['overlay_rows_offered']:,})")
 
-    ok_msg = (f"\nOK: {len(files)} replays reported 0 on all {len(PASSES[False][0])} "
+    ok_msg = (f"\nOK: {count} replays reported 0 on all {len(PASSES[False][0])} "
               f"failure counters: {backing_summary(*PASSES[False][1:], totals)}")
-    if args.checkpoints:
-        ok_msg += (f"; checkpoints 0 on all {len(CHECKPOINT_FAILURES)} failure "
+    if checkpoints:
+        ok_msg += (f"; checkpoints 0 on all {len(PASSES[True][0])} failure "
                    f"counters: "
                    f"{backing_summary(CHECKPOINT_MUST_MOVE, CHECKPOINT_UNBACKED, totals)}")
     print(ok_msg)
     return 0
+
+
+def main() -> int:
+    args = parse_args()
+
+    if not args.exe.is_file():
+        exe = "<vrfkit>" if args.redact_identifiers else args.exe
+        console(f"executable not found: {exe}", file=sys.stderr)
+        return 2
+
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 2
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
+    files = select_replays(scan, args.limit or None, args.redact_identifiers)
+    if not files:
+        return 2
+
+    if args.checkpoints:
+        print("also decoding Checkpoint chunks (--checkpoints); this costs "
+              "real extra time and disk per replay")
+
+    print(f"exporting {len(files)} replays {args.jobs}-wide to read the overlay counters")
+    started = time.time()
+    unreadable, failing, totals = _sweep(
+        args.exe, files, args.jobs, args.checkpoints, args.redact_identifiers)
+    elapsed = time.time() - started
+    print(f"\nelapsed {elapsed:.1f}s ({elapsed / len(files):.2f}s per replay)")
+    return _report(unreadable, failing, totals, len(files), (False, True) if args.checkpoints else (False,))
 
 
 if __name__ == "__main__":

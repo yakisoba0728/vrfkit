@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import unittest
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 from atomic_io import sha256_file
 import extract_connection_changes as app
 import test_check_connection_status as fixture
@@ -70,7 +69,7 @@ class ChangeReportTests(TempDirTestCase):
         self.assertEqual((counts["status_1"], counts["status_2"], counts["status_4"]), (2, 1, 1))
         self.assertEqual(report["input_sha256_before"], report["input_sha256_after"])
         self.assertEqual(report["input_sha256_before"], {p: sha256_file(source / p) for p in app.INPUTS})
-        self.assertEqual(report["source_sha256"], {p: sha256_file(Path(app.__file__).with_name(p)) for p in app.SOURCES})
+        self.assertEqual(report["source_sha256"], expected_source_hashes(app.__file__))
         path = out / "changes.ndjson"
         bindings = out / "controllers.ndjson"
         self.assertEqual(report["output_sha256"], {path.name: sha256_file(path),

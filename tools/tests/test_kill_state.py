@@ -139,6 +139,33 @@ class KillStateTests(unittest.TestCase):
             {"incomplete_checkpoint": 0, "no_main_entity": 1, "state_signature_unmatched": 0},
         )
 
+    def test_scoped_resolution_labels_are_not_serialized_kill_state(self):
+        base = observation(ordinal=10)
+        values = base["members"]
+        for key, name, handle, role in (
+                ("Victim", "victim_ref", 3, "actor"),
+                ("KillingEquippableClass", "killing_equippable_class_ref", 4, "net_guid"),
+                ("DamageType", "damage_type_ref", 9, "net_guid")):
+            values["raw_members"][key] = raw(handle, "2a")
+            values[name] = 21
+            values[name + "_resolution"] = "resolved_" + role
+        values["raw_members"]["AssistingPlayers"] = raw(6, "020210102a0000", 56)
+        values["assisting_players_raw"] = None
+        values["assisting_players"] = [dict(element_index=0, ref=21, raw_bits_hex="2a",
+                                           bit_count=8, actor_resolution="resolved_actor")]
+        for label in ("victim_ref_resolution", "killing_equippable_class_ref_resolution",
+                      "damage_type_ref_resolution", "actor_resolution"):
+            cp = copy.deepcopy(values)
+            changed = cp["assisting_players"][0] if label == "actor_resolution" else cp
+            changed[label] = "un" + changed[label]
+            snapshot = observation(ordinal=2, table="checkpoint_fields", checkpoint_index=1, member_values=cp)
+            result = kill_state.project_kill_state(document(base, snapshot))
+            with self.subTest(label=label):
+                self.assertEqual(result["counts"]["checkpoint_matches"], 1)
+                match, = result["checkpoint_snapshots"]["matches"]
+                self.assertEqual(match["resolution_difference_revision_indices"], [0])
+                self.assertEqual(match["matched_revision_indices"], [0])
+
     def test_finisher_partials_distinguish_changed_and_unchanged(self):
         finisher_raw = {"bDidKillTriggerFinisher": raw(15, "01", 1)}
         changed = observation(

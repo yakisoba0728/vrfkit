@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("record_kills", 0),
         ("record_round_infos", 0),
         ("record_refused", 0),
+        ("record_parents_without_elements", 0),
     ]);
     let summary = ReplayReader::new().read_path(input, |event| {
         match event {
@@ -55,11 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kill_events(batch.fields),
                     round_info_events(batch.fields),
                 );
+                *counts.get_mut("record_parents_without_elements").unwrap() += results
+                    .parents_without_elements
+                    + economy.parents_without_elements
+                    + kills.parents_without_elements
+                    + infos.parents_without_elements;
+                // A finisher-only update names no new victim.
+                let victims = kills.items.iter().filter(|kill| kill.victim.is_some());
+                let victims = victims.count();
                 for (key, found, refused) in [
                     ("record_damage_events", damage.items.len(), damage.refused),
                     ("record_round_results", results.items.len(), results.refused),
                     ("record_team_economy", economy.items.len(), economy.refused),
-                    ("record_kills", kills.items.len(), kills.refused),
+                    ("record_kills", victims, kills.refused),
                     ("record_round_infos", infos.items.len(), infos.refused),
                 ] {
                     *counts.get_mut(key).expect("declared counter") += found as u64;

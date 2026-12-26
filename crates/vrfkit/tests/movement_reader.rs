@@ -7,9 +7,6 @@ mod common;
 use std::convert::Infallible;
 
 use common::*;
-use vrf_transform::helpers::{advance_state, initial_prng_b, swap_adjacent_bits_u64};
-use vrf_transform::versions::V12_10;
-use vrf_transform::{SeededTransform, TransformVersion, seed_for};
 use vrfkit::{
     CheckpointEvent, MovementWire, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords,
     ValidationVerdict,
@@ -91,9 +88,6 @@ fn movement_rpc(input_body: &[bool]) -> BitWriter {
     rpc
 }
 
-/// Encode only aligned words of the declared 12.10 transform. The generated
-/// block is round-tripped before framing, isolating Reader failures from a
-/// malformed test encoder. Transform correctness has separate golden tests.
 fn content_block(input_body: &[bool]) -> BitWriter {
     let rpc = movement_rpc(input_body);
     let mut plain = BitWriter::new();
@@ -106,35 +100,7 @@ fn content_block(input_body: &[bool]) -> BitWriter {
     while plain.len() % 64 != 0 {
         plain.serialized_int(0, 2).int_packed(0);
     }
-    let bit_count = plain.len();
-    let mut encoded = pack(&plain);
-    let seed = seed_for(bit_count, ACTOR);
-    let mut state = seed;
-    let mut prng_a = V12_10::initial_prng_a(seed);
-    let mut prng_b = initial_prng_b(seed);
-    for bytes in encoded.chunks_exact_mut(8) {
-        let wanted = u64::from_le_bytes(bytes.try_into().unwrap());
-        let mut value = swap_adjacent_bits_u64(wanted);
-        value ^= !u64::from(state.rotate_right(4));
-        value = value.rotate_left(state.rotate_right(5) % 63 + 1);
-        value = value.wrapping_add(u64::from(state.rotate_right(6)));
-        value = swap_adjacent_bits_u64(value);
-        value = value.rotate_left(state.rotate_right(8) % 63 + 1);
-        assert_eq!(V12_10::word64(value, state), wanted);
-        bytes.copy_from_slice(&value.to_le_bytes());
-        advance_state(&mut state, &mut prng_a, &mut prng_b);
-    }
-    let mut decoded = encoded.clone();
-    TransformVersion::V1210
-        .apply(&mut decoded, bit_count, seed)
-        .unwrap();
-    assert_eq!(decoded, pack(&plain));
-    let mut block = BitWriter::new();
-    block
-        .extend_bits(&[false, true]) // ClassNetCache, actor block
-        .int_packed(bit_count as u32)
-        .bytes(&encoded);
-    block
+    actor_block(&plain, ACTOR)
 }
 
 fn replay(input_body: &[bool]) -> Vec<u8> {
@@ -156,17 +122,40 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
     let mut frames = frame(1.25, &[], 0, &refs);
     let mut exports = BitWriter::new();
     exports
-        .int_packed(1)
+        .int_packed(4)
         .int_packed(7)
         .int_packed(1)
         .fstring(&format!("{CLASS}_ClassNetCache"))
         .int_packed(1)
         .u8(1)
         .int_packed(0)
-        .u32(0)
+        .u32(1_292_596_038)
         .u8(0)
         .fstring(RPC)
         .i32(0);
+    // The optional one-bit fast-forward flag is absent in this schema.
+    for (handle, name, checksum) in [
+        (1, "RemoteCharacterUpdates", 3_517_287_995),
+        (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+        (3, "ComponentDataStream", 639_077_222),
+    ] {
+        exports.int_packed(8);
+        if handle == 1 {
+            exports
+                .int_packed(1)
+                .fstring(&format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"))
+                .int_packed(6);
+        } else {
+            exports.int_packed(0);
+        }
+        exports
+            .u8(1)
+            .int_packed(handle)
+            .u32(checksum)
+            .u8(0)
+            .fstring(name)
+            .i32(0);
+    }
     let mut guid = BitWriter::new();
     guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
     exports

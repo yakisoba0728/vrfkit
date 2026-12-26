@@ -231,11 +231,12 @@ impl FailureAggregate {
 
     /// Merge another pass's aggregate in (each checkpoint chunk has its own
     /// channel state): counts and sums add, samples fill up to the cap.
-    pub fn absorb(&mut self, other: &mut Self) {
+    /// `other` is consumed, so no pass can be added twice.
+    pub fn absorb(&mut self, other: Self) {
         self.total_failures += other.total_failures;
         self.preserved_unresolved += other.preserved_unresolved;
         self.overflow.add(&other.overflow);
-        let mut other_cells: Vec<_> = other.cells.drain().collect();
+        let mut other_cells: Vec<_> = other.cells.into_iter().collect();
         other_cells.sort_by(|(a, _), (b, _)| a.cmp(b));
         for (key, mut other_cell) in other_cells {
             let Some(cell) = Self::cell(&mut self.cells, key) else {
@@ -393,13 +394,12 @@ mod tests {
             cp.note_payload(&f, &path, &[0xBB]);
             cp.note_failure(&f, Arc::clone(&path));
         }
-        main.absorb(&mut cp);
+        main.absorb(cp);
         assert_eq!(main.total_failures(), 10);
         assert_eq!(main.real_loss(), 10);
         let (_, cell) = &main.cells_sorted()[0];
         assert_eq!(cell.count, 10);
         assert_eq!(cell.samples.len(), MAX_SAMPLES_PER_CELL);
-        assert!(cp.cells_sorted().is_empty(), "absorb drains the source");
     }
 
     /// A payload up to the cap is kept whole; any longer one, however long,

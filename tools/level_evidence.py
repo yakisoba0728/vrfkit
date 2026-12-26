@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 import rpc_signatures as sig
+from domain_lifetimes import channel_opening
 from wire_bits import WireError, column_records, read_parquet
 
 
@@ -42,13 +43,10 @@ class LevelEvidence:
         return cls(column_records(actors), column_records(events))
 
     def opening(self, row):
-        candidates = self.actors.get(row["actor_net_guid"], ())
-        if len(candidates) != 1:
+        opened = channel_opening(self.actors.get(row["actor_net_guid"], ()), row)
+        if opened is None:
             raise WireError("level_open")
-        ordinal, actor = candidates[0]
-        if (actor["event"] != "open" or actor["channel_index"] != row["channel_index"]
-                or actor["time_ms"] > row["time_ms"] or actor["packet_id"] >= row["packet_id"]):
-            raise WireError("level_open")
+        ordinal, actor = opened
         return {"physical_row_ordinal": ordinal, "time_ms": actor["time_ms"], "packet_id": actor["packet_id"],
                 "channel_index": actor["channel_index"]}
 

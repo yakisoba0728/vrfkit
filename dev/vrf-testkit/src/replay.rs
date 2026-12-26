@@ -12,10 +12,23 @@ pub fn frame(
     game_bytes: usize,
     packets: &[&[u8]],
 ) -> Vec<u8> {
+    frame_with_exports(time_seconds, &[], external, game_bytes, packets)
+}
+
+/// [`frame`] whose net-field export section holds `commands`, each built by
+/// [`declare_export_group`] or [`export_field`].
+pub fn frame_with_exports(
+    time_seconds: f32,
+    commands: &[Vec<u8>],
+    external: &[(u32, u32)],
+    game_bytes: usize,
+    packets: &[&[u8]],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     add_i32(&mut buf, 0); // currentLevelIndex
     add_f32(&mut buf, time_seconds);
-    add_int_packed(&mut buf, 0); // no layout exports
+    add_int_packed(&mut buf, commands.len() as u32);
+    buf.extend(commands.concat());
     add_int_packed(&mut buf, 0); // no export GUIDs
     add_int_packed(&mut buf, 0); // no streaming levels
     add_u64(&mut buf, 0); // externalOffset
@@ -32,6 +45,32 @@ pub fn frame(
         add_i32(&mut buf, packet.len() as i32); // 0 ends the frame
         buf.extend_from_slice(packet);
     }
+    buf
+}
+
+/// An export command declaring the group `path` with `slots` fields at
+/// path-name index `index`, carrying no field.
+pub fn declare_export_group(index: u32, path: &str, slots: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    add_int_packed(&mut buf, index);
+    add_int_packed(&mut buf, 1); // isExported: path and slot count follow
+    add_fstring(&mut buf, path);
+    add_int_packed(&mut buf, slots);
+    buf.push(0); // no field
+    buf
+}
+
+/// An export command naming `handle` of the group at `index` as `name`.
+pub fn export_field(index: u32, handle: u32, name: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    add_int_packed(&mut buf, index);
+    add_int_packed(&mut buf, 0); // a known index
+    buf.push(1); // a field follows
+    add_int_packed(&mut buf, handle);
+    add_u32(&mut buf, 0); // compatible checksum
+    buf.push(0); // a spelled FName
+    add_fstring(&mut buf, name);
+    add_i32(&mut buf, 0); // FName number
     buf
 }
 

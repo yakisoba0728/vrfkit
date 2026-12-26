@@ -37,6 +37,7 @@ use super::rpc::ParamRoute;
 /// block's path is a fresh `Arc`, and this bound is what stops the memo
 /// growing with them.
 const MAX_GROUPS: usize = 4_096;
+const MAX_GROUP_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Handles remembered per group; a handle past it is answered without the
 /// memo. Declared slot counts are far below it, but the handle is off the wire.
@@ -51,6 +52,7 @@ pub(super) struct FieldNameMemo {
     /// The entries, in the order they were created; `index` and `last` hold
     /// positions in it.
     groups: Vec<GroupNames>,
+    path_bytes: usize,
     /// The key and position of the entry the last call returned: a block's
     /// fields all name one path, so most calls skip the hash probe.
     last: Option<(usize, usize)>,
@@ -143,12 +145,18 @@ impl FieldNameMemo {
         let position = match self.last {
             Some((last_key, position)) if last_key == key => position,
             _ => {
-                if self.groups.len() >= MAX_GROUPS && !self.index.contains_key(&key) {
+                // Keep a lone outlier only until another path is requested.
+                if (self.groups.len() >= MAX_GROUPS
+                    || self.path_bytes.saturating_add(path.len()) > MAX_GROUP_PATH_BYTES)
+                    && !self.index.contains_key(&key)
+                {
                     self.index.clear();
                     self.groups.clear();
+                    self.path_bytes = 0;
                 }
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
+                    self.path_bytes += path.len();
                     groups.push(GroupNames {
                         path: Arc::clone(path),
                         lookup: GroupLookup::new(cache, path),
@@ -576,14 +584,18 @@ mod tests {
                     index
                 }
             };
-            assert!(cache.set_field_on_group(
-                group,
-                NetFieldExport {
-                    handle,
-                    compatible_checksum: checksum,
-                    name: name.to_owned()
-                },
-            ));
+            assert!(
+                cache
+                    .set_field_on_group(
+                        group,
+                        NetFieldExport {
+                            handle,
+                            compatible_checksum: checksum,
+                            name: name.to_owned()
+                        },
+                    )
+                    .unwrap()
+            );
         }
         // One `Arc` per path for the whole test: the memo keys on its address,
         // so only a held handle is ever served from an earlier pass.
@@ -648,14 +660,18 @@ mod tests {
 
         // A live rename moves no stamp; the plan follows the declaration.
         let player_group = paths[0].1;
-        assert!(cache.set_field_on_group(
-            player_group,
-            NetFieldExport {
-                handle: 6,
-                compatible_checksum: 13,
-                name: "Subject".to_owned()
-            },
-        ));
+        assert!(
+            cache
+                .set_field_on_group(
+                    player_group,
+                    NetFieldExport {
+                        handle: 6,
+                        compatible_checksum: 13,
+                        name: "Subject".to_owned()
+                    },
+                )
+                .unwrap()
+        );
         check(&mut memo, &mut interner, &cache);
         let path = arc(paths[0].0);
         let renamed = memo
@@ -669,14 +685,18 @@ mod tests {
             .find(|(path, _)| path.ends_with("OwnerExclusivePlayerInfo"))
             .unwrap()
             .1;
-        assert!(cache.set_field_on_group(
-            owner,
-            NetFieldExport {
-                handle: 10,
-                compatible_checksum: 5,
-                name: "TrackedRewards".to_owned()
-            },
-        ));
+        assert!(
+            cache
+                .set_field_on_group(
+                    owner,
+                    NetFieldExport {
+                        handle: 10,
+                        compatible_checksum: 5,
+                        name: "TrackedRewards".to_owned()
+                    },
+                )
+                .unwrap()
+        );
         check(&mut memo, &mut interner, &cache);
         let path = arc("/Script/ShooterGame.OwnerExclusivePlayerInfo");
         let moved = memo
@@ -918,10 +938,10 @@ mod tests {
 
     #[test]
     fn an_alias_takeover_and_replacement_refresh_the_live_group() {
-        let path: Arc<str> = Arc::from("/Game/Characters/Jett/Jett.Jett_C");
-        let takeover = "/Game/_Core/Characters/Jett/Jett.Jett_C";
+        let path: Arc<str> = Arc::from("/X/T");
+        let takeover = "Default__/X/T";
         let mut memo = FieldNameMemo::default();
-        let mut cache = cache_with(&path, 1, &[(0, "Old")]);
+        let mut cache = cache_with("/X/_Core/T", 1, &[(0, "Old")]);
         assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
         for (name, position) in [(takeover, Some(1)), ("/Script/G.New", Some(0))] {
             cache
@@ -945,6 +965,11 @@ mod tests {
         memo.group(&cache, &first);
         assert_eq!(memo.groups.len(), MAX_GROUPS);
         memo.group(&cache, &Arc::from("Last"));
+        assert_eq!(memo.groups.len(), 1);
+        assert_eq!(memo.path_bytes, 4);
+        memo.path_bytes = MAX_GROUP_PATH_BYTES;
+        memo.group(&cache, &first);
+        assert_eq!(memo.path_bytes, first.len());
         assert_eq!(memo.groups.len(), 1);
     }
 

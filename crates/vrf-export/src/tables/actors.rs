@@ -23,6 +23,10 @@ pub type ActorWriter<W> = TableWriter<ActorsTable, W>;
 
 impl Table for ActorsTable {
     type Row = ActorRecord;
+    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+    fn retained_bytes(row: &ActorRecord) -> usize {
+        row.variable_bytes()
+    }
     const DEFAULT_ROW_GROUP_SIZE: usize = DEFAULT_ACTOR_ROW_GROUP_SIZE;
     // Listed number 0.84, unlisted 1.07-1.77.
     const DICTIONARY_COLUMNS: &'static [&'static str] =

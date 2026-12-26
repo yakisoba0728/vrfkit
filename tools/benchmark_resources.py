@@ -36,7 +36,7 @@ CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_expor
                      "checkpoint_guid_entries", "checkpoint_net_guids")
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
 NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
-QUALITY_ZERO = sc.QUALITY_ZERO + ("frame_non_finite_times",)
+QUALITY_ZERO = sc.QUALITY_ZERO
 TALLIES = sc.SINK_NET_EQUAL
 METRICS = ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
            "cpu_utilization_percent", "peak_rss_bytes", "input_mib_per_second",
@@ -64,13 +64,13 @@ def quality_check(manifest: dict, checkpoints: bool) -> None:
     quality = manifest["quality"]
     if quality["checkpoints_enabled"] is not checkpoints:
         raise ValueError("checkpoint mode differs")
-    if any(count(quality, key) for key in QUALITY_ZERO):
+    if (any(count(manifest, key) for key in sc.MANIFEST_ZERO)
+            or any(count(quality, key) for key in QUALITY_ZERO)):
         raise ValueError("quality error counter is nonzero")
     scopes = [quality]
     if checkpoints:
         cp = quality["checkpoints"]
-        if (count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times")
-                or count(cp, "checkpoint_actor_rows_dropped")
+        if (any(count(cp, key) for key in sc.CHECKPOINT_ZERO)
                 or any(count(cp["sink"], key) for key in sc.CHECKPOINT_SINK_ZERO)):
             raise ValueError("checkpoint error counter is nonzero")
         if not count(cp, "checkpoint_chunks"):
@@ -337,7 +337,8 @@ def provenance(paths: dict[str, Path]) -> dict:
     return {role: {"sha256": sha256_file(path), "bytes": path.stat().st_size} for role, path in paths.items()}
 
 
-def benchmark(argv=None) -> int:
+def _parse_arguments(argv) -> tuple:
+    """(arguments, the input files by role), refusing unsafe output paths."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-exe", type=Path, required=True)
     parser.add_argument("--candidate-exe", type=Path, required=True)
@@ -373,9 +374,11 @@ def benchmark(argv=None) -> int:
             or args.output.is_relative_to(args.work_dir)
             or args.work_dir.is_relative_to(args.output)):
         parser.error("work directory and report must be new paths, outside each other, and must not alias inputs")
-    args.work_dir.mkdir(parents=True, mode=0o700)
-    before = provenance(paths)
-    report = {
+    return args, paths
+
+
+def _new_report(args, before: dict) -> dict:
+    return {
         "schema_version": 1, "status": "running", "equivalent": False, "comparison": None,
         "created_utc": datetime.now(timezone.utc).isoformat(), "provenance_before": before,
         "environment": {"system": platform.system(), "release": platform.release(),
@@ -391,57 +394,60 @@ def benchmark(argv=None) -> int:
                            "child CPU includes waited descendants; RSS is the largest reaped process peak, not summed process-tree memory"),
         "samples": [], "failures": [],
     }
-    expected = None
-    for phase, number, variant in plan(args.warmups, args.repeats):
-        # One extra byte in an output path can change allocator behavior
-        # enough to shift peak RSS even on two runs of the same executable.
-        stage = "warmup" if phase == "warmup" else "sample"
-        tag = "base" if variant == "baseline" else "test"
-        directory = args.work_dir / f"{stage}-{number:03d}-{tag}"
-        directory.mkdir(mode=0o700)
-        export = directory / "export"
-        command = [str(paths[variant]), "export", str(paths["input"]), "--out", str(export)]
-        if args.checkpoints:
-            command.append("--checkpoints")
-        if args.low_resource:
-            command.append("--low-resource")
-        sample = {"phase": phase, "round": number, "variant": variant, "valid": False,
-                  "measurements": {}}
-        try:
-            measurement = run_worker(command, directory, args.timeout)
-            sample.update(status=measurement["status"], exit_code=measurement["exit_code"])
-            values = measurement["measurements"]
-            if values:
-                validate_measurements(values)
-                sample["measurements"] = values
-            if measurement["status"] != "completed" or measurement["exit_code"] != 0:
-                raise ValueError("export process failed")
-            if not values:
-                raise ValueError("worker returned no measurements")
-            output = fingerprint(export, directory / "parser.log", args.checkpoints, before["input"]["bytes"])
-            values.update(output_bytes=output["output_bytes"], parquet_bytes=output["parquet_bytes"],
-                          input_mib_per_second=before["input"]["bytes"] / (1024 ** 2) / values["wall_seconds"])
-            sample["output_fingerprint"] = json_hash({key: output[key] for key in ("tables", "manifest_sha256", "counters")})
-            if expected is not None and not same_output(expected, output):
-                raise ValueError("export outputs or counters differ")
-            expected = output
-            sample["valid"] = True
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            # Raw exception messages can contain source paths or decoder output.
-            (directory / "error.txt").write_text(str(exc), encoding="utf-8")
-            report["failures"].append({"phase": phase, "round": number, "variant": variant,
-                                       "reason": "export failed validation; inspect private run logs"})
-        report["samples"].append(sample)
-        if not args.keep_exports and export.is_dir() and not export.is_symlink():
-            shutil.rmtree(export)
-        atomic_write_json(args.output, report, indent=2, ensure_ascii=True, allow_nan=False)
-        print(f"{phase} {number + 1} {variant}: {'valid' if sample['valid'] else 'INVALID'}", flush=True)
-        if not sample["valid"]:
-            break
+
+
+def _run_sample(args, paths: dict, input_bytes: int, step: tuple, expected) -> tuple:
+    """One export of the plan: (sample, failure or None, the output others must match)."""
+    phase, number, variant = step
+    # One extra byte in an output path can change allocator behavior
+    # enough to shift peak RSS even on two runs of the same executable.
+    stage = "warmup" if phase == "warmup" else "sample"
+    tag = "base" if variant == "baseline" else "test"
+    directory = args.work_dir / f"{stage}-{number:03d}-{tag}"
+    directory.mkdir(mode=0o700)
+    export = directory / "export"
+    command = [str(paths[variant]), "export", str(paths["input"]), "--out", str(export)]
+    if args.checkpoints:
+        command.append("--checkpoints")
+    if args.low_resource:
+        command.append("--low-resource")
+    sample = {"phase": phase, "round": number, "variant": variant, "valid": False,
+              "measurements": {}}
+    failure = None
+    try:
+        measurement = run_worker(command, directory, args.timeout)
+        sample.update(status=measurement["status"], exit_code=measurement["exit_code"])
+        values = measurement["measurements"]
+        if values:
+            validate_measurements(values)
+            sample["measurements"] = values
+        if measurement["status"] != "completed" or measurement["exit_code"] != 0:
+            raise ValueError("export process failed")
+        if not values:
+            raise ValueError("worker returned no measurements")
+        output = fingerprint(export, directory / "parser.log", args.checkpoints, input_bytes)
+        values.update(output_bytes=output["output_bytes"], parquet_bytes=output["parquet_bytes"],
+                      input_mib_per_second=input_bytes / (1024 ** 2) / values["wall_seconds"])
+        sample["output_fingerprint"] = json_hash({key: output[key] for key in ("tables", "manifest_sha256", "counters")})
+        if expected is not None and not same_output(expected, output):
+            raise ValueError("export outputs or counters differ")
+        expected = output
+        sample["valid"] = True
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        # Raw exception messages can contain source paths or decoder output.
+        (directory / "error.txt").write_text(str(exc), encoding="utf-8")
+        failure = {"phase": phase, "round": number, "variant": variant,
+                   "reason": "export failed validation; inspect private run logs"}
+    if not args.keep_exports and export.is_dir() and not export.is_symlink():
+        shutil.rmtree(export)
+    return sample, failure, expected
+
+
+def _finish_report(report: dict, paths: dict, expected) -> None:
     try:
         after = provenance(paths)
         report["provenance_after"] = after
-        if before != after:
+        if report["provenance_before"] != after:
             report["failures"].append({"reason": "input, executable or harness changed during measurement"})
     except OSError:
         report["failures"].append({"reason": "input, executable or harness unavailable after measurement"})
@@ -451,7 +457,30 @@ def benchmark(argv=None) -> int:
     if report["equivalent"]:
         report["comparison"] = paired_ratios(report["samples"])
         report["reference_output"] = expected
-    atomic_write_json(args.output, report, indent=2, ensure_ascii=True, allow_nan=False)
+
+
+def benchmark(argv=None) -> int:
+    args, paths = _parse_arguments(argv)
+    args.work_dir.mkdir(parents=True, mode=0o700)
+    before = provenance(paths)
+    report = _new_report(args, before)
+
+    def publish():
+        atomic_write_json(args.output, report, indent=2, ensure_ascii=True, allow_nan=False)
+
+    expected = None
+    for step in plan(args.warmups, args.repeats):
+        sample, failure, expected = _run_sample(args, paths, before["input"]["bytes"], step, expected)
+        if failure:
+            report["failures"].append(failure)
+        report["samples"].append(sample)
+        publish()
+        phase, number, variant = step
+        print(f"{phase} {number + 1} {variant}: {'valid' if sample['valid'] else 'INVALID'}", flush=True)
+        if not sample["valid"]:
+            break
+    _finish_report(report, paths, expected)
+    publish()
     print("COMPLETE: equivalent exports" if report["equivalent"] else "INVALID: no performance comparison")
     return 0 if report["equivalent"] else 1
 

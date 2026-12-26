@@ -3,14 +3,14 @@
 
 `KNOWN_SUBOBJECT_CLASS_PATHS` in `crates/vrfkit/src/sink/paths.rs` maps bare
 component instance names to the class groups a replay declares -- usually a
-native `/Script/...` class, for four pairs a Blueprint `/Game/..._C` class.
+native `/Script/...` class, sometimes a Blueprint `/Game/..._C` class.
 A later build can break a pair without any test failing, and the export
 baseline covers one replay; this works on any export, so run it on a replay
 from a new build before trusting the output.
 
 Each pair is judged on the kind of block it remaps. A RepLayout pair counts
-RepLayout rows only (`CNC_MARKERS` rows are dropped: every RepLayout remap
-leaves its component's RPC stream bare by design). A ClassNetCache pair
+RepLayout rows only. It drops `CNC_MARKERS` rows even when the same leaf
+also has its own ClassNetCache mapping. A ClassNetCache pair
 counts the leaf's ClassNetCache rows against the class's `_ClassNetCache`
 group:
 
@@ -24,17 +24,18 @@ Healthy is exactly zero bare rows, so nothing is tolerated. RepLayout rows
 under a ClassNetCache-only leaf are not the pair's to route: they are counted
 and printed on every run, never failed on.
 
-Only `DamageHandlerComponent` -> `DamageableComponent` depends on the table;
-the other three ClassNetCache pairs are also routed by instance name
+`DamageHandlerComponent` and `AttachedDamageSection` rely on the table.
+The other three ClassNetCache pairs are also routed by instance name
 (`resolve_cnc_for_instance_name`), so their verdict fires only when a build
 renames the class out from under both routes.
 
 A renamed component cannot produce `broken`: the replay stops declaring the
 old leaf, so the pair reads `ok` (other leaves keep the target busy) or
 `absent`. The rename appears under its NEW name as a bare group no pair
-claims: `unmapped_bare_groups` lists those, worst first, reported rather than
-failed on (a replay legitimately carries bare Blueprint components with no
-remap). Read the list against the previous build's.
+claims. RepLayout and ClassNetCache have separate rankings so a renamed
+component that carries only RPCs still appears. A replay can legitimately
+carry unmapped Blueprint components. Compare both lists with the previous
+build and use --verbose to see every group.
 
 Exit 2 when `--export` holds no fields.parquet; exit 1 on a broken pair, a
 table entry that did not parse, or an export in which not one pair appears
@@ -67,6 +68,17 @@ PAIR_RE = re.compile(
 
 #: Field names that mark a ClassNetCache block rather than a RepLayout property.
 CNC_MARKERS = ("_cnc_h", "__vrfkit_unresolved_class_net_cache_payload__")
+
+
+def is_cnc_row(field_names):
+    """The mask of `CNC_MARKERS` rows; a null name is not one."""
+    import pyarrow.compute as pc
+
+    mask = pc.match_substring(field_names, CNC_MARKERS[0])
+    for marker in CNC_MARKERS[1:]:
+        mask = pc.or_(mask, pc.match_substring(field_names, marker))
+    return pc.fill_null(mask, False)
+
 
 #: A ClassNetCache pair routes its leaf's blocks to the target path plus this.
 CNC_GROUP_SUFFIX = "_ClassNetCache"
@@ -161,8 +173,8 @@ def verdicts(entries, rows_by_group, cnc_bare=None) -> list[Verdict]:
 def unmapped_bare_groups(rows_by_group, entries, min_rows: int = 1) -> list:
     """`(group, rows)` for bare groups no pair claims, worst first: where a
     renamed component appears. Native `/Script/...` paths are the targets,
-    so they are excluded; so are groups at zero, which keeps the RepLayout-only
-    remaps out (`row_counts` already dropped their ClassNetCache rows).
+    so they are excluded. Pass each of the two maps from `row_counts`
+    separately to keep both kinds of traffic visible.
     """
     leaves = {entry[0] for entry in entries}
     return sorted(
@@ -185,12 +197,6 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     import pyarrow.parquet as pq
     from wire_bits import require_projection, require_text_columns, text_mask
 
-    def is_cnc(field_names):
-        mask = pc.match_substring(field_names, CNC_MARKERS[0])
-        for marker in CNC_MARKERS[1:]:
-            mask = pc.or_(mask, pc.match_substring(field_names, marker))
-        return pc.fill_null(mask, False)
-
     out, cnc_bare = {}, {}
     with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
         columns = ["group_path", "field_name"]
@@ -199,7 +205,7 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
         for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
             grouped = pa.table({
                 "group": batch.column("group_path"),
-                "cnc": text_mask(batch, "field_name", is_cnc),
+                "cnc": text_mask(batch, "field_name", is_cnc_row),
             }).group_by("group", use_threads=False).aggregate([([], "count_all"), ("cnc", "sum")])
             for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
                                              grouped["count_all"].to_pylist(),
@@ -215,11 +221,11 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
 
 
 def class_net_cache_leaf_rep_layout_rows(rows_by_group, entries) -> int:
-    """RepLayout rows under the leaves of ClassNetCache pairs: not a failure
-    (those pairs do not remap RepLayout blocks), but printed on every run,
-    zero included, so the rows stay visible."""
-    return sum(rows_by_group.get(leaf, 0)
-               for leaf, _, kind in entries if kind == "ClassNetCache")
+    """Count only ClassNetCache-only leaves. Dual mappings have a verdict
+    of their own for RepLayout rows."""
+    layouts = {leaf for leaf, _, kind in entries if kind == "RepLayout"}
+    return sum(rows_by_group.get(leaf, 0) for leaf, _, kind in entries
+               if kind == "ClassNetCache" and leaf not in layouts)
 
 
 def main(argv=None) -> int:
@@ -227,7 +233,7 @@ def main(argv=None) -> int:
     ap.add_argument("--export", type=Path, required=True,
                     help="directory written by `vrfkit export`")
     ap.add_argument("--verbose", action="store_true",
-                    help="list every pair, not just the problems")
+                    help="list every pair and every unclaimed group")
     args = ap.parse_args(argv)
 
     fields = args.export / "fields.parquet"
@@ -268,13 +274,13 @@ def main(argv=None) -> int:
           f"RepLayout blocks (reported, not a failure)")
 
     # Where a rename shows up (no verdict can see one), printed pass or fail.
-    suspects = unmapped_bare_groups(rows, entries)
-    print(f"\n{len(suspects)} bare group(s) no remap claims"
-          + (" (a renamed component appears here, not above):" if suspects else ""))
-    for group, n in suspects[:10]:
-        console(f"  {n:>8,}  {group}")
-    if len(suspects) > 10:
-        print(f"  ... and {len(suspects) - 10} more")
+    for kind, counts in (("RepLayout", rows), ("ClassNetCache", cnc_bare)):
+        suspects = unmapped_bare_groups(counts, entries)
+        print(f"\n{len(suspects)} unclaimed {kind} group(s)")
+        for group, n in suspects if args.verbose else suspects[:10]:
+            console(f"  {n:>8,}  {group}")
+        if len(suspects) > 10 and not args.verbose:
+            print(f"  ... and {len(suspects) - 10} more (--verbose lists all)")
 
     if tally["broken"]:
         print("\nFAILED: a remap stopped matching -- its rows are still "

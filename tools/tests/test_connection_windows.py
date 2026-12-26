@@ -215,7 +215,8 @@ class DecodeTests(unittest.TestCase):
         raw, bits = window(1, [(0, [(parent, 1, b"\x01")])])
         assert_reason(self, raw, bits, parent, "array")
         raw, bits = window(1, [(0, [(parent + 2, 0, b"")])])
-        assert_reason(self, raw, bits, parent, "array")
+        # Presence is valid at the array layer, but this member needs a value.
+        assert_reason(self, raw, bits, parent, "width")
         for bad_parent in (-1, 0, 25, 27, 28, 30, 46, 48, 49, 51, None, "47", 47.0, True):
             with self.subTest(parent=bad_parent):
                 assert_reason(self, *window(1, [entry(47, 0, (2,))]), bad_parent, "parent")

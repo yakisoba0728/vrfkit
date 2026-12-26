@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import malformed_manifests, run_cli
+from support import TempDirTestCase, malformed_manifests, run_cli
 import validate_ability_array_evidence as evidence
-from wire_fixtures import array
+from wire_fixtures import BitWriter, array
 
 
 def path_point(fields=((1, 32), (2, 192), (3, 192))):
@@ -124,6 +125,23 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
             emitted.append(child)
         evidence.compare_children(row, expected, emitted)
         evidence.compare_children(dict(row, handle=8), expected, [dict(c, handle=8) for c in emitted])
+        first, vector = emitted[0], next(c for c in emitted if c["value_str"] is not None)
+        others = [("time_ms", 9), ("packet_id", 9), ("channel_index", 9), ("actor_net_guid", 9),
+                  ("object_net_guid", 9), ("group_path", "/Other")]
+        cases = [(first, "field_name", "Other", "child path"),
+                 *((first, column, value, "context differs") for column, value in others),
+                 (first, "handle", 3, "wrong exported handle"),
+                 (first, "compatible_checksum", 1, "top-level checksum"),
+                 (first, "bit_count", 1, "raw window"), (first, "raw_bits", b"?", "raw window"),
+                 (first, "value_f64", -1.0, "value -1.0 !="),
+                 (vector, "value_str", "1,2,3", "malformed vector"),
+                 (vector, "value_str", "(9,9,9)", "vector .* !="),
+                 (first, "value_i64", 1, "multiple typed columns")]
+        for child, column, value, message in cases:
+            with (self.subTest(column=column, value=value), mock.patch.dict(child, {column: value}),
+                  self.assertRaisesRegex(ValueError, message)):
+                evidence.compare_children(row, expected, emitted)
+        evidence.compare_children(row, expected, emitted)
         emitted[0]["value_f64"] = None
         with self.assertRaisesRegex(ValueError, "null typed value"):
             evidence.compare_children(row, expected, emitted)
@@ -181,7 +199,42 @@ def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"),
         return run_cli(evidence.main, export, *flags)[:2]
 
 
-class MainTests(unittest.TestCase):
+BLIND_MEMBERS = (("BlindId", 2836858544), ("EffectID", 3321413110), ("SourceID", 4130766059),
+                 ("bLocalEffect", 2802682995), ("bTransient", 815378154), ("InitialDuration", 1370668337),
+                 ("StartNetMovementTime", 2358118895), ("BlindConfig", 4121438116), ("CausingActor", 2370661694))
+
+
+def blind_export(export, effect_handle, source_handle, hardcoded_source=False):
+    """One ActiveBlinds element (EffectID and SourceID) under the given handles."""
+    handles = dict(zip((name for name, _ in BLIND_MEMBERS), (3, 4, 5, 6, 7, 8, 9, 10, 11)))
+    handles.update(EffectID=effect_handle, SourceID=source_handle)
+    if hardcoded_source:  # an engine name: flag bit, then its IntPacked index
+        source, width = BitWriter().write(1, 1).write(0, 8), 9
+    else:
+        source, width = BitWriter().write(0, 1).write(29, 32), 297
+        source.raw(b"a" * 28 + b"\0", 232).write(0, 32)
+    raw, count = array([(0, [(effect_handle, 64, (7).to_bytes(8, "little")),
+                             (source_handle, width, source.to_bytes()[0])])])
+    declared = [{"handle": 2, "name": "ActiveBlinds", "compatible_checksum": evidence.BLINDS[2]}]
+    declared += [{"handle": handles[n], "name": n, "compatible_checksum": c} for n, c in BLIND_MEMBERS]
+    (export / "manifest.json").write_text(
+        json.dumps({"net_field_export_groups": [{"path": evidence.BLINDS[0], "fields": declared}]}),
+        encoding="utf-8")
+    pq.write_table(pa.table({
+        "group_path": [evidence.BLINDS[0]], "field_name": ["ActiveBlinds"],
+        "compatible_checksum": pa.array([evidence.BLINDS[2]], pa.uint32()),
+        "bit_count": pa.array([count], pa.uint32()), "raw_bits": pa.array([raw], pa.binary()),
+    }), export / "fields.parquet")
+    return export
+
+
+class MainTests(TempDirTestCase):
+    def test_a_hardcoded_source_name_is_read_at_its_own_width(self):
+        export = blind_export(self.tmp(), effect_handle=5, source_handle=4, hardcoded_source=True)
+        code, out, err = run_cli(evidence.main, export)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("('ActiveBlinds', 4, 9): 1", out)
+
     def test_relevant_rows_reads_dictionary_columns_in_physical_order(self):
         parent = path_point()
         child = PATH_KEY[1] + "[0].ElapsedSeconds"
@@ -260,6 +313,42 @@ class MainTests(unittest.TestCase):
         self.assertIn(f"{bad}: rows=", out)
         self.assertIn(r"\u754c: rows=", out)
         self.assertIn("'MulticastSetPath.NetworkedProjectilePath': 1", out)
+
+    def test_blind_members_are_mapped_by_declared_name_not_handle(self):
+        """11.06 declares SourceID at handle 4 and EffectID at 5; 13.x swaps them."""
+        for handles in ((4, 5), (5, 4)):
+            with self.subTest(effect=handles[0], source=handles[1]):
+                code, out, err = run_cli(evidence.main, blind_export(self.tmp(), *handles))
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("'ActiveBlinds': 1", out)
+
+    def test_a_blind_member_declared_at_two_handles_is_refused(self):
+        export = blind_export(self.tmp(), 4, 5)
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        fields = manifest["net_field_export_groups"][0]["fields"]
+        source = next(f for f in fields if f["name"] == "SourceID")
+        fields.append({**source, "handle": 12})
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, out, err = run_cli(evidence.main, export)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("declared 2 times", out + err)
+
+    def test_no_route_row_in_any_export_is_not_a_pass(self):
+        root = self.tmp()
+        write_export(root, [], manifest_text())
+        code, out, _ = run_cli(evidence.main, root)
+        self.assertEqual(code, 2, out)
+        self.assertIn("nothing was checked", out)
+        self.assertEqual(run_cli(evidence.main, root, "--require-routes")[0], 1)
+
+    def test_an_unreadable_export_does_not_stop_later_exports(self):
+        empty, good = self.tmp(), self.tmp()
+        (empty / "manifest.json").write_text(manifest_text(), encoding="utf-8")
+        write_export(good, export_rows(path_point()), manifest_text())
+        code, out, err = run_cli(evidence.main, empty, good)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("Traceback", out + err)
+        self.assertIn(f"{good}: rows=", out)
 
     def test_the_pinned_path_declarations_match_the_literal_manifest(self):
         self.assertEqual(

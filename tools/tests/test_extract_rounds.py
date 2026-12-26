@@ -193,6 +193,14 @@ class ExtractRoundsTests(ExportTestCase):
         self.assertEqual((len(rows), problems), (2, []))
         self.assertEqual(counts["unstarted final round (dropped)"], 1)
 
+    def test_a_side_switch_after_the_dropped_final_round_is_counted_not_a_crash(self):
+        extra = [(3000, rounds.SET_PHASE, 2, None), (3000, "ClientResetRound", None, None)]
+        events = [*EVENTS, ("switchTeams", 3001, None)]
+        rows, counts, problems = rounds.build(self.two_rounds(extra, events))
+        self.assertEqual((len(rows), problems), (2, []))
+        self.assertEqual((counts["switchTeams events after the last played round"],
+                          counts["switchTeams events on a side-switch round"]), (1, 0))
+
     def test_surrender_padding_is_counted_never_a_row(self):
         padding = [row for i in range(2, 13) for row in result_rows(2600, i, "Red", "attacker", "surrendered")]
         rows, counts, problems = rounds.build(self.two_rounds(padding))
@@ -502,6 +510,21 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual(counts["plant_site from default A"], 0)
         self.assertEqual(counts["plants without a plant_site"], 1)
 
+    def test_a_truncated_plant_call_does_not_default_to_a(self):
+        bare = (1300, 105, 46, "BombPlantedRPC", None, None)
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)), bare], self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertIsNone(rows[0]["plant_site"])
+        self.assertEqual(problems, [])
+        self.assertEqual((counts["truncated BombPlantedRPC rows"], counts["plant_site from default A"],
+                          counts["plants without a plant_site"]), (1, 0, 1))
+
+    def test_a_truncated_plant_call_still_takes_a_replicated_site(self):
+        bare = (1300, 105, 46, "BombPlantedRPC", None, None)
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=1), bare], self.EVENTS[:2])
+        rows, _, _ = rounds.build(self.export)
+        self.assertEqual(rows[0]["plant_site"], 1)
+
     def test_a_null_planted_at_site_does_not_discard_a_real_value(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     (1300, 110, 77, "PlantedAtSite", None, None),
@@ -533,6 +556,27 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual((first["defuse_reached_half"], second["defuse_reached_half"]), (True, False))
         self.assertEqual((first["defuser_guid"], second["defuser_guid"]), (578, None))
         self.assertEqual(counts["BombPlantStartRPC invocations"], 2)
+
+    def test_defuse_rpc_pairs_add_taps_only_where_state_missed_the_boundary(self):
+        fields = [*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                  (1400, 30, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1400, 31, 88, "BombDefuseState", 1, None),
+                  (1450, 32, 46, "BombDefuseStopRPC", None, None),
+                  (1450, 33, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1500, 34, 88, "BombDefuseState", 0, None),
+                  (1600, 35, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1600, 36, 46, "BombDefuseStopRPC", None, None),
+                  (1650, 37, 46, "BombDefuseStartRPC.Defuser", None, None),
+                  (1650, 38, 47, "BombDefuseStopRPC", None, None),
+                  (1700, 39, 88, "BombDefuseState", 1, None)]
+        self.write(fields, self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual(rows[0]["defuse_taps"], 4)
+        self.assertEqual(counts["BombDefuseStartRPC invocations"], 4)
+        self.assertEqual(counts["defuse start RPCs without a defusing write"], 3)
+        self.assertEqual(counts["defusing writes without a start RPC"], 1)
+        self.assertEqual(counts["defuse taps recovered from paired RPCs"], 2)
 
     def test_a_defuser_is_named_only_on_a_defused_round(self):
         """A defuse that was abandoned names nobody."""
