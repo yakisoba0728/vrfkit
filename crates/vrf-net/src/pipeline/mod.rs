@@ -792,7 +792,7 @@ impl ReplicationReader {
             && channel::read_must_be_mapped_guids(payload, stage.stats).is_err())
             || (header.b_open
                 && channel::handle_channel_open(header, payload, stage.channels, stage.stats, sink)
-                    .is_err())
+                    .is_none())
         {
             return Self::abandon_bunch(header, payload, stage);
         }
@@ -2110,6 +2110,43 @@ mod tests {
         assert_eq!(reader.stats().actor_opens_missing_spawn, 0);
         assert_eq!(reader.stats().bunch_header_failures, 0);
         assert_eq!(sink.opens, vec![2]);
+    }
+
+    #[test]
+    fn no_object_cannot_open_an_actor_or_reuse_one_on_the_channel() {
+        for open in [
+            build_open_bunch_packet(2, &static_actor(0)),
+            partial_packet(true, true, true, &static_actor(0)),
+        ] {
+            let (first, sink) = run_packets(&[open.clone(), later_block_on_two()]);
+            assert!(sink.opens.is_empty() && sink.content_blocks.is_empty());
+            assert_eq!(first.stats().bunch_header_failures, 1);
+            assert_eq!(first.stats().bunches_on_unopened_channel, 1);
+            assert_eq!(first.stats().skipped_bits, 18);
+            let reopened = probe(open);
+            assert_eq!(reopened.stats().bunch_header_failures, 1);
+            assert_eq!(reopened.stats().skipped_bits, 18);
+        }
+    }
+
+    #[test]
+    fn no_object_cannot_supply_a_controller_path_or_an_archetype() {
+        let (mut reader, mut sink) = (reader(), TestSink::default());
+        sink.guid_paths.insert(0, "BaseReplayController".into());
+        let mut payload = guid(2);
+        write_minimal_spawn_data(&mut payload, 0);
+        payload.extend(empty_actor_block());
+        reader.process_packet(&build_open_bunch_packet(2, &payload), 1, &mut sink);
+        assert_eq!(reader.stats().content_blocks, 1);
+        assert_eq!(reader.stats().skipped_bits, 0);
+        reader.process_packet(
+            &build_open_bunch_packet(3, &[guid(3), vec![true]].concat()),
+            2,
+            &mut sink,
+        );
+        let diagnostic = &reader.stats().diagnostics[0];
+        assert_eq!(diagnostic.archetype_net_guid, 0);
+        assert!(diagnostic.class_path.is_none());
     }
 
     /// A partial whose continuation never arrives is loss only `finish` can

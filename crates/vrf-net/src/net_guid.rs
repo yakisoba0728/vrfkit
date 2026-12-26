@@ -22,6 +22,16 @@ pub trait GuidPathSink {
     }
 }
 
+/// The no-object marker has no path, even if a caller's cache contains a
+/// placeholder under that number.
+pub(crate) fn object_path<S: GuidPathSink + ?Sized>(sink: &S, guid: NetworkGuid) -> Option<&str> {
+    if guid.is_valid() {
+        sink.path_for_guid(guid.0)
+    } else {
+        None
+    }
+}
+
 /// Read a net GUID reference, path cap 4096 bytes, and register its paths.
 /// `is_exporting` is true inside a package-map export bunch; in content-block
 /// headers only the default GUID (1) carries inline path data.

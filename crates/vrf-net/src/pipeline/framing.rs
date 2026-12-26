@@ -188,7 +188,7 @@ fn record<S: ReplicationSink + ?Sized>(
             Failure::Parse(block, bits) => (SkipReason::ParseFailure, Some(block), Some(bits)),
         };
         let h = ctx.header;
-        let path = |guid: NetworkGuid| sink.path_for_guid(guid.0).map(str::to_owned);
+        let path = |guid| crate::net_guid::object_path(sink, guid).map(str::to_owned);
         DiagnosticEvent {
             reason,
             packet_id: ctx.ids.packet_id,
