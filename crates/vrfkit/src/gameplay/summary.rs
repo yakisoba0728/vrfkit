@@ -1,6 +1,7 @@
 //! Whole-main-stream projections. All source ordinals are zero-based physical
 //! rows in the corresponding export table. No export files are needed.
 
+mod custody;
 mod ledger;
 mod rewards;
 mod rounds;
@@ -15,6 +16,7 @@ use super::{
 use crate::sink::ArrayRoutePlan;
 use crate::{EventChunk, ReplayEvent, ReplaySummary};
 
+pub use custody::{CustodyInterval, CustodySource, SpikeCarrier, SpikeCustody, SpikeHolder};
 pub use ledger::{
     Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation,
 };
@@ -52,6 +54,8 @@ pub enum MatchError {
     KillData,
     #[error("TrackedRewards has an invalid parent or a refused update")]
     Rewards,
+    #[error("inconsistent Spike owner, proxy or inventory evidence")]
+    Custody,
 }
 
 /// One completed main-stream analysis. These are observations of the input.
@@ -61,6 +65,7 @@ pub enum MatchError {
 pub struct MatchSummary {
     pub roster: Roster,
     pub rounds: RoundTable,
+    pub custody: SpikeCustody,
     pub ledger: DeathLedger,
     /// Available with [`crate::ReadOptions::with_wire_values`], including
     /// when using [`read_path`]. No balance or currency inference is made.
@@ -85,6 +90,7 @@ pub struct MatchSummary {
 pub struct MatchBuilder {
     roster: RosterBuilder,
     rounds: rounds::Builder,
+    custody: custody::Builder,
     ledger: ledger::Builder,
     rewards: rewards::Builder,
     branch: Option<String>,
@@ -134,6 +140,7 @@ impl MatchBuilder {
                 }
                 for actor in records.actors {
                     self.rounds.actor(actor);
+                    self.custody.actor(actor, self.actors);
                     self.ledger.actor(actor, self.actors)?;
                     self.actors += 1;
                 }
@@ -143,7 +150,15 @@ impl MatchBuilder {
                     };
                     let ordinal = self.fields + index as u64;
                     match name {
-                        "Owner" if records.wire_values.is_some() => self.rewards.owner(field)?,
+                        "Owner" => {
+                            self.custody.field(field, ordinal)?;
+                            if records.wire_values.is_some() {
+                                self.rewards.owner(field)?;
+                            }
+                        }
+                        "Instigator" | "CurrentEquippable" | "NewCurrentEquippable" => {
+                            self.custody.field(field, ordinal)?;
+                        }
                         "PlayerState" => self.ledger.mapping(field, ordinal)?,
                         "KillData" => self
                             .ledger
@@ -223,8 +238,11 @@ impl MatchBuilder {
                     .finish(counts.get(crate::wire::Route::TrackedRewards))
             })
             .transpose()?;
+        let roster = self.roster.finish()?;
+        let custody = self.custody.finish(&roster, &rounds.starts)?;
         Ok(MatchSummary {
-            roster: self.roster.finish()?,
+            roster,
+            custody,
             rounds,
             ledger,
             rewards,

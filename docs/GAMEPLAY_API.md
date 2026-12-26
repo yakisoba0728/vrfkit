@@ -27,6 +27,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("PlayerState {}  {team}  ({} reports)",
                  player.player_state_net_guid, player.team_reports.len());
     }
+    for round in &game.rounds.played {
+        if let Some(t) = round.spike.plant_ms {
+            let holder = game.custody.carrier_at(t).and_then(|r| r.holder.carrier());
+            println!("Plant at {t} ms, carrier {:?}", holder.map(|p| p.player_state_net_guid));
+        }
+    }
     for death in &game.ledger.deaths {
         if let KillMatch::Matched { observation_index, replication_lag_ms } = death.corroboration {
             let update = &game.ledger.observations[observation_index];
@@ -146,6 +152,46 @@ Replicated site, location, planter and defuser evidence is independent.
   recovered taps. Strict ultimate-use and side-switch Events contribute
   timestamps only.
 
+### Spike custody
+
+`game.custody.intervals` includes every measured `BombEquippable_C.Owner`
+write, even if the same owner was just observed. Each Spike needs one
+actor open and may have a close. Ownership writes must be within this
+lifetime. A conflicting class, reused Spike actor, invalid declaration
+or inconsistent packed reference is a `MatchError::Custody`.
+The projection is available with ordinary Reader options.
+
+Intervals start in `(time_ms, packet_id, physical field row)` order for
+each Spike and end at the next change or the Spike's close. The last
+interval stays open when the actor has no recorded close. The combined
+list is ordered by start time then Spike GUID. `round_number` uses the
+latest native `roundStarted` at or before the start, with file order
+breaking ties. This is independent of the played phase interval.
+
+| `SpikeHolder` | Evidence |
+| --- | --- |
+| `Player` | The owner is a uniquely identified body in the whole-replay roster. `earlier_body` distinguishes an earlier body from the last nonzero body. |
+| `Proxy` | The measured `Pawn_Aggrobot_SeekerNade_C` actor has an earlier actor-level `Instigator` identifying a roster body. The interval retains the exact instigator field row. |
+| `Loose` | The owner has the measured ground-pickup or pickup-projectile class. |
+| `Unknown` | The owner or proxy lacks sufficient evidence. No carrier is assigned. |
+
+A changed proxy carrier splits the interval, including a clear. Actor
+opens reset the proxy before their packet's fields. Closes reset it after
+them. `owner_field_row` always locates the original ownership write.
+`source` locates the change in fields or actors. The Rust value also
+retains the observed owner class path. `in_hand` requires an explicit
+`CurrentEquippable` or `NewCurrentEquippable` write on the owner naming
+that Spike within the inclusive interval. Absence of a write gives
+`false` and leaves the actual equipped item undetermined.
+
+Use `game.custody.carrier_at(time_ms)` for a native Event. Event timestamps
+can coincide with transitions and have no comparable packet key. Every
+covering interval, including both sides of a tie, must identify the same
+Spike, owner and carrier. A terminal close at this millisecond is
+unresolved. Tied writes to the same owner return the last interval.
+Custody at a plant and the replicated `planter_guid` are independent
+observations.
+
 ### Native deaths and KillData
 
 `game.ledger.deaths` preserves every validated `characterDeath` in Event
@@ -211,9 +257,10 @@ JSON report uses `schema_version` 1 and the following top-level values.
 | Key | Contents |
 | --- | --- |
 | `replay_build`, `coverage` | Replay branch, block verdict, skipped checkpoints, partial and decode counts, unknown Events, `team_reports_supported`, KillData route and parent count |
-| `counts` | Player, `team_pairs`, `unmatched_team_pairs`, `unpaired_team_fields`, played, awarded, death, match and unmatched totals, actor wakes, round diagnostics, reward windows, lives, actor links and unseen truncations, including zeroes |
+| `counts` | Player, `team_pairs`, `unmatched_team_pairs`, `unpaired_team_fields`, played, awarded, death, match and unmatched totals, actor wakes, round diagnostics, `spike_owner_writes`, `spike_inventory_writes`, `custody_intervals`, `unknown_holders`, reward windows, lives, actor links and unseen truncations, including zeroes |
 | `players`, `conflicting_bodies` | Replay-local PlayerState and body GUIDs, optional `team`, `blue_reports` and `red_reports` counts, plus contested bodies |
-| `rounds`, `awarded` | Played intervals with both clocks, winner, spike and ceremony evidence, then separate surrender awards |
+| `rounds`, `awarded` | Played intervals with both clocks, winner, spike and ceremony evidence, then separate surrender awards. A non-null `plant_custody_index` points into `custody`. |
+| `custody` | Intervals with replay-local GUIDs, time bounds, `holder_kind`, inventory evidence, owner and instigator rows, and a `source_row` in fields for `owner` or `instigator` and in actors for `proxy_open` or `proxy_close` |
 | `deaths`, `kill_data` | Physical Event and parent ordinals, identities, status, candidate counts, mutually unique indices, update members and revision links |
 | `rewards` | One row per life with info and player references, slot, first and last times, physical parent rows, end reason, reward name, instances, codes and nine optional `word_bits` rendered as unsigned little-endian bit patterns |
 

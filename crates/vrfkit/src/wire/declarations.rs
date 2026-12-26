@@ -3,6 +3,7 @@
 
 use super::{AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value};
 use crate::FieldRecord;
+use crate::groups::ARES_INVENTORY;
 use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
 use vrf_decode::input_event::Layout as InputLayout;
 use vrf_decode::replicated::{self as decode, ModifierLayout};
@@ -30,7 +31,6 @@ const MANAGER: &str = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 const STOP_PARAMS: &str =
     "/Script/ShooterGame.EffectManagerComponent:MulticastStopContinuousEffect";
 
-const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
 const FORCE: &str = "/Script/ShooterGame.ForceModuleManagerComponent";
 const FORCE_CNC: &str = "/Script/ShooterGame.ForceModuleManagerComponent_ClassNetCache";
@@ -260,7 +260,7 @@ impl Plan {
                     _ => &[("TargetSlot", 117149320), ("AddedCompatibility", 615017706)],
                 };
                 require(
-                    path == INVENTORY
+                    path == ARES_INVENTORY
                         && check(self.modifiers.parent(), ("SlotModifiers", 94312920))
                         && declares(group, h + 1, children),
                 )?;

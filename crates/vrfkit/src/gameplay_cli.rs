@@ -4,8 +4,9 @@
 use std::io::{self, Write};
 
 use crate::gameplay::{
-    self, Death, DeathIdentity, DeathRound, KillMatch, KillObservation, MatchSummary, PlayedRound,
-    RewardEnd, RewardLedger, RewardLife, SiteSource, Team,
+    self, CustodyInterval, CustodySource, Death, DeathIdentity, DeathRound, KillMatch,
+    KillObservation, MatchSummary, PlayedRound, RewardEnd, RewardLedger, RewardLife, SiteSource,
+    SpikeHolder, Team,
 };
 use crate::json::{Object, Optional, ascii};
 use crate::{ReadError, ReplayError, ReplaySummary, ValidationVerdict};
@@ -38,6 +39,7 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         writeln!(out, "Native deaths      {}", ledger.deaths.len())?;
         writeln!(out, "KillData matches   {}", ledger.matched())?;
         writeln!(out, "Reward lives       {}", rewards.lives.len())?;
+        writeln!(out, "Spike intervals    {}", game.custody.intervals.len())?;
         if !ledger.kill_data_supported {
             writeln!(out, "KillData has no measured route on this build.")?;
         } else if ledger.kill_data_parents == 0 {
@@ -101,6 +103,17 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
                 .add("matched", ledger.matched())
                 .add("unmatched_observations", ledger.unmatched().count())
                 .add("actor_wakes", ledger.actor_wakes)
+                .add("spike_owner_writes", game.custody.owner_writes)
+                .add("spike_inventory_writes", game.custody.inventory_writes)
+                .add("custody_intervals", game.custody.intervals.len())
+                .add(
+                    "unknown_holders",
+                    game.custody
+                        .intervals
+                        .iter()
+                        .filter(|r| r.holder == SpikeHolder::Unknown)
+                        .count(),
+                )
                 .add("reward_windows", rewards.windows)
                 .add("reward_lives", rewards.lives.len())
                 .add("reward_actors", rewards.info_actors)
@@ -140,7 +153,14 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
             o.finish();
         })
         .array("conflicting_bodies", game.roster.conflicts(), number)
-        .array("rounds", &game.rounds.played, round)
+        .array("rounds", &game.rounds.played, |out, level, r| {
+            let index = r
+                .spike
+                .plant_ms
+                .and_then(|t| game.custody.carrier_index_at(t));
+            round(out, level, r, index);
+        })
+        .array("custody", &game.custody.intervals, custody)
         .array("awarded", &game.rounds.awarded, |out, level, w| {
             let mut o = Object::begin(out, level);
             o.add("round_number", w.round_number)
@@ -187,7 +207,49 @@ fn reward(out: &mut String, level: usize, row: &RewardLife) {
     o.finish();
 }
 
-fn round(out: &mut String, level: usize, row: &PlayedRound) {
+fn custody(out: &mut String, level: usize, row: &CustodyInterval) {
+    let (source, ordinal) = match row.source {
+        CustodySource::Owner(r) => ("owner", r),
+        CustodySource::Instigator(r) => ("instigator", r),
+        CustodySource::ActorOpen(r) => ("proxy_open", r),
+        CustodySource::ActorClose(r) => ("proxy_close", r),
+    };
+    let (kind, instigator) = match row.holder {
+        SpikeHolder::Player(_) => ("player", None),
+        SpikeHolder::Proxy {
+            instigator_field_row,
+            ..
+        } => ("proxy", Some(instigator_field_row)),
+        SpikeHolder::Loose => ("loose", None),
+        SpikeHolder::Unknown => ("unknown", None),
+    };
+    let carrier = row.holder.carrier();
+    let mut o = Object::begin(out, level);
+    o.add("round_number", Optional(row.round_number))
+        .add("bomb_net_guid", row.bomb_net_guid)
+        .add("from_ms", row.from_ms)
+        .add("to_ms", Optional(row.to_ms))
+        .add("packet_id", row.packet_id)
+        .add("owner_net_guid", row.owner_net_guid)
+        .add("owner_field_row", row.owner_field_row)
+        .add("source", ascii(source))
+        .add("source_row", ordinal)
+        .add("holder_kind", ascii(kind))
+        .add("instigator_field_row", Optional(instigator))
+        .add(
+            "carrier_pawn_guid",
+            Optional(carrier.map(|c| c.pawn_net_guid)),
+        )
+        .add(
+            "carrier_player_state_guid",
+            Optional(carrier.map(|c| c.player_state_net_guid)),
+        )
+        .add("earlier_body", Optional(carrier.map(|c| c.earlier_body)))
+        .add("in_hand", row.in_hand);
+    o.finish();
+}
+
+fn round(out: &mut String, level: usize, row: &PlayedRound, plant_custody_index: Option<usize>) {
     let mut o = Object::begin(out, level);
     let win = row.win.as_ref();
     let s = &row.spike;
@@ -229,6 +291,7 @@ fn round(out: &mut String, level: usize, row: &PlayedRound) {
             ),
         )
         .add("plant_ms", Optional(s.plant_ms))
+        .add("plant_custody_index", Optional(plant_custody_index))
         .add("plant_site", Optional(s.site.map(|(site, _)| site as u8)))
         .add("plant_site_source", Optional(site_source))
         .add("defuse_ms", Optional(s.defuse_ms))

@@ -9,9 +9,9 @@ use vrf_decode::replicated::ModifierLayout;
 use super::{InputSummary, InputTimelineError as Error};
 use crate::FieldRecord;
 use crate::gameplay::identity::checked_guid;
+use crate::groups::ARES_INVENTORY;
 use crate::wire::MultiContents;
 
-const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const SINGLE: &str = "/Script/ShooterGame.ItemSlot";
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
 
@@ -112,7 +112,7 @@ impl InputSummary {
         ordinal: u64,
         layout: ModifierLayout,
     ) -> Result<(), Error> {
-        if row.group_path.as_ref() != INVENTORY {
+        if row.group_path.as_ref() != ARES_INVENTORY {
             return Ok(());
         }
         let slot = row.handle.checked_sub(2).ok_or(Error::Inventory)? as usize;

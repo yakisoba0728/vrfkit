@@ -1,40 +1,11 @@
 //! Synthetic packet/lifecycle evidence, independent of the timeline storage.
 
 use super::*;
+use crate::gameplay::tests::{batch, declaration, packed};
 use crate::{FieldValue, MovementSource};
 
 const STATE: u32 = 12;
 const BODY: u32 = 51;
-
-fn packed(mut value: u32) -> Vec<u8> {
-    let mut raw = Vec::new();
-    loop {
-        let part = ((value & 0x7f) as u8) << 1;
-        value >>= 7;
-        raw.push(part | u8::from(value != 0));
-        if value == 0 {
-            return raw;
-        }
-    }
-}
-
-fn declaration(packet: u32, state: u32, body: u32) -> FieldRecord {
-    let raw = packed(body);
-    FieldRecord {
-        time_ms: 1000 - packet,
-        packet_id: packet,
-        channel_index: state,
-        actor_net_guid: state,
-        object_net_guid: None,
-        group_path: BOMB_PLAYER_STATE.into(),
-        handle: 14,
-        field_name: Some("SpawnedCharacter".into()),
-        compatible_checksum: Some(1_413_303_948),
-        bit_count: raw.len() as u32 * 8,
-        raw_bits: Some(raw.into()),
-        value: FieldValue::I64(i64::from(body)),
-    }
-}
 
 fn actor(packet: u32, guid: u32, channel: u32, event: &'static str) -> ActorRecord {
     ActorRecord {
@@ -113,21 +84,6 @@ fn provenance(initial: u32, completion: u32) -> MovementProvenance {
         update_index: 2,
         component_ordinal: 0,
         move_index: 1,
-    }
-}
-
-fn batch<'a>(
-    movement: &'a [MovementRecord],
-    provenance: &'a [MovementProvenance],
-) -> ReplayRecords<'a> {
-    ReplayRecords {
-        fields: &[],
-        actors: &[],
-        movement,
-        movement_provenance: provenance,
-        movement_wire: None,
-        wire_values: None,
-        partials: &[],
     }
 }
 
@@ -688,23 +644,7 @@ fn a_wake_with_a_different_class_invalidates_an_existing_body() {
 mod roster {
     use super::*;
     use crate::ReplayEvent;
-    use crate::gameplay::{BodyClaim, RosterBuilder, RosterError};
-
-    fn subject(guid: u32, digit: &str) -> FieldRecord {
-        let id = [8, 4, 4, 4, 12].map(|n| digit.repeat(n)).join("-");
-        let mut raw = 37_i32.to_le_bytes().to_vec();
-        raw.extend(id.as_bytes());
-        raw.push(0);
-        FieldRecord {
-            handle: 23,
-            bit_count: 328,
-            compatible_checksum: Some(739_601_100),
-            raw_bits: Some(raw.into()),
-            field_name: Some("Subject".into()),
-            value: FieldValue::Str(id),
-            ..declaration(1, guid, 0)
-        }
-    }
+    use crate::gameplay::{BodyClaim, RosterBuilder, RosterError, tests::subject};
 
     fn event(fields: &[FieldRecord]) -> ReplayEvent<'_> {
         ReplayEvent::Records(ReplayRecords {

@@ -6,7 +6,7 @@
 //! and Event chunks stay untouched and available even when projection fails.
 //!
 //! Use [`read_path`] or [`MatchBuilder`] to collect a main-stream roster,
-//! round table, spike observations, reward lives and a corroborated death ledger. For
+//! round table, Spike events and custody, reward lives and a corroborated death ledger. For
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
 //! preceding field writes. All observations remain provisional until the read
@@ -17,6 +17,8 @@ mod inputs;
 mod records;
 mod roster;
 mod summary;
+#[cfg(test)]
+mod tests;
 
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
@@ -24,10 +26,11 @@ pub use inputs::{
 };
 
 pub use summary::{
-    AresRoundOutcome, AresTeamRole, Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus,
-    KillMatch, KillObservation, MatchBuilder, MatchError, MatchSummary, PlantSite, PlayedRound,
-    RewardEnd, RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable,
-    RoundWin, SiteSource, Spike, Team, read_path,
+    AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
+    DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation, MatchBuilder, MatchError,
+    MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition,
+    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody,
+    SpikeHolder, Team, read_path,
 };
 
 pub use roster::{

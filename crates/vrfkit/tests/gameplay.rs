@@ -1419,6 +1419,7 @@ fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
     assert_eq!(file.skipped_checkpoint_chunks, 1);
     assert_eq!(game.unknown_events, 1);
     assert_eq!(game.rewards, Some(Default::default()));
+    assert_eq!(game.custody, Default::default());
     let mut builder = MatchBuilder::default();
     let replay = ReplayReader
         .read_with_options(
@@ -1491,6 +1492,10 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
         "team_pairs",
         "unmatched_team_pairs",
         "unpaired_team_fields",
+        "spike_owner_writes",
+        "spike_inventory_writes",
+        "custody_intervals",
+        "unknown_holders",
         "reward_windows",
         "reward_lives",
         "reward_actors",
@@ -1499,6 +1504,8 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     ] {
         assert_eq!(json_u64(header, key), 0);
     }
+    assert!(run.stdout.contains("\"custody\": []"));
+    assert!(run.stdout.contains("\"plant_custody_index\": null"));
     assert!(run.stdout.contains("\"rewards\": []"));
     assert!(run.stdout.contains("\"round_number\": 17"));
     assert!(run.stdout.contains("\"kill_data_supported\": false"));
@@ -1517,6 +1524,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     assert_eq!(text.code, Some(0));
     assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
     assert_eq!(line_value(&text.stdout, "Teams observed"), "0");
+    assert_eq!(line_value(&text.stdout, "Spike intervals"), "0");
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
     for data in [
         match_replay(12),
