@@ -140,6 +140,14 @@ class TestScope(unittest.TestCase):
             context(index=2).decode(parent())
         self.assertEqual(context(index=2).decode(dict(parent(), checkpoint_index=2))[0], 1)
 
+    def test_the_index_of_a_saved_identity_or_origin_cannot_be_a_numeric_alias(self):
+        for index in (True, 1., -1, 2**32):
+            with self.subTest(index=index), self.assertRaises(WireError):
+                context(index=index)
+        for alias in (True, 1.):
+            with self.subTest(alias=alias), self.assertRaises(WireError):
+                context(index=1).decode(dict(parent(), checkpoint_index=alias))
+
     def test_parent_identity_and_every_declaration(self):
         for key, bad in (("handle", 26), ("handle", 29.0), ("group_path", JANUS), ("field_name", "unknown"),
                          ("compatible_checksum", 0), ("value_i64", 0), ("value_bool", False),

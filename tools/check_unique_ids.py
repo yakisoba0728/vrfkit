@@ -102,7 +102,7 @@ def _subject(row, declarations):
     return value
 
 
-def _check_stream(path, checkpoint, declarations, players, build):
+def _check_stream(path, checkpoint, declarations, players, build, labels):
     columns = ["group_path", "actor_net_guid", "object_net_guid", "field_name", "handle",
                "compatible_checksum", "raw_bits", "bit_count", *VALUE_COLUMNS]
     if checkpoint:
@@ -116,7 +116,7 @@ def _check_stream(path, checkpoint, declarations, players, build):
 
     subjects, by_id = defaultdict(list), defaultdict(set)
     ids = []
-    labels, invalid = {}, set()
+    invalid = set()
     selected = iter_selected(path, columns, mask, probe_columns=["group_path", "field_name"], require_columns=True)
     with closing(selected):
         for _, row in selected:
@@ -176,7 +176,8 @@ def _check_stream(path, checkpoint, declarations, players, build):
 
 def check(export):
     manifest = load_manifest(export)
-    declared = read_declarations(export, manifest, GROUPS)
+    labels = {}
+    declared = read_declarations(export, manifest, GROUPS, labels=labels)
     players = defaultdict(list)
     for row in manifest["players"]:
         if not is_u32(row["actor_net_guid"]) or not row["actor_net_guid"]:
@@ -186,7 +187,7 @@ def check(export):
     for name in ("fields", "checkpoint_fields"):
         report[name], verified[name] = _check_stream(
             export / f"{name}.parquet", name == "checkpoint_fields", declared, players,
-            manifest["replay_build"])
+            manifest["replay_build"], labels)
     report["unverified_players"] = sum(
         (row["actor_net_guid"], row["subject"]) not in verified["fields"] for row in manifest["players"])
     return report

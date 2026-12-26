@@ -56,6 +56,15 @@ class CheckpointKeys(TempDirTestCase):
             with self.subTest(table=table, key=key, values=values), self.assertRaisesRegex(ValueError, key):
                 self.declarations(overrides=[(table, key, values)])
 
+    def test_equal_ids_can_repeat_but_the_label_of_one_index_cannot_change(self):
+        labels = ("groups", "checkpoint_id", ["same", "same", "same"])
+        self.assertEqual(self.declarations(overrides=[labels, ("fields", "checkpoint_id", ["same", "same"])]),
+                         self.declarations())
+        for bad in ("changed", None, "", 1):
+            values = [0, bad] if bad == 1 else ["same", bad]
+            with self.subTest(label=bad), self.assertRaisesRegex(ValueError, "checkpoint_id"):
+                self.declarations(overrides=[labels, ("fields", "checkpoint_id", values)])
+
     def test_a_bad_slot_invalidates_only_the_associated_snapshot(self):
         normal = self.declarations()
         self.assertEqual(self.declarations(overrides=[("fields", "slot", [0, 0])]), normal)

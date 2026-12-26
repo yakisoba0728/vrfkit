@@ -17,6 +17,7 @@ import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from atomic_io import strict_json_loads
 import connection_events
@@ -25,7 +26,9 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
+from wire_bits import (WireError, checkpoint_labels, column_records, iter_selected, load_net_guids,
+                       read_parquet, remember_checkpoint, require_projection, require_text_columns,
+                       rows_at, text_mask)
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -45,6 +48,7 @@ def _rows(export, build, saved):
     references = pa.array(sorted(REFERENCES))
 
     def mask(batch):
+        require_text_columns(batch.schema, "group_path", "field_name")
         parent = text_mask(batch, "field_name", pc.starts_with, ARRAY)
         use = pc.fill_null(parent, False)
         use = pc.or_kleene(use, pc.equal(batch.column("compatible_checksum"), MEMBERS[0][1]))
@@ -59,13 +63,20 @@ def _rows(export, build, saved):
         return pc.or_kleene(use, refs)
 
     # Team and identity updates are sparse. Every snapshot repeats the roster.
-    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE)
+    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE, require_columns=True)
 
 
-def _actors(export, saved):
+def _actors(export, saved, labels=None):
     path = export / ("checkpoint_actors.parquet" if saved else "actors.parquet")
     columns = [*COORDS, "class_path", "event"] + (["checkpoint_index"] if saved else [])
-    table = read_parquet(path, columns=columns)
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, columns)
+        require_text_columns(source.schema_arrow, "class_path", "event")
+        if saved:
+            columns.append("checkpoint_id")
+        table = source.read(columns=columns, use_threads=False)
+    if saved:
+        checkpoint_labels(table, {} if labels is None else labels)
     # Restrict materialization to actors with a relevant open. Include
     # their closes and any conflicting opens, regardless of class.
     selected = table.filter(pc.is_in(table["class_path"], pa.array(GROUPS)))
@@ -107,7 +118,8 @@ def main_history(export, build, players, declared):
 def check(export):
     manifest = strict_json_loads((export / "manifest.json").read_bytes())
     build, players = manifest["replay_build"], roster(manifest["players"])
-    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
+    labels = {}
+    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM), labels=labels)
     scope, history, counts = main_history(export, build, players, declared)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
     evidence = connection_events.summarize(list(column_records(events)), tuple(players), history.first_full_ms,
@@ -115,13 +127,15 @@ def check(export):
     del events
     saved = counters(True)
     seen = set()
-    actors = _actors(export, True)
+    actors = _actors(export, True, labels)
     with closing(_rows(export, build, True)) as source:
         for index, records in groupby(source, key=lambda pair: pair[1]["checkpoint_index"]):
             if index is None or index in seen or index not in actors:
                 raise WireError("connection_checkpoint")
             seen.add(index)
             rows = list(records)
+            if not all(remember_checkpoint(labels, row) for _, row in rows):
+                raise WireError("connection_checkpoint")
             snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
             saved.update(history.read(snapshot, rows))
     if seen != actors.keys() or seen != declared.keys() - {None}:

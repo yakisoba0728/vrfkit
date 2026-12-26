@@ -39,11 +39,11 @@ def main_declarations(manifest, *, paths=None):
     return groups
 
 
-def read_declarations(export, manifest, paths):
+def read_declarations(export, manifest, paths, *, labels=None):
     """Return declarations by checkpoint index, using None for the main stream."""
     paths = frozenset(paths)
     scopes = {None: Declarations()}
-    checkpoints, conflicts = checkpoint_groups(export, paths.__contains__, slots=True)
+    checkpoints, conflicts = checkpoint_groups(export, paths.__contains__, slots=True, labels=labels)
 
     def group(scope, path, slots):
         target = scopes.setdefault(scope, Declarations())

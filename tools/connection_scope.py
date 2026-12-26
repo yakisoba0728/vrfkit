@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import check_unique_ids as identity
 import connection_windows as wire
+from export_scan import is_u32
 from hold_interactions import SPAWN, state_value
 from inventory_slots import BUILDS, LEGACY, reference
 from player_identity import PLAYER_STATE_GROUPS
@@ -68,7 +69,7 @@ class Scope:
     def __init__(self, build, index, declarations, actors, players, fields):
         self.routes = routes(build)
         self.build, self.index, self.actors = build, index, actors
-        if index not in declarations or index is not None and (type(index) is not int or index < 0):
+        if (index is not None and not is_u32(index)) or index not in declarations:
             raise WireError("connection_scope")
         self.declared = declarations[index].members
         self.players = players
@@ -121,9 +122,10 @@ class Scope:
 
     def _origin(self, row):
         actor = row["actor_net_guid"]
-        if (not _actor(actor) or row.get("checkpoint_index") != self.index
+        index = row.get("checkpoint_index")
+        if (not _actor(actor) or index != self.index or (index is not None and not is_u32(index))
                 or row["object_net_guid"] is not None
-                or any(type(row[k]) is not int or row[k] < 0 for k in
+                or any(not is_u32(row[k]) for k in
                        ("packet_id", "time_ms", "channel_index", "handle", "compatible_checksum", "bit_count"))):
             raise WireError("connection_origin")
         opened = self.actors.at(actor, row)

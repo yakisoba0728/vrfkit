@@ -955,7 +955,21 @@ def _selected_checkpoint_groups(groups, keys, select, slots):
     return selected, conflicts
 
 
-def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
+def checkpoint_labels(table, labels):
+    """A single label per index. Legacy tables can omit the label entirely."""
+    indices = checkpoint_coordinate(table, "checkpoint_index")
+    if indices.null_count:
+        raise InputError("null checkpoint_index")
+    if "checkpoint_id" not in table.schema.names:
+        return
+    require_text_columns(table.schema, "checkpoint_id")
+    identities = pa.table({"index": indices, "label": pc.cast(table["checkpoint_id"], pa.string())})
+    for index, label in column_rows(identities.group_by(["index", "label"], use_threads=False).aggregate([])):
+        if not label or labels.setdefault(index, label) != label:
+            raise InputError("invalid or conflicting checkpoint_id")
+
+
+def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None, labels=None):
     """Return selected groups and the checkpoint indices with conflicting joins.
 
     Match by ordinal, cross-checking the path index. Some readers accept a
@@ -986,12 +1000,14 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
             if missing := set(names).difference(source.schema_arrow.names):
                 raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
         require_text_columns(f.schema_arrow, "rendered_name")
-        selected, conflicts = _selected_checkpoint_groups(
-            g.read(columns=group_columns, use_threads=False), group_keys, select, slots
-        )
+        labels = {} if labels is None else labels
+        groups = g.read(columns=[*group_columns, "checkpoint_id"], use_threads=False)
+        checkpoint_labels(groups, labels)
+        selected, conflicts = _selected_checkpoint_groups(groups.select(group_columns), group_keys, select, slots)
         wanted = pa.array(list(selected), pa.uint64())
         by_index = list(selected.values())
-        for batch in f.iter_batches(columns=field_columns, use_threads=False):
+        for batch in f.iter_batches(columns=[*field_columns, "checkpoint_id"], use_threads=False):
+            checkpoint_labels(batch, labels)
             require_checkpoint_keys(batch, *field_columns)
             for name in ("handle", "compatible_checksum", "slot"):
                 if name in field_columns:

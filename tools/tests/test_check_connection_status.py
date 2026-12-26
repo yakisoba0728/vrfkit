@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import check_connection_status as checker
 from test_connection_events import event, ROUND_GROUP, SWITCH_GROUP
 from test_connection_history import owned
@@ -161,6 +161,35 @@ class CheckTests(TempDirTestCase):
         write_table(root, "checkpoint_fields", repeated, CHECKPOINT_FIELD_SCHEMA)
         with self.assertRaises(WireError):
             checker.check(root)
+
+    def test_connection_labels_must_agree_within_one_index_across_tables(self):
+        for name in ("fields", "actors", "export_groups", "export_fields"):
+            for value in (None, "", "other"):
+                with self.subTest(table=name, value=value):
+                    root = self.fixture()
+                    path = root / f"checkpoint_{name}.parquet"
+                    table = read_parquet(path)
+                    labels = pa.array([value] + ["shared"] * (len(table) - 1))
+                    if "checkpoint_id" in table.column_names:
+                        table = table.set_column(table.schema.get_field_index("checkpoint_id"),
+                                                 "checkpoint_id", labels)
+                    else:
+                        table = table.append_column("checkpoint_id", [labels])
+                    pq.write_table(table, path, row_group_size=2)
+                    code, out, err = run_cli(checker.main, "--export-dir", root)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertNotIn("shared", err)
+                    self.assertNotIn(str(root), err)
+
+    def test_checkpoint_actor_index_cannot_be_a_float_alias(self):
+        root = self.fixture()
+        path = root / "checkpoint_actors.parquet"
+        table = read_parquet(path)
+        key = "checkpoint_index"
+        pq.write_table(table.set_column(table.schema.get_field_index(key), key, table[key].cast(pa.float64())), path)
+        code, out, err = run_cli(checker.main, "--export-dir", root)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn(str(root), err)
 
     def test_team_is_verified_on_the_owning_state_and_component(self):
         for bad in (dict(raw_bits=b"\x02"), dict(value_i64=1), dict(handle=3), dict(object_net_guid=82),

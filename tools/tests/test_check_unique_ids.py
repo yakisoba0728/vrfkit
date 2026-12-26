@@ -110,6 +110,18 @@ class CheckTests(TempDirTestCase):
             with self.subTest(key=key):
                 self.assertEqual(checker.check(src)["checkpoint_fields"]["verified"], 0)
 
+    def test_identity_cannot_reuse_a_differently_labeled_declaration(self):
+        for name in ("checkpoint_export_groups", "checkpoint_export_fields"):
+            with self.subTest(name=name):
+                src = self.fixture(pair(), pair(), players=((8, ONE),))
+                path = src / f"{name}.parquet"
+                table = read_parquet(path)
+                pq.write_table(table.append_column("checkpoint_id", [pa.array(["other"] * len(table))]), path)
+                status, out, err = run_cli(checker.main, "--export-dir", src)
+                self.assertEqual(status, 1)
+                self.assertNotIn(ONE, out + err)
+                self.assertEqual(json.loads(out)["checkpoint_fields"]["verified"], 0)
+
     def test_manifest_actor_must_be_a_netguid_even_on_a_match(self):
         for key, actor in ((True, 1), (8., 8)):
             src = self.fixture(pair(actor), [], players=((key, ONE),))
