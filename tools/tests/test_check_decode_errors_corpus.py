@@ -38,6 +38,7 @@ GUID mapping:     0 package maps / 0 exported / 0 required
 RPC suffix bits:  23581
 Movement rows:     2407298
 Movement errors:   0
+Movement properties: 0 skipped / 0 skipped bits / 9 fast-forward flags
 Array decode:      25052 elements / 96076 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
@@ -97,6 +98,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 7 empty variants
   Checkpoint movement: 0 failures
+  Checkpoint movement properties: 0 skipped / 0 skipped bits / 0 fast-forward flags
   Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty
   Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits
   Checkpoint component headers: 0 input / 0 discrepancy
@@ -322,6 +324,17 @@ class FailureTests(unittest.TestCase):
                 self.assertEqual(wanted - set(guard.PASSES[checkpoint][0]), set())
                 self.assertEqual(wanted - set(guard.sc.keys("G", checkpoint)), set())
 
+    def test_both_passes_gate_unknown_movement_properties_including_zero_width(self):
+        counters, err = guard.read_counters(CLEAN_WITH_CHECKPOINTS, 0, require_checkpoints=True)
+        self.assertEqual(err, "")
+        self.assertEqual(counters["movement_fast_forward_flags"], 9)
+        self.assertEqual(guard.replay_failures(counters, True), [])
+        for prefix in ("", "cp_"):
+            for suffix in ("skipped_properties", "skipped_property_bits"):
+                key = prefix + "movement_" + suffix
+                with self.subTest(key=key):
+                    self.assertEqual(guard.replay_failures(counters | {key: 1}, True), [(key, 1)])
+
     def test_legitimately_nonzero_network_counters_are_read_but_never_gated(self):
         """Preserved RPC payloads and suffix bits are measured shapes: pinned
         by check_export_baseline.py, never zero gates here."""
@@ -399,6 +412,7 @@ GUID mapping:      0 package maps / 0 exported / 0 required
 RPC suffix bits:   9
 Movement rows:     100
 Movement errors:   0
+Movement properties: 0 skipped / 0 skipped bits / 9 fast-forward flags
 Array decode:      10 elements / 40 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
@@ -443,6 +457,7 @@ CHECKPOINTS = """
   Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 0 empty variants
+  Checkpoint movement properties: 0 skipped / 0 skipped bits / 0 fast-forward flags
   Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty
   Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits
   Checkpoint component headers: 0 input / 0 discrepancy
@@ -548,6 +563,7 @@ class MainWiringTests(TempDirTestCase):
             "Route children: 1 player info / 1 rewards / 1 selected / 1 kills / "
             "1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets",
             "CNC brute force: 4 attempted / 0 unwalked",
+            "Movement properties: 0 skipped / 0 skipped bits / 9 fast-forward flags",
             "Movement components: 5 attempted / 5 complete / 0 errors / 0 empty",
             "Component envelopes: 5 validated / 150 payload bytes / 7 unused bits",
             "Component headers: 5 input / 4 discrepancy", "ActiveBlinds trailers: 2 empty deltas",
@@ -557,6 +573,7 @@ class MainWiringTests(TempDirTestCase):
             "0 root bits / 0 nested bits / 0 implicit ends",
             "Checkpoint leaf: 0 typed decode errors",
             "Checkpoint CNC brute force: 0 attempted / 0 unwalked",
+            "Checkpoint movement properties: 0 skipped / 0 skipped bits / 0 fast-forward flags",
             "Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty",
             "Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits",
             "Checkpoint component headers: 0 input / 0 discrepancy",
@@ -569,10 +586,12 @@ class MainWiringTests(TempDirTestCase):
         self.assertRegex(
             output, r"(?m)^  checkpoint unbacked gates: Checkpoint fails movement \(.+\); "
                     r"Checkpoint fails truncated RPC \(.+\); Checkpoint movement components errors "
-                    r"\(.+\); Checkpoint CNC brute force unwalked \(.+\)$")
+                    r"\(.+\); Checkpoint movement properties skipped \(.+\); "
+                    r"Checkpoint movement properties skipped bits \(.+\); "
+                    r"Checkpoint CNC brute force unwalked \(.+\)$")
         ok = [line for line in output.splitlines() if line.startswith("OK:")]
         self.assertEqual(len(ok), 1, output)
-        self.assertIn("0 on all 31 failure counters: 30 backed by work that moved (Decoded OK "
+        self.assertIn("0 on all 33 failure counters: 32 backed by work that moved (Decoded OK "
                       "90, Struct blobs decoded 5, Array decode elements 10, Array decode fields "
                       "40, Movement rows 100, RPC param walks 20, Content blocks 50, RPCs 30, "
                       "Actor opens 6, Bunches 70, Partial bunches accepted fragments 8), 1 with "
@@ -589,8 +608,9 @@ class MainWiringTests(TempDirTestCase):
                       "Checkpoint blobs decoded 8, Checkpoint array elements 30, Checkpoint "
                       "array fields 90, Checkpoint net blocks 22,247, Checkpoint net RPCs 170, "
                       "Checkpoint life opens 3,014, Checkpoint net bunches 3,691, Checkpoint partial "
-                      "accepted fragments 970), 5 with no work counter (Checkpoint fails movement, "
+                      "accepted fragments 970), 7 with no work counter (Checkpoint fails movement, "
                       "Checkpoint fails truncated RPC, Checkpoint suffix RPC bits, Checkpoint movement components errors, "
+                      "Checkpoint movement properties skipped, Checkpoint movement properties skipped bits, "
                       "Checkpoint CNC brute force unwalked)",
                       ok[0])
 

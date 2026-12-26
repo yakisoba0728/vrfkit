@@ -11,7 +11,7 @@ use vrfkit::{
 };
 
 const WIDTH: usize = 116;
-const COUNTERS: [&str; 10] = [
+const COUNTERS: [&str; 13] = [
     "movement_rpc_errors",
     "movement_component_streams",
     "movement_component_complete",
@@ -22,6 +22,9 @@ const COUNTERS: [&str; 10] = [
     "movement_component_unused_bits",
     "movement_component_input_headers",
     "movement_component_discrepancy_headers",
+    "movement_skipped_properties",
+    "movement_skipped_property_bits",
+    "movement_fast_forward_flags",
 ];
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -102,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ReplayEvent::Metadata(meta) => {
                 let branch = meta.header.replay_version.branch.as_bytes();
                 let len = u16::try_from(branch.len()).map_err(|_| invalid("branch too long"))?;
-                out.write_all(b"VRFMOV01")?;
+                out.write_all(b"VRFMOV02")?;
                 out.write_all(&len.to_le_bytes())?;
                 out.write_all(branch)?;
             }
@@ -122,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<(), io::Error>(())
     })?;
-    out.write_all(b"VRFEND01")?;
+    out.write_all(b"VRFEND02")?;
     out.write_all(&summary.movement_rows.to_le_bytes())?;
     out.write_all(&summary.network.lost_content_blocks().to_le_bytes())?;
     for name in COUNTERS {

@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 BUILD = "++Ares-Core+release-13.05"
-HEADER = b"VRFMOV01" + struct.pack("<H", len(BUILD)) + BUILD.encode()
+HEADER = b"VRFMOV02" + struct.pack("<H", len(BUILD)) + BUILD.encode()
 MOVE = (80, 10, 200, 40, 1., -2., 3., 45., 90., 1., -0., 0., 0, 1)
 WIRE = (18, 1, 7, 13, 32_769, 65_535, 32_768)
 SOURCE = (9, 22, 34, 0, (1 << 49) + 9, 3, 49, 1, 0, 1, 7, 0, 2)
@@ -19,7 +19,9 @@ COUNTS = {"movement_rpc_errors": 0, "movement_component_streams": 2,
           "movement_component_complete": 2, "movement_component_errors": 0, "movement_component_empty": 0,
           "movement_component_envelopes": 2, "movement_component_payload_bytes": 77,
           "movement_component_unused_bits": 9, "movement_component_input_headers": 2,
-          "movement_component_discrepancy_headers": 1}
+          "movement_component_discrepancy_headers": 1,
+          "movement_skipped_properties": 0, "movement_skipped_property_bits": 0,
+          "movement_fast_forward_flags": 3}
 
 
 def manifest(n=1):
@@ -31,7 +33,7 @@ def row(move=MOVE, wire=WIRE, source=SOURCE):
 
 
 def footer(n=1):
-    return b"VRFEND01" + struct.pack("<12Q", n, 0, *COUNTS.values())
+    return b"VRFEND02" + struct.pack("<15Q", n, 0, *COUNTS.values())
 
 
 def table(root, moves=(MOVE,), *, swap=None, group_size=None):

@@ -369,6 +369,14 @@ counts parent updates on an admitted build whose parent handle or member
 declaration differs from the measured one; they stay raw and add no child. The
 trailer lines and the refusal line print even at zero.
 
+The exporter checks the movement RPC checksum and parameter declarations
+before decoding. A mismatch keeps the entire RPC raw and adds a movement
+error. `Movement properties` and `Checkpoint movement properties` count
+unknown properties and their payload bits at both framing levels. Even a
+zero-bit unknown preserves the raw RPC alongside any decoded moves. The
+one-bit fast-forward flag has its own informational count. A set leading
+bit or any data after the array terminator counts as an error.
+
 `Movement components` (`N attempted / N complete / N errors / N empty`),
 `Component envelopes` (`N validated / N payload bytes / N unused bits`),
 `Component headers` (`N input / N discrepancy`) and their `Checkpoint ...`
@@ -737,6 +745,7 @@ Every loss and fallback counter for the run, including the checkpoint pass when
 | `event_payloads_decoded` | Event payloads whose exact known arity, tag, public enum name and time relation populated the structural overlay. |
 | `event_payload_unknown_groups` | Event groups outside that measured vocabulary; their raw payload remains preserved. |
 | `event_layout_mismatches` | Known groups that failed any structural guard; all nullable overlay columns remain empty. |
+| `movement_skipped_properties`, `movement_skipped_property_bits`, `movement_fast_forward_flags` | In both passes, the first two count unknown properties and their payload bits. The third counts one-bit top-level handle 0 occurrences. |
 | `movement_component_streams`, `movement_component_complete`, `movement_component_errors`, `movement_component_empty` | In each `sink` block: native component attempts, complete decodes, failures and complete empty arrays. Attempts must equal complete decodes plus failures; unsupported bodies count as failures and preserve the whole raw RPC alongside any decoded movement prefix. |
 | `movement_component_envelopes`, `movement_component_payload_bytes`, `movement_component_unused_bits` | Valid signed-32-bit native envelopes, their payload bytes and declared unused high bits (outside the logical payload). A valid envelope can still hold an unsupported or malformed body. |
 | `movement_component_input_headers`, `movement_component_discrepancy_headers` | Recognized A3 input headers and optional A4 discrepancy headers; only header-only bodies are decoded. They replace the former tail/trailer counters ([migration](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)). |

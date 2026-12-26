@@ -8,11 +8,13 @@
 //!
 //! The RPC and each update are property loops: `encodedHandle : IntPacked`
 //! (0 -> break, handle = encodedHandle - 1), `payloadBits : IntPacked`, then
-//! that many payload bits. A handle not listed below is skipped by its length.
+//! that many payload bits. Unknown handles are skipped by length and counted
+//! separately from the one-bit fast-forward flag. Preserve the original batch
+//! when either the error count or the skipped property count is nonzero.
 //!
 //! ```text
 //! RPC:
-//!   firstBit          : 1 bit, value discarded (0 in every RPC seen); none -> empty
+//!   firstBit          : 1 bit (0 in every RPC seen, 1 counted as an error); none -> empty
 //!   properties        : optional handle 0 = bIsReplayFastForwardImportant
 //!                       handle 1 = RemoteCharacterUpdates array
 //!
@@ -22,7 +24,7 @@
 //!     encodedIndex    : IntPacked  (0 -> break)
 //!     index = encodedIndex - 1
 //!     update = RemoteCharacterUpdate (below)
-//!   (trailing: if exactly 8 bits remain, consume IntPacked padding; never seen)
+//!   (no data after the zero index)
 //!
 //! RemoteCharacterUpdate:
 //!   properties        : handle 2 = ShooterCharacterNetGuidValue (u32)

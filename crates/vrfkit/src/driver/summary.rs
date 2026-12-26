@@ -293,6 +293,13 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
     }
     report_line!(
         out,
+        "  Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+        totals.sink.movement_skipped_properties,
+        totals.sink.movement_skipped_property_bits,
+        totals.sink.movement_fast_forward_flags
+    );
+    report_line!(
+        out,
         "  Movement components: {} attempted / {} complete / {} errors / {} empty",
         totals.sink.movement_component_streams,
         totals.sink.movement_component_complete,
@@ -751,6 +758,13 @@ fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
     }
     report_line!(
         out,
+        "  Checkpoint movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+        cp.sink.movement_skipped_properties,
+        cp.sink.movement_skipped_property_bits,
+        cp.sink.movement_fast_forward_flags
+    );
+    report_line!(
+        out,
         "  Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
         cp.sink.movement_component_streams,
         cp.sink.movement_component_complete,
@@ -976,6 +990,9 @@ mod tests {
         for extra in [false, true] {
             if extra {
                 let result = vrf_movement::RpcDecodeResult {
+                    skipped_properties: 3,
+                    skipped_property_bits: 11,
+                    fast_forward_flags: 2,
                     component_streams: 1,
                     component_complete: 1,
                     component_envelopes: 1,
@@ -1021,6 +1038,12 @@ mod tests {
                     "component"
                 };
                 for expected in [
+                    format!(
+                        "{prefix}{movement} properties: {} skipped / {} skipped bits / {} fast-forward flags",
+                        n * 3,
+                        n * 11,
+                        n * 2,
+                    ),
                     format!(
                         "{prefix}{movement} components: {n} attempted / {n} complete / 0 errors / 0 empty"
                     ),

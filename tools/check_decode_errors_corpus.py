@@ -53,6 +53,7 @@ FAILURES = (
     "array_truncations", "array_unconsumed_root_bits", "array_unconsumed_nested_bits",
     "array_implicit_terminations", "array_leaf_decode_errors", "truncated_rpcs",
     "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
+    "movement_skipped_properties", "movement_skipped_property_bits",
 )
 #: Network loss, zero on every replay: verify_build_corpus.py's NET_ZERO and
 #: its `rpc_loss`. Both passes gate on all of it.
@@ -77,7 +78,8 @@ MUST_MOVE = (
     ("array_elements_decoded", ("array_errors", "array_truncations", "array_unconsumed_root_bits",
                                 "array_unconsumed_nested_bits", "array_implicit_terminations")),
     ("array_fields_emitted", ("array_leaf_decode_errors",)),
-    ("movement_rows", ("movement_rpc_errors", "movement_component_errors")),
+    ("movement_rows", ("movement_rpc_errors", "movement_component_errors",
+                       "movement_skipped_properties", "movement_skipped_property_bits")),
     ("rpc_param_walks", ("truncated_rpcs",)),
 )
 #: The network reader's work: a reader that stopped frames nothing, and every
@@ -112,6 +114,8 @@ CHECKPOINT_UNBACKED = (
     ("cp_truncated_rpcs", "no checkpoint RPC reaches the parameter walk"),
     ("cp_rpc_suffix_bits_dropped", "no checkpoint RPC reaches the parameter walk"),
     ("cp_movement_component_errors", "no checkpoint RPC reaches the movement decoder"),
+    ("cp_movement_skipped_properties", "no checkpoint RPC reaches the movement decoder"),
+    ("cp_movement_skipped_property_bits", "no checkpoint RPC reaches the movement decoder"),
     ("cp_cnc_bruteforce_payloads_unwalked",
      "no checkpoint RPC reaches the fc=34 brute-force walk (attempted is 0)"),
 )

@@ -96,13 +96,20 @@ pub struct RpcDecodeResult {
     /// Sum of declared capacities across all updates arrays, saturating at
     /// `u32::MAX`. A sparse array may change fewer characters than its capacity.
     pub update_count: u32,
+    /// Unrecognized properties skipped by length at either framing level.
+    /// A nonzero count requires raw preservation even for zero-bit properties.
+    pub skipped_properties: u32,
+    /// Payload bits of those properties, excluding their headers.
+    pub skipped_property_bits: u64,
+    /// One-bit top-level handle 0 occurrences, separate from unknowns.
+    pub fast_forward_flags: u32,
     /// Losses, per occurrence; nonzero keeps the batch's payload as a raw row.
     /// A failed component stream loses itself, a failed framing read the rest
     /// of its updates array. Also counted, as each would otherwise look like
     /// empty updates: an index past the declared count, a field longer than its
     /// window, a shooter-GUID field not 32 bits wide, a stream with no GUID,
-    /// a missing array zero index, bits after it other than one IntPacked byte,
-    /// and bits after the RPC's own zero handle.
+    /// a missing array zero index, bits after it or the RPC's own zero
+    /// handle, and an unexpected set RPC prefix bit.
     pub error_count: u32,
     /// Component decodes attempted with a known character GUID. Every attempt
     /// is either complete or an error; orphaned components count in error_count.

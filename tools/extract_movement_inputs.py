@@ -158,7 +158,9 @@ def main(argv=None):
         print(json.dumps(receipt[k], sort_keys=True))
     return int(bool(receipt["rejection_reasons"] or receipt["content_blocks_lost"]
                     or receipt["movement_counters"]["movement_rpc_errors"]
-                    or receipt["movement_counters"]["movement_component_errors"]))
+                    or receipt["movement_counters"]["movement_component_errors"]
+                    or receipt["movement_counters"]["movement_skipped_properties"]
+                    or receipt["movement_counters"]["movement_skipped_property_bits"]))
 
 
 if __name__ == "__main__":

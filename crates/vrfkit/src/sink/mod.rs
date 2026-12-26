@@ -86,6 +86,9 @@ pub struct ChannelState {
     /// Shared by block and RPC parameter lookups on memo misses.
     path_scratch: String,
     field_names: FieldNameMemo,
+    /// The RPC parameter declaration is shared across controllers. Slot
+    /// writes can change a checksum without moving the containing group.
+    movement_declaration: Option<((u64, u64), bool)>,
     /// Reused via `ExportSink::with_array_decoders`, including after a refusal.
     arrays: ArrayDecoders,
     names: NameInterner,
@@ -258,6 +261,12 @@ pub struct ExportStats {
     /// The first movement-decode problem verbatim, for the summary to name.
     pub movement_first_error: Option<String>,
 
+    /// Unexpected properties at either movement framing level and their
+    /// payload bits. The one-bit fast-forward flag is counted separately.
+    pub movement_skipped_properties: u64,
+    pub movement_skipped_property_bits: u64,
+    pub movement_fast_forward_flags: u64,
+
     /// Native component attempts, completions, failures and empty envelopes.
     /// Hard RPC framing errors return no RpcDecodeResult and count above.
     pub movement_component_streams: u64,
@@ -369,7 +378,8 @@ export_counters! {
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
         cnc_bruteforce_payloads_attempted, cnc_bruteforce_payloads_unwalked,
         rep_layout_cnc_tails_decoded, rep_layout_cnc_tails_preserved, struct_blobs_failed,
-        movement_rpc_errors, movement_component_streams, movement_component_complete,
+        movement_rpc_errors, movement_skipped_properties, movement_skipped_property_bits,
+        movement_fast_forward_flags, movement_component_streams, movement_component_complete,
         movement_component_errors, movement_component_empty, movement_component_envelopes,
         movement_component_payload_bytes, movement_component_unused_bits,
         movement_component_input_headers, movement_component_discrepancy_headers,
@@ -486,6 +496,9 @@ impl ExportStats {
                     total_moves: _,
                     update_count: _,
                     error_count,
+                    skipped_properties,
+                    skipped_property_bits,
+                    fast_forward_flags,
                     component_streams,
                     component_complete,
                     component_errors,
@@ -496,6 +509,9 @@ impl ExportStats {
                     component_input_headers,
                     component_discrepancy_headers,
                 } = *r;
+                self.movement_skipped_properties += u64::from(skipped_properties);
+                self.movement_skipped_property_bits += skipped_property_bits;
+                self.movement_fast_forward_flags += u64::from(fast_forward_flags);
                 self.movement_component_streams += u64::from(component_streams);
                 self.movement_component_complete += u64::from(component_complete);
                 self.movement_component_errors += u64::from(component_errors);
@@ -539,16 +555,7 @@ mod stats_tests {
         let data = [0x08, 0x20, 0x04, 0, 0];
         let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = Rig::default();
-        rig.declare_group(
-            7,
-            path,
-            1,
-            [(
-                0,
-                "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
-                0,
-            )],
-        );
+        rig.declare_movement();
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(path));
         let reader = vrf_bitio::BitReader::with_bit_len(&data, 33).unwrap();
@@ -981,6 +988,33 @@ mod test_fixtures {
     }
 
     impl Rig {
+        pub(super) fn declare_movement(&mut self) {
+            self.declare_group(
+                7,
+                "/Script/Test.Movement_ClassNetCache",
+                1,
+                [(
+                    0,
+                    "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
+                    1_292_596_038,
+                )],
+            );
+            self.declare_group(
+                8,
+                concat!(
+                    "/Script/ShooterGame.ReplayPlayerController:",
+                    "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous"
+                ),
+                6,
+                [
+                    (0, "bIsReplayFastForwardImportant", 3_506_147_445),
+                    (1, "RemoteCharacterUpdates", 3_517_287_995),
+                    (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+                    (3, "ComponentDataStream", 639_077_222),
+                ],
+            );
+        }
+
         /// Install the group and its (handle, name, checksum) declarations.
         pub(super) fn declare_group<'a>(
             &mut self,

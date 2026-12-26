@@ -160,7 +160,9 @@ class InputReportTests(unittest.TestCase):
     def test_cli_does_not_hide_a_failed_original_decode(self):
         for damaged in ({"content_blocks_lost": 1},
                         {"movement_counters": pipe.COUNTS | {"movement_rpc_errors": 1}},
-                        {"movement_counters": pipe.COUNTS | {"movement_component_errors": 1}}):
+                        {"movement_counters": pipe.COUNTS | {"movement_component_errors": 1}},
+                        {"movement_counters": pipe.COUNTS | {"movement_skipped_properties": 1}},
+                        {"movement_counters": pipe.COUNTS | {"movement_skipped_property_bits": 1}}):
             r = {"content_blocks_lost": 0, "movement_counters": pipe.COUNTS, "counts": {},
                  "comparisons": {}, "rejection_reasons": {}} | damaged
             with patch.object(app, "extract", return_value=r):

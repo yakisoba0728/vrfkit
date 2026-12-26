@@ -122,17 +122,40 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
     let mut frames = frame(1.25, &[], 0, &refs);
     let mut exports = BitWriter::new();
     exports
-        .int_packed(1)
+        .int_packed(4)
         .int_packed(7)
         .int_packed(1)
         .fstring(&format!("{CLASS}_ClassNetCache"))
         .int_packed(1)
         .u8(1)
         .int_packed(0)
-        .u32(0)
+        .u32(1_292_596_038)
         .u8(0)
         .fstring(RPC)
         .i32(0);
+    // The optional one-bit fast-forward flag is absent in this schema.
+    for (handle, name, checksum) in [
+        (1, "RemoteCharacterUpdates", 3_517_287_995),
+        (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+        (3, "ComponentDataStream", 639_077_222),
+    ] {
+        exports.int_packed(8);
+        if handle == 1 {
+            exports
+                .int_packed(1)
+                .fstring(&format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"))
+                .int_packed(6);
+        } else {
+            exports.int_packed(0);
+        }
+        exports
+            .u8(1)
+            .int_packed(handle)
+            .u32(checksum)
+            .u8(0)
+            .fstring(name)
+            .i32(0);
+    }
     let mut guid = BitWriter::new();
     guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
     exports

@@ -71,7 +71,7 @@ class MovementPipeTests(unittest.TestCase):
         data = f.HEADER + f.row() + f.footer()
         for cut in (0, 5, 8, 9, 14, len(f.HEADER), len(f.HEADER) + 115, len(data) - 101, len(data) - 1):
             self.assertRaises(WireError, self.consume, data[:cut])
-        for key in (b"VRFMOV01", b"13.05", b"VRFEND01"):
+        for key in (b"VRFMOV02", b"13.05", b"VRFEND02"):
             self.assertRaises(WireError, self.consume, data.replace(key, b"x" * len(key)))
         for bad in (data + b"\0", f.HEADER + f.row() * 2 + f.footer(), f.HEADER + f.row() + f.footer(2)):
             self.assertRaises(WireError, self.consume, bad)

@@ -37,6 +37,11 @@ These rejections, lost blocks and movement decode errors give a nonzero
 exit. Missing corroboration on an otherwise valid observation is recorded
 separately.
 
+Rebuild the `movement_wire` example and regenerate the export together.
+Version 2 of the private pipe also compares skipped movement properties,
+their payload bits and the separate one-bit fast-forward flag count.
+The CLI returns a failure for unknown properties, including empty ones.
+
 The example streams main samples over a private binary pipe. Each record
 carries the 14 ordinary movement fields, the additional values and the
 [transport and update coordinates](MOVEMENT_PROVENANCE.md). The reader

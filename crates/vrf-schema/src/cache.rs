@@ -156,6 +156,8 @@ pub struct NetGuidCache {
     /// Bumped whenever the set of group paths may change. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
+    /// Individual slot writes, separate from group lookups and their indexes.
+    field_generation: u64,
     /// Bumped when a NetGUID gains its first path. See
     /// [`Self::guid_insert_generation`].
     guid_insert_generation: u64,
@@ -249,6 +251,14 @@ impl NetGuidCache {
     #[must_use]
     pub fn schema_generation(&self) -> u64 {
         self.schema_generation
+    }
+
+    /// Cache key for a group lookup and its field names and checksums.
+    /// Includes group registration, slot updates, index release and resets.
+    /// Repeating an identical field has no effect.
+    #[must_use]
+    pub fn declaration_generation(&self) -> (u64, u64) {
+        (self.schema_generation, self.field_generation)
     }
 
     /// Register a new export group, or merge it into the one its path already
@@ -736,6 +746,9 @@ impl NetGuidCache {
             return Ok(false);
         };
         let old = slot.as_ref();
+        if old == Some(&field) {
+            return Ok(true);
+        }
         let bytes =
             (self.group_bytes - old.map_or(0, |f| f.name.len())).saturating_add(field.name.len());
         check_string_bytes(
@@ -744,6 +757,7 @@ impl NetGuidCache {
             self.limits.max_retained_string_bytes,
         )?;
         self.group_bytes = bytes;
+        self.field_generation = self.field_generation.wrapping_add(1);
         self.renamed_field_exports += u64::from(old.is_some_and(|old| old.name != field.name));
         *slot = Some(field);
         Ok(true)

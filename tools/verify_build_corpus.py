@@ -86,7 +86,7 @@ def manifest_counts(manifest):
                              "struct_blobs_decoded", "rpc_suffix_bits_dropped",
                              "overlay_handle_conflicts_refused",
                              "cnc_bruteforce_payloads_attempted",
-                             *summary_counters.MOVEMENT_COUNTERS,
+                             *summary_counters.MOVEMENT_COUNTERS, "movement_fast_forward_flags",
                              "active_blinds_empty_trailers",
                              "visible_character_overrides_empty_trailers",
                              *summary_counters.ROUTES,

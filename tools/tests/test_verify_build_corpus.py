@@ -44,7 +44,7 @@ def manifest():
                 rpc_suffix_bits_dropped=4, overlay_handle_conflicts_refused=1,
                 cnc_bruteforce_payloads_attempted=6, cnc_bruteforce_payloads_unwalked=0,
                 movement_component_streams=3, movement_component_complete=3,
-                movement_component_errors=0, movement_component_empty=0,
+                movement_component_errors=0, movement_component_empty=0, movement_fast_forward_flags=2,
                 movement_component_envelopes=3, movement_component_payload_bytes=90,
                 movement_component_unused_bits=5, movement_component_input_headers=3,
                 movement_component_discrepancy_headers=2,

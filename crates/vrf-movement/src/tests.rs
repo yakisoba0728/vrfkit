@@ -612,9 +612,8 @@ fn a_stream_that_fails_to_decode_does_not_drop_the_updates_after_it() {
 }
 
 #[test]
-fn bits_after_the_updates_array_terminator_are_counted_unless_one_int_packed() {
-    // Behind the zero index only 8 bits that parse as an IntPacked are
-    // expected; anything else is lost updates or a drifted cursor.
+fn bits_after_the_updates_array_terminator_are_counted() {
+    // No padding byte has been observed after the zero index.
     let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     let mut update = BitWriter::new();
     update
@@ -622,7 +621,8 @@ fn bits_after_the_updates_array_terminator_are_counted_unless_one_int_packed() {
         .extend_bits(&update_with_stream(1111, &stream));
     let byte = |b| BitWriter::new().u8(b).clone();
     for (name, declared, after, errors) in [
-        ("an IntPacked", 0, byte(0x02), 0),
+        ("an IntPacked", 0, byte(0x02), 1),
+        ("a zero byte", 0, byte(0x00), 1),
         ("a byte asking for another", 0, byte(0x01), 1),
         ("16 bits", 0, BitWriter::new().u16(0xBEEF).clone(), 1),
         ("a real update", 1, update, 1),
@@ -1211,6 +1211,13 @@ fn a_variant0_external_character_reference_is_refused() {
 }
 
 #[test]
+fn a_set_leading_bit_is_not_discarded_silently() {
+    let mut rpc = BitWriter::new();
+    rpc.bit(true).int_packed(0);
+    assert_eq!(decode(&rpc).0.error_count, 1);
+}
+
+#[test]
 fn unknown_handles_are_skipped_by_their_length_at_both_levels() {
     let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     let mut update = BitWriter::new();
@@ -1225,4 +1232,7 @@ fn unknown_handles_are_skipped_by_their_length_at_both_levels() {
         .int_packed(0);
     let (result, moves) = decode(&rpc);
     assert_eq!((moves.len(), result.error_count), (1, 0));
+    assert_eq!(result.skipped_properties, 2);
+    assert_eq!(result.skipped_property_bits, 26);
+    assert_eq!(result.fast_forward_flags, 0);
 }

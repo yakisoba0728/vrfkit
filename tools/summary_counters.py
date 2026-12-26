@@ -110,7 +110,7 @@ SINK_ZERO = (
     # The brute force rests on one empirical constant (fc=34). Native
     # component errors include malformed envelopes and unrepresented bodies.
     "cnc_bruteforce_payloads_unwalked",
-    "movement_component_errors",
+    "movement_component_errors", "movement_skipped_properties", "movement_skipped_property_bits",
 )
 # Main-pass suffix bits include a measured ActiveGameplayEffects delta.
 # No checkpoint RPC has carried one.
@@ -178,6 +178,8 @@ LINES = (
     # `decoded` keeps a stopped decoder (0 decoded, 0 failed) from reading clean.
     ("Struct blobs: {} decoded / {} failed", "struct_blobs_decoded struct_blobs_failed", "PG"),
     ("Movement errors: {}", "movement_rpc_errors", "G"),
+    ("Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+     "movement_skipped_properties movement_skipped_property_bits movement_fast_forward_flags", "G"),
     ("Movement components: {} attempted / {} complete / {} errors / {} empty",
      "movement_component_streams movement_component_complete movement_component_errors "
      "movement_component_empty", "PG"),
@@ -327,6 +329,8 @@ LINES = (
      "cp_attach_children_declaration_refusals", "PG"),
     ("Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
      "cp_attachment_data_assets_declaration_refusals", "PG"),
+    ("Checkpoint movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+     "cp_movement_skipped_properties cp_movement_skipped_property_bits cp_movement_fast_forward_flags", "G"),
     ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
      "cp_movement_component_streams cp_movement_component_complete "
      "cp_movement_component_errors cp_movement_component_empty", "PG"),

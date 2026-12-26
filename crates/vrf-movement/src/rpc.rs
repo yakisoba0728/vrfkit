@@ -26,8 +26,9 @@ pub(crate) const COMPONENT_DATA_STREAM_HANDLE: u32 = 3;
 /// # Errors
 ///
 /// A property header or length that does not fit the payload, or an updates
-/// array declaring more than 256 entries. Any other loss is counted in
-/// [`RpcDecodeResult::error_count`]. Moves emitted before an error stand.
+/// array declaring more than 256 entries. Other losses are counted in
+/// [`RpcDecodeResult::error_count`] and [`RpcDecodeResult::skipped_properties`].
+/// Moves emitted before an error stand.
 pub fn decode_movement_rpc(
     reader: &mut BitReader<'_>,
     mut emit: impl FnMut(MovementMove),
@@ -71,11 +72,11 @@ fn decode_rpc<const RAW: bool>(
     mut emit: impl FnMut(MovementMove, MovementWire, MovementContext),
 ) -> Result<RpcDecodeResult, MovementError> {
     let mut result = RpcDecodeResult::default();
-    // The discarded first bit; without it the payload is empty.
+    // A set prefix is outside the observed format. Keep the batch raw.
     if reader.at_end() {
         return Ok(result);
     }
-    let _ = reader.read_bit()?;
+    result.error_count = u32::from(reader.read_bit()?);
 
     let mut array_ordinal = 0;
     while !reader.at_end() {
@@ -84,7 +85,12 @@ fn decode_rpc<const RAW: bool>(
         };
 
         if handle != REMOTE_CHARACTER_UPDATES_HANDLE {
-            reader.skip_bits(u64::from(payload_bits))?;
+            if handle == 0 && payload_bits == 1 {
+                reader.skip_bits(1)?;
+                result.fast_forward_flags += 1;
+            } else {
+                skip_property(reader, payload_bits, &mut result)?;
+            }
             continue;
         }
 
@@ -105,6 +111,17 @@ fn decode_rpc<const RAW: bool>(
     }
 
     Ok(result)
+}
+
+fn skip_property(
+    reader: &mut BitReader<'_>,
+    payload_bits: u32,
+    result: &mut RpcDecodeResult,
+) -> Result<(), MovementError> {
+    reader.skip_bits(u64::from(payload_bits))?;
+    result.skipped_properties = result.skipped_properties.saturating_add(1);
+    result.skipped_property_bits += u64::from(payload_bits);
+    Ok(())
 }
 
 /// The common update prefix fits in one unaligned load: a one-byte array
@@ -153,11 +170,8 @@ fn decode_updates_array<const RAW: bool>(
             None => (reader.read_int_packed()?, None),
         };
         if encoded_index == 0 {
-            // Only a trailing 8-bit IntPacked may follow (never seen); any
-            // other remainder is lost updates or a drifted cursor.
-            if (reader.bits_remaining() == 8 && reader.read_int_packed().is_err())
-                || !reader.at_end()
-            {
+            // Even one extra byte is outside the measured array format.
+            if !reader.at_end() {
                 result.error_count += 1;
             }
             break;
@@ -225,9 +239,7 @@ fn decode_single_update<const RAW: bool>(
                 }
                 context.component_ordinal += 1;
             }
-            _ => {
-                reader.skip_bits(u64::from(payload_bits))?;
-            }
+            _ => skip_property(reader, payload_bits, result)?,
         }
     }
 
