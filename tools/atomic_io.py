@@ -26,6 +26,7 @@ CHECKPOINT_PARQUET_FILES = (
     "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
     "checkpoint_guid_entries", "checkpoint_export_groups", "checkpoint_export_fields",
 )
+EXPORT_FILENAMES = ("manifest.json", *(f"{name}.parquet" for name in PARQUET_FILES + CHECKPOINT_PARQUET_FILES))
 
 
 def _path_mode(path: Path) -> int:
@@ -110,8 +111,7 @@ def walk_directories(root: Path, *, recursive=True):
 
 def export_inputs(export: Path) -> list[Path]:
     """Reserve the export's own files while allowing derived views to be refreshed."""
-    tables = PARQUET_FILES + CHECKPOINT_PARQUET_FILES
-    return [export / "manifest.json", *(export / f"{name}.parquet" for name in tables)]
+    return [export / name for name in EXPORT_FILENAMES]
 
 
 def protected_tables(export: Path):

@@ -685,6 +685,32 @@ class SpecificationFileTests(TempDirTestCase):
             self.assertEqual(main([str(root), str(spec), "--output", str(legacy)]), 0)
         self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["status"], "pass")
 
+    def test_output_never_creates_export_files_or_turns_them_into_directories(self):
+        root, spec = self.fixture()
+        for name in ("Manifest.JSON", "checkpoint_fields.parquet/notes", "b/manifest.json/notes"):
+            path = root / "a" / name
+            with self.subTest(name=name):
+                code, out, err = run_cli(self.main_code, root, spec, "--output", path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("export table or manifest", err)
+                self.assertFalse(path.exists())
+                if "/" in name:
+                    self.assertFalse(path.parent.exists())
+
+    def test_explicit_field_input_with_a_nonstandard_name_is_never_used_as_the_report(self):
+        root, spec = self.fixture()
+        replay_input = root / "fields.bin"
+        original = b'{"report":"validate_type_evidence","status":"pass"}'
+        replay_input.write_bytes(original)
+        code, out, err = run_cli(self.main_code, replay_input, spec, "--output", replay_input)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("aliases an input", err)
+        self.assertEqual(replay_input.read_bytes(), original)
+
+    def test_report_ownership_never_opens_non_regular_files_as_text(self):
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("opened a non-file")):
+            self.assertFalse(is_own_report(self.tmp()))
+
     def test_output_cannot_replace_the_specification_or_an_export_file(self):
         root, spec = self.fixture()
         before = {path: path.read_bytes() for path in (spec, root / "a" / "fields.parquet")}

@@ -46,8 +46,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import wire_bits
-from atomic_io import (InvalidOutputError, atomic_write_text, console, display_text, is_file, output_entry, path_exists,
-                       path_lexists, refuse_input_path, strict_json_loads, walk_directories)
+from atomic_io import (EXPORT_FILENAMES, InvalidOutputError, atomic_write_text, console, display_text, is_file,
+                       output_entry, path_exists, path_lexists, refuse_input_path, require_regular_output,
+                       strict_json_loads, walk_directories)
 from export_scan import generated_ancestor, is_u32, leftover_note, skipped_report
 
 
@@ -785,7 +786,7 @@ def is_own_report(path: Path) -> bool:
     """Whether `path` holds a report this tool wrote, so replacing it loses
     nothing a rerun cannot regenerate."""
     try:
-        document = strict_json_loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(require_regular_output(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(document, dict):
@@ -826,12 +827,18 @@ def main(argv=None):
 
 def _run(args, parser):
     if args.output:
-        args.output = output_entry(args.output)
-        if args.output.suffix.lower() == ".parquet" or args.output.match("manifest.json"):
-            parser.error("--output must not name an export table or manifest")
         try:
-            refuse_input_path(args.output, (args.evidence, Path(__file__)))
-        except ValueError as exc:
+            args.output = output_entry(args.output)
+            root = args.export_root.resolve()
+            nested = root in args.output.parents
+            parts = args.output.relative_to(root).parts if nested else (args.output.name,)
+            if args.output.suffix.lower() == ".parquet" or any(part.lower() in EXPORT_FILENAMES for part in parts):
+                parser.error("--output must not name an export table or manifest")
+            inputs = [args.evidence, Path(__file__)]
+            if not nested:  # The explicit input can be a single file with any name.
+                inputs.append(root)
+            refuse_input_path(args.output, inputs)
+        except (ValueError, RuntimeError) as exc:
             parser.error(display_text(exc, sys.stderr))
         if path_lexists(args.output) and not is_own_report(args.output):
             shown = display_text(args.output, sys.stderr)
@@ -843,15 +850,13 @@ def _run(args, parser):
     try:
         specifications, digest = _load_with_digest(args.evidence)
         report = validate(args.export_root, specifications, args.export_ids, args.compare_typed)
-    except (InputError, OSError) as exc:
-        if args.output:
-            atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        console(f"error: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         if args.output:
             atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        raise
+        if not isinstance(exc, (InputError, OSError)):
+            raise
+        console(f"error: {exc}", file=sys.stderr)
+        return 2
     failed = bool((report["missing"] and not args.allow_missing) or not report["fields"]
                   or report["failure_count"] or report["typed_mismatch_count"])
     report = {"report": REPORT_NAME, "status": "fail" if failed else "pass", **report}

@@ -1523,7 +1523,10 @@ It requires zero padding above `bit_count`. Its location check accepts
 the scales allowed by the packed integers. The Rust test pins the
 measured level per class.
 Its recursive search skips an interrupted export's leftovers and refuses a table
-without `manifest.json`; unusable input is one `error:` line and exit 2.
+without `manifest.json`. Unusable input produces one `error:` line and exit 2.
+Write `--output` to a separate report path, keeping all table and manifest
+names free, including missing checkpoint tables. A single field table
+passed directly as input is protected even if it has a different extension.
 
 `tools/fixtures/type_evidence.json` covers the `ADDITIONS` and the
 checksum-scoped wire entries, one entry per exported group that carries each,
