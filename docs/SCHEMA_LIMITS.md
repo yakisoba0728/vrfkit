@@ -30,7 +30,13 @@ allocating the field-slot vector. The existing `add_export_group` API enforces
 the same admission policy, but its caller has already allocated the supplied
 group. Prefer the declaration API for untrusted declared counts.
 
-An exact re-declaration costs no additional retained slots. Growing a group
+Bare instance names over 4,096 UTF-8 bytes stay unresolved. The resolver
+also skips a candidate before building or hashing it when it would exceed
+the longest registered leaf. A sample of one replay per supported build had
+a maximum bare GUID path of 78 bytes across both streams and a maximum
+main-stream group leaf of 88 bytes.
+
+An exact re-declaration leaves the schema generation and retained slots unchanged. Growing a group
 charges only the growth; declaring fewer slots keeps the old slots. Replacing
 an index with a new group releases the old group's charge. Alias and index
 changes retain their existing merge behavior. An alias never takes a key from

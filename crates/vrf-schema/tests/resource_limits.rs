@@ -230,6 +230,29 @@ fn preallocated_groups_use_the_same_budget() {
 }
 
 #[test]
+fn only_a_changed_declaration_invalidates_lookups() {
+    let mut cache = cache(1, 5);
+    let declare = |cache: &mut NetGuidCache, slots| {
+        cache.declare_export_group("One".into(), 7, slots).unwrap();
+    };
+    declare(&mut cache, 4);
+    let first = cache.schema_generation();
+    declare(&mut cache, 4);
+    declare(&mut cache, 2);
+    cache
+        .add_export_group(NetFieldExportGroup::new("One".into(), 7, 4))
+        .unwrap();
+    assert_eq!(cache.schema_generation(), first);
+    declare(&mut cache, 5);
+    assert_eq!(cache.schema_generation(), first + 1);
+    cache.release_group_lookup_tables();
+    let released = cache.schema_generation();
+    declare(&mut cache, 5);
+    assert_eq!(cache.schema_generation(), released + 1);
+    assert!(cache.get_group_by_index(7).is_some());
+}
+
+#[test]
 fn owned_group_merge_overwrites_only_populated_slots() {
     let field = |handle: u32, name: &str| NetFieldExport {
         handle,

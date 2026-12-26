@@ -97,6 +97,8 @@ pub struct NetGuidCache {
     /// Leaf (the text after a path's last `.`) -> group index, or
     /// [`Self::AMBIGUOUS_LEAF`] when two or more groups claim it.
     by_leaf: FxHashMap<String, usize>,
+    /// Byte length of the longest key, including ambiguous leaves.
+    pub(crate) max_leaf_len: usize,
     /// Central storage for all groups.
     groups: Vec<NetFieldExportGroup>,
     limits: SchemaLimits,
@@ -187,10 +189,11 @@ impl NetGuidCache {
         &self.by_leaf
     }
 
-    /// Changes whenever the set of group paths may have: on every successful
-    /// [`Self::add_export_group`] and [`Self::declare_export_group`], and on
+    /// Changes on group registration, replacement, movement or growth.
+    /// Repeating an unchanged declaration does not invalidate lookups.
+    /// Also changes on
     /// [`Self::clear`], [`Self::release_group_lookup_tables`] and
-    /// [`Self::release_lookup_tables`]. It never tracks field mutations, so a
+    /// [`Self::release_lookup_tables`]. It does not track individual field writes, so a
     /// memo of field contents must not key on it.
     #[must_use]
     pub fn schema_generation(&self) -> u64 {
@@ -205,6 +208,19 @@ impl NetGuidCache {
     /// are checked before mutation, but `group` is already allocated: wire
     /// readers should use [`Self::declare_export_group`] instead.
     pub fn add_export_group(&mut self, group: NetFieldExportGroup) -> Result<usize> {
+        if let Some(idx) =
+            self.unchanged_group(&group.path, group.path_name_index, group.fields.len())
+        {
+            let prior = &self.groups[idx];
+            if group
+                .fields
+                .iter()
+                .zip(&prior.fields)
+                .all(|(new, old)| new.is_none() || new == old)
+            {
+                return Ok(idx);
+            }
+        }
         let admission = self.admit_group(&group.path, group.path_name_index, group.fields.len())?;
         Ok(self.register_group(group, admission))
     }
@@ -218,6 +234,9 @@ impl NetGuidCache {
         path_name_index: u32,
         declared_slots: u32,
     ) -> Result<usize> {
+        if let Some(idx) = self.unchanged_group(&path, path_name_index, declared_slots as usize) {
+            return Ok(idx);
+        }
         let admission = self.admit_group(&path, path_name_index, declared_slots as usize)?;
         if let Some(idx) = admission.existing_by_path {
             if !admission.rebuilds {
@@ -235,6 +254,14 @@ impl NetGuidCache {
         }
         let group = NetFieldExportGroup::new(path, path_name_index, declared_slots);
         Ok(self.register_group(group, admission))
+    }
+
+    // Released indexes always miss, so even an identical declaration restores
+    // all lookups through admission and advances the generation.
+    fn unchanged_group(&self, path: &str, index: u32, slots: usize) -> Option<usize> {
+        let &idx = self.by_index.get(&index)?;
+        let current = &self.groups[idx];
+        (current.path == path && slots <= current.fields.len()).then_some(idx)
     }
 
     fn admit_group(
@@ -386,6 +413,7 @@ impl NetGuidCache {
         self.by_path.clear();
         self.by_index.clear();
         self.by_leaf.clear();
+        self.max_leaf_len = 0;
         for idx in 0..self.groups.len() {
             self.index_group(idx);
         }
@@ -412,7 +440,8 @@ impl NetGuidCache {
             }
         });
         self.by_index.insert(group.path_name_index, idx);
-        register_leaf(&mut self.by_leaf, &group.path, idx);
+        let len = register_leaf(&mut self.by_leaf, &group.path, idx);
+        self.max_leaf_len = self.max_leaf_len.max(len);
     }
 
     /// Look up a group by its `path_name_index`.
@@ -626,6 +655,7 @@ impl NetGuidCache {
         self.by_path = FxHashMap::default();
         self.by_index = FxHashMap::default();
         self.by_leaf = FxHashMap::default();
+        self.max_leaf_len = 0;
     }
 
     /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
@@ -659,6 +689,7 @@ impl NetGuidCache {
         self.by_path.clear();
         self.by_index.clear();
         self.by_leaf.clear();
+        self.max_leaf_len = 0;
         self.groups.clear();
         self.field_slots = 0;
         self.lookup_rebuilds = 0;
@@ -1129,7 +1160,7 @@ mod tests {
 
     /// Apply one registration to the cache and the model, and hold the
     /// cache to the model on all a caller can observe: the index or exact
-    /// error, the groups, one generation bump per success, and lookups equal
+    /// error, the groups, generation bumps on changes, and lookups equal
     /// to the model's and to a rebuild of the cache's own groups. An error
     /// must leave the groups and lookups untouched.
     fn apply(
@@ -1186,11 +1217,15 @@ mod tests {
             cache.add_export_group(NetFieldExportGroup::new(path.into(), index, slots))
         };
         assert_eq!(result, expected, "{what}: wrong outcome");
-        let bumps = u64::from(expected.is_ok());
+        assert_eq!(
+            cache.max_leaf_len,
+            cache.by_leaf.keys().map(String::len).max().unwrap_or(0)
+        );
+        let bumps = u64::from(model.groups != groups_before);
         assert_eq!(
             cache.schema_generation(),
             generation.wrapping_add(bumps),
-            "{what}: the generation must move exactly once per success"
+            "{what}: the generation must move exactly once per schema change"
         );
         if expected.is_err() {
             assert_eq!(

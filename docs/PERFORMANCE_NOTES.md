@@ -145,8 +145,8 @@ peak commit unchanged.
 An unchanged canonical path and index can then retain its populated slots and
 grow only when needed, without constructing a temporary empty field vector.
 `add_export_group` still merges supplied descriptors, but skips rebuilding
-indexes when the identity is unchanged. Both paths preserve the generation
-bump and resource accounting.
+indexes when the identity is unchanged. An identical declaration through
+either API leaves the schema generation and resource accounting unchanged.
 
 The 2026-11-16 experiment measured a large
 reduction in work for repeated declarations. Its six public fixtures contained
