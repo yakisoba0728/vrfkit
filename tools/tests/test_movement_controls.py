@@ -58,6 +58,15 @@ class ControlTests(unittest.TestCase):
             with self.assertRaisesRegex(WireError, "movement_controller"):
                 self.project(f.rows(), f.roster(controller=actor))
 
+    def test_a_woken_controller_is_expected_on_its_new_channel(self):
+        first = f.actor(34, f.OWNER, 21)
+        woken = [first | {"event": "dormant", "packet_id": 2}, first | {"channel_index": 22, "packet_id": 3}]
+        _, _, errors = self.project(f.rows(), f.roster(*woken, controller=first))
+        self.assertFalse(errors)
+        for rows, lifecycle in ((f.rows(channel_index=21), woken), (f.rows(), woken[1:])):
+            with self.assertRaisesRegex(WireError, "movement_controller"):
+                self.project(rows, f.roster(*lifecycle, controller=first))
+
     def test_coordinates_nulls_signed_words_and_fields(self):
         rows = f.rows(4, flags=[7, 0, 4, 1], optional_byte=[7, 0, 0, 0], unused_byte=[1, 3, 0, 5],
                       rotation_yaw_multiplier=[18, 2, 16, 0], input_y_word=[65535, 32768, 32768, 32768],

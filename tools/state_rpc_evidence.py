@@ -13,6 +13,7 @@ import pyarrow.compute as pc
 
 import rpc_signatures as sig
 import state_rpc_signatures as routes
+from domain_lifetimes import channel_opening
 from wire_bits import ExactBits, WireError, iter_selected, read_parquet, rows_at, text_mask
 
 MACHINES = {
@@ -111,18 +112,10 @@ class StateEvidence:
     def _open(self, row, *, allow_open_packet=False):
         actor = row["actor_net_guid"]
         entries = self.lifetimes.get(actor, ())
-        if not actor or actor & 1 or len(entries) not in (1, 2):
+        opening = channel_opening(entries, row, allow_close=True, allow_open_packet=allow_open_packet)
+        if not actor or actor & 1 or opening is None:
             raise WireError("state_lifetime")
-        i, start = entries[0]
-        if (start["event"] != "open" or start["channel_index"] != row["channel_index"]
-                or start["packet_id"] > row["packet_id"] or start["time_ms"] > row["time_ms"]
-                or (not allow_open_packet and start["packet_id"] == row["packet_id"])):
-            raise WireError("state_lifetime")
-        if len(entries) == 2:
-            end = entries[-1][1]
-            if (end["event"] != "close" or end["channel_index"] != row["channel_index"]
-                    or end["packet_id"] < row["packet_id"] or end["time_ms"] < row["time_ms"]):
-                raise WireError("state_lifetime")
+        i, start = opening
         return {"physical_row_ordinal": i, "time_ms": start["time_ms"], "packet_id": start["packet_id"]}
 
     def _state(self, row, event, path, direction):
@@ -135,7 +128,7 @@ class StateEvidence:
         if (not machine or machine & 1 or self.registry.get(machine) != (path, actor)
                 or field["group_path"] != sig.STATE or field["handle"] != 2
                 or (field["field_name"], field["compatible_checksum"]) != sig.CURRENT
-                or field["channel_index"] != row["channel_index"] or delay * direction < 0
+                or field["actor_net_guid"] != actor or delay * direction < 0
                 or (field["packet_id"] - row["packet_id"]) * direction < 0):
             raise WireError("machine_identity")
         bits = ExactBits(field["raw_bits"], field["bit_count"])

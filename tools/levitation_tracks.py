@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 import math
 
+from domain_lifetimes import Dormancy
 import levitation as wire
 from wire_bits import WireError
 
@@ -42,19 +43,15 @@ class Scene:
         self.closes = defaultdict(list)
         self.rows = defaultdict(list)
         self.proxies = {}
-        for event in events:
-            key = event.get("checkpoint_index"), event["actor_net_guid"]
-            if event["event"] == "open":
-                self.opens[key].append(event)
-            elif event["event"] == "close":
-                self.closes[key].append(event)
+        self.woken = defaultdict(list)  # wake-up opens, which continue the lifetime (domain_lifetimes)
+        self._index(events)
         for row in windows:
             key = row["checkpoint_index"], row["actor_net_guid"]
             self.rows[*key, row["field_name"]].append(row)
             if row["status"] != "decoded":
                 continue
             opened = _single(self.opens[key])
-            if (not opened or opened["channel_index"] != row["channel_index"]
+            if (not opened or self.channel(row["actor_net_guid"], row, key[0]) != row["channel_index"]
                     or opened["class_path"] != row["group_path"].removesuffix("_ClassNetCache")
                     or _key(opened) > _key(row)):
                 _reject(row, "actor_open")
@@ -66,6 +63,25 @@ class Scene:
                     self.pool(row)
                 except WireError as error:
                     _reject(row, str(error))
+
+    def _index(self, events):
+        dormancy = Dormancy()
+        for event in events:
+            key = event.get("checkpoint_index"), event["actor_net_guid"]
+            woke = dormancy.continues(key, event["event"])
+            if woke and event["class_path"] == self.opens[key][-1]["class_path"]:
+                self.woken[key].append(event)
+            elif event["event"] == "open":
+                self.opens[key].append(event)
+            elif event["event"] == "close":
+                self.closes[key].append(event)
+
+    def channel(self, actor, moment, scope=None):
+        """The channel in force at `moment`: the latest wake-up's, else the one open's."""
+        for woke in reversed(self.woken.get((scope, actor), ())):
+            if _key(woke) <= _key(moment):
+                return woke["channel_index"]
+        return self.opens[scope, actor][0]["channel_index"]
 
     def pool(self, row):
         """One whole list and exactly one matching reverse Owner per entry."""
@@ -93,7 +109,7 @@ class Scene:
     def close(self, actor):
         opened = self.opening(actor)
         end = _single(self.closes.get((None, actor), ()))
-        if opened and end and opened["channel_index"] == end["channel_index"] and _key(end) >= _key(opened):
+        if opened and end and self.channel(actor, end) == end["channel_index"] and _key(end) >= _key(opened):
             return end
         return None
 

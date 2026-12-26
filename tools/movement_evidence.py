@@ -8,29 +8,43 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from domain_lifetimes import Dormancy
 from wire_bits import InputError, column_records, iter_selected, movement_key, read_parquet
 
 
 class Actors:
-    """Locate one unambiguous open in a single population.
+    """Locate one unambiguous lifetime in a single population.
 
     Open and close packet IDs disambiguate events with the same millisecond.
-    Never infer an actor from a channel number or a later open.
+    Never infer an actor from a channel number or a later open. A wake-up after
+    dormancy continues the lifetime (domain_lifetimes): `opens` keeps the first
+    open, and `at` returns it with the channel in force at the queried row.
     """
 
     def __init__(self, rows=(), *, include_static=False):
         self.opens, self.closes = {}, {}
         self.conflicts = set()
         self._include_static = include_static
+        self._dormancy = Dormancy()
+        self.wake_ordinals = set()
+        self._woken = {}  # actor -> [(packet_id, time_ms, open record on the new channel)]
         for i, row in enumerate(rows):
             self.add(i, row)
 
     def add(self, ordinal, row):
         """Ingest a row using its position before filtering or partitioning."""
-        actor = row["actor_net_guid"]
-        if not actor or (actor & 1 and not self._include_static) or row["event"] not in ("open", "close"):
+        actor, event = row["actor_net_guid"], row["event"]
+        if not actor or (actor & 1 and not self._include_static) or event not in ("open", "close", "dormant"):
             return
-        index = self.opens if row["event"] == "open" else self.closes
+        woke = self._dormancy.continues(actor, event)
+        if event == "dormant":
+            return
+        if woke and row["class_path"] == self.opens[actor]["class_path"]:
+            self.wake_ordinals.add(ordinal)
+            view = {**self.opens[actor], "channel_index": row["channel_index"]}
+            self._woken.setdefault(actor, []).append((row["packet_id"], row["time_ms"], view))
+            return
+        index = self.opens if event == "open" else self.closes
         if actor in index:
             self.conflicts.add(actor)
         index[actor] = {**row, "physical_row_ordinal": ordinal}
@@ -41,14 +55,33 @@ class Actors:
         table = read_parquet(export / "actors.parquet", columns=columns)
         return cls(column_records(table, columns), include_static=include_static)
 
+    @property
+    def wakes(self):
+        """Wake-up opens that continued a lifetime."""
+        return len(self.wake_ordinals)
+
+    def woken(self, actor):
+        return actor in self._woken
+
+    def last_channel(self, actor):
+        """The channel of the actor's latest wake-up, or of its open."""
+        views = self._woken.get(actor)
+        return views[-1][2]["channel_index"] if views else self.opens[actor]["channel_index"]
+
     def at(self, actor, row):
         found = self.opens.get(actor)
         if (not found or actor in self.conflicts or (not actor & 1 and not found["class_path"])
                 or found["packet_id"] > row["packet_id"] or found["time_ms"] > row["time_ms"]):
             return None
         end = self.closes.get(actor)
+        last = found
+        views = self._woken.get(actor)
+        if views:
+            last = views[-1][2]
+            found = next((view for packet, time, view in reversed(views)
+                          if packet <= row["packet_id"] and time <= row["time_ms"]), found)
         if end and (end["packet_id"] < row["packet_id"] or end["time_ms"] < row["time_ms"]
-                    or end["channel_index"] != found["channel_index"]):
+                    or end["channel_index"] != last["channel_index"]):
             return None
         return found
 

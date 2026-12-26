@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_ground_volumes as ground
 import extract_patch_effects as report
 import patch_effects as patches
@@ -166,6 +166,19 @@ class SourcesTests(TempDirTestCase):
             with self.assertRaises(WireError):
                 patches.prefix_value(bad, patches.FINAL_COUNT, guids)
 
+    def test_a_wake_after_dormancy_continues_the_patch_on_its_new_channel(self):
+        opening = dict(event="open", class_path=CLASS, actor_net_guid=PARENT, time_ms=100, packet_id=1,
+                       channel_index=4)
+        asleep = dict(opening, event="dormant", time_ms=110, packet_id=2)
+        woke = dict(opening, time_ms=120, packet_id=3, channel_index=9)
+        p = patches.actors([opening, asleep, woke])[PARENT]
+        self.assertEqual((p.opened, p.closed), (100, None))
+        moments = ((110, 2), (120, 3), (130, 4))
+        self.assertEqual([p.channel(dict(time_ms=t, packet_id=k), opening) for t, k in moments], [4, 9, 9])
+        for rows in ([opening, woke], [opening, asleep, dict(woke, class_path="/Other")]):
+            with self.assertRaises(WireError):
+                patches.actors(rows)
+
     def test_duplicate_actors_or_an_inverted_lifetime_cannot_create_associations(self):
         opening = dict(event="open", class_path=CLASS, actor_net_guid=PARENT, time_ms=100)
         close = dict(opening, event="close", class_path=None, time_ms=120)
@@ -180,7 +193,7 @@ class SourcesTests(TempDirTestCase):
                 patches.actors(rows)
 
 
-def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=False):
+def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=False, short_window=False):
     # The independent effect fixture has source 80, causer 300, associated 34000.
     patch, target, item = 300, 20, 34000
 
@@ -212,6 +225,9 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
         dict(effects.native(effects.body(), 100), packet_id=10),
         ref("Owner", item, actor_net_guid=patch), volume(3, (2, 0 if break_key else 1)), damage,
     ]
+    if short_window:  # the ground reader rejects this one; the join then refuses it too
+        cut = volume(2, (3, 2))
+        rows.append(dict(cut, bit_count=cut["bit_count"] - 8))
     src = effects.generate(root, rows)
     manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
     declarations = {**DECL, "Ability": DECL[CLASS], ground.CLASS_GROUP: cells.DECL,
@@ -284,6 +300,17 @@ class ReportTests(TempDirTestCase):
             report.extract(src, out)
         with self.assertRaisesRegex(ValueError, "outside"):
             report.extract(src, src / "bad")
+
+    def test_a_window_the_ground_reader_rejected_is_counted_once_and_named(self):
+        root = self.tmp()
+        src = synthetic_export(root, short_window=True)
+        code, _, stderr = run_cli(report.main, "--export-dir", src, "--out-dir", root / "report", prog="patch-effects")
+        receipt = json.loads((root / "report" / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertEqual(receipt["join_rejections"], {"patch_window": 1})
+        self.assertEqual(sum(receipt["window_rejections"]["ground"].values()), 1)
+        self.assertEqual(receipt["counts"]["rejected"], 1)
+        self.assertIn(json.dumps(receipt["window_rejections"], sort_keys=True), stderr)
 
     def test_rejected_owner_and_history_clear_state_without_erasing_prior_evidence(self):
         root = self.tmp()

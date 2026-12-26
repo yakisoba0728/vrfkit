@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns
-from movement_evidence import Movement, checkpoint_registries
+from movement_evidence import Actors, Movement, checkpoint_registries
 
 
 class MovementCoordinateTypes(unittest.TestCase):
@@ -41,6 +41,44 @@ class MovementCoordinateTypes(unittest.TestCase):
                     before, after = Movement(data).bracket(20, {"packet_id": 10, "time_ms": 100})
                     self.assertEqual((before["packet_id"], after["packet_id"]), (8, 12))
                     self.assertEqual((before["pos_x"], after["yaw"]), (1.5, 0.))
+
+
+def lifecycle(event, channel, packet, path="/A"):
+    return dict(actor_net_guid=8, class_path=path, channel_index=channel, packet_id=packet, time_ms=packet,
+                event=event)
+
+
+def moment(packet):
+    return dict(packet_id=packet, time_ms=packet)
+
+
+class DormantActors(unittest.TestCase):
+    ASLEEP = [lifecycle("open", 4, 1), lifecycle("dormant", 4, 2)]
+
+    def test_a_wake_continues_the_lifetime_on_its_new_channel(self):
+        actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 9, 8)])
+        for packet, channel in ((1, 4), (4, 4), (5, 9), (8, 9)):
+            with self.subTest(packet=packet):
+                found = actors.at(8, moment(packet))
+                self.assertIsNotNone(found)
+                self.assertEqual((found["channel_index"], found["packet_id"], found["physical_row_ordinal"]),
+                                 (channel, 1, 0))
+        self.assertIsNone(actors.at(8, moment(9)))
+        self.assertEqual((actors.conflicts, actors.wakes), (set(), 1))
+
+    def test_a_close_must_use_the_last_channel(self):
+        actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 4, 8)])
+        self.assertIsNone(actors.at(8, moment(6)))
+
+    def test_a_reopen_without_dormancy_or_with_another_class_is_a_conflict(self):
+        for rows in ([lifecycle("open", 4, 1), lifecycle("open", 9, 5)],
+                     [*self.ASLEEP, lifecycle("open", 9, 5, "/B")],
+                     [*self.ASLEEP, lifecycle("close", 4, 3), lifecycle("open", 9, 5)],
+                     [*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("open", 4, 7)]):
+            with self.subTest(rows=rows):
+                actors = Actors(rows)
+                self.assertIsNone(actors.at(8, moment(6)))
+                self.assertEqual(actors.conflicts, {8})
 
 
 class CheckpointActors(TempDirTestCase):

@@ -143,6 +143,18 @@ class MatchingTests(unittest.TestCase):
             ci.order()
             self.assertEqual([u["slot_order"] for u in ci.casts], [None, None, 0])
 
+    def test_a_wake_up_continues_the_lifetime_but_a_bare_second_open_does_not(self):
+        first = open_actor(CAUSER, "SmokeObject")
+        asleep = dict(first, event="dormant", time_ms=50)
+        woke = dict(first, time_ms=90, packet_id=9)
+        timeline = links.Timeline([first, asleep, woke, dict(first, event="close", time_ms=120)], [])
+        self.assertEqual(timeline.actor(CAUSER), {"physical_row_ordinal": 0, **first})
+        self.assertTrue(timeline.live(CAUSER, 100))
+        self.assertFalse(timeline.live(CAUSER, 121))
+        for rows in ([first, woke], [first, asleep, dict(woke, class_path="Other")],
+                     [first, asleep, woke, woke]):
+            self.assertIsNone(links.Timeline(rows, []).actor(CAUSER))
+
     def test_repeated_location_or_open_is_never_disambiguated_by_a_word(self):
         ci = links.CastIndex([cast(), cast(cast_time=2)])
         ci.click(0, click([CLICK]), OWNER)

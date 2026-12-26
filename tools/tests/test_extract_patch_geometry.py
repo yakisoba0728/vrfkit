@@ -39,14 +39,18 @@ def delta(number=1, status=0, rid=1, code=7, active=False):
                bit_count=count, time_ms=50, packet_id=8)
 
 
-def export(tmp, writes, *, owner=DEADEYE, cp=(), extra=(), decl=MEMBERS):
+def export(tmp, writes, *, owner=DEADEYE, cp=(), extra=(), decl=MEMBERS, wake_from=None):
     groups = ground.manifest_groups({**ground.DECL, **decl})
     objects = [(202, "PatchVolume", 200), (204, "SceneRoot", 200), (207, "CapsuleComponent_0", 202)]
     guids = [dict(net_guid=q, path=p, outer_net_guid=o) for q, p, o in [*objects, *extra]]
     source = ground.make_export(tmp, [], build="13.05", groups=groups, net_guids=guids)
     actor = dict(actor_net_guid=200, event="open", class_path=owner, time_ms=20,
                  packet_id=3, channel_index=9, spawn_x=0., spawn_y=0., spawn_z=10., spawn_yaw=0.)
-    pq.write_table(pa.Table.from_pylist([actor]), source / "actors.parquet")
+    lifecycle = [actor]
+    if wake_from is not None:  # opened on another channel, dormant, then woken onto channel 9
+        first = dict(actor, channel_index=wake_from, packet_id=1, time_ms=10)
+        lifecycle = [first, dict(first, event="dormant", packet_id=2, time_ms=15), actor]
+    pq.write_table(pa.Table.from_pylist(lifecycle), source / "actors.parquet")
     fields = [row(1, b"\x01", group_path="Other", bit_count=1), *writes]
     pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), source / "fields.parquet", row_group_size=2)
     pq.write_table(pa.Table.from_pylist(list(cp), schema=CHECKPOINT_FIELD_SCHEMA),
@@ -95,6 +99,12 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(v["vertices"][2]["path"]["step_counts"], [0, 1])
         self.assertFalse(v["circle"]["outer_evidence"])
         self.assertEqual(lines(out / "ground", "windows")[0]["physical_row_ordinal"], 8)
+
+    def test_a_patch_woken_from_dormancy_is_read_on_its_new_channel(self):
+        receipt, out = self.run_report([*component(), delta()], wake_from=7)
+        n = receipt["counts"]
+        self.assertEqual((n["rejected"], n["components"], n["prefix_decoded"], n["actor_wakes"]), (0, 1, 7, 1))
+        self.assertEqual(lines(out, "components")[0]["open"]["channel_index"], 7)
 
     def test_count_after_cells_reports_a_disagreement_instead_of_erasing_them(self):
         writes = component(count=7)

@@ -13,6 +13,7 @@ import math
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from domain_lifetimes import Dormancy
 from effect_links import witness
 from inventory_slots import reference
 from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, valid_window
@@ -116,9 +117,10 @@ def positions(export, queries):
 class Patch:
     """One unambiguous patch actor. Cell state advances in field row order."""
 
-    def __init__(self, actor, path, opened, closed):
+    def __init__(self, actor, path, opened, closed, woken=()):
         self.actor, self.path = actor, path
         self.opened, self.closed = opened, closed
+        self.woken = woken  # wake-up `open` rows, which continue the lifetime (domain_lifetimes)
         self.component = None
         self.key = 0
         self.cells = {}
@@ -129,6 +131,13 @@ class Patch:
         self.prefix = {}
         self.writes = []
         self.effects = self.damage = 0
+
+    def channel(self, row, opened):
+        """The channel in force at `row`: the latest preceding wake-up's, else the `opened` row's."""
+        for woke in reversed(self.woken):
+            if woke["packet_id"] <= row["packet_id"] and woke["time_ms"] <= row["time_ms"]:
+                return woke["channel_index"]
+        return opened["channel_index"]
 
     def live(self, time_ms):
         return self.opened <= time_ms and (self.closed is None or time_ms <= self.closed)
@@ -286,13 +295,18 @@ def prefix_value(row, identity, guids):
 
 def actors(records):
     """Build an actor index only for the ten measured classes."""
-    opened, closed = {}, {}
+    opened, closed, woken = {}, {}, defaultdict(list)
     candidates, conflicts = set(), set()
+    dormancy = Dormancy()
     for r in records:
         guid, path = r["actor_net_guid"], r["class_path"]
+        woke = dormancy.continues(guid, r["event"])
         if r["event"] == "open":
             if path in CLASSES:
                 candidates.add(guid)
+            if woke and opened[guid][0] == path:
+                woken[guid].append(r)
+                continue
             if guid in opened:
                 conflicts.add(guid)
             opened[guid] = (path, r["time_ms"])
@@ -305,5 +319,5 @@ def actors(records):
         if actor in candidates:
             if actor in conflicts or not actor or actor & 1 or closed.get(actor, time) < time:
                 raise WireError("patch_actor_identity")
-            patches[actor] = Patch(actor, path, time, closed.get(actor))
+            patches[actor] = Patch(actor, path, time, closed.get(actor), tuple(woken.get(actor, ())))
     return patches

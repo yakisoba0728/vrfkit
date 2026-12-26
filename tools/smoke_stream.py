@@ -27,7 +27,8 @@ def spawns(export, actors):
     for i, row in iter_selected(
             export / "actors.parquet", columns,
             lambda b: text_mask(b, "class_path", pc.is_in, mobile)):
-        if row["event"] != "open":
+        # A wake changes the channel without supplying a new spawn.
+        if row["event"] != "open" or i in actors.wake_ordinals:
             continue
         a = row["actor_net_guid"]
         point = tuple(row["spawn_"+k] for k in "xyz")

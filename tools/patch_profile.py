@@ -69,7 +69,7 @@ def profile(build, patch, opened, windows, guids):
             raise WireError("component_ground_window")
         row = window["identity"]
         components.layout(build, patch, row, guids)
-        if row["channel_index"] != opened["channel_index"] or row["packet_id"] < opened["packet_id"]:
+        if row["channel_index"] != patch.channel(row, opened) or row["packet_id"] < opened["packet_id"]:
             raise WireError("component_window_channel")
     box, radius, matched = _prefix(patch, version, windows)
     stats, writes = timeline(patch, version, windows)

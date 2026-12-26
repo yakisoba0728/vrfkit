@@ -99,8 +99,7 @@ def _decode(call, function, declared, guids, scene):
         raise WireError("force_parameters")
     first = call[0][1]
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
-    opened = scene.opening(actor)
-    if (not opened or opened["channel_index"] != first["channel_index"]
+    if (not scene.opening(actor) or scene.channel(actor, first) != first["channel_index"]
             or not scene.live_class(actor, first).endswith("_PC_C")
             or guids.get(obj) != ("ForceModuleManager", actor)):
         raise WireError("force_component")

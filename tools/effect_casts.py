@@ -11,6 +11,7 @@ from itertools import groupby
 import math
 import struct
 
+from domain_lifetimes import Dormancy
 from wire_bits import WireError
 
 # The classes on which the map-to-effect location relation was measured.
@@ -36,14 +37,22 @@ def xyz(point):
 
 
 class Timeline:
-    """Unique dynamic opens, their physical rows, and round boundaries."""
+    """Unique dynamic lifetimes, their opening rows, and round boundaries.
+
+    A wake-up after dormancy continues a lifetime (domain_lifetimes), so
+    `opens` keeps the first open. One naming another class is a conflict.
+    """
 
     def __init__(self, actors, events):
         self.opens, self.closed = {}, {}
         self.conflicts = set()
+        dormancy = Dormancy()
         for index, actor in enumerate(actors):
             guid = actor["actor_net_guid"]
             if not guid or guid & 1:
+                continue
+            woke = dormancy.continues(guid, actor["event"])
+            if woke and actor["class_path"] == self.opens[guid]["class_path"]:
                 continue
             if actor["event"] == "open":
                 if guid in self.opens:

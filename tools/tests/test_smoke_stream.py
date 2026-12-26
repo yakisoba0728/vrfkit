@@ -11,6 +11,7 @@ from test_extract_aim_targets import write
 from test_smoke_geometry import movement
 from wire_bits import WireError
 from wire_fixtures import FIELD_SCHEMA, field_row
+from movement_evidence import Actors
 from smoke_stream import Samples, observed, spawns
 
 
@@ -70,6 +71,16 @@ class Stream(TempDirTestCase):
         write(src, "actors", rows[1:])
         with self.assertRaises(WireError):
             spawns(src, root.actors)
+
+    def test_waking_on_a_new_channel_preserves_the_initial_spawn_position(self):
+        src, root = self.tmp(), f.roster()
+        initial = dict(root.actors.opens[30], spawn_x=3., spawn_y=9., spawn_z=-1.)
+        rows = [initial, dict(initial, event="dormant", packet_id=20, time_ms=400),
+                dict(initial, packet_id=30, time_ms=650, channel_index=80, spawn_x=None)]
+        write(src, "actors", rows)
+        self.assertEqual(spawns(src, Actors(rows)), {30: (3., 9., -1.)})
+        with self.assertRaises(WireError):
+            spawns(src, Actors(rows[::2]))
 
     def test_dictionary_columns_match_plain_strings(self):
         root = f.roster()
