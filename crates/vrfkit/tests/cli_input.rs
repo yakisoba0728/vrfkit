@@ -220,6 +220,10 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     let source = source_dir.join("fields.parquet");
     let data = replay_preamble();
     fs::write(&source, &data).unwrap();
+    // Start with an actual export. A lone table no longer establishes ownership.
+    let initial = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
+    assert_eq!(initial.code, Some(0), "{}", initial.stderr);
+    fs::remove_file(out.join("fields.parquet")).unwrap();
     fs::hard_link(&source, out.join("fields.parquet")).unwrap();
     let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);

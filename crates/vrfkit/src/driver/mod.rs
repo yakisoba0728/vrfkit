@@ -316,18 +316,23 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let destination = output.link_target().map_or(destination, Path::to_path_buf);
     let out_path = output.path();
 
-    let create = |name: &str| -> Result<BufWriter<fs::File>, CliError> {
+    // Keep a handle to the very file each writer flushes, even after its
+    // thread exits. Opening the name again can miss a delayed write error.
+    let mut files = Vec::new();
+    let mut create = |name: &str| -> Result<BufWriter<fs::File>, CliError> {
         let path = out_path.join(name);
-        let file = fs::File::create(&path).map_err(|error| io_at(&path, error))?;
+        let file = fs::File::create_new(&path).map_err(|error| io_at(&path, error))?;
+        let handle = file.try_clone().map_err(|error| io_at(&path, error))?;
+        files.push((path, handle));
         Ok(BufWriter::new(file))
     };
 
-    let mut tables = MainTables::open(create, options.serial)?;
+    let mut tables = MainTables::open(&mut create, options.serial)?;
     // A serial run opens the snapshot tables only after the main pass is
     // done and released, so the two passes' encoders and decode state never
     // coexist; a concurrent one needs them up front.
     let checkpoint_writers = (with_checkpoints && !options.serial)
-        .then(|| checkpoints::CheckpointWriters::new(create, false))
+        .then(|| checkpoints::CheckpointWriters::new(&mut create, false))
         .transpose()?;
 
     let mut pass = Pass::new(&replay)?;
@@ -379,7 +384,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     options.stage("finishing tables");
 
     let (mut summary, partials) = tables.finish_main_pass(pass, &mut totals)?;
-    write_net_guids(create, &mut summary.cache, &mut totals)?;
+    write_net_guids(&mut create, &mut summary.cache, &mut totals)?;
 
     if let Some(input) = serial_input {
         options.stage("checkpoints");
@@ -388,6 +393,11 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     }
     options.check()?;
     let error_report = absorb_checkpoint_pass(checkpoints.as_mut(), partials, &mut totals)?;
+
+    // Even partials and the last checkpoint footer have now been flushed.
+    for (path, file) in files {
+        file.sync_all().map_err(|error| io_at(&path, error))?;
+    }
 
     let net_stats = &summary.net;
     totals.export_groups = summary.cache.group_count();

@@ -17,6 +17,8 @@ path = "src/main.rs"
 # flag: `validate` runs all of them on every packet.
 default = ["export"]
 export = [
+    "dep:serde",
+    "dep:serde_json",
     "vrf-export/fields",
     "vrf-export/movement",
     "vrf-export/actors",
@@ -37,6 +39,9 @@ vrf-movement = { workspace = true }
 vrf-decode = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+# Read just the identifying data of a previous export before replacing it.
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 vrf-testkit = { workspace = true }

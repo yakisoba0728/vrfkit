@@ -286,11 +286,15 @@ vrfkit export replay.vrf --out out/replay --checkpoints
 ```
 
 `--out` must be new, empty, or hold only what an export writes (the thirteen
-tables and `manifest.json`). Anything else in it -- the replay itself, a
-subdirectory, another tool's output, `desktop.ini` -- makes `export` exit 1
-before decoding and name what it found, because publishing replaces the whole
-directory. A symlink to an existing directory stays in place and the
-export replaces its target. A dangling link fails before decoding.
+tables and `manifest.json`). A non-empty destination needs a regular
+vrfkit manifest of at most 128 MiB with source metadata, replay build,
+movement row count and net-field export groups. The CLI checks it again before replacing the old
+export. Unrelated entries, including subdirectories and the input replay,
+make `export` exit 1 before decoding. A symlink to an existing directory stays
+in place and the export replaces its target. A dangling link fails before
+decoding. On Unix the replacement keeps the directory's permission bits.
+A new directory uses the process umask. Ownership and ACLs are inherited
+according to the filesystem's rules for newly created entries.
 
 `--checkpoints` reads the Checkpoint chunks too and **additionally** writes
 `checkpoint_fields`, `checkpoint_actors`, `checkpoint_net_guids`,
@@ -303,26 +307,27 @@ rejections land there too, distinguished by `source`.
 
 #### If an export is interrupted
 
-`export` never writes into `--out` itself. Every table goes into a sibling
-`.<out>.vrfkit-staging-<pid>-<n>`, and only once the manifest (the last file)
-is complete is that directory renamed to `--out`; a prior `--out` is moved
-aside to `.<out>.vrfkit-previous-<pid>-<n>` for the length of the rename and
-deleted after. `--out` therefore holds either the previous complete export or
-the new one, never a mixture. If something an export does not write appeared in
-`--out` while it ran, the moved-aside copy is kept and a `warning:` names it.
+Every export writes a sibling directory `.<out>.vrfkit-staging-<pid>-<n>`.
+After the writers flush their Parquet footers, the CLI calls `sync_all` on
+every table and then on `manifest.json`. It moves a prior `--out` aside to
+`.<out>.vrfkit-previous-<pid>-<n>` and renames staging to `--out`. Readers can
+see a missing destination between those two renames. On Unix, the CLI syncs
+staging and its parent before the moves, and the parent after each rename,
+before deleting any backup. A failure to sync the new name leaves the prior
+copy in place and reports the error. Other platforms, including Windows,
+lack this directory sync step. Crash recovery depends on the filesystem and
+storage device, including how they persist newly created ancestor directories.
 
-- **An error during the run** removes the staging directory and leaves `--out`
-  as it was; a failed publication names the step, the paths, and whether the
-  prior output is back in place.
-- **A killed process** (`Stop-Process -Force`, power loss, Ctrl+C in a Windows
-  console, whose default handler does not unwind) cannot clean up: the staging
-  directory stays with Parquet files lacking footers and no `manifest.json`. A
-  kill exactly between the two renames leaves `--out` missing and the complete
-  prior export in the `previous` sibling.
-- **The next export to the same `--out`** prints one `warning:` per such sibling
-  and deletes nothing (a staging directory may belong to a running export; a
-  `previous` sibling beside a missing `--out` may be the only copy). Delete a
-  leftover yourself once no export to that destination runs.
+- **A decode or write error** removes incomplete staging. A failed publication
+  names the completed staging directory for recovery and attempts to restore
+  any prior export. Windows retries transient rename failures for up to
+  630 ms of backoff per rename. A prior output that gained unrelated files
+  is kept at the reported backup path.
+- **A killed process** can leave either incomplete or completed staging.
+  A kill between the two moves leaves the prior export in the `previous`
+  sibling. Check the manifest and tables before recovering any leftover.
+- **The next export to the same `--out`** prints one warning per leftover
+  and leaves it alone. Check for a running export before removing anything.
 - **The corpus tools never read a leftover as an export.**
   `validate_type_evidence.py`, `summarize_value_coverage.py` and
   `summarize_unresolved_fields.py` skip these names and list them under

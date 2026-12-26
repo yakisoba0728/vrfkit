@@ -3,10 +3,11 @@
 //! A run writes into `.{out}.vrfkit-staging-{pid}-{nonce}` beside the
 //! destination and publishes by renaming it over `--out`, moving any prior
 //! output aside to `.{out}.vrfkit-previous-{pid}-{nonce}` in between. `Drop`
-//! removes the staging directory of a run that fails in-process. A killed
+//! removes staging when decoding fails. A failed publication keeps completed
+//! staging for recovery and names it in the error. A killed
 //! process (`Stop-Process -Force`, power loss, a console Ctrl+C: no handler is
-//! installed) runs no destructor and leaves staging behind with footerless
-//! tables; a kill between `publish`'s two renames strands the prior output, a
+//! installed) runs no destructor and can leave incomplete tables. A kill
+//! between `publish`'s two renames strands the prior output, a
 //! complete export, in its `previous` sibling.
 //!
 //! A `--out` that is a symbolic link is resolved first and published at its
@@ -66,14 +67,17 @@ fn replaceable_name<'a>(destination: &'a Path, input: &Path) -> io::Result<&'a O
             ),
         ));
     }
-    refuse_foreign_entries(destination)?;
+    let nonempty = refuse_foreign_entries(destination)?;
     refuse_input_inside(destination, input)?;
+    if nonempty {
+        check_manifest(destination)?;
+    }
     Ok(file_name)
 }
 
 /// `publish` replaces the whole directory, deleting whatever else it holds:
 /// refused before anything is decoded or created.
-fn refuse_foreign_entries(destination: &Path) -> io::Result<()> {
+fn refuse_foreign_entries(destination: &Path) -> io::Result<bool> {
     let foreign = foreign_entries(destination).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -85,7 +89,7 @@ fn refuse_foreign_entries(destination: &Path) -> io::Result<()> {
         )
     })?;
     if foreign.count == 0 {
-        return Ok(());
+        return Ok(foreign.nonempty);
     }
     let them = if foreign.count == 1 { "it" } else { "them" };
     Err(io::Error::new(
@@ -97,6 +101,19 @@ fn refuse_foreign_entries(destination: &Path) -> io::Result<()> {
             destination.display()
         ),
     ))
+}
+
+fn check_manifest(directory: &Path) -> io::Result<()> {
+    crate::manifest::check_prior(&directory.join(MANIFEST)).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "non-empty export destination {} needs a regular vrfkit manifest.json ({error}); \
+                 choose a new or empty directory",
+                directory.display()
+            ),
+        )
+    })
 }
 
 /// A replay can have an export-owned filename, so the name allowlist alone
@@ -130,7 +147,7 @@ pub(super) struct OutputTransaction {
     /// `--out` was a link, so `destination` is what it resolved to.
     through_link: bool,
     staging: PathBuf,
-    published: bool,
+    discard_staging: bool,
 }
 
 impl OutputTransaction {
@@ -162,20 +179,21 @@ impl OutputTransaction {
         // Before this run's staging exists, so a run never reports itself.
         report_leftovers(destination, parent, file_name, warnings);
         // The failing path is a generated sibling; name what the user passed too.
-        let staging = create_unique_directory(parent, file_name, STAGING).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "export destination {}: could not create its staging directory: {error}",
-                    destination.display()
-                ),
-            )
-        })?;
+        let staging =
+            create_unique_directory(destination, file_name, STAGING).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "export destination {}: could not create its staging directory: {error}",
+                        destination.display()
+                    ),
+                )
+            })?;
         Ok(Self {
             destination: destination.to_path_buf(),
             through_link: resolved.is_some(),
             staging,
-            published: false,
+            discard_staging: true,
         })
     }
 
@@ -203,61 +221,187 @@ impl OutputTransaction {
 
     /// [`publish`](Self::publish), with its warnings written to `warnings`,
     /// so a test reads exactly the lines an operator would.
-    fn publish_reporting_to(mut self, warnings: &mut dyn Write) -> io::Result<()> {
-        let prior = if self.destination.exists() {
-            let backup = unique_sibling(&self.destination, PREVIOUS)?;
-            if let Err(error) = fs::rename(&self.destination, &backup) {
-                return Err(io::Error::new(
+    fn publish_reporting_to(self, warnings: &mut dyn Write) -> io::Result<()> {
+        self.publish_with(warnings, rename, sync_directory)
+    }
+
+    fn publish_with(
+        mut self,
+        warnings: &mut dyn Write,
+        mut move_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
+        mut sync: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // From here on the output is complete. Drop must leave a recoverable
+        // directory even if the first rename, a sync, or rollback itself fails.
+        self.discard_staging = false;
+        self.commit(warnings, &mut move_dir, &mut sync)
+            .map_err(|error| {
+                if matches!(self.staging.try_exists(), Ok(false)) {
+                    return error;
+                }
+                io::Error::new(
                     error.kind(),
                     format!(
-                        "publish: could not move the prior output {} aside to {}: {error}; \
-                         the new export was discarded and {} is unchanged",
-                        self.destination.display(),
-                        backup.display(),
-                        self.destination.display()
+                        "{error}; completed export kept at {}",
+                        self.staging.display()
+                    ),
+                )
+            })
+    }
+
+    fn commit(
+        &self,
+        warnings: &mut dyn Write,
+        move_dir: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+        sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let destination = &self.destination;
+        let parent = usable_parent(destination);
+        let prior = match fs::symlink_metadata(destination) {
+            Ok(info) if info.is_dir() => {
+                #[cfg(unix)]
+                fs::set_permissions(&self.staging, info.permissions())
+                    .map_err(|error| io_at(&self.staging, error))?;
+                Some(unique_sibling(destination, PREVIOUS)?)
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "publish: {} is no longer a directory",
+                        destination.display()
                     ),
                 ));
             }
-            Some(backup)
-        } else {
-            None
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io_at(destination, error)),
         };
-
-        if let Err(publish_error) = fs::rename(&self.staging, &self.destination) {
-            let outcome = match prior {
-                None => String::from("the new export was discarded"),
-                Some(backup) => match fs::rename(&backup, &self.destination) {
-                    Ok(()) => format!(
-                        "the new export was discarded and the prior output was restored to {}",
-                        self.destination.display()
+        // All files were synced through their original handles. Persist their
+        // names, then the sibling itself, before touching the old output.
+        sync(&self.staging)?;
+        sync(parent)?;
+        if let Some(backup) = &prior {
+            move_dir(destination, backup).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "publish: could not move the prior output {} aside to {}: {error}",
+                        destination.display(),
+                        backup.display()
                     ),
-                    Err(restore_error) => format!(
-                        "the new export was discarded, and the prior output could not be moved \
-                         back ({restore_error}) and remains at {}",
+                )
+            })?;
+        }
+
+        // Check the directory actually moved aside. The old destination may
+        // have changed since begin. A failed check takes the rollback path.
+        let mut replace = || {
+            if let Some(backup) = &prior {
+                sync(parent)?;
+                if fs::read_dir(backup)?.next().transpose()?.is_some() {
+                    check_manifest(backup)?;
+                }
+            }
+            move_dir(&self.staging, destination)
+        };
+        if let Err(error) = replace() {
+            let outcome = match prior {
+                None => String::from("no prior output"),
+                Some(backup) => match move_dir(&backup, destination) {
+                    Ok(()) => {
+                        let mut message =
+                            format!("the prior output was restored to {}", destination.display());
+                        if let Err(error) = sync(parent) {
+                            message.push_str(&format!(" but could not be synced: {error}"));
+                        }
+                        message
+                    }
+                    Err(restore) => format!(
+                        "the prior output could not be moved back ({restore}) and remains at {}",
                         backup.display()
                     ),
                 },
             };
             return Err(io::Error::new(
-                publish_error.kind(),
+                error.kind(),
                 format!(
-                    "publish: could not move the staged export {} to {}: {publish_error}; {outcome}",
+                    "publish: could not move the staged export {} to {}: {error}; {outcome}",
                     self.staging.display(),
-                    self.destination.display()
+                    destination.display()
                 ),
             ));
         }
 
-        self.published = true;
+        // A visible rename is not a durable one. Refuse to discard the only
+        // other complete copy until this directory entry has been synced.
+        sync(parent).map_err(|error| {
+            let kept = prior.as_ref().map_or_else(String::new, |backup| {
+                format!("; prior output kept at {}", backup.display())
+            });
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "published {} but could not sync its parent: {error}{kept}",
+                    destination.display()
+                ),
+            )
+        })?;
         if let Some(backup) = prior {
-            // Committed: a cleanup failure is a warning, not a failed export,
-            // which would imply the old destination were still in place.
             if let Some(warning) = discard_prior_output(&backup) {
                 let _ = writeln!(warnings, "warning: export published, but {warning}");
+            } else if let Err(error) = sync(parent) {
+                let _ = writeln!(
+                    warnings,
+                    "warning: export published, but backup removal could not be synced: {error}"
+                );
             }
         }
         Ok(())
     }
+}
+
+/// Directory handles are not portable. File syncs are required on every
+/// platform. Unix also orders the directory changes around publication.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| io_at(path, error));
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return retry_rename(|| fs::rename(from, to), std::thread::sleep);
+    #[cfg(not(windows))]
+    fs::rename(from, to)
+}
+
+/// A Windows reader, scanner or indexer can briefly hold a handle without
+/// FILE_SHARE_DELETE. Retry only these errors, at most 630 ms in all.
+#[cfg(any(windows, test))]
+fn retry_rename(
+    mut attempt: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    for ms in [10, 20, 40, 80, 160, 320] {
+        match attempt() {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                ) || matches!(error.raw_os_error(), Some(32 | 33)) =>
+            {
+                wait(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    attempt()
 }
 
 /// The directory a linked `destination` names, or `None` when it is not a
@@ -312,6 +456,14 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
             backup.display()
         ));
     }
+    if foreign.nonempty {
+        if let Err(error) = check_manifest(backup) {
+            return Some(format!(
+                "kept prior output at {}: {error}",
+                backup.display()
+            ));
+        }
+    }
     remove_generated(backup).err().map(|error| {
         format!(
             "prior-output backup {} could not be removed: {error}",
@@ -321,12 +473,11 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
 }
 
 impl Drop for OutputTransaction {
-    /// Remove the staging directory of a run that never published, and say so
-    /// if that fails, since `publish`'s errors claim the export was discarded.
+    /// Remove only incomplete staging and report cleanup failures.
     /// `writeln!`, not `eprintln!`, which panics on a failed stderr write --
     /// an abort inside an unwind.
     fn drop(&mut self) {
-        if self.published {
+        if !self.discard_staging {
             return;
         }
         if let Err(error) = remove_generated(&self.staging) {
@@ -416,7 +567,14 @@ fn leftover_warning(
     destination: &Path,
     destination_missing: bool,
 ) -> String {
-    if kind == STAGING {
+    if kind == STAGING && path.join(MANIFEST).is_file() {
+        format!(
+            "warning: {} may hold a complete, unpublished export to {}; check it for recovery \
+             once no export to that destination is running",
+            path.display(),
+            destination.display()
+        )
+    } else if kind == STAGING {
         format!(
             "warning: {} is the staging directory of an export to {} that was interrupted or \
              is still running; it is not an export and is left in place -- delete it once no \
@@ -437,6 +595,14 @@ fn leftover_warning(
         // A backup `discard_prior_output` kept can hold the user's files: name
         // them, and do not advise deleting it like a backup of export output.
         let (also, advice) = match foreign_entries(path) {
+            Ok(foreign)
+                if foreign.count == 0 && foreign.nonempty && check_manifest(path).is_err() =>
+            {
+                (
+                    String::from(", with no recognised vrfkit manifest.json"),
+                    "check the contents before deleting it",
+                )
+            }
             Ok(foreign) if foreign.count == 0 => (
                 String::new(),
                 "delete it once no export to that destination is running",
@@ -472,6 +638,7 @@ fn output_names() -> impl Iterator<Item = &'static str> {
 /// diagnostic. Compare native names before any lossy display conversion.
 #[derive(Default)]
 struct ForeignEntries {
+    nonempty: bool,
     count: usize,
     first: Vec<OsString>,
 }
@@ -526,6 +693,7 @@ fn foreign_entries(directory: &Path) -> io::Result<ForeignEntries> {
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
+        foreign.nonempty = true;
         let is_output = entry.file_type()?.is_file() && output_names().any(|output| name == output);
         if !is_output {
             foreign.push(name);
@@ -582,13 +750,21 @@ fn next_candidate(parent: &Path, destination_name: &OsStr, kind: &str) -> PathBu
 }
 
 fn create_unique_directory(
-    parent: &Path,
+    destination: &Path,
     destination_name: &OsStr,
     kind: &str,
 ) -> io::Result<PathBuf> {
+    let parent = usable_parent(destination);
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    if destination.try_exists()? {
+        // A previous 0700 export must never be staged in a 0755 sibling.
+        // Install the destination's exact mode after the files are complete.
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    }
     loop {
         let candidate = next_candidate(parent, destination_name, kind);
-        match fs::create_dir(&candidate) {
+        match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_at(&candidate, error)),
@@ -603,7 +779,7 @@ fn unique_sibling(destination: &Path, kind: &str) -> io::Result<PathBuf> {
     let parent = usable_parent(destination);
     loop {
         let candidate = next_candidate(parent, name, kind);
-        if !candidate.exists() {
+        if !candidate.try_exists()? && !candidate.is_symlink() {
             return Ok(candidate);
         }
     }
@@ -634,6 +810,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use vrf_testkit::TestDir;
 
+    const PRIOR: &[u8] = br#"{
+        "source_file":"prior.vrf","source_size_bytes":123,"replay_build":"test",
+        "quality":{"movement_rows":0},"net_field_export_groups":[]
+    }"#;
+
     fn staging_entries(parent: &Path) -> Vec<PathBuf> {
         fs::read_dir(parent)
             .expect("read test directory")
@@ -650,7 +831,7 @@ mod tests {
     fn prior_output(root: &TestDir, name: &str) -> PathBuf {
         let destination = root.path().join(name);
         fs::create_dir(&destination).unwrap();
-        fs::write(destination.join(MANIFEST), b"old complete").unwrap();
+        fs::write(destination.join(MANIFEST), PRIOR).unwrap();
         destination
     }
 
@@ -724,6 +905,35 @@ mod tests {
     }
 
     #[test]
+    fn oversized_manifests_are_refused_before_reading_the_body() {
+        let root = TestDir::temp();
+        let destination = prior_output(&root, "export");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(destination.join(MANIFEST))
+            .unwrap()
+            .set_len(128 * 1024 * 1024 + 1)
+            .unwrap();
+        let error = OutputTransaction::begin(&destination, &std::env::current_exe().unwrap())
+            .err()
+            .expect("oversized manifest was accepted");
+        assert!(error.to_string().contains("128 MiB"), "{error}");
+        assert!(staging_entries(root.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_a_private_replacement_never_grants_group_or_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestDir::temp();
+        let destination = prior_output(&root, "export");
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+        let (transaction, _) = begin_capturing(&destination);
+        let permissions = fs::metadata(transaction.path()).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o077, 0);
+    }
+
+    #[test]
     fn an_aborted_export_preserves_the_prior_output_and_cleans_staging() {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
@@ -735,74 +945,230 @@ mod tests {
             // Fault injection: returning before publication drops the guard.
         }
 
-        assert_eq!(
-            fs::read(destination.join("manifest.json")).unwrap(),
-            b"old complete"
-        );
+        assert_eq!(fs::read(destination.join("manifest.json")).unwrap(), PRIOR);
         assert!(staging_entries(root.path()).is_empty());
     }
 
     #[test]
-    fn a_publication_failure_restores_the_prior_complete_directory() {
-        let root = TestDir::temp();
-        let destination = prior_output(&root, "export");
-
-        let transaction =
-            OutputTransaction::begin(&destination, &std::env::current_exe().unwrap()).unwrap();
-        fs::write(transaction.path().join("manifest.json"), b"new complete").unwrap();
-        // Fault injection after staging: make the second rename fail, after
-        // publication has already moved the old destination aside.
-        fs::remove_dir_all(transaction.path()).unwrap();
-        let error = transaction
-            .publish()
-            .expect_err("missing staging must fail");
-
-        assert_eq!(
-            fs::read(destination.join("manifest.json")).unwrap(),
-            b"old complete"
-        );
-        assert!(staging_entries(root.path()).is_empty());
-        let message = error.to_string();
-        assert!(
-            message.contains(&format!(
-                "the prior output was restored to {}",
-                destination.display()
-            )),
-            "the error must say the prior output is back in place: {message}"
-        );
+    fn a_failed_rename_keeps_completed_staging_and_restores_any_prior_output() {
+        for failure in [1, 2] {
+            let root = TestDir::temp();
+            let destination = prior_output(&root, "export");
+            let (transaction, _) = begin_capturing(&destination);
+            let staging = transaction.path().to_owned();
+            fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+            let mut renames = 0;
+            let error = transaction
+                .publish_with(
+                    &mut Vec::new(),
+                    |from, to| {
+                        renames += 1;
+                        if renames == failure {
+                            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                        } else {
+                            fs::rename(from, to)
+                        }
+                    },
+                    super::sync_directory,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+            assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+            let message = error.to_string();
+            for expected in [
+                "completed export kept at".to_owned(),
+                staging.display().to_string(),
+                destination.display().to_string(),
+                if failure == 1 {
+                    "could not move the prior output"
+                } else {
+                    "the prior output was restored"
+                }
+                .to_owned(),
+            ] {
+                assert!(
+                    message.contains(&expected),
+                    "missing {expected:?}: {message}"
+                );
+            }
+            let (_, warnings) = begin_capturing(&destination);
+            assert!(warnings.contains("check it for recovery"), "{warnings}");
+        }
     }
 
     #[test]
-    fn a_failed_publication_names_the_step_the_paths_and_the_outcome() {
+    fn a_failed_publication_without_prior_output_still_names_the_completed_directory() {
         let root = TestDir::temp();
         let destination = root.path().join("export");
-
         let (transaction, _) = begin_capturing(&destination);
-        let staging = transaction.path().to_path_buf();
-        // Fault injection: with no prior output, only the staging rename can
-        // fail, and nothing is restored.
-        fs::remove_dir_all(&staging).unwrap();
+        let staging = transaction.path().to_owned();
+        fs::write(staging.join(MANIFEST), b"new complete").unwrap();
         let error = transaction
-            .publish()
-            .expect_err("missing staging must fail");
-
+            .publish_with(
+                &mut Vec::new(),
+                |_, _| Err(io::ErrorKind::NotFound.into()),
+                super::sync_directory,
+            )
+            .unwrap_err();
         let message = error.to_string();
         for expected in [
             "could not move the staged export".to_owned(),
             staging.display().to_string(),
             destination.display().to_string(),
-            "the new export was discarded".to_owned(),
+            "completed export kept at".to_owned(),
         ] {
             assert!(
                 message.contains(&expected),
                 "missing {expected:?}: {message}"
             );
         }
-        assert_eq!(
-            error.kind(),
-            io::ErrorKind::NotFound,
-            "the OS error kind must survive the added context"
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!destination.exists());
+        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+    }
+
+    #[test]
+    fn a_failed_rollback_names_both_recovery_paths() {
+        let root = TestDir::temp();
+        let destination = prior_output(&root, "export");
+        let (transaction, _) = begin_capturing(&destination);
+        let staging = transaction.path().to_owned();
+        fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+        let mut backup = PathBuf::new();
+        let error = transaction
+            .publish_with(
+                &mut Vec::new(),
+                |from, to| {
+                    if from == destination {
+                        backup = to.to_owned();
+                        fs::rename(from, to)
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+                super::sync_directory,
+            )
+            .unwrap_err();
+        for path in [&backup, &staging] {
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+        }
+        assert_eq!(fs::read(backup.join(MANIFEST)).unwrap(), PRIOR);
+        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+    }
+
+    #[test]
+    fn a_manifest_changed_mid_run_is_restored_and_never_discarded() {
+        let root = TestDir::temp();
+        let destination = prior_output(&root, "export");
+        let (transaction, _) = begin_capturing(&destination);
+        let stage = transaction.path().to_owned();
+        fs::write(stage.join(MANIFEST), b"new complete").unwrap();
+        fs::write(destination.join(MANIFEST), b"unrelated").unwrap();
+        let error = transaction.publish().unwrap_err();
+        assert!(
+            error.to_string().contains("vrfkit manifest.json"),
+            "{error}"
         );
+        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), b"unrelated");
+        assert_eq!(fs::read(stage.join(MANIFEST)).unwrap(), b"new complete");
+    }
+
+    #[test]
+    fn directory_sync_orders_publication_and_never_discards_an_uncommitted_backup() {
+        for fail_at in 1..=5 {
+            let root = TestDir::temp();
+            let destination = prior_output(&root, "export");
+            let (transaction, _) = begin_capturing(&destination);
+            let staging = transaction.path().to_owned();
+            fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+            let mut calls = 0;
+            let mut warnings = Vec::new();
+            let result = transaction.publish_with(&mut warnings, super::rename, |path| {
+                calls += 1;
+                assert_eq!(path, if calls == 1 { &staging } else { root.path() });
+                if calls == fail_at {
+                    Err(io::Error::other("directory sync failed"))
+                } else {
+                    Ok(())
+                }
+            });
+            if fail_at <= 3 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("directory sync failed")
+                );
+                assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+                assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+                continue;
+            }
+            assert_eq!(
+                fs::read(destination.join(MANIFEST)).unwrap(),
+                b"new complete"
+            );
+            if fail_at == 4 {
+                let backup = fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|p| p.unwrap().path())
+                    .find(|path| path != &destination)
+                    .unwrap();
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains(&backup.display().to_string()), "{message}");
+                assert_eq!(fs::read(backup.join(MANIFEST)).unwrap(), PRIOR);
+            } else {
+                result.unwrap();
+                assert!(
+                    String::from_utf8(warnings)
+                        .unwrap()
+                        .contains("backup removal")
+                );
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_rename_retries_only_transient_errors_with_a_bounded_delay() {
+        use std::time::Duration;
+        for failure in [
+            io::Error::from(io::ErrorKind::AlreadyExists),
+            io::ErrorKind::PermissionDenied.into(),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(33),
+        ] {
+            let mut first = Some(failure);
+            let mut waits = Vec::new();
+            super::retry_rename(
+                || first.take().map_or(Ok(()), Err),
+                |delay| waits.push(delay),
+            )
+            .unwrap();
+            assert_eq!(waits, [Duration::from_millis(10)]);
+        }
+        let mut waited = Duration::ZERO;
+        let mut attempts = 0;
+        let error = super::retry_rename(
+            || {
+                attempts += 1;
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+            |delay| waited += delay,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 7);
+        assert_eq!(waited, Duration::from_millis(630));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = super::retry_rename(
+            || Err(io::ErrorKind::NotFound.into()),
+            |_| panic!("permanent error retried"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     /// The first rename fails with os error 32: another handle (a process
@@ -836,21 +1202,18 @@ mod tests {
         for expected in [
             "could not move the prior output".to_owned(),
             destination.display().to_string(),
-            "the new export was discarded".to_owned(),
+            "completed export kept at".to_owned(),
         ] {
             assert!(
                 message.contains(&expected),
                 "missing {expected:?}: {message}"
             );
         }
-        assert_eq!(
-            fs::read(destination.join("manifest.json")).unwrap(),
-            b"old complete"
-        );
-        assert!(
-            staging_entries(root.path()).is_empty(),
-            "the discarded staging directory must still be removed"
-        );
+        assert_eq!(fs::read(destination.join("manifest.json")).unwrap(), PRIOR);
+        let kept = staging_entries(root.path());
+        assert_eq!(kept.len(), 1);
+        assert!(message.contains(&kept[0].display().to_string()));
+        assert_eq!(fs::read(kept[0].join(MANIFEST)).unwrap(), b"new complete");
     }
 
     /// A killed export's leftover: a footerless table and no manifest.
@@ -893,7 +1256,7 @@ mod tests {
         let destination = root.path().join("export");
         let stranded = root.path().join(".export.vrfkit-previous-4242-7");
         fs::create_dir(&stranded).unwrap();
-        fs::write(stranded.join("manifest.json"), b"old complete").unwrap();
+        fs::write(stranded.join("manifest.json"), PRIOR).unwrap();
 
         let (transaction, warnings) = begin_capturing(&destination);
         assert_eq!(
@@ -913,10 +1276,7 @@ mod tests {
 
         fs::write(transaction.path().join("manifest.json"), b"new complete").unwrap();
         transaction.publish().unwrap();
-        assert_eq!(
-            fs::read(stranded.join("manifest.json")).unwrap(),
-            b"old complete"
-        );
+        assert_eq!(fs::read(stranded.join("manifest.json")).unwrap(), PRIOR);
     }
 
     /// Report-only keeps two exports to one destination safe: both publish,
@@ -934,7 +1294,7 @@ mod tests {
             "the second export must see the first's staging: {warnings}"
         );
 
-        fs::write(first.path().join("manifest.json"), b"first").unwrap();
+        fs::write(first.path().join("manifest.json"), PRIOR).unwrap();
         fs::write(second.path().join("manifest.json"), b"second").unwrap();
         first.publish().unwrap();
         second.publish().unwrap();
@@ -992,6 +1352,7 @@ mod tests {
         for name in output_names() {
             fs::write(destination.join(name), b"old").unwrap();
         }
+        fs::write(destination.join(MANIFEST), PRIOR).unwrap();
 
         let (transaction, warnings) = begin_capturing(&destination);
         assert_eq!(warnings, "", "a prior export is not a leftover");
@@ -1023,7 +1384,7 @@ mod tests {
         let impostor = destination.join(CHECKPOINT_TABLES[0]);
         fs::create_dir_all(&impostor).unwrap();
         fs::write(impostor.join("part-0.parquet"), b"someone else's dataset").unwrap();
-        fs::write(destination.join(MANIFEST), b"old complete").unwrap();
+        fs::write(destination.join(MANIFEST), PRIOR).unwrap();
 
         let error = OutputTransaction::begin_reporting_to(
             &destination,
@@ -1043,10 +1404,7 @@ mod tests {
             fs::read(impostor.join("part-0.parquet")).unwrap(),
             b"someone else's dataset"
         );
-        assert_eq!(
-            fs::read(destination.join(MANIFEST)).unwrap(),
-            b"old complete"
-        );
+        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
     }
 
     #[test]
@@ -1098,12 +1456,12 @@ mod tests {
         let root = TestDir::temp();
         let destination = root.path().join("export");
         fs::create_dir(&destination).unwrap();
-        fs::write(destination.join(MANIFEST), b"current").unwrap();
+        fs::write(destination.join(MANIFEST), PRIOR).unwrap();
         let kept = root.path().join(".export.vrfkit-previous-4242-7");
         let plain = root.path().join(".export.vrfkit-previous-4242-8");
         for backup in [&kept, &plain] {
             fs::create_dir(backup).unwrap();
-            fs::write(backup.join(MANIFEST), b"old complete").unwrap();
+            fs::write(backup.join(MANIFEST), PRIOR).unwrap();
         }
         fs::write(kept.join("notes.txt"), b"saved mid-run").unwrap();
 

@@ -316,3 +316,74 @@ fn export_refuses_a_dangling_link_before_decoding() {
     assert!(is_link(&out));
     assert_eq!(entries(&dir), ["match.vrf", "out"]);
 }
+
+#[test]
+fn export_refuses_other_tools_tables_without_a_vrfkit_manifest() {
+    let dir = scratch("export_destination", "foreign_manifest");
+    let replay = dir.join("match.vrf");
+    fs::write(&replay, replay_preamble()).unwrap();
+    let out = dir.join("existing");
+    fs::create_dir(&out).unwrap();
+    let manifest = out.join("manifest.json");
+    let table = out.join("events.parquet");
+    for document in [
+        None,
+        Some(""),
+        Some("{"),
+        Some(r#"["x",1,"test",{"movement_rows":0},[]]"#),
+        Some(
+            r#"{"source_file":"x","source_size_bytes":1,"replay_build":"test","net_field_export_groups":[],"quality":[0]}"#,
+        ),
+        Some(r#"{"source_file":"input","replay_build":"test","quality":{}}"#),
+        Some(r#"{"irrelevant":{"net_field_export_groups":[],"quality":{"movement_rows":0}}}"#),
+        Some(
+            r#"{"source_file":"x","source_size_bytes":1,"replay_build":"test","net_field_export_groups":{},"quality":{"movement_rows":0}}"#,
+        ),
+        Some(
+            r#"{"source_file":"x","source_size_bytes":1,"replay_build":"test","net_field_export_groups":[],"quality":{"movement_rows":0}} trailing"#,
+        ),
+    ] {
+        fs::write(&table, b"unrelated").unwrap();
+        if let Some(text) = document {
+            fs::write(&manifest, text).unwrap();
+        }
+        let run = vrfkit(&[
+            "export",
+            path_arg(&replay),
+            "--out",
+            path_arg(&out),
+            "--progress",
+        ]);
+        assert_eq!(run.code, Some(1), "{document:?} {}", run.stderr);
+        assert!(
+            run.stderr.contains("vrfkit manifest.json"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("stage: main"), "{}", run.stderr);
+        assert_eq!(fs::read(&table).unwrap(), b"unrelated");
+        assert_eq!(fs::read_to_string(&manifest).ok().as_deref(), document);
+        assert_eq!(entries(&dir), ["existing", "match.vrf"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_keeps_the_directory_mode_and_a_new_export_obeys_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("export_destination", "permissions");
+    let replay = dir.join("match.vrf");
+    fs::write(&replay, replay_preamble()).unwrap();
+    let out = dir.join("export");
+    let reference = dir.join("reference");
+    fs::create_dir(&reference).unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for requested in [None, Some(0o700), Some(0o750)] {
+        if let Some(bits) = requested {
+            fs::set_permissions(&out, fs::Permissions::from_mode(bits)).unwrap();
+        }
+        let run = vrfkit(&["export", path_arg(&replay), "--out", path_arg(&out)]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(mode(&out), requested.unwrap_or_else(|| mode(&reference)));
+    }
+}

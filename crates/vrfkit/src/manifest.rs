@@ -1,4 +1,4 @@
-//! Hand-rolled JSON for manifest.json: no serde; one member per line, written
+//! Hand-rolled output for manifest.json, one member per line, written
 //! straight into one buffer by [`Object`] and [`crate::json::write_array`].
 //!
 //! The header's game-specific data entries are JSON documents themselves (entry
@@ -9,6 +9,7 @@
 
 use std::fmt::Write;
 use std::fs;
+use std::io::{self, BufReader, Read as _, Write as _};
 use std::path::Path;
 
 use vrf_container::Preamble;
@@ -170,7 +171,81 @@ pub fn write_manifest(
     doc.finish();
     text.push('\n');
 
-    fs::write(path, text).map_err(|error| io_at(path, error))?;
+    fs::File::create_new(path)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|error| io_at(path, error))?;
+    Ok(())
+}
+
+/// Recognise output written by vrfkit before replacing an existing directory.
+/// Parse the identifying keys and their types, ignoring the large bodies of
+/// the group declarations and any new keys a different version may add.
+pub(crate) fn check_prior(path: &Path) -> io::Result<()> {
+    // A derived struct alone also accepts a positional JSON array. Require
+    // objects so these named keys really were present in the document.
+    struct Named<T>(T);
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Named<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+            impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+                type Value = Named<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an object with vrfkit metadata")
+                }
+
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    map: M,
+                ) -> Result<Self::Value, M::Error> {
+                    T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+                }
+            }
+            reader.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PriorExport {
+        #[serde(rename = "source_file")]
+        _source: String,
+        #[serde(rename = "source_size_bytes")]
+        _size: u64,
+        #[serde(rename = "replay_build")]
+        _build: String,
+        #[serde(rename = "quality")]
+        _quality: Named<PriorQuality>,
+        #[serde(rename = "net_field_export_groups")]
+        _groups: Vec<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PriorQuality {
+        #[serde(rename = "movement_rows")]
+        _movement: u64,
+    }
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    // Bound work on an unrelated file, including a single large JSON string.
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "manifest exceeds 128 MiB");
+    if metadata.len() > LIMIT {
+        return Err(too_large());
+    }
+    let mut file = fs::File::open(path)?.take(LIMIT + 1);
+    serde_json::from_reader::<_, Named<PriorExport>>(BufReader::new(&mut file))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if file.limit() == 0 {
+        return Err(too_large());
+    }
     Ok(())
 }
 
