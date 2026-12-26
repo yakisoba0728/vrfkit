@@ -139,6 +139,12 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
+- Protect replay filenames and headers across shared file writers. Keep
+  absent checkpoint paths available for the exporter. Read UTF-8 manifest
+  objects consistently across the main stream and checkpoints.
+- Check that every dense array index and terminator is present, preserving
+  the error labels of each reader. Reject ambiguous Rust table declarations
+  before checking overlay coverage and documentation.
 - Scope spike attempts to the round, component and bomb lifetime. Count
   repeated switch events, respect defuser clears and require a shared
   defuser for checkpoint credit. Clear unreadable defuse snapshots, require

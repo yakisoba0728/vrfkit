@@ -34,8 +34,7 @@ _QUOTE = pa.scalar('"', type=_TEXT)
 _ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 FORMAT = "vrfkit.parquet-jsonl"
 FORMAT_VERSION = 1
-# vrf-container/src/limits.rs: FILE_MAGIC, serialized little-endian.
-REPLAY_MAGIC = bytes.fromhex("dd ef f4 43")
+REPLAY_MAGIC = atomic_io.REPLAY_MAGIC
 
 
 def positive_integer(value: str) -> int:
@@ -93,13 +92,7 @@ def protect_inputs(export: Path, source: Path, output: Path, replays=None) -> No
     except OSError as exc:
         # A denied replay path can include private identifiers from the manifest.
         raise ValueError("cannot check a protected input path") from exc
-    resolved = atomic_io.require_regular_output(output)
-    if resolved.suffix.lower() in (".vrf", ".replay"):
-        raise ValueError("output must not be a replay path")
-    if atomic_io.is_file(resolved):
-        with resolved.open("rb") as existing:
-            if existing.read(4) == REPLAY_MAGIC:
-                raise ValueError("output contains a replay header")
+    atomic_io.require_regular_output(output)
 
 
 def encoding_for(data_type: pa.DataType) -> str:

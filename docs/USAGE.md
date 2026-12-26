@@ -1403,8 +1403,14 @@ slower number is a regression.
 
 ### Analysis helpers
 
-Every helper reads an export directory, keeps unresolved evidence visible and
-prints each counter with its zero. Run them from a source checkout:
+Run the helpers from a source checkout. Each reads an export directory
+and keeps unresolved evidence visible, including counters that are zero.
+
+Choose a separate file for each analysis. The shared file writer refuses
+`.vrf` and `.replay` names and checks existing destinations for a replay
+header before publication. It must be able to read that header when
+replacing a file. Keep the export's table names free even when a checkpoint
+table is absent. Use UTF-8 without a byte order mark for `manifest.json`.
 
 ```bash
 python tools/extract_match_observations.py --export <export-directory> --out observations.json

@@ -158,9 +158,10 @@ fails. There is no stdout streaming mode because stdout cannot provide this
 publication guarantee. A successful return means the whole selected table
 was published.
 
-The writer refuses a destination that resolves to the source table, any
-existing Parquet table in the export, the export's `manifest.json` or an
-existing case variant, or any existing `.py` file directly in `tools/`.
+The writer reserves the export's table names, including absent checkpoint
+tables, and `manifest.json`. These paths cannot become output files or
+directories. It also protects existing Parquet tables in the export, case
+variants of `manifest.json` and existing `.py` files directly in `tools/`.
 Replay extensions, detected replay file headers and replay paths named in an
 available manifest are also protected. Relative manifest paths are checked
 against the current working directory and the export directory; the original

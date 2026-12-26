@@ -19,6 +19,8 @@ from typing import NamedTuple
 from unicodedata import normalize
 
 
+# vrf-container/src/limits.rs: FILE_MAGIC serialized little-endian.
+REPLAY_MAGIC = bytes.fromhex("dd ef f4 43")
 PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
 CHECKPOINT_PARQUET_FILES = (
     "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
@@ -200,6 +202,8 @@ def _checked_output(path: Path) -> tuple[Path, int | None]:
         raise InvalidOutputError(f"output must be a regular file: {path}")
     _check_parent_creation(path)
     path = output_entry(path)
+    if path.name.lower().endswith((".vrf", ".replay")):
+        raise InvalidOutputError("output must not be a replay path")
     info = _lstat(path)
     if info is None:
         return path, None
@@ -210,6 +214,15 @@ def _checked_output(path: Path) -> tuple[Path, int | None]:
     current = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
         raise InvalidOutputError(f"output changed while checking permissions: {path}")
+    if current.st_size >= len(REPLAY_MAGIC):
+        # A pipe or link swapped in just before open must not block the writer.
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(path, "rb", buffering=0, opener=lambda p, mode: os.open(p, mode | flags)) as existing:
+            opened = os.fstat(existing.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (os.name == "posix" and not os.path.samestat(current, opened)):
+                raise InvalidOutputError("output changed before checking replay header")
+            if existing.read(len(REPLAY_MAGIC)) == REPLAY_MAGIC:
+                raise InvalidOutputError("output contains a replay header")
     return path, current.st_mode & 0o777
 
 
@@ -794,7 +807,7 @@ def atomic_write_file(path: Path, write) -> None:
     handle -- `atomic_write_text` for writers such as pq.write_table.
 
     An existing file keeps its permission bits; a new one gets the umask's.
-    Refuse links and special files, including device nodes and pipes."""
+    Refuse replay names and headers, links, device nodes and pipes."""
     target, mode = _checked_output(path)
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)

@@ -59,6 +59,65 @@ class AtomicOutputTests(TempDirTestCase):
                     self.assertTrue(stderr)
             path.write_text(text, encoding="utf-8")
 
+    def test_analysis_files_never_replace_replay_names_or_headers(self):
+        root = self.tmp()
+        for name, data in (("input.VRF", b"original"), (".vrf", b""), ("archive.replay", b"unreadable"),
+                           ("renamed.bin", bytes.fromhex("dd ef f4 43") + b"example")):
+            with self.subTest(name=name):
+                path = root / name
+                path.write_bytes(data)
+                writer = mock.Mock()
+                with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay"):
+                    atomic_io.atomic_write_file(path, writer)
+                writer.assert_not_called()
+                self.assertEqual(path.read_bytes(), data)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file descriptor identity")
+    def test_replacement_between_the_mode_and_header_checks_is_refused(self):
+        root = self.tmp()
+        target, replacement = root / "out", root / "incoming"
+        target.write_bytes(b"original")
+        replacement.write_bytes(b"incoming")
+        real_same = os.path.samestat
+
+        def replace(first, second):
+            same = real_same(first, second)
+            if replacement.exists():
+                replacement.replace(target)
+            return same
+
+        writer = mock.Mock()
+        with mock.patch.object(os.path, "samestat", replace), self.assertRaises(atomic_io.InvalidOutputError):
+            atomic_io.atomic_write_file(target, writer)
+        writer.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"incoming")
+
+    def test_a_replay_arriving_during_publication_is_preserved(self):
+        root = self.tmp()
+        target = root / "analysis"
+        data = bytes.fromhex("dd ef f4 43") + b"example"
+
+        def write(stream):
+            stream.write(b"analysis")
+            target.write_bytes(data)
+
+        with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay header"):
+            atomic_io.atomic_write_file(target, write)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_a_late_replay_header_preserves_both_members_of_a_pair(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"prior")
+        data = bytes.fromhex("dd ef f4 43")
+        with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay header"):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"analysis")
+                right.write_bytes(b"other")
+                second.write_bytes(data)
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"prior", data))
+
     def test_interrupting_one_file_removes_the_partial_copy(self):
         root = self.tmp()
         target = root / "result"
