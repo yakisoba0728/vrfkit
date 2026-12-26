@@ -175,6 +175,7 @@ counters! {
     exports,
     class_objects,
     duplicate_class_keys,
+    conflicting_class_keys,
     script_objects,
     script_paths_resolved,
     script_hash_matches,
@@ -367,26 +368,37 @@ fn open_containers(
 /// component whose class is a Blueprint in another package can be followed there.
 fn tally_scans(scans: &Scanned, containers: &[Container], counts: &mut Counts) -> ClassTable {
     let mut classes = ClassTable::new();
+    let mut conflicts = BTreeSet::new();
     for (job, scan) in scans {
         counts.packages_read += 1;
         counts.exports += scan.exports;
-        if scan.package_id_matches {
-            counts.package_id_matches += 1;
-        } else {
-            counts.package_id_mismatches += 1;
-        }
+        counts.class_objects += scan.classes.len();
         match scan.file_stem_matches {
             Some(true) => counts.file_stem_matches += 1,
             Some(false) => counts.file_stem_mismatches += 1,
             None => {}
         }
+        if !scan.package_id_matches {
+            counts.package_id_mismatches += 1;
+            continue;
+        }
+        counts.package_id_matches += 1;
         let id = containers[job.container].toc.chunk_ids[job.entry].id;
         for (hash, class) in &scan.classes {
-            counts.class_objects += 1;
-            if classes.insert((id, *hash), class.clone()).is_some() {
+            let key = (id, *hash);
+            if let Some(prior) = classes.insert(key, class.clone()) {
                 counts.duplicate_class_keys += 1;
+                if prior != *class {
+                    conflicts.insert(key);
+                }
             }
         }
+    }
+    // Keep counting duplicates through the last package. A third occurrence
+    // cannot restore a definition once the path or parent disagreed.
+    counts.conflicting_class_keys = conflicts.len();
+    for key in conflicts {
+        classes.remove(&key);
     }
     classes
 }
@@ -402,6 +414,7 @@ fn build_rows(
     counts: &mut Counts,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
+    let no_classes = ClassTable::new();
     for (job, scan) in scans {
         for cand in &scan.candidates {
             match cand.kind {
@@ -411,12 +424,20 @@ fn build_rows(
             if cand.numbered {
                 counts.gen_variable_numbered += 1;
             }
+            // A misidentified package can still import a checked class.
+            // Its local references must not borrow the real package's id.
+            let available =
+                if !scan.package_id_matches && matches!(cand.class, scan::ClassRef::Local(..)) {
+                    &no_classes
+                } else {
+                    classes
+                };
             let Resolved {
                 class,
                 class_kind,
                 native_class,
                 class_ref,
-            } = resolve(&cand.class, script, classes);
+            } = resolve(&cand.class, script, available);
             *counts.class_kinds.entry(class_kind).or_insert(0) += 1;
             if args.kind.as_deref().is_some_and(|k| k != cand.kind) {
                 continue;
@@ -463,6 +484,7 @@ fn run_failed(counts: &Counts) -> bool {
         || counts.indexed_files_dropped > 0
         || counts.package_files_not_package_chunks > 0
         || counts.package_id_mismatches > 0
+        || counts.conflicting_class_keys > 0
         || counts.file_stem_mismatches > 0
         || counts.script_hash_mismatches > 0
         || counts.script_paths_resolved != counts.script_objects
@@ -1094,6 +1116,93 @@ mod tests {
         let missing = "\"package_files_not_package_chunks\": 1,";
         assert!(json.contains(missing), "{json}");
         assert_eq!(code, Ok(1));
+    }
+
+    #[test]
+    fn a_class_key_requires_an_uncontested_definition_from_a_checked_package() {
+        use scan::{ClassExport, ClassRef};
+        let container = Container {
+            name: "test".into(),
+            ucas_path: PathBuf::new(),
+            toc: toc::parse_toc(&stored_toc(1, CHUNK_EXPORT_BUNDLE_DATA, Vec::new())).unwrap(),
+        };
+        let job = Job {
+            container: 0,
+            entry: 0,
+            file: None,
+        };
+        let make = |name: &str, parent: u64, valid: bool| {
+            let class = ClassExport {
+                path: name.into(),
+                super_ref: ClassRef::Script(parent),
+            };
+            (
+                job.clone(),
+                PackageScan {
+                    name: "/Game/P".into(),
+                    package_id_matches: valid,
+                    file_stem_matches: None,
+                    exports: 1,
+                    candidates: vec![],
+                    classes: vec![(7, class)],
+                },
+            )
+        };
+        let tally = |scans| {
+            let mut counts = Counts {
+                script_objects: 1,
+                script_paths_resolved: 1,
+                ..Counts::default()
+            };
+            let table = tally_scans(&scans, std::slice::from_ref(&container), &mut counts);
+            (table, counts)
+        };
+        let valid = make("/Game/P.A", 4, true);
+        let (table, counts) = tally(vec![valid.clone(), valid.clone()]);
+        assert_eq!(counts.duplicate_class_keys, 1);
+        assert!(!run_failed(&counts));
+        assert!(table.contains_key(&(1, 7)));
+        for different in [make("/Game/P.B", 4, true), make("/Game/P.A", 5, true)] {
+            // A later matching definition cannot undo a conflict.
+            for scans in [
+                vec![valid.clone(), different.clone(), valid.clone()],
+                vec![different, valid.clone(), valid.clone()],
+            ] {
+                let (table, counts) = tally(scans);
+                assert_eq!(counts.duplicate_class_keys, 2);
+                assert_eq!(counts.conflicting_class_keys, 1);
+                assert!(table.is_empty(), "{table:?}");
+                assert!(run_failed(&counts));
+            }
+        }
+        let mut wrong = make("/Game/Wrong.A", 4, false);
+        wrong.1.candidates.push(scan::Candidate {
+            kind: "gen_variable",
+            instance: "X".into(),
+            export: "X_GEN_VARIABLE".into(),
+            outer: String::new(),
+            class: ClassRef::Local(1, 7, "A".into()),
+            numbered: false,
+        });
+        let (table, counts) = tally(vec![wrong.clone()]);
+        assert_eq!(counts.package_id_mismatches, 1);
+        assert!(table.is_empty(), "{table:?}");
+        let mut counts = Counts::default();
+        let args = Args {
+            paks: PathBuf::new(),
+            format: Format::Json,
+            kind: None,
+            names: BTreeSet::new(),
+            jobs: 1,
+            out: None,
+        };
+        let scans = vec![valid, wrong];
+        let containers = [container];
+        let table = tally_scans(&scans, &containers, &mut counts);
+        let script = parse_script_objects(&script_a()).unwrap();
+        let rows = build_rows(&scans, &containers, &script, &table, &args, &mut counts);
+        assert_eq!(rows[0].class, "?");
+        assert_eq!(rows[0].class_kind, "export_unresolved");
     }
 
     #[test]

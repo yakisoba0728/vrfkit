@@ -63,7 +63,7 @@ pub struct Candidate {
 }
 
 /// A class defined by some package (see [`ClassTable`] for its key).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassExport {
     pub path: String,
     pub super_ref: ClassRef,
