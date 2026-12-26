@@ -51,7 +51,7 @@ def positive_integer(value: str) -> int:
 
 def table_path(export: Path, table: str) -> Path:
     """Select one direct child Parquet file, without accepting path traversal."""
-    if not table or any(char in table for char in ("/", "\\", "\x00")):
+    if not table or any(char in table for char in ("/", "\\", ":", "\x00")):
         raise ValueError("table must be a name within the export directory")
     name = table if table.endswith(".parquet") else table + ".parquet"
     if name in (".parquet", "..parquet") or Path(name).name != name:
@@ -62,29 +62,40 @@ def table_path(export: Path, table: str) -> Path:
     return source
 
 
-def protect_inputs(export: Path, source: Path, output: Path) -> None:
+def _generation(source: Path):
+    manifest = source.with_name("manifest.json")
+    return (atomic_io.file_stamp(source),
+            atomic_io.file_stamp(manifest) if atomic_io.path_exists(manifest) else None)
+
+
+def _replay_paths(export: Path):
+    replay = atomic_io.load_manifest(export).get("source_file")
+    if replay is not None:
+        if not isinstance(replay, str) or not replay:
+            raise ValueError("manifest source_file must be a nonempty string")
+        path = Path(replay)
+        yield path
+        if not path.is_absolute():
+            # The CLI retained the input spelling without its working directory.
+            yield export / path
+
+
+def protect_inputs(export: Path, source: Path, output: Path, replays=None) -> None:
     """Protect export tables, the manifest, known replay paths and this tool."""
-    resolved = output.resolve()
-    if output.suffix.lower() in (".vrf", ".replay") or resolved.suffix.lower() in (".vrf", ".replay"):
-        raise ValueError("output must not be a replay path")
-    manifest = export / "manifest.json"
+    if replays is None:
+        replays = _replay_paths(export) if atomic_io.path_exists(export / "manifest.json") else ()
     protected = [source, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
-                 *atomic_io.protected_tables(export)]
-    if atomic_io.path_exists(manifest):
-        replay = atomic_io.load_manifest(export).get("source_file")
-        if replay is not None:
-            if not isinstance(replay, str) or not replay:
-                raise ValueError("manifest source_file must be a nonempty string")
-            replay_path = Path(replay)
-            protected.append(replay_path)
-            if not replay_path.is_absolute():
-                # Existing manifests retain the CLI's source spelling. Guard
-                # both the current working directory and export-relative use.
-                protected.append(export / replay_path)
+                 *replays, *atomic_io.protected_tables(export)]
     try:
         atomic_io.refuse_input_path(output, protected)
     except ValueError as exc:
         raise ValueError("output aliases a protected input or implementation file") from exc
+    except OSError as exc:
+        # A denied replay path can include private identifiers from the manifest.
+        raise ValueError("cannot check a protected input path") from exc
+    resolved = atomic_io.require_regular_output(output)
+    if resolved.suffix.lower() in (".vrf", ".replay"):
+        raise ValueError("output must not be a replay path")
     if atomic_io.is_file(resolved):
         with resolved.open("rb") as existing:
             if existing.read(4) == REPLAY_MAGIC:
@@ -250,10 +261,13 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         raise ValueError("batch_size must be a positive integer no larger than sys.maxsize")
     export, output = Path(export), Path(output)
     source = table_path(export, table)
-    protect_inputs(export, source, output)
+    before = _generation(source)
+    replays = tuple(_replay_paths(export)) if before[1] else ()
+    protect_inputs(export, source, output, replays)
     with pq.ParquetFile(source, pre_buffer=False) as parquet:
         fields = selected_fields(parquet.schema_arrow, columns)
-        names = [field.name for field in fields]
+        schema = pa.schema(fields)
+        names = schema.names
         encodings = [encoding_for(field.type) for field in fields]
         # Leave a singleton on the ordinary per-column path.
         floats = [i for i, field in enumerate(fields) if field.type == pa.float32()]
@@ -284,7 +298,7 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                                               use_threads=False):
                 # Arrow column projection can include a name prefix. Verify
                 # the exact selected flat schema rather than exporting extras.
-                if batch.schema.names != names:
+                if not batch.schema.equals(schema):
                     raise ValueError("Parquet batch columns differ from the selected schema")
                 check_finite(batch, names, encodings, rows)
                 for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
@@ -294,6 +308,10 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                 del batch
             if rows != expected_rows:
                 raise ValueError("decoded row count differs from Parquet metadata")
+
+            if _generation(source) != before:
+                raise ValueError("source table or manifest changed during JSONL export")
+            protect_inputs(export, source, output, replays)
 
         atomic_io.atomic_write_file(output, write)
     return {"rows": rows, "columns": len(names), "table": source.name}

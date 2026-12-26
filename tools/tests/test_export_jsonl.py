@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+from pathlib import Path
 import sys
 from unittest import mock
 
@@ -219,7 +220,10 @@ class ExportJsonlTests(TempDirTestCase):
         # Every row of the table, so only the column check stands in the way.
         ordinal = pa.array(range(5), type=pa.uint64())
         for batch in (pa.record_batch([ordinal], names=["renamed"]),
-                      pa.record_batch([ordinal, ordinal], names=["ordinal", "extra"])):
+                      pa.record_batch([ordinal, ordinal], names=["ordinal", "extra"]),
+                      pa.record_batch([pa.array(["raw"] * 5)], names=["ordinal"]),
+                      pa.record_batch([ordinal], schema=pa.schema([
+                          pa.field("ordinal", pa.uint64(), nullable=False)]))):
             with self.subTest(names=batch.schema.names):
                 def other_batches(reader, batch=batch, **kwargs):
                     yield batch
@@ -228,6 +232,64 @@ class ExportJsonlTests(TempDirTestCase):
                     with self.assertRaisesRegex(ValueError, "differ from the selected schema"):
                         export_jsonl.export_jsonl(export, output, batch_size=1)
                 self.assertEqual(output.read_bytes(), b"old")
+
+    def test_changed_inputs_or_new_replay_destination_do_not_publish(self):
+        real_batches = pq.ParquetFile.iter_batches
+        stamp = atomic_io.file_stamp
+        for change in ("source", "manifest", "header"):
+            with self.subTest(change=change):
+                _, export, output = self.fixture()
+                original = b"previous"
+                output.write_bytes(original)
+                changed = False
+
+                def batches(reader, **kwargs):
+                    nonlocal changed
+                    yield from real_batches(reader, **kwargs)
+                    changed = True
+                    if change == "manifest":
+                        (export / "manifest.json").write_text(
+                            json.dumps({"source_file": str(output)}), encoding="utf-8")
+                    elif change == "header":
+                        output.write_bytes(export_jsonl.REPLAY_MAGIC)
+
+                def file_stamp(path):
+                    info = stamp(path)
+                    if changed and change == "source" and path.name == "fields.parquet":
+                        return (*info[:-1], info[-1] + 1)
+                    return info
+
+                with mock.patch.object(pq.ParquetFile, "iter_batches", batches), mock.patch.object(
+                        atomic_io, "file_stamp", file_stamp):
+                    code, out, err = run_cli(export_jsonl.main, "--export", export, "--out", output)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED:", err)
+                self.assertEqual(output.read_bytes(), export_jsonl.REPLAY_MAGIC if change == "header" else original)
+
+    def test_denied_replay_path_is_not_disclosed_on_stderr(self):
+        root, export, output = self.fixture()
+        replay = root / "private-original.data"
+        (export / "manifest.json").write_text(
+            json.dumps({"source_file": str(replay)}), encoding="utf-8")
+        resolve = Path.resolve
+
+        def denied(path, *args, **kwargs):
+            if path == replay:
+                raise PermissionError(str(path))
+            return resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", denied):
+            code, out, err = run_cli(export_jsonl.main, "--export", export, "--out", output)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn(replay.name, err)
+        self.assertFalse(output.exists())
+
+    def test_table_name_cannot_select_an_alternate_data_stream(self):
+        _, export, _ = self.fixture()
+        for table in ("F:fields", "innocent:fields", "fields.parquet:alt"):
+            with self.subTest(table=table), mock.patch.object(Path, "is_file", return_value=True):
+                with self.assertRaisesRegex(ValueError, "within the export"):
+                    export_jsonl.table_path(export, table)
 
     def test_replace_failure_keeps_old_output_and_cleans_temporary_file(self):
         _, export, output = self.fixture()

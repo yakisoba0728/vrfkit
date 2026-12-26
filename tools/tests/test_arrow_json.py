@@ -6,7 +6,6 @@ import io
 import json
 import math
 import unittest
-from unittest import mock
 
 import numpy as np
 import pyarrow as pa
@@ -32,13 +31,26 @@ class LineTemplateTests(unittest.TestCase):
         for kind in (pa.string(), pa.large_string()):
             for n in (2, 512):
                 prefix = '{"' + "\u20ac" * n + '":'
-                with mock.patch.object(pa, "repeat", wraps=pa.repeat) as repeat:
-                    template = arrow_json.LineTemplate([prefix, "}\n"], 2048, kind)
-                self.assertEqual(repeat.called, n == 2)
-                out = io.BytesIO()
-                template.write(out, [pa.array(["1", None, "-0.0"], type=kind)])
-                expected = "".join(prefix + v + "}\n" for v in ("1", "null", "-0.0"))
-                self.assertEqual(out.getvalue(), expected.encode("utf-8"))
+                template = arrow_json.LineTemplate([prefix, "}\\n"], 2048, kind)
+                self.assertEqual(template._order is None, n == 512)
+                for count in (3, 2048):
+                    values = (["1", None, "-0.0"] * 683)[:count]
+                    out = io.BytesIO()
+                    template.write(out, [pa.array(values, type=kind)])
+                    expected = "".join(prefix + (v or "null") + "}\\n" for v in values)
+                    self.assertEqual(out.getvalue(), expected.encode("utf-8"))
+
+    def test_interleaving_does_not_mix_slices_or_accept_shifted_columns(self):
+        for kind in (pa.string(), pa.large_string()):
+            template = arrow_json.LineTemplate(["[", ",", "]\\n"], 3, kind)
+            a = pa.array(["x", None, '""', "1", "y"], type=kind).slice(1, 3)
+            b = pa.array(["8", None, None, "9"], type=kind).slice(0, 3)
+            out = io.BytesIO()
+            template.write(out, [a, b])
+            self.assertEqual(out.getvalue(), b'[null,8]\\n["",null]\\n[1,null]\\n')
+            for columns in ([a], [a, b.slice(1)], [a, b, b]):
+                with self.assertRaises(ValueError):
+                    template.write(out, columns)
 
 
 class Float64TokenTests(unittest.TestCase):

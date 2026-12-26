@@ -26,8 +26,9 @@ python tools/export_jsonl.py --export match-export --table movement.parquet \
 ```
 
 `--table` defaults to `fields`. It accepts a direct child table name with or
-without `.parquet`; it must already exist. It does not accept a path or search
-subdirectories. Checkpoint tables can be selected after a CLI export with
+without `.parquet`. The table must already exist. Names with path separators or
+colons (Windows drive or stream selectors) are rejected. Checkpoint tables
+can be selected after a CLI export with
 `--checkpoints`. Column names are exact and must be unique. Their output order
 matches `--columns`; when omitted, all columns retain the table's order.
 
@@ -130,7 +131,8 @@ and threaded column reads disabled. It holds one Arrow batch and assembles
 blocks of up to 2,048 rows in Arrow. Each block quotes only the dictionary
 entries it uses. For plain text such as checkpoint IDs, it builds a local
 dictionary so repeated values are quoted once. It hex-encodes contiguous
-binary data and writes the joined UTF-8 bytes directly.
+binary data. For full blocks it gathers tokens and literal fragments into
+row order with a bounded index array, then writes the UTF-8 buffer directly.
 Up to eight float32 columns share one dictionary of bit
 patterns per block, including the eight movement coordinates, velocities and
 angles. These tokens retain Python's spelling, including the sign of zero.
@@ -147,7 +149,8 @@ peak-memory improvement over Parquet is claimed.
 
 Output is written to a temporary sibling, flushed and atomically replaced only
 after every row succeeds. A non-finite value, unsupported type, read failure,
-row-count mismatch or write failure preserves an existing complete destination.
+batch schema or row-count mismatch, detected source or manifest change, or
+write failure preserves an existing complete destination.
 The writer tries to remove the temporary file and warns on stderr if cleanup
 fails. There is no stdout streaming mode because stdout cannot provide this
 publication guarantee. A successful return means the whole selected table
