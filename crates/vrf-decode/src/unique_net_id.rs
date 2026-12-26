@@ -51,12 +51,19 @@ pub(crate) fn subject_bytes(raw: &[u8], bit_count: u32) -> Result<&[u8; 36], Err
         || raw[0] != 0xf8
         || raw[1..5] != 5_i32.to_le_bytes()
         || &raw[5..10] != b"Riot\0"
-        || raw[10..14] != 37_i32.to_le_bytes()
-        || raw[50] != 0
     {
         return Err(Error::Framing);
     }
-    let identifier: &[u8; 36] = raw[14..50].try_into().map_err(|_| Error::Framing)?;
+    subject_string(&raw[10..], 328)
+}
+
+/// Both a PlayerState Subject and the second string in UniqueId use this
+/// exact ASCII FString with the trailing NUL included in its length.
+pub(crate) fn subject_string(raw: &[u8], bit_count: u32) -> Result<&[u8; 36], Error> {
+    if bit_count != 328 || raw.len() != 41 || raw[..4] != 37_i32.to_le_bytes() || raw[40] != 0 {
+        return Err(Error::Framing);
+    }
+    let identifier: &[u8; 36] = raw[4..40].try_into().map_err(|_| Error::Framing)?;
     for (index, byte) in identifier.iter().copied().enumerate() {
         let valid = match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -92,6 +99,25 @@ mod tests {
         assert_eq!(id.subject().as_bytes(), expected);
         assert_eq!(id.subject().as_ptr(), expected.as_ptr());
         assert_eq!(format!("{id:?}"), "RiotUniqueNetId(<redacted>)");
+    }
+
+    #[test]
+    fn standalone_subject_requires_the_exact_fstring_and_redacts_debug() {
+        use crate::connection_status::Subject;
+
+        let bytes = fixture();
+        let raw = &bytes[10..];
+        let subject = Subject::from_fstring(raw, 328).unwrap();
+        assert_eq!(subject.as_str(), decode(&bytes, 408).unwrap().subject());
+        assert_eq!(format!("{subject:?}"), "Subject(<redacted>)");
+        for bits in 0_u32..328 {
+            assert_eq!(
+                Subject::from_fstring(&raw[..bits.div_ceil(8) as usize], bits),
+                Err(Error::Framing)
+            );
+        }
+        assert_eq!(Subject::from_fstring(&bytes, 328), Err(Error::Framing));
+        assert_eq!(Subject::from_fstring(raw, 329), Err(Error::Framing));
     }
 
     #[test]

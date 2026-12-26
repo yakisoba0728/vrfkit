@@ -28,6 +28,15 @@ pub struct Subject {
 }
 
 impl Subject {
+    /// Decode the measured standalone PlayerState `Subject` field. The caller
+    /// checks the declaring group, handle and checksum. Only a complete narrow
+    /// 328-bit FString with the observed identifier shape is accepted.
+    pub fn from_fstring(raw: &[u8], bit_count: u32) -> Result<Self, unique_net_id::Error> {
+        Ok(Self {
+            value: *unique_net_id::subject_string(raw, bit_count)?,
+        })
+    }
+
     /// The account identifier, for comparison with a separately decoded one.
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.value).expect("Subject is validated ASCII")
