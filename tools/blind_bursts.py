@@ -44,6 +44,7 @@ def compare(tracks, cues, entries, *, valid=True):
         confirmed = cue and cue["event"]["hit_confirm"]
         recipients = dict(enemy=0, ally=0, self=0, other=0)
         targets, rejected = [], []
+        uncertain = False
         for entry in by_actor[actor]:
             source = entry["source"]
             if (not complete or entry["invalidated_at"] is not None or entry["config_path"] != rule.config[0]
@@ -53,8 +54,13 @@ def compare(tracks, cues, entries, *, valid=True):
             target = _target(entry, cue, rule)
             recipients[target["relation"] or "other"] += 1
             targets.append(target)
+            # A control pawn is known to be outside the direct-body count.
+            # An unidentified target could still have been a direct enemy.
+            person = entry["participants"].get("target")
+            if not target["relation"] and not (person and person.get("controlled_pawn")):
+                uncertain = True
         agrees = None
-        if confirmed is not None and not rejected:
+        if confirmed is not None and not rejected and (recipients["enemy"] or not uncertain):
             agrees = confirmed == bool(recipients["enemy"])
         delta = None
         if cue and rule == GUIDE:

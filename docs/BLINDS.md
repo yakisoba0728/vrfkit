@@ -103,8 +103,9 @@ the intermediate evidence. All 29,686 sources resolved in this sample.
 | Nox | 428 |
 
 Of these entries, 19,612 had a direct enemy recipient, 4,473 an ally and
-4,043 the caster. The other 1,558 stay separate. A controlled pawn can
-receive a blind without establishing one on its controller's body.
+4,043 the caster. The remaining 1,558 include 532 controlled pawns and
+1,026 entries without a resolved target. A controlled pawn can receive a
+blind without establishing one on its controller's body.
 
 `statistics.ndjson` checks the replicated number of distinct targets.
 `amounts.ndjson` gives the change to each target's value. Compare positive
@@ -123,10 +124,13 @@ target counter as a duration.
 
 ### What a hit cue can establish
 
-For Guide, 8,479 cue calls could be compared with the presence of a
-direct enemy entry. 8,459 agreed. Nine `NonHit` cues had a direct enemy
-entry and 11 `HitConfirm` cues had none. Six other source actors had no
-cue. Do not turn a missing cue into a negative observation. Across 10,423
+For Guide, 8,393 cue calls could be compared with the presence of a
+direct enemy entry. Of these, 8,378 agreed. Nine `NonHit` cues had a direct
+enemy entry and six `HitConfirm` cues had none. In 86 further cases, a
+recipient of unknown relation could have been an enemy and none was
+confirmed. Their `enemy_agrees` is null. A known controlled pawn alone
+does not make a direct body hit uncertain. Six other source actors had
+no cue. A missing cue provides no negative evidence. Across 10,423
 Guide entries, the location on the play and that on the cue differed by
 less than 0.09 cm. Only 462 pairs were exactly equal.
 

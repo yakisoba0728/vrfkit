@@ -50,7 +50,10 @@ class Bursts(unittest.TestCase):
 
     def test_nonhit_is_not_inferred_from_an_empty_population(self):
         for call, entries, agrees in ((command(), [], False), (command(305), [], True),
-                                      (command(), [entry(relation=None)], False),
+                                      (command(), [entry(relation=None)], None),
+                                      (command(305), [entry(relation=None)], None),
+                                      (command(305), [entry(), entry(1, relation=None)], False),
+                                      (command(), [entry(), entry(1, relation=None)], True),
                                       (command(), [entry(relation="self")], False),
                                       (command(305), [entry()], False)):
             item = records([call], entries)[0]
@@ -62,6 +65,12 @@ class Bursts(unittest.TestCase):
             self.assertIsNone(item["cue_row"])
             self.assertIsNone(item["entries"][0]["delay_ms"])
             self.assertEqual(item["recipients"]["enemy"], 1)
+
+    def test_a_confirmed_controlled_pawn_is_separate_from_a_missing_target(self):
+        controlled = entry(participants={"relation": None, "target": {"controlled_pawn": True}})
+        unobserved = entry(1, participants={"relation": None, "target": None})
+        self.assertTrue(records([command(305)], [controlled])[0]["enemy_agrees"])
+        self.assertIsNone(records([command(305)], [controlled, unobserved])[0]["enemy_agrees"])
 
     def test_identity_and_quality_requirements(self):
         other = [entry(checkpoint_index=0), entry(invalidated_at=123), entry(source=None),
