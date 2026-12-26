@@ -1418,16 +1418,22 @@ fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
     let (game, file) = vrfkit::gameplay::read_path(&path).unwrap();
     assert_eq!(file.skipped_checkpoint_chunks, 1);
     assert_eq!(game.unknown_events, 1);
+    assert_eq!(game.rewards, Some(Default::default()));
     let mut builder = MatchBuilder::default();
     let replay = ReplayReader
         .read_with_options(
             &bytes,
-            vrfkit::ReadOptions::default().with_checkpoints(true),
+            vrfkit::ReadOptions::default()
+                .with_checkpoints(true)
+                .with_wire_values(true),
             |event| builder.observe(&event),
         )
         .unwrap();
     assert_eq!(replay.checkpoints.chunks, 1);
     assert_eq!(builder.finish(&replay).unwrap(), game);
+    let mut minimal = MatchBuilder::default();
+    let replay = ReplayReader.read(&bytes, |e| minimal.observe(&e)).unwrap();
+    assert!(minimal.finish(&replay).unwrap().rewards.is_none());
     assert_eq!(game.rounds.played.len(), 1);
     let round = game.rounds.at(1250).unwrap();
     assert_eq!(round.round_number(), Some(17));
@@ -1481,6 +1487,16 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     for key in ["played", "deaths", "unknown_events", "skipped_checkpoints"] {
         assert_eq!(json_u64(header, key), 1);
     }
+    for key in [
+        "reward_windows",
+        "reward_lives",
+        "reward_actors",
+        "linked_reward_actors",
+        "unobserved_reward_slots_truncated",
+    ] {
+        assert_eq!(json_u64(header, key), 0);
+    }
+    assert!(run.stdout.contains("\"rewards\": []"));
     assert!(run.stdout.contains("\"round_number\": 17"));
     assert!(run.stdout.contains("\"kill_data_supported\": false"));
     assert!(

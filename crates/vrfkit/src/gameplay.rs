@@ -6,7 +6,7 @@
 //! and Event chunks stay untouched and available even when projection fails.
 //!
 //! Use [`read_path`] or [`MatchBuilder`] to collect a main-stream roster,
-//! round table, spike observations and a corroborated death ledger. For
+//! round table, spike observations, reward lives and a corroborated death ledger. For
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
 //! lifecycle evidence. All observations remain provisional until the read
 //! ends successfully. File order need not be timestamp order.
@@ -19,7 +19,8 @@ mod summary;
 pub use summary::{
     AresRoundOutcome, AresTeamRole, Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus,
     KillMatch, KillObservation, MatchBuilder, MatchError, MatchSummary, PlantSite, PlayedRound,
-    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, Team, read_path,
+    RewardEnd, RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable,
+    RoundWin, SiteSource, Spike, Team, read_path,
 };
 
 pub use roster::{BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject};

@@ -29,7 +29,7 @@ SUBCOMMANDS:
               block. Exits 0 on a pass, 1 on any counted failure, and 2
               when the file carried no content blocks to check.
               --diagnostics  Print full context for every malformed/skipped event
-    gameplay  Summarize the roster, rounds, spike and death evidence
+    gameplay  Summarize the roster, rounds, spike, deaths and reward updates
               --json  Print a main-stream report with replay-local references.
                       Account identifiers and player names are omitted.
     diag      Walk ReplayData and every Checkpoint chunk and aggregate every

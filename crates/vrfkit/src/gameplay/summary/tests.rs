@@ -725,3 +725,181 @@ fn different_killers_are_context_only_and_require_the_same_victim_round_and_dela
         Some(CHARACTER)
     );
 }
+
+mod reward_ledger {
+    use super::*;
+    use crate::groups::{BOMB_PLAYER_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
+    use crate::wire::{Observation, RewardWrite, Route, RouteCounts, TrackedRewards, Value};
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    fn owner(group: &str, actor: u32, reference: u32) -> FieldRecord {
+        let (raw, bits) = BitWriter::new().int_packed(reference).finish();
+        let mut row = field("Owner", 42, FieldValue::I64(reference.into()));
+        row.handle = 11;
+        row.compatible_checksum = Some(1_022_089_157);
+        row.actor_net_guid = actor;
+        row.group_path = group.into();
+        row.bit_count = bits;
+        row.raw_bits = Some(raw.into());
+        row
+    }
+
+    fn observed(count: u64) -> RouteCounts {
+        RouteCounts {
+            observed: count,
+            decoded: count,
+            ..RouteCounts::default()
+        }
+    }
+
+    fn delta(capacity: u8, writes: Vec<RewardWrite>) -> Observation {
+        Observation {
+            fields: 0..1,
+            route: Route::TrackedRewards,
+            value: Ok(Value::TrackedRewards(TrackedRewards {
+                capacity,
+                trailing_zero: capacity == 1 && writes.is_empty(),
+                writes,
+            })),
+        }
+    }
+
+    fn info(actor: u32) -> FieldRecord {
+        let mut row = field("TrackedRewards", 24, FieldValue::None);
+        row.actor_net_guid = actor;
+        row.group_path = OWNER_EXCLUSIVE_PLAYER_INFO.into();
+        row
+    }
+
+    fn named(index: u8, name: &str) -> RewardWrite {
+        RewardWrite {
+            index,
+            name: Some(name.into()),
+            ..RewardWrite::default()
+        }
+    }
+
+    #[test]
+    fn rename_inherits_unwritten_values_and_truncation_clears_them() {
+        let mut b = rewards::Builder::default();
+        let mut a = named(1, "A");
+        a.words[1] = Some([7; 4]);
+        a.instances = Some(3);
+        a.source = Some(1);
+        a.grant_strategy = Some(1);
+        let mut change = RewardWrite {
+            index: 1,
+            instances: Some(4),
+            ..RewardWrite::default()
+        };
+        change.words[4] = Some([0; 4]);
+        let mut rename = named(1, "B");
+        rename.source = Some(0);
+        let mut later_packet = info(2);
+        later_packet.packet_id += 1;
+        let mut earlier = info(2);
+        earlier.time_ms -= 1;
+        // First input actor determines group order. Time, packet and row
+        // order then determine each actor's independent sequence.
+        for (ordinal, actor, update) in [
+            (2, info(2), delta(3, vec![change])),
+            (3, info(1), delta(1, vec![named(0, "Other")])),
+            (4, later_packet.clone(), delta(0, vec![])),
+            (5, earlier, delta(3, vec![a])),
+            (6, info(2), delta(3, vec![rename])),
+            (7, later_packet, delta(2, vec![named(1, "C")])),
+        ] {
+            b.observe(&[actor], &[update], ordinal).unwrap();
+        }
+        b.owner(&owner(OWNER_EXCLUSIVE_PLAYER_INFO, 2, 80)).unwrap();
+        b.owner(&owner(BOMB_PLAYER_STATE, 10, 80)).unwrap();
+        let ledger = b.finish(&observed(6)).unwrap();
+        assert_eq!((ledger.info_actors, ledger.linked_actors), (2, 1));
+        assert_eq!(ledger.unobserved_slots_truncated, 2);
+        let [a, b, c, other] = &ledger.lives[..] else {
+            panic!()
+        };
+        assert_eq!(a.info_net_guid, 2);
+        assert_eq!(a.player_state_net_guid, Some(10));
+        assert_eq!(a.first.parent_row_ordinal, 5);
+        assert_eq!(a.last.parent_row_ordinal, 2);
+        assert_eq!(a.end, RewardEnd::Renamed(b.first));
+        assert_eq!(a.values.name.as_deref(), Some("A"));
+        assert_eq!(a.values.source, Some(1));
+        assert_eq!(b.first, b.last);
+        assert_eq!(b.first.parent_row_ordinal, 6);
+        assert!(matches!(b.end, RewardEnd::Truncated(p) if p.parent_row_ordinal == 4));
+        assert_eq!(b.values.name.as_deref(), Some("B"));
+        assert_eq!(b.values.words[1], Some([7; 4]));
+        assert_eq!(b.values.words[4], Some([0; 4]));
+        assert_eq!(b.values.instances, Some(4));
+        assert_eq!(b.values.source, Some(0));
+        assert_eq!(b.values.grant_strategy, Some(1));
+        assert_eq!(c.values, named(1, "C"));
+        assert_eq!(c.end, RewardEnd::Open);
+        assert_eq!(other.info_net_guid, 1);
+        assert_eq!(other.player_state_net_guid, None);
+    }
+
+    #[test]
+    fn owner_evidence_requires_exactly_one_distinct_state() {
+        for (pairs, expected) in [
+            (vec![], None),
+            (vec![(10, 0)], None),
+            (vec![(10, 12)], None),
+            (vec![(10, 8), (10, 8), (10, 9)], Some(10)),
+            (vec![(10, 8), (12, 8), (10, 8), (14, 9)], None),
+            (vec![(10, 8), (12, 9)], None),
+        ] {
+            let mut b = rewards::Builder::default();
+            for reference in [0, 8, 9] {
+                b.owner(&owner(OWNER_EXCLUSIVE_PLAYER_INFO, 2, reference))
+                    .unwrap();
+            }
+            for (actor, reference) in pairs {
+                b.owner(&owner(BOMB_PLAYER_STATE, actor, reference))
+                    .unwrap();
+            }
+            b.owner(&owner("/Game/Observer", 90, 8)).unwrap();
+            b.observe(&[info(2)], &[delta(1, vec![named(0, "A")])], 8)
+                .unwrap();
+            let result = b.finish(&observed(1)).unwrap();
+            assert_eq!(result.lives[0].player_state_net_guid, expected);
+        }
+    }
+
+    #[test]
+    fn refused_or_unattributed_updates_cannot_publish_partial_lives() {
+        let mut b = rewards::Builder::default();
+        for i in 0..6 {
+            let mut bad = owner(BOMB_PLAYER_STATE, 4, 128);
+            match i {
+                0 => bad.actor_net_guid = 0,
+                1 => bad.object_net_guid = Some(8),
+                2 => bad.handle += 1,
+                3 => bad.compatible_checksum = None,
+                4 => bad.value = FieldValue::I64(129),
+                _ => bad.bit_count -= 1,
+            }
+            assert_eq!(b.owner(&bad), Err(MatchError::Field("Owner")));
+        }
+        for i in 0..6 {
+            let mut bad = delta(0, vec![]);
+            let mut row = info(2);
+            match i {
+                0 => bad.fields = 1..2,
+                1 => bad.value = Err(crate::wire::Error::Declaration),
+                2 => row.object_net_guid = Some(4),
+                3 => row.actor_net_guid = 0,
+                4 => row.group_path = "Unrelated".into(),
+                _ => row.field_name = None,
+            }
+            assert_eq!(b.observe(&[row], &[bad], 0), Err(MatchError::Rewards));
+        }
+        assert_eq!(b.finish(&observed(1)), Err(MatchError::Incomplete));
+        let mut b = rewards::Builder::default();
+        b.observe(&[info(2)], &[delta(1, vec![named(1, "A")])], 0)
+            .unwrap();
+        assert_eq!(b.finish(&observed(1)), Err(MatchError::Rewards));
+    }
+}

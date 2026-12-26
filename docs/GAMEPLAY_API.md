@@ -32,7 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For an existing Reader pass, make a fresh `MatchBuilder::default()`. Feed
+For an existing Reader pass, make a fresh `MatchBuilder::default()`. Set
+`ReadOptions::with_wire_values(true)` to include the reward history.
+`gameplay::read_path` enables this option automatically. Feed
 every callback to `builder.observe(&event)`, including metadata. After the
 Reader returns `Ok(replay)`, call `builder.finish(&replay)`. It verifies the
 branch and the physical counts of actors, fields and native Events. Use the
@@ -139,6 +141,34 @@ into `deaths`. `DeathLedger::unmatched()` yields complete, unpaired updates.
 resolved killer in the same victim, round and delay window. It supplies
 context only. The ledger never substitutes one killer for another.
 
+### Reward lifetimes
+
+`game.rewards` is `None` when the caller leaves wire capture off. When
+enabled, `RewardLedger` uses the complete
+[`TrackedRewards` windows](RUST_API.md#declaration-checked-wire-values).
+It groups the main stream by info actor in order of first appearance,
+then applies each actor's writes in time, packet and physical row order.
+It checks the number of windows against the Reader summary. A refused
+window stops the projection so later changes cannot fill a gap silently.
+
+Each `RewardLife` keeps the first and last writes and the final observed
+values for one slot. A different name ends the old life and starts a new
+one at the same index. Unwritten members survive a rename. A shorter array
+removes slots in descending order. Reusing a removed slot starts with no
+prior values. `RewardEnd` records the rename or truncation position, or
+`Open` for slots still present at the end of the recording. An unobserved
+slot removed by a resize only increments `unobserved_slots_truncated`.
+
+An info actor links to a PlayerState when exactly one state shares any of
+its nonzero `Owner` references over the whole replay. Both fields must
+have the measured declaration and agree with their packed raw reference.
+Use `game.roster.state(guid)` for the linked player's subject. This relation
+does not establish body ownership at any particular time.
+
+The nine `values.words` remain optional four-byte values. The wire cannot
+settle their signedness. A write alone does not prove that a player's
+balance changed. No credit total or payment time is inferred.
+
 ### CLI output
 
 The default report numbers played intervals from one for display. The
@@ -147,10 +177,11 @@ JSON report uses `schema_version` 1 and the following top-level values.
 | Key | Contents |
 | --- | --- |
 | `replay_build`, `coverage` | Replay branch, block verdict, skipped checkpoints, partial and decode counts, unknown Events, KillData route and parent count |
-| `counts` | Player, played, awarded, death, match and unmatched totals, actor wakes and all round diagnostics, including zeroes |
+| `counts` | Player, played, awarded, death, match and unmatched totals, actor wakes, round diagnostics, reward windows, lives, actor links and unseen truncations, including zeroes |
 | `players`, `conflicting_bodies` | Replay-local PlayerState and body GUIDs, plus contested bodies |
 | `rounds`, `awarded` | Played intervals with both clocks, winner, spike and ceremony evidence, then separate surrender awards |
 | `deaths`, `kill_data` | Physical Event and parent ordinals, identities, status, candidate counts, mutually unique indices, update members and revision links |
+| `rewards` | One row per life with info and player references, slot, first and last times, physical parent rows, end reason, reward name, instances, codes and nine optional `word_bits` rendered as unsigned little-endian bit patterns |
 
 A missing optional value is JSON `null`. References are local to the replay.
 The report is staged until the read and joins finish. A successful command

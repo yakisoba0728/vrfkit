@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use crate::gameplay::{
     self, Death, DeathIdentity, DeathRound, KillMatch, KillObservation, MatchSummary, PlayedRound,
-    SiteSource,
+    RewardEnd, RewardLedger, RewardLife, SiteSource,
 };
 use crate::json::{Object, Optional, ascii};
 use crate::{ReadError, ReplayError, ReplaySummary, ValidationVerdict};
@@ -16,9 +16,13 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         ReadError::Consumer(e) => e.into(),
         ReadError::InputLimit { .. } => io::Error::other(e).into(),
     })?;
+    let rewards = game
+        .rewards
+        .as_ref()
+        .ok_or(gameplay::MatchError::Incomplete)?;
     let mut out = io::stdout().lock();
     if json {
-        writeln!(out, "{}", report(&game, &replay))?;
+        writeln!(out, "{}", report(&game, rewards, &replay))?;
     } else {
         let rounds = &game.rounds;
         let ledger = &game.ledger;
@@ -28,6 +32,7 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         writeln!(out, "Unplayed awards    {}", rounds.awarded.len())?;
         writeln!(out, "Native deaths      {}", ledger.deaths.len())?;
         writeln!(out, "KillData matches   {}", ledger.matched())?;
+        writeln!(out, "Reward lives       {}", rewards.lives.len())?;
         if !ledger.kill_data_supported {
             writeln!(out, "KillData has no measured route on this build.")?;
         } else if ledger.kill_data_parents == 0 {
@@ -54,7 +59,7 @@ fn number(out: &mut String, _: usize, value: u32) {
     let _ = write!(out, "{value}");
 }
 
-fn report(game: &MatchSummary, replay: &ReplaySummary) -> String {
+fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -> String {
     let mut out = String::new();
     let mut root = Object::begin(&mut out, 0);
     let ledger = &game.ledger;
@@ -86,6 +91,14 @@ fn report(game: &MatchSummary, replay: &ReplaySummary) -> String {
                 .add("matched", ledger.matched())
                 .add("unmatched_observations", ledger.unmatched().count())
                 .add("actor_wakes", ledger.actor_wakes)
+                .add("reward_windows", rewards.windows)
+                .add("reward_lives", rewards.lives.len())
+                .add("reward_actors", rewards.info_actors)
+                .add("linked_reward_actors", rewards.linked_actors)
+                .add(
+                    "unobserved_reward_slots_truncated",
+                    rewards.unobserved_slots_truncated,
+                )
                 .add("unknown_phases", counts.unknown_phases)
                 .add("repeated_phases", counts.repeated_phases)
                 .add("repeated_named_rpcs", counts.repeated_named_rpcs)
@@ -121,9 +134,41 @@ fn report(game: &MatchSummary, replay: &ReplaySummary) -> String {
             o.finish();
         })
         .array("deaths", &ledger.deaths, death)
-        .array("kill_data", &ledger.observations, kill);
+        .array("kill_data", &ledger.observations, kill)
+        .array("rewards", &rewards.lives, reward);
     root.finish();
     out
+}
+
+fn reward(out: &mut String, level: usize, row: &RewardLife) {
+    use std::fmt::Write as _;
+    let (reason, end) = match row.end {
+        RewardEnd::Open => ("open", None),
+        RewardEnd::Renamed(at) => ("renamed", Some(at)),
+        RewardEnd::Truncated(at) => ("truncated", Some(at)),
+    };
+    let values = &row.values;
+    let mut o = Object::begin(out, level);
+    o.add("info_net_guid", row.info_net_guid)
+        .add("player_state_net_guid", Optional(row.player_state_net_guid))
+        .add("slot", values.index)
+        .add("first_ms", row.first.time_ms)
+        .add("first_parent_row", row.first.parent_row_ordinal)
+        .add("last_ms", row.last.time_ms)
+        .add("last_parent_row", row.last.parent_row_ordinal)
+        .add("end", ascii(reason))
+        .add(
+            "end_parent_row",
+            Optional(end.map(|p| p.parent_row_ordinal)),
+        )
+        .add("reward_name", Optional(values.name.as_deref().map(ascii)))
+        .add("instances", Optional(values.instances))
+        .add("grant_strategy", Optional(values.grant_strategy))
+        .add("source", Optional(values.source))
+        .array("word_bits", values.words, |out, _, word| {
+            let _ = write!(out, "{}", Optional(word.map(u32::from_le_bytes)));
+        });
+    o.finish();
 }
 
 fn round(out: &mut String, level: usize, row: &PlayedRound) {

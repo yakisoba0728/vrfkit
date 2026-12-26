@@ -2,6 +2,7 @@
 //! rows in the corresponding export table. No export files are needed.
 
 mod ledger;
+mod rewards;
 mod rounds;
 mod spike;
 
@@ -17,6 +18,7 @@ use crate::{EventChunk, FieldRecord, ReplayEvent, ReplaySummary};
 pub use ledger::{
     Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation,
 };
+pub use rewards::{RewardEnd, RewardLedger, RewardLife, RewardPosition};
 pub use rounds::{
     AresRoundOutcome, AresTeamRole, PlayedRound, RoundCounts, RoundStart, RoundTable, RoundWin,
     Team,
@@ -48,6 +50,8 @@ pub enum MatchError {
     Location,
     #[error("KillData has an incomplete base, duplicate key, changed owner or orphan revision")]
     KillData,
+    #[error("TrackedRewards has an invalid parent or a refused update")]
+    Rewards,
 }
 
 /// One completed main-stream analysis. These are observations of the input.
@@ -58,6 +62,9 @@ pub struct MatchSummary {
     pub roster: Roster,
     pub rounds: RoundTable,
     pub ledger: DeathLedger,
+    /// Available with [`crate::ReadOptions::with_wire_values`], including
+    /// when using [`read_path`]. No balance or currency inference is made.
+    pub rewards: Option<RewardLedger>,
     /// Native Event groups outside the seven measured layouts.
     pub unknown_events: u64,
 }
@@ -79,6 +86,7 @@ pub struct MatchBuilder {
     roster: RosterBuilder,
     rounds: rounds::Builder,
     ledger: ledger::Builder,
+    rewards: rewards::Builder,
     branch: Option<String>,
     actors: u64,
     fields: u64,
@@ -120,6 +128,9 @@ impl MatchBuilder {
             }
             ReplayEvent::Records(records) => {
                 self.roster.observe(event)?;
+                if let Some(values) = records.wire_values {
+                    self.rewards.observe(records.fields, values, self.fields)?;
+                }
                 for actor in records.actors {
                     self.rounds.actor(actor);
                     self.ledger.actor(actor, self.actors)?;
@@ -131,6 +142,7 @@ impl MatchBuilder {
                     };
                     let ordinal = self.fields + index as u64;
                     match name {
+                        "Owner" if records.wire_values.is_some() => self.rewards.owner(field)?,
                         "PlayerState" => self.ledger.mapping(field, ordinal)?,
                         "KillData" => self
                             .ledger
@@ -202,10 +214,19 @@ impl MatchBuilder {
         let rounds = self.rounds.finish()?;
         let supported = ArrayRoutePlan::for_branch(branch).supports_kill_data();
         let ledger = self.ledger.finish(&rounds.starts, supported)?;
+        let rewards = replay
+            .wire_counts
+            .as_ref()
+            .map(|counts| {
+                self.rewards
+                    .finish(counts.get(crate::wire::Route::TrackedRewards))
+            })
+            .transpose()?;
         Ok(MatchSummary {
             roster: self.roster.finish()?,
             rounds,
             ledger,
+            rewards,
             unknown_events: self.unknown_events,
         })
     }
@@ -254,7 +275,11 @@ pub fn read_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(MatchSummary, ReplaySummary), crate::ReadError<MatchError>> {
     let mut builder = MatchBuilder::default();
-    let replay = crate::ReplayReader.read_path(path, |event| builder.observe(&event))?;
+    let replay = crate::ReplayReader.read_path_with_options(
+        path,
+        crate::ReadOptions::default().with_wire_values(true),
+        |event| builder.observe(&event),
+    )?;
     let game = builder
         .finish(&replay)
         .map_err(crate::ReadError::Consumer)?;
