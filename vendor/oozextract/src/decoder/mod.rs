@@ -15,6 +15,13 @@ use tans::TansDecoder;
 // multi-arrays and RLE can all lead back to decode_bytes.
 const MAX_ENTROPY_DEPTH: usize = 8;
 
+struct EntropyBlock<const SRC: u8> {
+    chunk_type: usize,
+    src: Pointer<SRC>,
+    src_size: usize,
+    dst_size: usize,
+}
+
 pub(crate) struct Core<'a> {
     entropy_depth: usize,
     pub input: &'a [u8],
@@ -217,7 +224,10 @@ impl Core<'_> {
             let mut v = u32::from(self.get_byte(packed_litlen_stream)?);
             packed_litlen_stream += 1;
             if v == 255 {
-                v = u32_len_stream_buf[u32_len_stream] + 255;
+                v = u32_len_stream_buf[..u32_len_stream_size]
+                    .get(u32_len_stream)
+                    .msg_of(&"missing extended length")?
+                    + 255;
                 u32_len_stream += 1;
             }
             *val = (v + 3) as i32;
@@ -233,8 +243,11 @@ impl Core<'_> {
         mut low_bits: Pointer<SRC>,
     ) -> Res<()> {
         for val in offs_stream.iter_mut() {
-            *val *= scale;
-            *val -= self.get_byte(low_bits)? as i32;
+            let low = i32::from(self.get_byte(low_bits)?);
+            *val = val
+                .checked_mul(scale)
+                .and_then(|n| n.checked_sub(low))
+                .msg_of(&"scaled offset overflow")?;
             low_bits += 1;
         }
         Ok(())
@@ -248,69 +261,86 @@ impl Core<'_> {
         result
     }
 
+    // Size probes and decoders must accept the same headers. The long
+    // form holds two 18-bit counts, so read its leading nibble separately
+    // from the low 32 bits on all targets.
+    fn entropy_block<const SRC: u8>(
+        &mut self,
+        mut src: Pointer<SRC>,
+        src_end: Pointer<SRC>,
+        capacity: usize,
+    ) -> Res<EntropyBlock<SRC>> {
+        self.assert_le(src, src_end)?;
+        let remaining = src_end - src;
+        self.assert_le(2, remaining)?;
+        let first = usize::from(self.get_byte(src)?);
+        let chunk_type = (first >> 4) & 7;
+        self.assert_lt(chunk_type, 6)?;
+        let (src_size, dst_size) = match (chunk_type, first >= 0x80) {
+            (0, true) => {
+                let size = self.get_be_bytes(src, 2)? & 0xfff;
+                src += 2;
+                (size, size)
+            }
+            (0, false) => {
+                self.assert_le(3, remaining)?;
+                let size = self.get_be_bytes(src, 3)?;
+                self.assert_eq(size & !0x3ffff, 0)?;
+                src += 3;
+                (size, size)
+            }
+            (_, true) => {
+                self.assert_le(3, remaining)?;
+                let bits = self.get_be_bytes(src, 3)?;
+                src += 3;
+                let size = bits & 0x3ff;
+                (size, size + ((bits >> 10) & 0x3ff) + 1)
+            }
+            (_, false) => {
+                self.assert_le(5, remaining)?;
+                let bits = self.get_be_bytes(src + 1, 4)?;
+                src += 5;
+                let size = bits & 0x3ffff;
+                let decoded = (((first & 15) << 14) | (bits >> 18)) + 1;
+                self.assert_lt(size, decoded)?;
+                (size, decoded)
+            }
+        };
+        self.assert_le(src_size, src_end - src)?;
+        self.assert_le(dst_size, capacity)?;
+        Ok(EntropyBlock {
+            chunk_type,
+            src,
+            src_size,
+            dst_size,
+        })
+    }
+
     pub fn decode_bytes<const SRC: u8, const DST: u8, const TMP: u8>(
         &mut self,
         output: &mut Pointer<DST>,
-        mut src: Pointer<SRC>,
+        src_org: Pointer<SRC>,
         src_end: Pointer<SRC>,
         decoded_size: &mut usize,
         output_size: usize,
         force_memmove: bool,
         mut scratch: Pointer<TMP>,
     ) -> Res<usize> {
-        let src_org = src;
-        let src_size;
-        let dst_size;
-
-        self.assert_le(2, src_end - src)?;
-
-        let chunk_type = (self.get_byte(src + 0)? as usize >> 4) & 0x7;
+        let EntropyBlock {
+            chunk_type,
+            src,
+            src_size,
+            dst_size,
+        } = self.entropy_block(src_org, src_end, output_size)?;
         if chunk_type == 0 {
-            if (self.get_byte(src + 0)? as usize) >= 0x80 {
-                // In this mode, memcopy stores the length in the bottom 12 bits.
-                src_size = (((self.get_byte(src + 0)? as usize) << 8)
-                    | (self.get_byte(src + 1)? as usize))
-                    & 0xFFF;
-                src += 2;
-            } else {
-                self.assert_le(3, src_end - src)?;
-                src_size = self.get_be_bytes(src, 3).at(self)?;
-                // reserved bits must not be set
-                self.assert_eq(src_size & !0x3ffff, 0)?;
-                src += 3;
-            }
-            self.assert_le(src_size, output_size)?;
-            self.assert_le(src_size, src_end - src)?;
-            *decoded_size = src_size;
             if force_memmove || SRC != DST {
                 self.copy_bytes(*output, src, src_size).at(self)?;
             } else {
                 output.index = src.index;
             }
+            *decoded_size = src_size;
             return Ok(src + src_size - src_org);
         }
-
-        // In all the other modes, the initial bytes encode
-        // the src_size and the dst_size
-        if self.get_byte(src)? >= 0x80 {
-            self.assert_le(3, src_end - src)?;
-
-            // short mode, 10 bit sizes
-            let bits = self.get_be_bytes(src, 3).at(self)?;
-            src_size = bits & 0x3ff;
-            dst_size = src_size + ((bits >> 10) & 0x3ff) + 1;
-            src += 3;
-        } else {
-            // long mode, 18 bit sizes
-            self.assert_le(5, src_end - src)?;
-            let bits = self.get_be_bytes(src + 1, 4).at(self)?;
-            src_size = bits & 0x3ffff;
-            dst_size = (((bits >> 18) | ((self.get_byte(src + 0)? as usize) << 14)) & 0x3FFFF) + 1;
-            self.assert_lt(src_size, dst_size)?;
-            src += 5;
-        }
-        self.assert_le(src_size, src_end - src)?;
-        self.assert_le(dst_size, output_size)?;
 
         let dst = *output;
         if dst.dest() == PointerDest::Scratch {
@@ -373,9 +403,10 @@ impl Core<'_> {
         src = bits.p - ((24 - bits.bitpos) / 8);
 
         if num_syms == 1 {
-            // no test coverage
+            // The table itself identifies every byte. No payload follows.
+            self.assert_eq(src, src_end)?;
             self.memset(output, syms[0], output_size).at(self)?;
-            return Ok(src - src_end);
+            return Ok(src_size);
         }
 
         let rev_lut = self.make_lut(&code_prefix, &syms).at(self)?;
@@ -504,7 +535,7 @@ impl Core<'_> {
                     bits.refill(self).at(self)?;
                     let sym = bits.read_bits_no_refill(8) as u8;
                     let codelen = bits.read_bits_no_refill_zero(codelen_bits) + 1;
-                    assert!(codelen <= 11, "{}", codelen);
+                    self.assert_le(codelen, 11)?;
                     syms[code_prefix[usize::try_from(codelen).unwrap()]] = sym;
                     code_prefix[usize::try_from(codelen).unwrap()] += 1;
                 }
@@ -936,8 +967,12 @@ impl Core<'_> {
         let q = self.get_le_bytes(src, 2).at(self)?;
         src += 2;
 
-        let num_indexes = self.get_block_size(src, src_end, total_size).at(self)?;
+        let num_indexes = self
+            .entropy_block(src, src_end, total_size)
+            .at(self)?
+            .dst_size;
 
+        self.assert_le(array_data.len(), num_indexes)?;
         let mut num_lens = num_indexes - array_data.len();
 
         let mut interval_lenlog2 = scratch_cur;
@@ -970,7 +1005,7 @@ impl Core<'_> {
 
             num_lens = num_indexes;
         } else {
-            let lenlog2_chunksize = num_indexes - array_data.len();
+            let lenlog2_chunksize = num_lens;
 
             let mut size_out = 0;
             let n = self
@@ -1115,56 +1150,6 @@ impl Core<'_> {
         Ok(src_end_actual - src_org)
     }
 
-    fn get_block_size<const SRC: u8>(
-        &mut self,
-        src_org: Pointer<SRC>,
-        src_end: Pointer<SRC>,
-        dest_capacity: usize,
-    ) -> Res<usize> {
-        let mut src = src_org;
-        let src_size;
-        let dst_size;
-
-        let chunk_type = (self.get_byte(src)? >> 4) & 0x7;
-        if chunk_type == 0 {
-            if self.get_byte(src)? >= 0x80 {
-                // In this mode, memcopy stores the length in the bottom 12 bits.
-                src_size = self.get_be_bytes(src, 2).at(self)? & 0xFFF;
-                src += 2;
-            } else {
-                src_size = self.get_be_bytes(src, 3).at(self)?;
-                self.assert_eq(src_size & !0x3ffff, 0)?; // reserved bits must not be set
-                src += 3;
-            }
-            self.assert_le(src_size, dest_capacity)?;
-            self.assert_le(src_size, src_end - src)?;
-            return Ok(src_size);
-        }
-
-        self.assert_lt(chunk_type, 6)?;
-
-        // In all the other modes, the initial bytes encode
-        // the src_size and the dst_size
-        if self.get_byte(src)? >= 0x80 {
-            // short mode, 10 bit sizes
-            let bits = self.get_be_bytes(src, 3).at(self)?;
-            src_size = bits & 0x3ff;
-            dst_size = src_size + ((bits >> 10) & 0x3ff) + 1;
-            src += 3;
-        } else {
-            // long mode, 18 bit sizes
-            // no test coverage
-            let bits = self.get_be_bytes(src, 5).at(self)?;
-            src_size = bits & 0x3ffff;
-            dst_size = (((bits >> 18) | ((self.get_byte(src)? as usize) << 14)) & 0x3FFFF) + 1;
-            self.assert_lt(src_size, dst_size)?;
-            src += 5;
-        }
-        self.assert_le(src_size, src_end - src)?;
-        self.assert_le(dst_size, dest_capacity)?;
-        Ok(dst_size)
-    }
-
     fn decode_rle<const SRC: u8, const DST: u8, const TMP: u8>(
         &mut self,
         src: Pointer<SRC>,
@@ -1221,50 +1206,39 @@ impl Core<'_> {
 
         while cmd_ptr < cmd_ptr_end {
             let cmd = self.get_byte(cmd_ptr_end - 1)? as usize;
-            if cmd == 0 || cmd > 0x2f {
+            let (copy, run) = if cmd == 0 || cmd > 0x2f {
                 cmd_ptr_end -= 1;
-                let bytes_to_copy = !cmd & 0xF;
-                let bytes_to_rle = cmd >> 4;
-                self.assert_le(bytes_to_copy + bytes_to_rle, dst_end - dst)?;
-                self.assert_le(bytes_to_copy, cmd_ptr_end - cmd_ptr)?;
-                self.copy_bytes(dst, cmd_ptr, bytes_to_copy).at(self)?;
-                cmd_ptr += bytes_to_copy;
-                dst += bytes_to_copy;
-                self.memset(dst, rle_byte, bytes_to_rle).at(self)?;
-                dst += bytes_to_rle;
-            } else if cmd >= 0x10 {
-                cmd_ptr_end -= 2;
-                let data = self.get_le_bytes(cmd_ptr_end, 2).at(self)? - 4096;
-                let bytes_to_copy = data & 0x3F;
-                let bytes_to_rle = data >> 6;
-                self.assert_le(bytes_to_copy + bytes_to_rle, dst_end - dst)?;
-                self.assert_le(bytes_to_copy, cmd_ptr_end - cmd_ptr)?;
-                self.copy_bytes(dst, cmd_ptr, bytes_to_copy).at(self)?;
-                cmd_ptr += bytes_to_copy;
-                dst += bytes_to_copy;
-                self.memset(dst, rle_byte, bytes_to_rle).at(self)?;
-                dst += bytes_to_rle;
-            } else if cmd == 1 {
-                rle_byte = self.get_byte(cmd_ptr)?;
-                cmd_ptr += 1;
-                cmd_ptr_end -= 1;
-            } else if cmd >= 9 {
-                cmd_ptr_end -= 2;
-                let bytes_to_rle = (self.get_le_bytes(cmd_ptr_end, 2).at(self)? - 0x8ff) * 128;
-                self.assert_le(bytes_to_rle, dst_end - dst)?;
-                self.memset(dst, rle_byte, bytes_to_rle).at(self)?;
-                dst += bytes_to_rle;
+                (!cmd & 0xf, cmd >> 4)
             } else {
+                // The two-byte command must fit its own window even when
+                // the backing buffer contains an earlier stream.
+                self.assert_le(2, cmd_ptr_end - cmd_ptr)?;
+                if cmd == 1 {
+                    rle_byte = self.get_byte(cmd_ptr)?;
+                    cmd_ptr += 1;
+                    cmd_ptr_end -= 1;
+                    continue;
+                }
                 cmd_ptr_end -= 2;
-                let bytes_to_copy = (self.get_le_bytes(cmd_ptr_end, 2).at(self)? - 511) * 64;
-                self.assert_le(bytes_to_copy, cmd_ptr_end - cmd_ptr)?;
-                self.assert_le(bytes_to_copy, dst_end - dst)?;
-                self.copy_bytes(dst, cmd_ptr, bytes_to_copy).at(self)?;
-                dst += bytes_to_copy;
-                cmd_ptr += bytes_to_copy;
+                let word = self.get_le_bytes(cmd_ptr_end, 2)?;
+                match cmd {
+                    2..=8 => ((word - 511) * 64, 0),
+                    9..=15 => (0, (word - 0x8ff) * 128),
+                    _ => ((word - 4096) & 0x3f, (word - 4096) >> 6),
+                }
+            };
+            self.assert_le(copy + run, dst_end - dst)?;
+            self.assert_le(copy, cmd_ptr_end - cmd_ptr)?;
+            if copy != 0 {
+                self.copy_bytes(dst, cmd_ptr, copy).at(self)?;
+                cmd_ptr += copy;
+                dst += copy;
+            }
+            if run != 0 {
+                self.memset(dst, rle_byte, run).at(self)?;
+                dst += run;
             }
         }
-
         self.assert_eq(cmd_ptr, cmd_ptr_end)?;
         self.assert_eq(dst, dst_end)?;
 
@@ -1430,5 +1404,169 @@ mod depth_tests {
         assert!(descend(&mut core, 9).is_err());
         assert_eq!(core.entropy_depth, 0);
         assert!(descend(&mut core, 8).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod entropy_tests {
+    use super::*;
+    use pointer::{input, output, scratch};
+
+    #[test]
+    fn long_block_sizes_do_not_require_a_five_byte_usize() {
+        // A long RLE header divides the low 36 bits into two 18-bit counts.
+        for size in [2, 0x4001, 0x23456, 0x40000] {
+            let header = (3u64 << 36) | ((size - 1) << 18) | 1;
+            let mut src = header.to_be_bytes()[3..].to_vec();
+            src.push(b'z');
+            let n = size as usize;
+            let mut out = vec![0; n];
+            let mut core = Core::new(&src, &mut out, &mut [], &mut [], 0, n);
+            let mut written = 0;
+            let end = input(src.len());
+            assert_eq!(core.entropy_block(input(0), end, n).unwrap().dst_size, n);
+            assert!(core.entropy_block(input(0), end, n - 1).is_err());
+            assert_eq!(
+                core.decode_bytes(
+                    &mut output(0),
+                    input(0),
+                    end,
+                    &mut written,
+                    n,
+                    false,
+                    scratch(0)
+                )
+                .unwrap(),
+                6
+            );
+            assert_eq!(written, n);
+            assert!(out.iter().all(|&b| b == b'z'));
+        }
+    }
+
+    #[test]
+    fn size_probe_rejects_headers_crossing_the_declared_window() {
+        for bytes in [
+            &[0x80, 0][..],
+            &[0, 0, 0],
+            &[0xb0, 0, 1, 42],
+            &[0x30, 0, 4, 0, 1, 42],
+        ] {
+            let mut core = Core::new(bytes, &mut [], &mut [], &mut [], 0, 0);
+            for end in 0..bytes.len() {
+                assert!(
+                    core.entropy_block(input(0), input(end), 16).is_err(),
+                    "end {end}, {bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_symbol_huffman_reports_the_consumed_header() {
+        // Sparse table: 0 (old), 0 (sparse), 1 symbol, 'A', byte padding.
+        let input_bytes = [0xa0, 0, 3, 0, 0x50, 0x40];
+        let mut out = [0; 4];
+        let mut core = Core::new(&input_bytes, &mut out, &mut [], &mut [], 0, 4);
+        let mut written = 0;
+        let used = core
+            .decode_bytes(
+                &mut output(0),
+                input(0),
+                input(6),
+                &mut written,
+                4,
+                false,
+                scratch(0),
+            )
+            .unwrap();
+        assert_eq!((used, written, out), (6, 4, *b"AAAA"));
+    }
+
+    #[test]
+    fn multi_array_requires_a_terminator_per_destination() {
+        // One uncompressed entropy byte then an empty interval-index block.
+        let src = [0x81, 0x80, 1, 7, 0, 0, 0x80, 0, 42];
+        let mut out = [0];
+        let mut tmp = [0; 16];
+        let mut core = Core::new(&src, &mut out, &mut tmp, &mut [], 0, 1);
+        assert!(
+            core.decode_multi_array(
+                input(0),
+                input(src.len()),
+                output(0),
+                output(1),
+                &mut [(output(0), 0)],
+                &mut 0,
+                false,
+                scratch(0)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scaled_offsets_that_overflow_are_errors() {
+        let mut core = Core::new(&[1], &mut [], &mut [], &mut [], 0, 0);
+        for offset in [i32::MIN, i32::MIN / 2] {
+            let mut offsets = [offset];
+            assert!(
+                core.combine_scaled_offset_arrays(&mut offsets, 2, input(0))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn short_two_byte_rle_commands_do_not_consume_a_neighbor() {
+        for cmd in [1, 2, 9, 0x10, 0x2f] {
+            let bytes = [cmd];
+            let mut core = Core::new(&bytes, &mut [], &mut [], &mut [], 0, 0);
+            assert!(
+                core.decode_rle_unpacked(input(0), input(1), output(0), 0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn rle_literal_and_repeat_counts_use_their_own_command_widths() {
+        let mut src = vec![b'Z'];
+        src.extend(0..83u8);
+        // Commands are read right-to-left. Set 'Z', copy 64, run 128,
+        // copy 3 and run 5, copy 1 and run 3, then copy 15.
+        src.extend([0, 0x3e, 0x43, 0x11, 0, 9, 0, 2, 1]);
+        let mut expected: Vec<_> = (0..64u8).collect();
+        expected.extend([b'Z'; 128]);
+        expected.extend(64..67u8);
+        expected.extend([b'Z'; 5]);
+        expected.extend([67, b'Z', b'Z', b'Z']);
+        expected.extend(68..83u8);
+        let mut out = vec![0; expected.len()];
+        let mut core = Core::new(&src, &mut out, &mut [], &mut [], 0, expected.len());
+        core.decode_rle_unpacked(input(0), input(src.len()), output(0), expected.len())
+            .unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn single_symbol_table_disallows_short_or_trailing_payloads() {
+        for length in [2, 4] {
+            let src = [0xa0, 0, length, 0, 0x50, 0x40, 0];
+            let mut out = [0; 5];
+            let mut core = Core::new(&src, &mut out, &mut [], &mut [], 0, 5);
+            assert!(
+                core.decode_bytes(
+                    &mut output(0),
+                    input(0),
+                    input(src.len()),
+                    &mut 0,
+                    5,
+                    false,
+                    scratch(0)
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -10,6 +10,11 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 
 ## Local changes
 
+- Entropy size probes and dispatch use one bounded header parser with
+  32-bit loads. A single-symbol Huffman block consumes its whole table.
+  RLE command widths, interval counts, scaled offsets and byte windows
+  are checked before use. Final SIMD words still pad reads and clip
+  writes at the edge of a buffer.
 - Mermaid reads near and far offsets with checked iterators, shares one
   length decoder across the three long commands, and checks the declared
   literal and output bounds. Short runs use fixed-size slice copies when

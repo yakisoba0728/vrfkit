@@ -85,9 +85,6 @@ impl<const DEST: u8> Pointer<DEST> {
     pub const fn is_null(&self) -> bool {
         DEST == PointerDest::Null as u8
     }
-    pub fn debug(&self, _: usize) {
-        // do nothing (there are no bugs)
-    }
 }
 
 impl<const DEST: u8> std::ops::Add<usize> for Pointer<DEST> {
@@ -211,101 +208,85 @@ fn copy_run(dst: &mut [u8], src: &[u8]) {
 }
 
 impl Core<'_> {
+    // Slice from the start first. A wrapping match distance then fails
+    // without computing a second, possibly overflowing, end position.
+    fn readable<const SRC: u8>(&self, p: Pointer<SRC>) -> Res<&[u8]> {
+        let bytes: &[u8] = match p.dest() {
+            PointerDest::Input => self.input,
+            PointerDest::Output => self.output,
+            PointerDest::Scratch => self.scratch,
+            PointerDest::Temp => self.tmp,
+            PointerDest::Null => return Err(ErrorBuilder::default().into()),
+        };
+        Ok(bytes.get(p.index..).msg_of(&p)?)
+    }
+
+    fn writable<const DEST: u8>(&mut self, p: Pointer<DEST>) -> Res<&mut [u8]> {
+        let bytes: &mut [u8] = match p.dest() {
+            PointerDest::Output => self.output,
+            PointerDest::Scratch => self.scratch,
+            PointerDest::Temp => self.tmp,
+            PointerDest::Input | PointerDest::Null => return Err(ErrorBuilder::default().into()),
+        };
+        Ok(bytes.get_mut(p.index..).msg_of(&p)?)
+    }
+
     pub fn get_byte<const DEST: u8>(&self, p: Pointer<DEST>) -> Res<u8> {
-        Ok(match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => self.input.get(p.index),
-            PointerDest::Output => self.output.get(p.index),
-            PointerDest::Scratch => self.scratch.get(p.index),
-            PointerDest::Temp => self.tmp.get(p.index),
-        }
-        .copied()
-        .msg_of(&p)?)
+        Ok(*self.readable(p)?.first().msg_of(&p)?)
     }
-    pub fn get_slice<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<&[u8]> {
-        Ok(match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => self.input.get(p.index..p.index + n),
-            PointerDest::Output => self.output.get(p.index..p.index + n),
-            PointerDest::Scratch => self.scratch.get(p.index..p.index + n),
-            PointerDest::Temp => self.tmp.get(p.index..p.index + n),
-        }
-        .message(|_| format!("oob {}..{}", p, p.index + n))?)
+
+    pub fn get_slice<const DEST: u8>(&self, p: Pointer<DEST>, n: usize) -> Res<&[u8]> {
+        Ok(self.readable(p)?.get(..n).msg_of(&(p, n))?)
     }
+
     pub fn get_le_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<usize> {
         let mut bytes = [0; size_of::<usize>()];
-        bytes[..n].copy_from_slice(self.get_slice(p, n)?);
+        bytes
+            .get_mut(..n)
+            .msg_of(&n)?
+            .copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_le_bytes(bytes))
     }
     pub fn get_be_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<usize> {
         const B: usize = size_of::<usize>();
         let mut bytes = [0; B];
-        bytes[B - n..].copy_from_slice(self.get_slice(p, n)?);
+        let index = B.checked_sub(n).msg_of(&n)?;
+        bytes[index..].copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_be_bytes(bytes))
     }
-    pub fn get_arr<const DEST: u8, const LEN: usize>(
-        &mut self,
-        p: Pointer<DEST>,
-    ) -> Res<[u8; LEN]> {
-        let src = match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => self.input,
-            PointerDest::Output => self.output,
-            PointerDest::Scratch => self.scratch,
-            PointerDest::Temp => self.tmp,
-        };
-        let len = LEN.min(src.len() - p.index);
-        let slice = &src[p.index..p.index + len];
-        if len == LEN {
-            Ok(slice.try_into().expect("len == LEN"))
-        } else {
-            Ok(core::array::from_fn(|i| {
-                slice.get(i).copied().unwrap_or_default()
-            }))
+    // The final SIMD word can straddle the end of a backing buffer.
+    // Reads pad that word with zeros and writes clip it at the edge.
+    pub fn get_arr<const DEST: u8, const LEN: usize>(&self, p: Pointer<DEST>) -> Res<[u8; LEN]> {
+        let bytes = self.readable(p)?;
+        if let Some(word) = bytes.first_chunk() {
+            return Ok(*word);
         }
+        let mut result = [0; LEN];
+        result[..bytes.len()].copy_from_slice(bytes);
+        Ok(result)
     }
+
     pub fn set_arr<const DEST: u8, const LEN: usize>(
         &mut self,
         p: Pointer<DEST>,
         v: [u8; LEN],
     ) -> Res<()> {
-        let src = match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => panic!(),
-            PointerDest::Output => &mut self.output,
-            PointerDest::Scratch => &mut self.scratch,
-            PointerDest::Temp => &mut self.tmp,
-        };
-        let len = LEN.min(src.len() - p.index);
-        src[p.index..p.index + len].copy_from_slice(&v[..len]);
+        let bytes = self.writable(p)?;
+        let n = LEN.min(bytes.len());
+        bytes[..n].copy_from_slice(&v[..n]);
         Ok(())
     }
 
     pub fn set<const DEST: u8>(&mut self, p: Pointer<DEST>, v: u8) -> Res<()> {
-        p.debug(1);
-        let dest = match p.dest() {
-            PointerDest::Null => None,
-            PointerDest::Input => None,
-            PointerDest::Output => self.output.get_mut(p.index),
-            PointerDest::Scratch => self.scratch.get_mut(p.index),
-            PointerDest::Temp => self.tmp.get_mut(p.index),
-        }
-        .message(|_| format!("Setting byte at {}", p))?;
-        *dest = v;
+        *self.writable(p)?.first_mut().msg_of(&p)? = v;
         Ok(())
     }
 
     pub fn set_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, v: &[u8]) -> Res<()> {
-        p.debug(v.len());
-        match p.dest() {
-            PointerDest::Null => None,
-            PointerDest::Input => None,
-            PointerDest::Output => self.output.get_mut(p.index..p.index + v.len()),
-            PointerDest::Scratch => self.scratch.get_mut(p.index..p.index + v.len()),
-            PointerDest::Temp => self.tmp.get_mut(p.index..p.index + v.len()),
-        }
-        .message(|_| format!("Writing {} bytes to {}", v.len(), p))?
-        .copy_from_slice(v);
+        self.writable(p)?
+            .get_mut(..v.len())
+            .msg_of(&(p, v.len()))?
+            .copy_from_slice(v);
         Ok(())
     }
 
@@ -321,7 +302,6 @@ impl Core<'_> {
             return self.copy_bytes(dest, src, bytes);
         }
 
-        dest.debug(bytes);
         let buf: &mut [u8] = match dest.dest() {
             PointerDest::Null | PointerDest::Input => self.raise(format!("{}", dest))?,
             PointerDest::Output => self.output,
@@ -384,7 +364,6 @@ impl Core<'_> {
         src: Pointer<SRC>,
         n: usize,
     ) -> Res<()> {
-        dest.debug(n);
         use PointerDest::{Input, Output, Scratch, Temp};
 
         let (src, dst) = (src.index, dest.index);
@@ -421,15 +400,7 @@ impl Core<'_> {
     }
 
     pub fn memset<const DEST: u8>(&mut self, p: Pointer<DEST>, v: u8, n: usize) -> Res<()> {
-        p.debug(n);
-        match p.dest() {
-            PointerDest::Null => Err(ErrorBuilder::default())?,
-            PointerDest::Input => Err(ErrorBuilder::default())?,
-            PointerDest::Output => self.output.get_mut(p.index..p.index + n).msg_of(&(p, n))?,
-            PointerDest::Scratch => &mut self.scratch[p.index..p.index + n],
-            PointerDest::Temp => &mut self.tmp[p.index..p.index + n],
-        }
-        .fill(v);
+        self.writable(p)?.get_mut(..n).msg_of(&(p, n))?.fill(v);
         Ok(())
     }
 }
@@ -485,6 +456,32 @@ mod tests {
         for (src, dst, len) in [(0, 2, 3), (2, 0, 3), (usize::MAX, 2, 1), (0, 1, usize::MAX)] {
             assert!(core.repeat_copy_64(output(dst), output(src), len).is_err());
         }
+        assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bounded_word_loads_keep_edge_padding_but_reject_invalid_starts() {
+        let mut buf = [1, 2, 3, 4];
+        let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
+        assert_eq!(core.get_arr(output(3)).unwrap(), [4, 0, 0, 0]);
+        assert_eq!(core.get_arr(output(4)).unwrap(), [0; 8]);
+        core.set_arr(output(3), [5, 6]).unwrap();
+        assert!(
+            core.get_arr::<{ PointerDest::OUTPUT }, 8>(output(5))
+                .is_err()
+        );
+        assert!(core.set_arr(output(usize::MAX), [1, 2]).is_err());
+        assert_eq!(buf, [1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn byte_accessors_refuse_wrapping_slices() {
+        let mut buf = [1, 2, 3, 4];
+        let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
+        assert!(core.get_slice(output(usize::MAX), 2).is_err());
+        assert!(core.set_bytes(output(usize::MAX), &[3]).is_err());
+        assert!(core.memset(scratch(0), 1, 1).is_err());
+        assert!(core.memset(tmp(3), 1, usize::MAX).is_err());
         assert_eq!(buf, [1, 2, 3, 4]);
     }
 }
