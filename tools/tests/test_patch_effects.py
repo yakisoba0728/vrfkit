@@ -71,6 +71,16 @@ class GeometryTests(unittest.TestCase):
             self.assertIsNone(patches.covering(view, None))
             self.assertEqual(patches.covering(view, {"x": 14.0, "y": 3.0, "z": 25.0}), [])
 
+    def test_malformed_hull_dimensions_status_or_heights_invalidate_the_cell(self):
+        for item in (cell(points=[[0, 0, 0], [1, 0], [0, 1]]), cell(points=[[0, 0], [True, 0], [0, 1]]),
+                     cell(status=True), cell(status=2.0), cell(complete=1),
+                     cell(hull={"points_xy": HULL, "floor": False, "ceiling": 20.})):
+            patch = patches.Patch(PARENT, CLASS, 60, None)
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(WireError, "patch_cell_shape"):
+                    patch.volume(window(), [item])
+                self.assertIsNone(patch.snapshot())
+
     def test_corrupt_item_or_key_gap_invalidates_the_whole_geometry_without_rewriting_history(self):
         for bad, bad_cells in (
                 (window(9, 2, 0), [cell(row=9, key=2)]),
@@ -107,6 +117,16 @@ class SourcesTests(TempDirTestCase):
         self.assertEqual([v["physical_row_ordinal"] if v else None for v in data],
                          [0, 3, 3, 4, None, None, 0])
         self.assertEqual(data[3]["age_ms"], 50)
+
+    def test_non_numeric_position_cannot_supply_a_covering_cell(self):
+        root = self.tmp()
+        for value in (False, "0"):
+            pq.write_table(pa.table({
+                "character_net_guid": [TARGET], "packet_id": [4], "time_ms": [120],
+                "pos_x": [0.], "pos_y": [0.], "pos_z": [value],
+            }), root / "movement.parquet")
+            with self.subTest(value=value):
+                self.assertEqual(patches.positions(root, [(TARGET, 5, 120)]), [None])
 
     def test_actor_reference_requires_the_proper_declaration_and_typed_agreement(self):
         for name in ("Owner", "Instigator"):

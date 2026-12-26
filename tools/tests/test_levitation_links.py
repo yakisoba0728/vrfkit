@@ -292,6 +292,26 @@ class TransferTests(TempDirTestCase):
             self.assertEqual(rows[transfer[key + "_row_ordinal"]]["field_name"], name)
         self.assertEqual(len(out["windows"]), len(rows))
 
+    def test_overlay_conflicts_in_slot_owner_or_contents_block_a_transfer(self):
+        for name in ("ItemSlots", "Contents", "Owner"):
+            actors, rows = transfers()
+            row = next(r for r in reversed(rows) if r["field_name"] == name)
+            row["value_bool"] = False
+            with self.subTest(field=name):
+                code, receipt, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                self.assertEqual(code, 1)
+                self.assertEqual(receipt["counts"]["inventory_transfers"], 0)
+                self.assertIsNone(out["pickups"][0]["inventory_transfer"])
+
+    def test_physically_earlier_slot_with_a_future_clock_is_not_a_prior_binding(self):
+        for key, value in (("time_ms", 5001), ("packet_id", 79)):
+            actors, rows = transfers()
+            next(r for r in rows if r["field_name"] == "ItemSlots")[key] = value
+            with self.subTest(key=key):
+                _, receipt, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                self.assertEqual(receipt["counts"]["inventory_transfers"], 0)
+                self.assertIsNone(out["pickups"][0]["inventory_transfer"])
+
     def test_missing_ambiguous_or_stale_slots_remain_unresolved(self):
         for mode in ("missing", "changed", "wrong_inventory", "wrong_character", "earlier", "late", "duplicate"):
             actors, rows = transfers()

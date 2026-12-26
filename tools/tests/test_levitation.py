@@ -6,6 +6,8 @@ import unittest
 from support import TempDirTestCase, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
+from levitation_tracks import _point
+from replication_schema import Declarations
 import test_gameplay_effects as gas
 import levitation as wire
 import extract_levitation as tool
@@ -293,6 +295,18 @@ class ReaderTests(TempDirTestCase):
             self.assertIsNone(player["movement"])
             self.assertIsNone(player["effects"])
 
+    def test_boolean_or_text_movement_coordinates_cannot_supply_a_distance(self):
+        for value in (True, "1"):
+            code, receipt, out = self.read(*source(), movement=[dict(sample(), pos_y=value)])
+            self.assertEqual(code, 0)
+            self.assertEqual(receipt["counts"]["movement_matches"], 0)
+            self.assertIsNone(out["zones"][0]["players"][0]["movement"])
+
+    def test_spawn_geometry_needs_three_numbers(self):
+        for pos in ((False, 1., 0.), (1.,), (1., 2., 3., 4.), (1., "0", 2.)):
+            with self.subTest(position=pos):
+                self.assertIsNone(_point({"position": pos}))
+
     def test_same_time_alone_cannot_supply_a_cast_or_item_transfer(self):
         for name, actor_id, replacement in (("Instigator", 100, 20), ("CreatedByCharacter", 34000, 20),
                                             ("Owner", 300, 20), ("MyEquippable_0", 106, 20),
@@ -397,6 +411,37 @@ class ReaderTests(TempDirTestCase):
         self.assertEqual(rec["rejection_reasons"], {"actor_closed": 1, "player_actor": 1})
         self.assertIsNone(out["zones"][0]["cast"])
         self.assertIsNone(out["zones"][0]["players"])
+
+    def test_typed_aliases_cannot_override_the_selected_window(self):
+        for name, key, value in (
+            ("PlayerLevitatePositions", "value_f64", 0.0), ("Proxies", "value_bool", False),
+            ("Owner", "value_str", ""), ("Instigator", "value_f64", 0.),
+            ("ReplicatedMovement", "value_i64", 0), ("MulticastStopProjectile", "value_str", ""),
+            ("SetProjectileStopped", "value_bool", False), ("ProjectileThrown", "value_i64", 1),
+        ):
+            actors, rows = source()
+            row = next(r for r in rows if r["field_name"] == name)
+            row[key] = value
+            with self.subTest(field=name, column=key):
+                code, receipt, out = self.read(actors, rows)
+                self.assertEqual(code, 1)
+                self.assertEqual(receipt["rejection_reasons"]["levitation_projection"], 1)
+                record = next(r for r in out["windows"] if r["field_name"] == name)
+                self.assertIsNone(record["value"])
+                self.assertEqual(record["raw_bits_hex"], row["raw_bits"] and row["raw_bits"].hex())
+
+    def test_rpc_and_flag_widths_and_coordinates_are_exact_wire_integers(self):
+        args = (BUILD, Declarations(DECLARED))
+        for field in ("ProjectileThrown", "MulticastStopProjectile", "SetProjectileStopped", "Owner"):
+            row = next(r for r in source()[1] if r["field_name"] == field)
+            self.assertIsNotNone(wire.decode(row, *args))
+            for key in ("time_ms", "packet_id", "actor_net_guid", "channel_index", "bit_count", "handle"):
+                with self.subTest(field=field, key=key), self.assertRaises(WireError):
+                    wire.decode(dict(row, **{key: float(row[key])}), *args)
+        stop = next(r for r in source()[1] if r["field_name"] == "MulticastStopProjectile")
+        for width in (None, False):
+            with self.subTest(width=width), self.assertRaises(WireError):
+                wire.decode(dict(stop, bit_count=width), *args)
 
     def test_malformed_rpc_argument_overrides_never_match(self):
         for name, change in (("MulticastStopProjectile", dict(bit_count=1, raw_bits=b"\0")),

@@ -9,7 +9,7 @@ import math
 import numpy as np
 import pyarrow as pa
 
-from wire_bits import WireError, iter_selected, movement_key, require_u32_keys
+from wire_bits import WireError, finite_measurements, iter_selected, movement_key, require_u32_keys
 
 BEFORE, AFTER = 110, 480
 POINT = ("pos_x", "pos_y", "pos_z")
@@ -22,7 +22,7 @@ def _measure(reset, sample):
     t, packet, i, row = sample
     xyz = [row[k] for k in POINT]
     yaw = row["yaw"]
-    if not all(v is not None and math.isfinite(v) for v in (*xyz, yaw)):
+    if not finite_measurements((*xyz, yaw)):
         raise WireError("life_motion_value")
     tx, ty, tz = reset["translation"]
     expected = reset["yaw_degrees"]

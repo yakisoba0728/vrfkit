@@ -25,7 +25,7 @@ import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text_mask
+from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text_mask
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -102,8 +102,7 @@ def state_rows(export, groups, clicks):
         return pc.or_(owner, inventory)
 
     columns = [*gas.COLUMNS, "value_i64"]
-    presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
-    for i, row in iter_selected(export / "fields.parquet", columns, mask, presence=presence):
+    for i, row in iter_selected(export / "fields.parquet", columns, mask, presence=OTHER_TYPED):
         if row["field_name"] == "Owner" or (row["group_path"], row["field_name"]) in SLOT_FIELDS:
             yield i, row
 

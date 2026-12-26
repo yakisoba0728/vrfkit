@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
-import math
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -16,7 +15,8 @@ import pyarrow.compute as pc
 from domain_lifetimes import Dormancy
 from effect_links import witness
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, valid_window
+from wire_bits import (WireError, finite_measurements, iter_selected, movement_key, pack_u32_keys,
+                       require_u32_keys, valid_window)
 
 # The measured owners, including those that only send the component prefix.
 CLASSES = {
@@ -106,7 +106,7 @@ def positions(export, queries):
             return None
         p, i, row = entry
         xyz = [row["pos_" + axis] for axis in "xyz"]
-        if not all(v is not None and math.isfinite(v) for v in xyz):
+        if not finite_measurements(xyz):
             return None
         return {"physical_row_ordinal": i, "packet_id": p, "time_ms": row["time_ms"],
                 "age_ms": time_ms - row["time_ms"], **dict(zip("xyz", xyz))}
@@ -193,11 +193,12 @@ class Patch:
                     raise WireError("patch_cell_identity")
                 seen.add(item["item_id"])
                 hull = item["hull"]
-                if (not item["complete"] or item["fields"].get("Status") not in range(4)
+                status = item["fields"].get("Status")
+                if (item["complete"] is not True or type(status) is not int or status not in range(4)
                         or type(item["fields"].get("bIsActive")) is not bool or not hull
                         or len(hull["points_xy"]) < 3
-                        or not all(x is not None and math.isfinite(x) for x in (hull["floor"], hull["ceiling"]))
-                        or not all(math.isfinite(v) for point in hull["points_xy"] for v in point)):
+                        or not finite_measurements((hull["floor"], hull["ceiling"]))
+                        or not all(finite_measurements(point, size=2) for point in hull["points_xy"])):
                     raise WireError("patch_cell_shape")
                 self.changes += 1
                 self.replacements += item["item_id"] in self.cells

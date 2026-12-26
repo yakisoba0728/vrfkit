@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
-import math
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -17,7 +16,8 @@ from effect_links import witness
 from movement_evidence import Movement
 import movement_timeline as controls
 from smoke_geometry import height
-from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, text_mask
+from wire_bits import (WireError, finite_measurements, iter_selected, movement_key, pack_u32_keys,
+                       require_u32_keys, text_mask)
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT = 16
@@ -134,7 +134,7 @@ class Motion:
         if (before["movement_row_ordinal"] >= after["movement_row_ordinal"]
                 or before["time_ms"] > after["time_ms"] or before["packet_id"] > after["packet_id"]
                 or not all(self.roster.actors.at(a, r) for r in (before, after))
-                or not all(r[k] is not None and math.isfinite(r[k]) for r in (before, after) for k in POSE)):
+                or not finite_measurements(r[k] for r in (before, after) for k in POSE)):
             return dict(result, status="invalid_sample")
         result["samples"] = [before, after]
         view = geometry.view(model, entry["effects"]["location"], pose and pose["height_cm"], before, after)

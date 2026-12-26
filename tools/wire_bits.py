@@ -19,6 +19,8 @@ MAX_FIELDS = 128
 PROPERTY_SUFFIX = re.compile(r"_\d+_[0-9A-F]{32}$")
 _VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 VALUE_COLUMNS = tuple(_VALUE_TYPES)
+# Readers checking a value_i64 against the wire still need to detect other projections.
+OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
 
 
 def read_parquet(path, **options):
@@ -183,6 +185,13 @@ def finite_vector_text(text):
     """Return an exported vector only if all three coordinates are finite."""
     point = vector_text(text)
     return point if point is not None and all(map(math.isfinite, point)) else None
+
+
+def finite_measurements(values, *, size=None):
+    """Accept finite Arrow numbers only. Booleans and formatted numerals are not coordinates."""
+    if size is not None and (not isinstance(values, (tuple, list)) or len(values) != size):
+        return False
+    return all(type(value) in (int, float) and math.isfinite(value) for value in values)
 
 
 def same_number(left, right):

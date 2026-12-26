@@ -103,7 +103,9 @@ windows and the full build name.
 after the reset in (millisecond, packet) order, up to 480 ms later.
 `movement.previous` looks back at most 110 ms. Each includes the sample
 ordinal, original position and yaw, angular errors and distances. There
-were 20 resets without a following sample in range.
+were 20 resets without a following sample in range. The reader stops
+on a selected sample with a missing, nonnumeric or nonfinite position
+or yaw. It rejects Boolean values and never substitutes a later sample.
 
 | Heading hypothesis | Within 0.01 degrees | Samples |
 |---|---:|---:|

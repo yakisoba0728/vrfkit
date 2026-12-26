@@ -72,6 +72,14 @@ class Stream(TempDirTestCase):
         with self.assertRaises(WireError):
             spawns(src, root.actors)
 
+    def test_string_and_boolean_spawn_axes_cannot_supply_smoke_trajectories(self):
+        src = self.tmp()
+        for bad in (True, "1"):
+            opened = dict(f.roster().actors.opens[30], spawn_x=1., spawn_y=bad, spawn_z=-1.)
+            write(src, "actors", [opened])
+            with self.subTest(bad=bad), self.assertRaisesRegex(WireError, "smoke_spawn"):
+                spawns(src, Actors([opened]))
+
     def test_waking_on_a_new_channel_preserves_the_initial_spawn_position(self):
         src, root = self.tmp(), f.roster()
         initial = dict(root.actors.opens[30], spawn_x=3., spawn_y=9., spawn_z=-1.)

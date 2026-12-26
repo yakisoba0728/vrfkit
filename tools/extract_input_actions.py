@@ -18,12 +18,12 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
 from export_scan import is_u32
-from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
+from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
 from replication_schema import main_declarations
-from wire_bits import (PendingTuples, WireError, column_records, iter_selected, raw_hex,
+from wire_bits import (OTHER_TYPED, PendingTuples, WireError, column_records, iter_selected, raw_hex,
                        read_parquet, text_mask, valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"

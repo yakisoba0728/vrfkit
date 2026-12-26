@@ -16,6 +16,13 @@ proxy pool. `--with-effects` adds the
 and matches explicit context references. Physical row ordinals are zero
 based within each input table. Keep these reports private.
 
+Every selected window must have integer wire coordinates. An array or
+parameterless call carrying a typed value, or a scalar with a second
+populated value column, produces a rejection. The omitted stop parameter
+and a transmitted false bit are distinct. Movement comparisons need
+three finite numeric coordinates. Boolean and text columns supply no
+position evidence.
+
 In the 1,073-replay corpus, 44 recordings declared the relevant classes.
 All counts below are physical observations, with checkpoint snapshots
 kept separate. A proxy pool can survive multiple casts.
@@ -140,6 +147,8 @@ cause. Never substitute requested duration for a missing end.
    on its opening tick. In the remaining case the rifle's owner becomes
    a character. A same-tick `ItemSlot.Contents` write names that rifle,
    and the character's preceding `ItemSlots` binds the slot at index zero.
+   The binding has to precede the contents row in file order. Neither
+   its packet number nor its replay time may be later than that row.
    The same inventory names the rifle in `NewCurrentEquippable` 156 ms
    later. This last write was a cross-check.
 

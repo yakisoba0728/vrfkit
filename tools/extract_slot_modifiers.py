@@ -18,7 +18,7 @@ from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations, snapshot_index
-from wire_bits import Bits, WireError, field_pairs, iter_selected, raw_hex, require_u32_keys
+from wire_bits import OTHER_TYPED, Bits, WireError, field_pairs, iter_selected, raw_hex, require_u32_keys
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -142,8 +142,7 @@ def observations(export, stream, build, declarations, *, labels=None):
         return scope, row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    presence = ("other_typed", ("value_f64", "value_bool", "value_str"))
-    with closing(iter_selected(export / f"{stream}.parquet", columns, _mask, presence=presence)) as rows:
+    with closing(iter_selected(export / f"{stream}.parquet", columns, _mask, presence=OTHER_TYPED)) as rows:
         for _, entries in groupby(rows, packet):
             yield from _packet(entries, stream, build, declarations)
 

@@ -10,7 +10,7 @@ from effect_links import actor_ref, witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import INVENTORY, SINGLE, slot_value
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import OTHER_TYPED, WireError, iter_selected, same_coordinates, text_mask
 
 
 def _observe(windows, row, ordinal, value, status):
@@ -26,7 +26,7 @@ def _owners(export, ids):
                        pc.is_in(batch.column("actor_net_guid"), actors))
 
     return iter_selected(export / "fields.parquet", [*COLUMNS, "value_i64"], mask,
-                         probe_columns=["field_name", "actor_net_guid"])
+                         probe_columns=["field_name", "actor_net_guid"], presence=OTHER_TYPED)
 
 
 def _inventory(export, build, targets, scene, declared, guids, windows, counts):
@@ -40,15 +40,18 @@ def _inventory(export, build, targets, scene, declared, guids, windows, counts):
 
     slots, received = {}, defaultdict(list)
     for ordinal, row in iter_selected(export / "fields.parquet", [*COLUMNS, "value_i64"], mask,
-                                       probe_columns=["actor_net_guid", "field_name"]):
+                                       probe_columns=["actor_net_guid", "field_name"], presence=OTHER_TYPED):
         actor, group, name = row["actor_net_guid"], row["group_path"], row["field_name"]
         obj, time, h = row["object_net_guid"], row["time_ms"], row["handle"]
         if (group, name) == (INVENTORY, "ItemSlots"):
-            slots.pop((actor, h - 2), None)
+            if type(h) is int:
+                slots.pop((actor, h - 2), None)
+            else:
+                slots = {k: v for k, v in slots.items() if k[0] != actor}
         elif (group, name) != (SINGLE, "Contents") or (actor, time) not in targets:
             continue
         try:
-            if (not obj or not scene.live_class(actor, row).endswith("_PC_C")
+            if (not obj or not same_coordinates(row, row) or not scene.live_class(actor, row).endswith("_PC_C")
                     or scene.channel(actor, row) != row["channel_index"]
                     or declared.get(group, {}).get(h) != (name, row["compatible_checksum"])):
                 raise WireError("transfer_identity")
@@ -56,11 +59,12 @@ def _inventory(export, build, targets, scene, declared, guids, windows, counts):
             if group == INVENTORY:
                 if guids.get(obj) != ("InventoryComponent", actor):
                     raise WireError("transfer_inventory")
-                slots[actor, index] = (obj, decoded, ordinal)
+                slots[actor, index] = (obj, decoded, ordinal, time, row["packet_id"])
                 value = decoded
             else:
                 value = decoded[0][1]
-                options = [(slot, inv, ix) for (a, slot), (inv, ref, ix) in slots.items() if a == actor and ref == obj]
+                options = [(slot, inv, ix) for (a, slot), (inv, ref, ix, t, p) in slots.items()
+                           if a == actor and ref == obj and t <= time and p <= row["packet_id"]]
                 received[actor, time, value].append((ordinal, obj, row["packet_id"], options))
         except WireError as error:
             _observe(windows, row, ordinal, None, str(error))
@@ -111,7 +115,7 @@ def attach(export, manifest, pickups, scene, guids, windows, counts):
                 if len(rows) != 1 or len(expected[item, time]) != 1:
                     raise WireError("transfer_ambiguous")
                 (pickup, actor), = expected[item, time]
-                if (scene.live_class(item, row) != row["group_path"]
+                if (not same_coordinates(row, row) or scene.live_class(item, row) != row["group_path"]
                         or scene.channel(item, row) != row["channel_index"]):
                     raise WireError("transfer_item")
                 owner = actor_ref(row, declared)

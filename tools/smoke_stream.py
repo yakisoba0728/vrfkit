@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from contextlib import closing
-import math
 
 import numpy as np
 import pyarrow as pa
@@ -14,7 +13,7 @@ from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import PendingTuples, WireError, iter_selected, text_mask
+from wire_bits import PendingTuples, WireError, finite_measurements, iter_selected, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
@@ -36,7 +35,7 @@ def spawns(export, actors):
         valid = actors.at(a, row)
         if (not valid or a & 1 or valid["physical_row_ordinal"] != i or valid["class_path"] != row["class_path"]
                 or valid["channel_index"] != row["channel_index"] or valid["packet_id"] != row["packet_id"]
-                or valid["time_ms"] != row["time_ms"] or not all(v is not None and math.isfinite(v) for v in point)):
+                or valid["time_ms"] != row["time_ms"] or not finite_measurements(point)):
             raise WireError("smoke_spawn")
         coords[a] = point
     return coords

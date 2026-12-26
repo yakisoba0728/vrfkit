@@ -26,8 +26,8 @@ import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import population_table, read_declarations, snapshot_index
-from wire_bits import (WireError, column_records, iter_selected, load_net_guids, movement_key,
-                       require_u32_keys, text_mask)
+from wire_bits import (VALUE_COLUMNS, WireError, column_records, finite_measurements, iter_selected, load_net_guids,
+                       movement_key, require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -56,7 +56,7 @@ def _events(export, checkpoint, labels):
 
 def _windows(export, stream, build, declarations, include_pickups, labels):
     checkpoint = stream == "checkpoint_fields"
-    columns = [*gas.COLUMNS, "value_i64", "value_str", "value_bool"]
+    columns = [*gas.COLUMNS, *VALUE_COLUMNS]
     if checkpoint:
         columns += ["checkpoint_index", "checkpoint_id"]
     groups = pa.array([g for g in wire.MEMBERS if include_pickups or g not in wire.SUPPORT])
@@ -113,8 +113,7 @@ def add_movement(export, zones, scene, counts):
                 continue
             require_u32_keys(ordinal, row, "movement", "packet_id")
             point = [row["pos_" + axis] for axis in "xyz"]
-            if (row["packet_id"] >= array["packet_id"]
-                    or any(x is None or not math.isfinite(x) for x in point)):
+            if row["packet_id"] >= array["packet_id"] or not finite_measurements(point):
                 continue
             distance = math.dist(point, player["player_start"])
             player["movement"] = {"movement_row_ordinal": ordinal, "packet_id": row["packet_id"],

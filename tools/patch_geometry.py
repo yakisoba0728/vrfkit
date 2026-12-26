@@ -12,7 +12,7 @@ from statistics import median
 import struct
 
 from fragment_paths import DIAGONAL, GridPaths
-from wire_bits import WireError
+from wire_bits import WireError, finite_measurements
 
 GRID_EPS = 1e-5
 RAY_EPS = .01
@@ -132,8 +132,8 @@ def compare(items, spawn, radius, *, box=False, yaw=None):
     """Return the grid evidence and one comparison for each original write."""
     if not items:
         return None, []
-    if (not all(math.isfinite(v) for v in spawn) or (yaw is not None and not math.isfinite(yaw))
-            or not box and (radius is None or not math.isfinite(radius) or radius <= 0)):
+    if (not finite_measurements(spawn, size=2) or yaw is not None and not finite_measurements((yaw,))
+            or not box and (not finite_measurements((radius,)) or radius <= 0)):
         raise WireError("fragment_frame")
     fields = [r["fields"] for r in items]
     step = 200 if box else 160

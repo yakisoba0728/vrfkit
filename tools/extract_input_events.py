@@ -46,7 +46,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from input_event import BUILDS as ACTION_BUILDS
-from wire_bits import VALUE_COLUMNS, Bits, WireError, iter_selected, text_mask, valid_window
+from wire_bits import OTHER_TYPED, Bits, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -59,7 +59,6 @@ PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
 _COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
             "field_name", "bit_count", "raw_bits", "value_i64"]
-OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
