@@ -32,6 +32,18 @@ class CheckEffectDecoderTests(unittest.TestCase):
                 self.assertEqual(len(failures), 1, failures)
                 self.assertIn(f"{case.name}[0]: expected {case.expected[0]!r}, got ", failures[0])
 
+    def test_equal_values_with_wrong_wire_types_are_detected(self):
+        for case, first in ((checker.CASES[0], (284.0, 1.0)),
+                            (checker.CASES[0], (284, True)),
+                            (checker.CASES[0], (284, 1)),
+                            (checker.CASES[3], (283, 3086.0))):
+            actual = (first, *case.expected[1:])
+            with (self.subTest(first=first), patch.object(checker, "CASES", (case,)),
+                  patch.object(checker.bundle, "_decode_effect_elements", return_value=actual)):
+                failures = checker.check()
+                self.assertEqual(len(failures), 1)
+                self.assertIn(f"{case.name}[0]", failures[0])
+
     def test_unknown_corruption_name_is_rejected(self):
         self.assertEqual(
             checker.check("not_a_case"),

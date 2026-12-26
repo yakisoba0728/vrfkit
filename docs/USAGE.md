@@ -1292,8 +1292,8 @@ The `losses` counters distinguish several kinds of information loss.
   passed through in the shot. A blob alone cannot establish a true flag.
 - `effect_framing_deviations` counts affected shot arrays once per blob.
   It covers invalid counts, indices, terminators and payload widths, failed
-  reads and residual bits. The adapter retains usable pairs.
-
+  reads and residual bits. The adapter retains usable pairs. A fractional
+  ammo or projectile count stops conversion before publication.
 - `property_key_collisions` counts values overwritten by a same-named row
   of the same event, even when `handle` distinguishes them in the export
   (28,845 on 02d4d478). `payload_shape_conflicts` was zero on that replay.

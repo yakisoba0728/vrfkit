@@ -1291,6 +1291,17 @@ class ShotEventTests(unittest.TestCase):
         self.assertEqual(decoded, {"A": 2.0, "8": 5.0})
         self.assertEqual(tally["effect_duplicate_tags"], 1)
 
+    def test_fractional_shot_counts_cannot_be_truncated(self):
+        for key in ("FiringState.AmmoRemaining", "FiringState.NumProjectiles"):
+            for value in (0.5, -1.25):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    bundle_shots._shot_effect_values({key: value}, {}, {}, None)
+
+    def test_boolean_alliance_is_not_an_enum_ordinal(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                self.assertIs(self.build_shot({"AllianceFilter": flag})["alliance_filter"], flag)
+
     def test_an_undecoded_alliance_filter_passes_through_unchanged(self):
         """An untyped AllianceFilter's raw blob passes through, never a repr."""
         blob = {"BitCount": 3, "Data": "Aw=="}

@@ -183,10 +183,10 @@ def _same_value(actual: object | None, expected: object | None,
     if actual is None or expected is None:
         return actual is expected
     if spec is bundle._EFFECT_FLOATS or spec is bundle._EFFECT_OBJECTS:
-        return actual == expected
+        return type(actual) is type(expected) and actual == expected
     if isinstance(actual, tuple) and isinstance(expected, tuple):
         return len(actual) == len(expected) and all(
-            math.isclose(a, e, rel_tol=0.0, abs_tol=1e-15)
+            type(a) is float and math.isclose(a, e, rel_tol=0.0, abs_tol=1e-15)
             for a, e in zip(actual, expected)
         )
     return False
@@ -227,7 +227,8 @@ def check(corrupt_name: str | None = None) -> list[str]:
         for index, ((actual_tag, actual_value), (expected_tag, expected_value)) in enumerate(
             zip(actual, case.expected)
         ):
-            if actual_tag != expected_tag or not _same_value(actual_value, expected_value, case.spec):
+            if (type(actual_tag) is not type(expected_tag) or actual_tag != expected_tag
+                    or not _same_value(actual_value, expected_value, case.spec)):
                 failures.append(
                     f"{case.name}[{index}]: expected {(expected_tag, expected_value)!r}, "
                     f"got {(actual_tag, actual_value)!r}"

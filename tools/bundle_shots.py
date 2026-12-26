@@ -470,7 +470,7 @@ def _shot_call_values(params: dict, tally) -> dict:
     alliance = params.get("AllianceFilter")
     # Only an int is an enum ordinal; anything else (the {BitCount, Data} blob
     # of an untyped field) passes through unchanged, like every shot param.
-    if isinstance(alliance, int):
+    if type(alliance) is int:
         alliance = ALLIANCE_MAP.get(alliance, f"alliance_unknown_{alliance}")
     return {
         "effect_id": params.get("EffectID"),
@@ -493,6 +493,8 @@ def _shot_effect_values(floats: dict, objects: dict, vectors: dict, tally) -> di
     """The shot members decoded from the three effect blobs, in output order."""
     def integral(key):
         value = floats.get(key)
+        if value is not None and value != int(value):
+            raise ValueError(f"fractional shot count for {key}")
         return None if value is None else int(value)
 
     attack = [{"x": x, "y": y, "z": z} for x, y, z in
