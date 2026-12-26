@@ -19,7 +19,7 @@ import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
 COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
@@ -33,15 +33,20 @@ COUNTS = ("parameter_rows", "calls", "decoded", "rejected", "plays", "client_pla
 
 
 def _fields(export, evidence, output, counts, reasons):
+    direct = pa.array([EQUIP, "Owner"])
+
+    def named(names):
+        rpc = pc.or_kleene(pc.starts_with(names, wire.PLAY), pc.starts_with(names, wire.STOP))
+        return pc.or_kleene(rpc, pc.is_in(names, direct))
+
     def mask(batch):
-        names, group = text(batch, "field_name"), text(batch, "group_path")
         slot = batch.column("handle")
-        routed = pc.and_(pc.equal(group, wire.CNC), pc.or_(pc.equal(slot, 0), pc.equal(slot, 2)))
-        valid = pc.or_kleene(routed, pc.starts_with(names, wire.PLAY))
-        valid = pc.or_kleene(valid, pc.starts_with(names, wire.STOP))
-        valid = pc.or_kleene(valid, pc.is_in(names, pa.array([EQUIP, "Owner"])))
+        routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
+                         pc.or_(pc.equal(slot, 0), pc.equal(slot, 2)))
+        valid = pc.or_kleene(routed, text_mask(batch, "field_name", named))
         for g, n in ((MACHINE, CURRENT), (AMMO, AMOUNT)):
-            valid = pc.or_kleene(valid, pc.and_(pc.equal(group, g), pc.equal(names, n)))
+            valid = pc.or_kleene(valid, pc.and_(text_mask(batch, "group_path", pc.equal, g),
+                                                text_mask(batch, "field_name", pc.equal, n)))
         return valid
 
     for i, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
