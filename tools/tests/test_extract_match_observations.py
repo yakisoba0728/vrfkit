@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
@@ -328,6 +329,66 @@ class MatchObservationTests(TempDirTestCase):
                     error = self.assert_export_refused(
                         observations.main, root, root / "report.json", prior=b"previous")
                     self.assertIn(column, error)
+
+    def test_untyped_writes_break_scalar_history_and_owner_joins(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (15, 20, 0, 300, "EquippableStateMachineComponent", "CurrentState", None, None),
+            (15, 20, 0, 100, "AmmoComponent", "AuthResourceAmount", None, None),
+            (15, 20, 701, 700, "AresInventory", "CurrentEquippable", None, None),
+            (45, 20, 800, 0, "TimedBomb_C", "DefuseProgress", None, None),
+            (70, 20, 601, 0, "OwnerExclusivePlayerInfo", "Owner", None, None),
+            (95, 20, 0, 500, "MoneyManagementComponent", "Money", None, None),
+        ])
+        report = observations.build(root)
+        self.assertEqual(report["ammo_changes"], [])
+        self.assertEqual(report["money_decreases"], [])
+        self.assertEqual(len(report["defuse_progress_transitions"]), 1)
+        self.assertIsNone(report["round_balances"][1]["player_state_guid"])
+        self.assertEqual(report["reload_intervals"][0]["end_boundary"], "untyped_value")
+        self.assertIsNone(report["reload_intervals"][0]["duration_ms"])
+        self.assertEqual(report["equip_intervals"][0]["end_boundary"], "untyped_value")
+        self.assertEqual(report["equip_intervals"][0]["to_ms"], 15)
+        for name in ("CurrentState", "AuthResourceAmount", "CurrentEquippable", "DefuseProgress",
+                     "Owner", "Money"):
+            self.assertEqual(report["untyped_value_counts"][name], 1, name)
+        self.assertEqual(report["untyped_value_counts"]["NewCurrentEquippable"], 0)
+        self.assertFalse(any(report["ambiguous_same_packet_counts"].values()))
+
+    def test_missing_component_guids_do_not_join_disjoint_actors(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (110, 1, 600, None, "MoneyManagementComponent", "Money", 5000, None),
+            (120, 2, 602, None, "MoneyManagementComponent", "Money", 800, None),
+            (110, 1, 600, None, "EquippableStateMachineComponent", "CurrentState", 400, None),
+            (120, 2, 602, None, "EquippableStateMachineComponent", "CurrentState", 401, None),
+            (125, 2, 601, None, "AmmoComponent", "AuthResourceAmount", 17, None),
+        ])
+        report = observations.build(root)
+        self.assertEqual(report["missing_component_guid"], 5)
+        self.assertEqual(len(report["reload_intervals"]), 1)
+        self.assertEqual([x["amount"] for x in report["money_decreases"]], [300])
+
+    def test_cli_brackets_optional_actors_and_all_input_tables(self):
+        root = self.tmp()
+        write_export(root)
+        output = root / "match.json"
+        report = observations.extract(root)
+        proof = report["provenance"]
+        self.assertEqual(set(proof["input_sha256"]), {"net_guids.parquet", "fields.parquet", "events.parquet"})
+        self.assertTrue({"extract_match_observations.py", "atomic_io.py", "export_scan.py",
+                         "wire_bits.py", "player_identity.py"} <= proof["source_sha256"].keys())
+        original = observations.build
+
+        def changing(export):
+            result = original(export)
+            (export / "actors.parquet").write_bytes(b"appeared")
+            return result
+
+        with mock.patch.object(observations, "build", changing):
+            self.assert_export_refused(observations.main, root, output, prior=b"safe")
 
     def test_optional_integer_key_nulls_remain_valid(self):
         root = self.tmp()
@@ -720,6 +781,8 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIn("  ambiguous same-packet owner_info: 0", stdout)
         self.assertIn("  ambiguous same-packet purchased_item: 0", stdout)
         self.assertIn("  non-finite defuse_progress: 0", stdout)
+        self.assertIn("  untyped Money: 0", stdout)
+        self.assertIn("  missing component GUID: 0", stdout)
         self.assertIn('"actors_unavailable": 2', stdout)
 
 

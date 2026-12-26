@@ -31,7 +31,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import is_file, run_json_cli, sha256_file
+from domain_report import source_files
 from export_scan import is_i64, is_u32
 from player_identity import PLAYER_STATE_GROUPS
 from wire_bits import (InputError, column_rows, load_net_guids, read_parquet, read_selected,
@@ -57,9 +58,19 @@ PURCHASE_FIELDS = {
 AMBIGUOUS_KINDS = ("ammo", "inventory", "reload", "defuse", "round_balance", "team_loadout",
                    "money", "purchased_item", "owner_info", "player_owner")
 #: Why an equip interval ended; `actors_unavailable` means no close could be read.
-EQUIP_END_BOUNDARIES = ("inventory_change", "ambiguous_same_packet", "actor_close",
+EQUIP_END_BOUNDARIES = ("inventory_change", "ambiguous_same_packet", "untyped_value", "actor_close",
                         "end_of_stream", "actors_unavailable")
+# A missing typed write ends an interval at a known row, separately from
+# the None produced when several writes in one packet conflict.
+_UNTYPED = object()
+_COMPONENTS = {"CurrentState": "EquippableStateMachineComponent",
+               "AuthResourceAmount": "AmmoComponent", "Money": "MoneyManagementComponent"}
+_UNTYPED_FIELDS = ("CurrentState", "CurrentEquippable", "NewCurrentEquippable", "AuthResourceAmount",
+                   "Money", "DefuseProgress", "Owner", "LoadoutValue", "AverageLoadoutValue",
+                   "StartOfRoundMoney", "EndOfRoundMoney", *sorted(PURCHASE_FIELDS),
+                   SHOT_EFFECT_ID, WEAPON_RPC)
 EVIDENCE_RULES = {
+    "untyped": "an unreadable scalar write breaks the observation history for that value",
     "scalar_dedup": "consecutive equal values collapse by time_ms, packet_id",
     "same_packet_conflict": "conflicting values become unknown boundaries, never value-sorted transitions",
     "equip_end": ("an equip interval ends at the next inventory write or the inventory actor's "
@@ -278,6 +289,8 @@ class _Streams:
         self.shot_times = []
         self.weapon_rpc_times = defaultdict(list)
         self.nonfinite_defuse = 0
+        self.missing_component_guid = 0
+        self.untyped = dict.fromkeys(_UNTYPED_FIELDS, 0)
 
 
 def _check_value(name, integer, floating) -> None:
@@ -299,55 +312,74 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     )):
         group = group or ""
         _check_value(name, integer, floating)
+        if name in _COMPONENTS:
+            if not group.endswith(_COMPONENTS[name]):
+                continue
+            if not obj:
+                streams.missing_component_guid += 1
+                continue
         if name == "CurrentState":
-            if group.endswith("EquippableStateMachineComponent") and integer is not None:
-                # By component: an equippable actor can own several.
-                streams.state_machine[obj].append((time_ms, packet_id, row, _reference(name, integer)))
+            # By component: an equippable actor can own several.
+            streams.untyped[name] += integer is None
+            state = _UNTYPED if integer is None else _reference(name, integer)
+            streams.state_machine[obj].append((time_ms, packet_id, row, state))
         elif name in ("CurrentEquippable", "NewCurrentEquippable"):
-            if group.endswith("AresInventory") and integer is not None:
+            if group.endswith("AresInventory"):
+                streams.untyped[name] += integer is None
+                weapon = _UNTYPED if integer is None else _reference(name, integer)
                 # Current and New have no documented order inside a packet.
                 # Keyed by component AND actor: the actor alone joins wrong.
                 streams.inventory[(obj, actor, name)].append(
-                    (time_ms, packet_id, row, _reference(name, integer)))
+                    (time_ms, packet_id, row, weapon))
         elif name == "AuthResourceAmount":
-            if group.endswith("AmmoComponent") and integer is not None and path_of.get(obj) == MAGAZINE_PATH:
+            if path_of.get(obj) == MAGAZINE_PATH:
+                streams.untyped[name] += integer is None
                 streams.magazine[obj].append((time_ms, packet_id, row, integer))
-        elif name == "Money" and group.endswith("MoneyManagementComponent") and integer is not None:
+        elif name == "Money":
+            streams.untyped[name] += integer is None
             streams.money[obj].append((time_ms, packet_id, row, integer))
         elif name == "DefuseProgress" and group.endswith("TimedBomb_C"):
             if integer is not None:
                 raise InputError("DefuseProgress requires value_f64")
-            if floating is not None:
-                if not math.isfinite(floating):
-                    streams.nonfinite_defuse += 1
-                    floating = None
-                streams.defuse_progress[actor].append((time_ms, packet_id, row, floating))
-        elif name == "Owner" and integer is not None:
+            streams.untyped[name] += floating is None
+            if floating is not None and not math.isfinite(floating):
+                streams.nonfinite_defuse += 1
+                floating = None
+            streams.defuse_progress[actor].append((time_ms, packet_id, row, floating))
+        elif name == "Owner":
             if group.endswith("OwnerExclusivePlayerInfo"):
+                streams.untyped[name] += integer is None
                 # A cleared controller (zero) ends the join.
                 streams.owner_info_controllers[actor].append(
                     (time_ms, packet_id, row, _reference(name, integer)))
             elif group in PLAYER_STATE_GROUPS:
+                streams.untyped[name] += integer is None
                 # The inverse controller -> player state link.
                 streams.player_controllers[actor].append((time_ms, packet_id, row, _reference(name, integer)))
                 streams.state_groups[actor] = group
         elif name in ("LoadoutValue", "AverageLoadoutValue"):
-            if group.endswith("BaseTeamState") and integer is not None:
+            if group.endswith("BaseTeamState"):
+                streams.untyped[name] += integer is None
                 streams.team_samples[(actor, "BaseTeamState", None, time_ms, packet_id, name)].append(integer)
         elif name in PURCHASE_FIELDS and group.endswith("PurchasedItemComponent"):
+            streams.untyped[name] += integer is None
             if name != "PurchasableTransactionSource":
                 _reference(name, integer)
             streams.purchase_updates[(actor, obj)].append((time_ms, packet_id, row, name, integer))
         elif name == SHOT_EFFECT_ID and group.endswith("ReplayEffectComponent_ClassNetCache"):
+            streams.untyped[name] += integer is None
             streams.shot_times.append(time_ms)
         elif (name == WEAPON_RPC and group.startswith("/Game/Equippables/Guns/")
               and group.endswith("_ClassNetCache")):
+            streams.untyped[name] += integer is None
             streams.weapon_rpc_times[actor].append(time_ms)
-        elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
+        elif match := ROUND_MONEY_RE.fullmatch(name or ""):
             slot, value_kind = match.groups()
+            streams.untyped[value_kind] += integer is None
             streams.balances[(actor, _slot(slot), value_kind)].append((time_ms, packet_id, row, integer))
-        elif integer is not None and (match := TEAM_ECONOMY_RE.fullmatch(name or "")):
+        elif match := TEAM_ECONOMY_RE.fullmatch(name or ""):
             slot, value_kind = match.groups()
+            streams.untyped[value_kind] += integer is None
             streams.team_samples[(
                 actor, "BombGameState.TeamEconomy", _slot(slot), time_ms, packet_id, value_kind
             )].append(integer)
@@ -411,7 +443,7 @@ def _ammo_changes(streams: _Streams, outer_of: dict, round_starts: list,
 def _close_positions(export_dir: Path) -> dict | None:
     """{actor: sorted (time, packet) of its closes}; None without actors.parquet."""
     path = export_dir / "actors.parquet"
-    if not path.is_file():
+    if not is_file(path):
         return None
     keys = ("time_ms", "packet_id", "actor_net_guid")
     rows = read_selected(path, [*keys, "event"],
@@ -434,6 +466,8 @@ def _interval_end(compact: list, index: int, closes: list | None) -> tuple[int |
         if at < len(closes) and (write is None or closes[at] < write[:2]):
             return closes[at][0], "actor_close"
     if write is not None:
+        if write[2] is _UNTYPED:
+            return write[0], "untyped_value"
         return write[0], "inventory_change" if write[2] is not None else "ambiguous_same_packet"
     return None, "actors_unavailable" if closes is None else "end_of_stream"
 
@@ -445,7 +479,7 @@ def _equip_intervals(inventory: dict, outer_of: dict, closes: dict | None,
         compact = _collapsed(samples, ambiguous, "inventory")
         actor_closes = None if closes is None else closes.get(actor, [])
         for index, (start_ms, _, weapon) in enumerate(compact):
-            if weapon is None:
+            if weapon is None or weapon is _UNTYPED:
                 continue
             end_ms, boundary = _interval_end(compact, index, actor_closes)
             intervals.append({
@@ -502,6 +536,8 @@ def _component_reloads(component: int, compact: list, path_of: dict, outer_of: d
         state_path = path_of.get(state) if state is not None else None
         if state_path is None:
             boundary = "unknown_state_path" if state is not None else "ambiguous_same_packet"
+            if state is _UNTYPED:
+                boundary = "untyped_value"
             close_interval(time_ms, packet_id, boundary)
             prior_boundary = "after_" + boundary
             continue
@@ -825,6 +861,8 @@ def build(export_dir: Path) -> dict:
             for boundary in EQUIP_END_BOUNDARIES
         },
         "ammo_decrease_weapon_rpc_within_300ms": weapon_rpc_tally,
+        "untyped_value_counts": streams.untyped,
+        "missing_component_guid": streams.missing_component_guid,
         "nonfinite_value_counts": {"defuse_progress": streams.nonfinite_defuse},
         "ambiguous_same_packet_counts": {kind: ambiguous[kind] for kind in AMBIGUOUS_KINDS},
     }
@@ -849,6 +887,9 @@ def summary(result, out):
     yield f"  equip interval ends: {json.dumps(result['equip_end_boundary_counts'])}"
     for key, value in result["ambiguous_same_packet_counts"].items():
         yield f"  ambiguous same-packet {key}: {value}"
+    yield f"  missing component GUID: {result['missing_component_guid']}"
+    for key, value in result["untyped_value_counts"].items():
+        yield f"  untyped {key}: {value}"
     for key, value in result["nonfinite_value_counts"].items():
         yield f"  non-finite {key}: {value}"
     yield (f"  ammo decreases by weapon RPCs within 300 ms: "
@@ -860,8 +901,27 @@ def summary(result, out):
         yield f"  quality gap: {gap}"
 
 
+def _input_hashes(export_dir):
+    files = ["fields.parquet", "net_guids.parquet", "events.parquet"]
+    if is_file(export_dir / "actors.parquet"):
+        files.append("actors.parquet")
+    return {name: sha256_file(export_dir / name) for name in files}
+
+
+def extract(export_dir):
+    """Bracket the CLI's inputs, including the optional actor lifecycle table."""
+    before = _input_hashes(export_dir)
+    sources = {name: sha256_file(Path(__file__).with_name(name)) for name in source_files(__file__)}
+    result = build(export_dir)
+    if _input_hashes(export_dir) != before:
+        raise InputError("match observation inputs changed during extraction")
+    result["provenance"] = {"input_sha256": before, "source_sha256": sources}
+    return result
+
+
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], indent=2,
+    sources = [Path(__file__).with_name(name) for name in source_files(__file__)]
+    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2,
                         allow_nan=False)
 
 
