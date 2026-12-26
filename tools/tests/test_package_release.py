@@ -160,6 +160,21 @@ class ReleasePackageTests(TempDirTestCase):
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii", newline="\n")
 
+    def test_independent_build_digest_binds_zip_even_after_sidecar_is_updated(self):
+        archive = self.create()
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(self.verify(self.TAG, self.COMMIT, expected_sha256=digest), archive)
+        self.rewrite(lambda entries: entries.update({"NOTICE.md": b"changed"}))
+        with self.assertRaisesRegex(ValueError, "build SHA-256"):
+            self.verify(self.TAG, self.COMMIT, expected_sha256=digest)
+
+    def test_empty_or_malformed_build_digest_cannot_disable_verification(self):
+        archive = self.create()
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        for value in ("", "abc", digest + "\n", digest.upper()):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "build SHA-256"):
+                self.verify(self.TAG, self.COMMIT, expected_sha256=value)
+
     def test_a_checksum_file_sha256sum_would_refuse_is_refused(self):
         archive = self.create()
         sidecar = archive.with_suffix(".zip.sha256")

@@ -44,6 +44,7 @@ line before the command, and run `python` from a Python 3.11+ environment:
 cargo +1.86.0 fmt --check
 cargo +1.86.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +1.86.0 test -p vrfkit --no-default-features --locked
+cargo +1.86.0 test -p vrfkit --examples --locked
 cargo +1.86.0 test -p vrf-container --no-default-features --locked
 RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --all-features --no-deps --locked
 VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrf-export --test roundtrip write_interop_files --locked -- --exact
@@ -127,7 +128,7 @@ only after explaining each changed line. Those need a corpus; see
 - **`workflow-lint`**: checksum-pinned actionlint. Actions are pinned to commit
   IDs, permissions are read-only, superseded runs are cancelled and every job
   has a time limit.
-- **`windows-package`**: see [Tagged Windows releases](#tagged-windows-releases).
+- **`windows-package`** and **`windows-package-smoke`** run the [Windows release checks](#tagged-windows-releases).
 
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
@@ -186,15 +187,22 @@ first crates.io release.
 The Windows package job is also required on every PR and manual CI run. It
 builds and tests the optimized CLI for `x86_64-pc-windows-msvc` (and
 `vrf-movement`, whose width assertion must hold without debug assertions),
-creates a ZIP with `tools/package_release.py`, runs the extracted executable,
-and audits the pinned public 12.10 replay with the packaged binary, including
-checkpoints and independent typed/raw comparisons. The ZIP (`vrfkit.exe`,
-`LICENSE`, `NOTICE.md`, `build-info.json`) and its SHA-256 sidecar are retained
-14 days as `windows-release`; the replay report and logs use a separate artifact.
+creates a ZIP with `tools/package_release.py`, runs the extracted executable
+and uploads the ZIP and its SHA-256 sidecar as `windows-release` for 14 days.
+The packaging runner has no Rust cache and installs no Python packages.
+It passes the ZIP digest separately through the reusable workflow's output.
 
-On tag pushes the publishing job downloads those verified assets, checks the ZIP
-checksum and embedded provenance again, and publishes them without a second
-build. Prerelease tags produce GitHub prereleases, release notes are generated
+A separate Windows runner verifies that digest before extracting a copy.
+It installs the Python dependencies and audits the pinned public 12.10 replay
+with the packaged binary, including checkpoints and independent typed/raw
+comparisons. The replay report and logs use a separate artifact.
+
+On tag pushes the publishing job verifies the original ZIP against the build
+digest and checks its sidecar and embedded provenance. Immediately before
+publishing it resolves the remote tag to a commit and compares it with
+`GITHUB_SHA`. Configure required reviewers for the `release` environment
+and protect release tags in repository settings. The job publishes the same
+`vrfkit.exe`, `LICENSE`, `NOTICE.md` and `build-info.json` ZIP without rebuilding. Prerelease tags produce GitHub prereleases, release notes are generated
 automatically, runs for one tag are serialized, and an existing release is not
 overwritten. To validate a release commit before tagging, run the **CI**
 workflow manually on its branch and inspect the `windows-release` and

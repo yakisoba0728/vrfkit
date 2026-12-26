@@ -22,6 +22,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     name: Publish verified Windows release
     needs: verify
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -48,13 +49,22 @@ jobs:
       - name: verify the assets and publish without rebuilding
         shell: bash
         env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 -W error tools/package_release.py verify --directory release-dist --tag "$RELEASE_TAG" --commit "$GITHUB_SHA"
+          python3 -W error tools/package_release.py verify --directory release-dist --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --expected-sha256 "$EXPECTED_SHA256"
           archive="release-dist/vrfkit-$RELEASE_TAG-windows-x64.zip"
           flags=()
           version="${RELEASE_TAG%%+*}"
           if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          # Resolve the exact remote ref, then peel annotated and lightweight
+          # tags using the fetched objects. A missing or unfamiliar ref fails.
+          remote=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
+          commit=$(git rev-parse --verify --end-of-options "$remote^{commit}")
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::remote release tag no longer points at the verified commit"
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" --verify-tag --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
