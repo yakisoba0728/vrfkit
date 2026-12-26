@@ -11,7 +11,7 @@ use vrf_export::{
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::{
-    CheckpointReadError, CheckpointTableSink, CheckpointTables, SchemaLimits,
+    CheckpointReadError, CheckpointTableSink, CheckpointTables, NetGuidCache, SchemaLimits,
     read_checkpoint_tables, read_checkpoint_tables_with_sink,
 };
 
@@ -129,7 +129,11 @@ pub(crate) enum CheckpointOutput<'a> {
     GuidEntry(CheckpointGuidEntryRecord),
     ExportGroup(CheckpointExportGroupRecord),
     ExportField(CheckpointExportFieldRecord),
-    Records(&'a CheckpointMetadata, &'a mut RecordBuffers),
+    Records(
+        &'a CheckpointMetadata,
+        &'a mut RecordBuffers,
+        &'a NetGuidCache,
+    ),
 }
 
 #[derive(Default)]
@@ -413,7 +417,7 @@ fn decode_records(
     }
     pass.block_scope = Some((metadata.identity.clone(), field_row_offset, 0));
     let mut rows = CheckpointRows::default();
-    let mut emit = |buffers: &mut RecordBuffers| {
+    let mut emit = |buffers: &mut RecordBuffers, cache: &NetGuidCache| {
         for partial in &mut buffers.partials {
             partial.source = "checkpoint";
             partial.checkpoint_id = Some(metadata.identity.checkpoint_id.clone());
@@ -423,11 +427,11 @@ fn decode_records(
         rows.actors += buffers.actors.len() as u64;
         rows.partials += buffers.partials.len() as u64;
         rows.blocks += buffers.checkpoint_blocks.len() as u64;
-        output(CheckpointOutput::Records(metadata, buffers))
+        output(CheckpointOutput::Records(metadata, buffers, cache))
     };
     pass.walk(&plain[tables.frame_offset..], stats, &mut emit)
         .map_err(|error| metadata.frame_error(error))?;
     pass.finish();
-    emit(&mut pass.buffers)?;
+    emit(&mut pass.buffers, &pass.cache)?;
     Ok((tables, rows))
 }

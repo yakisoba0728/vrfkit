@@ -98,7 +98,7 @@ impl<'a> Pass<'a> {
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
+        drain: impl FnMut(&mut RecordBuffers, &NetGuidCache) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         self.walk_inner(frames, stats, SinkMode::Rows, drain)
     }
@@ -110,7 +110,7 @@ impl<'a> Pass<'a> {
             frames,
             &mut ExportStats::default(),
             SinkMode::Framing,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     }
 
@@ -127,7 +127,7 @@ impl<'a> Pass<'a> {
             crate::sink::MovementCapture::Rows
         );
         let mut movement = 0;
-        self.walk_inner(frames, stats, SinkMode::Counts, |buffers| {
+        self.walk_inner(frames, stats, SinkMode::Counts, |buffers, _| {
             movement += buffers.movement_count();
             Ok(())
         })?;
@@ -139,7 +139,7 @@ impl<'a> Pass<'a> {
         frames: &[u8],
         stats: &mut ExportStats,
         mode: SinkMode,
-        mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
+        mut drain: impl FnMut(&mut RecordBuffers, &NetGuidCache) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
         let Self {
@@ -190,7 +190,7 @@ impl<'a> Pass<'a> {
                 *fields += buffers.fields.len() as u64;
                 *blocks += buffers.checkpoint_blocks.len() as u32;
             }
-            if let Err(error) = drain(buffers) {
+            if let Err(error) = drain(buffers, cache) {
                 failed = Some(error);
             }
         })?;
@@ -317,7 +317,7 @@ mod tests {
         for channels in [[2, 4], [6, 8]] {
             let packets = channels.map(open_packet);
             let frames = frame(1.0, &[], 0, &[&packets[0], &packets[1]]);
-            pass.walk(&frames, &mut stats, |rows| {
+            pass.walk(&frames, &mut stats, |rows, _| {
                 assert_eq!(rows.fields.len(), 1);
                 Ok(())
             })
@@ -379,7 +379,7 @@ mod tests {
         let mut stats = ExportStats::default();
         let frames = frame(1.0, &[], 0, &[&open_packet(2), &open_packet(4)]);
         let mut seen = Vec::new();
-        let result = pass.walk(&frames, &mut stats, |rows| {
+        let result = pass.walk(&frames, &mut stats, |rows, _| {
             seen.push(rows.fields[0].packet_id);
             Ok(())
         });

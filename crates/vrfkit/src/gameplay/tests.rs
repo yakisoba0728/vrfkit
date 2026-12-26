@@ -38,6 +38,7 @@ pub(super) fn batch<'a>(
     provenance: &'a [MovementProvenance],
 ) -> ReplayRecords<'a> {
     ReplayRecords {
+        schema: crate::PacketSchema::empty(),
         fields: &[],
         actors: &[],
         movement_count: movement.len() as u64,

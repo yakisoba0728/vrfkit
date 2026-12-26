@@ -145,7 +145,7 @@ impl<W: Write + Send + 'static> MainTables<W> {
         match chunk {
             Chunk::Event(payload) => write_event(payload, &mut self.events, totals)?,
             Chunk::ReplayData(frames, unread) => {
-                pass.walk(frames, &mut totals.sink, |buffers| {
+                pass.walk(frames, &mut totals.sink, |buffers, _| {
                     self.fields.append(&mut buffers.fields)?;
                     totals.movement_rows += buffers.movement.len() as u64;
                     self.movement.append(&mut buffers.movement)?;

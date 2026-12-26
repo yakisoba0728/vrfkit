@@ -204,7 +204,7 @@ fn process_chunk<W: Write + Send>(
                 CheckpointOutput::GuidEntry(row) => writers.guid_entries.push(row)?,
                 CheckpointOutput::ExportGroup(row) => writers.export_groups.push(row)?,
                 CheckpointOutput::ExportField(row) => writers.export_fields.push(row)?,
-                CheckpointOutput::Records(metadata, buffers) => {
+                CheckpointOutput::Records(metadata, buffers, _) => {
                     writers.blocks.append(&mut buffers.checkpoint_blocks)?;
                     writers
                         .fields

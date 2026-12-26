@@ -134,6 +134,21 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
                     }
                     _ => return Ok(()),
                 };
+                let group =
+                    "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam";
+                assert_eq!(
+                    batch.schema.field(group, 10),
+                    Some((
+                        "State_5_0CB1F7E342A29E59B5B9D880FA5BEB5A",
+                        if index == Some(0) { 0 } else { 90970890 }
+                    ))
+                );
+                assert_eq!(
+                    batch
+                        .schema
+                        .field("BaseVOComponent_C:TriggerVOLineToTeam", 10),
+                    None
+                );
                 batches.push(format!("{:?}", batch.fields));
                 assert_eq!(batch.wire_routes, routes);
                 assert_eq!(batch.wire_values.is_some(), routes != Routes::NONE);

@@ -152,6 +152,7 @@ impl Batch {
 
     fn records(&self) -> ReplayRecords<'_> {
         ReplayRecords {
+            schema: crate::PacketSchema::empty(),
             fields: &self.fields,
             wire_routes: crate::wire::Routes::ALL,
             wire_values: Some(&self.values),

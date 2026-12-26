@@ -188,6 +188,19 @@ from the input and includes the final GUID/path snapshot, sorted by GUID.
 An object path learned later must not be interpreted as proof that the same
 mapping was already known at an earlier timestamp.
 
+During the callback, `batch.schema` borrows the declarations and GUID
+paths active at the end of that packet. Each checkpoint uses its own
+tables. The final partial flush sees the end of its stream. Updates in
+a later packet stay invisible even when its timestamp is earlier. This
+view cannot distinguish two changes within one packet.
+
+* `field(path, handle)` looks up the exact case-sensitive group and
+  zero-based slot. It returns the rendered name and compatible checksum,
+  including zero. Missing groups and undeclared slots return `None`.
+* `gameplay_tag(index)` looks up the network tag name.
+* `guid(net_guid)` returns the registered path and optional outer GUID.
+  An unknown GUID returns `None`. A top-level path has no outer.
+
 **Callbacks are provisional until `read` returns successfully.** A later
 container or frame error cannot undo records already delivered. If publishing
 partial output would be wrong for your application, stage it and commit only

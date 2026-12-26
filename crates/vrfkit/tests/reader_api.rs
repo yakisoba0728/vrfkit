@@ -541,3 +541,38 @@ fn consumer_error_outranks_a_later_schema_refusal_under_custom_limits() {
     }
     assert_eq!(calls, 2);
 }
+
+#[test]
+fn packet_schema_is_borrowed_before_later_declarations_even_if_time_moves_backwards() {
+    const TAGS: &str = "NetworkGameplayTagNodeIndex";
+    let mut frames = Vec::new();
+    for (channel, commands) in [
+        (2, vec![declare_export_group(1, TAGS, 4)]),
+        (3, vec![export_field_with_checksum(1, 3, "First", 42)]),
+        (4, vec![export_field_with_checksum(1, 3, "Second", 0)]),
+    ] {
+        frames.extend(frame_with_exports(
+            (5 - channel) as f32,
+            &commands,
+            &[],
+            0,
+            &[&unresolved_packet_with(channel, &[true])],
+        ));
+    }
+    let mut seen = Vec::new();
+    ReplayReader
+        .read(&replay(&frames), |event| {
+            if let ReplayEvent::Records(batch) = event {
+                let field = batch.schema.field(TAGS, 3);
+                assert_eq!(batch.schema.gameplay_tag(3), field.map(|(name, _)| name));
+                assert_eq!(batch.schema.field("networkgameplaytagnodeindex", 3), None);
+                seen.push(field.map(|(name, checksum)| (name.to_owned(), checksum)));
+            }
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [None, Some(("First".into(), 42)), Some(("Second".into(), 0))]
+    );
+}

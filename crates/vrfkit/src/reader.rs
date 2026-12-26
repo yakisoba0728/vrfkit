@@ -12,7 +12,7 @@ use vrf_export::{
 };
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
-use vrf_schema::SchemaLimits;
+use vrf_schema::{NetGuidCache, SchemaLimits};
 
 use crate::checkpoints::{
     CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointSummary,
@@ -131,6 +131,55 @@ impl ReadOptions {
     }
 }
 
+/// Read-only view of this stream's schema at the end of a packet. A
+/// checkpoint starts with its own tables. Lookups do not include updates
+/// from later packets, and cannot distinguish updates within one packet.
+/// The final partial flush sees the state at the end of that stream.
+#[derive(Clone, Copy)]
+pub struct PacketSchema<'a>(&'a NetGuidCache);
+
+impl std::fmt::Debug for PacketSchema<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacketSchema")
+            .field("groups", &self.0.group_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> PacketSchema<'a> {
+    /// Rendered field name and compatible checksum at a zero-based handle.
+    /// Requires the full case-sensitive group path. No leaf or alias fallback.
+    #[must_use]
+    pub fn field(self, path: &str, handle: u32) -> Option<(&'a str, u32)> {
+        let group = self.0.get_group_by_path(path)?;
+        let field = group.get_field(handle)?;
+        Some((&field.name, field.compatible_checksum))
+    }
+
+    /// Registered path and optional containing GUID. An unknown GUID has no
+    /// entry. A registered top-level path has an entry but no outer.
+    #[must_use]
+    pub fn guid(self, net_guid: u32) -> Option<(&'a str, Option<u32>)> {
+        Some((
+            self.0.get_path_by_guid(net_guid)?,
+            self.0.get_outer_guid(net_guid).map(|g| g.0),
+        ))
+    }
+
+    /// Gameplay tag name declared for this network index.
+    #[must_use]
+    pub fn gameplay_tag(self, index: u32) -> Option<&'a str> {
+        self.0.get_gameplay_tag_name(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> PacketSchema<'static> {
+        static EMPTY: std::sync::LazyLock<NetGuidCache> =
+            std::sync::LazyLock::new(NetGuidCache::new);
+        PacketSchema(&EMPTY)
+    }
+}
+
 /// Records from one packet, or rejected partials flushed at end of input.
 ///
 /// These are the same rows the CLI sends to its main-stream writers. Typed
@@ -140,6 +189,8 @@ impl ReadOptions {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ReplayRecords<'a> {
+    /// Borrowed declarations and GUIDs for this batch, including in checkpoints.
+    pub schema: PacketSchema<'a>,
     pub fields: &'a [FieldRecord],
     /// Selected identities, including any absent in this packet.
     pub wire_routes: crate::wire::Routes,
@@ -165,8 +216,9 @@ pub struct ReplayRecords<'a> {
 }
 
 impl<'a> ReplayRecords<'a> {
-    fn from_buffers(buffers: &'a RecordBuffers) -> Self {
+    fn from_buffers(buffers: &'a RecordBuffers, cache: &'a NetGuidCache) -> Self {
         Self {
+            schema: PacketSchema(cache),
             fields: &buffers.fields,
             wire_routes: buffers
                 .wire
@@ -521,6 +573,7 @@ impl RowCounts {
     fn emit(
         &mut self,
         buffers: &mut RecordBuffers,
+        cache: &NetGuidCache,
         consumer: &mut impl FnMut(ReplayEvent<'_>) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         // The sink leaves the pass label unset; the CLI writer sets it here
@@ -528,7 +581,7 @@ impl RowCounts {
         for partial in &mut buffers.partials {
             partial.source = "main";
         }
-        let batch = ReplayRecords::from_buffers(buffers);
+        let batch = ReplayRecords::from_buffers(buffers, cache);
         if !batch.is_empty() {
             consumer(ReplayEvent::Records(batch))?;
             self.fields += batch.fields.len() as u64;
@@ -571,8 +624,8 @@ pub(crate) fn read_checkpoint<'p>(
                 CheckpointOutput::GuidEntry(row) => CheckpointEvent::GuidEntry(row),
                 CheckpointOutput::ExportGroup(row) => CheckpointEvent::ExportGroup(row),
                 CheckpointOutput::ExportField(row) => CheckpointEvent::ExportField(row),
-                CheckpointOutput::Records(checkpoint, buffers) => {
-                    let records = ReplayRecords::from_buffers(buffers);
+                CheckpointOutput::Records(checkpoint, buffers, cache) => {
+                    let records = ReplayRecords::from_buffers(buffers, cache);
                     if records.is_empty() && buffers.checkpoint_blocks.is_empty() {
                         return Ok(());
                     }
@@ -620,8 +673,8 @@ fn read_main_stream(
     let unknown_chunks = chunks(&replay, &mut |chunk| {
         match chunk {
             Chunk::ReplayData(frames, unread) => {
-                pass.walk(frames, &mut stats, |buffers| {
-                    counts.emit(buffers, &mut consumer)
+                pass.walk(frames, &mut stats, |buffers, cache| {
+                    counts.emit(buffers, cache, &mut consumer)
                 })?;
                 replay_data_chunks += 1;
                 replay_data_trailing_bytes += unread as u64;
@@ -649,7 +702,7 @@ fn read_main_stream(
     })?;
 
     pass.finish();
-    counts.emit(&mut pass.buffers, &mut consumer)?;
+    counts.emit(&mut pass.buffers, &pass.cache, &mut consumer)?;
     let net_guids = net_guid_rows(&pass.cache);
 
     let summary = ReplaySummary {

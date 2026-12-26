@@ -110,6 +110,8 @@ fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
                     order.push("main-records");
                     assert_eq!(records.fields[0].packet_id, 0);
                     assert_eq!(records.fields[0].time_ms, 9000);
+                    assert_eq!(records.schema.field("SnapshotA", 1), None);
+                    assert_eq!(records.schema.guid(42), None);
                 }
                 ReplayEvent::Checkpoint(event) => match event {
                     CheckpointEvent::Metadata(metadata) => {
@@ -142,6 +144,17 @@ fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
                     } => {
                         order.push("checkpoint-records");
                         let index = checkpoint.identity.checkpoint_index;
+                        let path = if index == 0 { "SnapshotA" } else { "SnapshotB" };
+                        let other = if index == 0 { "SnapshotB" } else { "SnapshotA" };
+                        let schema = records.schema;
+                        assert_eq!(schema.field(path, 0), None);
+                        assert_eq!(schema.field(path, 1), Some(("Value_0", 0xdead_beef)));
+                        assert_eq!(schema.field(path, u32::MAX), None);
+                        assert_eq!(schema.field(other, 1), None);
+                        assert_eq!(schema.guid(42), Some((path, None)));
+                        assert_eq!(schema.guid(43), Some((path, Some(42))));
+                        assert_eq!(schema.gameplay_tag(1), None);
+                        assert!(!format!("{schema:?}").contains(path));
                         fields.extend_from_slice(records.fields);
                         assert_eq!(records.fields.len(), 1);
                         assert_eq!(records.fields[0].packet_id, 0);
