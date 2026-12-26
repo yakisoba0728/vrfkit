@@ -448,7 +448,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     // Every table and the manifest are complete and closed. A run that failed
     // before here dropped the guard, removing staging only.
     options.check()?;
-    output.publish()?;
+    output.publish(with_checkpoints)?;
     options.stage("complete");
     let manifest_path = destination.join(MANIFEST);
 

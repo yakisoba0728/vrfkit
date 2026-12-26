@@ -5,8 +5,9 @@
 //! output aside to `.{out}.vrfkit-previous-{pid}-{nonce}` in between. When
 //! the component would be too long, `{out}` is the reserved name `.` and
 //! the decimal nonce begins with a destination tag. `Drop`
-//! removes staging when decoding fails. A failed publication keeps completed
-//! staging for recovery and names it in the error. A killed
+//! removes incomplete output after a failed decode only if the directory
+//! contains regular export files alone. Publication checks the full set
+//! before moving any prior export and leaves staging on failure. A killed
 //! process (`Stop-Process -Force`, power loss, a console Ctrl+C: no handler is
 //! installed) runs no destructor and can leave incomplete tables. A kill
 //! between `publish`'s two renames strands the prior output, a
@@ -78,10 +79,10 @@ fn replaceable_name<'a>(destination: &'a Path, input: &Path) -> io::Result<&'a O
     Ok(file_name)
 }
 
-/// `publish` replaces the whole directory, deleting whatever else it holds:
-/// refused before anything is decoded or created.
+/// Refuse a destination holding unrelated entries before decoding or
+/// creating anything. A second check protects the backup at cleanup.
 fn refuse_foreign_entries(destination: &Path) -> io::Result<bool> {
-    let foreign = foreign_entries(destination).map_err(|error| {
+    let entries = directory_entries(destination).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -91,14 +92,14 @@ fn refuse_foreign_entries(destination: &Path) -> io::Result<bool> {
             ),
         )
     })?;
-    if foreign.count == 0 {
-        return Ok(foreign.nonempty);
+    if entries.foreign == 0 {
+        return Ok(!entries.outputs.is_empty());
     }
-    let them = if foreign.count == 1 { "it" } else { "them" };
+    let them = if entries.foreign == 1 { "it" } else { "them" };
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "export destination {} holds {foreign}; publishing \
+            "export destination {} holds {entries}; publishing \
              replaces the whole directory and would delete {them} -- choose a new or \
              empty directory, or remove {them} from this one",
             destination.display()
@@ -156,7 +157,7 @@ pub(super) struct OutputTransaction {
 impl OutputTransaction {
     /// Create an empty, uniquely named staging directory beside `destination`,
     /// after refusing a destination that holds anything an export does not
-    /// write ([`foreign_entries`]), protecting `input` from replacement, and
+    /// write ([`directory_entries`]), protecting `input` from replacement, and
     /// naming what earlier exports left beside it ([`report_leftovers`]).
     pub(super) fn begin(destination: &Path, input: &Path) -> io::Result<Self> {
         Self::begin_reporting_to(destination, input, &mut io::stderr())
@@ -218,25 +219,23 @@ impl OutputTransaction {
     /// directory is in place is the backup removed. Every error names the step,
     /// its paths and what became of the run's output, and keeps the OS error's
     /// kind.
-    pub(super) fn publish(self) -> io::Result<()> {
-        self.publish_reporting_to(&mut io::stderr())
-    }
-
-    /// [`publish`](Self::publish), with its warnings written to `warnings`,
-    /// so a test reads exactly the lines an operator would.
-    fn publish_reporting_to(self, warnings: &mut dyn Write) -> io::Result<()> {
-        self.publish_with(warnings, rename, sync_directory)
+    pub(super) fn publish(self, checkpoints: bool) -> io::Result<()> {
+        self.publish_with(checkpoints, &mut io::stderr(), rename, sync_directory)
     }
 
     fn publish_with(
         mut self,
+        checkpoints: bool,
         warnings: &mut dyn Write,
         mut move_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        // From here on the output is complete. Drop must leave a recoverable
-        // directory even if the first rename, a sync, or rollback itself fails.
+        // Writers have closed. Keep staging even on a changed directory,
+        // failed rename, sync failure or unsuccessful rollback.
         self.discard_staging = false;
+        directory_entries(&self.staging)
+            .and_then(|entries| entries.check_staging(checkpoints))
+            .map_err(|error| io_at(&self.staging, error))?;
         self.commit(warnings, &mut move_dir, &mut sync)
             .map_err(|error| {
                 if matches!(self.staging.try_exists(), Ok(false)) {
@@ -446,8 +445,8 @@ fn resolve_link(destination: &Path) -> io::Result<Option<PathBuf>> {
 /// the backup is checked again as exactly what is about to be deleted: a
 /// foreign entry in it, or a listing that fails, keeps all of it.
 fn discard_prior_output(backup: &Path) -> Option<String> {
-    let foreign = match foreign_entries(backup) {
-        Ok(foreign) => foreign,
+    let entries = match directory_entries(backup) {
+        Ok(entries) => entries,
         Err(error) => {
             return Some(format!(
                 "prior-output backup {} could not be listed to check that it holds only export \
@@ -456,15 +455,15 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
             ));
         }
     };
-    if foreign.count != 0 {
+    if entries.foreign != 0 {
         return Some(format!(
-            "the prior output it replaced gained {foreign} while this \
+            "the prior output it replaced gained {entries} while this \
              export ran; it was kept, not deleted, at {} -- move what you need out of it, then \
              delete it",
             backup.display()
         ));
     }
-    if foreign.nonempty {
+    if !entries.outputs.is_empty() {
         if let Err(error) = check_manifest(backup) {
             return Some(format!(
                 "kept prior output at {}: {error}",
@@ -472,7 +471,7 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
             ));
         }
     }
-    remove_generated(backup).err().map(|error| {
+    entries.remove(backup).err().map(|error| {
         format!(
             "prior-output backup {} could not be removed: {error}",
             backup.display()
@@ -481,19 +480,25 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
 }
 
 impl Drop for OutputTransaction {
-    /// Remove only incomplete staging and report cleanup failures.
-    /// `writeln!`, not `eprintln!`, which panics on a failed stderr write --
-    /// an abort inside an unwind.
     fn drop(&mut self) {
-        if !self.discard_staging {
+        self.discard(&mut io::stderr());
+    }
+}
+
+impl OutputTransaction {
+    /// Remove incomplete output at most once and report cleanup failures.
+    fn discard(&mut self, warnings: &mut dyn Write) {
+        if !std::mem::take(&mut self.discard_staging) {
             return;
         }
-        if let Err(error) = remove_generated(&self.staging) {
+        if let Err(error) =
+            directory_entries(&self.staging).and_then(|entries| entries.remove(&self.staging))
+        {
             warning(
-                &mut io::stderr(),
+                warnings,
                 &format!(
                     "warning: unpublished staging directory {} could not be removed: {error}; \
-                     it is not an export -- delete it once no export to {} is running",
+                     check the contents once no export to {} is running",
                     self.staging.display(),
                     self.destination.display()
                 ),
@@ -598,8 +603,8 @@ fn leftover_warning(
     } else if kind == STAGING {
         format!(
             "warning: {} is the staging directory of an export to {} that was interrupted or \
-             is still running; it is not an export and is left in place -- delete it once no \
-             export to that destination is running",
+             is still running; it is not an export and is left in place -- check the contents \
+             once no export to that destination is running",
             path.display(),
             destination.display()
         )
@@ -615,21 +620,23 @@ fn leftover_warning(
     } else {
         // A backup `discard_prior_output` kept can hold the user's files: name
         // them, and do not advise deleting it like a backup of export output.
-        let (also, advice) = match foreign_entries(path) {
-            Ok(foreign)
-                if foreign.count == 0 && foreign.nonempty && check_manifest(path).is_err() =>
+        let (also, advice) = match directory_entries(path) {
+            Ok(entries)
+                if entries.foreign == 0
+                    && !entries.outputs.is_empty()
+                    && check_manifest(path).is_err() =>
             {
                 (
                     String::from(", with no recognised vrfkit manifest.json"),
                     "check the contents before deleting it",
                 )
             }
-            Ok(foreign) if foreign.count == 0 => (
+            Ok(entries) if entries.foreign == 0 => (
                 String::new(),
                 "delete it once no export to that destination is running",
             ),
-            Ok(foreign) => (
-                format!(", and {foreign}"),
+            Ok(entries) => (
+                format!(", and {entries}"),
                 "move what you need out of it, then delete it once no export to that \
                  destination is running",
             ),
@@ -648,26 +655,56 @@ fn leftover_warning(
 }
 
 /// Every name an export writes into its directory.
-fn output_names() -> impl Iterator<Item = &'static str> {
+fn output_names(checkpoints: bool) -> impl Iterator<Item = &'static str> {
     MAIN_TABLES
         .into_iter()
-        .chain(CHECKPOINT_TABLES)
+        .chain(CHECKPOINT_TABLES.into_iter().filter(move |_| checkpoints))
         .chain([MANIFEST])
 }
 
-/// Count every entry but keep just the eight names that appear in the
-/// diagnostic. Compare native names before any lossy display conversion.
+/// Record regular export files and count all other entries. Keep only
+/// the first eight unrelated names, compared before any lossy conversion.
 #[derive(Default)]
-struct ForeignEntries {
-    nonempty: bool,
-    count: usize,
+struct DirectoryEntries {
+    outputs: Vec<&'static str>,
+    foreign: usize,
     first: Vec<OsString>,
 }
 
-impl ForeignEntries {
+impl DirectoryEntries {
+    /// The writer closed every required file. Verify the exact set again
+    /// before moving any previous output or changing staging permissions.
+    fn check_staging(&self, checkpoints: bool) -> io::Result<()> {
+        let reason = if self.foreign != 0 {
+            format!("staging holds {self}")
+        } else if let Some(name) = output_names(checkpoints).find(|n| !self.outputs.contains(n)) {
+            format!("staging is missing {name}")
+        } else if self.outputs.len() != output_names(checkpoints).count() {
+            String::from("staging holds unexpected checkpoint output")
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::new(io::ErrorKind::InvalidData, reason))
+    }
+
+    /// Never recursively remove a directory. A new entry appearing after
+    /// this listing prevents directory removal and survives for inspection.
+    fn remove(self, path: &Path) -> io::Result<()> {
+        if self.foreign != 0 {
+            return Err(io::Error::other(self.to_string()));
+        }
+        for name in self.outputs {
+            fs::remove_file(path.join(name))?;
+        }
+        match fs::remove_dir(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     fn push(&mut self, name: OsString) {
         const SHOWN: usize = 8;
-        self.count += 1;
+        self.foreign += 1;
         let index = self.first.partition_point(|seen| seen < &name);
         if index < SHOWN {
             if self.first.len() == SHOWN {
@@ -678,18 +715,22 @@ impl ForeignEntries {
     }
 }
 
-impl fmt::Display for ForeignEntries {
+impl fmt::Display for DirectoryEntries {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let noun = if self.count == 1 { "entry" } else { "entries" };
-        write!(f, "{} {noun} an export does not write (", self.count)?;
+        let noun = if self.foreign == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        write!(f, "{} {noun} an export does not write (", self.foreign)?;
         for (index, name) in self.first.iter().enumerate() {
             if index != 0 {
                 f.write_str(", ")?;
             }
             f.write_str(&name.to_string_lossy())?;
         }
-        if self.count > self.first.len() {
-            write!(f, ", and {} more", self.count - self.first.len())?;
+        if self.foreign > self.first.len() {
+            write!(f, ", and {} more", self.foreign - self.first.len())?;
         }
         f.write_str(")")
     }
@@ -702,25 +743,25 @@ impl fmt::Display for ForeignEntries {
 /// symlink bearing a table's name, and Explorer's `desktop.ini` and
 /// `Thumbs.db`. Names compare exactly, case included. The leftovers this
 /// module names are siblings of the destination, never entries of it.
-fn foreign_entries(directory: &Path) -> io::Result<ForeignEntries> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
+fn directory_entries(directory: &Path) -> io::Result<DirectoryEntries> {
+    match fs::symlink_metadata(directory) {
+        Ok(info) if info.is_dir() => {}
+        Ok(_) => return Err(io::Error::from(io::ErrorKind::NotADirectory)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(ForeignEntries::default());
+            return Ok(DirectoryEntries::default());
         }
         Err(error) => return Err(error),
-    };
-    let mut foreign = ForeignEntries::default();
-    for entry in entries {
+    }
+    let mut entries = DirectoryEntries::default();
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        foreign.nonempty = true;
-        let is_output = entry.file_type()?.is_file() && output_names().any(|output| name == output);
-        if !is_output {
-            foreign.push(name);
+        match output_names(true).find(|&output| name == output) {
+            Some(output) if entry.file_type()?.is_file() => entries.outputs.push(output),
+            _ => entries.push(name),
         }
     }
-    Ok(foreign)
+    Ok(entries)
 }
 
 // Leave 49 bytes in a 255-byte component for the leading dot, infix,
@@ -847,23 +888,10 @@ fn unique_sibling(destination: &Path, kind: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Remove only paths this module generated, never derived from a glob or an
-/// environment variable; `remove_dir_all` does not follow directory symlinks.
-/// A prior-output backup has a generated name but the user's contents, so it
-/// comes here only once [`discard_prior_output`] found nothing foreign in it.
-fn remove_generated(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CHECKPOINT_TABLES, ForeignEntries, MANIFEST, OutputTransaction, PREVIOUS, STAGING,
+        CHECKPOINT_TABLES, DirectoryEntries, MANIFEST, OutputTransaction, PREVIOUS, STAGING,
         generated_kind, generated_name, output_names,
     };
     use std::ffi::{OsStr, OsString};
@@ -887,6 +915,13 @@ mod tests {
                     .is_some_and(|name| name.contains(".vrfkit-staging-"))
             })
             .collect()
+    }
+
+    fn stage(path: &Path, manifest: &[u8]) {
+        for name in super::MAIN_TABLES {
+            fs::write(path.join(name), b"table").unwrap();
+        }
+        fs::write(path.join(MANIFEST), manifest).unwrap();
     }
 
     /// `root/{name}`, holding the manifest of a prior complete export.
@@ -924,9 +959,9 @@ mod tests {
             transaction.destination.as_os_str(),
             root.path().join("export").as_os_str()
         );
-        fs::write(transaction.path().join("manifest.json"), b"complete").unwrap();
+        stage(transaction.path(), b"complete");
         transaction
-            .publish()
+            .publish(false)
             .expect("`export/.` must publish like `export`");
 
         assert_eq!(
@@ -950,8 +985,8 @@ mod tests {
         let target = fs::canonicalize(disk.join("target")).unwrap();
         assert_eq!(transaction.link_target(), Some(target.as_path()));
         assert_eq!(transaction.path().parent(), target.parent());
-        fs::write(transaction.path().join(MANIFEST), b"new complete").unwrap();
-        transaction.publish().unwrap();
+        stage(transaction.path(), b"new complete");
+        transaction.publish(false).unwrap();
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read(target.join(MANIFEST)).unwrap(), b"new complete");
@@ -1012,16 +1047,147 @@ mod tests {
     }
 
     #[test]
+    fn an_aborted_export_leaves_unrelated_staging_entries_alone() {
+        let root = TestDir::temp();
+        let destination = prior_output(&root, "export");
+        let (mut transaction, _) = begin_capturing(&destination);
+        let staging = transaction.path().to_owned();
+        let notes = staging.join(CHECKPOINT_TABLES[0]).join("notes.txt");
+        fs::create_dir(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, b"keep me").unwrap();
+        fs::write(staging.join(super::MAIN_TABLES[0]), b"partial").unwrap();
+        let mut warnings = Vec::new();
+        transaction.discard(&mut warnings);
+        assert!(
+            String::from_utf8(warnings)
+                .unwrap()
+                .contains("check the contents")
+        );
+        drop(transaction);
+        assert_eq!(fs::read(&notes).unwrap(), b"keep me");
+        let (_, warnings) = begin_capturing(&destination);
+        assert!(warnings.contains("check the contents"), "{warnings}");
+        assert!(!warnings.contains("delete it once"), "{warnings}");
+        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+    }
+
+    #[test]
+    fn a_file_replacing_staging_survives_an_abort() {
+        let root = TestDir::temp();
+        let (mut transaction, _) = begin_capturing(&root.path().join("export"));
+        let staging = transaction.path().to_owned();
+        fs::remove_dir(&staging).unwrap();
+        fs::write(&staging, b"keep me").unwrap();
+        let mut warnings = Vec::new();
+        transaction.discard(&mut warnings);
+        assert!(
+            String::from_utf8(warnings)
+                .unwrap()
+                .contains("check the contents")
+        );
+        drop(transaction);
+        assert_eq!(fs::read(staging).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn incomplete_or_unrelated_staging_is_never_published_over_a_prior_export() {
+        for missing in [false, true] {
+            let root = TestDir::temp();
+            let destination = prior_output(&root, "export");
+            let (transaction, _) = begin_capturing(&destination);
+            let staging = transaction.path().to_owned();
+            if !missing {
+                stage(&staging, b"new complete");
+                fs::write(staging.join("notes.txt"), b"keep me").unwrap();
+            }
+            let error = transaction.publish(false).unwrap_err();
+            assert!(error.to_string().contains(&staging.display().to_string()));
+            assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+            assert!(staging.is_dir());
+            if !missing {
+                assert_eq!(fs::read(staging.join("notes.txt")).unwrap(), b"keep me");
+            }
+        }
+    }
+
+    #[test]
+    fn publication_requires_every_requested_table_and_no_extra_checkpoint_output() {
+        for checkpoints in [false, true] {
+            for missing in output_names(checkpoints) {
+                let root = TestDir::temp();
+                let destination = prior_output(&root, "export");
+                let (transaction, _) = begin_capturing(&destination);
+                for name in output_names(checkpoints).filter(|&name| name != missing) {
+                    fs::write(transaction.path().join(name), b"complete").unwrap();
+                }
+                let error = transaction.publish(checkpoints).unwrap_err();
+                assert!(error.to_string().contains(missing), "{error}");
+                assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+            }
+        }
+        let root = TestDir::temp();
+        let destination = root.path().join("export");
+        let (transaction, _) = begin_capturing(&destination);
+        stage(transaction.path(), b"complete");
+        fs::write(transaction.path().join(CHECKPOINT_TABLES[0]), b"stale").unwrap();
+        assert!(transaction.publish(false).is_err());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn cleanup_never_descends_into_an_entry_created_after_the_listing() {
+        let root = TestDir::temp();
+        let path = prior_output(&root, "backup");
+        let files = super::directory_entries(&path).unwrap();
+        let notes = path.join("after").join("notes.txt");
+        fs::create_dir(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, b"keep me").unwrap();
+        assert!(files.remove(&path).is_err());
+        assert_eq!(fs::read(notes).unwrap(), b"keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_replaced_by_a_directory_link_is_neither_published_nor_cleaned() {
+        let root = TestDir::temp();
+        let target = prior_output(&root, "unrelated");
+        stage(&target, PRIOR);
+        for abort in [true, false] {
+            let destination = root.path().join("export");
+            let (mut transaction, _) = begin_capturing(&destination);
+            let staging = transaction.path().to_owned();
+            fs::remove_dir(&staging).unwrap();
+            std::os::unix::fs::symlink(&target, &staging).unwrap();
+            if abort {
+                let mut warnings = Vec::new();
+                transaction.discard(&mut warnings);
+                assert!(
+                    String::from_utf8(warnings)
+                        .unwrap()
+                        .contains("check the contents")
+                );
+                drop(transaction);
+            } else {
+                assert!(transaction.publish(false).is_err());
+            }
+            assert!(staging.is_symlink());
+            assert!(!destination.exists());
+            assert_eq!(fs::read(target.join(MANIFEST)).unwrap(), PRIOR);
+        }
+    }
+
+    #[test]
     fn a_failed_rename_keeps_completed_staging_and_restores_any_prior_output() {
         for failure in [1, 2] {
             let root = TestDir::temp();
             let destination = prior_output(&root, "export");
             let (transaction, _) = begin_capturing(&destination);
             let staging = transaction.path().to_owned();
-            fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+            stage(&staging, b"new complete");
             let mut renames = 0;
             let error = transaction
                 .publish_with(
+                    false,
                     &mut Vec::new(),
                     |from, to| {
                         renames += 1;
@@ -1065,9 +1231,10 @@ mod tests {
         let destination = root.path().join("export");
         let (transaction, _) = begin_capturing(&destination);
         let staging = transaction.path().to_owned();
-        fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+        stage(&staging, b"new complete");
         let error = transaction
             .publish_with(
+                false,
                 &mut Vec::new(),
                 |_, _| Err(io::ErrorKind::NotFound.into()),
                 super::sync_directory,
@@ -1096,10 +1263,11 @@ mod tests {
         let destination = prior_output(&root, "export");
         let (transaction, _) = begin_capturing(&destination);
         let staging = transaction.path().to_owned();
-        fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+        stage(&staging, b"new complete");
         let mut backup = PathBuf::new();
         let error = transaction
             .publish_with(
+                false,
                 &mut Vec::new(),
                 |from, to| {
                     if from == destination {
@@ -1127,16 +1295,16 @@ mod tests {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
         let (transaction, _) = begin_capturing(&destination);
-        let stage = transaction.path().to_owned();
-        fs::write(stage.join(MANIFEST), b"new complete").unwrap();
+        let staging = transaction.path().to_owned();
+        stage(&staging, b"new complete");
         fs::write(destination.join(MANIFEST), b"unrelated").unwrap();
-        let error = transaction.publish().unwrap_err();
+        let error = transaction.publish(false).unwrap_err();
         assert!(
             error.to_string().contains("vrfkit manifest.json"),
             "{error}"
         );
         assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), b"unrelated");
-        assert_eq!(fs::read(stage.join(MANIFEST)).unwrap(), b"new complete");
+        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
     }
 
     #[test]
@@ -1146,10 +1314,10 @@ mod tests {
             let destination = prior_output(&root, "export");
             let (transaction, _) = begin_capturing(&destination);
             let staging = transaction.path().to_owned();
-            fs::write(staging.join(MANIFEST), b"new complete").unwrap();
+            stage(&staging, b"new complete");
             let mut calls = 0;
             let mut warnings = Vec::new();
-            let result = transaction.publish_with(&mut warnings, super::rename, |path| {
+            let result = transaction.publish_with(false, &mut warnings, super::rename, |path| {
                 calls += 1;
                 assert_eq!(path, if calls == 1 { &staging } else { root.path() });
                 if calls == fail_at {
@@ -1248,7 +1416,7 @@ mod tests {
         let destination = prior_output(&root, "export");
 
         let (transaction, _) = begin_capturing(&destination);
-        fs::write(transaction.path().join("manifest.json"), b"new complete").unwrap();
+        stage(transaction.path(), b"new complete");
         let holder = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -1256,7 +1424,7 @@ mod tests {
             .open(&destination)
             .expect("hold the destination directory open without sharing");
         let error = transaction
-            .publish()
+            .publish(false)
             .expect_err("a destination held without FILE_SHARE_DELETE cannot be moved aside");
         drop(holder);
 
@@ -1316,8 +1484,8 @@ mod tests {
         );
         assert!(warnings.contains("not an export"), "{warnings}");
 
-        fs::write(transaction.path().join("manifest.json"), b"new complete").unwrap();
-        transaction.publish().unwrap();
+        stage(transaction.path(), b"new complete");
+        transaction.publish(false).unwrap();
         assert_eq!(
             fs::read(destination.join("manifest.json")).unwrap(),
             b"new complete"
@@ -1353,8 +1521,8 @@ mod tests {
         );
         assert!(!destination.exists(), "begin must not resurrect a backup");
 
-        fs::write(transaction.path().join("manifest.json"), b"new complete").unwrap();
-        transaction.publish().unwrap();
+        stage(transaction.path(), b"new complete");
+        transaction.publish(false).unwrap();
         assert_eq!(fs::read(stranded.join("manifest.json")).unwrap(), PRIOR);
     }
 
@@ -1373,10 +1541,10 @@ mod tests {
             "the second export must see the first's staging: {warnings}"
         );
 
-        fs::write(first.path().join("manifest.json"), PRIOR).unwrap();
-        fs::write(second.path().join("manifest.json"), b"second").unwrap();
-        first.publish().unwrap();
-        second.publish().unwrap();
+        stage(first.path(), PRIOR);
+        stage(second.path(), b"second");
+        first.publish(false).unwrap();
+        second.publish(false).unwrap();
         assert_eq!(
             fs::read(destination.join("manifest.json")).unwrap(),
             b"second"
@@ -1443,8 +1611,8 @@ mod tests {
         let other = root.path().join(format!("{}b", &long[..254]));
         let (_third, quiet) = begin_capturing(&other);
         assert!(quiet.is_empty(), "{quiet}");
-        fs::write(second.path().join(MANIFEST), b"replacement").unwrap();
-        second.publish().unwrap();
+        stage(second.path(), b"replacement");
+        second.publish(false).unwrap();
         assert_eq!(
             fs::read(destination.join(MANIFEST)).unwrap(),
             b"replacement"
@@ -1470,16 +1638,18 @@ mod tests {
         let root = TestDir::temp();
         let destination = root.path().join("export");
         fs::create_dir(&destination).unwrap();
-        for name in output_names() {
+        for name in output_names(true) {
             fs::write(destination.join(name), b"old").unwrap();
         }
         fs::write(destination.join(MANIFEST), PRIOR).unwrap();
 
         let (transaction, warnings) = begin_capturing(&destination);
         assert_eq!(warnings, "", "a prior export is not a leftover");
-        fs::write(transaction.path().join(MANIFEST), b"new complete").unwrap();
+        stage(transaction.path(), b"new complete");
         let mut warnings = Vec::new();
-        transaction.publish_reporting_to(&mut warnings).unwrap();
+        transaction
+            .publish_with(false, &mut warnings, super::rename, super::sync_directory)
+            .unwrap();
 
         assert_eq!(
             fs::read(destination.join(MANIFEST)).unwrap(),
@@ -1534,10 +1704,12 @@ mod tests {
         let destination = prior_output(&root, "export");
 
         let (transaction, _) = begin_capturing(&destination);
-        fs::write(transaction.path().join(MANIFEST), b"new complete").unwrap();
+        stage(transaction.path(), b"new complete");
         fs::write(destination.join("notes.txt"), b"saved mid-run").unwrap();
         let mut warnings = Vec::new();
-        transaction.publish_reporting_to(&mut warnings).unwrap();
+        transaction
+            .publish_with(false, &mut warnings, super::rename, super::sync_directory)
+            .unwrap();
 
         assert_eq!(
             fs::read(destination.join(MANIFEST)).unwrap(),
@@ -1612,7 +1784,7 @@ mod tests {
     /// The list stops after a few names; the count never does.
     #[test]
     fn a_long_list_of_foreign_entries_names_the_first_and_counts_the_rest() {
-        let mut names = ForeignEntries::default();
+        let mut names = DirectoryEntries::default();
         names.push(OsString::from("f9"));
         assert_eq!(names.to_string(), "1 entry an export does not write (f9)");
         for index in (0..9).rev() {

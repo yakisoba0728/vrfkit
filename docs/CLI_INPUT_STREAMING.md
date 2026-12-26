@@ -70,11 +70,17 @@ handles do not provide an immutable snapshot. A detected length change or
 read failure aborts the command; same-length concurrent rewrites are not
 guaranteed to be detected. Use a stable local copy when the source may change.
 
-Export continues to stage every output and publish only after both passes
-and every writer have succeeded. A late container, checkpoint or I/O error
-discards staging and leaves a previous export in place. A main-pass error
-waits for the checkpoint worker and takes precedence. Failure to start a
-writer or checkpoint worker also discards staging and identifies the worker.
+Before moving a previous export, the driver verifies that staging contains
+the manifest, every requested table and no other entries. Each must be a
+regular file. If this check fails, both directories stay in place. Cleanup
+of incomplete staging and previous exports removes only recognized files.
+An unrelated entry, a replaced directory or a failed listing causes the
+driver to keep the directory for inspection. Keep output directories
+unchanged during an export. These checks do not lock the filesystem.
+
+A main-pass failure waits for the checkpoint worker and takes precedence.
+A late container, checkpoint, writer or worker startup error triggers staging
+cleanup and leaves a previous export in place. Startup errors name the worker.
 On systems with thread limits, `export --low-resource` runs the writers
 and both passes on the calling thread. Prefetch
 cancellation is cooperative: a helper can finish its current decompression
