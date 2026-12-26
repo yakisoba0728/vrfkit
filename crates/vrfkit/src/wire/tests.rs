@@ -78,7 +78,7 @@ fn asset_offsets_require_the_exact_branch_and_property_declarations() {
     ] {
         let mut cache = NetGuidCache::new();
         let fields = words(&mut cache, GUN, offset);
-        let mut capture = Capture::new(&format!("++Ares-Core+release-{branch}"));
+        let mut capture = Capture::new(&format!("++Ares-Core+release-{branch}"), Routes::ALL);
         capture.block(&cache, &fields);
         assert_eq!(
             capture.rows,
@@ -127,7 +127,7 @@ fn asset_offsets_require_the_exact_branch_and_property_declarations() {
     ] {
         let mut cache = NetGuidCache::new();
         let fields = words(&mut cache, path, slot);
-        let mut capture = Capture::new(BUILD);
+        let mut capture = Capture::new(BUILD, Routes::ALL);
         capture.block(&cache, &fields);
         assert_eq!(capture.rows[0].value, Err(Error::Declaration));
     }
@@ -138,7 +138,7 @@ fn adjacent_assets_never_cross_block_or_actor_boundaries() {
     let mut cache = NetGuidCache::new();
     let fields = words(&mut cache, GUN, 25);
     for split in 1..4 {
-        let mut capture = Capture::new(BUILD);
+        let mut capture = Capture::new(BUILD, Routes::ALL);
         capture.block(&cache, &fields[..split]);
         capture.block(&cache, &fields);
         assert_eq!(capture.rows.len(), 2);
@@ -149,7 +149,7 @@ fn adjacent_assets_never_cross_block_or_actor_boundaries() {
         assert_eq!((totals.wire_errors, totals.consumed_bits), (2, 0));
     }
     for change in 0..11 {
-        let mut capture = Capture::new(BUILD);
+        let mut capture = Capture::new(BUILD, Routes::ALL);
         let mut broken = fields.clone();
         let row = &mut broken[2];
         match change {
@@ -191,7 +191,7 @@ fn sparse_updates_have_independent_refusals_and_explicit_empty_values() {
         "++Ares-Core+release-12.10",
         "++Ares-Core+release-13.03",
     ] {
-        let mut capture = Capture::new(branch);
+        let mut capture = Capture::new(branch, Routes::ALL);
         capture.block(&cache, std::slice::from_ref(&valid));
         assert_eq!(capture.rows[0].value, Err(Error::Unmeasured));
         assert_eq!(capture.counts.get(Route::MultiContents).unmeasured, 1);
@@ -200,7 +200,7 @@ fn sparse_updates_have_independent_refusals_and_explicit_empty_values() {
     bad_crc.compatible_checksum = None;
     let mut bad_raw = valid.clone();
     bad_raw.raw_bits = None;
-    let mut capture = Capture::new(BUILD);
+    let mut capture = Capture::new(BUILD, Routes::ALL);
     capture.block(
         &cache,
         &[field(MULTI, 0, "Other", 0, &[]), bad_crc, bad_raw, valid],
@@ -263,7 +263,7 @@ fn parameter_handles_are_checked_separately_from_the_function_slot() {
         &bits.finish().0,
     );
     let mut rows = words(&mut cache, GUN, 25);
-    let mut capture = Capture::new(BUILD);
+    let mut capture = Capture::new(BUILD, Routes::ALL);
     rows.push(rpc.clone());
     capture.rpc(&cache, &rows, params, 17);
     for (group, idx) in [(params, 16), (cnc, 17)] {
@@ -317,7 +317,7 @@ fn reward_parent_and_all_static_indices_move_together() {
             .finish()
             .0;
         let reward = |raw: &[u8]| field(path, parent, "TrackedRewards", 976048801, raw);
-        let mut capture = Capture::new(&branch);
+        let mut capture = Capture::new(&branch, Routes::ALL);
         capture.block(
             &cache,
             &[reward(&[2, 0, 0]), reward(&write), reward(&[0, 0])],
@@ -337,7 +337,7 @@ fn reward_parent_and_all_static_indices_move_together() {
         } else {
             "++Ares-Core+release-11.06"
         };
-        let mut wrong = Capture::new(other);
+        let mut wrong = Capture::new(other, Routes::ALL);
         wrong.block(&cache, &[reward(&write)]);
         assert_eq!(wrong.rows[0].value, Err(Error::Declaration));
         for i in 0..members.len() {
@@ -356,5 +356,84 @@ fn reward_parent_and_all_static_indices_move_together() {
         }
         let c = capture.counts.get(Route::TrackedRewards);
         assert_eq!((c.observed, c.decoded, c.declaration_refusals), (33, 3, 30));
+    }
+}
+
+#[test]
+fn every_selection_matches_a_filtered_full_pass_even_for_bad_and_split_rows() {
+    let mut cache = NetGuidCache::new();
+    let mut fields = words(&mut cache, GUN, 25);
+    declare(
+        &mut cache,
+        2,
+        MULTI,
+        1,
+        &[("MultiContents", 3216223256), ("MultiContents", 31807053)],
+    );
+    fields.push(field(MULTI, 1, "MultiContents", 3216223256, &[0, 0]));
+    fields.push(field(MULTI, 1, "MultiContents", 3216223256, &[0]));
+    fields.extend_from_within(0..4);
+    fields.push(field(
+        "Wrong",
+        4,
+        "TriggerVOLineToTeam.SpecificAllies",
+        1,
+        &[],
+    ));
+    fields.extend_from_within(0..5);
+    let run = |routes| {
+        let mut c = Capture::new(BUILD, routes);
+        c.block(&cache, &fields[..6]);
+        c.block(&cache, &fields[..8]);
+        c.rpc(&cache, &fields[..11], "Wrong", 1);
+        c.block(&cache, &fields);
+        assert_eq!(c.start, fields.len());
+        c
+    };
+    let all = run(Routes::ALL);
+    assert_eq!(all.rows.len(), 8);
+    assert_eq!(all.counts.get(Route::Skin).wire_errors, 2);
+    assert_eq!(all.counts.get(Route::MultiContents).wire_errors, 1);
+    assert_eq!(
+        all.counts.get(Route::SpecificAllies).declaration_refusals,
+        1
+    );
+    let three = [Route::Skin, Route::MultiContents, Route::SpecificAllies];
+    for mask in 0..8 {
+        let names = three
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| (mask & (1 << i) != 0).then_some(r))
+            .collect::<Vec<_>>();
+        let routes = Routes::only(&names);
+        let selected = run(routes);
+        assert!(
+            selected
+                .rows
+                .iter()
+                .eq(all.rows.iter().filter(|r| names.contains(&r.route)))
+        );
+        for (route, c) in selected.counts.iter() {
+            if names.contains(&route) {
+                assert_eq!(c, all.counts.get(route));
+            } else {
+                assert_eq!(*c, RouteCounts::default());
+            }
+        }
+    }
+}
+
+#[test]
+fn complete_call_capture_requires_the_matching_route() {
+    let bits = BitReader::new(&[0]);
+    for (name, required) in [
+        (INPUT_RPC, Route::InputCapture),
+        (MELEE_RPC, Route::MeleeImpact),
+        (STOP_RPC, Route::EffectStop),
+    ] {
+        for route in Route::ALL {
+            let call = Call::capture(name, &bits, Routes::only(&[route]));
+            assert_eq!(call.is_some(), route == required);
+        }
     }
 }

@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use std::convert::Infallible;
-use vrfkit::wire::{Counts, Error, Route, Value};
+use vrfkit::wire::{Counts, Error, Route, Routes, Value};
 use vrfkit::{CheckpointEvent, ReadOptions, ReplayEvent, ReplayReader, ValidationVerdict};
 
 /// Three independent copies of one call. The middle scope declares a
@@ -76,13 +76,14 @@ fn replay() -> Vec<u8> {
     data
 }
 
-fn check_counts(counts: Option<&Counts>, enabled: bool, valid: bool) {
-    assert_eq!(counts.is_some(), enabled);
+fn check_counts(counts: Option<&Counts>, routes: Routes, valid: bool) {
+    assert_eq!(counts.is_some(), routes != Routes::NONE);
     if let Some(counts) = counts {
+        assert_eq!(counts.routes, routes);
         assert!(counts.iter().map(|(route, _)| route).eq(Route::ALL));
         for (route, c) in counts.iter() {
             assert_eq!(c, counts.get(route));
-            if route != Route::TeamSwitches {
+            if route != Route::TeamSwitches || !routes.contains(route) {
                 assert_eq!(*c, Default::default());
                 continue;
             }
@@ -102,12 +103,18 @@ fn check_counts(counts: Option<&Counts>, enabled: bool, valid: bool) {
 fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
     let data = replay();
     let mut observations = Vec::new();
-    for enabled in [false, true] {
+    let base = ReadOptions::default().with_checkpoints(true);
+    for options in [
+        base,
+        base.with_wire_values(true),
+        base.with_wire_routes(&[Route::TeamSwitches, Route::TeamSwitches]),
+        base.with_wire_values(true)
+            .with_wire_routes(&[Route::AllSwitches, Route::Skin]),
+        base.with_wire_values(true).with_wire_routes(&[]),
+    ] {
+        let routes = options.wire_routes;
         let mut batches = Vec::new();
         let mut scopes = Vec::new();
-        let options = ReadOptions::default()
-            .with_checkpoints(true)
-            .with_wire_values(enabled);
         let summary = ReplayReader
             .read_with_options(&data, options, |event| {
                 let (batch, index) = match event {
@@ -120,7 +127,7 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
                     ReplayEvent::Checkpoint(CheckpointEvent::Summary(s)) => {
                         check_counts(
                             s.wire_counts.as_ref(),
-                            enabled,
+                            routes,
                             s.metadata.identity.checkpoint_index != 0,
                         );
                         return Ok::<(), Infallible>(());
@@ -128,9 +135,10 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
                     _ => return Ok(()),
                 };
                 batches.push(format!("{:?}", batch.fields));
-                assert_eq!(batch.wire_values.is_some(), enabled);
+                assert_eq!(batch.wire_routes, routes);
+                assert_eq!(batch.wire_values.is_some(), routes != Routes::NONE);
                 if let Some(rows) = batch.wire_values {
-                    if batch.fields.is_empty() {
+                    if batch.fields.is_empty() || !routes.contains(Route::TeamSwitches) {
                         assert!(rows.is_empty());
                         return Ok(());
                     }
@@ -161,11 +169,68 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
             .unwrap();
         assert_eq!(summary.block_verdict(), ValidationVerdict::Passed);
         assert_eq!(summary.checkpoints.chunks, 2);
-        check_counts(summary.wire_counts.as_ref(), enabled, true);
-        if enabled {
+        check_counts(summary.wire_counts.as_ref(), routes, true);
+        if routes.contains(Route::TeamSwitches) {
             assert_eq!(scopes, [None, Some(0), Some(1)]);
         }
         observations.push((batches, summary.network.counters(), summary.decode_counters));
     }
-    assert_eq!(observations[0], observations[1]);
+    assert!(observations.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn route_selection_replaces_previous_choices_and_keeps_counter_order() {
+    assert_eq!(ReadOptions::default().wire_routes, Routes::NONE);
+    assert!(Routes::ALL.iter().eq(Route::ALL));
+    assert_eq!(Routes::NONE.iter().next(), None);
+    for route in Route::ALL {
+        let one = ReadOptions::default()
+            .with_wire_values(true)
+            .with_wire_routes(&[route, route]);
+        assert!(one.wire_routes.iter().eq([route]));
+        assert_eq!(one.with_wire_values(true).wire_routes, Routes::ALL);
+        assert_eq!(one.with_wire_values(false).wire_routes, Routes::NONE);
+        assert!(format!("{:?}", one.wire_routes).contains(&format!("{route:?}")));
+    }
+    let mixed = Routes::only(&[Route::MeleeImpact, Route::Skin, Route::SlotModifiers]);
+    assert!(
+        mixed
+            .iter()
+            .eq([Route::SlotModifiers, Route::Skin, Route::MeleeImpact])
+    );
+}
+
+#[test]
+fn empty_matches_distinguish_disabled_routes_from_empty_history() {
+    use vrfkit::gameplay::{InputTimeline, InputTimelineError, MatchBuilder};
+    for requested in [
+        &[][..],
+        &[Route::MultiContents],
+        &[Route::InputCapture],
+        InputTimeline::WIRE_ROUTES,
+        MatchBuilder::WIRE_ROUTES,
+        &Route::ALL,
+    ] {
+        let mut game = MatchBuilder::default();
+        let mut inputs = InputTimeline::default();
+        let options = ReadOptions::default().with_wire_routes(requested);
+        let summary = ReplayReader
+            .read_with_options(&replay_preamble(), options, |event| {
+                game.observe(&event).unwrap();
+                inputs.observe(&event).unwrap();
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        let rewards = game.finish(&summary).unwrap().rewards;
+        assert_eq!(
+            rewards.is_some(),
+            requested.contains(&Route::TrackedRewards)
+        );
+        let result = inputs.finish(&summary);
+        if requested.contains(&Route::InputCapture) && requested.contains(&Route::MultiContents) {
+            assert_eq!(result.unwrap().calls, 0);
+        } else {
+            assert_eq!(result.unwrap_err(), InputTimelineError::MissingWire);
+        }
+    }
 }

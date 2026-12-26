@@ -44,9 +44,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For an existing Reader pass, make a fresh `MatchBuilder::default()`. Set
-`ReadOptions::with_wire_values(true)` to include the reward history.
-`gameplay::read_path` enables this option automatically. Feed
+For an existing Reader pass, make a fresh `MatchBuilder::default()`. Use
+`ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES)` to
+include reward history. `gameplay::read_path` requests this set, currently
+just `Route::TrackedRewards`. To collect all other wire observations and
+their counts in the same pass, use `with_wire_values(true)` instead. Feed
 every callback to `builder.observe(&event)`, including metadata. After the
 Reader returns `Ok(replay)`, call `builder.finish(&replay)`. It verifies the
 branch and the physical counts of actors, fields and native Events. Use the
@@ -223,7 +225,7 @@ context only. The ledger never substitutes one killer for another.
 
 ### Reward lifetimes
 
-`game.rewards` is `None` when the caller leaves wire capture off. When
+`game.rewards` is `None` unless `Route::TrackedRewards` was selected. When
 enabled, `RewardLedger` uses the complete
 [`TrackedRewards` windows](RUST_API.md#declaration-checked-wire-values).
 It groups the main stream by info actor in order of first appearance,
@@ -279,8 +281,12 @@ keeps player IDs, item references and raw windows private.
 cargo run --release -p vrfkit --no-default-features --example gameplay_inputs -- match.vrf
 ```
 
-The tracker consumes each Reader notification once in file order. It needs
-`ReadOptions::with_wire_values(true)`. Each call to `observe(&event)` returns
+The tracker consumes each Reader notification once in file order. Use
+`ReadOptions::default().with_wire_routes(InputTimeline::WIRE_ROUTES)`.
+The tracker requires both `InputCapture` and `MultiContents`, even on
+replays with no writes. To feed both the tracker and a match builder in
+one pass, select those two routes and `TrackedRewards`, or enable all
+routes with `with_wire_values(true)`. Each call to `observe(&event)` returns
 a slice of `RecordedInput` for that callback. Non-record callbacks, including
 all checkpoints, return an empty slice. Copy the records you need. Publish
 only after the Reader succeeds and `finish(&replay)` verifies the branch,

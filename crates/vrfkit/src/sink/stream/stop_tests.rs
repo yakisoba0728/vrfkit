@@ -9,8 +9,10 @@ const ARGS: &str = "/Script/ShooterGame.EffectManagerComponent:MulticastStopCont
 
 fn fixture(version: &str, first: bool) -> Rig {
     let mut rig = Rig::default();
-    rig.records
-        .set_wire_capture(true, &format!("++Ares-Core+release-{version}"));
+    rig.records.set_wire_capture(
+        crate::wire::Routes::ALL,
+        &format!("++Ares-Core+release-{version}"),
+    );
     rig.declare_group(1, CNC, 3, [(2, STOP_RPC, 3_464_519_559)]);
     rig.declare_group(
         2,

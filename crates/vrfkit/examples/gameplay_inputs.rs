@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("observed", 0),
         ("other", 0),
     ]);
-    let options = ReadOptions::default().with_wire_values(true);
+    let options = ReadOptions::default().with_wire_routes(InputTimeline::WIRE_ROUTES);
     let replay = ReplayReader.read_path_with_options(path, options, |event| {
         for input in timeline.observe(&event)? {
             if !matches!(input.capture.event, InputEvent::SlotButton { .. }) {

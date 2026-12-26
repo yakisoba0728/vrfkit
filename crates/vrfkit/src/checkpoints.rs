@@ -273,7 +273,7 @@ pub(crate) struct CheckpointDecode<'s> {
 pub(crate) enum CheckpointMode {
     Records {
         movement_capture: MovementCapture,
-        wire_values: bool,
+        wire_routes: crate::wire::Routes,
         field_row_offset: u64,
     },
     Diagnostics {
@@ -343,11 +343,11 @@ pub(crate) fn decode_checkpoint<'a, 'p>(
         }
         CheckpointMode::Records {
             movement_capture,
-            wire_values,
+            wire_routes,
             field_row_offset,
         } => {
             pass.buffers.movement_capture = movement_capture;
-            pass.buffers.set_wire_capture(wire_values, replay.branch);
+            pass.buffers.set_wire_capture(wire_routes, replay.branch);
             decode_records(
                 plain,
                 &metadata,

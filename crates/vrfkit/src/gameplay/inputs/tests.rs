@@ -153,6 +153,7 @@ impl Batch {
     fn records(&self) -> ReplayRecords<'_> {
         ReplayRecords {
             fields: &self.fields,
+            wire_routes: crate::wire::Routes::ALL,
             wire_values: Some(&self.values),
             actors: &[],
             partials: &[],
@@ -465,5 +466,21 @@ fn end_of_read_requires_both_route_counts_and_the_same_field_total() {
             5 => assert_eq!(timeline.finish(&replay), Err(Error::MissingWire)),
             _ => assert_eq!(timeline.finish(&replay), Err(Error::Incomplete)),
         }
+    }
+}
+
+#[test]
+fn a_partial_selection_cannot_yield_a_provisional_association() {
+    let mut b = Batch::default();
+    b.capture(3);
+    for route in InputTimeline::WIRE_ROUTES {
+        let mut records = b.records();
+        records.wire_routes = crate::wire::Routes::only(&[*route]);
+        let mut tracker = tracker(BUILD);
+        assert_eq!(
+            tracker.observe(&ReplayEvent::Records(records)),
+            Err(Error::MissingWire)
+        );
+        assert_eq!(tracker.observe(&b.event()), Err(Error::MissingWire));
     }
 }

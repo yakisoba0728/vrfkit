@@ -1,6 +1,7 @@
 //! Opt-in, declaration-checked values alongside the reader's raw field rows.
 //!
-//! Enable [`crate::ReadOptions::with_wire_values`]. For each observation,
+//! Select routes with [`crate::ReadOptions::with_wire_routes`] or request
+//! every route with [`crate::ReadOptions::with_wire_values`]. For each observation,
 //! `&batch.fields[observation.fields.clone()]` is the complete source in that
 //! callback. Indices start over with each packet. Main-stream observations
 //! and each checkpoint have independent counters and NetGUID namespaces.
@@ -78,6 +79,46 @@ impl Route {
         Self::MeleeImpact,
         Self::ActiveEffects,
     ];
+}
+
+/// Set of selected wire identities. Selection only affects companion values.
+/// The default set is empty. Raw fields and source indices are unchanged.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Routes(u32);
+
+impl Routes {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self::only(&Route::ALL);
+
+    /// Build a set from the named identities, ignoring repetitions.
+    #[must_use]
+    pub const fn only(routes: &[Route]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < routes.len() {
+            bits |= 1 << routes[i] as usize;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    #[must_use]
+    pub const fn contains(self, route: Route) -> bool {
+        self.0 & (1 << route as usize) != 0
+    }
+
+    /// Selected routes in the same order as [`Route::ALL`].
+    pub fn iter(self) -> impl Iterator<Item = Route> {
+        Route::ALL
+            .into_iter()
+            .filter(move |&route| self.contains(route))
+    }
+}
+
+impl std::fmt::Debug for Routes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
 }
 
 /// A value copied only when the entire observation is supported.
@@ -192,15 +233,19 @@ pub struct RouteCounts {
 
 /// All route counters in one stream or checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Counts(Box<[RouteCounts; Route::ALL.len()]>);
+pub struct Counts {
+    /// Distinguishes unselected routes from selected routes with no observations.
+    pub routes: Routes,
+    totals: Box<[RouteCounts; Route::ALL.len()]>,
+}
 
 impl Counts {
     #[must_use]
     pub fn get(&self, route: Route) -> &RouteCounts {
-        &self.0[route as usize]
+        &self.totals[route as usize]
     }
 
-    /// Fixed order, including routes with no observations.
+    /// Fixed order, including zeroes for every unselected route.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Route, &RouteCounts)> {
         Route::ALL.into_iter().map(|route| (route, self.get(route)))
     }
@@ -215,11 +260,11 @@ pub(crate) enum Call<'a> {
 }
 
 impl<'a> Call<'a> {
-    pub fn capture(name: &str, payload: &BitReader<'a>) -> Option<Self> {
+    pub fn capture(name: &str, payload: &BitReader<'a>, routes: Routes) -> Option<Self> {
         match name {
-            INPUT_RPC => Some(Self::Input(payload.clone())),
-            STOP_RPC => Some(Self::Stop(payload.clone())),
-            MELEE_RPC => Some(Self::Melee(payload.clone())),
+            INPUT_RPC if routes.contains(Route::InputCapture) => Some(Self::Input(payload.clone())),
+            STOP_RPC if routes.contains(Route::EffectStop) => Some(Self::Stop(payload.clone())),
+            MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Self::Melee(payload.clone())),
             _ => None,
         }
     }
@@ -237,13 +282,16 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub fn new(branch: &str) -> Self {
+    pub fn new(branch: &str, routes: Routes) -> Self {
         Self {
             plan: Plan::new(branch),
             scope: SnapshotScope::Main,
             start: 0,
             rows: Vec::new(),
-            counts: Counts::default(),
+            counts: Counts {
+                routes,
+                ..Counts::default()
+            },
         }
     }
 
@@ -258,7 +306,8 @@ impl Capture {
     }
 
     fn record(&mut self, source: &[FieldRecord], route: Route, value: Result<Value, Error>) {
-        let totals = &mut self.counts.0[route as usize];
+        debug_assert!(self.counts.routes.contains(route));
+        let totals = &mut self.counts.totals[route as usize];
         totals.observed += 1;
         match &value {
             Ok(v) => {
@@ -294,12 +343,20 @@ impl Capture {
     pub fn block(&mut self, cache: &NetGuidCache, fields: &[FieldRecord]) {
         while let Some(row) = fields.get(self.start) {
             if let Some(route) = property(row) {
+                if !self.counts.routes.contains(route) {
+                    self.start += 1;
+                    continue;
+                }
                 let value = self
                     .plan
                     .ok_or(Error::Unmeasured)
                     .and_then(|plan| plan.property(cache, route, row, self.scope));
                 self.record(std::slice::from_ref(row), route, value);
             } else if let Some((spec, source)) = asset(&fields[self.start..]) {
+                if !self.counts.routes.contains(spec.route) {
+                    self.start += source.len();
+                    continue;
+                }
                 let value = self
                     .plan
                     .ok_or(Error::Unmeasured)
@@ -350,7 +407,9 @@ impl Capture {
         let Some((row, earlier)) = fields.split_last() else {
             return;
         };
-        let Some(route) = parameter(row) else { return };
+        let Some(route) = parameter(row).filter(|&route| self.counts.routes.contains(route)) else {
+            return;
+        };
         self.block(cache, earlier);
         let value = self
             .plan

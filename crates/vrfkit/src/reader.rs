@@ -53,8 +53,8 @@ pub struct ReadOptions {
     pub checkpoints: bool,
     /// Include the extra per-move fields in [`ReplayRecords::movement_wire`].
     pub movement_wire: bool,
-    /// Include declaration-checked [`crate::wire`] values and counters.
-    pub wire_values: bool,
+    /// Identities selected for declaration-checked [`crate::wire`] values and counters.
+    pub wire_routes: crate::wire::Routes,
 }
 
 impl ReadOptions {
@@ -80,11 +80,24 @@ impl ReadOptions {
         self
     }
 
-    /// Decode measured inventory, asset, voice and force-module values
-    /// alongside main and enabled checkpoint rows. Off by default.
+    /// Select all or none of the declaration-checked wire identities.
+    /// This replaces any previous selection. Off by default.
     #[must_use]
     pub const fn with_wire_values(mut self, enabled: bool) -> Self {
-        self.wire_values = enabled;
+        self.wire_routes = if enabled {
+            crate::wire::Routes::ALL
+        } else {
+            crate::wire::Routes::NONE
+        };
+        self
+    }
+
+    /// Select only these companion values in the main stream and each
+    /// enabled checkpoint. An empty selection disables wire capture.
+    /// The last call to this method or [`Self::with_wire_values`] wins.
+    #[must_use]
+    pub const fn with_wire_routes(mut self, routes: &[crate::wire::Route]) -> Self {
+        self.wire_routes = crate::wire::Routes::only(routes);
         self
     }
 
@@ -107,6 +120,8 @@ impl ReadOptions {
 #[non_exhaustive]
 pub struct ReplayRecords<'a> {
     pub fields: &'a [FieldRecord],
+    /// Selected identities, including any absent in this packet.
+    pub wire_routes: crate::wire::Routes,
     /// Packet-local source ranges and typed results. When enabled,
     /// a packet with no matching fields carries an empty slice.
     pub wire_values: Option<&'a [crate::wire::Observation]>,
@@ -128,6 +143,10 @@ impl<'a> ReplayRecords<'a> {
     fn from_buffers(buffers: &'a RecordBuffers) -> Self {
         Self {
             fields: &buffers.fields,
+            wire_routes: buffers
+                .wire
+                .as_ref()
+                .map_or(crate::wire::Routes::NONE, |w| w.counts.routes),
             wire_values: buffers.wire.as_ref().map(|wire| wire.rows.as_slice()),
             movement: &buffers.movement,
             movement_provenance: &buffers.movement_provenance,
@@ -199,7 +218,7 @@ pub struct ReplaySummary {
     pub non_finite_frame_times: u64,
     /// Complete replication counters and the parser's capped diagnostic list.
     pub network: NetStats,
-    /// Main-stream totals when [`ReadOptions::with_wire_values`] is enabled.
+    /// Main-stream totals when at least one wire route is selected.
     pub wire_counts: Option<crate::wire::Counts>,
     /// Every sink counter by its existing published name, including zeros.
     /// Future counters may be added; absence must not be interpreted as zero.
@@ -513,7 +532,7 @@ pub(crate) fn read_checkpoint<'p>(
             schema_limits: options.schema_limits,
             mode: CheckpointMode::Records {
                 movement_capture: options.movement_capture(),
-                wire_values: options.wire_values,
+                wire_routes: options.wire_routes,
                 field_row_offset: seen.field_rows,
             },
             scratch: snapshot,
@@ -558,7 +577,7 @@ fn read_main_stream(
     let mut pass = Pass::with_schema_limits(&replay, options.schema_limits)?;
     pass.buffers.movement_capture = options.movement_capture();
     pass.buffers
-        .set_wire_capture(options.wire_values, replay.branch);
+        .set_wire_capture(options.wire_routes, replay.branch);
     consumer(ReplayEvent::Metadata(&metadata))?;
 
     let mut stats = ExportStats::default();

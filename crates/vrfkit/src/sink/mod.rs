@@ -671,8 +671,9 @@ pub struct RecordBuffers {
 }
 
 impl RecordBuffers {
-    pub fn set_wire_capture(&mut self, enabled: bool, branch: &str) {
-        self.wire = enabled.then(|| Box::new(crate::wire::Capture::new(branch)));
+    pub fn set_wire_capture(&mut self, routes: crate::wire::Routes, branch: &str) {
+        self.wire = (routes != crate::wire::Routes::NONE)
+            .then(|| Box::new(crate::wire::Capture::new(branch, routes)));
     }
 
     pub fn finish_wire_block(&mut self, cache: &NetGuidCache) {

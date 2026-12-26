@@ -37,8 +37,10 @@ const FIELDS: &[(u32, &str, u32)] = &[
 
 fn fixture(version: &str, skip: &[u32]) -> Rig {
     let mut rig = Rig::default();
-    rig.records
-        .set_wire_capture(true, &format!("++Ares-Core+release-{version}"));
+    rig.records.set_wire_capture(
+        crate::wire::Routes::ALL,
+        &format!("++Ares-Core+release-{version}"),
+    );
     rig.declare_group(
         1,
         GROUP,

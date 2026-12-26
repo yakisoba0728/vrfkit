@@ -11,8 +11,10 @@ const ARGS: &str = "/Script/ShooterGame.MeleeAttackStateComponent:MulticastHitIm
 
 fn fixture(version: &str, optional: bool) -> Rig {
     let mut rig = Rig::default();
-    rig.records
-        .set_wire_capture(true, &format!("++Ares-Core+release-{version}"));
+    rig.records.set_wire_capture(
+        crate::wire::Routes::ALL,
+        &format!("++Ares-Core+release-{version}"),
+    );
     rig.declare_group(1, CNC, 2, [(1, MELEE_RPC, 1_443_370_584)]);
     let fields = [
         (0, "HitResult", 39_301_996),

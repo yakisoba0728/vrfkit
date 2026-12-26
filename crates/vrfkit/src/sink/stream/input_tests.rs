@@ -12,7 +12,8 @@ const CNC: &str =
 
 fn fixture(build: &str) -> Rig {
     let mut rig = Rig::default();
-    rig.records.set_wire_capture(true, build);
+    rig.records
+        .set_wire_capture(crate::wire::Routes::ALL, build);
     rig.declare_group(1, CNC, 1, [(0, INPUT_RPC, 1_158_893_449)]);
     rig.declare_group(
         2,

@@ -192,7 +192,7 @@ fn process_chunk<W: Write + Send>(
             schema_limits: SchemaLimits::default(),
             mode: CheckpointMode::Records {
                 movement_capture: MovementCapture::Rows,
-                wire_values: false,
+                wire_routes: crate::wire::Routes::NONE,
                 field_row_offset: stats.field_rows,
             },
             scratch: plain,

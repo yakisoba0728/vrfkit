@@ -14,6 +14,7 @@ use super::{
     records::{parent, same_source},
 };
 use crate::sink::ArrayRoutePlan;
+use crate::wire::Route;
 use crate::{EventChunk, ReplayEvent, ReplaySummary};
 
 pub use custody::{CustodyInterval, CustodySource, SpikeCarrier, SpikeCustody, SpikeHolder};
@@ -67,7 +68,7 @@ pub struct MatchSummary {
     pub rounds: RoundTable,
     pub custody: SpikeCustody,
     pub ledger: DeathLedger,
-    /// Available with [`crate::ReadOptions::with_wire_values`], including
+    /// Available with [`Route::TrackedRewards`] selected, including
     /// when using [`read_path`]. No balance or currency inference is made.
     pub rewards: Option<RewardLedger>,
     /// Native Event groups outside the seven measured layouts.
@@ -102,6 +103,9 @@ pub struct MatchBuilder {
 }
 
 impl MatchBuilder {
+    /// Companion routes required for a complete summary, including rewards.
+    pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards];
+
     /// Observe every Reader callback in file order, including metadata.
     ///
     /// # Errors
@@ -135,7 +139,9 @@ impl MatchBuilder {
             }
             ReplayEvent::Records(records) => {
                 self.roster.observe(event)?;
-                if let Some(values) = records.wire_values {
+                let rewards = records.wire_routes.contains(Route::TrackedRewards);
+                if rewards {
+                    let values = records.wire_values.ok_or(MatchError::Incomplete)?;
                     self.rewards.observe(records.fields, values, self.fields)?;
                 }
                 for actor in records.actors {
@@ -152,7 +158,7 @@ impl MatchBuilder {
                     match name {
                         "Owner" => {
                             self.custody.field(field, ordinal)?;
-                            if records.wire_values.is_some() {
+                            if rewards {
                                 self.rewards.owner(field)?;
                             }
                         }
@@ -233,10 +239,8 @@ impl MatchBuilder {
         let rewards = replay
             .wire_counts
             .as_ref()
-            .map(|counts| {
-                self.rewards
-                    .finish(counts.get(crate::wire::Route::TrackedRewards))
-            })
+            .filter(|counts| counts.routes.contains(Route::TrackedRewards))
+            .map(|counts| self.rewards.finish(counts.get(Route::TrackedRewards)))
             .transpose()?;
         let roster = self.roster.finish()?;
         let custody = self.custody.finish(&roster, &rounds.starts)?;
@@ -252,6 +256,7 @@ impl MatchBuilder {
 }
 
 /// Read a complete match and its main-stream decode summary without an export.
+/// Selects only [`MatchBuilder::WIRE_ROUTES`] for the wire counts.
 /// For bounded input, custom options or additional observations, feed a
 /// [`MatchBuilder`] to [`crate::ReplayReader`] directly.
 ///
@@ -275,7 +280,7 @@ pub fn read_path(
     let mut builder = MatchBuilder::default();
     let replay = crate::ReplayReader.read_path_with_options(
         path,
-        crate::ReadOptions::default().with_wire_values(true),
+        crate::ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES),
         |event| builder.observe(&event),
     )?;
     let game = builder

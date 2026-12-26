@@ -229,17 +229,15 @@ impl FieldSink for ExportSink<'_> {
             ..
         } = self.resolve_field_info(handle);
 
-        let call = field_name
-            .as_ref()
-            .filter(|_| self.records.wire.is_some())
-            .and_then(|name| {
-                let captured = crate::wire::Call::capture(name, &reader)?;
-                Some((
-                    self.records.fields.len(),
-                    self.find_rpc_param_group_path(handle, name),
-                    captured,
-                ))
-            });
+        let call = field_name.as_ref().and_then(|name| {
+            let routes = self.records.wire.as_ref()?.counts.routes;
+            let captured = crate::wire::Call::capture(name, &reader, routes)?;
+            Some((
+                self.records.fields.len(),
+                self.find_rpc_param_group_path(handle, name),
+                captured,
+            ))
+        });
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
             let failed = if checksum == Some(1_292_596_038) && self.movement_params_valid() {

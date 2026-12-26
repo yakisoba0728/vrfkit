@@ -43,6 +43,7 @@ pub(super) fn batch<'a>(
         movement,
         movement_provenance: provenance,
         movement_wire: None,
+        wire_routes: crate::wire::Routes::NONE,
         wire_values: None,
         partials: &[],
     }

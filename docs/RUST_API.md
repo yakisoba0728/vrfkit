@@ -344,9 +344,21 @@ does not configure a `ReplayReader` call.
 
 ## Declaration-checked wire values
 
-Enable `ReadOptions::with_wire_values(true)` to receive typed observations
-alongside the original field rows. The reader checks the full replay
-branch, the current object or function group, the parameter handle, and
+Use `ReadOptions::with_wire_routes(&[Route::MultiContents])` to select
+the observations you need alongside the original field rows. Pass
+`with_wire_values(true)` to request every route. The last selection
+replaces earlier choices for both the main stream and any enabled
+checkpoints. Repeating a route is harmless. An empty slice or
+`with_wire_values(false)` disables capture, the default.
+
+`batch.wire_routes` and `counts.routes` identify the selected routes even
+in an empty packet or snapshot. `counts.iter()` still reports every
+route in `Route::ALL` order. Use `counts.routes.contains(route)` to
+distinguish an unselected route from a selected route with zero
+observations. `counts.routes.iter()` visits just the selected identities.
+
+The reader checks the full replay branch, the current object or
+function group, the parameter handle, and
 the names and checksums of the live declarations. Each array must consume
 its entire declared window. Asset words must be contiguous in one content
 block on the same channel, actor and object. This option leaves the raw
@@ -360,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut writes = 0_u64;
     let summary = ReplayReader.read_path_with_options(
         "match.vrf",
-        ReadOptions::default().with_wire_values(true),
+        ReadOptions::default().with_wire_routes(&[Route::MultiContents]),
         |event| {
             if let ReplayEvent::Records(batch) = event {
                 for observation in batch.wire_values.unwrap() {

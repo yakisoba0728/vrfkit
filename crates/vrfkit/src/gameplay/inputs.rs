@@ -89,7 +89,7 @@ pub struct InputSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InputTimelineError {
-    #[error("input and inventory tracking requires ReadOptions::with_wire_values(true)")]
+    #[error("input and inventory tracking requires InputCapture and MultiContents wire routes")]
     MissingWire,
     #[error("the branch has no measured inventory layout")]
     Unsupported,
@@ -182,7 +182,7 @@ impl Characters {
 /// ```no_run
 /// use vrfkit::{ReadOptions, ReplayReader, gameplay::InputTimeline};
 /// let mut inputs = InputTimeline::default();
-/// let options = ReadOptions::default().with_wire_values(true);
+/// let options = ReadOptions::default().with_wire_routes(InputTimeline::WIRE_ROUTES);
 /// let replay = ReplayReader.read_path_with_options("match.vrf", options, |event| {
 ///     for input in inputs.observe(&event)? {
 ///         if let Some(slot) = input.slot {
@@ -208,6 +208,20 @@ pub struct InputTimeline {
 }
 
 impl InputTimeline {
+    /// Companion routes needed for the input and inventory timeline.
+    pub const WIRE_ROUTES: &'static [Route] = &[Route::InputCapture, Route::MultiContents];
+
+    fn require_routes(routes: crate::wire::Routes) -> Result<(), Error> {
+        if Self::WIRE_ROUTES
+            .iter()
+            .all(|&route| routes.contains(route))
+        {
+            Ok(())
+        } else {
+            Err(Error::MissingWire)
+        }
+    }
+
     /// Supply every unmodified notification in file order. A callback without
     /// main-stream captures returns an empty slice. Copy needed records before
     /// the next callback. All results are provisional until [`Self::finish`].
@@ -240,6 +254,7 @@ impl InputTimeline {
         }
         let layout = self.layout.ok_or(Error::Incomplete)?;
         if let ReplayEvent::Records(records) = event {
+            Self::require_routes(records.wire_routes)?;
             let values = records.wire_values.ok_or(Error::MissingWire)?;
             if let Some(first) = records.fields.first() {
                 if self.packet.is_some_and(|p| p >= first.packet_id) {
@@ -361,6 +376,7 @@ impl InputTimeline {
             return Err(error);
         }
         let counts = replay.wire_counts.as_ref().ok_or(Error::MissingWire)?;
+        Self::require_routes(counts.routes)?;
         let complete = |route, n| {
             let totals = counts.get(route);
             totals.observed == n && totals.decoded == n
