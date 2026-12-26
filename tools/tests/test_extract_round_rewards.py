@@ -177,6 +177,13 @@ class ExtractRoundRewardsTests(TempDirTestCase):
                  for part in (table.slice(0, 2), table.slice(2))]
         self.assertEqual(rr._mask(pa.concat_tables(parts).slice(1)).to_pylist(), expected[1:])
 
+    def test_reward_mask_preserves_null_entries_inside_each_dictionary(self):
+        def dictionary(values):
+            return pa.DictionaryArray.from_arrays([0, 1, 2], pa.array(values))
+        batch = pa.record_batch([dictionary([None, OEPI, MONEY]), dictionary(["Owner", None, "Money"])],
+                                names=["group_path", "field_name"])
+        self.assertEqual(rr._mask(batch).to_pylist(), [None, None, True])
+
     def test_same_packet_money_and_truncation_respect_physical_order(self):
         _, counts, problems = self.build([
             rewards_window(10, 1, [(0, element("WinRound", 1, 3000))]),

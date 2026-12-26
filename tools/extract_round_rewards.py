@@ -30,6 +30,7 @@ from __future__ import annotations
 import bisect
 from collections import Counter, defaultdict
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -43,8 +44,8 @@ from export_scan import declaration_groups, is_u32
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member,
-                       iter_selected, optional_scalar, property_names, require_field_keys,
-                       require_projection, require_text_columns, require_u32_keys, text_mask)
+                       iter_selected, optional_scalar, require_projection, require_selected_keys,
+                       require_text_columns, string_codes)
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
@@ -136,16 +137,31 @@ def _number(member, payload, width):
     return bool(value) if member == "bIsAfk" else value
 
 
+# Match each group to its permitted properties through a single bit per route.
+_GROUPS = {None: None, OEPI: 1, MONEY_GROUP: 2, **dict.fromkeys(PLAYER_STATE_GROUPS, 4)}
+_NAMES = {EORB: 1, ARRAY: 1, PLAYERS: 1, "Owner": 1 | 4, "Money": 2}
+
+
+@lru_cache(maxsize=2048)
+def _name_code(value):
+    if value is None:
+        return None
+    name = PROPERTY_SUFFIX.sub("", value)
+    return 1 if name.startswith((ARRAY + "[", PLAYERS + "[")) else _NAMES.get(name, 0)
+
+
 def _mask(batch):
-    info = text_mask(batch, "group_path", pc.equal, OEPI)
-    name = property_names(batch.column("field_name"))
-    ours = pc.and_(info, pc.or_(
-        pc.or_(pc.starts_with(name, ARRAY), pc.is_in(name, value_set=pa.array([EORB, "Owner"]))),
-        pc.starts_with(name, PLAYERS)))
-    state = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
-    state_owner = pc.and_(state, pc.equal(name, "Owner"))
-    money = pc.and_(text_mask(batch, "group_path", pc.equal, MONEY_GROUP), pc.equal(name, "Money"))
-    return pc.or_(pc.or_(ours, state_owner), money)
+    groups, names = batch.column("group_path"), batch.column("field_name")
+    group = string_codes(pc.dictionary_encode(groups), lambda g: _GROUPS.get(g, 0), pa.uint8())
+    name = string_codes(pc.dictionary_encode(names), _name_code, pa.uint8())
+    return pc.not_equal(pc.bit_wise_and(group, name), 0)
+
+
+@lru_cache(maxsize=2048)
+def _label(raw):
+    name = PROPERTY_SUFFIX.sub("", raw)
+    root, nested, _ = name.partition("[")
+    return (root, *indexed_member(name, root)) if nested else (name, None, name)
 
 
 def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
@@ -190,25 +206,22 @@ class _Replay(NamedTuple):
     problems: list
 
 
-def _read_info(rows, position, name, row, declared, counts):
+def _read_info(rows, position, row, declared, counts):
     t, packet, _ = position
     actor, channel, handle = row["actor_net_guid"], row["channel_index"], row["handle"]
-    root, nested, _ = name.partition("[")
-    if root not in (ARRAY, PLAYERS, EORB, "Owner"):
-        return
-    index, member = indexed_member(name, root) if nested else (None, name)
+    root, index, member = _label(row["field_name"])
     if declared and declared.get(handle) != member:
         raise InputError(f"{root} handle {handle} disagrees with its declaration")
-    if not nested:
-        if name == EORB:
+    if index is None:
+        if root == EORB:
             rows.eorb[actor].append((position, row["value_i64"]))
-        elif name == "Owner":
+        elif root == "Owner":
             if row["value_i64"]:
                 rows.owners[actor].add(row["value_i64"])
         else:
-            check_typed_column(row, None, f"unexpected {name} projection")
+            check_typed_column(row, None, f"unexpected {root} projection")
             window = channel, row["raw_bits"], row["bit_count"]
-            if name == ARRAY:
+            if root == ARRAY:
                 rows.windows[actor].append((position, *window))
             else:
                 rows.player_windows.append((position, actor, *window))
@@ -242,16 +255,19 @@ def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
         require_projection(source, columns)
         require_text_columns(source.schema_arrow, "group_path", "field_name")
         missing = dict.fromkeys(k for k in optional if k not in source.schema_arrow.names)
-    with closing(iter_selected(path, [*columns, *optional], _mask)) as selected:
+    nullable = [k for k in optional[:2] if k not in missing]
+
+    def mask(batch):
+        keep = _mask(batch)
+        require_selected_keys(batch, keep, ("time_ms", "packet_id", "actor_net_guid", "handle"), nullable)
+        return keep
+
+    with closing(iter_selected(path, [*columns, *optional], mask)) as selected:
         for ordinal, row in selected:
             if missing:
                 row.update(missing)
-            require_field_keys(ordinal, row)
-            require_u32_keys(ordinal, row, "fields", "handle")
-            if row["channel_index"] is not None and not is_u32(row["channel_index"]):
-                raise InputError("invalid channel_index")
             group, actor = row["group_path"], row["actor_net_guid"]
-            name = PROPERTY_SUFFIX.sub("", row["field_name"])
+            name = _label(row["field_name"])[0]
             position = row["time_ms"], row["packet_id"], ordinal
             if group != MONEY_GROUP and row["object_net_guid"] is not None:
                 raise InputError(f"{group} must be an actor property")
@@ -261,7 +277,7 @@ def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
                 counts["Money rows without a value"] += row["value_i64"] is None
                 rows.money[actor].append((*position, row["value_i64"]))
             elif group == OEPI:
-                _read_info(rows, position, name, row, declared, counts)
+                _read_info(rows, position, row, declared, counts)
             elif row["value_i64"]:
                 rows.state_owners[row["value_i64"]].add(actor)
     return rows
