@@ -97,6 +97,24 @@ class LevelTests(TempDirTestCase):
         self.assertEqual(pawn[9], "0/1/1/0", out)
         self.assertEqual(pawn[11], "untyped, RoundTwoDecimals, rotator RepMovementShort")
 
+    def test_one_compact_accumulator_per_class_preserves_scaled_speed_and_worst_axis(self):
+        root = write_export(self.tmp() / "e",
+                            [(t, 1, 10, UNTYPED, (100 + t, 0, 0)) for t in (0, 100, 200)],
+                            [(t, 1, 10, UNTYPED, movement((1000 + 10*t, 0, int(t == 100)),
+                                                         (1000, 0, 0))) for t in (0, 100, 200)])
+        stats = {}
+        with mock.patch.object(levels, "ClassStats", wraps=levels.ClassStats) as created:
+            self.assertEqual(levels.read_export(root, stats, levels.Counter(), set()), 3)
+            self.assertEqual(created.call_count, 1)
+        s = stats[UNTYPED]
+        self.assertEqual((s.joins.typecode, s.steps.typecode, len(s.joins), len(s.steps)),
+                         ("d", "d", 3, 2))
+        result = levels.measure(s)
+        self.assertEqual(result["level"], "RoundOneDecimal")
+        self.assertEqual(result["worst"], 0.1)
+        self.assertTrue(result["clean"])
+        self.assertEqual(result["speed"], math.hypot(1000, 1) / 0.1 / 10 / 1000)
+
     def test_a_declared_class_must_measure_its_own_level(self):
         spawn = (1500, -700, 200)
         for group, payload, verdict, want in (
