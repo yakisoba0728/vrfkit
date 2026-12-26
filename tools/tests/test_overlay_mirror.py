@@ -89,9 +89,9 @@ class CountAndUniquenessTests(unittest.TestCase):
                 mirror.check_count("T", *counts)
 
     def test_a_repeated_key_is_refused(self):
-        mirror._unique("T", [1, 2, 3])
+        mirror.require_unique("T", [1, 2, 3])
         with self.assertRaisesRegex(mirror.ParseError, r"T: 2 is declared twice"):
-            mirror._unique("T", [1, 2, 2])
+            mirror.require_unique("T", [1, 2, 2])
 
 
 class TableParserTests(unittest.TestCase):

@@ -126,7 +126,7 @@ def check_count(what: str, declared: int, literal: int, parsed: int) -> None:
             f"literals, but {parsed} parsed -- the rest would go unchecked")
 
 
-def _unique(what: str, keys, *, ordered=False) -> None:
+def require_unique(what: str, keys, *, ordered=False) -> None:
     seen = set()
     previous = None
     for key in keys:
@@ -148,7 +148,7 @@ def u32_literal(value):
     return int(value)
 
 
-def _items(what, body, pattern, declared=None, token=None):
+def array_items(what, body, pattern, declared=None, token=None):
     """Check the gaps as well as the number of matches. An item can use no literals."""
     if "//" in body:
         body = re.sub(STR + r"|//[^\n]*", lambda m: m[0] if m[1] is not None else "", body, flags=re.S)
@@ -170,8 +170,8 @@ def overlay_entries(src: str) -> list[tuple[str, str, str]]:
     """`(group, field name, FieldType text)` for every `OVERLAY_TABLE` entry."""
     declared, body = array_body(src, _OVERLAY_HEADER, "OVERLAY_TABLE")
     entries = [(unescape(g), unescape(n), t)
-               for g, n, t in _items("OVERLAY_TABLE", body, _OVERLAY_PATTERN, declared, "OverlayEntry {")]
-    _unique("OVERLAY_TABLE", ((g, n) for g, n, _ in entries))
+               for g, n, t in array_items("OVERLAY_TABLE", body, _OVERLAY_PATTERN, declared, "OverlayEntry {")]
+    require_unique("OVERLAY_TABLE", ((g, n) for g, n, _ in entries))
     return entries
 
 
@@ -179,8 +179,8 @@ def handle_entries(src: str) -> list[tuple[str, int, str]]:
     """`(group, handle, field name)` for every `OVERLAY_HANDLE_TABLE` entry."""
     declared, body = array_body(src, _HANDLE_HEADER, "OVERLAY_HANDLE_TABLE")
     entries = [(unescape(g), u32_literal(h), unescape(n)) for g, h, n in
-               _items("OVERLAY_HANDLE_TABLE", body, _HANDLE_PATTERN, declared, "OverlayHandleEntry {")]
-    _unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
+               array_items("OVERLAY_HANDLE_TABLE", body, _HANDLE_PATTERN, declared, "OverlayHandleEntry {")]
+    require_unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
     return entries
 
 
@@ -188,8 +188,8 @@ def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
     """`(field name, group, checksum, FieldType text)` for every `SCOPED_TYPES` entry."""
     declared, body = array_body(src, _SCOPED_HEADER, "SCOPED_TYPES")
     entries = [(unescape(n), unescape(g), u32_literal(c), t)
-               for n, g, c, t in _items("SCOPED_TYPES", body, _SCOPED_PATTERN, declared, "FieldType::")]
-    _unique("SCOPED_TYPES", (e[:3] for e in entries), ordered=True)
+               for n, g, c, t in array_items("SCOPED_TYPES", body, _SCOPED_PATTERN, declared, "FieldType::")]
+    require_unique("SCOPED_TYPES", (e[:3] for e in entries), ordered=True)
     return entries
 
 
@@ -197,8 +197,8 @@ def checksum_entries(src: str) -> list[tuple[int, str]]:
     """`(checksum, FieldType text)` for every `CHECKSUM_TYPES` entry."""
     declared, body = array_body(src, _CHECKSUM_HEADER, "CHECKSUM_TYPES")
     entries = [(u32_literal(c), t) for c, t in
-               _items("CHECKSUM_TYPES", body, _CHECKSUM_PATTERN, declared, "FieldType::")]
-    _unique("CHECKSUM_TYPES", (c for c, _ in entries), ordered=True)
+               array_items("CHECKSUM_TYPES", body, _CHECKSUM_PATTERN, declared, "FieldType::")]
+    require_unique("CHECKSUM_TYPES", (c for c, _ in entries), ordered=True)
     return entries
 
 
@@ -214,10 +214,10 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
         raise ParseError("GROUP_ALIASES: array end not found")
     body = src[start:end]
     body = body[body.index("= &[") + 4:]
-    pairs = [(unescape(a), unescape(b)) for a, b in _items("GROUP_ALIASES", body, _PAIR_PATTERN)]
+    pairs = [(unescape(a), unescape(b)) for a, b in array_items("GROUP_ALIASES", body, _PAIR_PATTERN)]
     if not pairs:
         raise ParseError("GROUP_ALIASES: parsed no pair")
-    _unique("GROUP_ALIASES", (a for a, _ in pairs))
+    require_unique("GROUP_ALIASES", (a for a, _ in pairs))
     return pairs
 
 
@@ -226,8 +226,8 @@ def engine_object_refs(src: str) -> list[str]:
     m = _ENGINE_PATTERN.search(src)
     if m is None:
         raise ParseError("ENGINE_OBJECT_REFS: not found")
-    names = [unescape(n) for n, in _items("ENGINE_OBJECT_REFS", m[2], _STRING, int(m[1]))]
-    _unique("ENGINE_OBJECT_REFS", names)
+    names = [unescape(n) for n, in array_items("ENGINE_OBJECT_REFS", m[2], _STRING, int(m[1]))]
+    require_unique("ENGINE_OBJECT_REFS", names)
     return names
 
 

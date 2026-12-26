@@ -9,7 +9,7 @@ from pathlib import Path
 
 import overlay_mirror as mirror
 from atomic_io import is_dir, is_file, load_manifest
-from check_component_remaps import PATHS_RS, remap_entries, table_source, unparsed_entries
+from check_component_remaps import PATHS_RS, checked_remaps, table_source
 from export_scan import (child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
                          read_checkpoint_declarations, unfinished_exports, unique_exports)
 from overlay_mirror import CHECKSUM_RS, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
@@ -119,12 +119,7 @@ def parse_routes(routes: str) -> list[Entry]:
 
 
 def parse_remap_targets(src: str) -> list[Entry]:
-    pairs = remap_entries(src)
-    missing = unparsed_entries(src, pairs)
-    if missing or not pairs:
-        raise EntryParseError(
-            f"KNOWN_SUBOBJECT_CLASS_PATHS: {missing} entr(y/ies) did not parse "
-            f"({len(pairs)} did)")
+    pairs = checked_remaps(src)
     targets = sorted({path + ("_ClassNetCache" if kind == "ClassNetCache" else "")
                       for _, path, kind in pairs})
     return [Entry("remap", t) for t in targets]
