@@ -304,6 +304,19 @@ fn next_param<'r>(reader: &mut BitReader<'r>) -> ParamStep<'r> {
     }
 }
 
+/// A raw row only invalidates earlier parameter rows if this invocation
+/// could have emitted one. Missing bytes in a caller-supplied nonempty
+/// payload leave that possible, so keep the conservative refusal.
+pub(crate) fn may_follow_rpc_params(field: &vrf_export::FieldRecord) -> bool {
+    let Some(raw) = field.raw_bits.as_deref() else {
+        return field.bit_count != 0;
+    };
+    let Ok(mut reader) = BitReader::with_bit_len(raw, field.bit_count.into()) else {
+        return true;
+    };
+    reader.read_bit().is_ok() && matches!(next_param(&mut reader), ParamStep::Param { .. })
+}
+
 /// One parameter's identity, from one schema walk.
 struct ResolvedParam {
     info: ParamInfo,

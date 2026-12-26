@@ -1237,16 +1237,18 @@ fn sparse_life_change_indices_sort_and_skip_future_only_members() {
 }
 
 /// A replay whose one actor receives `MulticastNotifyDamage_Point` with the
-/// parameter walk `rpc`, typed by the declarations the sink reads them with.
-fn damage_replay(rpc: &[bool]) -> Vec<u8> {
+/// parameter walks `calls`, typed by the declarations the sink reads them with.
+fn damage_replay(calls: &[&[bool]]) -> Vec<u8> {
     const ACTOR: u32 = 3;
     const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
     const FUNCTION: &str = "MulticastNotifyDamage_Point";
     let mut plain = BitWriter::new();
-    plain
-        .serialized_int(0, 2)
-        .int_packed(rpc.len() as u32)
-        .extend_bits(rpc);
+    for rpc in calls {
+        plain
+            .serialized_int(0, 2)
+            .int_packed(rpc.len() as u32)
+            .extend_bits(rpc);
+    }
     let mut opened = BitWriter::new();
     opened
         .int_packed(ACTOR)
@@ -1284,6 +1286,83 @@ fn damage_rpc(tail: impl FnOnce(&mut BitWriter)) -> BitWriter {
 }
 
 #[test]
+fn a_separate_damage_call_without_parameters_cannot_cancel_the_previous_hit() {
+    let mut found = Vec::new();
+    for len in [0, 9, 20, 45] {
+        // The first call ends exactly after an unknown member. Vary its
+        // length to keep both calls in a single two-word content block.
+        let mut first = BitWriter::new();
+        first
+            .bit(false)
+            .int_packed(1)
+            .int_packed(32)
+            .f32(30.0)
+            .int_packed(3)
+            .int_packed(45 - len)
+            .repeat(false, (45 - len) as usize);
+        let mut next = BitWriter::new();
+        match len {
+            0 => {}
+            9 => {
+                next.bit(false).int_packed(0);
+            }
+            // Even a longer raw call can truncate before the first value.
+            _ => {
+                next.bit(false)
+                    .int_packed(1)
+                    .int_packed(32)
+                    .repeat(false, (len - 17) as usize);
+            }
+        }
+        let data = damage_replay(&[&first, &next]);
+        ReplayReader::new()
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    let raw = batch.fields.last().unwrap();
+                    assert_eq!(
+                        raw.field_name.as_deref(),
+                        Some("MulticastNotifyDamage_Point")
+                    );
+                    assert_eq!(raw.bit_count, len);
+                    let result = damage_events(batch.fields);
+                    found.push((
+                        result.items.len(),
+                        result.refused,
+                        result.items.first().and_then(|hit| hit.damage_taken),
+                    ));
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(found, [(1, 0, Some(30.0)); 4]);
+}
+
+#[test]
+fn missing_or_short_rpc_bytes_cannot_clear_a_refusal() {
+    let mut rows = damage_point(DAMAGE_AT);
+    let mut raw = row(
+        DAMAGE_AT,
+        DAMAGE,
+        "MulticastNotifyDamage_Point",
+        32,
+        FieldValue::None,
+    );
+    for bytes in [None, Some(smallvec![0; 3])] {
+        raw.raw_bits = bytes;
+        rows.push(raw.clone());
+        let found = damage_events(&rows);
+        assert_eq!((found.items.len(), found.refused), (0, 1));
+        rows.pop();
+    }
+    raw.bit_count = 0;
+    raw.raw_bits = Some(smallvec![]);
+    rows.push(raw);
+    let found = damage_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (1, 0));
+}
+
+#[test]
 fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
     // A parameter longer than what is left, and bits after the terminator:
     // the sink keeps the parameters it read and adds the whole call as a raw
@@ -1303,7 +1382,7 @@ fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
             .int_packed(6);
     });
     for (rpc, refused) in [(truncated, 1), (suffixed, 1), (whole, 0)] {
-        let data = damage_replay(&rpc);
+        let data = damage_replay(&[&rpc]);
         let (mut items, mut counted, mut raw_rows) = (Vec::new(), 0, 0);
         let summary = ReplayReader::new()
             .read(&data, |event| {

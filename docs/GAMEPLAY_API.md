@@ -961,7 +961,7 @@ The match builder uses round results and kill records. No row is changed.
 | `round_info_events(&[FieldRecord])` | `RoundInfoEvent` (round number, start and end money, start and end loadout value) | `OwnerExclusivePlayerInfo` `RoundInfos[]` |
 
 A frame is the run of rows of one canonical group and name prefix that share
-packet, channel, actor and subobject and arrive one after another; it ends
+packet, channel, actor and subobject. The frame ends
 where any of those changes, where an unrelated row of the same group appears,
 where a member repeats, or after a parent row that follows its child rows. A
 repeated member is the only sign of a second invocation in one packet, because
@@ -972,10 +972,13 @@ members create no array element.
 
 A member the wire did not send is `None`, never zero. A frame or element that
 carries a member this module reads with the wrong value type is refused whole
-and counted in `refused`: a partly read record would pass as a complete one. So
-is a damage call the reader could not walk whole, which it follows with a raw
-row named after the function alone (same packet, channel, actor, subobject and
-handle). `refused` counts only rows that matched. For array projections,
+and counted in `refused`. The reader follows partially walked damage parameters
+with a raw row named after the function (same packet, channel, actor,
+subobject and handle). The projection refuses those parameters together.
+A zero-bit call, an empty parameter list or a call cut before its first complete
+parameter cannot invalidate an earlier hit. If a caller supplies a nonempty
+raw row without its bytes, the projection conservatively keeps the refusal.
+`refused` counts only rows that matched. For array projections,
 `parents_without_elements` counts matched parent frames with no indexed
 children. That can mean an empty update or an unexpanded array. Both counters
 can be zero if the parent name is absent or the group changed. A reference stays a bare

@@ -28,7 +28,8 @@
 //! [`Projection::refused`]: a partly read record would pass as a complete one.
 //! An RPC invocation the reader could not walk whole, which it follows with a
 //! raw row named after the function alone (same packet, channel, actor,
-//! subobject and handle), is refused too.
+//! subobject and handle), is refused too. A call that emits no parameters
+//! has no earlier rows to invalidate.
 //! A member the wire did not send is `None`, never zero, and a member this
 //! module does not read is ignored. Nothing here resolves a reference to a
 //! player, awards credit or joins an event to another: [`ActorReference`] stays
@@ -157,6 +158,7 @@ impl<'a> Frame<'a> {
             same_source(first, field)
                 && first.handle == field.handle
                 && prefix.strip_suffix('.') == field.field_name.as_deref()
+                && crate::sink::may_follow_rpc_params(field)
         })
     }
 
