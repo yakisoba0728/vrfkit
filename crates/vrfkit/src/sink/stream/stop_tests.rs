@@ -208,3 +208,20 @@ fn bad_stops_do_not_swallow_the_next_call() {
         (6, 3, 3, 18)
     );
 }
+
+#[test]
+fn a_self_referential_manager_is_not_an_actor_component() {
+    let mut rig = fixture("13.11", false);
+    rig.cache
+        .set_net_guid_path(42, "EffectManager", Some(NetworkGuid(42)))
+        .unwrap();
+    let mut sink = rig.sink();
+    sink.set_current_group_path(CNC.into());
+    sink.current_actor_guid = 42;
+    sink.current_object_guid = Some(42);
+    let (raw, n) = effect_stop(false, false, None, None).finish();
+    sink.on_rpc(2, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    let wire = sink.records.wire.as_ref().unwrap();
+    assert_eq!(wire.rows[0].value, Err(Error::Declaration));
+    assert_eq!(wire.counts.get(Route::EffectStop).declaration_refusals, 1);
+}

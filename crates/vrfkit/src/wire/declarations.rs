@@ -320,6 +320,7 @@ impl Plan {
         require(
             actor != 0
                 && manager != 0
+                && manager != actor
                 && (actor ^ manager) & 1 == 0
                 && first.group_path.as_ref() == MANAGER
                 && cache.get_path_by_guid(manager) == Some("EffectManager")
