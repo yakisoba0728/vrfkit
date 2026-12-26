@@ -50,7 +50,7 @@ def source(row, indexed):
     # FName index zero and the unnumbered FString are distinct wire forms.
     # This hot path needs no general string allocation.
     if indexed:
-        if type(row["bit_count"]) is not int or row["bit_count"] != 9 or row["raw_bits"] != b"\1\0":
+        if not valid_window(row["raw_bits"], row["bit_count"], 9) or row["raw_bits"] != b"\1\0":
             raise WireError("effect_source_index")
         return _text_value(row, "0")
     if row["bit_count"] != 297 or name(row) != SERVER:

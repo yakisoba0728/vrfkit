@@ -122,6 +122,38 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_array_cache_never_masks_a_malformed_window(self):
+        reader = wire.Decoder(BUILD, declarations(), REG, wire.Actors(actors()))
+        reader.decode(list(enumerate(rows())))
+        for key in ("FloatValues", "VectorValues", "ObjectValues"):
+            for malformed in malformed_windows(item(rows(), key)):
+                source = rows()
+                item(source, key).update(malformed)
+                with self.subTest(key=key, malformed=malformed), self.assertRaises(WireError):
+                    reader.decode(list(enumerate(source)))
+
+    def test_only_the_declared_projection_can_accompany_a_parameter(self):
+        for fn in (PLAY, CLIENT, STOP):
+            for row in rows(fn):
+                key = row["field_name"].partition(".")[2]
+                source = rows(fn)
+                column = "value_str" if key in ("bLocalEffect", "bTransient") else "value_bool"
+                item(source, key)[column] = "" if column == "value_str" else False
+                with self.subTest(fn=fn, key=key), self.assertRaises(WireError):
+                    decode(source)
+
+    def test_numerically_equal_types_and_bytearray_source_are_not_the_exported_types(self):
+        for key, column, bad in (("EffectID", "value_i64", 9.0), ("bLocalEffect", "value_bool", 0),
+                                 ("bTransient", "value_bool", 1), ("StartMovementTime", "value_f64", 1),
+                                 ("AllianceFilter", "value_i64", 3.)):
+            source = rows()
+            item(source, key)[column] = bad
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(source)
+        row = item(rows(build=FIRST), "SourceID")
+        with self.assertRaises(WireError):
+            continuous_values.source(dict(row, raw_bits=bytearray(row["raw_bits"])), True)
+
     def test_scalar_requires_a_binary_window(self):
         for raw in (1, 1.5, "xxxx"):
             with self.subTest(raw=raw), self.assertRaisesRegex(WireError, "effect_scalar_width"):
@@ -683,6 +715,35 @@ class ReportTests(TempDirTestCase):
             self.assertEqual(event["transfers"], [])
         _, _, _, _, (event,) = self.report([*begin()[:3], enter(), *writes, finish()])
         self.assertEqual(event["transfers"], [])
+
+    def test_a_packet_before_the_reload_cannot_confirm_a_transfer(self):
+        earlier = [dict(row, packet_id=11) for row in move_rounds()]
+        _, _, _, _, (event,) = self.report([*begin(), enter(), *earlier, finish()])
+        self.assertEqual(event["transfers"], [])
+
+    def test_conflicting_equipment_projections_invalidate_the_preceding_observation(self):
+        for i, write in enumerate(begin()):
+            with self.subTest(i=i):
+                bad = dict(write, value_bool=False)
+                data = [*begin(), bad, *rows(), enter(), *move_rounds(), *stop(), finish()]
+                summary, _, _, writes, (event,) = self.report(data)
+                self.assertEqual(summary["counts"]["rejected_writes"], 1)
+                self.assertIsNone(writes[4]["value"])
+                if i < 2:
+                    self.assertIsNone(event["play_row_ordinal"])
+                else:
+                    self.assertEqual(event["transfers"], [])
+
+    def test_noninteger_death_keys_cannot_match_a_beam_owner(self):
+        for key in ("time1", "word0", "word1"):
+            root = self.tmp()
+            source = fixture(root, begin())
+            data = dict(group="characterDeath", time1=100, word0=20, word1=24)
+            data[key] = float(data[key])
+            pq.write_table(pa.Table.from_pylist([data]), source / "events.parquet")
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                tool.extract(source, root / "out")
+            self.assertFalse((root / "out").exists())
 
     def test_bad_equipment_or_ammo_invalidates_evidence_and_keeps_raw(self):
         for i in range(4):

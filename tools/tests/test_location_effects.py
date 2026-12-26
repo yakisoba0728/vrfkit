@@ -11,7 +11,7 @@ import support  # Puts tools/ on sys.path.
 import location_effects as loc
 from movement_evidence import Actors
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed
+from wire_fixtures import BitWriter, array, field_row, malformed_windows, packed
 
 BASE = "/Script/ShooterGame.ReplayEffectComponent"
 CNC = BASE + "_ClassNetCache"
@@ -135,6 +135,26 @@ def decode(source=None, build=LAST, *, registry=REGISTRY, events=None, decl=None
 
 
 class LocationTests(unittest.TestCase):
+    def test_a_cached_value_must_still_have_a_valid_window(self):
+        reader = loc.Decoder(LAST, declared(), REGISTRY, Actors(actors()))
+        reader.decode(list(enumerate(rows())))
+        for key in ("FloatValues", "VectorValues", "ObjectValues"):
+            for malformed in malformed_windows(get(rows(), key)):
+                source = rows()
+                get(source, key).update(malformed)
+                with self.subTest(key=key, malformed=malformed), self.assertRaises(WireError):
+                    reader.decode(list(enumerate(source)))
+
+    def test_foreign_projections_fail_on_both_play_and_stop(self):
+        for stop in (False, True):
+            for row in rows(stop=stop):
+                key = row["field_name"].partition(".")[2]
+                source = rows(stop=stop)
+                column = "value_i64" if key in ("bLocalEffect", "bTransient") else "value_bool"
+                get(source, key)[column] = 0 if column == "value_i64" else False
+                with self.subTest(stop=stop, key=key), self.assertRaises(WireError):
+                    decode(source)
+
     def test_two_distinct_id_layouts_and_source_encodings(self):
         for build in (FIRST, MIDDLE, LAST):
             for stop in (False, True):

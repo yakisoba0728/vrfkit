@@ -10,7 +10,7 @@ from functools import lru_cache, partial
 import continuous_values as payload
 from inventory_slots import BUILDS, LEGACY, reference
 from movement_evidence import Actors
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, valid_window
 
 BASE = "/Script/ShooterGame.EffectManagerComponent"
 SUFFIX = "_ClassNetCache"
@@ -46,6 +46,13 @@ REQUIRED = frozenset(key for key, _ in ID)
 PLAY_REQUIRED = REQUIRED | {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "Scale3D"}
 NEEDED = {PLAY: PLAY_REQUIRED, CLIENT: PLAY_REQUIRED | {"EffectManagerComponent", "ObjectValues", "AllianceFilter"},
           STOP: REQUIRED}
+_PROJECTIONS = {
+    **dict.fromkeys(("EffectContainer", "EffectManagerComponent", "ClientControllerThatTriggered",
+                     "WaitOnReplicationActor", "EffectID", "AllianceFilter", "StopEffectType"), "value_i64"),
+    **dict.fromkeys(("bLocalEffect", "bTransient"), "value_bool"),
+    **dict.fromkeys(("StartMovementTime", "StopMovementTime"), "value_f64"),
+    **dict.fromkeys(("AttachSocket", "SourceID", "248", "249", "Translation", "Scale3D", *INNER), "value_str"),
+}
 
 
 def _signature(build, fn, declared):
@@ -118,6 +125,16 @@ def parameters(rows, sig, needed):
     return members
 
 
+def command_parameters(rows, sig, needed):
+    """Verify overlays and cached windows for location and manager commands."""
+    members = parameters(rows, sig, needed)
+    for key, row in members.items():
+        check_typed_column(row, _PROJECTIONS[key], "effect_projection")
+        if key in INNER and not valid_window(row["raw_bits"], row["bit_count"]):
+            raise WireError("invalid_window")
+    return members
+
+
 def container(registry, row):
     guid = _ref(row)
     name, package = class_package(registry, guid)
@@ -152,7 +169,7 @@ class Decoder:
         if (slot not in handles or (fn != CLIENT and group != CNC)
                 or self.declared.get(group, {}).get(slot) != (fn, crc)):
             raise WireError("effect_function")
-        return fn, parameters(rows, self.signatures[fn], NEEDED[fn])
+        return fn, command_parameters(rows, self.signatures[fn], NEEDED[fn])
 
     def _target(self, first, members, client):
         actor, obj = first["actor_net_guid"], first["object_net_guid"]

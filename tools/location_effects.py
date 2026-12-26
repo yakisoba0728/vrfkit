@@ -176,7 +176,7 @@ class Decoder:
         if (not opening or opening["class_path"] != path or opening["channel_index"] != first["channel_index"]
                 or not obj or obj & 1 or self.registry.get(obj) != ("ReplayEffect", actor)):
             raise WireError("location_controller")
-        args = effects.parameters(rows, self.signatures[fn], NEEDED[fn])
+        args = effects.command_parameters(rows, self.signatures[fn], NEEDED[fn])
         number = payload.scalar(args["EffectID"], "<q", "value_i64")
         source = payload.source(args["SourceID"], self.build in effects.INDEXED_SOURCE)
         local = bool(payload.small(args["bLocalEffect"], 1, "value_bool"))
