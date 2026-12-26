@@ -45,6 +45,24 @@ pub(crate) fn short_field_width(r: &mut BitReader<'_>, handle: u32) -> Option<u3
     Some(word >> 9)
 }
 
+/// Require an ordered, minimally packed zero-based field and its width.
+/// A wrong handle must be reported before attempting to read its width.
+pub(crate) fn field_width<E: From<BitError> + Clone>(
+    r: &mut BitReader<'_>,
+    handle: u32,
+    overlong: E,
+    wrong: impl FnOnce(u32) -> E,
+) -> Result<u32, E> {
+    if let Some(width) = short_field_width(r, handle) {
+        return Ok(width);
+    }
+    let actual = read_minimal_packed(r)?.ok_or_else(|| overlong.clone())?;
+    if actual.checked_sub(1) != Some(handle) {
+        return Err(wrong(actual));
+    }
+    read_minimal_packed(r)?.ok_or(overlong)
+}
+
 /// The full branch is required. Keep the list finite even for a layout
 /// observed on every measured build.
 pub(crate) fn measured_version(branch: &str) -> Option<&str> {
@@ -117,6 +135,53 @@ pub(crate) fn small_array<T, E: From<BitError> + Clone>(
 mod tests {
     use super::*;
     use vrf_testkit::{BitWrite, BitWriter};
+
+    #[test]
+    fn ordered_headers_distinguish_wrong_slots_overlong_keys_and_missing_widths() {
+        use crate::gameplay_effects::Error;
+        for offset in 0..8 {
+            for (slot, bits) in [
+                (0, 0),
+                (126, 127),
+                (127, 128),
+                (1, 297),
+                (u32::MAX - 1, u32::MAX),
+            ] {
+                let (raw, n) = BitWriter::new()
+                    .bits(0, offset)
+                    .int_packed(slot + 1)
+                    .int_packed(bits)
+                    .finish();
+                let mut r = BitReader::with_bit_len(&raw, n.into()).unwrap();
+                r.skip_bits(offset.into()).unwrap();
+                assert_eq!(
+                    field_width(&mut r, slot, Error::Packed, |_| Error::Window),
+                    Ok(bits)
+                );
+                assert!(r.at_end());
+            }
+        }
+        let read = |raw: &[u8]| {
+            field_width(&mut BitReader::new(raw), 0, Error::Packed, |actual| {
+                Error::Layout {
+                    expected: 1,
+                    actual,
+                }
+            })
+        };
+        for actual in [0, 2, 127] {
+            assert_eq!(
+                read(&[actual << 1]),
+                Err(Error::Layout {
+                    expected: 1,
+                    actual: actual.into()
+                })
+            );
+        }
+        assert_eq!(read(&[3, 0, 0]), Err(Error::Packed));
+        assert_eq!(read(&[2, 3, 0]), Err(Error::Packed));
+        assert!(matches!(read(&[2]), Err(Error::Bits(_))));
+    }
 
     #[test]
     fn one_group_expectation_cannot_alias_an_overwide_value() {
