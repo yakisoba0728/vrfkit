@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
+from export_scan import SAMPLED_26, SAMPLED_29, release_builds
 from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits as _Bits, InputError, WireError,
                        fastarray_header, field_pairs, iter_selected, raw_hex, remember_checkpoint,
                        same_coordinates, text_mask)
@@ -40,27 +41,16 @@ ROUTES = {
 ROUTE_BY_IDENTITY = {identity: route for route, identity in ROUTES.items()}
 STREAMS = ("fields", "checkpoint_fields")
 
-
-def _builds(*versions: str) -> frozenset[str]:
-    return frozenset(f"++Ares-Core+release-{v}" for v in versions)
-
-
 #: (route, stream) -> builds whose windows were all walked exactly, in
 #: agreement with an independent reader: measured, not supported. Another build
 #: rejects as `unvalidated_build`, an empty set as `unvalidated_*_route`, and
 #: the exit is nonzero. cnc_h1 has no 12.10/12.11 or checkpoint windows; its
 #: 13.00 entry rests on six windows (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
-_LEGACY = ("11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-           "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09")
-_LATE = ("13.08", "13.09", "13.10", "13.11", "china-13.11")
 ACCEPTED_BUILDS = {
-    ("cnc_h1", "fields"): _builds(
-        *_LEGACY, "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
+    ("cnc_h1", "fields"): SAMPLED_26 | release_builds("13.00"),
     ("cnc_h1", "checkpoint_fields"): frozenset(),
-    ("chained_cnc_h1", "fields"): _builds(
-        *_LEGACY, "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
-    ("chained_cnc_h1", "checkpoint_fields"): _builds(
-        *_LEGACY, "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
+    ("chained_cnc_h1", "fields"): SAMPLED_29,
+    ("chained_cnc_h1", "checkpoint_fields"): SAMPLED_29,
 }
 #: Per-observation totals, reported overall and for every route and stream.
 METRICS = ("rows", "structural_exact", "rejected", "deleted_items", "changed_items", "raw_fields")

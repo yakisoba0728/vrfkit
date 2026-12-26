@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from check_unique_ids import SHAPE
 import continuous_values as payload
+from export_scan import SAMPLED_12_10_TO_13_00
 from extract_kill_observations import MEASURED_BUILDS
 from force_damage import LATE
 from inventory_slots import reference
@@ -21,7 +22,7 @@ GROUP = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportCompon
 COORDS = GROUP_COORDINATES
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 PARENT = ("Rounds", 3363157907)
-ROUND_ONLY = {f"++Ares-Core+release-{version}" for version in ("12.10", "12.11", "13.00")}
+ROUND_ONLY = set(SAMPLED_12_10_TO_13_00)
 ICONS = (36, 71)
 NAMES = {
     2: PARENT, 3: ("RoundNum", 1435409732), 4: ("Reports", 385022507),

@@ -27,6 +27,24 @@ from atomic_io import is_dir, is_file
 #: Capture the optional region and the numeric version separately for release ordering.
 RELEASE_LABEL = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})"
 
+RELEASE_PREFIX = "++Ares-Core+release-"
+
+
+def release_builds(labels: str) -> frozenset[str]:
+    """Expand a space-separated list of exact build labels into manifest values."""
+    return frozenset(RELEASE_PREFIX + label for label in labels.split())
+
+
+# Fixed evidence sets from the 29-build sample, independent of parser support.
+# Keep these immutable when a route is verified on more builds. The 26-build
+# set excludes the three branches with only round resets in the combat report.
+SAMPLED_THROUGH_12_09 = release_builds(
+    "11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09")
+SAMPLED_12_10_TO_13_00 = release_builds("12.10 12.11 13.00")
+SAMPLED_26 = SAMPLED_THROUGH_12_09 | release_builds(
+    "13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11")
+SAMPLED_29 = SAMPLED_26 | SAMPLED_12_10_TO_13_00
+
 #: `publish.rs`'s infix, and its kinds in the order of STAGING and PREVIOUS.
 GENERATED_INFIX = ".vrfkit-"
 GENERATED_KINDS = ("staging", "previous")

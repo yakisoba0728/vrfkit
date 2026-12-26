@@ -26,6 +26,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
+from export_scan import SAMPLED_THROUGH_12_09
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
 from wire_bits import (GROUP_COORDINATES, VALUE_COLUMNS, indexed_member, iter_selected, load_net_guids,
@@ -35,9 +36,7 @@ from wire_bits import (GROUP_COORDINATES, VALUE_COLUMNS, indexed_member, iter_se
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
 # These declared branches carry raw parents, but the measured Rust route
 # does not expand them. Other builds must still pass the actual row checks.
-PARENT_ONLY_BUILDS = frozenset(f"++Ares-Core+release-{v}" for v in (
-    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09"))
+PARENT_ONLY_BUILDS = SAMPLED_THROUGH_12_09
 EFFECT_GROUP = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",

@@ -5,7 +5,7 @@ ItemSlots reference selects a slot object which can itself change contents.
 """
 from __future__ import annotations
 
-from export_scan import is_u32
+from export_scan import is_u32, release_builds
 from wire_bits import Bits, InputError, WireError, has_other_typed, parse_array
 
 INVENTORY = "/Script/ShooterGame.AresInventory"
@@ -22,16 +22,9 @@ SLOT_CHECKSUMS = (
     4068933807, 1245407178, 1485752356, 3761418049, 3897092232,
 )
 
-
-def _branches(*suffixes):
-    return frozenset(f"++Ares-Core+release-{s}" for s in suffixes)
-
-
-LEGACY = _branches("11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
-                   "12.00", "12.01", "12.02", "12.03")
-INLINE = _branches("12.04", "12.05", "12.06", "12.07", "12.08", "12.09", "12.10",
-                   "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08")
-SHIFTED = _branches("13.09", "13.10", "13.11", "china-13.11")
+LEGACY = release_builds("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03")
+INLINE = release_builds("12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08")
+SHIFTED = release_builds("13.09 13.10 13.11 china-13.11")
 BUILDS = LEGACY | INLINE | SHIFTED
 
 

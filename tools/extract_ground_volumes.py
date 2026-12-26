@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
-from export_scan import declaration_groups, declaration_members
+from export_scan import SAMPLED_26, declaration_groups, declaration_members, release_builds
 from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups,
                        column_records, fastarray_header, iter_selected, load_net_guids, raw_hex, read_parquet,
                        require_text_columns, require_u32_keys, same_coordinates, text_mask)
@@ -59,23 +59,13 @@ INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet", "actor
 #: The CNC field that carries the items, by its declared identity.
 FRAGMENT_INFO = ("FragmentInfo", 2225407835)
 
-
-def _builds(*versions: str) -> frozenset[str]:
-    return frozenset(f"++Ares-Core+release-{v}" for v in versions)
-
-
 #: (route, stream) -> builds whose windows all decoded exactly and passed the
 #: independent checks: measured, not supported. Another build rejects as
 #: `unvalidated_build`, an empty set as `unvalidated_checkpoint_route`.
 ACCEPTED_BUILDS = {
-    ("bare_patch_volume", "fields"): _builds(
-        "11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
-        "12.00", "12.01", "12.02", "12.03", "12.04", "12.05", "12.06", "12.07",
-        "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.10", "13.11",
-        "china-13.11"),
+    ("bare_patch_volume", "fields"): SAMPLED_26 - release_builds("13.09"),
     ("bare_patch_volume", "checkpoint_fields"): frozenset(),
-    ("declared_class", "fields"): _builds("12.09", "13.01", "13.02", "13.04", "13.05", "13.10",
-                                          "china-13.11"),
+    ("declared_class", "fields"): release_builds("12.09 13.01 13.02 13.04 13.05 13.10 china-13.11"),
     ("declared_class", "checkpoint_fields"): frozenset(),
 }
 #: Larger arrays reject before any element is read (measured maximum: 8).

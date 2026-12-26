@@ -12,19 +12,14 @@ import re
 from types import MappingProxyType
 
 import state_rpc_signatures as state
+from export_scan import RELEASE_PREFIX as PREFIX, SAMPLED_29
 from wire_bits import WireError
 
 UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
 SHOOTER = "/Script/ShooterGame."
 STATES = "/Game/Characters/States/"
 CNC = "_ClassNetCache"
-PREFIX = "++Ares-Core+release-"
-BUILDS = frozenset((
-    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09",
-    "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06",
-    "13.08", "13.09", "13.10", "13.11", "china-13.11",
-))
+BUILDS = frozenset(build.removeprefix(PREFIX) for build in SAMPLED_29)
 
 
 def _state(name):

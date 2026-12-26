@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 
 from atomic_io import count_lines, load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
-from export_scan import declaration_members, grouped_declarations, is_u32
+from export_scan import SAMPLED_26, declaration_members, grouped_declarations, is_u32
 from wire_bits import (OBJECT_COORDINATES, VALUE_COLUMNS, InputError, check_typed_column, checkpoint_groups,
                        column_values, declaration_index, exact_ref, field_scope, iter_selected, parse_array,
                        read_parquet, remember_checkpoint, same_number, text_mask, uint32_column, valid_window,
@@ -29,11 +29,7 @@ PARENT = ("KillData", 1493759848)
 #: Builds whose KillData identities and values were measured (not the parser's
 #: supported builds): any other build fails in declarations() before a row is
 #: read, even when its names and checksums agree.
-MEASURED_BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
-    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02", "12.03",
-    "12.04", "12.05", "12.06", "12.07", "12.08", "12.09", "13.01", "13.02", "13.04", "13.05",
-    "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11",
-))
+MEASURED_BUILDS = SAMPLED_26
 # Each leaf pins its declaration together with its report key and projection.
 # Handles 6 and 7 describe the assistant array and its nested references.
 _LEAVES = {

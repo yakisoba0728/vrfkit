@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import struct
 
-from export_scan import is_u32
+from export_scan import SAMPLED_12_10_TO_13_00, is_u32
 from inventory_slots import BUILDS, reference
 from wire_bits import (GROUP_COORDINATES as ID, Bits, InputError, WireError, check_typed_column, parse_array,
                        same_number)
@@ -21,7 +21,7 @@ CHILD = AUTH + "[0].User"
 TIME = "ReplayLastTransformUpdateTimeStamp"
 SPAWN = "SpawnedCharacter"
 POINTS = ("NumUltimatePoints", "TotalAcquiredUltimatePoints")
-NO_HOLDS = {f"++Ares-Core+release-{b}" for b in ("12.10", "12.11", "13.00")}
+NO_HOLDS = set(SAMPLED_12_10_TO_13_00)
 START = (2, 3, 4, 5, 6, 7, 8)
 SPARSE_START = (2, 4, 5, 6, 7, 8)
 REWRITE = (4, 5, 7)

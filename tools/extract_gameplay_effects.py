@@ -13,7 +13,7 @@ from pathlib import Path
 
 from atomic_io import load_manifest, ndjson_files, ndjson_reader, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
-from export_scan import is_u32
+from export_scan import SAMPLED_26, SAMPLED_29, is_u32, release_builds
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries, snapshot_index
@@ -43,27 +43,15 @@ PROJECTION = ("projected", VALUE_COLUMNS)
 COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index",
            "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
 
-
-def _builds(*versions):
-    return frozenset(f"++Ares-Core+release-{v}" for v in versions)
-
-
-_COMMON = _builds("11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-                  "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09",
-                  "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09", "13.10",
-                  "13.11", "china-13.11")
-_ALL = _COMMON | _builds("12.10", "12.11", "13.00")
 ACCEPTED = {
-    ("fields", "cnc_h1"): _COMMON | _builds("13.00"),
-    ("fields", "chained_cnc_h1"): _ALL,
-    ("fields", "rep_layout_tail"): _COMMON,
-    ("fields", "named"): _COMMON,
-    ("fields", "trap_cnc"): _builds("11.07", "11.09", "12.01", "12.04", "12.08", "13.01",
-                                   "13.02", "13.04", "13.05", "13.10", "13.11"),
-    ("fields", "trap_tail"): _builds("13.05"),
-    ("checkpoint_fields", "chained_cnc_h1"): _ALL,
-    ("checkpoint_fields", "rep_layout_tail"): _builds("12.05", "13.01", "13.02", "13.04",
-                                                     "13.05", "13.10", "13.11", "china-13.11"),
+    ("fields", "cnc_h1"): SAMPLED_26 | release_builds("13.00"),
+    ("fields", "chained_cnc_h1"): SAMPLED_29,
+    ("fields", "rep_layout_tail"): SAMPLED_26,
+    ("fields", "named"): SAMPLED_26,
+    ("fields", "trap_cnc"): release_builds("11.07 11.09 12.01 12.04 12.08 13.01 13.02 13.04 13.05 13.10 13.11"),
+    ("fields", "trap_tail"): release_builds("13.05"),
+    ("checkpoint_fields", "chained_cnc_h1"): SAMPLED_29,
+    ("checkpoint_fields", "rep_layout_tail"): release_builds("12.05 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
 }
 METRICS = ("windows", "decoded", "rejected", "changed_items", "deleted_items")
 COUNTERS = (
