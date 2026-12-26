@@ -24,7 +24,6 @@ impl PointerDest {
             _ => PointerDest::Null,
         }
     }
-    pub const NULL: u8 = PointerDest::Null as u8;
     pub const INPUT: u8 = PointerDest::Input as u8;
     pub const OUTPUT: u8 = PointerDest::Output as u8;
     pub const SCRATCH: u8 = PointerDest::Scratch as u8;
@@ -71,9 +70,6 @@ pub fn scratch(index: usize) -> Pointer<{ PointerDest::SCRATCH }> {
 }
 pub fn tmp(index: usize) -> Pointer<{ PointerDest::TEMP }> {
     Pointer { index }
-}
-pub fn null() -> Pointer<{ PointerDest::NULL }> {
-    Default::default()
 }
 
 impl<const DEST: u8> Pointer<DEST> {

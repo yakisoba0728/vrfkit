@@ -1,6 +1,7 @@
 mod bitknit;
 mod kraken;
 mod leviathan;
+mod lz;
 mod lzna;
 mod mermaid;
 
@@ -27,3 +28,6 @@ pub trait Algorithm: Debug {
         dst_size: usize,
     ) -> Res<()>;
 }
+
+#[cfg(test)]
+mod tests;

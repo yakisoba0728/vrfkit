@@ -112,20 +112,19 @@ impl Core<'_> {
     }
 
     /// Unpacks the packed 8 bit offset and lengths into 32 bit.
-    pub fn unpack_offsets<const OFFS: u8, const EXT: u8, const LIT: u8>(
+    pub fn unpack_offsets<const BUF: u8>(
         &mut self,
         src: Pointer<{ PointerDest::INPUT }>,
         src_end: Pointer<{ PointerDest::INPUT }>,
-        mut packed_offs_stream: Pointer<OFFS>,
-        packed_offs_stream_extra: Pointer<EXT>,
+        mut packed_offs_stream: Pointer<BUF>,
+        packed_offs_stream_extra: Option<Pointer<BUF>>,
         multi_dist_scale: i32,
-        mut packed_litlen_stream: Pointer<LIT>,
+        mut packed_litlen_stream: Pointer<BUF>,
         offs_stream: &mut [i32],
         len_stream: &mut [i32],
-        excess_flag: bool,
     ) -> Res<()> {
         let mut n;
-        let mut u32_len_stream_size = 0usize;
+        let u32_len_stream_size;
 
         let mut bits_a = BitReader {
             bitpos: 24,
@@ -143,7 +142,7 @@ impl Core<'_> {
         };
         bits_b.refill_backwards(self).at(self)?;
 
-        if !excess_flag {
+        {
             self.assert_le(0x2000, bits_b.bits)?;
             n = bits_b.leading_zeros();
             bits_b.bitpos += n;
@@ -190,13 +189,9 @@ impl Core<'_> {
                     c[1] = 8 - offs;
                 }
             }
-            if multi_dist_scale != 1 {
-                self.combine_scaled_offset_arrays(
-                    offs_stream,
-                    multi_dist_scale,
-                    packed_offs_stream_extra,
-                )
-                .at(self)?;
+            if let Some(extra) = packed_offs_stream_extra {
+                self.combine_scaled_offset_arrays(offs_stream, multi_dist_scale, extra)
+                    .at(self)?;
             }
         }
         let mut u32_len_stream_buf = [0u32; 512]; // max count is 128kb / 256 = 512

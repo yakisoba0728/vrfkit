@@ -20,6 +20,10 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   literal and output bounds. Short runs use fixed-size slice copies when
   disjoint. Overlapping matches keep the original eight-byte history
   semantics. Out-of-range copy requests return errors.
+- Kraken and Leviathan share bounded offset, length and literal tables.
+  A fresh match must supply a backward distance. Each Leviathan command
+  and literal lane consumes exactly its own declared bytes, including
+  the implicit trailing literal run.
 - Small-block whole-match distances use checked arithmetic. Missing digits
   and out-of-range distances return a decode error on both 32- and 64-bit
   targets.
