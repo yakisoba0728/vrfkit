@@ -89,12 +89,15 @@ pub(super) struct CheckpointWriters<W: Write + Send> {
     pub export_fields: TableSink<CheckpointExportFieldsTable, W>,
 }
 
-impl<W: Write + Send + 'static> CheckpointWriters<W> {
+impl<W: Write + Send> CheckpointWriters<W> {
     /// Every checkpoint table's writer, over `create(file name)`.
     pub fn new(
         mut create: impl FnMut(&str) -> Result<W, CliError>,
         serial: bool,
-    ) -> Result<Self, CliError> {
+    ) -> Result<Self, CliError>
+    where
+        W: 'static,
+    {
         Ok(Self {
             // The one checkpoint table large enough to take off the decode
             // thread, for the reason `writers` gives for fields and movement.
@@ -106,6 +109,41 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
             export_groups: TableSink::open(&mut create, "checkpoint_export_groups", true)?,
             export_fields: TableSink::open(&mut create, "checkpoint_export_fields", true)?,
         })
+    }
+
+    // Drain each batch before the next packet reuses its buffers. Only
+    // partial fragments wait for the main stream's writer to catch up.
+    fn write_output(
+        &mut self,
+        output: CheckpointOutput<'_>,
+        partials: &mut Vec<PartialRecord>,
+        partial_bytes: &mut usize,
+    ) -> Result<(), CliError> {
+        match output {
+            CheckpointOutput::Metadata(_) => Ok(()),
+            CheckpointOutput::GuidEntry(row) => self.guid_entries.push(row),
+            CheckpointOutput::ExportGroup(row) => self.export_groups.push(row),
+            CheckpointOutput::ExportField(row) => self.export_fields.push(row),
+            CheckpointOutput::Records(metadata, buffers, _) => {
+                self.blocks.append(&mut buffers.checkpoint_blocks)?;
+                let checkpoint = &metadata.identity;
+                self.fields.extend(buffers.fields.drain(..).map(|field| {
+                    CheckpointFieldRecord {
+                        checkpoint: checkpoint.clone(),
+                        field,
+                    }
+                }))?;
+                self.actors.extend(buffers.actors.drain(..).map(|actor| {
+                    CheckpointActorRecord {
+                        checkpoint: checkpoint.clone(),
+                        actor,
+                    }
+                }))?;
+                reserve_partial_rows(partial_bytes, &buffers.partials)?;
+                partials.append(&mut buffers.partials);
+                Ok(())
+            }
+        }
     }
 
     pub fn finish(self) -> Result<(), CliError> {
@@ -198,32 +236,7 @@ fn process_chunk<W: Write + Send>(
             scratch: plain,
         },
         &mut stats.sink,
-        |output| {
-            match output {
-                CheckpointOutput::Metadata(_) => {}
-                CheckpointOutput::GuidEntry(row) => writers.guid_entries.push(row)?,
-                CheckpointOutput::ExportGroup(row) => writers.export_groups.push(row)?,
-                CheckpointOutput::ExportField(row) => writers.export_fields.push(row)?,
-                CheckpointOutput::Records(metadata, buffers, _) => {
-                    writers.blocks.append(&mut buffers.checkpoint_blocks)?;
-                    writers
-                        .fields
-                        .extend(buffers.fields.drain(..).map(|field| CheckpointFieldRecord {
-                            checkpoint: metadata.identity.clone(),
-                            field,
-                        }))?;
-                    writers
-                        .actors
-                        .extend(buffers.actors.drain(..).map(|actor| CheckpointActorRecord {
-                            checkpoint: metadata.identity.clone(),
-                            actor,
-                        }))?;
-                    reserve_partial_rows(partial_bytes, &buffers.partials)?;
-                    partials.append(&mut buffers.partials);
-                }
-            }
-            Ok(())
-        },
+        |output| writers.write_output(output, partials, partial_bytes),
     )?;
     let checkpoint = decoded.metadata.identity;
     let mut pass = decoded.pass;
