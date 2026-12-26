@@ -430,20 +430,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `VoiceEvent` | Wwise event NetGUID, name and outer package within a team or all-player voice request. |
 | `VoicePriority` | The request kind and transmitted three-bit priority code. |
 | `GameplayEffects` | One `ActiveGameplayEffects` FastArray delta with signed keys, deletion IDs and all changed items, including both nested arrays and context references. |
+| `DamageBase`, `DamagePoint` | A complete main-stream damage notification including optional credit, icon, assist and section fields. Point adds two impact positions, a direction, a normal and bone and penetration evidence. |
+| `Heal`, `OverhealDecay` | The amount and the transmitted section result and signed delta. Each omitted heal source stays absent. |
+| `SectionLifeChange` | A complete ordered section broadcast with server status, character, clock, respawn number and event index. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
 current packet's `fields` slice and restart with each callback. A single
 parameter observation covers just its parameter, even if another part of
 that RPC requires a raw fallback. `InputCapture`, `EffectStop`,
-`MeleeImpact`, `HaloAction` and `BombBeep` check a complete call and
+`MeleeImpact`, `HaloAction`, `BombBeep` and the five health routes check a complete call and
 cover its parameters or the refused call's retained rows. Check the enclosing read's quality counters too.
 
 `Counts::iter()` covers every supported route, including zeros. Each
 `observed` is either `decoded`, `unmeasured` on this branch, a declaration
 refusal, or a wire error. Refusals keep their source range and typed error.
-Successful `consumed_bits` counts the full windows including framing,
-`elements` counts explicit writes, and `leaves` counts their members.
+Successful `consumed_bits` counts retained payload windows, including
+internal framing. Whole-call routes with parameter rows exclude the outer
+RPC headers and terminator. `elements` counts explicit writes or complete
+calls, and `leaves` counts their members or direct arguments.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
 
@@ -596,6 +601,45 @@ complete `FTextTree`, with ordered format arguments and string-table keys.
 For a lower-level caller, `vrf_decode::replicated` exposes the standalone
 window decoders. That caller must check the branch, group, parent and
 member declarations before invoking them.
+
+### Damage and health calls
+
+Pass `vrfkit::wire::health::ROUTES` to `ReadOptions::with_wire_routes` for
+the five broadcasts. Match `Value::Health(call)` and then `call.update`.
+The reader checks one original RPC at a time, including its prefix, packed
+argument positions and widths, and the final terminator. A reserved slot
+with a missing function name contributes a refusal. A failed check never
+produces a partial typed call. All five routes use the main stream.
+
+`call.rpc_bits` measures the original bounded call. `call.parameter_bits`
+is the sum of its direct fields and equals its contribution to
+`consumed_bits`. Each successful call contributes one element and
+`call.parameter_count` leaves. The observation also spans every expanded
+section row immediately preceding its parent. The reader compares their
+names, coordinates, widths, bits and typed values with the original list
+and counts the list only once.
+
+- `Update::Damage` keeps taken and dealt damage separately. `point` is
+  present only on Point notifications. A missing section array is allowed
+  only on the measured post-death form. A zero component in a present
+  section stays zero. An indexed bone zero has no inline name.
+- The damage icon first appears in the 13.10 layout. A present zero byte
+  carries no inferred icon label. Assists preserve the raw player-state
+  reference, equipment role and tag index. The live declarations supply
+  static equipment packages and tag names. Resolve dynamic actors in the
+  same main stream before attributing an assist.
+- `Update::Heal` distinguishes an omitted instigator, pawn or causer from
+  an explicit null. The shorter forms require a matching placed actor or
+  a measured character, section and branch.
+- `Update::OverhealDecay` and `Update::SectionLifeChange` retain section
+  signs exactly. Treat the section result and delta as separate observations.
+  Summing the deltas does not establish a character's total health.
+
+For a standalone array, select `vrf_decode::life_changes::Layout` by the
+verified function and parent slot. Its `decode` method requires one exact
+nonempty list. The caller checks the group, member declarations, expected
+count and any emitted child rows. `damage_assists::Layout::for_branch`
+disambiguates the two three-member assist layouts.
 
 ## Movement source identities
 

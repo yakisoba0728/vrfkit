@@ -21,6 +21,7 @@ pub use declarations::gameplay::GameplayEffectSource;
 pub(crate) use declarations::gameplay::{
     ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
 };
+pub use declarations::health;
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, asset, gameplay, parameter, property};
@@ -73,11 +74,16 @@ pub enum Route {
     VoiceEvent,
     VoicePriority,
     GameplayEffects,
+    DamageBase,
+    DamagePoint,
+    Heal,
+    OverhealDecay,
+    SectionLifeChange,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -104,6 +110,11 @@ impl Route {
         Self::VoiceEvent,
         Self::VoicePriority,
         Self::GameplayEffects,
+        Self::DamageBase,
+        Self::DamagePoint,
+        Self::Heal,
+        Self::OverhealDecay,
+        Self::SectionLifeChange,
     ];
 }
 
@@ -206,6 +217,9 @@ pub enum Value {
     /// One melee hit result and the optional backstab parameter. The
     /// source actor is the weapon. The hit actor may be null.
     MeleeImpact(Box<MeleeImpact>),
+    /// One complete damage, heal, decay or section call. The source
+    /// range includes the original parameters and any expanded children.
+    Health(health::Call),
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
@@ -245,6 +259,7 @@ impl Value {
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
             Self::InputCapture(_) => (1, 2),
+            Self::Health(call) => (1, usize::from(call.parameter_count)),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
             Self::EffectStop(stop) => (
                 1,
@@ -296,6 +311,12 @@ pub enum Error {
     GameplayEffect(#[from] GameplayEffectError),
     #[error(transparent)]
     Melee(#[from] MeleeError),
+    #[error("invalid damage or health RPC framing")]
+    Health,
+    #[error(transparent)]
+    LifeChange(#[from] vrf_decode::life_changes::Error),
+    #[error(transparent)]
+    DamageAssists(#[from] vrf_decode::damage_assists::Error),
     #[error(transparent)]
     Notification(#[from] NotificationError),
 }
@@ -332,10 +353,14 @@ impl RouteCounts {
         match value {
             Ok(v) => {
                 self.decoded += 1;
-                self.consumed_bits += source
-                    .iter()
-                    .map(|row| u64::from(row.bit_count))
-                    .sum::<u64>();
+                self.consumed_bits += match v {
+                    // Section child rows repeat bits of the original list.
+                    Value::Health(call) => u64::from(call.parameter_bits),
+                    _ => source
+                        .iter()
+                        .map(|row| u64::from(row.bit_count))
+                        .sum::<u64>(),
+                };
                 let (elements, leaves) = v.dimensions();
                 self.elements += elements;
                 self.leaves += leaves;
@@ -347,6 +372,9 @@ impl RouteCounts {
                 | Error::Input(_)
                 | Error::ContinuousEffect(_)
                 | Error::GameplayEffect(_)
+                | Error::Health
+                | Error::LifeChange(_)
+                | Error::DamageAssists(_)
                 | Error::Melee(_)
                 | Error::Notification(_)
                 | Error::Code
@@ -383,31 +411,16 @@ impl Counts {
 /// Only these functions consume a complete call. All other RPC routes
 /// retain individual arguments as they arrive, with disjoint function names.
 pub(crate) enum Call<'a> {
+    Health {
+        route: Route,
+        payload: BitReader<'a>,
+        actor_class: Option<std::sync::Arc<str>>,
+    },
     GameplayEffects,
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
     Melee(BitReader<'a>),
     Notification(&'static notifications::Spec, BitReader<'a>),
-}
-
-impl<'a> Call<'a> {
-    pub fn capture(name: &str, payload: &BitReader<'a>, routes: Routes) -> Option<Self> {
-        match name {
-            gameplay::ACTIVE_GAMEPLAY_EFFECTS if routes.contains(Route::GameplayEffects) => {
-                Some(Self::GameplayEffects)
-            }
-            INPUT_RPC if routes.contains(Route::InputCapture) => Some(Self::Input(payload.clone())),
-            STOP_RPC if routes.contains(Route::EffectStop) => Some(Self::Stop(payload.clone())),
-            MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Self::Melee(payload.clone())),
-            BEEP_RPC if routes.contains(Route::BombBeep) => {
-                Some(Self::Notification(&notifications::BEEP, payload.clone()))
-            }
-            HALO_RPC if routes.contains(Route::HaloAction) => {
-                Some(Self::Notification(&notifications::HALO, payload.clone()))
-            }
-            _ => None,
-        }
-    }
 }
 
 /// One instance per enabled pass. Retain the vector across packet callbacks
@@ -432,6 +445,41 @@ impl Capture {
                 routes,
                 ..Counts::default()
             },
+        }
+    }
+
+    pub fn capture_call<'a>(
+        &self,
+        group: &str,
+        handle: u32,
+        name: Option<&str>,
+        payload: &BitReader<'a>,
+    ) -> Option<Call<'a>> {
+        let routes = self.counts.routes;
+        let name = name.unwrap_or_default();
+        if let Some(route) =
+            health::identify(name).or_else(|| self.plan?.health.reserved(group, handle))
+        {
+            return routes.contains(route).then(|| Call::Health {
+                route,
+                payload: payload.clone(),
+                actor_class: None,
+            });
+        }
+        match name {
+            gameplay::ACTIVE_GAMEPLAY_EFFECTS if routes.contains(Route::GameplayEffects) => {
+                Some(Call::GameplayEffects)
+            }
+            INPUT_RPC if routes.contains(Route::InputCapture) => Some(Call::Input(payload.clone())),
+            STOP_RPC if routes.contains(Route::EffectStop) => Some(Call::Stop(payload.clone())),
+            MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Call::Melee(payload.clone())),
+            BEEP_RPC if routes.contains(Route::BombBeep) => {
+                Some(Call::Notification(&notifications::BEEP, payload.clone()))
+            }
+            HALO_RPC if routes.contains(Route::HaloAction) => {
+                Some(Call::Notification(&notifications::HALO, payload.clone()))
+            }
+            _ => None,
         }
     }
 
@@ -524,6 +572,23 @@ impl Capture {
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
+            Call::Health {
+                route,
+                payload,
+                actor_class,
+            } => (
+                route,
+                plan.and_then(|p| {
+                    p.health.decode(
+                        route,
+                        cache,
+                        rows,
+                        parameters,
+                        payload,
+                        actor_class.as_deref(),
+                    )
+                }),
+            ),
             Call::GameplayEffects => {
                 let Some(row) = rows
                     .last()

@@ -155,7 +155,7 @@ impl Layout {
             // header against all 37 slots while it is still available.
             (AbilitiesAndBuffs | Chained, Some(reader)) => {
                 let body = effects::class_net_cache_body(reader)?;
-                require(matches_child(body, raw, row.bit_count))?;
+                require(super::matches_payload(body, raw, row.bit_count))?;
                 effects::decode(raw, row.bit_count, Window::Body)?
             }
             (Named, None) => effects::decode(raw, row.bit_count, Window::Body)?,
@@ -181,19 +181,6 @@ impl Layout {
             delta: Box::new(delta),
         })
     }
-}
-
-// Compare without allocating another unaligned copy of a potentially
-// large array. The last byte of a retained child is always zero padded.
-fn matches_child(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
-    if body.bits_remaining() != u64::from(bits) || raw.len() != (bits as usize).div_ceil(8) {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    raw.chunks(buf.len()).all(|part| {
-        let n = body.bits_remaining().min(part.len() as u64 * 8);
-        body.copy_bits_to(&mut buf, n).is_ok() && &buf[..part.len()] == part
-    })
 }
 
 // The declaration is sparse. A nested member is required only when an

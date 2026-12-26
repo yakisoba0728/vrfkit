@@ -6,6 +6,7 @@ use super::{
 };
 use crate::FieldRecord;
 use crate::groups::ARES_INVENTORY;
+use vrf_bitio::BitReader;
 use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
 use vrf_decode::input_event::Layout as InputLayout;
 use vrf_decode::replicated::{self as decode, ModifierLayout};
@@ -13,6 +14,7 @@ use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
 pub(super) mod gameplay;
+pub mod health;
 pub(super) mod notifications;
 mod voice;
 mod zoom;
@@ -97,6 +99,7 @@ pub(super) struct Plan {
     input: Option<InputLayout>,
     effects: EffectLayout,
     pub(super) gameplay: gameplay::Layout,
+    pub(super) health: health::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
@@ -120,6 +123,7 @@ impl Plan {
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
             gameplay: gameplay::Layout::new(version, characters),
+            health: health::Layout::new(branch, version),
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
@@ -237,6 +241,19 @@ fn argument(
     signature: Signature,
 ) -> bool {
     same_source(first, row) && row.handle == handle && matches_parameter(row, function, signature)
+}
+
+// Compare without allocating another unaligned copy of a potentially
+// large array. The last byte of a retained child is always zero padded.
+fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
+    if body.bits_remaining() != u64::from(bits) || raw.len() != (bits as usize).div_ceil(8) {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    raw.chunks(buf.len()).all(|part| {
+        let n = body.bits_remaining().min(part.len() as u64 * 8);
+        body.copy_bits_to(&mut buf, n).is_ok() && &buf[..part.len()] == part
+    })
 }
 
 fn matches_parameter(row: &FieldRecord, function: &str, (name, crc): Signature) -> bool {

@@ -158,7 +158,7 @@ impl LifeChangeKind {
 /// Check the actual RPC declaration group, the parent slot and all four
 /// member slots. Damage Base and Point have the same labels at the same
 /// offsets, but distinct property checksums.
-fn declares_life_change(
+pub(crate) fn declares_life_change(
     group: &NetFieldExportGroup,
     schema: &ArrayFieldSchema,
     parent: u32,

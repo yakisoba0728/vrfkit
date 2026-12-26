@@ -435,9 +435,15 @@ fn complete_call_capture_requires_the_matching_route() {
         (INPUT_RPC, Route::InputCapture),
         (MELEE_RPC, Route::MeleeImpact),
         (STOP_RPC, Route::EffectStop),
+        ("MulticastNotifyDamage_Base", Route::DamageBase),
+        ("MulticastNotifyDamage_Point", Route::DamagePoint),
+        ("MulticastNotifyHeal", Route::Heal),
+        ("MulticastNotifyOverhealDecay", Route::OverhealDecay),
+        ("MulticastSectionLifeChange", Route::SectionLifeChange),
     ] {
         for route in Route::ALL {
-            let call = Call::capture(name, &bits, Routes::only(&[route]));
+            let call =
+                Capture::new(BUILD, Routes::only(&[route])).capture_call("", 0, Some(name), &bits);
             assert_eq!(call.is_some(), route == required);
         }
     }

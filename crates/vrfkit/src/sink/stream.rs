@@ -229,15 +229,27 @@ impl FieldSink for ExportSink<'_> {
             ..
         } = self.resolve_field_info(handle);
 
-        let call = field_name.as_ref().and_then(|name| {
-            let routes = self.records.wire.as_ref()?.counts.routes;
-            let captured = crate::wire::Call::capture(name, &reader, routes)?;
-            Some((
-                self.records.fields.len(),
-                self.find_rpc_param_group_path(handle, name),
-                captured,
-            ))
-        });
+        let call = self
+            .records
+            .wire
+            .as_ref()
+            .and_then(|wire| {
+                wire.capture_call(
+                    &self.current_group_path,
+                    handle,
+                    field_name.as_deref(),
+                    &reader,
+                )
+            })
+            .map(|mut captured| {
+                if let crate::wire::Call::Health { actor_class, .. } = &mut captured {
+                    *actor_class = self.current_actor_class();
+                }
+                let params = field_name
+                    .as_ref()
+                    .and_then(|name| self.find_rpc_param_group_path(handle, name));
+                (self.records.fields.len(), params, captured)
+            });
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
             let failed = if checksum == Some(1_292_596_038) && self.movement_params_valid() {
@@ -490,6 +502,15 @@ impl ExportSink<'_> {
         }
     }
 
+    fn current_actor_class(&mut self) -> Option<Arc<str>> {
+        let archetype = channel_archetype(
+            self.channel_state,
+            self.current_channel,
+            NetworkGuid(self.current_actor_guid),
+        );
+        self.actor_paths(archetype).0
+    }
+
     /// Only the complete retained field identifies an effect update. A
     /// ClassNetCache walk can also emit unrelated zero-width fragments.
     fn offer_gameplay_effect(&mut self, envelope: Option<BitReader<'_>>) {
@@ -508,12 +529,7 @@ impl ExportSink<'_> {
             return;
         };
         let trap_class = if source.is_trap() {
-            let archetype = channel_archetype(
-                self.channel_state,
-                self.current_channel,
-                NetworkGuid(self.current_actor_guid),
-            );
-            self.actor_paths(archetype).0
+            self.current_actor_class()
         } else {
             None
         };
@@ -842,6 +858,8 @@ impl ReplicationSink for ExportSink<'_> {
 mod active_tests;
 #[cfg(test)]
 mod gameplay_tests;
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

@@ -77,7 +77,14 @@ impl TestCall {
         }
         let (raw, n) = self.bits.finish();
         let reader = BitReader::with_bit_len(&raw, n.into()).unwrap();
-        let call = Call::capture(self.function, &reader, Routes::ALL).unwrap();
+        let call = capture
+            .capture_call(
+                &self.row.group_path,
+                self.row.handle,
+                Some(self.function),
+                &reader,
+            )
+            .unwrap();
         capture.call(
             &self.cache,
             std::slice::from_ref(&self.row),
