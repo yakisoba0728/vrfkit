@@ -682,3 +682,129 @@ fn a_wake_with_a_different_class_invalidates_an_existing_body() {
         IdentityResolution::Unresolved(IdentityUnresolved::ConcurrentChange)
     ));
 }
+
+mod roster {
+    use super::*;
+    use crate::ReplayEvent;
+    use crate::gameplay::{BodyClaim, RosterBuilder, RosterError};
+
+    fn subject(guid: u32, digit: &str) -> FieldRecord {
+        let id = [8, 4, 4, 4, 12].map(|n| digit.repeat(n)).join("-");
+        let mut raw = 37_i32.to_le_bytes().to_vec();
+        raw.extend(id.as_bytes());
+        raw.push(0);
+        FieldRecord {
+            handle: 23,
+            bit_count: 328,
+            compatible_checksum: Some(739_601_100),
+            raw_bits: Some(raw.into()),
+            field_name: Some("Subject".into()),
+            value: FieldValue::Str(id),
+            ..declaration(1, guid, 0)
+        }
+    }
+
+    fn event(fields: &[FieldRecord]) -> ReplayEvent<'_> {
+        ReplayEvent::Records(ReplayRecords {
+            fields,
+            ..batch(&[], &[])
+        })
+    }
+
+    #[test]
+    fn reconnects_preserve_packet_order_and_claims_across_null_writes() {
+        let mut builder = RosterBuilder::default();
+        let mut ignored = subject(8, "c");
+        ignored.group_path =
+            "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C".into();
+        let mut device = declaration(1, STATE, 16);
+        device.field_name = Some("PossessedCharacter".into());
+        builder.observe(&event(&[ignored, device])).unwrap();
+        for (packet, body) in [(1, BODY), (2, 0), (3, 70), (4, BODY), (5, 0)] {
+            builder
+                .observe(&event(&[declaration(packet, STATE, body)]))
+                .unwrap();
+        }
+        let account = subject(STATE, "b");
+        builder
+            .observe(&event(&[account.clone(), account.clone()]))
+            .unwrap();
+        assert!(!format!("{builder:?}").contains(account.value_str().unwrap()));
+        let roster = builder.finish().unwrap();
+        assert_eq!(roster.states().count(), 1);
+        let player = roster.players().next().unwrap();
+        assert_eq!(
+            player.subject.as_ref().unwrap().as_str(),
+            account.value_str().unwrap()
+        );
+        assert_eq!(player.character_net_guids, [70, BODY]);
+        assert_eq!(
+            player
+                .history
+                .iter()
+                .map(|w| w.character_net_guid)
+                .collect::<Vec<_>>(),
+            [BODY, 0, 70, BODY, 0]
+        );
+        assert_eq!(roster.body(16), BodyClaim::Unknown);
+        assert_eq!(roster.body(0), BodyClaim::Null);
+        assert_eq!(roster.body(70), BodyClaim::Earlier(player));
+        assert_eq!(roster.body(BODY), BodyClaim::LastNonzero(player));
+        assert!(!format!("{roster:?}").contains(account.value_str().unwrap()));
+    }
+
+    #[test]
+    fn ambiguous_and_unidentified_claims_are_never_assigned() {
+        let mut builder = RosterBuilder::default();
+        builder
+            .observe(&event(&[
+                subject(STATE, "a"),
+                declaration(1, STATE, BODY),
+                declaration(1, 77, BODY),
+                declaration(2, 77, 91),
+            ]))
+            .unwrap();
+        let roster = builder.finish().unwrap();
+        assert_eq!(roster.players().count(), 1);
+        assert_eq!(roster.states().count(), 2);
+        assert_eq!(roster.body(BODY), BodyClaim::Conflict);
+        assert_eq!(roster.conflicts().collect::<Vec<_>>(), [BODY]);
+        assert_eq!(
+            roster.body(91),
+            BodyClaim::MissingSubject(roster.state(77).unwrap())
+        );
+    }
+
+    #[test]
+    fn malformed_or_conflicting_player_evidence_invalidates_the_builder() {
+        for mutation in 0..9 {
+            let mut builder = RosterBuilder::default();
+            builder
+                .observe(&event(&[subject(STATE, "b"), declaration(3, STATE, BODY)]))
+                .unwrap();
+            let mut row = subject(STATE, "a");
+            let mut expected = RosterError::Subject;
+            match mutation {
+                0 => row.compatible_checksum = None,
+                1 => row.handle += 1,
+                2 => row.object_net_guid = Some(0),
+                3 => row.actor_net_guid = 0,
+                4 => row.raw_bits.as_mut().unwrap()[4] = b'c',
+                5 => row.value = FieldValue::None,
+                6 => expected = RosterError::Conflict,
+                7 => {
+                    row = declaration(2, STATE, BODY);
+                    expected = RosterError::Order;
+                }
+                _ => {
+                    row = declaration(4, STATE, 0);
+                    row.raw_bits = None;
+                    expected = RosterError::Character(IdentityError::FieldRawValue);
+                }
+            }
+            assert_eq!(builder.observe(&event(&[row])), Err(expected));
+            assert_eq!(builder.observe(&event(&[])), Err(expected));
+            assert_eq!(builder.finish(), Err(expected));
+        }
+    }
+}

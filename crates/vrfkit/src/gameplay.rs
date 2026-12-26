@@ -14,6 +14,9 @@
 
 mod identity;
 mod records;
+mod roster;
+
+pub use roster::{BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject};
 
 pub use identity::{
     BodyIdentity, IdentityError, IdentityResolution, IdentityUnresolved, MainIdentityTimeline,
