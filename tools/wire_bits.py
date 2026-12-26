@@ -70,13 +70,15 @@ def require_u32_keys(ordinal, row, source, *keys):
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
-def same_coordinates(row, first):
-    """Check each member of an RPC, including its head, before joining.
+def same_coordinates(row, first, *, same_handle=True):
+    """Check each RPC or array member, including its head, before joining.
+
+    An RPC shares one handle throughout. Array leaves have their own.
 
     Checksums belong to individual parameters. They may be absent, but
     Python's equality between bool, float and int is never wire evidence.
     """
-    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index", "handle"):
+    for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index"):
         value = row[key]
         if value != first[key]:
             return False
@@ -84,9 +86,26 @@ def same_coordinates(row, first):
             continue
         if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
             return False
-    checksum = row["compatible_checksum"]
-    return (isinstance(row["group_path"], str) and row["group_path"] == first["group_path"]
+    handle, checksum = row["handle"], row["compatible_checksum"]
+    return (type(handle) is int and 0 <= handle <= 0xFFFFFFFF and (not same_handle or handle == first["handle"])
+            and isinstance(row["group_path"], str) and row["group_path"] == first["group_path"]
             and (checksum is None or type(checksum) is int and 0 <= checksum <= 0xFFFFFFFF))
+
+
+def field_scope(row, scope):
+    """Main fields have neither checkpoint key. Snapshot IDs may repeat across indices."""
+    index, label = row.get("checkpoint_index"), row.get("checkpoint_id")
+    if scope is None:
+        return index is None and label is None
+    return (type(index) is int and 0 <= index <= 0xFFFFFFFF and index == scope
+            and isinstance(label, str) and bool(label))
+
+
+def same_array_source(row, parent):
+    """Match physical fields within a single array or registration."""
+    return (same_coordinates(row, parent, same_handle=False)
+            and field_scope(row, parent.get("checkpoint_index"))
+            and row.get("checkpoint_id") == parent.get("checkpoint_id"))
 
 
 def indexed_member(name, root):

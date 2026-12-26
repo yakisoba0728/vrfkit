@@ -46,7 +46,7 @@ REQUIRED = frozenset(key for key, _ in ID)
 PLAY_REQUIRED = REQUIRED | {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "Scale3D"}
 NEEDED = {PLAY: PLAY_REQUIRED, CLIENT: PLAY_REQUIRED | {"EffectManagerComponent", "ObjectValues", "AllianceFilter"},
           STOP: REQUIRED}
-_PROJECTIONS = {
+PROJECTIONS = {
     **dict.fromkeys(("EffectContainer", "EffectManagerComponent", "ClientControllerThatTriggered",
                      "WaitOnReplicationActor", "EffectID", "AllianceFilter", "StopEffectType"), "value_i64"),
     **dict.fromkeys(("bLocalEffect", "bTransient"), "value_bool"),
@@ -122,7 +122,7 @@ def command_parameters(rows, sig, needed):
     """Verify overlays and cached windows for location and manager commands."""
     members = parameters(rows, sig, needed)
     for key, row in members.items():
-        check_typed_column(row, _PROJECTIONS[key], "effect_projection")
+        check_typed_column(row, PROJECTIONS[key], "effect_projection")
         if key in INNER and not valid_window(row["raw_bits"], row["bit_count"]):
             raise WireError("invalid_window")
     return members

@@ -9,7 +9,7 @@ from __future__ import annotations
 from itertools import groupby
 
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import InputError, WireError, check_typed_column, field_scope, parse_array, same_array_source, valid_window
 
 PREFIX = "/Script/InputTooling.AimTooling"
 SKELETAL = PREFIX + "SkeletalTargetComponent"
@@ -30,7 +30,6 @@ MEMBERS = {2: ("AttachParent", 4168371630), 4: ("AttachChildren", 810359350), 5:
 ORDER = {SKELETAL: (2, 14, 19), POINTS: (2, 4, 14, 19)}
 EXPANDED = (2, 5, 4, 14, 19)
 COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
-TYPES = {"value_bool": bool, "value_i64": int, "value_f64": float, "value_str": str}
 
 
 def _key(row):
@@ -43,10 +42,7 @@ def grouped(pairs):
 
 
 def _check_value(row, column=None, value=None):
-    for key, kind in TYPES.items():
-        v = row[key]
-        if v is not None and (column != key or type(v) is not kind or v != value):
-            raise WireError("aim_typed_value")
+    check_typed_column(row, column, "aim_typed_value", expected=value)
 
 
 def _point(row, child):
@@ -60,7 +56,8 @@ def _point(row, child):
     _, _, width, raw = fields[0]
     point = reference(raw, width)
     if child is not None:
-        if (child["bit_count"] != width or child["raw_bits"] != raw or child["value_i64"] is None):
+        if (not valid_window(child["raw_bits"], child["bit_count"], width)
+                or child["raw_bits"] != raw or child["value_i64"] is None):
             raise WireError("aim_child_window")
         _check_value(child, "value_i64", point)
     return point
@@ -68,7 +65,7 @@ def _point(row, child):
 
 def _byte(row, width):
     data = row["raw_bits"]
-    if row["bit_count"] != width or not isinstance(data, bytes) or len(data) != 1:
+    if not valid_window(data, row["bit_count"], width):
         raise WireError("aim_byte")
     return data[0]
 
@@ -81,8 +78,7 @@ class Decoder:
     def _members(self, rows):
         i, first = rows[0]
         path = first["group_path"]
-        if (self.build not in BUILDS or path not in COMPONENTS or first.get("checkpoint_index") != self.scope
-                or (self.scope is None) != (first.get("checkpoint_id") is None)):
+        if self.build not in BUILDS or path not in COMPONENTS or not field_scope(first, self.scope):
             raise WireError("aim_scope")
         if path == POINTS and (self.scope is not None or self.build not in POINT_BUILDS):
             raise WireError("aim_point_scope")
@@ -93,7 +89,7 @@ class Decoder:
         if path == POINTS and declaration.get(5) != MEMBERS[5]:
             raise WireError("aim_child_declaration")
         for offset, (j, r) in enumerate(rows):
-            if j != i + offset or _key(r) != _key(first):
+            if j != i + offset or not same_array_source(r, first):
                 raise WireError("aim_coordinates")
             h = r["handle"]
             # A projected array member has a qualified name and null

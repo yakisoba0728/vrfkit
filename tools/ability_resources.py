@@ -11,7 +11,7 @@ from combat_reports import _typed
 from continuous_values import scalar, small
 from effect_links import witness
 from inventory_slots import BUILDS
-from wire_bits import WireError
+from wire_bits import WireError, field_scope, same_coordinates
 
 SIGNATURE = "/Script/ShooterGame.SignatureAbilityResourceComponent"
 GUN = "/Game/Characters/Components/Comp_Ability_GunAmmoResourceComponent.Comp_Ability_GunAmmoResourceComponent_C"
@@ -77,8 +77,8 @@ class Decoder:
     def _value(self, row, actor, component):
         group, h = row["group_path"], row["handle"]
         a, obj = row["actor_net_guid"], row["object_net_guid"]
-        if (self.build not in BUILDS or group not in COMPONENTS or row.get("checkpoint_index") != self.scope
-                or (self.scope is None) != (row.get("checkpoint_id") is None)
+        if (self.build not in BUILDS or group not in COMPONENTS or not field_scope(row, self.scope)
+                or not same_coordinates(row, row)
                 or group == COOL and h == 7 and self.build not in EARLY
                 or group == COOL and h == 5 and self.build not in PAUSE_BUILDS
                 or group == AIM and self.build not in AIM_BUILDS):

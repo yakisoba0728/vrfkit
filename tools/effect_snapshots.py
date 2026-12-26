@@ -9,7 +9,8 @@ from __future__ import annotations
 import continuous_effects as effects
 import continuous_values as payload
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import (InputError, WireError, check_typed_column, field_scope, parse_array,
+                       same_array_source, same_coordinates, valid_window)
 
 ROOT = "ServerActiveEffects"
 PARENT = (ROOT, 3301618856)
@@ -27,7 +28,7 @@ CORE = {"EffectID", "EffectType", "StartTimeStamp"}
 FULL = CORE | {"SourceID", "bLocalEffect", "bTransient", "WaitOnReplicationActor", "249", "Translation",
                "Scale3D", "Socket", "AllianceFilter"}
 SPARSE_FIRST = CORE | {"SourceID", "FloatValues", "ObjectValues", "AllianceFilter"}
-COORDINATES = (*effects.COORDINATES[:-1], "checkpoint_index", "checkpoint_id")
+PROJECTIONS = {**effects.PROJECTIONS, "Socket": "value_str", "StartTimeStamp": "value_f64", "EffectType": "value_i64"}
 
 
 def manager(row, registry, actors, label="EffectManager"):
@@ -91,10 +92,12 @@ class Decoder:
                     any(self.members.get(h + j) != sig for j, sig in enumerate(children, 1))):
                 raise WireError("effect_state_declaration")
             name = entry[0]
-            if (i != first + k or any(row.get(c) != parent.get(c) for c in COORDINATES)
+            if (i != first + k or not same_array_source(row, parent)
                     or row["handle"] != h or row["field_name"] != f"{ROOT}[{index}].{name}"
-                    or row["compatible_checksum"] is not None or row["bit_count"] != w or row["raw_bits"] != raw):
+                    or row["compatible_checksum"] is not None or not valid_window(row["raw_bits"], row["bit_count"], w)
+                    or row["raw_bits"] != raw):
                 raise WireError("effect_state_child")
+            check_typed_column(row, PROJECTIONS[name], "effect_state_projection")
             result[index][name] = row
         return result
 
@@ -142,10 +145,12 @@ class Decoder:
         if not rows or self.build not in BUILDS:
             raise WireError("effect_state_build_or_rows")
         last, parent = rows[-1]
-        if (parent.get("checkpoint_index") != self.scope or (self.scope is not None and self.size != 37)
+        if (not field_scope(parent, self.scope) or not same_coordinates(parent, parent)
+                or (self.scope is not None and self.size != 37)
                 or parent["group_path"] != effects.BASE or parent["handle"] != 2 or self.members.get(2) != PARENT
                 or (parent["field_name"], parent["compatible_checksum"]) != PARENT):
             raise WireError("effect_state_parent")
+        check_typed_column(parent, None, "effect_state_projection")
         origin = manager(parent, self.registry, self.actors)
         items = []
         start = rows[0][0]

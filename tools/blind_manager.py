@@ -6,11 +6,11 @@ parent, including when a leaf has no separate physical row.
 """
 from __future__ import annotations
 
-from combat_reports import COORDS, _typed
+from combat_reports import _typed
 from continuous_effects import INDEXED_SOURCE, PREFIX, SOURCE_FIRST
 import continuous_values as payload
 from inventory_slots import BUILDS, reference
-from wire_bits import ExactBits, MAX_ELEMENTS, WireError
+from wire_bits import ExactBits, MAX_ELEMENTS, WireError, field_scope, same_array_source, same_coordinates, valid_window
 
 GROUP = "/Script/ShooterGame.BlindManagerComponent"
 COMPONENT = "BlindManagerComponent"
@@ -61,11 +61,10 @@ def _member(name, raw, width, indexed):
 
 def _check_child(parent, pair, j, h, name, raw, width, key, value):
     i, row = pair
-    if (any(row[k] != parent[k] for k in COORDS)
-            or row.get("checkpoint_index") != parent.get("checkpoint_index")
-            or row.get("checkpoint_id") != parent.get("checkpoint_id")
+    if (not same_array_source(row, parent)
             or row["field_name"] != f"{ARRAY}[{j}].{name}" or row["handle"] != h
-            or row["compatible_checksum"] is not None or row["bit_count"] != width or row["raw_bits"] != raw):
+            or row["compatible_checksum"] is not None or not valid_window(row["raw_bits"], row["bit_count"], width)
+            or row["raw_bits"] != raw):
         raise WireError("blind_child")
     _typed(row, key)
     if row[key] != value:
@@ -85,8 +84,8 @@ class Decoder:
                       and slots == (15 if self.scope is not None else None))
 
     def _component(self, row, handle):
-        if (not self.valid or row.get("checkpoint_index") != self.scope or row["group_path"] != GROUP
-                or row["handle"] != handle
+        if (not self.valid or not field_scope(row, self.scope) or not same_coordinates(row, row)
+                or row["group_path"] != GROUP or row["handle"] != handle
                 or self.fields[handle] != (row["field_name"], row["compatible_checksum"])):
             raise WireError("blind_declaration")
         a, obj = row["actor_net_guid"], row["object_net_guid"]

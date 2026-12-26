@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from combat_reports import COORDS, Write, _subject, _typed
+from combat_reports import Write, _subject, _typed, main_children, physical_child
 import continuous_values as payload
 from extract_ability_stats import ARRAY, GROUP
 from inventory_slots import BUILDS, LEGACY, reference
@@ -106,17 +106,6 @@ def _value(h, row, i, resolve):
     return payload.scalar(row, "<i", "value_i64")
 
 
-def _physical(rows, path, h, bits, raw):
-    pair = next(rows, None)
-    if pair is None:
-        raise WireError("cast_missing_child")
-    _, row = pair
-    if (row["field_name"] != path or row["handle"] != h or row["compatible_checksum"] is not None
-            or row["bit_count"] != bits or row["raw_bits"] != raw):
-        raise WireError("cast_child")
-    return pair
-
-
 class Decoder:
     def __init__(self, roster):
         self.roster = roster
@@ -145,7 +134,7 @@ class Decoder:
             else:
                 if h != 10:
                     path += "." + self.fields[h][0]
-                i, row = _physical(rows, path, h, bits, data)
+                i, row = physical_child(rows, path, h, bits, data, "cast")
                 if h == 9:
                     _typed(row, None)
                     value = self._array(h, path, data, bits, rows, i)
@@ -163,17 +152,13 @@ class Decoder:
         if (parent["group_path"] != GROUP or parent["handle"] != 2
                 or (parent["field_name"], parent["compatible_checksum"]) != DECLARED[2]):
             raise WireError("cast_parent")
+        children = main_children(rows, "cast_position")
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
         who = self.roster.actors.at(actor, parent)
         if (not who or actor & 1 or not who["class_path"].endswith("_PC_C")
                 or who["channel_index"] != parent["channel_index"] or not obj or obj & 1
                 or obj == actor or self.roster.registry.get(obj) != (COMPONENT, actor)):
             raise WireError("cast_component")
-        _typed(parent, None)
-        for offset, (i, row) in enumerate(reversed(rows)):
-            if last - offset != i or any(row[k] != parent[k] for k in COORDS):
-                raise WireError("cast_position")
-        children = iter(rows[:-1])
         tree = self._array(2, ARRAY, parent["raw_bits"], parent["bit_count"], children, last)
         if next(children, None) is not None:
             raise WireError("cast_extra_child")
