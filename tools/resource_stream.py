@@ -15,7 +15,7 @@ from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import WireError, iter_selected, read_parquet, remember_checkpoint, text_mask
+from wire_bits import InputError, WireError, checkpoint_labels, iter_selected, read_parquet, text_mask
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
 PROBE = ("group_path", "actor_net_guid", "object_net_guid", "field_name", "handle")
@@ -87,13 +87,11 @@ def _scopes(export):
     keys = ["checkpoint_index", "checkpoint_id"]
     for table in CHECKPOINTS:
         source = read_parquet(export / table, columns=keys)
-        # Dictionaries differ between row groups, and Arrow refuses to group a
-        # chunked dictionary across them; group each chunk on its own values.
         for batch in source.to_batches():
-            groups = pa.Table.from_batches([batch]).group_by(keys, use_threads=False)
-            for row in groups.aggregate([]).to_pylist():
-                if not remember_checkpoint(names, row):
-                    raise WireError("resource_checkpoint_identity")
+            try:
+                checkpoint_labels(batch, names)
+            except InputError as exc:
+                raise WireError("resource_checkpoint_identity") from exc
     return set(names)
 
 
