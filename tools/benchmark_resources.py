@@ -36,7 +36,7 @@ CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_expor
                      "checkpoint_guid_entries", "checkpoint_net_guids")
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
 NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
-QUALITY_ZERO = sc.QUALITY_ZERO + ("frame_non_finite_times",)
+QUALITY_ZERO = sc.QUALITY_ZERO
 TALLIES = sc.SINK_NET_EQUAL
 METRICS = ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
            "cpu_utilization_percent", "peak_rss_bytes", "input_mib_per_second",
@@ -64,13 +64,13 @@ def quality_check(manifest: dict, checkpoints: bool) -> None:
     quality = manifest["quality"]
     if quality["checkpoints_enabled"] is not checkpoints:
         raise ValueError("checkpoint mode differs")
-    if any(count(quality, key) for key in QUALITY_ZERO):
+    if (any(count(manifest, key) for key in sc.MANIFEST_ZERO)
+            or any(count(quality, key) for key in QUALITY_ZERO)):
         raise ValueError("quality error counter is nonzero")
     scopes = [quality]
     if checkpoints:
         cp = quality["checkpoints"]
-        if (count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times")
-                or count(cp, "checkpoint_actor_rows_dropped")
+        if (any(count(cp, key) for key in sc.CHECKPOINT_ZERO)
                 or any(count(cp["sink"], key) for key in sc.CHECKPOINT_SINK_ZERO)):
             raise ValueError("checkpoint error counter is nonzero")
         if not count(cp, "checkpoint_chunks"):

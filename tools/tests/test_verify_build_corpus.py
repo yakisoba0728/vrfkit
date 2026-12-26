@@ -57,12 +57,18 @@ def manifest():
     quality = dict.fromkeys(("content_blocks_lost", "event_trailing_bytes",
                             "replay_data_trailing_bytes", "event_layout_mismatches",
                             "overlay_error_buckets", "overlay_errors_reported",
-                            "overlay_errors_unattributed", "unknown_chunks"), 0)
+                            "overlay_errors_unattributed", "unknown_chunks", "frame_non_finite_times"), 0)
     quality.update(checkpoints_enabled=True, net=net, sink=sink,
                    checkpoints={"net": deepcopy(net),
                                 "sink": dict(deepcopy(sink), rpc_suffix_bits_dropped=0),
-                                "checkpoint_chunks": 1, "checkpoint_trailing_bytes": 0})
-    return {"quality": quality}
+                                "checkpoint_chunks": 1, "checkpoint_trailing_bytes": 0,
+                                "checkpoint_frame_non_finite_times": 0,
+                                "checkpoint_dropped_field_exports": 0,
+                                "checkpoint_replaced_export_groups": 0,
+                                "checkpoint_renamed_field_exports": 0,
+                                "checkpoint_actor_rows_dropped": 0})
+    return {"quality": quality, "header_trailing_bytes": 0, "dropped_field_exports": 0,
+            "replaced_export_groups": 0, "renamed_field_exports": 0}
 
 
 def assert_no_private_root(case, text, root):
@@ -72,6 +78,42 @@ def assert_no_private_root(case, text, root):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_network_zero_contract_is_independent_of_the_implementation(self):
+        expected = {
+            "malformed_packets", "partial_errors", "unfinished_partials", "unfinished_partial_bits",
+            "bunch_header_failures", "content_block_framing_failures", "malformed_content_blocks",
+            "transform_failures", "field_stream_failures", "channel_reopens_while_open",
+            "actor_opens_missing_spawn", "channel_state_limit_failures", "partial_resource_limit_failures",
+            "failed_reopens_while_open", "bunches_on_unopened_channel", "unopened_channel_bits",
+            "package_map_exports", "rep_layout_export_bunches",
+        }
+        self.assertCountEqual(audit.NET_ZERO, expected)
+
+    def test_schema_frame_header_and_checkpoint_losses_are_required_and_zero(self):
+        data = manifest()
+        for scope, names in (
+            (data, ("header_trailing_bytes", "dropped_field_exports", "replaced_export_groups",
+                    "renamed_field_exports")),
+            (data["quality"], ("frame_non_finite_times",)),
+            (data["quality"]["checkpoints"], (
+                "checkpoint_frame_non_finite_times", "checkpoint_trailing_bytes",
+                "checkpoint_dropped_field_exports", "checkpoint_replaced_export_groups",
+                "checkpoint_renamed_field_exports", "checkpoint_actor_rows_dropped")),
+        ):
+            for name in names:
+                with self.subTest(name=name):
+                    scope[name] = 9
+                    counts, failures = audit.manifest_counts(data)
+                    self.assertEqual(counts[name], 9)
+                    self.assertEqual(failures, [f"{name}=9"])
+                    scope[name] = True
+                    with self.assertRaisesRegex(ValueError, name):
+                        audit.manifest_counts(data)
+                    del scope[name]
+                    with self.assertRaises(KeyError):
+                        audit.manifest_counts(data)
+                    scope[name] = 0
+
     def test_obsolete_movement_contract_is_refused_in_each_pass(self):
         for scope in ("main", "checkpoint"):
             for key in audit.summary_counters.LEGACY_MOVEMENT_COUNTERS:
@@ -511,15 +553,30 @@ class CheckExportTests(unittest.TestCase):
     """`check_export` runs every export check with checkpoints on and surfaces
     the GUID cross-check's counts; the checks are the baseline guard's."""
 
+    def test_missing_summary_and_inconsistent_overlay_fail_before_parquet(self):
+        sc = audit.summary_counters
+        counters = dict.fromkeys(sc.WHERE, 0)
+        counters["overlay_rows_offered"] = 1
+        text = "\n".join(sc.render(line, counters) for line in sc.SPEC)
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ValueError, "export omits counter"):
+                audit.check_export("\n".join(text.splitlines()[1:]), Path(temp))
+            with self.assertRaisesRegex(ValueError, "rows offered = 1"):
+                audit.check_export(text, Path(temp))
+
     def run_check_export(self, counts, errors=(), lies=()):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             directory = Path(temp)
-            printed = {key: i for i, key in enumerate(audit.summary_counters.WHERE, 1)}
+            printed = {key: i % 100 for i, key in enumerate(audit.summary_counters.WHERE, 1)}
+            # render() uses thousands separators that the CLI never emits.
+            printed["overlay_decoded_ok"] = 1
+            printed["overlay_rows_offered"] = sum(printed[k] for k in (
+                "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
+                "overlay_not_in_table", "overlay_no_field_name"))
             text = "\n".join(audit.summary_counters.render(line, printed)
                              for line in audit.summary_counters.SPEC)
             for name in audit.baseline.PARQUET_FILES + audit.baseline.CHECKPOINT_PARQUET_FILES:
                 pq.write_table(pa.table({"value": [1]}), directory / f"{name}.parquet")
-            stack.enter_context(patch.object(audit.overlay, "reconcile", return_value=None))
             stack.enter_context(patch.object(audit.baseline, "cross_checks",
                                              return_value=list(lies)))
             checks = stack.enter_context(patch.object(
@@ -588,6 +645,14 @@ class AuditCommandTests(TempDirTestCase):
         with patch.object(audit, "audit_one", side_effect=inspect):
             code = audit.main(self.args)
         return code, json.loads(self.output.read_text(encoding="utf-8"))
+
+    def test_each_checkpoint_work_counter_is_required_independently(self):
+        for blocks, decoded in ((0, 1), (1, 0), (1, 1)):
+            row = {"branch": "test", "sha256": "a" * 64, "failures": [],
+                   "counts": {"checkpoint_content_blocks": blocks,
+                              "checkpoint_overlay_decoded_ok": decoded}}
+            expected = "observed" if blocks and decoded else "absent"
+            self.assertEqual(audit.summarize([row])["test"]["checkpoint_evidence"], expected)
 
     def test_content_duplicates_are_checked_once_including_nested_uppercase_vrf(self):
         nested = self.corpus / "nested"

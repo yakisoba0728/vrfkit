@@ -58,10 +58,15 @@ def manifest_counts(manifest):
     if not isinstance(checkpoints, dict):
         raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
-    for key in summary_counters.QUALITY_ZERO:
-        counts[key] = require_count(quality, key)
-        if counts[key]:
-            failures.append(f"{key}={counts[key]}")
+    for source, required in (
+        (manifest, summary_counters.MANIFEST_ZERO),
+        (quality, summary_counters.QUALITY_ZERO),
+        (checkpoints, summary_counters.CHECKPOINT_ZERO),
+    ):
+        for key in required:
+            counts[key] = require_count(source, key)
+            if counts[key]:
+                failures.append(f"{key}={counts[key]}")
     for prefix, scope in (("main", quality), ("checkpoint", checkpoints)):
         if not isinstance(scope["net"], dict) or not isinstance(scope["sink"], dict):
             raise ValueError(f"manifest {prefix} net and sink must be JSON objects")
@@ -109,10 +114,6 @@ def manifest_counts(manifest):
             ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
              "overlay_not_in_table", "overlay_no_field_name"))
     counts["checkpoint_chunks"] = require_count(checkpoints, "checkpoint_chunks")
-    # The checkpoint twin of replay_data_trailing_bytes; 0 in every measured archive.
-    counts["checkpoint_trailing_bytes"] = require_count(checkpoints, "checkpoint_trailing_bytes")
-    if counts["checkpoint_trailing_bytes"]:
-        failures.append(f"checkpoint_trailing_bytes={counts['checkpoint_trailing_bytes']}")
     if not counts["main_content_blocks"]:
         failures.append("no main content blocks")
     return counts, failures

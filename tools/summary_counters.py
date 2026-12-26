@@ -79,7 +79,14 @@ OBSOLETE_MOVEMENT_CONTRACT = (
 #: Decoder error counters that must be 0 in every pass of a clean export; one
 #: definition shared by verify_build_corpus.py and benchmark_resources.py.
 #: `net` counts come from the parser, `sink` counts from the Parquet sink.
+SCHEMA_ZERO = ("dropped_field_exports", "replaced_export_groups", "renamed_field_exports")
+MANIFEST_ZERO = ("header_trailing_bytes", *SCHEMA_ZERO)
+CHECKPOINT_ZERO = (
+    "checkpoint_frame_non_finite_times", "checkpoint_trailing_bytes",
+    "checkpoint_actor_rows_dropped", *("checkpoint_" + key for key in SCHEMA_ZERO),
+)
 QUALITY_ZERO = (
+    "frame_non_finite_times",
     "content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
     "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
     "overlay_errors_unattributed", "unknown_chunks",
