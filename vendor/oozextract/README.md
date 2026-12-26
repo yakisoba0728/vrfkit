@@ -10,6 +10,9 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 
 ## Local changes
 
+- Small-block whole-match distances use checked arithmetic. Missing digits
+  and out-of-range distances return a decode error on both 32- and 64-bit
+  targets.
 - `Core::with_entropy_level` limits compressed entropy dispatch to eight
   levels per path, including nested arrays and RLE. Refusal uses the
   decoder's ordinary error result. Successful siblings reuse the budget.

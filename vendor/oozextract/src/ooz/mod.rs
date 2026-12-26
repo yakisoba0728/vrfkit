@@ -328,21 +328,25 @@ impl Extractor {
         input: &mut In,
     ) -> Res<usize> {
         let v = usize::from_be_bytes(self.read_bytes(input, 2).await?);
-        if v < 0x8000 {
-            let mut x = 0;
-            let mut pos = 0u32;
-            while let Ok([b]) = self.read_bytes(input, 1).await {
-                if b & 0x80 == 0 {
-                    x += (b as usize + 0x80) << pos;
-                    pos += 7;
-                } else {
-                    x += (b as usize - 0x80) << pos;
-                    return Ok(v + 0x8000 + (x << 15) + 1);
-                }
+        if v >= 0x8000 {
+            return Ok(v - 0x8000 + 1);
+        }
+        // The extension is base 128. A continuation contributes 128..255,
+        // a final byte 0..127, above the initial 15 bits. Check the scaled
+        // digits as well as the sum, including on 32-bit targets.
+        let mut distance = v + 0x8001;
+        let mut scale = 1usize << 15;
+        loop {
+            let [byte] = self.read_bytes(input, 1).await?;
+            distance = usize::from(byte ^ 0x80)
+                .checked_mul(scale)
+                .and_then(|digit| distance.checked_add(digit))
+                .msg_of(&"whole match distance overflow")?;
+            if byte >= 0x80 {
+                return Ok(distance);
             }
-            self.raise(format!("{}, {}, {}", v, x, pos))?
-        } else {
-            Ok(v - 0x8000 + 1)
+            // The checked product above just used a multiplier >= 128.
+            scale *= 128;
         }
     }
 
@@ -382,5 +386,39 @@ impl ErrorContext for Extractor {
             "block header: {:?}, input bytes read: {}",
             self.header, self.pos
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distance(input: &[u8]) -> Res<usize> {
+        Extractor::new()
+            .parse_whole_match(&mut Slice { buf: input, pos: 0 })
+            .now_or_never()
+            .expect("synchronous input")
+    }
+
+    #[test]
+    fn whole_match_decodes_both_distance_forms_and_rejects_missing_digits() {
+        for (input, expected) in [
+            (&[0x80, 0][..], 1),
+            (&[0xff, 0xff], 0x8000),
+            (&[0, 0, 0x80], 0x8001),
+            (&[0x7f, 0xff, 0xff], 0x10000 + (127 << 15)),
+            (&[0, 0, 1, 0x82], 0x8001 + (129 << 15) + (2 << 22)),
+        ] {
+            assert_eq!(distance(input).expect("valid distance"), expected);
+        }
+        assert!(distance(&[0, 0]).is_err());
+        assert!(distance(&[0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn oversized_whole_match_distance_is_an_error_in_every_profile() {
+        let mut digits = vec![0; 14];
+        digits.push(0x80);
+        assert!(distance(&digits).is_err());
     }
 }
