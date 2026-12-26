@@ -252,6 +252,11 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
 
 
 class ReportTests(TempDirTestCase):
+    def test_references_share_the_ground_scan_and_keep_every_output_on_fallback(self):
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            report.extract, synthetic_export(self.tmp()), (2, 2), (3, 2), limit="extract_patch_effects.PENDING_LIMIT")
+        self.assertEqual(receipt["counts"]["effects"], 1)
+
     def test_movement_integers_require_exact_uint32(self):
         for change in ({"packet_id": 9.5}, {"packet_id": -1},
                        {"time_ms": 99.0}, {"character_net_guid": 20.0}):

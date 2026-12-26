@@ -27,7 +27,9 @@ import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, column_records, iter_selected, read_parquet, text_mask
+from wire_bits import PendingTuples, WireError, column_records, read_parquet, text_mask
+
+PENDING_LIMIT = 16 << 20
 
 INPUTS = sorted(set(ground.INPUTS) | set(gas.INPUTS) | {"movement.parquet"})
 COUNTERS = (
@@ -64,7 +66,7 @@ def volumes(directory):
             raise WireError("ground_report_long")
 
 
-def fields(export, actors, items):
+def _pending_fields(actors, items):
     wanted = pa.array(sorted(set(actors) | items), type=pa.uint32())
     damage = patches.DAMAGE
     volumes = pa.array(list(ground.ROUTE_BY_GROUP))
@@ -76,12 +78,17 @@ def fields(export, actors, items):
                         text_mask(batch, "group_path", pc.is_in, volumes))
         return pc.or_kleene(text_mask(batch, "field_name", pc.equal, damage), pc.and_(actor, detail))
 
-    for ordinal, row in iter_selected(export / "fields.parquet", [*ground.COLUMNS, "value_i64"], mask):
-        name, actor = row["field_name"], row["actor_net_guid"]
-        if name in ground.WINDOW_KINDS:
-            continue
-        if name == damage or actor in actors or name == "Owner":
-            yield ordinal, "field", row, None
+    return PendingTuples(mask, [*ground.COLUMNS, "value_i64"], limit_bytes=PENDING_LIMIT)
+
+
+def fields(export, actors, pending):
+    with closing(pending.dict_rows(export / "fields.parquet")) as rows:
+        for ordinal, row in rows:
+            name, actor = row["field_name"], row["actor_net_guid"]
+            if name in ground.WINDOW_KINDS:
+                continue
+            if name == patches.DAMAGE or actor in actors or name == "Owner":
+                yield ordinal, "field", row, None
 
 
 class Links:
@@ -178,7 +185,6 @@ def write(export, stage):
     if manifest["replay_build"] not in BUILDS:
         raise WireError("unvalidated_build")
     a = gas.extract(export, stage / "effects")
-    b = ground.extract(export, stage / "ground")
     records = read_parquet(export / "actors.parquet",
                            columns=["event", "actor_net_guid", "time_ms", "class_path"])
     actors = patches.actors(column_records(records))
@@ -188,7 +194,10 @@ def write(export, stage):
     changes = list(effects(stage / "effects", actors))
     items = {item["context"]["associated_net_guid"] for _, _, _, item in changes}
     items.discard(None)
-    source = closing(fields(export, actors, items)) if actors else nullcontext(())
+    # The effect report determines which owners to collect with the ground windows.
+    pending = _pending_fields(actors, items) if actors else None
+    b = ground._extract(export, stage / "ground", {"fields": pending})
+    source = closing(fields(export, actors, pending)) if actors else nullcontext(())
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     counts["actor_wakes"] = sum(len(p.woken) for p in actors.values())
     errors = Counter()

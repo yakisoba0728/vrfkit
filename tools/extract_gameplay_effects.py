@@ -128,13 +128,16 @@ def _mask(batch):
     return result
 
 
+def _columns(stream):
+    return COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
+
+
 def selected_rows(export, stream):
-    columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    return iter_selected(export / f"{stream}.parquet", columns, _mask)
+    return iter_selected(export / f"{stream}.parquet", _columns(stream), _mask)
 
 
-def _cast_pending(limit_bytes):
-    return PendingTuples(_mask, COLUMNS, limit_bytes=limit_bytes)
+def _pending(stream, limit_bytes):
+    return PendingTuples(_mask, _columns(stream), limit_bytes=limit_bytes)
 
 
 def observation(row, ordinal, stream, build, schema, guids, actors):
@@ -276,8 +279,9 @@ def _write(export, stage, pending):
         histories = Histories(counts, output)
         for stream in STREAMS:
             guids, actors = registries(export, stream == "checkpoint_fields")
-            rows = (pending.dict_rows(export / "fields.parquet")
-                    if pending is not None and stream == "fields" else selected_rows(export, stream))
+            selection = None if pending is None else pending.get(stream)
+            rows = (selected_rows(export, stream) if selection is None
+                    else selection.dict_rows(export / f"{stream}.parquet"))
             with closing(rows):
                 for ordinal, row in rows:
                     i = row.get("checkpoint_index")

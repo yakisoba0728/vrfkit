@@ -214,12 +214,12 @@ def write(export, stage):
     # failures in later reports cannot hide an invalid stats declaration.
     cap = max(1, PENDING_LIMIT // 3)
     targeting = maps._cast_pending(cap)
-    effects = gas._cast_pending(cap)
+    effects = gas._pending("fields", cap)
     result = checked_statistics(export, declared, build, collect=(*targeting, effects))
     clicks = maps._build(export, recover_unresolved=True, include_ordinals=True, pending=targeting)
     if clicks["counts"]["vector rows where typed and raw disagree"]:
         raise WireError("map_source_disagreement")
-    upstream = gas._extract(export, stage / "effects", effects)
+    upstream = gas._extract(export, stage / "effects", {"fields": effects})
     index = CastIndex(result["casts"])
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     groups = context_groups(stage / "effects", counts)

@@ -60,6 +60,13 @@ class ReportTests(TempDirTestCase):
         receipt = app.extract(src, dest)
         return receipt, report(dest)
 
+    def test_effects_share_both_population_scans_and_keep_every_output_on_fallback(self):
+        cp = [dict(effect(), checkpoint_index=0, checkpoint_id="repeat")]
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            app.extract, export(self.tmp(), example(), cp=cp), (2, 1), (3, 2),
+            limit="extract_cellular_patches.PENDING_LIMIT")
+        self.assertEqual(receipt["counts"]["causers"], 2)
+
     def test_receipt_and_every_source_and_parameter_window(self):
         root, rows = self.tmp(), example()
         src, dest = export(root, rows), root / "out"

@@ -96,14 +96,14 @@ def _shots(path, columns, heads):
         raise WireError("cellular_footstep_boundary")
 
 
-def groups(export, population, targets):
+def groups(export, population, targets, *, collect=()):
     """Yield patch calls, then all selected one-shots, in order within each kind."""
     columns = COLUMNS if population == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     path = export / (population + ".parquet")
     encoded = {k: {packed_guid(v) for v in ids} for k, ids in targets.items()}
     mask = _mask(set().union(*targets.values()))
     current, heads = [], {}
-    for i, row in iter_selected(path, columns, mask):
+    for i, row in iter_selected(path, columns, mask, collect=collect):
         kind = _is_patch(row)
         scope = row.get("checkpoint_index")
         if current:
