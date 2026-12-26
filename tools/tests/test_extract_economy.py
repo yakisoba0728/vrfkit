@@ -104,6 +104,30 @@ class RoundSnapshotTests(EconomyFixture):
         document = economy.build(self.write(rows, **kw))
         return document, {r["subject"]: r for r in document["round_snapshots"]}
 
+    def test_info_actors_do_not_accept_round_or_reward_rows_from_subobjects(self):
+        for name in ("RoundInfos", "RoundInfos[0].EndOfRoundMoney", economy.BEFORE_REWARDS):
+            rows = self.rows() + [row(1880, 3, A["info"], economy.OEPI_GROUP, economy.BEFORE_REWARDS,
+                                      value_i64=350)]
+            next(r for r in rows if r["field_name"] == name)["object_net_guid"] = 66
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "actor property"):
+                self.snapshots(rows)
+
+    def test_a_controller_must_be_distinct_from_the_owning_player_state(self):
+        rows = self.rows()
+        for r in rows:
+            if r["field_name"] == "Owner" and r["value_i64"] == A["ctrl"]:
+                r["value_i64"] = A["ps"]
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            self.snapshots(rows)
+
+    def test_a_money_component_cannot_authorize_two_players(self):
+        rows = self.rows()
+        for r in rows:
+            if r["field_name"] == "Money":
+                r["object_net_guid"] = 66
+        with self.assertRaisesRegex(ValueError, "component"):
+            self.snapshots(rows)
+
     def test_money_requires_a_component_distinct_from_its_actor(self):
         rows = self.rows()
         money = next(r for r in rows if r["field_name"] == "Money")

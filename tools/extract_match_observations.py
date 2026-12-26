@@ -37,7 +37,8 @@ from export_scan import is_u32
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
 from wire_bits import (InputError, column_records, column_rows, indexed_member, load_net_guids, optional_scalar,
-                       read_parquet, read_selected, require_projection, require_selected_keys,
+                       owner_reference, read_parquet, read_selected, remember_component, require_projection,
+                       require_selected_keys,
                        require_text_columns, selected_batches, text_mask, valid_window)
 
 
@@ -66,7 +67,7 @@ _ACTOR_CLASSES = {"DefuseProgress": ("TimedBomb_C", "/Game/GameModes/Bomb/TimedB
                   "LoadoutValue": ("BaseTeamState",), "AverageLoadoutValue": ("BaseTeamState",)}
 _KINDS = {"DefuseProgress": "float", "PurchasableTransactionSource": "enum",
           SHOT_EFFECT_ID: "i64", WEAPON_RPC: "i64",
-          **dict.fromkeys(("CurrentState", *_INVENTORY, "Owner",
+          **dict.fromkeys(("CurrentState", *_INVENTORY,
                            "PurchasingPlayerState", "Purchaseable"), "ref")}
 _UNTYPED_FIELDS = ("CurrentState", "CurrentEquippable", "NewCurrentEquippable", "AuthResourceAmount",
                    "Money", "DefuseProgress", "Owner", "LoadoutValue", "AverageLoadoutValue",
@@ -313,6 +314,8 @@ def _route(group, name):
 
 def _scalar(row, name, slot):
     """Check every present projection without filling a gap from raw bits."""
+    if name == "Owner":
+        return owner_reference(row)
     kind = _KINDS.get(name, "int")
     raw, width = row["raw_bits"], row["bit_count"]
     if slot is not None and raw is not None:
@@ -337,8 +340,7 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
             if not obj:
                 streams.missing_component_guid += 1
                 continue
-            if owners.setdefault(obj, actor) != actor:
-                raise InputError(f"conflicting actor for component {obj}")
+            remember_component(owners, row)
             if name == "AuthResourceAmount" and path_of.get(obj) != MAGAZINE_PATH:
                 continue
         elif obj and name != SHOT_EFFECT_ID:

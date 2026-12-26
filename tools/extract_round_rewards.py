@@ -44,8 +44,8 @@ from export_scan import declaration_groups, is_u32
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member,
-                       iter_selected, optional_scalar, require_projection, require_selected_keys,
-                       require_text_columns, string_codes)
+                       iter_selected, optional_scalar, owner_reference, remember_component, require_projection,
+                       require_selected_keys, require_text_columns, string_codes)
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
@@ -245,6 +245,7 @@ def _read_info(rows, position, row, declared, counts):
 
 
 def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
+    owners = {}
     rows = _Rows(defaultdict(list), {}, defaultdict(list), defaultdict(set), defaultdict(set),
                  defaultdict(list), [])
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
@@ -271,9 +272,12 @@ def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
             position = row["time_ms"], row["packet_id"], ordinal
             if group != MONEY_GROUP and row["object_net_guid"] is not None:
                 raise InputError(f"{group} must be an actor property")
-            if name in ("Owner", "Money", EORB):
-                optional_scalar(row, "ref" if name == "Owner" else "int")
+            if name == "Owner":
+                owner_reference(row)
+            elif name in ("Money", EORB):
+                optional_scalar(row, "int")
             if group == MONEY_GROUP:
+                remember_component(owners, row)
                 counts["Money rows without a value"] += row["value_i64"] is None
                 rows.money[actor].append((*position, row["value_i64"]))
             elif group == OEPI:

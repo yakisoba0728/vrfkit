@@ -114,6 +114,24 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def build(self, rows, **kw):
         return rr.build(self.write(rows, **kw))
 
+    def test_money_rows_from_a_reassigned_component_cannot_certify_a_reward(self):
+        rows = [*won_round(), dict(money(1200, 1), actor_net_guid=STATE_GUID + 20)]
+        path = self.write(rows) / "fields.parquet"
+        table = read_parquet(path)
+        values = [78 if name == MONEY else None for name in table["group_path"].to_pylist()]
+        pq.write_table(table.append_column("object_net_guid", pa.array(values, pa.uint32())), path)
+        with self.assertRaisesRegex(ValueError, "component"):
+            rr.build(self.export)
+
+    def test_a_controller_cannot_be_the_info_actor(self):
+        path = self.write(won_round()) / "fields.parquet"
+        table = read_parquet(path)
+        values = [INFO if r["field_name"] == "Owner" else r["value_i64"] for r in table.to_pylist()]
+        pq.write_table(table.set_column(table.schema.get_field_index("value_i64"), "value_i64",
+                                        pa.array(values, pa.int64())), path)
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            rr.build(self.export)
+
     def test_a_reward_balance_cannot_come_from_a_self_owned_component(self):
         path = self.write(won_round()) / "fields.parquet"
         table = read_parquet(path)

@@ -212,6 +212,12 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual([(s["PurchasingPlayerState"], s["Purchaseable"]) for _, _, s in states],
                          [(6, 1), (6, 2)])
 
+    def test_information_actor_cannot_identify_itself_as_the_controller(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [(101, 4, 601, 0, "OwnerExclusivePlayerInfo", "Owner", 601, None)])
+        self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
     def test_observed_components_cannot_equal_their_actor_or_switch_owners_between_properties(self):
         root = self.tmp()
         for actor, obj in ((616, 616), (916, 911)):

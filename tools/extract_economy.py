@@ -75,8 +75,8 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, check_typed_column,
-                       checkpoint_groups, indexed_member, iter_selected, optional_scalar, parse_array,
-                       read_parquet, require_field_keys, selected_guid_names, text_mask, unique_names)
+                       checkpoint_groups, indexed_member, iter_selected, optional_scalar, owner_reference, parse_array,
+                       read_parquet, remember_component, require_field_keys, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -220,6 +220,7 @@ class _Reads(NamedTuple):
 
 
 def _read(export: Path, counts: Counter, pending) -> _Reads:
+    owners = {}
     reads = _Reads(defaultdict(dict), defaultdict(dict), {},
                    defaultdict(lambda: {"child": {}, "raw": []}), defaultdict(list),
                    defaultdict(list), {})
@@ -229,23 +230,22 @@ def _read(export: Path, counts: Counter, pending) -> _Reads:
         require_field_keys(ordinal, row, optional_clocks=True)
         # Require the projection to agree with any raw evidence. Missing typed
         # values remain missing, including writes that interrupt a money history.
-        if name == "Owner":
+        if name == "Owner" or group == OEPI_GROUP:
             if row["object_net_guid"] is not None:
-                raise InputError("Owner must be an actor property")
-            optional_scalar(row, "ref")
-            _add_owner(reads, row, counts)
-        elif name == BEFORE_REWARDS:
-            if group == OEPI_GROUP:
+                raise InputError(f"{name} must be an actor property")
+            if name == "Owner":
+                _add_owner(reads, row, counts)
+            elif name == BEFORE_REWARDS:
                 optional_scalar(row, "int")
                 if row["time_ms"] is None:
                     counts["before rewards rows without a time"] += 1
                 else:
                     reads.before_rewards[actor].append(
                         (row["time_ms"], row["packet_id"], row["value_i64"]))
-        elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
-            if group == OEPI_GROUP:
+            elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
                 _add_round_infos(reads.windows[(actor, *_coordinate(row))], row, counts)
         elif group == MONEY_GROUP and name in MONEY_FIELDS:
+            remember_component(owners, row)
             optional_scalar(row, "int")
             counts["money component rows"] += 1
             if row["value_i64"] is None:
@@ -255,6 +255,7 @@ def _read(export: Path, counts: Counter, pending) -> _Reads:
                 continue
             reads.money[actor].append((row["time_ms"], row["packet_id"], name, row["value_i64"]))
         elif group == PURCHASED_GROUP and name in PURCHASE_FIELDS:
+            remember_component(owners, row)
             kind = PURCHASE_FIELDS[name]
             optional_scalar(row, kind)
             record = reads.purchase.setdefault(actor, {"time_ms": row["time_ms"],
@@ -275,7 +276,7 @@ def _coordinate(row):
 
 
 def _add_owner(reads: _Reads, row: dict, counts: Counter) -> None:
-    group, actor, controller = row["group_path"], row["actor_net_guid"], row["value_i64"]
+    group, actor, controller = row["group_path"], row["actor_net_guid"], owner_reference(row)
     if group == OEPI_GROUP:
         owners = reads.info_owners
     elif group in PLAYER_STATE_GROUPS:

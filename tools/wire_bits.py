@@ -541,6 +541,21 @@ def optional_scalar(row, kind, *, allow_double=False):
     return value, value is not None
 
 
+def owner_reference(row):
+    """Check the Owner property, keeping an absent typed owner unknown."""
+    value, _ = optional_scalar(row, "ref")
+    if value and value == row["actor_net_guid"]:
+        raise InputError("Owner cannot be the actor itself")
+    return row["value_i64"]
+
+
+def remember_component(owners, row):
+    """A nonzero component GUID belongs to just one actor within the stream."""
+    obj, actor = row["object_net_guid"], row["actor_net_guid"]
+    if obj and owners.setdefault(obj, actor) != actor:
+        raise InputError(f"conflicting actor for component {obj}")
+
+
 class ArrayBits(Bits):
     """The reasons the replicated-array readers report."""
 

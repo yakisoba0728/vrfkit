@@ -150,6 +150,12 @@ class HolderTests(GunfightFixture):
         source = self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
         self.assert_shared_bodies(gunfight.build, source)
 
+    def test_an_equippable_cannot_own_itself_or_share_a_component(self):
+        with self.subTest(reason="self"), self.assertRaisesRegex(ValueError, "Owner"):
+            self.build([owner(1500, 20, GUN), ammo(1600, 25, MAG, 24)])
+        with self.subTest(reason="transfer"), self.assertRaisesRegex(ValueError, "component"):
+            self.build([ammo(1500, 20, MAG, 25), ammo(1600, 25, MAG, 24, actor=GUN + 50)])
+
     def test_the_holder_is_the_owner_written_at_or_before_the_row(self):
         document = self.build([ammo(1100, 5, MAG, 25), owner(1500, 20, B["pawn"]), ammo(1600, 25, MAG, 24),
                                owner(1700, 30, A["pawn"]), ammo(1800, 35, MAG, 23)])

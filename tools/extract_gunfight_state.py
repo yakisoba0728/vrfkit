@@ -48,7 +48,7 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
 from player_identity import load_player_bodies, owner_history, pending_bodies
 from wire_bits import (VALUE_COLUMNS, InputError, iter_selected, optional_scalar, owner_or_group,
-                       require_field_keys, selected_guid_names, unique_names)
+                       owner_reference, remember_component, require_field_keys, selected_guid_names, unique_names)
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -186,17 +186,17 @@ def _add_state(scan: _Scan, ordinal: int, row: dict, counts: Counter) -> None:
 
 
 def _scan(export: Path, counts: Counter, pending) -> _Scan:
-    scan, last_packet = _Scan(), -1
+    scan, last_packet, owners = _Scan(), -1, {}
     for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384,
                                       require_columns=True, collect=(pending,)):
         require_field_keys(ordinal, row)
+        remember_component(owners, row)
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
         if name == "Owner" and row["object_net_guid"] is None:
-            optional_scalar(row, "ref")  # a null typed Owner remains unknown
-            scan.owner_writes[row["actor_net_guid"]].append((packet, row["value_i64"]))
+            scan.owner_writes[row["actor_net_guid"]].append((packet, owner_reference(row)))
         elif not row["object_net_guid"]:
             raise InputError(f"fields row {ordinal} lacks a component GUID")
         elif group == AMMO_GROUP:
