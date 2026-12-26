@@ -1252,26 +1252,19 @@ fn damage_replay(rpc: &[bool]) -> Vec<u8> {
         .int_packed(ACTOR)
         .extend_bits(&actor_block(&plain, ACTOR));
     let packet = reliable_packet(2, &opened, true, None);
-    let mut frames = frame(1.25, &[], 0, &[&packet]);
-    let mut exports = BitWriter::new();
-    exports.int_packed(5).bytes(
+    let frames = actor_frame(
+        1.25,
         &[
             declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
             declare_export_group(8, &format!("{CLASS}:{FUNCTION}"), 3),
             export_field(7, 0, FUNCTION),
             export_field(8, 0, "DamageTaken"),
             export_field(8, 1, "DamageDealt"),
-        ]
-        .concat(),
+        ],
+        ACTOR,
+        CLASS,
+        &[&packet],
     );
-    let mut guid = BitWriter::new();
-    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
-    exports
-        .int_packed(1)
-        .i32((guid.len() / 8) as i32)
-        .extend_bits(&guid);
-    // Over `frame`'s two empty export counts.
-    frames.splice(8..10, pack(&exports));
     let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     data

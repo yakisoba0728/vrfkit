@@ -24,12 +24,44 @@ pub fn frame_with_exports(
     game_bytes: usize,
     packets: &[&[u8]],
 ) -> Vec<u8> {
+    build_frame(time_seconds, commands, None, external, game_bytes, packets)
+}
+
+/// [`frame_with_exports`] with one static actor path and no auxiliary data.
+/// The GUID entry and the field commands arrive before any actor packet.
+pub fn actor_frame(
+    time_seconds: f32,
+    commands: &[Vec<u8>],
+    actor: u32,
+    path: &str,
+    packets: &[&[u8]],
+) -> Vec<u8> {
+    build_frame(time_seconds, commands, Some((actor, path)), &[], 0, packets)
+}
+
+fn build_frame(
+    time_seconds: f32,
+    commands: &[Vec<u8>],
+    actor: Option<(u32, &str)>,
+    external: &[(u32, u32)],
+    game_bytes: usize,
+    packets: &[&[u8]],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     add_i32(&mut buf, 0); // currentLevelIndex
     add_f32(&mut buf, time_seconds);
     add_int_packed(&mut buf, commands.len() as u32);
     buf.extend(commands.concat());
-    add_int_packed(&mut buf, 0); // no export GUIDs
+    add_int_packed(&mut buf, u32::from(actor.is_some()));
+    if let Some((guid, path)) = actor {
+        let mut entry = Vec::new();
+        add_int_packed(&mut entry, guid);
+        entry.push(1); // path follows
+        add_int_packed(&mut entry, 0); // no outer
+        add_fstring(&mut entry, path);
+        add_i32(&mut buf, entry.len() as i32);
+        buf.extend(entry);
+    }
     add_int_packed(&mut buf, 0); // no streaming levels
     add_u64(&mut buf, 0); // externalOffset
     for &(num_bits, net_guid) in external {
@@ -62,12 +94,17 @@ pub fn declare_export_group(index: u32, path: &str, slots: u32) -> Vec<u8> {
 
 /// An export command naming `handle` of the group at `index` as `name`.
 pub fn export_field(index: u32, handle: u32, name: &str) -> Vec<u8> {
+    export_field_with_checksum(index, handle, name, 0)
+}
+
+/// [`export_field`] carrying the specified compatible checksum.
+pub fn export_field_with_checksum(index: u32, handle: u32, name: &str, checksum: u32) -> Vec<u8> {
     let mut buf = Vec::new();
     add_int_packed(&mut buf, index);
     add_int_packed(&mut buf, 0); // a known index
     buf.push(1); // a field follows
     add_int_packed(&mut buf, handle);
-    add_u32(&mut buf, 0); // compatible checksum
+    add_u32(&mut buf, checksum);
     buf.push(0); // a spelled FName
     add_fstring(&mut buf, name);
     add_i32(&mut buf, 0); // FName number

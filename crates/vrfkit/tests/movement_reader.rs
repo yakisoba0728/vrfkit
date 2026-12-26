@@ -119,50 +119,25 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
         reliable_packet(2, &block, false, None),
     ];
     let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
-    let mut frames = frame(1.25, &[], 0, &refs);
-    let mut exports = BitWriter::new();
-    exports
-        .int_packed(4)
-        .int_packed(7)
-        .int_packed(1)
-        .fstring(&format!("{CLASS}_ClassNetCache"))
-        .int_packed(1)
-        .u8(1)
-        .int_packed(0)
-        .u32(1_292_596_038)
-        .u8(0)
-        .fstring(RPC)
-        .i32(0);
     // The optional one-bit fast-forward flag is absent in this schema.
-    for (handle, name, checksum) in [
-        (1, "RemoteCharacterUpdates", 3_517_287_995),
-        (2, "ShooterCharacterNetGuidValue", 1_346_155_746),
-        (3, "ComponentDataStream", 639_077_222),
-    ] {
-        exports.int_packed(8);
-        if handle == 1 {
-            exports
-                .int_packed(1)
-                .fstring(&format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"))
-                .int_packed(6);
-        } else {
-            exports.int_packed(0);
-        }
-        exports
-            .u8(1)
-            .int_packed(handle)
-            .u32(checksum)
-            .u8(0)
-            .fstring(name)
-            .i32(0);
-    }
-    let mut guid = BitWriter::new();
-    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
-    exports
-        .int_packed(1)
-        .i32((guid.len() / 8) as i32)
-        .extend_bits(&guid);
-    frames.splice(8..10, pack(&exports));
+    let frames = actor_frame(
+        1.25,
+        &[
+            declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
+            export_field_with_checksum(7, 0, RPC, 1_292_596_038),
+            declare_export_group(
+                8,
+                &format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"),
+                6,
+            ),
+            export_field_with_checksum(8, 1, "RemoteCharacterUpdates", 3_517_287_995),
+            export_field_with_checksum(8, 2, "ShooterCharacterNetGuidValue", 1_346_155_746),
+            export_field_with_checksum(8, 3, "ComponentDataStream", 639_077_222),
+        ],
+        ACTOR,
+        CLASS,
+        &refs,
+    );
     let mut result = replay_preamble();
     result.extend(chunk(1, &replay_data(&frames, frames.len())));
     result
