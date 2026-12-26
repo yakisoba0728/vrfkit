@@ -24,8 +24,14 @@ pub fn for_each_replay_path_key(path: &str, mut visit: impl FnMut(&str)) {
 /// gave back; aliases past the hit are never built.
 pub fn find_replay_path_key<T>(path: &str, mut probe: impl FnMut(&str) -> Option<T>) -> Option<T> {
     probe(path)
-        .or_else(|| probe_default_alias(path, &mut probe))
-        .or_else(|| probe_core_alias(path, &mut probe))
+        .or_else(|| match default_alias(path)? {
+            ("", rest) => probe(rest),
+            (left, right) => probe_joined(left, right, &mut probe),
+        })
+        .or_else(|| {
+            let (left, right) = core_alias(path)?;
+            probe_joined(left, right, &mut probe)
+        })
 }
 
 /// Like [`find_replay_path_key`], but each base key is followed by its
@@ -89,26 +95,57 @@ pub(crate) fn with_joined<R>(
     probe(&alias)
 }
 
-/// Toggle the `Default__` prefix: strip it, or add it to a bare leaf.
-fn probe_default_alias<T>(path: &str, probe: &mut impl FnMut(&str) -> Option<T>) -> Option<T> {
-    if let Some(rest) = path.strip_prefix(DEFAULT_OBJECT_PREFIX) {
-        return probe(rest);
+/// Exact lengths of all registered lookup keys, without materializing aliases.
+pub(crate) fn key_bytes(path: &str) -> Option<usize> {
+    let mut bytes = path.len();
+    for (left, right) in [default_alias(path), core_alias(path)]
+        .into_iter()
+        .flatten()
+    {
+        bytes = bytes.checked_add(left.len() + right.len())?;
     }
-    if !has_path_separator(path) {
-        return probe_joined(DEFAULT_OBJECT_PREFIX, path, probe);
+    Some(bytes)
+}
+
+/// Toggle the `Default__` prefix. Stripping it borrows the original suffix.
+fn default_alias(path: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = path.strip_prefix(DEFAULT_OBJECT_PREFIX) {
+        return Some(("", rest));
+    }
+    (!has_path_separator(path)).then_some((DEFAULT_OBJECT_PREFIX, path))
+}
+
+// Look for the C two bytes into /_Core/. Confirm the entire segment on
+// bytes before slicing the string, since a candidate could fall inside a
+// multibyte character. The 29-build sample had at most ten Cs per path.
+// Switch to ordinary substring search on unusually repetitive input.
+fn core_segment(path: &str) -> Option<usize> {
+    const MAX_CANDIDATES: usize = 12;
+    for (n, (i, _)) in path.match_indices('C').enumerate() {
+        if n == MAX_CANDIDATES {
+            return path.find(CORE_SEGMENT);
+        }
+        if let Some(start) = i.checked_sub(2) {
+            if path.as_bytes()[start..].starts_with(CORE_SEGMENT.as_bytes()) {
+                return Some(start);
+            }
+        }
     }
     None
 }
 
 /// Replace the first `/_Core/` with `/`, or insert `_Core/` after
 /// `/Game/Characters/`.
-fn probe_core_alias<T>(path: &str, probe: &mut impl FnMut(&str) -> Option<T>) -> Option<T> {
-    if let Some(idx) = path.find(CORE_SEGMENT) {
-        return probe_joined(&path[..=idx], &path[idx + CORE_SEGMENT.len()..], probe);
+fn core_alias(path: &str) -> Option<(&str, &str)> {
+    if let Some(idx) = core_segment(path) {
+        return Some((&path[..=idx], &path[idx + CORE_SEGMENT.len()..]));
     }
-    let rest = path.strip_prefix(CHARACTERS_ROOT)?;
-    probe_joined("/Game/Characters/_Core/", rest, probe)
+    Some((
+        "/Game/Characters/_Core/",
+        path.strip_prefix(CHARACTERS_ROOT)?,
+    ))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +166,54 @@ mod tests {
         });
         assert!(hit.is_none());
         out
+    }
+
+    #[test]
+    fn lengths_and_order_match_independent_spelling_rules() {
+        let prefixes = [
+            "",
+            "/",
+            "Default__",
+            CHARACTERS_ROOT,
+            "a.\u{e9}",
+            "\u{1f41d}",
+        ];
+        let suffixes = [
+            "",
+            "C",
+            "lass_C",
+            "._Core/",
+            "/_Core",
+            "/_Core/",
+            "/_Core/_Core/",
+            "/_Core/\u{e9}/_Core/",
+            "_Core/Type",
+            "/_core/",
+            "C/_Core/Type",
+        ];
+        for prefix in prefixes {
+            for count in [0, 1, 2, 10, 11, 12, 13, 14, 255, 256, 257, 1024] {
+                for suffix in suffixes {
+                    let path = format!("{prefix}{}{suffix}", "C".repeat(count));
+                    let mut expected = vec![path.clone()];
+                    if let Some(rest) = path.strip_prefix("Default__") {
+                        expected.push(rest.to_owned());
+                    } else if !path.contains(['/', '.', ':']) {
+                        expected.push(format!("Default__{path}"));
+                    }
+                    if let Some((left, right)) = path.split_once("/_Core/") {
+                        expected.push(format!("{left}/{right}"));
+                    } else if let Some(rest) = path.strip_prefix("/Game/Characters/") {
+                        expected.push(format!("/Game/Characters/_Core/{rest}"));
+                    }
+                    assert_eq!(replay_keys(&path), expected);
+                    assert_eq!(
+                        key_bytes(&path),
+                        Some(expected.iter().map(String::len).sum())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

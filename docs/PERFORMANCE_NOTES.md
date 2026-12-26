@@ -138,6 +138,22 @@ handing out `&str` makes the common no-alias case allocation-free; returning a
 suffix borrows a slice of the original key. Joined aliases up to 256 bytes
 use a stack buffer for the callback, with a sized `String` for longer keys.
 
+Charging the schema budget uses the same pairs of borrowed substrings
+as lookup. It sums their lengths without building a temporary key. The
+`/_Core/` search checks the whole segment at candidate `C` positions and
+switches to ordinary substring search if there are more than twelve.
+The common case has very few candidates. A path containing many `C`
+characters therefore cannot cause unbounded per-character callbacks.
+
+A registration-only workload replayed the declaration order and slot
+counts of 242,774 groups in 520 independent checkpoint caches across 29
+builds, six repetitions per run. Over 11 alternating pairs on Linux x86_64
+with Rust 1.86, registration used 8.35% fewer instructions and 6.75% less
+CPU time. Median peak RSS stayed within 0.02 MiB of 32.46 MiB. All slot
+counts, string charges and generation counts matched. Nine paired CLI
+runs used 0.21-0.91% fewer instructions across validation and exports.
+Their CPU timings did not establish a whole-replay speedup.
+
 ### Registering a new export group
 
 Code: `NetGuidCache::index_group` in `crates/vrf-schema/src/cache.rs`.

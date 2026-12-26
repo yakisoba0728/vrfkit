@@ -102,11 +102,9 @@ struct GuidEntry {
 // shared key to each claimant keeps the budget valid across index rebuilds.
 fn group_path_bytes(path: &str) -> Option<usize> {
     let leaf = group_leaf(path).map_or(0, str::len);
-    let mut bytes = path.len().checked_add(leaf);
-    for_each_replay_path_key(path, |key| {
-        bytes = bytes.and_then(|n| n.checked_add(key.len()));
-    });
-    bytes
+    crate::path::key_bytes(path)?
+        .checked_add(path.len())?
+        .checked_add(leaf)
 }
 
 // Missing bytes signal overflow, even with the largest configurable limit.
