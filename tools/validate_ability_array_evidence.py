@@ -22,8 +22,8 @@ import pyarrow.compute as pc
 from atomic_io import console, load_manifest
 from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
-from wire_bits import (GROUP_COORDINATES, OBJECT_COORDINATES, VALUE_COLUMNS, array_window, iter_selected,
-                       require_field_keys, require_text_columns, require_u32_keys, same_number, text_mask,
+from wire_bits import (FIELD_LABELS, GROUP_COORDINATES, OBJECT_COORDINATES, VALUE_COLUMNS, array_window, iter_selected,
+                       require_field_keys, require_u32_keys, same_number, text_mask,
                        valid_window, vector_text)
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
@@ -213,10 +213,9 @@ def relevant_rows(export: Path, compare_typed: bool):
         return mask
 
     def select(batch):
-        require_text_columns(batch.schema, "field_name", "group_path")
         return text_mask(batch, "field_name", selected_names)
 
-    for _, row in iter_selected(export / "fields.parquet", columns, select):
+    for _, row in iter_selected(export / "fields.parquet", columns, select, text_columns=FIELD_LABELS):
         yield row
 
 

@@ -25,6 +25,7 @@ ACTOR_COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 OBJECT_COORDINATES = (*ACTOR_COORDINATES, "object_net_guid")
 GROUP_COORDINATES = (*OBJECT_COORDINATES, "group_path")
 COORDINATE_COLUMNS = (*GROUP_COORDINATES, "handle")
+FIELD_LABELS = ("group_path", "field_name")
 FIELD_IDENTITY = (*GROUP_COORDINATES, "field_name", "handle", "compatible_checksum", "bit_count")
 PROPERTY_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path",
                     "field_name", "bit_count", "raw_bits", *VALUE_COLUMNS]
@@ -1403,11 +1404,12 @@ def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, pres
             yield item
 
 
-def iter_text_matches(path, columns, *, optional=(), **labels):
+def iter_text_matches(path, columns, /, *, optional=(), **labels):
     """Probe sparse row groups by label before reading the payload columns.
 
-    Each label is one string or an iterable of accepted strings. Yield the
-    physical ordinal and a row containing both payload and label columns.
+    Each label is one string or an iterable of accepted strings. The file
+    path is positional so the registry's path column can also be a filter.
+    Yield the physical ordinal and both payload and label columns.
     Require every named label and payload column even on empty inputs.
     Return additional optional columns where the source carries them.
     """

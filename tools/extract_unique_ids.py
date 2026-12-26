@@ -34,7 +34,7 @@ import pyarrow.compute as pc
 
 from atomic_io import count_lines, is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
 from domain_report import closed_counts
-from wire_bits import ExactBits, InputError, WireError, iter_selected, require_text_columns, text_mask
+from wire_bits import FIELD_LABELS, ExactBits, InputError, WireError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
 WINDOW_BITS = 408
@@ -101,7 +101,6 @@ def _mask(batch):
         matches = pc.or_(pc.equal(field, UNIQUE_ID_FIELD), pc.ends_with(field, SUBJECT_SUFFIX))
         return pc.fill_null(matches, False)
 
-    require_text_columns(batch.schema, "field_name")
     return text_mask(batch, "field_name", unique_id)
 
 
@@ -232,7 +231,7 @@ class _Tally:
 
 def _process_table(path: Path, scope: str, tally: _Tally) -> None:
     rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"], require_columns=True,
-                         presence=("other_typed", ("value_bool", "value_f64", "value_i64")))
+                         text_columns=FIELD_LABELS, presence=("other_typed", ("value_bool", "value_f64", "value_i64")))
     try:
         for _, row in rows:
             tally.add(row, scope)

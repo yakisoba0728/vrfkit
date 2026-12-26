@@ -21,15 +21,14 @@ import struct
 import sys
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from atomic_io import load_manifest
 from export_scan import is_u32
 from inventory_slots import BUILDS
 from player_identity import PLAYER_STATE_GROUPS
 from replication_schema import read_declarations
-from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_selected, remember_checkpoint,
-                       require_text_columns, text_mask, valid_window)
+from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_text_matches, remember_checkpoint,
+                       valid_window)
 
 FIELDS = {"UniqueId": (20, 1496955607), "Subject": (23, 739601100)}
 OBSERVER = "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C"
@@ -107,17 +106,10 @@ def _check_stream(path, checkpoint, declarations, players, build, labels):
                "compatible_checksum", "raw_bits", "bit_count", *VALUE_COLUMNS]
     if checkpoint:
         columns.extend(("checkpoint_index", "checkpoint_id"))
-    groups, names = pa.array(GROUPS), pa.array(list(FIELDS))
-
-    def mask(batch):
-        require_text_columns(batch.schema, "group_path", "field_name")
-        match = text_mask(batch, "group_path", pc.is_in, groups)
-        return pc.and_(match, text_mask(batch, "field_name", pc.is_in, names))
-
     subjects, by_id = defaultdict(list), defaultdict(set)
     ids = []
     invalid = set()
-    selected = iter_selected(path, columns, mask, probe_columns=["group_path", "field_name"], require_columns=True)
+    selected = iter_text_matches(path, columns, group_path=GROUPS, field_name=FIELDS)
     with closing(selected):
         for _, row in selected:
             index, actor = row.get("checkpoint_index"), row["actor_net_guid"]

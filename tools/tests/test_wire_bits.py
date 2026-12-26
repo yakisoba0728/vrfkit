@@ -995,6 +995,57 @@ class ParquetHelperTests(TempDirTestCase):
                 self.assertEqual(wire.read_selected(path, columns, mask),
                                  {"t": [3, 19, 35], "v": [3, 19, 35]})
 
+    def test_empty_fields_cannot_hide_nontext_labels_from_readers_and_validators(self):
+        from collections import Counter
+        import check_connection_status as connections
+        import check_unique_ids as check_ids
+        import extract_active_effects as effects
+        import extract_armor as armor
+        import extract_damage_events as damage
+        import extract_player_profiles as profiles
+        import extract_unique_ids as identities
+        import validate_ability_array_evidence as abilities
+
+        root = self.tmp()
+        path = root / "fields.parquet"
+        build = "++Ares-Core+release-13.05"
+        readers = {
+            "connections": lambda: list(connections._rows(root, build, False)),
+            "identities": lambda: check_ids._check_stream(path, False, {}, {}, build, {}),
+            "tracks": lambda: effects.tracks(root),
+            "armor": lambda: list(armor._source(root, False)),
+            "damage": lambda: list(damage.invocations(root, Counter())),
+            "profiles": lambda: profiles._scan(root, {}, wire.PendingRows(None), Counter()),
+            "unique IDs": lambda: identities._process_table(path, "main", identities._Tally(Counter(), set(), False)),
+            "ability arrays": lambda: list(abilities.relevant_rows(root, True)),
+        }
+        for column in ("group_path", "field_name"):
+            table = pa.Table.from_pylist([], schema=FIELD_SCHEMA)
+            wrong = table.set_column(FIELD_SCHEMA.get_field_index(column), column, pa.array([], pa.binary()))
+            pq.write_table(wrong, path)
+            for name, read in readers.items():
+                with self.subTest(column=column, reader=name), self.assertRaisesRegex(wire.InputError, column):
+                    read()
+
+    def test_empty_actor_and_snapshot_registries_still_check_text_types(self):
+        from cellular_stream import checkpoints
+        from domain_lifetimes import actor_rows
+
+        root = self.tmp()
+        actors = root / "actors.parquet"
+        for label in ("event", "class_path"):
+            table = {k: pa.array([], pa.uint32()) for k in wire.ACTOR_COORDINATES}
+            table.update(event=pa.array([], pa.string()), class_path=pa.array([], pa.string()))
+            table[label] = pa.array([], pa.bool_())
+            pq.write_table(pa.table(table), actors)
+            with self.subTest(column=label), self.assertRaisesRegex(wire.InputError, label):
+                list(actor_rows(actors))
+        pq.write_table(pa.table({"checkpoint_index": [], "path": pa.array([], pa.uint32()), "net_guid": []}),
+                       root / "checkpoint_net_guids.parquet")
+        with self.assertRaisesRegex(wire.InputError, "path"):
+            checkpoints(root)
+
+
     def test_empty_selection_still_requires_projected_columns(self):
         path = self.window_file(self.tmp())
         mask = lambda batch: wire.pc.less(batch["t"], 0)

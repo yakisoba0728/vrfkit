@@ -41,9 +41,9 @@ from export_scan import is_u32
 from levitation_force import CNC as FORCE_GROUP
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from team_state import GAME
-from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, actor_class_names,
+from wire_bits import (FIELD_LABELS, PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, actor_class_names,
                        check_typed_column, exact_ref, iter_selected, load_net_guids,
-                       require_selected_keys, require_text_columns, same_number, text_mask,
+                       require_selected_keys, same_number, text_mask,
                        valid_window, vector_double)
 
 SCHEMA_VERSION = 1
@@ -251,8 +251,6 @@ def _resolver(export: Path):
 
 
 def _mask(batch):
-    require_text_columns(batch.schema, "group_path", "field_name")
-
     def route(groups, predicate, *args):
         group = text_mask(batch, "group_path", pc.is_in, groups)
         names = text_mask(batch, "field_name", lambda n: predicate(
@@ -324,7 +322,8 @@ def _scan(export: Path, players: dict, pending, counts: Counter) -> _Scan:
         return mask
 
     scan = _Scan()
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, selected, collect=(pending,)):
+    rows = iter_selected(export / "fields.parquet", _COLUMNS, selected, collect=(pending,), text_columns=FIELD_LABELS)
+    for ordinal, row in rows:
         if len(row) < len(_COLUMNS):
             row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
         group, field = row["group_path"], PROPERTY_SUFFIX.sub("", row["field_name"])

@@ -26,7 +26,7 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import (WireError, checkpoint_labels, column_records, iter_selected, load_net_guids,
+from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, column_records, iter_selected, load_net_guids,
                        read_parquet, remember_checkpoint, require_projection, require_text_columns,
                        rows_at, text_mask)
 
@@ -48,7 +48,6 @@ def _rows(export, build, saved):
     references = pa.array(sorted(REFERENCES))
 
     def mask(batch):
-        require_text_columns(batch.schema, "group_path", "field_name")
         parent = text_mask(batch, "field_name", pc.starts_with, ARRAY)
         use = pc.fill_null(parent, False)
         use = pc.or_kleene(use, pc.equal(batch.column("compatible_checksum"), MEMBERS[0][1]))
@@ -63,7 +62,8 @@ def _rows(export, build, saved):
         return pc.or_kleene(use, refs)
 
     # Team and identity updates are sparse. Every snapshot repeats the roster.
-    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE, require_columns=True)
+    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE,
+                         require_columns=True, text_columns=FIELD_LABELS)
 
 
 def _actors(export, saved, labels=None):

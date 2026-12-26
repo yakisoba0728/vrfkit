@@ -21,7 +21,7 @@ from extract_gameplay_effects import INPUTS
 from movement_evidence import Actors, snapshot_evidence
 from recovered_rpcs import Schema
 import rpc_signatures as sig
-from wire_bits import (CP_FIELDS, FIELDS, WireError, iter_selected, load_net_guids, require_text_columns,
+from wire_bits import (CP_FIELDS, FIELDS, FIELD_LABELS, WireError, iter_selected, load_net_guids,
                        same_coordinates, text_mask)
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")
@@ -64,13 +64,10 @@ def _mask(batch, checkpoint):
 
 
 def _source(export, checkpoint):
-    def mask(batch):
-        require_text_columns(batch.schema, "group_path", "field_name")
-        return _mask(batch, checkpoint)
-
     table = "checkpoint_fields" if checkpoint else "fields"
-    return iter_selected(export / (table + ".parquet"), CP_FIELDS if checkpoint else FIELDS, mask,
-                         probe_columns=["group_path", "field_name", "handle"], require_columns=True)
+    return iter_selected(export / (table + ".parquet"), CP_FIELDS if checkpoint else FIELDS,
+                         lambda batch: _mask(batch, checkpoint), probe_columns=[*FIELD_LABELS, "handle"],
+                         require_columns=True, text_columns=FIELD_LABELS)
 
 
 def _readers(export, manifest, snapshots):

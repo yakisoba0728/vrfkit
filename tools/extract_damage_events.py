@@ -41,9 +41,9 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import character_asset, is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
-from wire_bits import (OBJECT_COORDINATES, VALUE_COLUMNS, InputError, actor_class_names, character_deaths,
+from wire_bits import (FIELD_LABELS, OBJECT_COORDINATES, VALUE_COLUMNS, InputError, actor_class_names, character_deaths,
                        check_typed_column, finite_vector_text, iter_selected, load_net_guids, require_field_keys,
-                       require_text_columns, require_u32_keys, text_mask)
+                       require_u32_keys, text_mask)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -162,10 +162,10 @@ _DAMAGE_COLUMNS = [*OBJECT_COORDINATES, "field_name", "group_path", "raw_bits", 
 def invocations(export: Path, counts: Counter, *, collect=()):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
     def mask(batch):
-        require_text_columns(batch.schema, "field_name")
         return text_mask(batch, "field_name", pc.starts_with, "MulticastNotifyDamage_")
 
-    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask, collect=collect)) as rows:
+    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask, collect=collect,
+                               text_columns=FIELD_LABELS)) as rows:
         yield from _group_damage(rows, counts)
 
 

@@ -35,7 +35,7 @@ import pyarrow.parquet as pq
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair, strict_json_loads)
 from domain_lifetimes import boundary_rows
-from wire_bits import finite_vector_text, iter_selected, require_selected_keys, require_text_columns, text_mask
+from wire_bits import FIELD_LABELS, finite_vector_text, iter_selected, require_selected_keys, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
 # are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
@@ -229,13 +229,12 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
     empty_track = dict.fromkeys(TRACK_SCHEMA.names)
 
     def mask(batch):
-        require_text_columns(batch.schema, "field_name")
         keep = text_mask(batch, "field_name", pc.is_in, names)
         require_selected_keys(batch, keep, columns[:3])
         return keep
 
     selected = iter_selected(export / "fields.parquet", columns, mask, require_columns=True,
-                             presence=("foreign", ("value_bool", "value_f64", "value_i64", "object_net_guid")))
+                             text_columns=FIELD_LABELS, presence=("foreign", ("value_bool", "value_f64", "value_i64", "object_net_guid")))
     rows, untyped = [], Counter()
     with closing(selected):
         for _, row in selected:

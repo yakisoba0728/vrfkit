@@ -17,8 +17,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from export_scan import is_u32
-from wire_bits import (ACTOR_COORDINATES, iter_selected, read_selected, require_text_columns, require_u32_keys,
-                       text_mask)
+from wire_bits import (ACTOR_COORDINATES, iter_selected, read_selected, require_u32_keys, text_mask)
 
 END_OF_PACKET = float("inf")
 ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
@@ -58,10 +57,10 @@ def actor_rows(path, *, batch_size=65536):
     events = pa.array(["open", "close", "dormant"])
 
     def selected(batch):
-        require_text_columns(batch.schema, "event", "class_path")
         return text_mask(batch, "event", pc.is_in, events)
 
-    with closing(iter_selected(path, columns, selected, batch_size=batch_size)) as rows:
+    with closing(iter_selected(path, columns, selected, batch_size=batch_size,
+                               text_columns=("event", "class_path"))) as rows:
         for ordinal, row in rows:
             require_u32_keys(ordinal, row, "actors", "channel_index", "actor_net_guid")
             for key in ("time_ms", "packet_id"):

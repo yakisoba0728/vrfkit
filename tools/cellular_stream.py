@@ -14,19 +14,15 @@ import pyarrow.compute as pc
 import cellular_footsteps as steps
 import cellular_grid as grid
 import continuous_effects as effects
-from wire_bits import (FIELDS as COLUMNS, WireError, iter_selected, packed_guid, require_text_columns,
+from wire_bits import (FIELDS as COLUMNS, WireError, iter_selected, iter_text_matches, packed_guid,
                        require_u32_keys, text_mask)
 
 
 
 def checkpoints(export):
-    def wanted(batch):
-        require_text_columns(batch.schema, "path")
-        return text_mask(batch, "path", pc.equal, steps.FOOT)
-
     ids = defaultdict(set)
-    cols = ["checkpoint_index", "path", "net_guid"]
-    for i, row in iter_selected(export / "checkpoint_net_guids.parquet", cols, wanted):
+    registry = export / "checkpoint_net_guids.parquet"
+    for i, row in iter_text_matches(registry, ("checkpoint_index", "net_guid"), path=steps.FOOT):
         require_u32_keys(i, row, "checkpoint_net_guids", "checkpoint_index", "net_guid")
         ids[row["checkpoint_index"]].add(row["net_guid"])
     return ids
