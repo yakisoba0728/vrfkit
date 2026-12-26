@@ -8,71 +8,112 @@
 //! counter at zero and an independent decoder matched every child; unobserved
 //! is not verified and stays off. Measurements: docs/LEGACY_BUILD_SUPPORT.md.
 
-/// One measured structured-array route.
+/// Which walker can accept this declaration. An RPC parameter or nested
+/// member must never become a flattened property on a checksum match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MeasuredArrayRoute {
-    /// `OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation`.
-    AllPlayersObfuscatedPlayerInformation,
-    /// `OwnerExclusivePlayerInfo.TrackedRewards`.
-    TrackedRewards,
-    /// `PersonalizationComponent.SelectedV2`.
-    SelectedV2,
-    /// `PlayerMatchStatsComponent.KillData`.
-    KillData,
-    /// `EffectManagerComponent.ServerActiveEffects`.
-    ServerActiveEffects,
-    /// `FiniteSpeedMovementComponent.RequestedIgnoreActors`.
-    RequestedIgnoreActors,
-    /// `BlindManagerComponent.ActiveBlinds`.
-    ActiveBlinds,
-    /// `MulticastSetPath.NetworkedProjectilePath` (an RPC parameter array).
-    NetworkedProjectilePath,
-    /// `Clay_PC_C.FocusProjectiles`, gated on both live declarations.
-    FocusProjectiles,
-    /// `ShooterCharacterVisionComponent.VisibleCharacterOverrides`.
-    VisibleCharacterOverrides,
-    /// `UsableComponent.AuthUsingCharacters`.
-    AuthUsingCharacters,
-    /// `AresAbilitySystemComponent.SpawnedAttributes`.
-    SpawnedAttributes,
-    /// `SoundTheAlarm.SpottedCharactersOnDeath` (an RPC parameter array).
-    SpottedCharactersOnDeath,
-    /// The `EffectLocations` vectors of `AbilityCastsThisRound`.
-    AbilityEffectLocations,
-    /// `ActorListTransitionContext.Actors` (single object-reference member).
-    ActorListActors,
-    /// `PlayspaceComponent.AuthPlayspaces` (single object-reference member).
-    PlayspaceAuthPlayspaces,
-    /// `AimToolingPointsTargetComponent.AttachChildren` (single object member).
-    AttachChildren,
-    /// `AttachmentDataAssets` (single object member; group ignored).
-    AttachmentDataAssets,
+pub(super) enum RouteSource {
+    Property,
+    Rpc,
+    Nested,
+}
+
+// Keep the wire identity, bit position, manifest counter and printed label
+// together. The checksum dispatch is a match on purpose: a new route with
+// the same checksum must resolve that ambiguity explicitly.
+macro_rules! measured_routes {
+    ($count:literal; $(
+        $route:ident => $counter:ident, $label:literal,
+        $source:ident($group:literal, $name:literal, $checksum:literal);
+    )+) => {
+        const _: () = assert!($count <= u32::BITS);
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum MeasuredArrayRoute {
+            $($route,)+
+        }
+
+        impl MeasuredArrayRoute {
+            #[cfg(test)]
+            pub(super) const ALL: [Self; $count] = [$(Self::$route,)+];
+
+            const DESCRIPTORS: [(RouteSource, &'static str, &'static str); $count] = [
+                $((RouteSource::$source, $group, $name),)+
+            ];
+
+            #[deny(unreachable_patterns)]
+            pub(super) fn lookup(
+                source: RouteSource,
+                group: &str,
+                name: &str,
+                checksum: Option<u32>,
+            ) -> Option<Self> {
+                let route = match checksum? {
+                    $($checksum => Self::$route,)+
+                    _ => return None,
+                };
+                let (kind, owner, field) = Self::DESCRIPTORS[route as usize];
+                (kind == source && field == name && (owner == "*" || owner == group))
+                    .then_some(route)
+            }
+        }
+
+        impl super::ExportStats {
+            pub(super) fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
+                match route {
+                    $(MeasuredArrayRoute::$route => &mut self.$counter,)+
+                }
+            }
+
+            #[cfg(feature = "export")]
+            pub(crate) fn route_counts(&self) -> [(&'static str, u64); $count] {
+                [$(($label, self.$counter),)+]
+            }
+        }
+    };
+}
+
+// "*" accepts any declaring group. FocusProjectiles still checks both live
+// declarations. The branch and member layout gates apply to every route.
+measured_routes! { 18;
+    AllPlayersObfuscatedPlayerInformation => route_children_player_information, "player info",
+        Property("/Script/ShooterGame.OwnerExclusivePlayerInfo", "AllPlayersObfuscatedPlayerInformation", 1_349_268_968);
+    TrackedRewards => route_children_tracked_rewards, "rewards",
+        Property("/Script/ShooterGame.OwnerExclusivePlayerInfo", "TrackedRewards", 976_048_801);
+    SelectedV2 => route_children_selected_v2, "selected",
+        Property("/Script/ShooterGame.PersonalizationComponent", "SelectedV2", 4_218_721_055);
+    KillData => route_children_kill_data, "kills",
+        Property("/Script/ShooterGame.PlayerMatchStatsComponent", "KillData", 1_493_759_848);
+    ServerActiveEffects => route_children_server_active_effects, "active effects",
+        Property("/Script/ShooterGame.EffectManagerComponent", "ServerActiveEffects", 3_301_618_856);
+    RequestedIgnoreActors => route_children_requested_ignore_actors, "ignore actors",
+        Property("/Script/ShooterGame.FiniteSpeedMovementComponent", "RequestedIgnoreActors", 1_063_739_204);
+    ActiveBlinds => route_children_active_blinds, "blinds",
+        Property("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3_853_965_310);
+    NetworkedProjectilePath => route_children_projectile_path, "projectile path",
+        Rpc("/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath", "NetworkedProjectilePath", 2_930_105_559);
+    FocusProjectiles => route_children_focus_projectiles, "focus projectiles",
+        Property("*", "FocusProjectiles", 957_945_936);
+    VisibleCharacterOverrides => route_children_visible_character_overrides, "visible overrides",
+        Property("/Script/ShooterGame.ShooterCharacterVisionComponent", "VisibleCharacterOverrides", 2_906_939_783);
+    AuthUsingCharacters => route_children_auth_using_characters, "using characters",
+        Property("/Script/ShooterGame.UsableComponent", "AuthUsingCharacters", 2_354_322_982);
+    SpawnedAttributes => route_children_spawned_attributes, "spawned attributes",
+        Property("/Script/ShooterGame.AresAbilitySystemComponent", "SpawnedAttributes", 3_532_347_751);
+    SpottedCharactersOnDeath => route_children_spotted_characters, "spotted characters",
+        Rpc("/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm", "SpottedCharactersOnDeath", 3_592_556_648);
+    AbilityEffectLocations => route_children_ability_effect_locations, "effect locations",
+        Nested("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C", "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2", 4_177_120_669);
+    ActorListActors => route_children_actor_list_actors, "actor list actors",
+        Property("/Script/ShooterGame.ActorListTransitionContext", "Actors", 898_531_397);
+    PlayspaceAuthPlayspaces => route_children_playspace_auth_playspaces, "playspace auth playspaces",
+        Property("/Script/ShooterGame.PlayspaceComponent", "AuthPlayspaces", 3_019_321_445);
+    AttachChildren => route_children_attach_children, "attach children",
+        Property("/Script/InputTooling.AimToolingPointsTargetComponent", "AttachChildren", 810_359_350);
+    AttachmentDataAssets => route_children_attachment_data_assets, "attachment data assets",
+        Property("*", "AttachmentDataAssets", 1_096_870_928);
 }
 
 impl MeasuredArrayRoute {
-    /// Every route, in declaration order.
-    #[cfg(test)]
-    pub(super) const ALL: [Self; 18] = [
-        Self::AllPlayersObfuscatedPlayerInformation,
-        Self::TrackedRewards,
-        Self::SelectedV2,
-        Self::KillData,
-        Self::ServerActiveEffects,
-        Self::RequestedIgnoreActors,
-        Self::ActiveBlinds,
-        Self::NetworkedProjectilePath,
-        Self::FocusProjectiles,
-        Self::VisibleCharacterOverrides,
-        Self::AuthUsingCharacters,
-        Self::SpawnedAttributes,
-        Self::SpottedCharactersOnDeath,
-        Self::AbilityEffectLocations,
-        Self::ActorListActors,
-        Self::PlayspaceAuthPlayspaces,
-        Self::AttachChildren,
-        Self::AttachmentDataAssets,
-    ];
-
     /// Require exact framing and an admitted declaration and width for every
     /// member before emitting any children. Once admitted, a value decode
     /// failure leaves that child's raw bytes intact.
@@ -258,6 +299,29 @@ mod tests {
         NetworkedProjectilePath as ProjectilePath, PlayspaceAuthPlayspaces, RequestedIgnoreActors,
         SelectedV2, ServerActiveEffects, TrackedRewards,
     };
+
+    #[test]
+    #[cfg(feature = "export")]
+    fn route_descriptors_follow_manifest_order_and_print_each_total_once() {
+        let mut stats = super::super::ExportStats::default();
+        for (i, route) in Route::ALL.into_iter().enumerate() {
+            *stats.route_children(route) = i as u64 + 1;
+        }
+        let manifest = stats
+            .counters()
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("route_children_"))
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        let summary = stats.route_counts();
+        assert_eq!(manifest, summary.map(|(_, count)| count));
+        let lines = crate::report::route_children(&stats);
+        let printed = lines.split(" / ").collect::<Vec<_>>();
+        assert_eq!(printed.len(), Route::ALL.len());
+        for (i, (label, _)) in summary.into_iter().enumerate() {
+            assert_eq!(printed[i], format!("{} {label}", i + 1));
+        }
+    }
 
     /// Every structured route was measured on these builds.
     const ALL: &[Route] = &[

@@ -5,10 +5,11 @@ use vrf_decode::{ArrayDecodeStats, FlattenedField, GroupHashState, StructArrayDe
 use vrf_export::FieldValue;
 use vrf_schema::NetFieldExportGroup;
 
+use super::declared_at;
 use super::framing::{active_blind_array_bits, strict_nested_array_preflight};
 use super::leaves::{decode_leaf_with_stats, finite_vector};
 use super::rules::{Leaf, NESTED_RULES, leaf_rule, rule_handles};
-use super::{ABILITY_EFFECT_LOCATIONS_ROUTE, declared_at};
+use crate::sink::measured_routes::RouteSource;
 use crate::sink::{ExportStats, MeasuredArrayRoute, TABLE};
 
 // Stage just one container. Only a fully typed set can follow its raw row.
@@ -106,15 +107,20 @@ const EFFECT_LOCATIONS_ELEMENT: (u32, u32) = (10, 157_437_919);
 /// Check the declaring group and both member handles. The outer array
 /// can also occur on a class with a different nested layout.
 pub(super) fn effect_locations_declared(group: &NetFieldExportGroup) -> bool {
-    let (owner, name, checksum) = ABILITY_EFFECT_LOCATIONS_ROUTE;
-    group.path == owner
-        && [(EFFECT_LOCATIONS_ARRAY, checksum), EFFECT_LOCATIONS_ELEMENT]
-            .into_iter()
-            .all(|(handle, checksum)| {
-                group.get_field(handle).is_some_and(|field| {
-                    field.name == name && field.compatible_checksum == checksum
-                })
-            })
+    let Some(parent) = group.get_field(EFFECT_LOCATIONS_ARRAY) else {
+        return false;
+    };
+    let route = MeasuredArrayRoute::lookup(
+        RouteSource::Nested,
+        &group.path,
+        &parent.name,
+        Some(parent.compatible_checksum),
+    );
+    let (handle, checksum) = EFFECT_LOCATIONS_ELEMENT;
+    route == Some(MeasuredArrayRoute::AbilityEffectLocations)
+        && group
+            .get_field(handle)
+            .is_some_and(|field| field.name == parent.name && field.compatible_checksum == checksum)
 }
 
 /// The `FVector` elements of one cast's `EffectLocations` container, all or

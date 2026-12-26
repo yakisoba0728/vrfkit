@@ -19,6 +19,7 @@ use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 use vrf_export::FieldValue;
 
 use super::field_names::ParamInfo;
+use super::measured_routes::RouteSource;
 use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute};
 
 /// Replay-local memo of successful small effect arrays. The wire bytes repeat
@@ -117,13 +118,10 @@ const MAP_CLICK_FUNCTION: &str = "MulticastRespondToValidMapClick";
 const MAP_CLICK_GROUP: &str =
     "/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick";
 const PROJECTILE_PATH_FUNCTION: &str = "MulticastSetPath";
-const PROJECTILE_PATH_GROUP: &str =
-    "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath";
 const PROJECTILE_PATH_BLOCK_GROUP: &str =
     "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache";
 /// The spike-alarm RPC whose `SpottedCharactersOnDeath` struct array is expanded.
 const ALARM_FUNCTION: &str = "SoundTheAlarm";
-const ALARM_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm";
 const ALARM_BLOCK_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
 const ALARM_SWIFT_BLOCK_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
 /Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
@@ -193,6 +191,9 @@ impl ParamRoute {
         param_checksum: Option<u32>,
         param_group_path: Option<&str>,
     ) -> Self {
+        let measured = param_group_path.zip(param_name).and_then(|(group, name)| {
+            MeasuredArrayRoute::lookup(RouteSource::Rpc, group, name, param_checksum)
+        });
         Self {
             life_change: life_change_kind_for_param(function, param_name),
             effect: param_name.and_then(EffectArrayKind::from_param_name),
@@ -201,16 +202,12 @@ impl ParamRoute {
                 && param_name == Some("WorldLocation")
                 && param_checksum == Some(2_052_180_909)
                 && param_group_path == Some(MAP_CLICK_GROUP),
-            projectile_path: param_group_path == Some(PROJECTILE_PATH_GROUP)
+            projectile_path: measured == Some(MeasuredArrayRoute::NetworkedProjectilePath)
                 && function == PROJECTILE_PATH_FUNCTION
-                && param_handle == 0
-                && param_name == Some("NetworkedProjectilePath")
-                && param_checksum == Some(2_930_105_559),
-            spotted_characters: param_group_path == Some(ALARM_GROUP)
+                && param_handle == 0,
+            spotted_characters: measured == Some(MeasuredArrayRoute::SpottedCharactersOnDeath)
                 && function == ALARM_FUNCTION
-                && param_handle == 0
-                && param_name == Some("SpottedCharactersOnDeath")
-                && param_checksum == Some(3_592_556_648),
+                && param_handle == 0,
         }
     }
 }
@@ -594,12 +591,15 @@ impl ExportSink<'_> {
             && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
             && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
         if projectile_path_array {
-            self.stats.route_children_projectile_path += self.emit_strict_array_leaves(
+            let emitted = self.emit_strict_array_leaves(
                 prefix,
                 call.handle,
                 (raw, bit_count),
                 PROJECTILE_PATH_MEMBERS,
             );
+            *self
+                .stats
+                .route_children(MeasuredArrayRoute::NetworkedProjectilePath) += emitted;
         }
 
         // The function is declared on BombGameState and inherited by
@@ -610,12 +610,15 @@ impl ExportSink<'_> {
                 || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
             && self.declares_spotted_members(call);
         if spotted_characters_array {
-            self.stats.route_children_spotted_characters += self.emit_strict_array_leaves(
+            let emitted = self.emit_strict_array_leaves(
                 prefix,
                 call.handle,
                 (raw, bit_count),
                 SPOTTED_CHARACTER_MEMBERS,
             );
+            *self
+                .stats
+                .route_children(MeasuredArrayRoute::SpottedCharactersOnDeath) += emitted;
         }
     }
 

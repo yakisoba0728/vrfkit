@@ -138,7 +138,9 @@ impl ExportSink<'_> {
             for (member, suffix, value) in members.into_iter().flatten() {
                 self.push_child(member.handle, &[parent, &f.path, suffix], member, value);
                 if kind == ArrayKind::AbilityCasts {
-                    self.stats.route_children_ability_effect_locations += 1;
+                    *self
+                        .stats
+                        .route_children(MeasuredArrayRoute::AbilityEffectLocations) += 1;
                 }
             }
         }

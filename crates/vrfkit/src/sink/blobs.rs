@@ -41,82 +41,18 @@ fn declared_at<T: Copy>(slots: &[Option<T>], handle: u32) -> Option<T> {
     slots.get(handle as usize).copied().flatten()
 }
 
-/// The measured identity of `MeasuredArrayRoute::AbilityEffectLocations`: the
-/// replicating component group, the one declared array name and its checksum.
-/// `tools/check_entry_survival.py` reads this triple.
-const ABILITY_EFFECT_LOCATIONS_ROUTE: (&str, &str, u32) = (
-    "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C",
-    "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2",
-    4_177_120_669,
-);
-
-/// The measured route a flattened-array parent belongs to, from its exact
-/// group, name and checksum. Whether the replay's branch admits that route is
-/// a separate question, answered by `ExportSink::admits`.
+/// Branch admission is checked separately by `ExportSink::admits`.
 fn measured_array_route(
     group: &str,
     parent: &str,
     checksum: Option<u32>,
 ) -> Option<MeasuredArrayRoute> {
-    let route = match (group, parent, checksum) {
-        (
-            "/Script/ShooterGame.OwnerExclusivePlayerInfo",
-            "AllPlayersObfuscatedPlayerInformation",
-            Some(1_349_268_968),
-        ) => MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation,
-        ("/Script/ShooterGame.OwnerExclusivePlayerInfo", "TrackedRewards", Some(976_048_801)) => {
-            MeasuredArrayRoute::TrackedRewards
-        }
-        ("/Script/ShooterGame.PersonalizationComponent", "SelectedV2", Some(4_218_721_055)) => {
-            MeasuredArrayRoute::SelectedV2
-        }
-        ("/Script/ShooterGame.PlayerMatchStatsComponent", "KillData", Some(1_493_759_848)) => {
-            MeasuredArrayRoute::KillData
-        }
-        (
-            "/Script/ShooterGame.EffectManagerComponent",
-            "ServerActiveEffects",
-            Some(3_301_618_856),
-        ) => MeasuredArrayRoute::ServerActiveEffects,
-        (
-            "/Script/ShooterGame.FiniteSpeedMovementComponent",
-            "RequestedIgnoreActors",
-            Some(1_063_739_204),
-        ) => MeasuredArrayRoute::RequestedIgnoreActors,
-        ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", Some(3_853_965_310)) => {
-            MeasuredArrayRoute::ActiveBlinds
-        }
-        (_, "FocusProjectiles", Some(957_945_936)) => MeasuredArrayRoute::FocusProjectiles,
-        ("/Script/ShooterGame.ActorListTransitionContext", "Actors", Some(898_531_397)) => {
-            MeasuredArrayRoute::ActorListActors
-        }
-        ("/Script/ShooterGame.PlayspaceComponent", "AuthPlayspaces", Some(3_019_321_445)) => {
-            MeasuredArrayRoute::PlayspaceAuthPlayspaces
-        }
-        (
-            "/Script/InputTooling.AimToolingPointsTargetComponent",
-            "AttachChildren",
-            Some(810_359_350),
-        ) => MeasuredArrayRoute::AttachChildren,
-        (_, "AttachmentDataAssets", Some(1_096_870_928)) => {
-            MeasuredArrayRoute::AttachmentDataAssets
-        }
-        (
-            "/Script/ShooterGame.ShooterCharacterVisionComponent",
-            "VisibleCharacterOverrides",
-            Some(2_906_939_783),
-        ) => MeasuredArrayRoute::VisibleCharacterOverrides,
-        ("/Script/ShooterGame.UsableComponent", "AuthUsingCharacters", Some(2_354_322_982)) => {
-            MeasuredArrayRoute::AuthUsingCharacters
-        }
-        (
-            "/Script/ShooterGame.AresAbilitySystemComponent",
-            "SpawnedAttributes",
-            Some(3_532_347_751),
-        ) => MeasuredArrayRoute::SpawnedAttributes,
-        _ => return None,
-    };
-    Some(route)
+    MeasuredArrayRoute::lookup(
+        super::measured_routes::RouteSource::Property,
+        group,
+        parent,
+        checksum,
+    )
 }
 
 /// Which `PlayerIdentity` field a row is, on a BombPlayerState group.

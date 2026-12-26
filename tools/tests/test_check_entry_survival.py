@@ -496,7 +496,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(kinds["checksum"]), int(re.search(
             r"FieldType\); (\d+)\]", guard.CHECKSUM_RS.read_text(encoding="utf-8")).group(1)))
         self.assertEqual(len(kinds["route"]), int(re.search(
-            r"const ALL: \[Self; (\d+)\]", guard.ROUTES_RS.read_text(encoding="utf-8")).group(1)))
+            r"measured_routes!\s*\{\s*(\d+);", guard.ROUTES_RS.read_text(encoding="utf-8")).group(1)))
         self.assertGreater(len(kinds["alias"]), 0)
         self.assertGreater(len(kinds["remap"]), 0)
 
@@ -521,40 +521,27 @@ class ParseTests(unittest.TestCase):
                '/B.B_C",\n        "/Game/C.C_C",\n    ),\n];\n')
         self.assertEqual(guard.parse_group_aliases(src), [("/Game/A/B.B_C", "/Game/C.C_C")])
 
-    def test_routes_must_add_up_to_the_route_list(self):
-        routes = "pub(super) const ALL: [Self; 2] = [\n    Self::One,\n    Self::Two,\n];\n"
-        blobs = ('fn measured_array_route(\n) {\n    let route = match (a, b, c) {\n'
-                 '        ("/G", "P", Some(1_2)) => MeasuredArrayRoute::One,\n'
-                 "        _ => return None,\n    };\n}\n")
-        rpc = ('let x = self.admits(MeasuredArrayRoute::Two)\n'
-               '    && param_group_path_ref == Some("/G:F")\n'
-               '    && param_name == Some("N")\n    && param_checksum == Some(3);\n')
-        parsed = guard.parse_routes(blobs, rpc, routes)
-        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
-                         [("/G", "P", 12), ("/G:F", "N", 3)])
-        with self.assertRaises(guard.EntryParseError):
-            guard.parse_routes(blobs, "", routes)
+    ROUTES = """measured_routes! { 3;
+        One => route_children_one, "one", Property("*", "P", 1_2);
+        Two => route_children_two, "two", Rpc("/G:F", "N", 3);
+        Three => route_children_three, "three", Nested("/H", "S", 4);
+    }
+"""
 
-    def test_routes_follow_param_route_classify_and_string_consts(self):
-        routes = "pub(super) const ALL: [Self; 1] = [\n    Self::Two,\n];\n"
-        blobs = "fn measured_array_route() {\n}\n"
-        rpc = (
-            'const TWO_GROUP: &str = "/G:F";\n'
-            'impl ParamRoute {\n'
-            '    fn classify() -> Self {\n'
-            '        Self {\n'
-            '            two: param_group_path == Some(TWO_GROUP)\n'
-            '                && param_name == Some("N")\n'
-            '                && param_checksum == Some(3_4),\n'
-            '        }\n'
-            '    }\n'
-            '}\n'
-            'let x = route.two && self.admits(MeasuredArrayRoute::Two);\n'
-        )
-        parsed = guard.parse_routes(blobs, rpc, routes)
-        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed], [("/G:F", "N", 34)])
+    def test_property_rpc_and_nested_routes_use_the_same_descriptor_format(self):
+        parsed = guard.parse_routes(self.ROUTES)
+        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
+                         [("*", "P", 12), ("/G:F", "N", 3), ("/H", "S", 4)])
+
+    def test_routes_must_be_complete_unique_and_parse_in_full(self):
+        for before, after in [
+                ("3;", "4;"), ("Two =>", "One =>"), ("Rpc", "Invalid"),
+                ("route_children_one", "route_children_two"), ('"one"', '"two"'),
+                ("1_2", "4"), ("1_2", "CRC"), ("Nested(", "unparsed Nested(")]:
+            with self.subTest(before=before), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace(before, after))
         with self.assertRaises(guard.EntryParseError):
-            guard.parse_routes(blobs, rpc.replace("TWO_GROUP", "MISSING_GROUP", 1), routes)
+            guard.parse_routes(self.ROUTES * 2)
 
 
 def write_export(directory: Path, build: str, main: dict, checkpoint=None):

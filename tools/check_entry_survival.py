@@ -18,9 +18,8 @@ with the array length its source declares fails):
   handle    `OVERLAY_HANDLE_TABLE` (table.rs): (group, handle) -> field name
   scoped    `SCOPED_TYPES` (scoped_types.rs): (name, group, checksum) -> type
   checksum  `CHECKSUM_TYPES` (checksum_table.rs): checksum -> type
-  route     the measured array routes: the arms of `measured_array_route`
-            (sink/blobs.rs) and the `NetworkedProjectilePath` gate
-            (sink/rpc.rs), checked against `MeasuredArrayRoute::ALL`
+  route     measured property, RPC parameter and nested array declarations
+            in `measured_routes!` (sink/measured_routes.rs)
   remap     the class groups `KNOWN_SUBOBJECT_CLASS_PATHS` (sink/paths.rs)
             routes components to, read through `check_component_remaps`
   alias     the source groups of `GROUP_ALIASES` (overlay.rs)
@@ -101,8 +100,6 @@ TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
 SCOPED_RS = REPO / "crates" / "vrf-decode" / "src" / "scoped_types.rs"
 CHECKSUM_RS = REPO / "crates" / "vrf-decode" / "src" / "checksum_table.rs"
 OVERLAY_RS = REPO / "crates" / "vrf-decode" / "src" / "overlay.rs"
-BLOBS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "blobs.rs"
-RPC_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "rpc.rs"
 ROUTES_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "measured_routes.rs"
 EXPECTED_JSON = REPO / "tools" / "fixtures" / "entry_survival_expected.json"
 
@@ -186,91 +183,34 @@ def parse_overlay_table(src: str) -> list[Entry]:
 parse_group_aliases = mirror.group_aliases
 
 
-def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
-    """The (group, parent, checksum) of every measured array route.
-
-    `MeasuredArrayRoute::ALL` is the list both halves must add up to: the
-    arms of `measured_array_route` in blobs.rs, the RPC-parameter routes that
-    rpc.rs gates on its own, and the nested `ABILITY_EFFECT_LOCATIONS_ROUTE`
-    triple in blobs.rs. A route added anywhere else fails here.
-    """
-    m = re.search(r"const ALL: \[Self; (\d+)\] = \[([^\]]*)\];", routes)
-    if m is None:
-        raise EntryParseError("MeasuredArrayRoute::ALL: not found")
-    variants = re.findall(r"Self::(\w+)", m.group(2))
-    mirror.check_count("MeasuredArrayRoute::ALL", int(m.group(1)), len(variants),
-                       len(set(variants)))
-
-    start = blobs.find("fn measured_array_route(")
-    end = blobs.find("\n}\n", start)
-    if start < 0 or end < 0:
-        raise EntryParseError("measured_array_route: not found")
-    body = blobs[start:end]
-    group_pattern = r'(?:"((?:[^"\\]|\\.)*)"|_)'
-    arms = re.findall(
-        r"\(\s*" + group_pattern + r",\s*" + STR + r",\s*Some\(([\d_]+)\),?\s*\)\s*=>\s*\{?\s*"
-        r"MeasuredArrayRoute::(\w+)", body, re.S)
-    literal = body.count("MeasuredArrayRoute::")
-    mirror.check_count("measured_array_route", literal, literal, len(arms))
-    found = {v: Entry("route", unescape(g) if g else "*", unescape(n),
-                      int(c.replace("_", "")))
-             for g, n, c, v in arms}
-
-    consts = {
-        cm.group(1): unescape(cm.group(2))
-        for cm in re.finditer(r"const\s+(\w+)\s*:\s*&str\s*=\s*" + STR + r"\s*;", rpc, re.S)
-    }
-
-    def extract_rpc_gate(text: str) -> tuple[list[str], list[str], list[str]]:
-        groups = [unescape(g) for g in re.findall(
-            r"param_group_path(?:_ref)?\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
-        for const_name in re.findall(
-                r"param_group_path(?:_ref)?\s*==\s*Some\(\s*([A-Z][A-Z0-9_]*)\s*\)", text):
-            if const_name not in consts:
-                raise EntryParseError(f"rpc.rs gate references unknown const {const_name}")
-            groups.append(consts[const_name])
-        names = [unescape(n) for n in re.findall(
-            r"param_name\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
-        checksums = re.findall(r"param_checksum\s*==\s*Some\(([\d_]+)\)", text)
-        return groups, names, checksums
-
-    for gate in re.finditer(r"self\.admits\(MeasuredArrayRoute::(\w+)\)", rpc):
-        stmt_start = rpc.rfind(";", 0, gate.start()) + 1
-        stmt_end = rpc.find(";", gate.start())
-        statement = rpc[stmt_start:stmt_end if stmt_end >= 0 else len(rpc)]
-        group, name, checksum = extract_rpc_gate(statement)
-        if not (group or name or checksum):
-            # Follow a ParamRoute.<field> flag back to ParamRoute::classify.
-            route_fields = re.findall(r"\broute\.(\w+)\b", statement)
-            c_start = rpc.find("fn classify(")
-            c_end = rpc.find("\n    }\n", c_start) if c_start >= 0 else -1
-            if len(route_fields) == 1 and c_start >= 0 and c_end >= 0:
-                classify_body = rpc[c_start:c_end]
-                fm = re.search(
-                    r"\b" + re.escape(route_fields[0]) + r"\s*:\s*([^,]+),", classify_body, re.S)
-                if fm is not None:
-                    group, name, checksum = extract_rpc_gate(fm.group(1))
-        if not (len(group) == len(name) == len(checksum) == 1):
-            raise EntryParseError(
-                f"rpc.rs gate for {gate.group(1)}: expected one group, name and checksum")
-        if gate.group(1) in found:
-            raise EntryParseError(f"route {gate.group(1)} is gated twice")
-        found[gate.group(1)] = Entry("route", group[0], name[0],
-                                     int(checksum[0].replace("_", "")))
-    # A nested route inside a flattened array has no arm of its own: its
-    # identity is the triple blobs.rs declares for it.
-    nested = re.search(
-        r"const\s+ABILITY_EFFECT_LOCATIONS_ROUTE\s*:\s*\(&str,\s*&str,\s*u32\)\s*=\s*\(\s*"
-        + STR + r",\s*" + STR + r",\s*([\d_]+),?\s*\)\s*;", blobs, re.S)
-    if nested is not None:
-        found["AbilityEffectLocations"] = Entry(
-            "route", unescape(nested.group(1)), unescape(nested.group(2)),
-            int(nested.group(3).replace("_", "")))
-    if sorted(found) != sorted(variants):
-        raise EntryParseError(
-            f"routes parsed {sorted(found)} but MeasuredArrayRoute::ALL lists "
-            f"{sorted(variants)}")
-    return [found[v] for v in variants]
+def parse_routes(routes: str) -> list[Entry]:
+    """Read the same property, RPC and nested identities as the decoder."""
+    blocks = re.findall(r"^measured_routes!\s*\{\s*(\d+);(.*?)^[ \t]*\}", routes, re.S | re.M)
+    if len(blocks) != 1:
+        raise EntryParseError("expected one measured_routes! declaration")
+    declared, body = blocks[0]
+    row = re.compile(
+        r'\s*(\w+)\s*=>\s*(route_children_\w+),\s*"([^"]+)",\s*'
+        r'(?:Property|Rpc|Nested)\(\s*' + STR + r',\s*' + STR + r',\s*([\d_]+)\s*\);',
+        re.S)
+    entries = []
+    seen = set()
+    cursor = 0
+    while body[cursor:].strip():
+        match = row.match(body, cursor)
+        if match is None:
+            raise EntryParseError(f"unreadable measured route at entry {len(entries) + 1}")
+        variant, counter, label, group, name, checksum = match.groups()
+        crc = int(checksum.replace("_", ""))
+        for field, value in (("route", variant), ("counter", counter), ("label", label),
+                             ("checksum", crc)):
+            if (field, value) in seen:
+                raise EntryParseError(f"duplicate measured {field}: {value!r}")
+            seen.add((field, value))
+        entries.append(Entry("route", unescape(group), unescape(name), crc))
+        cursor = match.end()
+    mirror.check_count("measured_routes!", int(declared), body.count("=>"), len(entries))
+    return entries
 
 
 def parse_remap_targets(src: str) -> list[Entry]:
@@ -291,8 +231,6 @@ class Sources:
     scoped: str
     checksum: str
     overlay: str
-    blobs: str
-    rpc: str
     routes: str
     paths: str
 
@@ -300,7 +238,7 @@ class Sources:
     def from_repo(cls) -> "Sources":
         read = lambda p: p.read_text(encoding="utf-8")  # noqa: E731
         return cls(read(TABLE_RS), read(SCOPED_RS), read(CHECKSUM_RS), read(OVERLAY_RS),
-                   read(BLOBS_RS), read(RPC_RS), read(ROUTES_RS), table_source())
+                   read(ROUTES_RS), table_source())
 
 
 @dataclass
@@ -328,7 +266,7 @@ def load_catalog(sources: Sources) -> Catalog:
                   for n, g, c, t in mirror.scoped_entries(sources.scoped)]
                + [Entry("checksum", checksum=c, ftype=normalize_type(t))
                   for c, t in mirror.checksum_entries(sources.checksum)]
-               + parse_routes(sources.blobs, sources.rpc, sources.routes)
+               + parse_routes(sources.routes)
                + parse_remap_targets(sources.paths)
                + [Entry("alias", src) for src, _ in aliases])
     seen = collections.Counter(e.key for e in entries)

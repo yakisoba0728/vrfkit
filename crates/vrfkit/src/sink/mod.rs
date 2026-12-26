@@ -444,49 +444,6 @@ impl ExportStats {
         self.fields_emitted += 1;
     }
 
-    /// `route`'s child-row counter; no wildcard, so a new route does not
-    /// compile until it has one.
-    fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
-        match route {
-            MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation => {
-                &mut self.route_children_player_information
-            }
-            MeasuredArrayRoute::TrackedRewards => &mut self.route_children_tracked_rewards,
-            MeasuredArrayRoute::SelectedV2 => &mut self.route_children_selected_v2,
-            MeasuredArrayRoute::KillData => &mut self.route_children_kill_data,
-            MeasuredArrayRoute::ServerActiveEffects => {
-                &mut self.route_children_server_active_effects
-            }
-            MeasuredArrayRoute::RequestedIgnoreActors => {
-                &mut self.route_children_requested_ignore_actors
-            }
-            MeasuredArrayRoute::ActiveBlinds => &mut self.route_children_active_blinds,
-            MeasuredArrayRoute::NetworkedProjectilePath => &mut self.route_children_projectile_path,
-            MeasuredArrayRoute::FocusProjectiles => &mut self.route_children_focus_projectiles,
-            MeasuredArrayRoute::VisibleCharacterOverrides => {
-                &mut self.route_children_visible_character_overrides
-            }
-            MeasuredArrayRoute::AuthUsingCharacters => {
-                &mut self.route_children_auth_using_characters
-            }
-            MeasuredArrayRoute::SpawnedAttributes => &mut self.route_children_spawned_attributes,
-            MeasuredArrayRoute::SpottedCharactersOnDeath => {
-                &mut self.route_children_spotted_characters
-            }
-            MeasuredArrayRoute::AbilityEffectLocations => {
-                &mut self.route_children_ability_effect_locations
-            }
-            MeasuredArrayRoute::ActorListActors => &mut self.route_children_actor_list_actors,
-            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
-                &mut self.route_children_playspace_auth_playspaces
-            }
-            MeasuredArrayRoute::AttachChildren => &mut self.route_children_attach_children,
-            MeasuredArrayRoute::AttachmentDataAssets => {
-                &mut self.route_children_attachment_data_assets
-            }
-        }
-    }
-
     /// Record a movement-RPC decode outcome: soft per-update errors and hard
     /// `Err`s both count, and the first is kept verbatim for the summary.
     pub fn record_movement_decode(

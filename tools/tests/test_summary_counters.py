@@ -55,6 +55,12 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
         r'pub fn (\w+)\([^)]*\) -> String \{\s*format!\(\s*"([^"]*)",(.*?)\)\s*\}',
         REPORT_RS.read_text(encoding="utf-8"), re.S)}
     assert "frame_skips" in formatters, "report.rs formatters were not found"
+    # route_counts() uses the descriptor order, shared by both passes.
+    routes = (DRIVER / "sink" / "measured_routes.rs").read_text(encoding="utf-8")
+    rows = re.findall(r'=>\s*(route_children_\w+),\s*"([^"]+)",', routes)
+    assert len(rows) == len(sc.ROUTES), "measured routes were not found"
+    formatters["route_children"] = (" / ".join("{} " + label for _, label in rows),
+                                    ["sink." + field for field, _ in rows])
     start = source.index("fn print_checkpoints(")
     end = source.index("\nfn ", start + 1)
     out = []
