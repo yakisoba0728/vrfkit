@@ -93,12 +93,12 @@ pub(super) fn print(
     print_stream_counts(out, totals, net_stats);
     print_net_health(out, net_stats);
     print_rows_and_movement(out, totals);
-    print_array_routes(out, totals);
+    print_array_routes(out, &totals.sink);
     print_rpcs_and_events(out, totals);
     report_line!(out, "  Elapsed:          {:.2?}", totals.elapsed);
 
     if let Some(cp) = checkpoints {
-        print_checkpoints(out, cp);
+        checkpoint::print_checkpoints(out, cp);
     }
 
     print_file_sizes(
@@ -114,7 +114,7 @@ pub(super) fn print(
 
 /// The report's head: what the stream held, as the reader and the sink counted
 /// it.
-fn print_stream_counts(out: &mut dyn Write, totals: &RunTotals, net_stats: &NetStats) {
+fn print_stream_counts(out: &mut dyn Write, totals: &RunTotals, net: &NetStats) {
     report_line!(out);
     report_line!(out, "=== Export complete ===");
     report_line!(out, "  Chunks:           {}", totals.chunks_processed);
@@ -132,17 +132,13 @@ fn print_stream_counts(out: &mut dyn Write, totals: &RunTotals, net_stats: &NetS
     );
     report_line!(out, "  Packets:          {}", totals.total_packets);
     report_line!(out, "  Export groups:    {}", totals.export_groups);
-    report_line!(out, "  Content blocks:   {}", net_stats.content_blocks);
-    report_line!(out, "  RepLayout blocks: {}", net_stats.rep_layout_blocks);
-    report_line!(
-        out,
-        "  ClassNetCache:    {}",
-        net_stats.class_net_cache_blocks
-    );
-    report_line!(out, "  Fields:           {}", net_stats.fields);
-    report_line!(out, "  RPCs:             {}", net_stats.rpcs);
-    report_line!(out, "  Actor opens:      {}", net_stats.actor_opens);
-    report_line!(out, "  Actor closes:     {}", net_stats.actor_closes);
+    report_line!(out, "  Content blocks:   {}", net.content_blocks);
+    report_line!(out, "  RepLayout blocks: {}", net.rep_layout_blocks);
+    report_line!(out, "  ClassNetCache:    {}", net.class_net_cache_blocks);
+    report_line!(out, "  Fields:           {}", net.fields);
+    report_line!(out, "  RPCs:             {}", net.rpcs);
+    report_line!(out, "  Actor opens:      {}", net.actor_opens);
+    report_line!(out, "  Actor closes:     {}", net.actor_closes);
     report_line!(
         out,
         "  Partial raw rows: {} ({} bits)",
@@ -155,111 +151,78 @@ fn print_stream_counts(out: &mut dyn Write, totals: &RunTotals, net_stats: &NetS
     // (tools/verify_build_corpus.py checks them via the manifest).
     report_line!(
         out,
-        "  Sink tally:       {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
-        totals.sink.fields_emitted,
-        totals.sink.rpcs_emitted,
-        totals.sink.actor_opens,
-        totals.sink.actor_closes,
-        totals.sink.content_blocks
+        "  Sink tally:       {}",
+        report::sink_tally(&totals.sink)
     );
 }
 
 /// Everything the replication reader could not read or had to drop.
-fn print_net_health(out: &mut dyn Write, net_stats: &NetStats) {
-    report_line!(out, "  Bunches:          {}", net_stats.bunches);
-    report_line!(out, "  Malformed pkts:   {}", net_stats.malformed_packets);
-    report_line!(
-        out,
-        "  Partial bunches:  {}",
-        report::partial_bunches(net_stats)
-    );
-    report_line!(
-        out,
-        "  Partial causes:   {}",
-        report::partial_causes(net_stats)
-    );
-    report_line!(
-        out,
-        "  Bunch header fails: {}",
-        net_stats.bunch_header_failures
-    );
-    let rpc_payloads_lost = report::count_or_unknown(net_stats.rpc_payloads_lost());
+fn print_net_health(out: &mut dyn Write, net: &NetStats) {
+    report_line!(out, "  Bunches:          {}", net.bunches);
+    report_line!(out, "  Malformed pkts:   {}", net.malformed_packets);
+    report_line!(out, "  Partial bunches:  {}", report::partial_bunches(net));
+    report_line!(out, "  Partial causes:   {}", report::partial_causes(net));
+    report_line!(out, "  Bunch header fails: {}", net.bunch_header_failures);
+    let rpc_payloads_lost = report::count_or_unknown(net.rpc_payloads_lost());
     report_line!(
         out,
         "  Content failures: {} malformed / {} transform / {} field / {} RPC loss / {} unresolved RPC raw",
-        net_stats.malformed_content_blocks,
-        net_stats.transform_failures,
-        net_stats.field_stream_failures,
+        net.malformed_content_blocks,
+        net.transform_failures,
+        net.field_stream_failures,
         rpc_payloads_lost,
-        net_stats.unresolved_rpc_payloads_preserved
+        net.unresolved_rpc_payloads_preserved
     );
     // Blocks whose header or `content_bits` could not be read, a depth before
     // the four above; its own line because `Content failures`' format is parsed.
     report_line!(
         out,
         "  Content framing fails: {}",
-        net_stats.content_block_framing_failures
+        net.content_block_framing_failures
     );
-    report_line!(out, "  Skipped bits:     {}", net_stats.skipped_bits);
+    report_line!(out, "  Skipped bits:     {}", net.skipped_bits);
     // Every line down to `RepLayout exports` is 0 on a healthy replay.
     report_line!(
         out,
         "  Unfinished partials: {} ({} bits)",
-        net_stats.unfinished_partials,
-        net_stats.unfinished_partial_bits
+        net.unfinished_partials,
+        net.unfinished_partial_bits
     );
     report_line!(
         out,
         "  Channel reopens:  {}",
-        net_stats.channel_reopens_while_open
+        net.channel_reopens_while_open
     );
-    report_line!(
-        out,
-        "  Opens w/o spawn:  {}",
-        net_stats.actor_opens_missing_spawn
-    );
+    report_line!(out, "  Opens w/o spawn:  {}", net.actor_opens_missing_spawn);
     // A failed open that took a live actor off its channel, and the bunches
     // dropped afterwards for want of an open channel.
-    report_line!(
-        out,
-        "  Failed reopens:   {}",
-        net_stats.failed_reopens_while_open
-    );
+    report_line!(out, "  Failed reopens:   {}", net.failed_reopens_while_open);
     report_line!(
         out,
         "  Unopened channel: {} bunches / {} bits",
-        net_stats.bunches_on_unopened_channel,
-        net_stats.unopened_channel_bits
+        net.bunches_on_unopened_channel,
+        net.unopened_channel_bits
     );
-    report_line!(
-        out,
-        "  Resource limits:  {} channel / {} partial reassembly",
-        net_stats.channel_state_limit_failures,
-        net_stats.partial_resource_limit_failures
-    );
+    report_line!(out, "  Resource limits:  {}", report::resource_limits(net));
     report_line!(
         out,
         "  RepLayout exports: {}",
-        net_stats.rep_layout_export_bunches
+        net.rep_layout_export_bunches
     );
     report_line!(
         out,
         "  GUID mapping:     {} package maps / {} exported / {} required",
-        net_stats.package_map_exports,
-        net_stats.exported_guids,
-        net_stats.must_be_mapped_guids
+        net.package_map_exports,
+        net.exported_guids,
+        net.must_be_mapped_guids
     );
-    report_line!(
-        out,
-        "  Diagnostics:      {} retained / {} dropped",
-        net_stats.diagnostics.len(),
-        net_stats.diagnostics_dropped
-    );
+    report_line!(out, "  Diagnostics:      {}", report::diagnostics(net));
 }
 
 /// Rows written, event payloads left unread, and the struct and movement
 /// decoders.
 fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
+    let sink = &totals.sink;
     report_line!(
         out,
         "  ReplayData unread: {} bytes",
@@ -275,173 +238,81 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
     );
     // Zero included: a moved struct handle (RoundResults 93 -> 81 in 13.02)
     // shows only here.
-    report_line!(
-        out,
-        "  Struct blobs:     {} decoded / {} failed",
-        totals.sink.struct_blobs_decoded,
-        totals.sink.struct_blobs_failed
-    );
-    if let Some(err) = &totals.sink.struct_blob_first_error {
+    report_line!(out, "  Struct blobs:     {}", report::struct_blobs(sink));
+    if let Some(err) = &sink.struct_blob_first_error {
         report_line!(out, "  Struct blob err:  {}", safe(err));
     }
-    report_line!(
-        out,
-        "  Movement errors:  {}",
-        totals.sink.movement_rpc_errors
-    );
-    if let Some(err) = &totals.sink.movement_first_error {
+    report_line!(out, "  Movement errors:  {}", sink.movement_rpc_errors);
+    if let Some(err) = &sink.movement_first_error {
         report_line!(out, "  Movement err:     {}", safe(err));
     }
     report_line!(
         out,
-        "  Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
-        totals.sink.movement_skipped_properties,
-        totals.sink.movement_skipped_property_bits,
-        totals.sink.movement_fast_forward_flags
+        "  Movement properties: {}",
+        report::move_properties(sink)
     );
+    report_line!(out, "  Movement components: {}", report::components(sink));
+    report_line!(out, "  Component envelopes: {}", report::envelopes(sink));
     report_line!(
         out,
-        "  Movement components: {} attempted / {} complete / {} errors / {} empty",
-        totals.sink.movement_component_streams,
-        totals.sink.movement_component_complete,
-        totals.sink.movement_component_errors,
-        totals.sink.movement_component_empty
-    );
-    report_line!(
-        out,
-        "  Component envelopes: {} validated / {} payload bytes / {} unused bits",
-        totals.sink.movement_component_envelopes,
-        totals.sink.movement_component_payload_bytes,
-        totals.sink.movement_component_unused_bits
-    );
-    report_line!(
-        out,
-        "  Component headers: {} input / {} discrepancy",
-        totals.sink.movement_component_input_headers,
-        totals.sink.movement_component_discrepancy_headers
+        "  Component headers: {}",
+        report::component_headers(sink)
     );
 }
 
 /// The array walker and its routes, with each route's tolerances and refusals.
-fn print_array_routes(out: &mut dyn Write, totals: &RunTotals) {
+fn print_array_routes(out: &mut dyn Write, sink: &ExportStats) {
     // Non-zero errors or truncations: bits abandoned mid-element, leaves lost.
     report_line!(
         out,
         "  Array decode:     {} elements / {} fields / {} errors / {} truncations",
-        totals.sink.array.elements_decoded,
-        totals.sink.array.fields_emitted,
-        totals.sink.array.errors,
-        totals.sink.array.truncations
+        sink.array.elements_decoded,
+        sink.array.fields_emitted,
+        sink.array.errors,
+        sink.array.truncations
     );
     report_line!(
         out,
         "  Array residual:   {} root bits / {} nested bits / {} implicit ends",
-        totals.sink.array.unconsumed_root_bits,
-        totals.sink.array.unconsumed_nested_bits,
-        totals.sink.array.implicit_terminations
+        sink.array.unconsumed_root_bits,
+        sink.array.unconsumed_nested_bits,
+        sink.array.implicit_terminations
     );
-    report_line!(
-        out,
-        "  Array leaf errs:  {}",
-        totals.sink.array_leaf_decode_errors
-    );
-    report_line!(
-        out,
-        "  Array leaf refusals: {}",
-        totals.sink.array_leaf_refusals
-    );
+    report_line!(out, "  Array leaf errs:  {}", sink.array_leaf_decode_errors);
+    report_line!(out, "  Array leaf refusals: {}", sink.array_leaf_refusals);
     report_line!(
         out,
         "  Target locations: {} array children",
-        totals.sink.targeting_world_locations_decoded
+        sink.targeting_world_locations_decoded
     );
-    report_line!(
-        out,
-        "  Route children:   {}",
-        report::route_children(&totals.sink)
-    );
+    report_line!(out, "  Route children:   {}", report::route_children(sink));
     report_line!(
         out,
         "  Reward opaque:    {} empty variants",
-        totals.sink.tracked_rewards_opaque_empty_variants
+        sink.tracked_rewards_opaque_empty_variants
     );
     // Its sibling tolerance: empty deltas whose trailing zero byte was spared.
-    report_line!(
-        out,
-        "  ActiveBlinds trailers: {} empty deltas",
-        totals.sink.active_blinds_empty_trailers
-    );
-    report_line!(
-        out,
-        "  VisibleOverrides trailers: {} empty deltas",
-        totals.sink.visible_character_overrides_empty_trailers
-    );
-    report_line!(
-        out,
-        "  FocusProjectiles trailers: {} empty deltas",
-        totals.sink.focus_projectiles_empty_trailers
-    );
-    report_line!(
-        out,
-        "  EffectLocations trailers: {} empty deltas",
-        totals.sink.ability_effect_locations_empty_trailers
-    );
-    report_line!(
-        out,
-        "  FocusProjectiles refused: {} parent updates with a mismatched declaration",
-        totals.sink.focus_projectiles_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  ActorListActors trailers: {} empty deltas",
-        totals.sink.actor_list_actors_empty_trailers
-    );
-    report_line!(
-        out,
-        "  PlayspaceAuthPlayspaces trailers: {} empty deltas",
-        totals.sink.playspace_auth_playspaces_empty_trailers
-    );
-    report_line!(
-        out,
-        "  ActorListActors refused: {} parent updates with a mismatched declaration",
-        totals.sink.actor_list_actors_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
-        totals.sink.playspace_auth_playspaces_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  AttachChildren trailers: {} empty deltas",
-        totals.sink.attach_children_empty_trailers
-    );
-    report_line!(
-        out,
-        "  AttachmentDataAssets trailers: {} empty deltas",
-        totals.sink.attachment_data_assets_empty_trailers
-    );
-    report_line!(
-        out,
-        "  AttachChildren refused: {} parent updates with a mismatched declaration",
-        totals.sink.attach_children_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
-        totals.sink.attachment_data_assets_declaration_refusals
-    );
+    report_line!(out, "  {}", report::blinds_trailers(sink));
+    report_line!(out, "  {}", report::overrides_trailers(sink));
+    report_line!(out, "  {}", report::projectiles_trailers(sink));
+    report_line!(out, "  {}", report::locations_trailers(sink));
+    report_line!(out, "  {}", report::projectiles_refused(sink));
+    report_line!(out, "  {}", report::actors_trailers(sink));
+    report_line!(out, "  {}", report::playspaces_trailers(sink));
+    report_line!(out, "  {}", report::actors_refused(sink));
+    report_line!(out, "  {}", report::playspaces_refused(sink));
+    report_line!(out, "  {}", report::children_trailers(sink));
+    report_line!(out, "  {}", report::assets_trailers(sink));
+    report_line!(out, "  {}", report::children_refused(sink));
+    report_line!(out, "  {}", report::assets_refused(sink));
 }
 
 /// RPC parameter walks, Event payloads and the class-net-cache brute force.
 fn print_rpcs_and_events(out: &mut dyn Write, totals: &RunTotals) {
-    report_line!(out, "  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
-    report_line!(out, "  RPC param walks:  {}", totals.sink.rpc_param_walks);
-    report_line!(
-        out,
-        "  RPC suffix bits:  {}",
-        totals.sink.rpc_suffix_bits_dropped
-    );
+    let sink = &totals.sink;
+    report_line!(out, "  Truncated RPCs:   {}", sink.truncated_rpcs);
+    report_line!(out, "  RPC param walks:  {}", sink.rpc_param_walks);
+    report_line!(out, "  RPC suffix bits:  {}", sink.rpc_suffix_bits_dropped);
     report_line!(
         out,
         "  Event layout err: {}",
@@ -459,369 +330,289 @@ fn print_rpcs_and_events(out: &mut dyn Write, totals: &RunTotals) {
     report_line!(
         out,
         "  MultiContents items: {}",
-        totals.sink.multi_contents_items_emitted
+        sink.multi_contents_items_emitted
     );
     // The only counter that moves when the AbilitiesAndBuffs brute force
     // decodes anything.
-    report_line!(out, "  CNC RPC rows:     {}", totals.sink.cnc_rpcs_emitted);
+    report_line!(out, "  CNC RPC rows:     {}", sink.cnc_rpcs_emitted);
     // Its failure side: `unwalked` says the fc=34 walk was tried and failed,
     // `attempted` is its denominator.
-    report_line!(
-        out,
-        "  CNC brute force:  {} attempted / {} unwalked",
-        totals.sink.cnc_bruteforce_payloads_attempted,
-        totals.sink.cnc_bruteforce_payloads_unwalked
-    );
-    report_line!(
-        out,
-        "  RepLayout tails:  {} decoded / {} preserved",
-        totals.sink.rep_layout_cnc_tails_decoded,
-        totals.sink.rep_layout_cnc_tails_preserved
-    );
+    report_line!(out, "  CNC brute force:  {}", report::cnc_attempts(sink));
+    report_line!(out, "  RepLayout tails:  {}", report::tails(sink));
 }
 
-fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
-    report_line!(out);
-    report_line!(out, "=== Checkpoints ===");
-    report_line!(out, "  Checkpoints:      {}", cp.chunks);
-    report_line!(
-        out,
-        "  Checkpoint partial raw: {} rows / {} bits",
-        cp.partial_rows,
-        cp.partial_bits
-    );
-    report_line!(out, "  Trailing bytes:   {}", cp.trailing_bytes);
-    report_line!(out, "  GUID entries:     {}", cp.guid_entries);
-    report_line!(
-        out,
-        "  GUID paths: {} literals / {} indices / {} resolved",
-        cp.literal_paths,
-        cp.indexed_paths,
-        cp.resolved_path_indices
-    );
-    report_line!(out, "  Group records:    {}", cp.group_records);
-    report_line!(out, "  Exported fields:  {}", cp.exported_fields);
-    report_line!(out, "  Frames:           {}", cp.frames);
-    report_line!(out, "  Frame packets:    {}", cp.packets);
-    report_line!(
-        out,
-        "  Checkpoint frame skips: {}",
-        report::frame_skips(&cp.frame_skips)
-    );
-    report_line!(
-        out,
-        "  Checkpoint frame times: {} non-finite",
-        cp.non_finite_frame_times
-    );
-    report_line!(out, "  Checkpoint rows:  {}", cp.field_rows);
-    report_line!(out, "  Checkpoint actors:{} rows", cp.actor_rows_written);
-    report_line!(out, "  Checkpoint GUID rows: {}", cp.net_guid_rows_written);
-    report_line!(out, "  Checkpoint blocks:{} rows", cp.block_rows_written);
-    report_line!(
-        out,
-        "  Checkpoint GUID entries: {} rows",
-        cp.guid_entry_rows_written
-    );
-    report_line!(
-        out,
-        "  Checkpoint export groups: {} rows",
-        cp.export_group_rows_written
-    );
-    report_line!(
-        out,
-        "  Checkpoint export fields: {} rows",
-        cp.export_field_rows_written
-    );
-    report_line!(
-        out,
-        "  Checkpoint net:   {} bunches / {} blocks / {} fields / {} RPCs",
-        cp.net.bunches,
-        cp.net.content_blocks,
-        cp.net.fields,
-        cp.net.rpcs
-    );
-    report_line!(
-        out,
-        "  Checkpoint partial:{}",
-        report::partial_bunches(&cp.net)
-    );
-    report_line!(
-        out,
-        "  Checkpoint causes: {}",
-        report::partial_causes(&cp.net)
-    );
-    report_line!(
-        out,
-        "  Checkpoint loss:  {} malformed packets / {} bunch headers / {} malformed blocks / {} transform / {} field / {} RPC / {} unfinished partials ({} bits) / {} skipped bits",
-        cp.net.malformed_packets,
-        cp.net.bunch_header_failures,
-        cp.net.malformed_content_blocks,
-        cp.net.transform_failures,
-        cp.net.field_stream_failures,
-        report::count_or_unknown(cp.net.rpc_payloads_lost()),
-        cp.net.unfinished_partials,
-        cp.net.unfinished_partial_bits,
-        cp.net.skipped_bits
-    );
-    report_line!(
-        out,
-        "  Checkpoint framing fails: {}",
-        cp.net.content_block_framing_failures
-    );
-    report_line!(
-        out,
-        "  Checkpoint raw:   {} unresolved RPC payloads preserved whole",
-        cp.net.unresolved_rpc_payloads_preserved
-    );
-    report_line!(
-        out,
-        "  Checkpoint life:  {} deleted / {} opens / {} closes / {} live reopens / {} opens without spawn",
-        cp.net.deleted_blocks,
-        cp.net.actor_opens,
-        cp.net.actor_closes,
-        cp.net.channel_reopens_while_open,
-        cp.net.actor_opens_missing_spawn
-    );
-    // Not appended to `Checkpoint life:`, whose format stays as its readers
-    // expect.
-    report_line!(
-        out,
-        "  Checkpoint unopened: {} bunches / {} bits / {} failed reopens",
-        cp.net.bunches_on_unopened_channel,
-        cp.net.unopened_channel_bits,
-        cp.net.failed_reopens_while_open
-    );
-    report_line!(
-        out,
-        "  Checkpoint limits: {} channel / {} partial reassembly",
-        cp.net.channel_state_limit_failures,
-        cp.net.partial_resource_limit_failures
-    );
-    report_line!(
-        out,
-        "  Checkpoint GUIDs: {} package maps / {} RepLayout exports / {} exported / {} required",
-        cp.net.package_map_exports,
-        cp.net.rep_layout_export_bunches,
-        cp.net.exported_guids,
-        cp.net.must_be_mapped_guids
-    );
-    report_line!(
-        out,
-        "  Checkpoint diag:  {} retained / {} dropped",
-        cp.net.diagnostics.len(),
-        cp.net.diagnostics_dropped
-    );
-    // Movement is a snapshot sample, not timeline data, and is not written;
-    // actor rows have a table, so their dropped count should stay 0.
-    report_line!(
-        out,
-        "  Dropped:          {} actor / {} movement rows (checkpoint snapshot)",
-        cp.actor_rows_dropped,
-        cp.movement_rows_dropped
-    );
-    report_line!(
-        out,
-        "  Overlay:          {} decoded / {} errors / {} raw-skip / {} not-in-table / {} unnamed / {} conflicts / {} effect blobs",
-        cp.sink.overlay.decoded_ok,
-        cp.sink.overlay.decoded_err,
-        cp.sink.overlay.raw_or_skip,
-        cp.sink.overlay.not_in_table,
-        cp.sink.overlay.no_field_name,
-        cp.sink.overlay.handle_conflicts_refused,
-        cp.sink.effect_blobs_decoded
-    );
-    // Not `Struct blobs`: a label the main block uses would match two lines.
-    report_line!(
-        out,
-        "  Checkpoint blobs: {} decoded / {} failed",
-        cp.sink.struct_blobs_decoded,
-        cp.sink.struct_blobs_failed
-    );
-    // `Sink tally`'s twin, checked the same way against checkpoint_fields.parquet,
-    // `Checkpoint net` and `Checkpoint life`.
-    report_line!(
-        out,
-        "  Checkpoint sink:  {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
-        cp.sink.fields_emitted,
-        cp.sink.rpcs_emitted,
-        cp.sink.actor_opens,
-        cp.sink.actor_closes,
-        cp.sink.content_blocks
-    );
-    if let Some(error) = &cp.sink.struct_blob_first_error {
-        report_line!(out, "  Checkpoint blob error: {}", safe(error));
+// Keep the checkpoint report together. The summary guard checks every
+// label and its corresponding counter expression in this section.
+mod checkpoint {
+    use super::{CheckpointStats, ExportStats, NetStats, Write, report, safe};
+
+    pub(super) fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
+        tables(out, cp);
+        network(out, &cp.net);
+        decoded(out, cp);
+        arrays(out, &cp.sink);
+        movement_and_rpcs(out, &cp.sink);
     }
-    report_line!(
-        out,
-        "  Checkpoint fails: {} array / {} truncated RPC / {} movement",
-        cp.sink.array.errors,
-        cp.sink.truncated_rpcs,
-        cp.sink.movement_rpc_errors
-    );
-    report_line!(
-        out,
-        "  Checkpoint array: {} elements / {} fields / {} truncations / {} root bits / {} nested bits / {} implicit ends",
-        cp.sink.array.elements_decoded,
-        cp.sink.array.fields_emitted,
-        cp.sink.array.truncations,
-        cp.sink.array.unconsumed_root_bits,
-        cp.sink.array.unconsumed_nested_bits,
-        cp.sink.array.implicit_terminations
-    );
-    report_line!(
-        out,
-        "  Checkpoint leaf:  {} typed decode errors",
-        cp.sink.array_leaf_decode_errors
-    );
-    report_line!(
-        out,
-        "  Checkpoint leaf refusals: {}",
-        cp.sink.array_leaf_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint targets: {} array children",
-        cp.sink.targeting_world_locations_decoded
-    );
-    report_line!(
-        out,
-        "  Checkpoint route children: {}",
-        report::route_children(&cp.sink)
-    );
-    report_line!(out, "  Checkpoint RPC walks: {}", cp.sink.rpc_param_walks);
-    report_line!(
-        out,
-        "  Checkpoint reward opaque: {} empty variants",
-        cp.sink.tracked_rewards_opaque_empty_variants
-    );
-    report_line!(
-        out,
-        "  Checkpoint ActiveBlinds trailers: {} empty deltas",
-        cp.sink.active_blinds_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint VisibleOverrides trailers: {} empty deltas",
-        cp.sink.visible_character_overrides_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint FocusProjectiles trailers: {} empty deltas",
-        cp.sink.focus_projectiles_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint EffectLocations trailers: {} empty deltas",
-        cp.sink.ability_effect_locations_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
-        cp.sink.focus_projectiles_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint ActorListActors trailers: {} empty deltas",
-        cp.sink.actor_list_actors_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint PlayspaceAuthPlayspaces trailers: {} empty deltas",
-        cp.sink.playspace_auth_playspaces_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint ActorListActors refused: {} parent updates with a mismatched declaration",
-        cp.sink.actor_list_actors_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
-        cp.sink.playspace_auth_playspaces_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint AttachChildren trailers: {} empty deltas",
-        cp.sink.attach_children_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint AttachmentDataAssets trailers: {} empty deltas",
-        cp.sink.attachment_data_assets_empty_trailers
-    );
-    report_line!(
-        out,
-        "  Checkpoint AttachChildren refused: {} parent updates with a mismatched declaration",
-        cp.sink.attach_children_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
-        cp.sink.attachment_data_assets_declaration_refusals
-    );
-    report_line!(
-        out,
-        "  Checkpoint movement: {} failures",
-        cp.sink.movement_rpc_errors
-    );
-    if let Some(error) = &cp.sink.movement_first_error {
-        report_line!(out, "  Checkpoint movement error: {}", safe(error));
+
+    fn tables(out: &mut dyn Write, cp: &CheckpointStats) {
+        report_line!(out);
+        report_line!(out, "=== Checkpoints ===");
+        report_line!(out, "  Checkpoints:      {}", cp.chunks);
+        report_line!(
+            out,
+            "  Checkpoint partial raw: {} rows / {} bits",
+            cp.partial_rows,
+            cp.partial_bits
+        );
+        report_line!(out, "  Trailing bytes:   {}", cp.trailing_bytes);
+        report_line!(out, "  GUID entries:     {}", cp.guid_entries);
+        report_line!(
+            out,
+            "  GUID paths: {} literals / {} indices / {} resolved",
+            cp.literal_paths,
+            cp.indexed_paths,
+            cp.resolved_path_indices
+        );
+        report_line!(out, "  Group records:    {}", cp.group_records);
+        report_line!(out, "  Exported fields:  {}", cp.exported_fields);
+        report_line!(out, "  Frames:           {}", cp.frames);
+        report_line!(out, "  Frame packets:    {}", cp.packets);
+        report_line!(
+            out,
+            "  Checkpoint frame skips: {}",
+            report::frame_skips(&cp.frame_skips)
+        );
+        report_line!(
+            out,
+            "  Checkpoint frame times: {} non-finite",
+            cp.non_finite_frame_times
+        );
+        report_line!(out, "  Checkpoint rows:  {}", cp.field_rows);
+        report_line!(out, "  Checkpoint actors:{} rows", cp.actor_rows_written);
+        report_line!(out, "  Checkpoint GUID rows: {}", cp.net_guid_rows_written);
+        report_line!(out, "  Checkpoint blocks:{} rows", cp.block_rows_written);
+        report_line!(
+            out,
+            "  Checkpoint GUID entries: {} rows",
+            cp.guid_entry_rows_written
+        );
+        report_line!(
+            out,
+            "  Checkpoint export groups: {} rows",
+            cp.export_group_rows_written
+        );
+        report_line!(
+            out,
+            "  Checkpoint export fields: {} rows",
+            cp.export_field_rows_written
+        );
     }
-    report_line!(
-        out,
-        "  Checkpoint movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
-        cp.sink.movement_skipped_properties,
-        cp.sink.movement_skipped_property_bits,
-        cp.sink.movement_fast_forward_flags
-    );
-    report_line!(
-        out,
-        "  Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
-        cp.sink.movement_component_streams,
-        cp.sink.movement_component_complete,
-        cp.sink.movement_component_errors,
-        cp.sink.movement_component_empty
-    );
-    report_line!(
-        out,
-        "  Checkpoint component envelopes: {} validated / {} payload bytes / {} unused bits",
-        cp.sink.movement_component_envelopes,
-        cp.sink.movement_component_payload_bytes,
-        cp.sink.movement_component_unused_bits
-    );
-    report_line!(
-        out,
-        "  Checkpoint component headers: {} input / {} discrepancy",
-        cp.sink.movement_component_input_headers,
-        cp.sink.movement_component_discrepancy_headers
-    );
-    report_line!(
-        out,
-        "  Checkpoint suffix:{} RPC bits",
-        cp.sink.rpc_suffix_bits_dropped
-    );
-    report_line!(
-        out,
-        "  Checkpoint MultiContents: {} items",
-        cp.sink.multi_contents_items_emitted
-    );
-    report_line!(
-        out,
-        "  Checkpoint CNC:   {} RPC rows",
-        cp.sink.cnc_rpcs_emitted
-    );
-    report_line!(
-        out,
-        "  Checkpoint CNC brute force: {} attempted / {} unwalked",
-        cp.sink.cnc_bruteforce_payloads_attempted,
-        cp.sink.cnc_bruteforce_payloads_unwalked
-    );
-    report_line!(
-        out,
-        "  Checkpoint tails: {} decoded / {} preserved",
-        cp.sink.rep_layout_cnc_tails_decoded,
-        cp.sink.rep_layout_cnc_tails_preserved
-    );
+
+    fn network(out: &mut dyn Write, net: &NetStats) {
+        report_line!(
+            out,
+            "  Checkpoint net:   {} bunches / {} blocks / {} fields / {} RPCs",
+            net.bunches,
+            net.content_blocks,
+            net.fields,
+            net.rpcs
+        );
+        report_line!(out, "  Checkpoint partial:{}", report::partial_bunches(net));
+        report_line!(out, "  Checkpoint causes: {}", report::partial_causes(net));
+        report_line!(
+            out,
+            "  Checkpoint loss:  {} malformed packets / {} bunch headers / {} malformed blocks / {} transform / {} field / {} RPC / {} unfinished partials ({} bits) / {} skipped bits",
+            net.malformed_packets,
+            net.bunch_header_failures,
+            net.malformed_content_blocks,
+            net.transform_failures,
+            net.field_stream_failures,
+            report::count_or_unknown(net.rpc_payloads_lost()),
+            net.unfinished_partials,
+            net.unfinished_partial_bits,
+            net.skipped_bits
+        );
+        report_line!(
+            out,
+            "  Checkpoint framing fails: {}",
+            net.content_block_framing_failures
+        );
+        report_line!(
+            out,
+            "  Checkpoint raw:   {} unresolved RPC payloads preserved whole",
+            net.unresolved_rpc_payloads_preserved
+        );
+        report_line!(
+            out,
+            "  Checkpoint life:  {} deleted / {} opens / {} closes / {} live reopens / {} opens without spawn",
+            net.deleted_blocks,
+            net.actor_opens,
+            net.actor_closes,
+            net.channel_reopens_while_open,
+            net.actor_opens_missing_spawn
+        );
+        // Not appended to `Checkpoint life:`, whose format stays as its readers
+        // expect.
+        report_line!(
+            out,
+            "  Checkpoint unopened: {} bunches / {} bits / {} failed reopens",
+            net.bunches_on_unopened_channel,
+            net.unopened_channel_bits,
+            net.failed_reopens_while_open
+        );
+        report_line!(out, "  Checkpoint limits: {}", report::resource_limits(net));
+        report_line!(
+            out,
+            "  Checkpoint GUIDs: {} package maps / {} RepLayout exports / {} exported / {} required",
+            net.package_map_exports,
+            net.rep_layout_export_bunches,
+            net.exported_guids,
+            net.must_be_mapped_guids
+        );
+        report_line!(out, "  Checkpoint diag:  {}", report::diagnostics(net));
+    }
+
+    fn decoded(out: &mut dyn Write, cp: &CheckpointStats) {
+        let sink = &cp.sink;
+        // Movement is a snapshot sample, not timeline data, and is not written;
+        // actor rows have a table, so their dropped count should stay 0.
+        report_line!(
+            out,
+            "  Dropped:          {} actor / {} movement rows (checkpoint snapshot)",
+            cp.actor_rows_dropped,
+            cp.movement_rows_dropped
+        );
+        report_line!(
+            out,
+            "  Overlay:          {} decoded / {} errors / {} raw-skip / {} not-in-table / {} unnamed / {} conflicts / {} effect blobs",
+            sink.overlay.decoded_ok,
+            sink.overlay.decoded_err,
+            sink.overlay.raw_or_skip,
+            sink.overlay.not_in_table,
+            sink.overlay.no_field_name,
+            sink.overlay.handle_conflicts_refused,
+            sink.effect_blobs_decoded
+        );
+        // Not `Struct blobs`: a label the main block uses would match two lines.
+        report_line!(out, "  Checkpoint blobs: {}", report::struct_blobs(sink));
+        // `Sink tally`'s twin, checked the same way against checkpoint_fields.parquet,
+        // `Checkpoint net` and `Checkpoint life`.
+        report_line!(out, "  Checkpoint sink:  {}", report::sink_tally(sink));
+        if let Some(error) = &sink.struct_blob_first_error {
+            report_line!(out, "  Checkpoint blob error: {}", safe(error));
+        }
+        report_line!(
+            out,
+            "  Checkpoint fails: {} array / {} truncated RPC / {} movement",
+            sink.array.errors,
+            sink.truncated_rpcs,
+            sink.movement_rpc_errors
+        );
+    }
+
+    fn arrays(out: &mut dyn Write, sink: &ExportStats) {
+        report_line!(
+            out,
+            "  Checkpoint array: {} elements / {} fields / {} truncations / {} root bits / {} nested bits / {} implicit ends",
+            sink.array.elements_decoded,
+            sink.array.fields_emitted,
+            sink.array.truncations,
+            sink.array.unconsumed_root_bits,
+            sink.array.unconsumed_nested_bits,
+            sink.array.implicit_terminations
+        );
+        report_line!(
+            out,
+            "  Checkpoint leaf:  {} typed decode errors",
+            sink.array_leaf_decode_errors
+        );
+        report_line!(
+            out,
+            "  Checkpoint leaf refusals: {}",
+            sink.array_leaf_refusals
+        );
+        report_line!(
+            out,
+            "  Checkpoint targets: {} array children",
+            sink.targeting_world_locations_decoded
+        );
+        report_line!(
+            out,
+            "  Checkpoint route children: {}",
+            report::route_children(sink)
+        );
+        report_line!(out, "  Checkpoint RPC walks: {}", sink.rpc_param_walks);
+        report_line!(
+            out,
+            "  Checkpoint reward opaque: {} empty variants",
+            sink.tracked_rewards_opaque_empty_variants
+        );
+        report_line!(out, "  Checkpoint {}", report::blinds_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::overrides_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::projectiles_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::locations_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::projectiles_refused(sink));
+        report_line!(out, "  Checkpoint {}", report::actors_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::playspaces_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::actors_refused(sink));
+        report_line!(out, "  Checkpoint {}", report::playspaces_refused(sink));
+        report_line!(out, "  Checkpoint {}", report::children_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::assets_trailers(sink));
+        report_line!(out, "  Checkpoint {}", report::children_refused(sink));
+        report_line!(out, "  Checkpoint {}", report::assets_refused(sink));
+    }
+
+    fn movement_and_rpcs(out: &mut dyn Write, sink: &ExportStats) {
+        report_line!(
+            out,
+            "  Checkpoint movement: {} failures",
+            sink.movement_rpc_errors
+        );
+        if let Some(error) = &sink.movement_first_error {
+            report_line!(out, "  Checkpoint movement error: {}", safe(error));
+        }
+        report_line!(
+            out,
+            "  Checkpoint movement properties: {}",
+            report::move_properties(sink)
+        );
+        report_line!(
+            out,
+            "  Checkpoint movement components: {}",
+            report::components(sink)
+        );
+        report_line!(
+            out,
+            "  Checkpoint component envelopes: {}",
+            report::envelopes(sink)
+        );
+        report_line!(
+            out,
+            "  Checkpoint component headers: {}",
+            report::component_headers(sink)
+        );
+        report_line!(
+            out,
+            "  Checkpoint suffix:{} RPC bits",
+            sink.rpc_suffix_bits_dropped
+        );
+        report_line!(
+            out,
+            "  Checkpoint MultiContents: {} items",
+            sink.multi_contents_items_emitted
+        );
+        report_line!(
+            out,
+            "  Checkpoint CNC:   {} RPC rows",
+            sink.cnc_rpcs_emitted
+        );
+        report_line!(
+            out,
+            "  Checkpoint CNC brute force: {}",
+            report::cnc_attempts(sink)
+        );
+        report_line!(out, "  Checkpoint tails: {}", report::tails(sink));
+    }
 }
 
 /// A warning when this run, without `--checkpoints`, drops the
