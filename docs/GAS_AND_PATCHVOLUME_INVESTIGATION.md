@@ -171,7 +171,15 @@ convert to binary32. Require a unique location, the same round throughout,
 a live causer at each update, an earlier item owner pointing to the
 source and a unique occurrence of that item in the cast slot.
 
-This procedure linked 61,596 groups covering 1,204,142 changes. For each
+Both packet ID and replay time must fall between open and close,
+inclusive. A reference can arrive before the causer's open in the same
+millisecond. Keep that group as `outside_actor_interval` even if a later
+spawn matches the location. Owner and slot writes must also belong to
+the actor's live channel, including any change after dormancy. The
+original open remains the evidence for the spawn position.
+
+The earlier time-only comparison linked 61,596 groups covering
+1,204,142 changes. The measurements below describe that sample. For each
 character, round and slot, sort the observed casts by phase and cast
 time. Break a tie only when one multi-location map call accounts for
 the entire tie in point order. The click comparison requires the same

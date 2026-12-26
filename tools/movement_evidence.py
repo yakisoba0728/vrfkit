@@ -26,10 +26,11 @@ class Actors:
     open, and `at` returns it with the channel in force at the queried row.
     """
 
-    def __init__(self, rows=(), *, include_static=False):
+    def __init__(self, rows=(), *, include_static=False, optional_channel=False):
         self.opens, self.closes = {}, {}
         self.conflicts = set()
         self._include_static = include_static
+        self._optional_channel = optional_channel
         self._dormancy = Dormancy()
         self.wake_ordinals = set()
         self._woken = {}  # actor -> [(packet_id, time_ms, open record on the new channel)]
@@ -41,7 +42,11 @@ class Actors:
         actor, event = row["actor_net_guid"], row["event"]
         if actor is None or event not in ("open", "close", "dormant"):
             return
-        require_u32_keys(ordinal, row, "actors", "actor_net_guid", "packet_id", "time_ms", "channel_index")
+        keys = ("actor_net_guid", "packet_id", "time_ms", "channel_index")
+        # Some reduced actor projections lack the column. A present null is still invalid.
+        if self._optional_channel and "channel_index" not in row:
+            keys = keys[:-1]
+        require_u32_keys(ordinal, row, "actors", *keys)
         if not actor or (actor & 1 and not self._include_static):
             return
         woke = self._dormancy.continues(actor, event)
@@ -49,7 +54,7 @@ class Actors:
             return
         if woke and row["class_path"] == self.opens[actor]["class_path"]:
             self.wake_ordinals.add(ordinal)
-            view = {**self.opens[actor], "channel_index": row["channel_index"]}
+            view = {**self.opens[actor], "channel_index": row.get("channel_index")}
             self._woken.setdefault(actor, []).append((row["packet_id"], row["time_ms"], view))
             return
         index = self.opens if event == "open" else self.closes
@@ -74,7 +79,16 @@ class Actors:
     def last_channel(self, actor):
         """The channel of the actor's latest wake-up, or of its open."""
         views = self._woken.get(actor)
-        return views[-1][2]["channel_index"] if views else self.opens[actor]["channel_index"]
+        return (views[-1][2] if views else self.opens[actor]).get("channel_index")
+
+    def on_channel(self, row):
+        """Resolve the writing actor using both clocks and its current channel."""
+        channel = row["channel_index"]
+        opened = self.at(row["actor_net_guid"], row)
+        if not opened or not is_u32(channel):
+            return None
+        current = opened.get("channel_index")
+        return opened if channel == current or (self._optional_channel and current is None) else None
 
     def at(self, actor, row):
         if not is_u32(actor) or not is_u32(row["packet_id"]) or not is_u32(row["time_ms"]):
@@ -91,7 +105,7 @@ class Actors:
             found = next((view for packet, time, view in reversed(views)
                           if packet <= row["packet_id"] and time <= row["time_ms"]), found)
         if end and (end["packet_id"] < row["packet_id"] or end["time_ms"] < row["time_ms"]
-                    or end["channel_index"] != last["channel_index"]):
+                    or end.get("channel_index") != last.get("channel_index")):
             return None
         return found
 

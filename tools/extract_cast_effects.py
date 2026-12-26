@@ -25,7 +25,7 @@ import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text_mask
+from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, iter_selected, text_mask
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -112,7 +112,7 @@ class Evidence:
     Inventory state advances only to the current group's first update."""
 
     def __init__(self, rows, declared, build, timeline, out):
-        self.declared, self.build = declared, build
+        self.declared, self.build, self.timeline = declared, build, timeline
         self.inventory = InventoryState()
         self.owners = defaultdict(list)
         self.slots = []
@@ -122,7 +122,7 @@ class Evidence:
                 self.slots.append((i, row))
                 continue
             try:
-                actor = timeline.actor(row["actor_net_guid"])
+                actor = timeline.on_channel(row)
                 if not actor or actor["class_path"] != row["group_path"]:
                     raise WireError("item_owner_class")
                 write = witness(row, i, actor_ref(row, declared))
@@ -151,6 +151,8 @@ class Evidence:
             path, h = row["group_path"], row["handle"]
             declaration = self.declared.get(path, {})
             try:
+                if not self.timeline.on_channel(row):
+                    raise WireError("inventory_actor")
                 if (declaration.get(h) != (row["field_name"], row["compatible_checksum"])
                         or (path == MULTI and declaration.get(2) != ("MultiContents", 31807053))):
                     raise WireError("inventory_declaration")
@@ -224,10 +226,7 @@ def write(export, stage):
     index = CastIndex(result["casts"])
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     groups = context_groups(stage / "effects", counts)
-    actors = read_parquet(export / "actors.parquet", columns=[
-        "event", "actor_net_guid", "class_path", "time_ms", "packet_id", "spawn_x", "spawn_y", "spawn_z"])
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    timeline = Timeline(column_records(actors), column_records(events))
+    timeline = Timeline.read(export)
     rows = state_rows(export, groups, clicks["clicks"])
     with closing(rows), (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         evidence = Evidence(rows, declared, build, timeline, out)

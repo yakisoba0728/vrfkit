@@ -7,13 +7,16 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import closing
 from itertools import groupby
 import math
 import struct
 
-from domain_lifetimes import Dormancy
 from export_scan import is_u32
-from wire_bits import WireError, require_u32_keys
+from movement_evidence import Actors
+from wire_bits import WireError, iter_text_matches
+
+ACTOR_COLUMNS = ("event", "actor_net_guid", "class_path", "time_ms", "packet_id", "spawn_x", "spawn_y", "spawn_z")
 
 # The classes on which the map-to-effect location relation was measured.
 SMOKES = {"Ability_Smonk_E_MapTargetSmokeV2_C", "Ability_Iris_E_MT_Smoke_Production_C",
@@ -47,35 +50,11 @@ def xyz(point):
     return tuple(point[k] for k in "xyz")
 
 
-class Timeline:
-    """Unique dynamic lifetimes, their opening rows, and round boundaries.
-
-    A wake-up after dormancy continues a lifetime (domain_lifetimes), so
-    `opens` keeps the first open. One naming another class is a conflict.
-    """
+class Timeline(Actors):
+    """Dynamic actor lifetimes with original spawn positions and round boundaries."""
 
     def __init__(self, actors, events):
-        self.opens, self.closed = {}, {}
-        self.conflicts = set()
-        dormancy = Dormancy()
-        for index, actor in enumerate(actors):
-            guid = actor["actor_net_guid"]
-            if guid is None:
-                continue
-            require_u32_keys(index, actor, "actors", "actor_net_guid", "packet_id", "time_ms")
-            if not guid or guid & 1:
-                continue
-            woke = dormancy.continues(guid, actor["event"])
-            if woke and actor["class_path"] == self.opens[guid]["class_path"]:
-                continue
-            if actor["event"] == "open":
-                if guid in self.opens:
-                    self.conflicts.add(guid)
-                self.opens[guid] = {"physical_row_ordinal": index, **actor}
-            elif actor["event"] == "close":
-                if guid in self.closed:
-                    self.conflicts.add(guid)
-                self.closed[guid] = actor["time_ms"]
+        super().__init__(actors, optional_channel=True)
         self.starts = {}
         for event in events:
             time, number = event["time1"], event["word0"]
@@ -83,6 +62,16 @@ class Timeline:
                 if not is_u32(number) or not is_u32(time) or self.starts.setdefault(time, number) != number:
                     raise WireError("round_boundary")
         self.times = sorted(self.starts)
+
+    @classmethod
+    def read(cls, export):
+        with closing(iter_text_matches(export / "events.parquet", ["time1", "word0"], group="roundStarted")) as rows:
+            timeline = cls((), (event for _, event in rows))
+        with closing(iter_text_matches(export / "actors.parquet", ACTOR_COLUMNS, optional=("channel_index",),
+                                       event=("open", "close", "dormant"))) as rows:
+            for ordinal, row in rows:
+                timeline.add(ordinal, row)
+        return timeline
 
     def current(self, time):
         i = bisect_right(self.times, time)
@@ -92,10 +81,6 @@ class Timeline:
         if not is_u32(guid) or guid in self.conflicts:
             return None
         return self.opens.get(guid)
-
-    def live(self, guid, time):
-        actor = self.actor(guid)
-        return actor is not None and actor["time_ms"] <= time <= self.closed.get(guid, time)
 
 
 class CastIndex:
@@ -223,9 +208,9 @@ def associate(index, timeline, inventory, owner, record):
     opened = timeline.actor(causer)
     if not opened or not timeline.actor(item) or not timeline.actor(source):
         return "unresolved_actor"
-    record["causer_spawn"] = opened
+    record["causer_spawn"] = {key: opened[key] for key in ("physical_row_ordinal", *ACTOR_COLUMNS)}
     observations = record["updates"]
-    if not all(timeline.live(causer, v["time_ms"]) for v in observations):
+    if not all(timeline.at(causer, v) for v in observations):
         return "outside_actor_interval"
     hits = index.find(source, opened)
     if len(hits) != 1:
