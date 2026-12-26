@@ -333,7 +333,7 @@ _MOVEMENT_BATCH_ROWS = 1 << 16
 _MOVEMENT_BLOCK_ROWS = 1 << 12
 
 
-def _json_scalar_column(arr, *, shorten=False):
+def _json_scalar_column(arr, *, shorten=False, grid=None):
     """The JSON text of a 1-D numpy float array, once per distinct value.
 
     Returns ``(texts, inverse)``: a pa.string() array of each distinct value's
@@ -364,7 +364,7 @@ def _json_scalar_column(arr, *, shorten=False):
         arr = narrowed
     if arr.dtype.itemsize == 4:
         return arrow_json.float32_tokens(
-            pa.array(arr), _JSON.encode, shorten=_f32_shortest if shorten else None)
+            pa.array(arr), _JSON.encode, shorten=_f32_shortest if shorten else None, grid=grid)
 
     return arrow_json.float64_tokens(pa.array(arr), _JSON.encode)
 
@@ -1709,7 +1709,7 @@ def _group_rows(cols: _FieldColumns, first_parameters=()):
 class _EventPlan:
     """One window of sort keys and sources, registered in phase order.
 
-    A source is `build(slot) -> [encoded line, ...]`. The two large sources
+    A source is `build(slot) -> encoded text`. The two large sources
     (properties and RPCs) build events only as the sorted lines are written.
     """
 
@@ -1747,7 +1747,7 @@ class _EventPlan:
         def build(slot):
             if counts is not None:
                 counts.timeline_written += 1
-            return [lines[slot]]
+            return lines[slot]
 
         self.add_source(build, packets, times)
 
@@ -2020,9 +2020,6 @@ def _number_text(value, tally):
 def _flat_payload_text(cols, row_indices, tally, quote):
     """Bare names and exactly one numeric column per row. Reuse quoted names."""
     names, values = cols.field_name, cols.typed
-    if len(row_indices) == 1:
-        i = row_indices[0]
-        return '{' + quote(names[i]) + ':' + _number_text(values[i], tally) + '}'
     # A repeated key keeps its first position and its last value.
     payload = {names[i]: values[i] for i in row_indices}
     if len(payload) != len(row_indices):
@@ -2114,7 +2111,6 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
             value = strict_json_loads(value)
             if not isinstance(value, dict):
                 raise ValueError(f"expected a JSON object for {fn}")
-            needs_padding_check = True
 
         # Either bracket can signal an unread subscript, even on a literal key.
         parts = _parse_field_path(fn, tally) if "." in fn or "[" in fn or "]" in fn else None
@@ -2136,27 +2132,11 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
             _set_nested(payload, parts, value, tally)
 
     _count_unbuilt_blobs(blob_state, tally)
-    # Only a nested assignment or a decoded JSON value can introduce a list.
+    # Only a nested assignment can introduce an artificial filler.
     if needs_padding_check:
         _drop_padding_elements(payload)
 
     return payload
-
-
-def _property_event(cols, row_indices, tally, quote, flat_number, combat_report_names):
-    """Emit even an empty property group as an existence signal."""
-    first = row_indices[0]
-    ms = cols.time_ms[first]
-    actor, obj = cols.actor[first], cols.obj[first]
-    gp = cols.group_names[cols.group_id[first]]
-
-    if flat_number and COMBAT_REPORT_GROUP not in gp:
-        payload_text = _flat_payload_text(cols, row_indices, tally, quote)
-    else:
-        payload_text = _event_json(_property_payload(cols, row_indices, tally, gp, combat_report_names), tally)
-    return ('{"type":"export_group_received","time_ms":%d,"export_group_path":%s,'
-            '"actor_net_guid":%d,"object_net_guid":%d,"payload":%s}'
-            % (ms, quote(gp), actor, obj if obj >= 0 else actor, payload_text))
 
 
 def _expected_blobs(names, row_indices) -> dict:
@@ -2299,15 +2279,30 @@ def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
     and encoded when `plan` is written."""
     first = prop_groups.first_rows()
     numeric = numpy.frombuffer(cols.flat_number, dtype=bool)
-    flat = (~prop_groups.any_row(~numeric)).tolist()
-    # Keep quoted names local to this window. A replay may carry many
-    # paths that other windows never reference.
+    flat = ~prop_groups.any_row(~numeric)
+    single = (flat & (prop_groups.sizes() == 1)).tolist()
+    flat = flat.tolist()
     quote = lru_cache(maxsize=4096)(_JSON.encode)
-    plan.add_source(
-        lambda slot: [_property_event(
-            cols, prop_groups.rows_of(slot), tally, quote, flat[slot], combat_report_names)],
-        numpy.asarray(cols.packet_id)[first],
-        numpy.asarray(cols.time_ms)[first])
+    first_rows = first.tolist()
+    names, values = cols.field_name, cols.typed
+
+    def build(slot):
+        row = first_rows[slot]
+        ms = cols.time_ms[row]
+        actor, obj = cols.actor[row], cols.obj[row]
+        gp = cols.group_names[cols.group_id[row]]
+        if flat[slot] and COMBAT_REPORT_GROUP not in gp:
+            if single[slot]:
+                payload = '{' + quote(names[row]) + ':' + _number_text(values[row], tally) + '}'
+            else:
+                payload = _flat_payload_text(cols, prop_groups.rows_of(slot), tally, quote)
+        else:
+            value = _property_payload(cols, prop_groups.rows_of(slot), tally, gp, combat_report_names)
+            payload = _event_json(value, tally)
+        return (f'{{"type":"export_group_received","time_ms":{ms},"export_group_path":{quote(gp)},'
+                f'"actor_net_guid":{actor},"object_net_guid":{obj if obj >= 0 else actor},"payload":{payload}}}')
+
+    plan.add_source(build, numpy.asarray(cols.packet_id)[first], numpy.asarray(cols.time_ms)[first])
 
 
 def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
@@ -2328,6 +2323,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
     quote = lru_cache(maxsize=4096)(_JSON.encode)
 
+    kept = keep.tolist()
     keys, names, typed, multiple = cols.rpc_keys, cols.field_name, cols.typed, cols.multiple
     raw, widths = cols.raw_bits, cols.bit_count
 
@@ -2367,23 +2363,23 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
             else:
                 shot, name, payload = invocation([row])
         else:
-            rows = rpc_groups.rows_of(keep[slot])
+            rows = rpc_groups.rows_of(kept[slot])
             row = rows[0]
             shot, name, payload = invocation(rows)
         if name is None:
-            return []
+            raise ValueError("RPC lost its function after grouping")
         obj = cols.obj[row]
-        rpc = ('{"type":"rpc_received","time_ms":%d,"function_name":%s,'
-               '"actor_net_guid":%d,"object_net_guid":%s,"payload":%s}'
-               % (cols.time_ms[row], quote(name), cols.actor[row],
-                  "null" if obj < 0 else obj,
-                  "null" if payload is None else _event_json(payload, tally)))
+        obj_text = "null" if obj < 0 else obj
+        body = "null" if payload is None else _event_json(payload, tally)
+        rpc = (f'{{"type":"rpc_received","time_ms":{cols.time_ms[row]},"function_name":{quote(name)},'
+               f'"actor_net_guid":{cols.actor[row]},"object_net_guid":{obj_text},"payload":{body}}}')
         if shot is None:
-            return [rpc]
+            return rpc
         counts.shots += 1
+        counts.events_written += 1  # the extra line before this RPC
         if shot["shot"]["equippable"] is not None:
             counts.resolved_weapons += 1
-        return [_event_json(shot, tally), rpc]
+        return _event_json(shot, tally) + "\n" + rpc
 
     plan.add_source(
         build,
@@ -2408,25 +2404,20 @@ def _write_events(plan: _EventPlan, handle, previous_time):
     slots = numpy.frombuffer(plan.slots, dtype=numpy.int64)
     # lexsort is stable and its last key is the primary one. A shot's two
     # events share their group's key and come out of one slot, shot first, as
-    # they were appended; the line count differs from the slot count by them.
+    # they were appended. The RPC builder counts each extra shot line.
     order = numpy.lexsort((times, packets))
     ordered_times = times[order]
     regressions = int(numpy.count_nonzero(ordered_times[1:] < ordered_times[:-1]))
     if len(ordered_times):
         regressions += int(previous_time is not None and ordered_times[0] < previous_time)
         previous_time = ordered_times[-1]
-    events_written = 0
     sources = plan.sources
     for start in range(0, len(order), _EVENT_WRITE_BLOCK):
         chosen = order[start:start + _EVENT_WRITE_BLOCK]
-        lines = []
-        for kind, slot in zip(kinds[chosen].tolist(), slots[chosen].tolist()):
-            lines += sources[kind](slot)
-        if lines:
-            handle.write("\n".join(lines))
-            handle.write("\n")
-        events_written += len(lines)
-    return events_written, regressions, previous_time
+        lines = [sources[k](i) for k, i in zip(kinds[chosen].tolist(), slots[chosen].tolist())]
+        handle.write("\n".join(lines))
+        handle.write("\n")
+    return len(order), regressions, previous_time
 
 
 #: Every movement.parquet column `_write_movement` reads. The export declares
@@ -2457,8 +2448,7 @@ def _write_movement_window(handle, table, template):
 
     # Positions and velocities are float32 written shortest (349.99, not
     # 349.989990234375); yaw and pitch widened, as the reference writes them.
-    # Nearly all distinct, so the integers are not deduplicated; Arrow's cast
-    # writes the digits the JSON encoder would.
+    # Arrow's cast produces the exact JSON digits for the two u32 fields.
     int_slots = (pa.array(load("time_ms")[keep]), pa.array(character[keep]))
     del character
     non_finite = numpy.zeros(len(keep), dtype=bool)
@@ -2466,7 +2456,8 @@ def _write_movement_window(handle, table, template):
     for name in _MOVEMENT_COLUMNS[3:]:
         kept = load(name)[keep]
         non_finite |= ~numpy.isfinite(kept)
-        float_texts.append(_json_scalar_column(kept, shorten=name[:4] in ("pos_", "vel_")))
+        float_texts.append(_json_scalar_column(kept, shorten=name.startswith(("pos_", "vel_")),
+                                               grid=arrow_json.MOVEMENT_GRIDS.get(name)))
         del kept
     non_finite_rows = int(numpy.count_nonzero(non_finite))
     movement_written = len(keep)

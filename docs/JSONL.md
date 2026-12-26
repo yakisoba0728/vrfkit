@@ -133,9 +133,11 @@ entries it uses. For plain text such as checkpoint IDs, it builds a local
 dictionary so repeated values are quoted once. It hex-encodes contiguous
 binary data. For full blocks it gathers tokens and literal fragments into
 row order with a bounded index array, then writes the UTF-8 buffer directly.
-Up to eight float32 columns share one dictionary of bit
-patterns per block, including the eight movement coordinates, velocities and
-angles. These tokens retain Python's spelling, including the sign of zero.
+Up to eight float32 columns share a dictionary of bit patterns per block.
+Movement angles and velocities use precomputed 16-bit angle and signed
+tenth tables only when every value reconstructs bit for bit. If any value
+differs, the entire group uses the ordinary float encoder. Both paths keep
+Python's spelling, including the sign of zero.
 The reader never collects the batch iterator
 or calls `read_table`. The default batch limit is 4,096 rows.
 `--batch-size` must be a positive integer representable on the platform.

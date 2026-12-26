@@ -576,6 +576,25 @@ class FastPathTests(TempDirTestCase):
                            for row in table.select(names).to_pylist())
         self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
 
+    def test_projected_movement_keeps_angle_position_velocity_and_null_bytes(self):
+        rows = export_jsonl.WRITE_BLOCK_ROWS * 2
+        values = list(range(rows))
+        table = pa.table({
+            "yaw": pa.array([i * 360 / 65536 for i in values], pa.float32()),
+            "pos_x": pa.array([i / 100 for i in values], pa.float32()),
+            "vel_x": pa.array([None if i == rows - 1 else -i / 10 for i in values], pa.float32()),
+            "vel_y": pa.array([i / 10 for i in values], pa.float32()),
+            "pitch": pa.array([-0. if i == rows - 2 else 0. for i in values], pa.float32()),
+        })
+        export, output = self.export(table)
+        (export / "fields.parquet").rename(export / "movement.parquet")
+        names = ["vel_y", "pitch", "pos_x", "vel_x", "yaw"]
+        export_jsonl.export_jsonl(export, output, table="movement", columns=names)
+        expected = "".join(json.dumps({"type": "row", "values": row},
+                                      separators=(",", ":"), allow_nan=False) + "\n"
+                           for row in table.select(names).to_pylist())
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
     def test_half_floats_follow_the_native_scalar_encoder_on_each_arrow_version(self):
         half = pa.array([0x3266, None, 0x8000, 0x7bff], type=pa.uint16()).view(pa.float16())
         table = pa.table({"half": half})

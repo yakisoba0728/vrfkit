@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -69,7 +71,27 @@ EXACT_INT_LIMIT = 1 << 24
 POSITIONAL_BAND = (1e-4, 1e6)
 
 
-def float32_tokens(column, encode, *, shorten=None, text_type=pa.string()):
+ANGLE = "angle"
+VELOCITY = "velocity"
+MOVEMENT_GRIDS = {"yaw": ANGLE, "pitch": ANGLE,
+                  "vel_x": VELOCITY, "vel_y": VELOCITY, "vel_z": VELOCITY}
+
+
+def _decoded_grid(codes, grid):
+    if grid == ANGLE:
+        return codes.astype(np.float32) * (360 / 65536)
+    return codes.view(np.int16).astype(np.float32) / 10
+
+
+@lru_cache(maxsize=6)
+def _grid_texts(grid, short, text_type):
+    # Cache only the known grid, never replay data. Every signed velocity
+    # tenth in this band (including +0) has Arrow's positional spelling.
+    values = pa.array(_decoded_grid(np.arange(65536, dtype=np.uint16), grid))
+    return pc.cast(values, text_type) if short else _number_texts(values, repr, None, text_type)
+
+
+def float32_tokens(column, encode, *, shorten=None, text_type=pa.string(), grid=None):
     """Return JSON texts and nullable indices, encoding each bit pattern once.
 
     The generic JSONL writer and bundle angles widen to Python floats. Bundle
@@ -78,7 +100,19 @@ def float32_tokens(column, encode, *, shorten=None, text_type=pa.string()):
     agree with Arrow's shortest positional text in the band below, at their
     respective precisions. Route exceptional values through the caller's own
     encoder, including both zeros and all potentially exponential spellings.
+    Movement columns can use a fixed table of 16-bit angles or signed tenths
+    instead of computing a new dictionary for each block. Its indices must
+    reconstruct all the original float32 bits before any token can be used.
     """
+    use_grid = grid == VELOCITY or (grid == ANGLE and shorten is None)
+    if use_grid and len(column) >= 512 and not column.null_count:
+        # Reject even one differing bit (including -0 or a nonfinite value).
+        values = column.to_numpy()
+        with np.errstate(all="ignore"):
+            scale = 65536 / 360 if grid == ANGLE else 10
+            codes = np.rint(values * scale).astype(np.uint16)
+        if np.array_equal(_decoded_grid(codes, grid).view(np.uint32), values.view(np.uint32)):
+            return _grid_texts(grid, shorten is not None, text_type), pa.array(codes, type=pa.int32())
     encoded = column.view(pa.uint32()).dictionary_encode()
     distinct = encoded.dictionary.view(pa.float32())
     return _number_texts(distinct, encode, shorten, text_type), encoded.indices

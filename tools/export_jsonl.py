@@ -236,10 +236,12 @@ def write_block(handle, batch, template, encodings, float_groups) -> None:
     columns = batch.columns
     shared = {}
     text_type = template.text_type
-    for group in float_groups:
+    for grid, group in float_groups:
         # Coordinates and angles often repeat. Format each bit pattern
         # once for the group, retaining just slices of the joined text.
-        text = column_fragments(pa.concat_arrays([columns[i] for i in group]), "json_number_finite", text_type)
+        joined = pa.concat_arrays([columns[i] for i in group]) if len(group) > 1 else columns[group[0]]
+        tokens, indices = arrow_json.float32_tokens(joined, repr, text_type=text_type, grid=grid)
+        text = tokens.take(indices)
         for offset, i in enumerate(group):
             shared[i] = text.slice(offset * batch.num_rows, batch.num_rows)
 
@@ -269,10 +271,13 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         schema = pa.schema(fields)
         names = schema.names
         encodings = [encoding_for(field.type) for field in fields]
-        # Leave a singleton on the ordinary per-column path.
-        floats = [i for i, field in enumerate(fields) if field.type == pa.float32()]
-        float_groups = [floats[i:i + FLOAT_GROUP_SIZE]
-                        for i in range(0, len(floats) - 1, FLOAT_GROUP_SIZE)]
+        grids = arrow_json.MOVEMENT_GRIDS if source.name == "movement.parquet" else {}
+        by_grid = {}
+        for i, field in enumerate(fields):
+            if field.type == pa.float32():
+                by_grid.setdefault(grids.get(field.name), []).append(i)
+        float_groups = [(grid, items[i:i + FLOAT_GROUP_SIZE]) for grid, items in by_grid.items()
+                        for i in range(0, len(items), FLOAT_GROUP_SIZE)]
         expected_rows = parquet.metadata.num_rows
         header = {
             "type": "schema", "format": FORMAT, "version": FORMAT_VERSION,

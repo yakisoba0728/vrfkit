@@ -429,6 +429,11 @@ class MovementTextRuleTests(unittest.TestCase):
                 per_value_text(TEXT_RULE_EDGES, shorten=True),
             )
 
+    def test_velocity_grid_matches_the_actual_bundle_encoder(self):
+        values = numpy.arange(-32768, 32768, dtype=numpy.float32) / 10
+        words, indices = bundle._json_scalar_column(values, shorten=True, grid="velocity")
+        self.assertEqual(words.take(indices).to_pylist(), per_value_text(values, shorten=True))
+
     def test_each_zero_keeps_its_own_sign(self):
         """-0.0 == 0.0; both orders, since which sign a value-level unique
         keeps depends on the sort's tie-break."""
