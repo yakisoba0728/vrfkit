@@ -276,9 +276,18 @@ fn run_passes<M, C: Send>(
     main: impl FnOnce() -> Result<M, CliError>,
     task: Option<impl FnOnce() -> Result<C, CliError> + Send>,
     after_main: impl FnOnce(&Result<M, CliError>),
-) -> (Result<M, CliError>, Result<Option<C>, CliError>) {
+) -> Result<(M, Option<C>), CliError> {
     thread::scope(|scope| {
-        let worker = task.map(|run| scope.spawn(run));
+        let worker = task
+            .map(|run| {
+                thread::Builder::new()
+                    .name("checkpoints".into())
+                    .spawn_scoped(scope, run)
+            })
+            .transpose()
+            .map_err(|error| {
+                std::io::Error::new(error.kind(), format!("starting checkpoint worker: {error}"))
+            })?;
         let abort_guard = AbortOnDrop(abort);
         let main = main();
         if main.is_ok() {
@@ -291,7 +300,8 @@ fn run_passes<M, C: Send>(
             (worker.join())
                 .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
         });
-        (main, checkpoints.transpose())
+        // Join even on main failure, then give the main error priority.
+        Ok((main?, checkpoints.transpose()?))
     })
 }
 
@@ -302,8 +312,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
 
     eprintln!("reading {}...", safe(vrf_path));
     let (preamble, input) = FileInput::open(Path::new(vrf_path))?;
-    let file_size = usize::try_from(input.len())
-        .map_err(|_| std::io::Error::other("replay size exceeds address space"))?;
+    let file_size = input.len();
     let checkpoint_input = with_checkpoints.then(|| input.checkpoints()).transpose()?;
     let replay = Replay::new(&preamble);
     eprintln!(
@@ -379,8 +388,8 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             if with_checkpoints && main.is_ok() {
                 options.stage("checkpoints");
             }
-        });
-        (main?, checkpoints?, None)
+        })?;
+        (main, checkpoints, None)
     };
 
     totals.unknown_chunks = unknown_chunks;
@@ -552,13 +561,15 @@ mod tests {
 
         // Capture the exact records passed to the events table, in order.
         let (send, receive) = std::sync::mpsc::channel();
-        let mut table: TableSink<EventsTable, Vec<u8>> =
-            TableSink::Worker(writers::WriterThread::spawn("events", move |batches, _| {
+        let mut table: TableSink<EventsTable, Vec<u8>> = TableSink::Worker(
+            writers::WriterThread::spawn("events", move |batches, _| {
                 for row in batches.into_iter().flatten() {
                     send.send(row).unwrap();
                 }
                 Ok(())
-            }));
+            })
+            .unwrap(),
+        );
         let mut totals = RunTotals::default();
         let mut raw = Vec::new();
         add_u32(&mut raw, 8);
@@ -659,14 +670,14 @@ mod tests {
     fn a_failed_main_pass_stops_the_concurrent_snapshot_pass_early() {
         let abort = AtomicBool::new(false);
         let processed = AtomicUsize::new(0);
-        let (main, checkpoints) = run_passes(
+        let result = run_passes(
             &abort,
             || Err::<(), _>(CliError::Usage("main pass failed".to_owned())),
             Some(snapshot_pass(&abort, &processed, Duration::from_secs(5))),
             |_| {},
         );
-        assert!(main.is_err());
-        assert!(checkpoints.is_err(), "the worker saw the abort");
+        assert!(result.unwrap_err().to_string().contains("main pass failed"));
+        assert!(abort.load(Ordering::Acquire));
         // The abort can land before or after its first chunk, never later.
         assert!(processed.load(Ordering::Relaxed) <= 1);
     }
@@ -684,11 +695,24 @@ mod tests {
             },
             Some(snapshot_pass(&abort, &processed, Duration::ZERO)),
             |_| {},
-        );
-        assert_eq!(main.unwrap(), 7);
-        assert_eq!(checkpoints.unwrap(), Some(()));
+        )
+        .unwrap();
+        assert_eq!(main, 7);
+        assert_eq!(checkpoints, Some(()));
         assert_eq!(processed.load(Ordering::Relaxed), CHUNKS);
         assert!(!abort.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_checkpoint_panic_is_an_error_after_a_successful_main_pass() {
+        let error = run_passes(
+            &AtomicBool::new(false),
+            || Ok(()),
+            Some(|| -> Result<(), CliError> { panic!("checkpoint failed") }),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("checkpoint pass panicked"));
     }
 
     #[test]

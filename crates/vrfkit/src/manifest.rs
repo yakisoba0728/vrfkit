@@ -36,7 +36,7 @@ pub(crate) struct ManifestQuality<'a> {
 pub fn write_manifest(
     path: &Path,
     source_file: &str,
-    file_size: usize,
+    file_size: u64,
     preamble: &Preamble,
     cache: &NetGuidCache,
     players: &[(u32, &PlayerIdentity)],

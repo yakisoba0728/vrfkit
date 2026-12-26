@@ -44,12 +44,13 @@ Moving the CLI to file input left native counters, Parquet schemas and
 manifest semantics unchanged. The 12.05 Clay FocusProjectiles route and its
 required counters, a separate 0.6.0 change, do change output; see
 [the output migration](archive/PHASE_C_MIGRATION.md#export-and-counter-migration).
-`source_size_bytes` is the input file's observed length, including skipped
-payloads. `validate` still counts checkpoints as skipped and its verdict
+`source_size_bytes` is the input file's full 64-bit length, including
+skipped payloads, even on a 32-bit host. `validate` still counts checkpoints as skipped and its verdict
 covers the main ReplayData stream only. It stops at the field and RPC
 boundaries after checking the enclosing grammar. `diag` also runs the value
-decoders. [Gameplay](GAMEPLAY_API.md#read-a-match) uses the default file
-Reader and retains selected match evidence until the pass succeeds.
+decoders. [Gameplay](GAMEPLAY_API.md#read-a-match) enables wire values on
+the file Reader to collect reward changes and retains selected match evidence
+until the pass succeeds.
 Reader checkpoint callbacks and
 nonseekable input are separate, explicit library options; [the Reader contract](RUST_API.md) distinguishes
 chunk-buffered paths from finite whole-input buffering with a required cap.
@@ -72,7 +73,10 @@ guaranteed to be detected. Use a stable local copy when the source may change.
 Export continues to stage every output and publish only after both passes
 and every writer have succeeded. A late container, checkpoint or I/O error
 discards staging and leaves a previous export in place. A main-pass error
-waits for the checkpoint worker and takes precedence, as before. Prefetch
+waits for the checkpoint worker and takes precedence. Failure to start a
+writer or checkpoint worker also discards staging and identifies the worker.
+On systems with thread limits, `export --low-resource` runs the writers
+and both passes on the calling thread. Prefetch
 cancellation is cooperative: a helper can finish its current decompression
 or scan skipped headers before observing the closed receiver.
 
@@ -81,7 +85,9 @@ or scan skipped headers before observing the closed receiver.
 The `cli_input` integration tests exercise the real binary with sparse
 skipped payloads, malformed late headers, checkpoint decoding and output
 rollback. They compare all 13 Parquet files from compact and padded inputs,
-and check the manifest's actual source size and checkpoint count. Existing
+and check the manifest's actual source size and checkpoint count. Linux
+tests include a sparse input larger than 4 GiB, and 64-bit Linux also
+exercises failed thread creation and the serial fallback. Existing
 Reader, checkpoint, publication and unread-byte tests remain applicable.
 
 The comparison below used the file-input implementation and the preceding
