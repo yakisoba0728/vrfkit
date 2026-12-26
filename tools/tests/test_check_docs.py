@@ -1091,6 +1091,28 @@ class BaselineFigureTests(unittest.TestCase):
 class OverlayCounterTests(unittest.TestCase):
     COUNTERS = {**dict.fromkeys(guard.OVERLAY_COUNTER_KEYS.values(), 12), "overlay_rows_offered": 12}
 
+    def test_typed_percentage_uses_the_cli_operation_order_and_precision(self):
+        # In binary64, 23/80*100 is just below 28.75. The renderer rounds to 28.7.
+        counters = {"overlay_decoded_ok": 23, "overlay_rows_offered": 80}
+        with self.subTest(valid=True):
+            self.assertEqual(guard.stale_overlay_counters(
+                {"README.md": "Typed: 28.7%\nTyped: 028.750%"}, counters), [])
+        for claim in ("Typed: 28.8%", "Typed: 28.750000000000000001%", "Typed: 2.87e1%"):
+            with self.subTest(claim=claim):
+                self.assertTrue(guard.stale_overlay_counters({"README.md": claim}, counters))
+
+    def test_counter_scanner_cannot_accept_a_partial_number_or_borrow_the_next_line(self):
+        text = "\n".join(f"{label}: 12" for label in guard.OVERLAY_COUNTER_KEYS)
+        for damaged in (text, text.replace("Decoded OK: 12", "Decoded OK:\n12") + "\nTyped: 100%"):
+            with self.subTest(damaged=damaged):
+                self.assertTrue(guard.check_overlay_counters_present(damaged, self.COUNTERS))
+        for literal in ("12e4", "12_345", "12-34", "12,300k", "12,,", "12..", "12_", "_12"):
+            with self.subTest(literal=literal):
+                self.assertTrue(guard.stale_overlay_counters({"README.md": f"Raw/Skip: {literal}"}, self.COUNTERS))
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 12, Raw/Skip: _12_."}, self.COUNTERS), [])
+
+
     def test_malformed_counter_decimal_and_typed_literals_are_line_problems(self):
         for line in ("Decoded OK: 1,,2", "Decoded OK: 12.5", "Decoded OK: -12",
                      "Decoded OK: １２", "Typed: 1.2.3%", "Typed: .%"):

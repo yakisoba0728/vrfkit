@@ -58,6 +58,7 @@ import threading
 import unicodedata
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
@@ -597,7 +598,11 @@ OVERLAY_PARTITION = summary_counters.OVERLAY_PARTITION
 
 #: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
 #: derived rather than pinned so it cannot drift from the two counters.
-TYPED_RE = re.compile(r"Typed:\s*([+-]?[\d,.]+)%")
+TYPED_RE = re.compile(r"Typed:[ \t]*([^\s%]+)[ \t]*%")
+OVERLAY_PATTERNS = {
+    label: re.compile(rf"{re.escape(label)}:[ \t]*(_*[+-]?\d[\w,.+-]*)")
+    for label in OVERLAY_COUNTER_KEYS
+}
 
 
 def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
@@ -630,49 +635,40 @@ def stale_overlay_counters(docs: dict[str, str], counters: dict[str, int]) -> li
     (README's "most of `Not in table` is RPC parameters") is not a quote.
     """
     problems = []
-    label_patterns = [
-        (label, key, re.compile(rf"{re.escape(label)}:\s*{MEASURED_CLAIM}"))
-        for label, key in OVERLAY_COUNTER_KEYS.items()
-        if key in counters
-    ]
-    check_typed = "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered", 0) > 0
+    offered, decoded = counters.get("overlay_rows_offered", 0), counters.get("overlay_decoded_ok")
     for name, text in docs.items():
         for i, line in enumerate(text.splitlines(), 1):
-            for label, key, pattern in label_patterns:
-                if f"{label}:" not in line:
+            for label, key in OVERLAY_COUNTER_KEYS.items():
+                if key not in counters or f"{label}:" not in line:
                     continue
-                for quoted in pattern.findall(line):
+                for token in OVERLAY_PATTERNS[label].findall(line):
+                    match = re.fullmatch(r"(_*)([\d,.]*\d)\1[,.]?", token)
+                    quoted = match[2] if match else token
                     if measured_digits(quoted) != str(counters[key]):
-                        problems.append(
-                            f"{name}:{i}: says {label} {quoted}, but "
-                            f"counters.{key} is {counters[key]:,}")
-            if not check_typed or "Typed:" not in line:
+                        problems.append(f"{name}:{i}: says {label} {quoted}, but counters.{key} is {counters[key]:,}")
+            if not offered or decoded is None or "Typed:" not in line:
                 continue
             for quoted in TYPED_RE.findall(line):
                 if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?|\.[0-9]+", quoted):
                     problems.append(f"{name}:{i}: malformed Typed percentage {quoted}%")
                     continue
-                # Compared at the precision the doc chose, so 75.1 and 75.10
-                # are the same claim and 75.2 is not.
+                # Match typed_share's f64 division *before* multiplying and
+                # compare the decimal at exactly the printed precision.
                 places = len(quoted.partition(".")[2])
-                live = round(
-                    100 * counters["overlay_decoded_ok"]
-                    / counters["overlay_rows_offered"], places)
-                if float(quoted) != live:
-                    problems.append(
-                        f"{name}:{i}: says Typed {quoted}%, but "
-                        f"overlay_decoded_ok / overlay_rows_offered is "
-                        f"{live}% ({counters['overlay_decoded_ok']:,} / "
-                        f"{counters['overlay_rows_offered']:,})")
+                live = f"{float(decoded) / float(offered) * 100:.{places}f}"
+                if Decimal(quoted) != Decimal(live):
+                    problems.append(f"{name}:{i}: says Typed {quoted}%, but overlay_decoded_ok / "
+                                    f"overlay_rows_offered is {live}% ({decoded:,} / {offered:,})")
     return problems
 
 
 def check_overlay_counters_present(readme: str, counters: dict[str, int]) -> list[str]:
-    """README must still carry the block, not merely not contradict it:
-    deleting it would satisfy `stale_overlay_counters` with nothing quoted."""
+    """Use the same line-local patterns as the value check, including the ratio."""
+    patterns = {label: OVERLAY_PATTERNS[label] for label, key in OVERLAY_COUNTER_KEYS.items() if key in counters}
+    if "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered"):
+        patterns["Typed"] = TYPED_RE
     return [f"README.md: overlay summary block is missing `{label}:`"
-            for label, key in OVERLAY_COUNTER_KEYS.items()
-            if key in counters and not re.search(rf"{re.escape(label)}:\s*[\d,]+", readme)]
+            for label, pattern in patterns.items() if not pattern.search(readme)]
 
 
 def measured_counts(problems: list[str] | None = None) -> dict[str, int]:
