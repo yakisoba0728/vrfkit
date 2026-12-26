@@ -6,6 +6,7 @@ the replay directly. Neither requires an export directory, Python, Arrow or
 Parquet. The low-level [Event helpers](#contract),
 [input and inventory tracker](#controller-inputs-and-inventory),
 [connection history](#connection-history),
+[credit histories and purchases](#credit-histories-and-purchases),
 [gameplay effect histories](#gameplay-effect-histories),
 [damage and health histories](#damage-and-health-histories),
 [cast statistics and healing](#cast-statistics-and-healing),
@@ -277,6 +278,111 @@ A missing optional value is JSON `null`. References are local to the replay.
 The report is staged until the read and joins finish. A successful command
 means the report was produced. Check `coverage.block_verdict` separately.
 Treat replay-controlled text and local identifiers as sensitive when sharing.
+
+## Credit histories and purchases
+
+Use `vrfkit::gameplay::economy` to read individual credit writes, round
+snapshots and purchase components. This projection runs independently of
+the match summary. For a combined read, feed `economy::Builder` the same
+callbacks as `MatchBuilder` and finish both with the same successful
+`ReplaySummary`. Economy needs no wire routes or movement capture.
+
+```rust,no_run
+use vrfkit::gameplay::economy;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = economy::read_path("match.vrf")?;
+    println!("{} snapshots, {} purchases, {} unmatched snapshots",
+        history.snapshots().len(), history.purchases().len(),
+        history.coverage.snapshots_without_player);
+    for row in history.snapshots() {
+        let (Some(player), Some(start)) = (row.player_state_net_guid, row.round) else {
+            continue;
+        };
+        let at_start = history.balance_at(player, start.time_ms).map(|w| w.value);
+        let reported = row.start_money.map(|w| w.value);
+        println!("round {} observed {:?} reported {:?}",
+            start.round_number, at_start, reported);
+    }
+    println!("{} field rows examined", replay.field_rows);
+    Ok(())
+}
+```
+
+| Query | Evidence |
+|---|---|
+| `money(player)` | All three component properties, including pre-round writes, ordered by time, packet and zero-based field ordinal |
+| `balance_at(player, time_ms)` | Last explicit `Money` through this millisecond, including resets. An initial grant alone leaves the balance unknown. |
+| `before_rewards(info)` | Independent `EndOfRoundBeforeRewardsMoney` writes keyed by the owner info actor |
+| `writes()` | Component histories then before-rewards histories, each ordered by actor and then time, including unlinked actors |
+| `snapshots()` | One row per owner info actor and `RoundInfos` array index, ordered by that pair |
+| `purchases()` | One record per equippable with a selected purchased-item property, ordered by first component time and then actor GUID |
+
+### Reading a credit snapshot
+
+The reader checks the group's exact declarations, the whole raw parent
+and every expanded child. It preserves signed values and sparse changes.
+`info.index` is independent of `info.round_number`. The latter must match
+exactly one native `roundStarted` to supply a round window. At each update
+the info actor and a subject-bearing PlayerState must uniquely share the
+same current controller. Clears, conflicting writes at the same time and
+packet, missing evidence or a change of player can leave the element
+unlinked. Its array values and independent before-rewards evidence remain
+available. Owner links use all writes through that packet and timestamp.
+
+The two array start fields were all zero from 12.04 in the measured
+replays. Check `coverage.nonzero_start_money` and
+`coverage.nonzero_start_loadout_values` separately before interpreting
+them. Rust keeps the transmitted zeroes. The reported `start_money` comes
+only from the money component, whose declarations on 11.x lacked that
+field. No component-based starting loadout value is inferred.
+
+A round includes its start and ends just before the next start. Unchanged
+properties carry forward, with the original field ordinal. `money_low`
+uses the reported starting credit, the carried balance and the in-round
+balances outside reset boundaries. The reset interval starts at
+`switchTeams` and ends at the next strictly later round start. A second
+observed pattern has zero starting credit and a 5,000 grant at one
+(time, packet), followed by a first start write of 5,000 in the next
+window. `Reset::PairedGrant` identifies that pattern only outside a
+side switch. Excluded writes remain in the history and can supply the
+following window, except that a reset zero cannot supply starting credit.
+
+`last_money` is the final in-round balance write, even if it was a reset.
+It can differ from `info.end_of_round_money`. Keep both, and keep
+`end_money_before_rewards` and `total_money_granted` separate. The
+[reward ledger](#reward-lifetimes) tracks another source. None of these
+observations alone establishes how much was spent.
+
+### Reading a purchase
+
+`Purchase::source` identifies the first purchased-item field in physical
+order. Each property keeps its last explicit write. A missing reference
+is `None`, a clear is `Some(0)`. The transaction source is an optional
+five-bit code. `purchaseable` resolves the transmitted `Purchaseable` GUID
+through the final registry. The class path is the equippable's first actor
+record. The API adds no display name, price, payment or delivery claim.
+
+A purchase uses the last round start at or before the first write. Equal
+times choose the greatest declared number. The buyer comes directly from
+`PurchasingPlayerState`. The first equippable `Owner` can identify a
+different player through an unambiguous whole-replay body claim, including
+a body before a reconnect. `purchased_for_other` compares known account
+subjects and remains absent when either identity is unknown. The roster
+contains sensitive account evidence. Avoid publishing it.
+
+A malformed selected value, unsupported branch or skipped batch can fail
+the builder. Check the accompanying transport and decoding counters even
+on success. These histories use the main stream only.
+
+Across 1,073 replays on 29 measured builds, 189,045 snapshots and
+755,605 purchase records matched the Python economy fields after applying
+its two all-zero display masks and joining its owner subjects back to their
+unique player states. The check also compared source rows for 1,522,741
+component writes and 180,867 before-rewards writes. Of the snapshots,
+581 had no unique current player and 6,192 ended with an explicit array
+balance different from the last component balance. The Rust API retains
+both observations in those cases.
 
 ## Controller inputs and inventory
 

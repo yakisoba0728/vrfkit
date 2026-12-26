@@ -10,7 +10,8 @@
 //! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
 //! preceding field writes. [`connections`] tracks independently owned AFK and
-//! status votes. [`effects`] follows explicit gameplay-effect updates and
+//! status votes. [`economy`] collects credit histories and purchases.
+//! [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
 //! [`abilities`] follows sparse cast statistics and checks reported target
 //! increments against independently bound heals. [`targets`] links reusable
@@ -21,6 +22,7 @@
 pub mod abilities;
 mod actors;
 pub mod connections;
+pub mod economy;
 pub mod effects;
 pub mod health;
 mod identity;

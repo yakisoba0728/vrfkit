@@ -358,6 +358,17 @@ does not configure a `ReplayReader` call.
 
 ## Declaration-checked wire values
 
+For a native [credit history and purchase ledger](GAMEPLAY_API.md#credit-histories-and-purchases),
+use `gameplay::economy::read_path`. Its builder checks each selected raw
+field against packet declarations. It can share a read with other consumers.
+
+Two low-level checks are available in `vrf-decode`.
+`measured_version(branch)` accepts an exact full measured replay branch and
+returns its suffix, preserving `china-` where present. Individual routes
+can have narrower coverage. `is_zero_padded(raw, bits)` checks both the
+exact number of stored bytes and any unused high bits in the last byte.
+It makes no claim about the payload layout.
+
 Use `ReadOptions::with_wire_routes(&[Route::MultiContents])` to select
 the observations you need alongside the original field rows. Pass
 `with_wire_values(true)` to request every route. The last selection
