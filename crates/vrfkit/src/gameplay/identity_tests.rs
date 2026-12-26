@@ -653,3 +653,32 @@ fn movement_missing_misaligned_or_impossible_source_is_an_error() {
         IdentityError::MovementProvenance
     );
 }
+
+#[test]
+fn a_wake_with_a_different_class_invalidates_an_existing_body() {
+    let mut timeline = MainIdentityTimeline::new();
+    let mut character = actor(1, BODY, BODY, "open");
+    character.class_path = Some("/Game/Characters/First.First_C".into());
+    timeline
+        .observe_packet(
+            1,
+            &[actor(1, STATE, STATE, "open"), character],
+            &[declaration(1, STATE, BODY)],
+        )
+        .unwrap();
+    timeline
+        .observe_packet(2, &[actor(2, BODY, BODY, "dormant")], &[])
+        .unwrap();
+    let mut wake = actor(3, BODY, 72, "open");
+    wake.class_path = Some("/Game/Characters/Other.Other_C".into());
+    timeline.observe_packet(3, &[wake], &[]).unwrap();
+    assert_eq!(status(&timeline, BODY, 3), "resolved");
+    assert_eq!(status(&timeline, BODY, 4), "lifecycle");
+    let moves = [movement(3)];
+    let source = [provenance(2, 3)];
+    let records = batch(&moves, &source);
+    assert!(matches!(
+        timeline.movement_identity(&records, 0).unwrap().identity,
+        IdentityResolution::Unresolved(IdentityUnresolved::ConcurrentChange)
+    ));
+}

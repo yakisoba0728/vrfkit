@@ -180,8 +180,9 @@ from the Python whole-export history, which keeps earlier reconnect bodies.
 
 Only an actor `close` or replacement on an active channel ends its observed
 lifetime. `dormant` releases the channel without destroying the actor, and a
-later reopen preserves that lifetime. An open while the GUID is still active
-on a channel is conflicting lifecycle evidence, not proof of continuity.
+later reopen preserves that lifetime. A different known class on wake or an
+open while the GUID is still active on a channel makes the lifetime conflicting
+from that packet onward. Earlier queries retain the original evidence.
 After close/reuse a fresh body declaration is required; a declaration in the
 same packet as a close cannot be assigned to one side of that close.
 A declaration strictly before the new lifetime's prior end is retired from

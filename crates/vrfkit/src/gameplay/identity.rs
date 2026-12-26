@@ -1,6 +1,7 @@
 //! Main-stream identity evidence with explicit packet boundaries.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use thiserror::Error;
 use vrf_bitio::BitReader;
@@ -172,6 +173,9 @@ impl Lifetime {
 struct ActorHistory {
     lifetimes: Vec<Lifetime>,
     last_end: Option<u32>,
+    // An unresolved first open may acquire a class at a later wake.
+    // Preserve the original open unchanged for historical queries.
+    class: Option<Arc<str>>,
 }
 
 /// Most movement queries follow the latest write. Historical queries and
@@ -354,8 +358,12 @@ impl MainIdentityTimeline {
                 if let Some(life) = lives.last_mut().filter(|life| life.ended.is_none()) {
                     // Until the first conflict only the last open's channel
                     // can still hold this GUID. Dormancy leaves the open intact.
+                    if history.class.is_none() {
+                        history.class.clone_from(&row.class_path);
+                    }
+                    let class_changed = row.class_path.is_some() && history.class != row.class_path;
                     if life.conflicting_open.is_none()
-                        && self.channels.get(&life.last_channel) == Some(&guid)
+                        && (class_changed || self.channels.get(&life.last_channel) == Some(&guid))
                     {
                         life.conflicting_open = Some(row.packet_id);
                     }
@@ -364,6 +372,7 @@ impl MainIdentityTimeline {
                     if lives.is_empty() {
                         lives.reserve_exact(1);
                     }
+                    history.class.clone_from(&row.class_path);
                     lives.push(Lifetime {
                         opened: row.clone(),
                         last_channel: channel,
