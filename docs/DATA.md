@@ -1400,8 +1400,11 @@ exactly.
 The earlier 1,018-export audit resolved all plants using the full
 `SpawnedCharacter` history. The current `extract_spike_carrier.py` also
 splits proxy custody on actor-level `Instigator` changes, clears and closes.
-A proxy wake keeps its last instigator, and reopening after a close
-clears it. A typed custody reference must agree with any available raw
+Spike custody, defuse attempts and persistent effects order each actor's
+boundaries by timestamp and packet before resolving dormancy. A wake
+can move channels and keeps the proxy's last instigator. Reopening
+after a close clears it. Contradictory clocks, changed classes during
+a wake or closes on a different channel invalidate the timeline. A typed custody reference must agree with any available raw
 window. A second populated typed column, a spike owning itself, or one
 inventory component on multiple actors invalidates the join. An actor
 can still name itself as `Instigator`. As in the gunfight and economy

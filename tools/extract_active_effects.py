@@ -20,7 +20,9 @@ with null coordinates, and is counted by class.
 from __future__ import annotations
 
 import argparse
+import math
 import re
+import struct
 import sys
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -32,7 +34,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair, strict_json_loads)
-from domain_lifetimes import Dormancy, boundary_rows
+from domain_lifetimes import boundary_rows
 from wire_bits import finite_vector_text, iter_selected, require_selected_keys, require_text_columns, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -130,9 +132,8 @@ SKIPPED_PREFIXES = ("GameObject_", "Patch_", "Projectile_", "Zone_")
 def _read_events(actors_path: Path, tally: dict) -> dict:
     """Keep all boundaries of each effect GUID, including a classless close."""
     events, selected, skipped, endpoints = defaultdict(list), set(), defaultdict(set), set()
-    for guid, event, time, path, packet, channel, *coords in boundary_rows(
-            actors_path, "spawn_x", "spawn_y", "spawn_z", channel=True):
-        events[guid].append((time, -1 if packet is None else packet, channel, event, path, coords))
+    for guid, event, time, path, _, *coords in boundary_rows(actors_path, "spawn_x", "spawn_y", "spawn_z"):
+        events[guid].append((time, event, path, coords))
         if is_effect_class(path):
             selected.add(guid)
             continue
@@ -148,21 +149,16 @@ def _read_events(actors_path: Path, tally: dict) -> dict:
 
 def _instances(guid: int, events: list, tally: dict):
     """Pair one actor's boundaries, carrying its first transform across a wake."""
-    dormancy, pending, opened_on, counted = Dormancy(), None, None, False
-    for t, _, channel, event, path, coords in sorted(events, key=lambda entry: entry[:2]):
-        wake = dormancy.continues(guid, event)
-        if event == "open" and not wake:
+    pending, counted = None, False
+    for t, event, path, coords in events:
+        if event == "open":
             if pending is not None:
                 yield _row(guid, pending, None)
             pending = (t, *coords, path) if is_effect_class(path) else None
-            opened_on, counted = channel, False
+            counted = False
         elif pending is None:
             if event == "close" and is_effect_class(path):
                 tally["closes_without_open"] += 1
-        elif (path and path != pending[-1]) or (not wake and channel != opened_on):
-            raise ValueError("inconsistent effect class or channel")
-        elif wake:
-            opened_on = channel
         elif event == "close":
             yield _row(guid, pending, t)
             pending = None
@@ -186,12 +182,15 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
 
 
 MAX_FLOAT32 = float.fromhex("0x1.fffffep+127")
+SPAWN = struct.Struct("<3f")
 
 
 def _row(guid: int, open_rec: tuple, close_ms):
     open_ms, x, y, z, cp = open_rec
-    if (x, y, z) != (None, None, None) and not all(
-            type(v) in (int, float) and abs(v) <= MAX_FLOAT32 for v in (x, y, z)):
+    point = (x, y, z)
+    if point != (None, None, None) and (
+            not all(type(v) in (int, float) and abs(v) <= MAX_FLOAT32 for v in point)
+            or SPAWN.unpack(SPAWN.pack(*point)) != point):
         raise ValueError("expected three finite float32 spawn coordinates")
     return {
         "actor_net_guid": guid, "class_path": cp, "effect_type": classify(cp),
@@ -214,10 +213,13 @@ def _component(movement, key, axes=("x", "y", "z")):
     value = movement.get(key)
     if value is None:
         return {}
-    if not isinstance(value, dict) or not all(
-            type(value.get(k)) in (int, float) and abs(value[k]) <= sys.float_info.max for k in axes):
-        raise ValueError("expected a complete finite movement component")
-    return value
+    result = {}
+    for axis in axes:
+        number = value.get(axis)
+        if type(number) not in (int, float) or not math.isfinite(number) or float(number) != number:
+            raise ValueError("expected a complete finite movement component")
+        result[axis] = float(number)
+    return result
 
 
 def tracks(export: Path) -> tuple[list[dict], Counter]:
@@ -248,7 +250,7 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                 if row["foreign"] or not isinstance(value, str):
                     raise ValueError("no text value")
                 if out["source"] == "ReplicatedMovement":
-                    movement = strict_json_loads(value)
+                    movement = strict_json_loads(value, preserve_negative_zero=True)
                     location = _component(movement, "location")
                     velocity = _component(movement, "linear_velocity")
                     rotation = _component(movement, "rotation", ("pitch", "yaw", "roll"))

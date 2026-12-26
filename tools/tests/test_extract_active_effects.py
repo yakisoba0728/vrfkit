@@ -85,6 +85,23 @@ class DormantCloseTests(TempDirTestCase):
                 replace_column_value(export / "actors.parquet", key, bad)
                 effects.build_with_tally(export)
 
+    def test_spawn_coordinates_must_round_trip_as_wire_float32(self):
+        for value in (2**24 + 1, 1.0 + 2**-25, 2**-150):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                export = _export(self.root, [(7, "open", 100)])
+                replace_column_value(export / "actors.parquet", "spawn_x", value)
+                effects.build_with_tally(export)
+
+    def test_later_effect_event_requires_a_later_packet(self):
+        export = _export(self.root, [(7, "open", 100), (7, "close", 200)])
+        path = export / "actors.parquet"
+        table = read_parquet(path)
+        for packet in (3, 4):
+            with self.subTest(packet=packet), self.assertRaises(ValueError):
+                pq.write_table(table.append_column("packet_id", [pa.array([4, packet])]), path)
+                effects.build_with_tally(export)
+
+
     def test_completely_absent_spawn_is_distinct_from_a_partial_position(self):
         export = _export(self.root, [(7, "open", 100), (7, "close", 200)])
         for key in ("spawn_x", "spawn_y", "spawn_z"):
@@ -404,6 +421,26 @@ class TracksTests(TempDirTestCase):
                 self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT)])
                 replace_column_value(self.export / "fields.parquet", key, bad)
                 effects.tracks(self.export)
+
+    def test_rounded_track_coordinates_are_untyped_and_signed_zero_survives_parquet(self):
+        import math
+
+        self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT.replace("-339", str(number)))
+                            for number in (2**53 + 1, -(2**53 + 1), 2**53 + 2, "-0")])
+        target = self.root / "tracks.parquet"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.export, "--out",
+                                       self.root / "effects.parquet", "--tracks", target)
+        self.assertEqual(code, 0, stderr)
+        rows = read_parquet(target).to_pylist()
+        self.assertEqual(len(rows), 4)
+        with self.subTest("loss"):
+            self.assertIn("untyped rows, kept with null coordinates: 2", stdout)
+        for row in rows[:2]:
+            with self.subTest(time=row["time_ms"]):
+                self.assertTrue(all(row[axis] is None for axis in effects.TRACK_AXES))
+        self.assertEqual(rows[2]["x"], 2**53 + 2)
+        self.assertEqual(math.copysign(1.0, rows[3]["x"]), -1.0)
+
 
     def test_invalid_movement_json_cannot_supply_a_plausible_track(self):
         for text in ('{"location":{"x":0,"x":1}}', '{"location":{"x":1},"other":1e309}', DEEP_JSON):

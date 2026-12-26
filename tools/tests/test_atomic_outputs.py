@@ -737,8 +737,9 @@ class AtomicOutputTests(TempDirTestCase):
     def test_parquet_scripts_report_write_failures_without_a_traceback(self):
         root = self.tmp()
         (root / "manifest.json").write_bytes(b"{}")
-        actors = (*extract_spike_carrier.ACTOR_COLUMNS, "spawn_x", "spawn_y", "spawn_z")
-        fields = (*extract_spike_carrier.FIELD_COLUMNS, "value_str")
+        actors = ("time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z")
+        fields = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                  "group_path", "field_name", "value_i64", "value_str")
         for name, columns in (("fields", fields), ("actors", actors)):
             pq.write_table(pa.table({k: [] for k in columns}), root / f"{name}.parquet")
 

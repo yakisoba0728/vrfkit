@@ -665,6 +665,26 @@ class BombCloseTests(SpikeFixture):
         self.assertEqual((new["outcome"], new["section_at_start"], new["time_remaining_at_start"]),
                          ("completed", None, None))
 
+    def test_dormancy_is_resolved_in_packet_order_before_joining_a_defuse(self):
+        self.write([*self.base_rows(), *flat(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            defuse_state(7000, 80, 2))])
+        self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS),
+                        (BOMB_1, "open", 6500, 70, TIMED_CLASS),
+                        (BOMB_1, "dormant", 6500, 60, TIMED_CLASS))
+        attempt, = spike.build(self.export)["defuse_attempts"]
+        self.assertEqual((attempt["outcome"], attempt["duration_ms"]), ("completed", 1000))
+
+    def test_invalid_wake_or_incomparable_clocks_do_not_bind_attempts_to_a_bomb(self):
+        self.write(self.base_rows())
+        for packet, name in ((59, TIMED_CLASS), (60, TIMED_CLASS), (70, "/DifferentClass")):
+            with self.subTest(packet=packet, name=name), self.assertRaises(ValueError):
+                self.actor_rows((BOMB_1, "open", 5000, 40, TIMED_CLASS),
+                                (BOMB_1, "dormant", 6500, 60, TIMED_CLASS),
+                                (BOMB_1, "open", 6900, packet, name))
+                spike.build(self.export)
+
+
     def test_dormancy_preserves_the_open_attempt_and_its_section(self):
         self.write([*self.base_rows(), *flat(
             defuse_state(6000, 50, 1, defuser=A["pawn"]),

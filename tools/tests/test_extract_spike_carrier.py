@@ -478,6 +478,22 @@ class ReconnectedCarrierTests(TempDirTestCase):
                          [(100, 300), (300, 500), (1948300, None)])
         self.assertIsNone(spike.carrier_at(result, 1000))
 
+    def test_proxy_references_cannot_survive_a_wake_with_conflicting_actor_identity(self):
+        for event, channel, path in (("dormant", 4, WINGMAN), ("close", 4, WINGMAN), ("open", 4, WRAITH)):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                root = self.export()
+                actors = read_parquet(root / "actors.parquet").to_pylist()
+                for row in actors:
+                    row["channel_index"] = row["actor_net_guid"]
+                proxy = actors[2]
+                proxy["class_path"] = WINGMAN
+                if event == "open":
+                    actors.append(dict(proxy, event="dormant", time_ms=450))
+                actors.append(dict(proxy, event=event, channel_index=channel, time_ms=500, class_path=path))
+                pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
+                spike.build(root)
+
+
     def test_proxy_wake_keeps_its_instigator_and_a_new_lifetime_does_not(self):
         for event, expected in [("dormant", 1510), ("close", None)]:
             with self.subTest(event=event):
@@ -670,7 +686,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
         rows = actors.to_pylist()
         for row in rows:
             row["packet_id"] = row["time_ms"]
-        rows.append(dict(rows[1], time_ms=1948300, packet_id=4, event="close",
+        rows.append(dict(rows[1], time_ms=1948300, packet_id=1948299, event="close",
                          class_path=None))
         schema = actors.schema.append(pa.field("packet_id", pa.uint32()))
         pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / "actors.parquet")

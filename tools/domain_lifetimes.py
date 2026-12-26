@@ -166,11 +166,15 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False,
     return active
 
 
-def boundary_rows(path, *extra, channel=False):
-    """Projected actor events. Legacy exports may omit packet and channel columns."""
+def boundary_rows(path, *extra):
+    """Actor events in lifetime order, folding wakes into the initial open.
+
+    Resolve dormancy after sorting each actor. Legacy exports can omit the
+    packet or channel. A later timestamp cannot precede a known earlier packet.
+    """
     with pq.ParquetFile(path, pre_buffer=False) as source:
         available = source.schema_arrow.names
-    optional = ("packet_id", "channel_index") if channel else ("packet_id",)
+    optional = ("packet_id", "channel_index")
     columns = [*ACTOR_COLUMNS, *extra, *(key for key in optional if key in available)]
     wanted = pa.array(["open", "dormant", "close"])
     table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
@@ -179,8 +183,28 @@ def boundary_rows(path, *extra, channel=False):
     for key in optional:
         if key not in table:
             table[key] = [None] * len(table["event"])
-    order = ("actor_net_guid", "event", "time_ms", "class_path", *optional, *extra)
-    return zip(*(table[k] for k in order), strict=True)
+    order = ("actor_net_guid", "time_ms", "packet_id", "channel_index", "event", "class_path", *extra)
+    histories = defaultdict(list)
+    for guid, time, packet, *record in zip(*(table[k] for k in order), strict=True):
+        histories[guid].append((time, -1 if packet is None else packet, *record))
+    dormancy = Dormancy()
+    for guid, events in histories.items():
+        active = previous = None
+        for time, packet, channel, event, name, *values in sorted(events, key=itemgetter(0, 1)):
+            if packet != -1:
+                if previous and time != previous[0] and packet <= previous[1]:
+                    raise ValueError("inconsistent actor time and packet order")
+                previous = time, packet
+            wake = dormancy.continues(guid, event)
+            if active and (wake or event != "open"):
+                if (name and active[0] and name != active[0]) or (not wake and channel != active[1]):
+                    raise ValueError("inconsistent actor class or channel")
+            if event == "open":
+                active = (active[0] if wake else name), channel
+            elif event == "close":
+                active = None
+            if not wake:
+                yield guid, event, time, name, None if packet == -1 else packet, *values
 
 
 def actor_boundaries(path):
@@ -189,9 +213,9 @@ def actor_boundaries(path):
     Opens precede the fields of a packet and closes follow them. On a legacy
     export without actor packet IDs the same rule covers the whole millisecond.
     """
-    events, dormancy = defaultdict(list), Dormancy()
+    events = defaultdict(list)
     for guid, event, time, name, packet in boundary_rows(path):
-        if dormancy.continues(guid, event) or event == "dormant":
+        if event == "dormant":
             continue
         order = -1 if event == "open" else END_OF_PACKET
         events[guid].append(((time, order if packet is None else packet, order), event, name))
