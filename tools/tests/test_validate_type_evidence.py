@@ -84,6 +84,14 @@ class SpecificationScopeTests(TempDirTestCase):
         self.assertEqual(sorted(report["fields"]), ["a::x", "b::y"])
         self.assertEqual(report["missing"], [])
 
+    def test_distinct_keys_cannot_collapse_into_the_same_report_label(self):
+        spec = {"group": "a", "field": "b::c", "type": "Int32"}
+        with self.assertRaisesRegex(InputError, "label"):
+            check_specifications([spec, {**spec, "group": "a::b", "field": "c"}])
+        with self.assertRaisesRegex(InputError, "label"):
+            check_specifications([{**spec, "field": "x::checksum=1"},
+                                  {**spec, "field": "x", "checksum": 1}])
+
     def test_the_prefilter_keeps_only_specified_groups_and_fields_in_order(self):
         table = pa.table({
             "group_path": pa.array(["g", "g", "h", "g", "h"]).dictionary_encode(),
@@ -443,6 +451,32 @@ class FieldTableInputTests(TempDirTestCase):
                 with self.assertRaisesRegex(InputError, key):
                     validate(root, self.SPEC)
 
+    def test_invalid_handle_and_checksum_never_identify_an_overlay(self):
+        root = self.tmp()
+        write_rows(root, [row("g", "f", *VALID)])
+        columns = dict(group_path=["g"], field_name=["f"], handle=[1], compatible_checksum=[1],
+                       bit_count=[32], raw_bits=[VALID[0]])
+        for name in ("compatible_checksum", "handle"):
+            for value in (True, 1.0, -1, 1 << 32, [1]):
+                with self.subTest(name=name, value=value):
+                    pq.write_table(pa.table({**columns, name: [value]}), root / "fields.parquet")
+                    with self.assertRaisesRegex(InputError, name):
+                        validate(root, [{**self.SPEC[0], "checksum": 1}])
+
+    def test_empty_ambiguous_table_is_rejected_before_row_selection(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        path = root / "fields.parquet"
+        table = pq.read_table(path).slice(0, 0)
+        pq.write_table(table.append_column("raw_bits", table["raw_bits"]), path)
+        with self.assertRaisesRegex(InputError, "raw_bits"):
+            validate(root, self.SPEC)
+
+    def test_wrong_primitive_projection_cannot_match_by_numeric_coercion(self):
+        for name, exported, decoded in (("Bool", 1, True), ("Byte", False, 0), ("Int32", 1.0, 1),
+                                        ("Double", 1, 1.0)):
+            with self.subTest(type=name):
+                self.assertFalse(exported_matches(name, exported, decoded))
+
     def test_integer_widths_and_unrelated_nulls_do_not_change_evidence_scope(self):
         root = write_rows(self.tmp(), [row("g", "f", *VALID)])
         table = pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
@@ -474,6 +508,29 @@ class SpecificationFileTests(TempDirTestCase):
                      "public_fixture_type_evidence.json", "scoped_type_evidence.json"):
             with self.subTest(name):
                 self.assertTrue(check_specifications(load_specifications(TOOLS / "fixtures" / name)))
+
+    def test_malformed_scoped_rpc_names_are_input_errors_before_rendering(self):
+        root, spec = self.fixture()
+        good = {"group": "Class:Function", "field": "member", "checksum": 7, "type": "Int32"}
+        for key, value in (("field", None), ("field", 3), ("field", ""), ("group", [":"]),
+                           ("group", "Class:"), ("group", ":Function")):
+            with self.subTest(key=key, value=value):
+                spec.write_text(json.dumps({"entries": [{**good, key: value}]}), encoding="utf-8")
+                with self.assertRaises(InputError):
+                    load_specifications(spec)
+
+    def test_non_json_typed_columns_do_not_leave_an_incomplete_report(self):
+        root, spec = self.fixture()
+        path, out = root / "a" / "fields.parquet", root / "report.json"
+        table = pq.read_table(path)
+        index = table.schema.get_field_index("value_i64")
+        for value in (b"opaque", [1, 2]):
+            pq.write_table(table.set_column(index, "value_i64", pa.array([value])), path)
+            with self.subTest(value=value):
+                code, stdout, stderr = run_cli(main, root, spec, "--compare-typed", "--output", out)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("value_i64", stderr)
+                self.assertEqual(json.loads(out.read_bytes())["status"], "error")
 
     def test_the_scoped_fixture_is_read_in_the_exported_spelling(self):
         specs = load_specifications(TOOLS / "fixtures" / "scoped_type_evidence.json")
@@ -955,6 +1012,19 @@ class DecodeExactTests(TempDirTestCase):
         ):
             with self.subTest(wrong=wrong):
                 self.assertFalse(exported_matches("UniqueNetIdRepl", wrong, decoded))
+
+    def test_typed_json_flags_counters_and_vector_axes_do_not_coerce_booleans(self):
+        raw, width, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(raw), width, "RepMovementByte")
+        for wrong in (text.replace('"roll":0', '"roll":false'),
+                      text.replace('"rep_physics":false', '"rep_physics":0'),
+                      text.replace('"roll":0', '"roll":0,"other":0'),
+                      text.replace('"rep_physics":false', '"other":1,"rep_physics":false')):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(rep_movement_matches(wrong, decoded), (False, None))
+        self.assertFalse(exported_matches("FTextTree", '{"nested":[{"flag":1}]}',
+                                          {"nested": [{"flag": True}]}))
+        self.assertFalse(exported_matches("UniqueNetIdRepl", '{"prefix":true}', {"prefix": 1}))
 
     def test_duplicate_and_nonfinite_typed_json_never_matches(self):
         hex_bits, bits, text = DIVEBOMB_BYTE
