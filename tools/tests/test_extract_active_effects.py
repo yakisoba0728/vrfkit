@@ -49,6 +49,50 @@ class DormantCloseTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
+    def test_same_tick_lifetime_uses_packet_order_and_the_class_from_the_open(self):
+        export = _export(self.root, [(7, "open", 100), (7, "close", 100)])
+        path = export / "actors.parquet"
+        table = read_parquet(path).append_column("packet_id", [pa.array([2, 3])])
+        table = table.set_column(3, "class_path", pa.array([CLASS, None]))
+        pq.write_table(table.take([1, 0]), path)
+        (instance,), tally = effects.build_with_tally(export)
+        self.assertEqual((instance["duration_ms"], tally["closes_without_open"]), (0, 0))
+
+        table = table.set_column(3, "class_path", pa.array([CLASS, CLASS]))
+        pq.write_table(table.take([1, 0]), path)
+        (instance,), tally = effects.build_with_tally(export)
+        self.assertEqual((instance["duration_ms"], tally["closes_without_open"]), (0, 0))
+
+    def test_dormant_wake_moves_the_channel_but_cannot_change_effect_class(self):
+        export = _export(self.root, [(7, "open", 100), (7, "dormant", 200),
+                                      (7, "open", 300), (7, "close", 400)])
+        path = export / "actors.parquet"
+        table = read_parquet(path).append_column("channel_index", [pa.array([3, 3, 8, 8])])
+        pq.write_table(table, path)
+        self.assertEqual(effects.build_with_tally(export)[0][0]["duration_ms"], 300)
+        for key, values in (("class_path", [CLASS, CLASS, PHOENIX_WALL, PHOENIX_WALL]),
+                            ("channel_index", [3, 3, 8, 3])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                pq.write_table(table.set_column(table.schema.get_field_index(key), key, pa.array(values)), path)
+                effects.build_with_tally(export)
+
+    def test_actor_keys_and_complete_finite_float32_spawns_are_required(self):
+        for key, bad in (("actor_net_guid", -1), ("actor_net_guid", 7.), ("time_ms", 1.),
+                         ("time_ms", 2**32), ("spawn_x", None), ("spawn_y", 1e100),
+                         ("spawn_y", True), ("spawn_z", float("nan")), ("spawn_z", float("inf"))):
+            with self.subTest(key=key, value=bad), self.assertRaises(ValueError):
+                export = _export(self.root, [(7, "open", 100)])
+                replace_column_value(export / "actors.parquet", key, bad)
+                effects.build_with_tally(export)
+
+    def test_completely_absent_spawn_is_distinct_from_a_partial_position(self):
+        export = _export(self.root, [(7, "open", 100), (7, "close", 200)])
+        for key in ("spawn_x", "spawn_y", "spawn_z"):
+            replace_column_value(export / "actors.parquet", key, None)
+        (instance,), _ = effects.build_with_tally(export)
+        self.assertEqual([instance[key] for key in ("spawn_x", "spawn_y", "spawn_z")], [None] * 3)
+        self.assertEqual(instance["duration_ms"], 100)
+
     def test_a_dormant_actor_does_not_end_its_effect_instance(self):
         """Dormancy is not destruction: the instance stays open-ended."""
         rows = effects.build_with_tally(_export(self.root, [(7, "open", 100), (7, "dormant", 500)]))[0]
@@ -331,6 +375,35 @@ class TracksTests(TempDirTestCase):
         # "{}" is well formed JSON with no position: null, but not untyped.
         self.assertEqual(dict(untyped), {"Projectile_Wushu_4_Smoke_C": len(bad) - 1,
                                          "Wall_Manager_C": len(wall_bad)})
+
+    def test_partial_coordinates_and_bad_rotations_do_not_publish_positions(self):
+        bad = ['{"location":{"x":1,"z":2}}', MOVEMENT.replace('"x":643', '"x":null'),
+               MOVEMENT.replace('"yaw":310.78125', '"yaw":null'),
+               MOVEMENT.replace('"pitch":1.4', '"pitch":true')]
+        self._write_tracks([(SMOKE, "ReplicatedMovement", text) for text in bad])
+        rows, untyped = effects.tracks(self.export)
+        self.assertEqual(sum(untyped.values()), len(bad))
+        for row in rows:
+            self.assertTrue(all(row[key] is None for key in ("x", "y", "z", "vx", "vy", "vz", "yaw")))
+
+    def test_contradictory_track_projections_clear_the_whole_position(self):
+        path = self.export / "fields.parquet"
+        table = read_parquet(path)
+        for key, val in (("value_bool", False), ("value_i64", 0), ("value_f64", 0.), ("object_net_guid", 2)):
+            with self.subTest(key=key):
+                pq.write_table(table.append_column(key, [pa.array([val] * 4)]), path)
+                rows, untyped = effects.tracks(self.export)
+                self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 2, "Wall_Manager_C": 1})
+                self.assertEqual([r["packet_id"] for r in rows], [1, 2, 3])
+                for row in rows:
+                    self.assertTrue(all(row[axis] is None for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw")))
+
+    def test_track_coordinates_need_unsigned_integer_ids_and_clocks(self):
+        for key, bad in (("time_ms", -1), ("packet_id", 0.), ("actor_net_guid", 2**32)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT)])
+                replace_column_value(self.export / "fields.parquet", key, bad)
+                effects.tracks(self.export)
 
     def test_invalid_movement_json_cannot_supply_a_plausible_track(self):
         for text in ('{"location":{"x":0,"x":1}}', '{"location":{"x":1},"other":1e309}', DEEP_JSON):

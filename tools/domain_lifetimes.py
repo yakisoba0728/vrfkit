@@ -141,23 +141,31 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False)
     return active
 
 
+def boundary_rows(path, *extra, channel=False):
+    """Projected actor events. Legacy exports may omit packet and channel columns."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        available = source.schema_arrow.names
+    optional = ("packet_id", "channel_index") if channel else ("packet_id",)
+    columns = [*ACTOR_COLUMNS, *extra, *(key for key in optional if key in available)]
+    wanted = pa.array(["open", "dormant", "close"])
+    table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
+                          u32_keys=("actor_net_guid", "time_ms"), nullable_u32=optional,
+                          text_columns=("event", "class_path"))
+    for key in optional:
+        if key not in table:
+            table[key] = [None] * len(table["event"])
+    order = ("actor_net_guid", "event", "time_ms", "class_path", *optional, *extra)
+    return zip(*(table[k] for k in order), strict=True)
+
+
 def actor_boundaries(path):
     """One timeline of lifetime boundaries per GUID. A wake continues its open.
 
     Opens precede the fields of a packet and closes follow them. On a legacy
     export without actor packet IDs the same rule covers the whole millisecond.
     """
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        packets = "packet_id" in source.schema_arrow.names
-    columns = [*ACTOR_COLUMNS, *(["packet_id"] if packets else [])]
-    wanted = pa.array(["open", "dormant", "close"])
-    table = read_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, wanted),
-                          u32_keys=("actor_net_guid", "time_ms"), nullable_u32=("packet_id",),
-                          text_columns=("event", "class_path"))
     events, dormancy = defaultdict(list), Dormancy()
-    for guid, event, time, name, packet in zip(
-            table["actor_net_guid"], table["event"], table["time_ms"], table["class_path"],
-            table.get("packet_id", [None] * len(table["event"])), strict=True):
+    for guid, event, time, name, packet in boundary_rows(path):
         if dormancy.continues(guid, event) or event == "dormant":
             continue
         order = -1 if event == "open" else END_OF_PACKET
