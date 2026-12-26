@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod effects;
+pub mod gameplay_effects;
 pub mod replay;
 mod test_dir;
 pub use test_dir::TestDir;

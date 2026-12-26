@@ -119,15 +119,24 @@ pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, E
     if payload.len() != (bit_count as usize).div_ceil(8) {
         return Err(Error::Window);
     }
-    let mut r = BitReader::with_bit_len(payload, bit_count.into())?;
+    decode_reader(BitReader::with_bit_len(payload, bit_count.into())?, window)
+}
+
+/// Return the complete body of one measured ClassNetCache window after
+/// checking the 37-slot handle and the exact, minimally encoded bit count.
+/// A retained child can be compared against these bits before decoding.
+pub fn class_net_cache_body(mut r: BitReader<'_>) -> Result<BitReader<'_>, Error> {
+    if r.read_serialized_int(CNC_SLOTS)? != 1 || u64::from(packed(&mut r)?) != r.bits_remaining() {
+        return Err(Error::Window);
+    }
+    Ok(r)
+}
+
+/// Decode exactly the remaining bits, including an optional ClassNetCache
+/// prefix selected from the source. The window may start inside a byte.
+pub fn decode_reader(mut r: BitReader<'_>, window: Window) -> Result<Delta, Error> {
     if window == Window::ClassNetCache {
-        if r.read_serialized_int(CNC_SLOTS)? != 1 {
-            return Err(Error::Window);
-        }
-        let count = packed(&mut r)?;
-        if u64::from(count) != r.bits_remaining() {
-            return Err(Error::Window);
-        }
+        r = class_net_cache_body(r)?;
     }
     let header = read_header(&mut r, ChecksumMode::Absent).ok_or(Error::Header)?;
     if header.num_changed > MAX_COUNT || header.num_deletes > MAX_COUNT {

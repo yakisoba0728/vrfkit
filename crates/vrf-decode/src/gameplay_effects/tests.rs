@@ -1,110 +1,41 @@
 use super::*;
+use vrf_testkit::gameplay_effects::{attributes, body, context, fields, header, modifiers, tail};
 use vrf_testkit::{BitWrite, BitWriter};
-
-fn member(b: &mut BitWriter, handle: u32, payload: &[bool]) {
-    b.int_packed(handle + 1)
-        .int_packed(payload.len() as u32)
-        .extend_bits(payload);
-}
-
-fn header() -> BitWriter {
-    let mut b = BitWriter::new();
-    b.bit(true).i32(9).i32(7).i32(1).i32(1).i32(55).i32(91);
-    b
-}
-
-fn attributes(name: &str, guid: u32) -> BitWriter {
-    let mut b = BitWriter::new();
-    b.int_packed(1).int_packed(1);
-    member(&mut b, 28, BitWriter::new().fstring("Example"));
-    member(
-        &mut b,
-        29,
-        BitWriter::new()
-            .i32(1)
-            .bit(false)
-            .fstring(name)
-            .i32(0)
-            .int_packed(guid),
-    );
-    member(&mut b, 30, BitWriter::new().int_packed(191));
-    member(&mut b, 31, BitWriter::new().f32(-0.25));
-    b.int_packed(0).int_packed(0);
-    b
-}
-
-fn context(mask: u8, extra: u8) -> BitWriter {
-    let mut b = BitWriter::new();
-    b.bits(3, 9).bits(mask.into(), 7);
-    if mask & 1 != 0 {
-        b.int_packed(1234);
-    }
-    if mask & 2 != 0 {
-        b.int_packed(5678);
-    }
-    b.bits(extra.into(), 2);
-    if extra & 1 != 0 {
-        b.u32(11);
-    }
-    if extra & 2 != 0 {
-        b.int_packed(20_000);
-    }
-    b
-}
-
-fn modifiers() -> BitWriter {
-    let mut b = BitWriter::new();
-    b.int_packed(2);
-    for (i, value) in [(1, 0.25), (2, -0.5)] {
-        b.int_packed(i);
-        member(&mut b, 39, BitWriter::new().f32(value));
-        b.int_packed(0);
-    }
-    b.int_packed(0);
-    b
-}
-
-fn fields() -> Vec<(u32, BitWriter)> {
-    let mut b = Vec::new();
-    let mut add = |h, v: &BitWriter| b.push((h, v.clone()));
-    add(26, BitWriter::new().int_packed(301));
-    add(27, &attributes("Example", 191));
-    add(33, BitWriter::new().f32(4.25));
-    add(34, BitWriter::new().f32(0.125));
-    add(35, BitWriter::new().f32(1.0));
-    add(36, &vec![true]);
-    add(37, &vec![true]);
-    add(38, &modifiers());
-    add(41, BitWriter::new().i32(3));
-    add(42, &vec![false; 16]);
-    add(45, &context(3, 3));
-    add(46, BitWriter::new().f32(1.5));
-    add(47, &vec![false; 2]);
-    add(48, &vec![false; 16]);
-    add(51, BitWriter::new().f32(67.0));
-    b
-}
-
-fn body(items: &[(u32, BitWriter)]) -> BitWriter {
-    let mut b = header();
-    for (h, bits) in items {
-        member(&mut b, *h, bits);
-    }
-    b.int_packed(0);
-    b
-}
-
-fn tail(h: u32, b: &BitWriter) -> BitWriter {
-    let mut t = BitWriter::new();
-    t.serialized_int(h, 37)
-        .int_packed(b.bit_len())
-        .extend_bits(b);
-    t
-}
 
 fn read(b: &BitWriter, window: Window) -> Result<Delta, Error> {
     let (data, count) = b.finish();
     decode(&data, count, window)
+}
+
+#[test]
+fn reader_decodes_only_the_remaining_window_at_every_alignment() {
+    let b = body(&fields());
+    let expected = read(&b, Window::Body).unwrap();
+    for (bits, kind) in [(&b, Window::Body), (&tail(1, &b), Window::ClassNetCache)] {
+        for offset in 0..8 {
+            let (data, end) = BitWriter::new()
+                .repeat(true, offset)
+                .extend_bits(bits)
+                .bit(true)
+                .finish();
+            for extra in [-1i64, 0, 1] {
+                let len = (i64::from(end) - 1 + extra) as u64;
+                let mut r = BitReader::with_bit_len(&data, len).unwrap();
+                r.skip_bits(offset as u64).unwrap();
+                if extra == 0 && kind == Window::ClassNetCache {
+                    let checked = class_net_cache_body(r.clone()).unwrap();
+                    assert_eq!(checked.bits_remaining(), u64::from(b.bit_len()));
+                    assert_eq!(decode_reader(checked, Window::Body).unwrap(), expected);
+                }
+                let value = decode_reader(r, kind);
+                if extra == 0 {
+                    assert_eq!(value.as_ref().unwrap(), &expected);
+                } else {
+                    assert!(value.is_err());
+                }
+            }
+        }
+    }
 }
 
 #[test]
