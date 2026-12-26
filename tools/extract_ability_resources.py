@@ -150,7 +150,7 @@ class Report:
                 self.counts["restorations_with_ultimate"] += bool(data["ultimate_rows"])
         return limits
 
-    def run(self, export, saved):
+    def run(self, export, saved, *, collect=()):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
@@ -165,7 +165,7 @@ class Report:
         resources, signals = resource_stream.Resources(roster), Signals(roster)
         fields = PendingRows(resources.mask)
         respawns = PendingRows(signals.life_mask())
-        for name, record in stream.records(export, fields, respawns):
+        for name, record in stream.records(export, fields, respawns, *collect):
             self.emit(name, record)
         casts, game = self._casts(context)
         history = History(resources.records(fields, context, self.emit), roster.actors)
@@ -196,19 +196,20 @@ class Report:
         return roster.build
 
 
-def write(export, stage, saved):
+def write(export, stage, saved, *, collect=()):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
-        build = report.run(export, saved)
+        build = report.run(export, saved, collect=collect)
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
             "counts": report.counts, "rejection_reasons": report.reasons,
             "timing_window_ms": WINDOW_MS, "death_window_ms": MAX_REPLICATION_LAG_MS,
             **report_hashes(stage, SOURCES)}
 
 
-def extract(export, out, *, with_checkpoints=False):
+def extract(export, out, *, with_checkpoints=False, collect=()):
     inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".resources-")
+    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints, collect=collect),
+                         prefix=".resources-")
 
 
 def main(argv=None):

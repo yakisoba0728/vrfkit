@@ -55,11 +55,11 @@ class Edges:
                 self.rows.append(edge)
 
     @classmethod
-    def read(cls, export, manifest, actors):
+    def read(cls, export, manifest, actors, *, collected=None):
         if not actors:
             return cls((), actors)
         reasons = Counter()
-        with closing(observations(export, manifest, Counter(), reasons)) as stream:
+        with closing(observations(export, manifest, Counter(), reasons, collected=collected)) as stream:
             out = cls(stream, actors)
         out.rejected.update(reasons)
         return out

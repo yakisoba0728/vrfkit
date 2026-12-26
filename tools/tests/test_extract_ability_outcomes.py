@@ -161,6 +161,11 @@ class OutcomeTests(TempDirTestCase):
         return SimpleNamespace(doc=doc, counts=doc["counts"], path=dst,
                                **{name: load(dst, name) for name in tool.OUTPUTS})
 
+    def test_ability_scan_collects_health_calls_and_fallback_matches(self):
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            tool.extract, fixture(self.tmp(), sequence()), 2, 3, limit="extract_ability_outcomes.PENDING_LIMIT")
+        self.assertGreater(receipt["counts"]["heals"], 0)
+
     def test_sparse_target_changes_preserve_exact_scope_and_first_clock(self):
         rows = sequence()
         report = self.report(rows)

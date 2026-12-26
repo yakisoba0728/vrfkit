@@ -182,9 +182,10 @@ def _mask(batch):
                      pc.is_in, MASK_NAMES)
 
 
-def pending_rows():
+def pending_rows(*, limit_bytes=None):
     """Collect input rows during a wider fields scan without decoding them yet."""
-    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT, presence=OTHER_TYPED)
+    limit = PENDING_LIMIT if limit_bytes is None else limit_bytes
+    return PendingTuples(_mask, COLUMNS, limit_bytes=limit, presence=OTHER_TYPED)
 
 
 def _observations(export, build, declared, counts, reasons, collected):

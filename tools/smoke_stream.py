@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from contextlib import closing
 import math
 
 import numpy as np
@@ -13,7 +14,7 @@ from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
@@ -90,10 +91,18 @@ def _mask(roster):
     return select
 
 
-def observed(export, roster):
+def pending_rows(roster, limit_bytes):
+    return PendingTuples(_mask(roster), FIELDS, limit_bytes=limit_bytes)
+
+
+def observed(export, roster, *, pending=None):
     reader = Decoder(roster)
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(roster), probe_columns=PROBE):
-        yield reader.observe(i, row)
+    path = export / "fields.parquet"
+    rows = (iter_selected(path, FIELDS, _mask(roster), probe_columns=PROBE)
+            if pending is None else pending.dict_rows(path))
+    with closing(rows):
+        for i, row in rows:
+            yield reader.observe(i, row)
 
 
 class Samples(Movement):

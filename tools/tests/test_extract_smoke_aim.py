@@ -158,6 +158,16 @@ class SmokeReport(TempDirTestCase):
                     self.assertEqual(r["counts"][path.stem], len(b.splitlines()))
         return out, r["counts"], r["rejection_reasons"]
 
+    def test_resource_scan_collects_smoke_and_controls_and_fallback_matches(self):
+        rows = sequence()
+        src = fixture(self.tmp(), rows)
+        snapshot(src, rows)
+        receipt, _ = self.assert_fields_passes_and_fallback(
+            lambda source, out: tool.extract(source, out, with_checkpoints=True),
+            src, (1, 2), (3, 2), limit="extract_smoke_aim.PENDING_LIMIT")
+        self.assertGreater(receipt["counts"]["controller_calls"], 0)
+        self.assertGreater(receipt["counts"]["observations"], 0)
+
     def test_end_to_end(self):
         rows = sequence()
         out, counts, reasons = self.report(rows, saved=True)
