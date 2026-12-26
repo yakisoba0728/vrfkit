@@ -26,7 +26,7 @@ import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, iter_selected, require_u32_keys, text, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, require_u32_keys, text_mask
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
 PENDING_LIMIT = 64 << 20  # Shared across the input, clock and optional effect selections.
@@ -48,11 +48,12 @@ def _fields(export, *, collect=()):
     state_fields = pa.array([wire.SPAWN, *wire.POINTS])
 
     def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
-        user = pc.equal(group, wire.USER)
-        target = pc.and_(pc.equal(group, wire.USABLE),
-                         pc.or_(pc.starts_with(name, wire.AUTH), pc.equal(name, "HighestProgress")))
-        state = pc.and_(pc.is_in(group, value_set=state_paths), pc.is_in(name, value_set=state_fields))
+        user = text_mask(batch, "group_path", pc.equal, wire.USER)
+        target = pc.and_(text_mask(batch, "group_path", pc.equal, wire.USABLE),
+                         text_mask(batch, "field_name", lambda n: pc.or_(
+                             pc.starts_with(n, wire.AUTH), pc.equal(n, "HighestProgress"))))
+        state = pc.and_(text_mask(batch, "group_path", pc.is_in, state_paths),
+                        text_mask(batch, "field_name", pc.is_in, state_fields))
         return pc.or_kleene(user, pc.or_kleene(state, target))
 
     return iter_selected(export / "fields.parquet", COLUMNS, mask, collect=collect)
