@@ -304,6 +304,35 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(guard.replay_path("b"), guard.VRF_DIR / "b.VRF")
         self.assertEqual(guard.replay_path("a"), guard.VRF_DIR / "a.vrf")
 
+    def test_directories_are_not_replays(self):
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        (guard.VRF_DIR / "b.vrf").mkdir()
+        self.assertEqual(guard.discover(), ["a"])
+
+    def test_ambiguous_suffixes_do_not_choose_an_input(self):
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        (guard.VRF_DIR / "b.VRF").write_bytes(b"first")
+        if (guard.VRF_DIR / "b.Vrf").exists():
+            return  # A case-insensitive volume cannot hold both candidates.
+        (guard.VRF_DIR / "b.Vrf").write_bytes(b"second")
+        code, output = self.run_main(only=("b",))
+        self.assertEqual(code, 2, output)
+        self.assertIn("ambiguous", output)
+        self.assertEqual(self.run_calls, [])
+        exact = guard.VRF_DIR / "b.vrf"
+        exact.write_bytes(b"canonical")
+        self.assertEqual(guard.replay_path("b"), exact)
+
+    def test_discovery_uses_the_same_case_rule_as_requested_ids(self):
+        (guard.VRF_DIR / "B.VRF").write_bytes(b"replay")
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
+        with mock.patch.object(guard.os.path, "normcase", side_effect=lambda s: str(s).lower()):
+            self.assertEqual(guard.discover(), ["a", "b"])
+            self.assertTrue(guard.replay_path("b").samefile(guard.VRF_DIR / "B.VRF"))
+
     def test_discovery_denial_fails_cleanly_before_workers_or_summary(self):
         (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
         blocked = guard.EXPORTS / "b"

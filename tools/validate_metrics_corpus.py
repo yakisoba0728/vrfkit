@@ -28,7 +28,8 @@ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
 from pathlib import Path, PureWindowsPath
 
 import check_metrics_baseline as cmb
-from atomic_io import (atomic_write_text, console, is_dir, is_link, path_exists, remove_tree,
+from corpus_scan import find_replays
+from atomic_io import (atomic_write_text, console, is_dir, is_file, is_link, path_exists, remove_tree,
                        require_descendant, require_regular_output, run_file_cli, strict_json_loads)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -62,22 +63,23 @@ def discover():
     if not is_dir(VRF_DIR):
         console(f"{cmb.VALPLAY_HINT}; corpus dir not found at {VRF_DIR}", file=sys.stderr)
         return []
-    have_vrf = _replay_files()
+    have_vrf = {os.path.normcase(p.stem) for p in find_replays(VRF_DIR, recursive=False)}
     references = [d.name for d in sorted(EXPORTS.iterdir()) if is_dir(d) and path_exists(d / "metrics.json")]
-    out = [name for name in references if name in have_vrf]
+    out = [name for name in references if os.path.normcase(name) in have_vrf]
     print(f"references: {len(references)}, without replay: {len(references) - len(out)}")
     return out
 
 
-def _replay_files() -> dict:
-    """`{stem: path}` of the replays in VRF_DIR; the suffix matches in any case."""
-    return {p.stem: p for p in sorted(VRF_DIR.iterdir()) if p.suffix.casefold() == ".vrf"}
-
-
 def replay_path(replay_id: str) -> Path:
-    """The replay for `replay_id`: `<id>.vrf`, else any-case suffix, else the absent `<id>.vrf`."""
+    """Prefer an exact suffix. Any other spelling must identify one source."""
     exact = VRF_DIR / f"{replay_id}.vrf"
-    return exact if exact.is_file() else _replay_files().get(replay_id, exact)
+    if is_file(exact):
+        return exact
+    matches = [p for p in find_replays(VRF_DIR, recursive=False)
+               if os.path.normcase(p.stem) == os.path.normcase(replay_id)]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous replay suffix for {replay_id!r}")
+    return matches[0] if matches else exact
 
 
 def fresh_dir(path: Path, root: Path | None = None) -> Path:
@@ -145,13 +147,12 @@ def process(replay_id: str) -> dict:
         return {"id": replay_id, "stage": "input", "error": cmb.VALPLAY_HINT}
     try:
         source = replay_path(replay_id)
-    except OSError as exc:
+        reference = EXPORTS / replay_id / "metrics.json"
+        for kind, path in (("replay", source), ("reference", reference)):
+            if not is_file(path):
+                return {"id": replay_id, "stage": "input", "error": f"missing {kind}: {path}"}
+    except (OSError, ValueError) as exc:
         return {"id": replay_id, "stage": "input", "error": str(exc)}
-    reference = EXPORTS / replay_id / "metrics.json"
-    if not source.is_file():
-        return {"id": replay_id, "stage": "input", "error": f"missing replay: {source}"}
-    if not reference.is_file():
-        return {"id": replay_id, "stage": "input", "error": f"missing reference: {reference}"}
     try:
         ref = strict_json_loads(reference.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
