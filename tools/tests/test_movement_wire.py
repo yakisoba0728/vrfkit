@@ -84,6 +84,24 @@ class MovementPipeTests(unittest.TestCase):
             scope[name] += 1
             self.assertRaises(WireError, self.consume, data, 1, doc)
 
+    def test_manifest_counts_cannot_equal_pipe_words_by_numeric_coercion(self):
+        data = f.HEADER + f.row() + f.footer()
+        for name in ("movement_rows", "content_blocks_lost", *f.COUNTS):
+            doc = f.manifest()
+            scope = doc["quality"]["sink"] if name in f.COUNTS else doc["quality"]
+            count = scope[name]
+            for value in ([float(count), bool(count)] if count in (0, 1) else [float(count)]):
+                scope[name] = value
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(WireError, "pipe_totals"):
+                    self.consume(data, doc=doc)
+
+    def test_malformed_manifest_shape_is_a_wire_error(self):
+        data = f.HEADER + f.row() + f.footer()
+        for doc in ({"replay_build": False}, f.manifest() | {"quality": None},
+                    f.manifest() | {"quality": {"sink": {}}}):
+            with self.subTest(doc=doc), self.assertRaises(WireError):
+                self.consume(data, doc=doc)
+
     def test_every_column_including_signed_zero_is_checked(self):
         for i, x in enumerate(f.MOVE):
             changed = replace(f.MOVE, i, x + 1)
