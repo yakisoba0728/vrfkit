@@ -71,9 +71,7 @@ def _scope(reader, fn, first):
 
 
 def _leaf(bits, handle):
-    if bits.packed() != handle + 1:
-        raise WireError("armor_damage_member_order")
-    return bits.take(bits.packed())
+    return bits.member(handle, "armor_damage_member_order")
 
 
 def _float(leaf):
@@ -105,16 +103,13 @@ def _split_loss(reader, row, fn, attached, prior, total, amount, alive):
 def _array(reader, row, fn, handles, amount):
     wire.typed(row, None)
     bits = ExactBits(row["raw_bits"], row["bit_count"])
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("armor_damage_padding")
+    bits.check_padding("armor_damage_padding")
     count = bits.packed()
     if not 1 <= count <= 4:
         raise WireError("armor_damage_size")
     seen, missing, total, attached = set(), 0, 0., None
     null_element, prior = None, []
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("armor_damage_index")
+    for i in bits.array_indices(count, index_error="armor_damage_index", end_error="armor_damage_extra_element"):
         ref = _leaf(bits, handles[0])
         section = ref.packed()
         ref.finish()
@@ -157,8 +152,6 @@ def _array(reader, row, fn, handles, amount):
         attached = {"item_net_guid": outer, "actor_open_ordinal": actor["physical_row_ordinal"],
                     "item_class": item, "section_net_guid": section, "element_index": i,
                     "life": life, "delta": delta, "alive_after": flag}
-    if bits.packed():
-        raise WireError("armor_damage_extra_element")
     bits.finish()
     return {"element_count": count, "unresolved_references": missing, "delta_sum": total,
             "armor": attached, "null_element": null_element}

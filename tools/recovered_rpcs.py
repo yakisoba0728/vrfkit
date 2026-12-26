@@ -111,9 +111,7 @@ def _array(bits, name, nested):
         raise WireError("array_count")
     expected = tuple(h for h, _, _ in nested)
     result = []
-    for i in range(size):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(size):
         members = _members(bits)
         if tuple(members) != expected:
             raise WireError("array_members")
@@ -135,8 +133,6 @@ def _array(bits, name, nested):
         for member in members.values():
             member.finish()
         result.append(value)
-    if bits.packed():
-        raise WireError("array_terminator")
     return result
 
 
@@ -292,8 +288,7 @@ def decode(leaf, raw, width, schema, registry):
         if any(schema.checkpoint_slots.get(p) != {n} for p, n in sig.TRAP_SLOTS.items()):
             raise WireError("slot_count_conflict")
     bits = ExactBits(raw, width)
-    if width % 8 and raw[-1] >> (width % 8):
-        raise WireError("nonzero_padding")
+    bits.check_padding("nonzero_padding")
     # ClassNetCache clamps a single declared slot to a two-value range.
     handle = bits.serialize_int(max(slots, 2))
     function = functions.get(handle)

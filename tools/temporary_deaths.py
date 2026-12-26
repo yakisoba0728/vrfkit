@@ -33,8 +33,7 @@ def _placeholder(row):
     if bits.read(n) or 1 + (y if y >= 0 else ~y).bit_length() != n or (n == 1 and y):
         raise WireError("down_origin")
     bits.finish()
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("down_padding")
+    bits.check_padding("down_padding")
     return n
 
 

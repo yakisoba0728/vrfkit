@@ -110,8 +110,7 @@ class Decoder:
         self._component(parent, 2)
         _typed(parent, None)
         bits = ExactBits(parent["raw_bits"], parent["bit_count"])
-        if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-            raise WireError("blind_padding")
+        bits.check_padding("blind_padding")
         size = bits.packed()
         if size > MAX_ELEMENTS:
             raise WireError("blind_size")

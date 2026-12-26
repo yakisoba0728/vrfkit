@@ -363,14 +363,17 @@ class Bits:
         return (value >> shift) & ((1 << width) - 1)
 
     def read(self, width: int) -> int:
-        if width < 0 or width > 64 or self.pos + width > self.end:
+        if type(width) is not int or not 0 <= width <= 64 or self.pos + width > self.end:
             raise WireError(self.TRUNCATED)
         return self._next(width)
 
+    def _require_width(self, width):
+        if type(width) is not int or not 0 <= width <= self.remaining():
+            raise WireError(self.OVERRUN)
+
     def take(self, width: int) -> "Bits":
         """A reader over exactly the next `width` bits, which this one skips."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         sub = object.__new__(type(self))
         sub.raw, sub.pos, sub.end = self.raw, self.pos, self.pos + width
         self.pos += width
@@ -378,8 +381,7 @@ class Bits:
 
     def take_bytes(self, width: int) -> bytes:
         """The next `width` bits as bytes, LSB first from bit 0."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         start = self.pos
         if (start | width) & 7 == 0:
             self.pos += width
@@ -398,8 +400,7 @@ class Bits:
 
     def take_int(self, width: int) -> int:
         """The next `width` bits as an unsigned integer, LSB first."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         return self._next(width)
 
     def i32(self) -> int:
@@ -464,11 +465,11 @@ class Bits:
     def serialize_int(self, value_max: int) -> int:
         """Unreal FBitReader::SerializeInt: bits LSB first while
         value + mask < value_max, so the width depends on the bits read."""
-        if value_max < 1:
+        if type(value_max) is not int or value_max < 1:
             raise WireError("serialize_int_max")
         # Before the highest set bit of value_max, even an all-ones
         # prefix plus the next mask is strictly below value_max.
-        width = int(value_max).bit_length() - 1
+        width = value_max.bit_length() - 1
         if self.pos + width > self.end:
             self.pos = self.end  # preserve the bitwise reader's short-read position
             raise WireError(self.TRUNCATED)
@@ -483,6 +484,32 @@ class ExactBits(Bits):
     """Require minimal IntPacked widths and let callers assert full consumption."""
 
     REQUIRE_MINIMAL = True
+
+    def check_padding(self, reason):
+        """For a complete raw field, check unused high bits without advancing."""
+        if self.end % 8 and self.raw[-1] >> (self.end % 8):
+            raise WireError(reason)
+
+    def array_indices(self, count, *, index_error="array_index", end_error="array_terminator"):
+        """Read a dense array's one-based indices, then its final zero on exhaustion.
+
+        The route checks the count and consumes one complete element per iteration.
+        Sparse updates use parse_array instead.
+        """
+        if type(count) is not int or count < 0:
+            raise WireError("array_count")
+        for i in range(count):
+            if self.packed() != i + 1:
+                raise WireError(index_error)
+            yield i
+        if self.packed():
+            raise WireError(end_error)
+
+    def member(self, handle, reason="array_member"):
+        """Read an expected one-based member header and isolate its bounded payload."""
+        if type(handle) is not int or not 0 <= handle < 0xFFFFFFFF or self.packed() != handle + 1:
+            raise WireError(reason)
+        return self.take(self.packed())
 
     def finish(self):
         if self.remaining():
@@ -609,8 +636,8 @@ def _array_window(raw, bit_count, allowed, canonical, allow_trailer):
         raise InputError("invalid raw array window") from exc
     if not bit_count:
         raise InputError("invalid raw array window")
-    if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
-        raise WireError("array_padding")
+    if canonical:
+        bits.check_padding("array_padding")
     capacity = bits.packed()
     if capacity > MAX_ELEMENTS:
         raise InputError("array capacity exceeds limit")

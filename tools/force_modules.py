@@ -89,9 +89,7 @@ def _rope(source, guid, guids):
 
 
 def _leaf(bits, handle):
-    if bits.packed() != handle + 1:
-        raise WireError("force_array_member")
-    part = bits.take(bits.packed())
+    part = bits.member(handle, "force_array_member")
     if handle == 1:
         value = part.read(32)
     elif handle == 2:
@@ -110,8 +108,7 @@ def _leaf(bits, handle):
 
 def _array(row, guids, predicted):
     bits = ExactBits(row["raw_bits"], row["bit_count"])
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("force_padding")
+    bits.check_padding("force_padding")
     count = bits.packed()
     if predicted:
         if count > 1:
@@ -119,9 +116,7 @@ def _array(row, guids, predicted):
     elif not 1 <= count <= MAX_ELEMENTS or 83 * count + 8 > bits.remaining():
         raise WireError("force_cleanup_length")
     records, seen = [], set()
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("force_array_index")
+    for _ in bits.array_indices(count, index_error="force_array_index", end_error="force_array_extra_element"):
         if predicted:
             src, mod, duration, actor, stamp, life, context = (_leaf(bits, h) for h in range(3, 10))
             if (actor != row["actor_net_guid"] or duration or context or stamp <= 0
@@ -137,8 +132,6 @@ def _array(row, guids, predicted):
             records.append({"handle_number": handle, "module_type": kind})
         if bits.packed():
             raise WireError("force_array_extra_member")
-    if bits.packed():
-        raise WireError("force_array_extra_element")
     bits.finish()
     return records
 

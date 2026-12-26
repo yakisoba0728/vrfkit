@@ -43,6 +43,52 @@ class BitsConstructionTests(unittest.TestCase):
 
 
 class ReadTests(unittest.TestCase):
+    def test_widths_and_integer_ranges_must_be_plain_integers_before_consuming_bits(self):
+        for method in ("read", "take", "take_bytes", "take_int", "serialize_int"):
+            for width in (True, False, 1.0, float("nan"), None, "2"):
+                with self.subTest(method=method, width=width):
+                    bits = wire.Bits(b"\xff", 8)
+                    with self.assertRaises(wire.WireError):
+                        getattr(bits, method)(width)
+                    self.assertEqual(bits.remaining(), 8)
+                    self.assertEqual(bits.read(8), 255)
+
+    def test_array_indices_read_each_one_based_index_and_the_terminator_only(self):
+        data = BitWriter().packed(1).write(3, 2).packed(2).write(0, 2).packed(0).write(1, 1)
+        bits = wire.ExactBits(*data.to_bytes())
+        self.assertEqual([(i, bits.read(2)) for i in bits.array_indices(2)], [(0, 3), (1, 0)])
+        self.assertEqual(bits.read(1), 1)
+        bits.finish()
+        for entries, count, error in (((0,), 1, "bad_index"), ((1, 1, 0), 2, "bad_index"),
+                                      ((2, 1, 0), 2, "bad_index"), ((1, 2), 1, "bad_end"),
+                                      ((1,), 0, "bad_end"), ((1,), 1, "truncated")):
+            bits = wire.ExactBits(packed(*entries), len(entries) * 8)
+            with self.subTest(entries=entries, count=count), self.assertRaisesRegex(wire.WireError, error):
+                list(bits.array_indices(count, index_error="bad_index", end_error="bad_end"))
+
+    def test_array_headers_do_not_coerce_counts_or_the_expected_member_handle(self):
+        raw, count = BitWriter().packed(1).packed(1).write(1, 1).packed(0).to_bytes()
+        for value in (False, 0.0, None, -1):
+            with self.subTest(value=value):
+                bits = wire.ExactBits(raw, count)
+                with self.assertRaisesRegex(wire.WireError, "array_count"):
+                    list(bits.array_indices(value))
+                with self.assertRaisesRegex(wire.WireError, "route_member"):
+                    bits.member(value, "route_member")
+                self.assertEqual(bits.remaining(), count)
+                field = bits.member(0)
+                self.assertEqual(field.read(1), 1)
+                field.finish()
+                self.assertEqual(bits.packed(), 0)
+
+    def test_padding_is_checked_only_on_routes_that_require_it(self):
+        for value, width in ((b"", 0), (b"\xff", 8), (b"\x07", 3)):
+            wire.ExactBits(value, width).check_padding("domain_padding")
+        bits = wire.ExactBits(b"\x87", 3)
+        with self.assertRaisesRegex(wire.WireError, "domain_padding"):
+            bits.check_padding("domain_padding")
+        self.assertEqual(bits.read(3), 7)
+
     def test_bits_are_read_lsb_first_across_byte_boundaries(self):
         bits = wire.Bits(bytes([0b10110101, 0b00000011]), 16)
         self.assertEqual(bits.read(3), 0b101)

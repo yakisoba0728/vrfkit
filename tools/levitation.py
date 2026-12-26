@@ -66,14 +66,10 @@ def _elements(raw, width, counts, handles):
     if count not in counts:
         raise WireError("array_count")
     seen = set()
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(count):
         values = []
         for h in handles:
-            if bits.packed() != h + 1:
-                raise WireError("array_member")
-            item = bits.take(bits.packed())
+            item = bits.member(h)
             if h in (15, 16):
                 value = item.packed()
                 if not value or value % 2 or value in seen:
@@ -88,8 +84,6 @@ def _elements(raw, width, counts, handles):
         if bits.packed():
             raise WireError("element_terminator")
         yield values
-    if bits.packed():
-        raise WireError("array_terminator")
     bits.finish()
 
 

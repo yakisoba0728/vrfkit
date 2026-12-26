@@ -89,15 +89,11 @@ def _array(bits, schema, handles, read):
     if count > MAX_ELEMENTS:
         raise WireError("array_count")
     values = []
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(count, end_error="missing_array_terminator"):
         fields = _fields(bits, schema, handles)
         values.append(read(fields))
         for field in fields.values():
             field.finish()
-    if bits.packed():
-        raise WireError("missing_array_terminator")
     return values
 
 
@@ -161,8 +157,7 @@ def decode(raw: bytes, bit_count: int, schema: Schema, *, wrapped: bool) -> dict
     """One exact update or a WireError. No per-item checksum bit, no suffix."""
     schema.check()
     bits = _Reader(raw, bit_count)
-    if bit_count % 8 and raw[-1] >> (bit_count % 8):
-        raise WireError("effect_padding")
+    bits.check_padding("effect_padding")
     if wrapped:
         if bits.serialize_int(schema.slots) != 1:
             raise WireError("cnc_handle")

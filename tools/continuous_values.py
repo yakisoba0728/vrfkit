@@ -15,8 +15,7 @@ PAIR = {"FloatValues": 3, "VectorValues": 7, "ObjectValues": 11}
 
 def _bits(row):
     bits = ExactBits(row["raw_bits"], row["bit_count"])
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("effect_padding")
+    bits.check_padding("effect_padding")
     return bits
 
 
@@ -129,9 +128,7 @@ def pairs(kind, raw, width, text, *, head, limit, allow_empty=False):
     if n > limit or (not n and not allow_empty):
         raise WireError("effect_values_size")
     data_pairs = []
-    for i in range(n):
-        if bits.packed() != i + 1:
-            raise WireError("effect_values_index")
+    for _ in bits.array_indices(n, index_error="effect_values_index", end_error="effect_values_extra_item"):
         tag = reference(*_leaf(bits, head))
         data, size = _leaf(bits, head + 1)
         if kind == "ObjectValues":
@@ -147,8 +144,6 @@ def pairs(kind, raw, width, text, *, head, limit, allow_empty=False):
         if bits.packed():
             raise WireError("effect_values_extra_member")
         data_pairs.append((tag, value))
-    if bits.packed():
-        raise WireError("effect_values_extra_item")
     bits.finish()
     check_values(text, data_pairs, "effect_values_text")
     return data_pairs
