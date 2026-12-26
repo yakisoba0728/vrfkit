@@ -328,9 +328,15 @@ fn open_containers(
         counts.indexed_files += files.len();
         let mut by_entry: HashMap<u32, String> = HashMap::new();
         for (path, entry) in files {
-            if entry as usize >= container.toc.chunk_ids.len()
-                || by_entry.insert(entry, path).is_some()
+            let chunk = container.toc.chunk_ids.get(entry as usize);
+            // Check every package name before resolving duplicate file links.
+            // A later bulk-data name must not hide a missing package.
+            if chunk.is_none_or(|id| id.chunk_type != CHUNK_EXPORT_BUNDLE_DATA)
+                && is_package_file(&path)
             {
+                counts.package_files_not_package_chunks += 1;
+            }
+            if chunk.is_none() || by_entry.insert(entry, path).is_some() {
                 counts.indexed_files_dropped += 1;
             }
         }
@@ -338,9 +344,6 @@ fn open_containers(
         for (entry, id) in container.toc.chunk_ids.iter().enumerate() {
             let file = by_entry.remove(&(entry as u32));
             if id.chunk_type != CHUNK_EXPORT_BUNDLE_DATA {
-                if file.as_deref().is_some_and(is_package_file) {
-                    counts.package_files_not_package_chunks += 1;
-                }
                 continue;
             }
             packages_here += 1;
@@ -457,6 +460,7 @@ fn write_output(out: Option<&Path>, text: &str) -> Result<(), String> {
 fn run_failed(counts: &Counts) -> bool {
     counts.containers_failed > 0
         || counts.packages_failed > 0
+        || counts.indexed_files_dropped > 0
         || counts.package_files_not_package_chunks > 0
         || counts.package_id_mismatches > 0
         || counts.file_stem_mismatches > 0
@@ -467,8 +471,9 @@ fn run_failed(counts: &Counts) -> bool {
 }
 
 fn is_package_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".uasset") || lower.ends_with(".umap")
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("uasset") || extension.eq_ignore_ascii_case("umap")
+    })
 }
 
 /// The `.utoc` files and the legacy `.pak` files in `dir`, each sorted by name.
@@ -970,6 +975,47 @@ mod tests {
         let json = json.unwrap();
         assert!(json.contains("\"indexed_files_dropped\": 0,"), "{json}");
         assert!(json.contains("\"containers_failed\": 0,"), "{json}");
+    }
+
+    #[test]
+    fn a_dropped_package_name_cannot_turn_an_incomplete_scan_into_a_pass() {
+        // Two .uassets disappear from the old map: one was overwritten by
+        // a later name, the other has no TOC entry at all.
+        const END: u32 = u32::MAX;
+        let index = dirindex::tests::build_index(
+            "/",
+            &[(END, END, END, 0)],
+            &[(0, 1, 0), (1, 2, 0), (2, END, 9)],
+            &["Q.uasset", "x.ubulk", "R.UMAP"],
+        );
+        let mut files = package("a.utoc", "a.ucas").to_vec();
+        files.extend(other(index));
+        let (code, json) = run_synthetic("lost-packages", &script_a(), &files);
+        let json = json.unwrap();
+        assert_eq!(code, Ok(1), "{json}");
+        assert!(json.contains("\"indexed_files_dropped\": 2,"), "{json}");
+        assert!(
+            json.contains("\"package_files_not_package_chunks\": 2,"),
+            "{json}"
+        );
+        assert!(json.contains("\"packages_read\": 1,"), "{json}");
+    }
+
+    #[test]
+    fn a_late_matching_stem_does_not_clear_a_dropped_package() {
+        const END: u32 = u32::MAX;
+        let index = dirindex::tests::build_index(
+            "/",
+            &[(END, END, END, 0)],
+            &[(0, 1, 0), (1, END, 0)],
+            &["Q.uasset", "P.uasset"],
+        );
+        let files = package_listed("a.utoc", "a.ucas", index);
+        let (code, json) = run_synthetic("duplicate-packages", &script_a(), &files);
+        let json = json.unwrap();
+        assert_eq!(code, Ok(1), "{json}");
+        assert!(json.contains("\"indexed_files_dropped\": 1,"), "{json}");
+        assert!(json.contains("\"file_stem_matches\": 1,"), "{json}");
     }
 
     /// The bad containers sort first, so the good one is reached only by going

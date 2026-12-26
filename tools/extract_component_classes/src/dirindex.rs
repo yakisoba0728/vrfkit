@@ -93,7 +93,7 @@ impl DirectoryIndex {
 
     /// Every file as `(mount point + path, TOC entry index)`, in index order.
     ///
-    /// Out-of-range links, cycles, repeated file identities and unreachable
+    /// Out-of-range links, cycles, repeated table entries and unreachable
     /// files are errors: the listing would otherwise be incomplete or endless.
     pub fn files(&self) -> Result<Vec<(String, u32)>> {
         self.files_within(MAX_PATH_BYTES)
@@ -101,7 +101,7 @@ impl DirectoryIndex {
 
     /// [`Self::files`] with the path-byte budget as a parameter.
     fn files_within(&self, max_path_bytes: usize) -> Result<Vec<(String, u32)>> {
-        let mut path_bytes = self.mount_point.len();
+        let mut path_bytes = 0usize;
         let mut spend = |bytes: usize| -> Result<()> {
             path_bytes = path_bytes.saturating_add(bytes);
             if path_bytes > max_path_bytes {
@@ -115,16 +115,12 @@ impl DirectoryIndex {
         if self.dirs.is_empty() && self.files.is_empty() {
             return Ok(out);
         }
+        spend(self.mount_point.len())?;
         let mut files_seen = HashSet::with_capacity(self.files.len());
-        let mut dirs_seen = 0usize;
+        let mut dirs_seen = HashSet::from([0]);
         let mut stack: Vec<(u32, String)> = vec![(0, self.mount_point.clone())];
         while let Some((d, prefix)) = stack.pop() {
-            // The range first: a table with no directory is not a cycle.
             let dir = self.dir(d)?;
-            dirs_seen += 1;
-            if dirs_seen > self.dirs.len() {
-                return fail("directory index: directory links form a cycle");
-            }
             self.push_files(
                 dir.first_file,
                 &prefix,
@@ -133,7 +129,7 @@ impl DirectoryIndex {
                 &mut spend,
             )?;
             // Children are pushed in reverse so they pop in list order.
-            let children = self.child_dirs(dir.first_child, &prefix, &mut spend)?;
+            let children = self.child_dirs(dir.first_child, &prefix, &mut dirs_seen, &mut spend)?;
             stack.extend(children.into_iter().rev());
         }
         if out.len() != self.files.len() {
@@ -184,12 +180,15 @@ impl DirectoryIndex {
         &self,
         mut child: u32,
         prefix: &str,
+        seen: &mut HashSet<u32>,
         spend: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<(u32, String)>> {
         let mut children = Vec::new();
         while child != NONE {
-            if children.len() >= self.dirs.len() {
-                return fail("directory index: sibling links form a cycle");
+            if !seen.insert(child) {
+                return fail(format!(
+                    "directory index: directory {child} visited more than once"
+                ));
             }
             let entry = self.dir(child)?;
             if entry.name == NONE {
@@ -270,6 +269,29 @@ pub(crate) mod tests {
             .collect();
         let long = "d".repeat(len);
         build_index("/", &dirs, &[(1, NONE, 0)], &[&long, "f"])
+    }
+
+    #[test]
+    fn mounting_the_root_spends_the_path_budget_even_without_children() {
+        let bytes = build_index("/a/", &[(NONE, NONE, NONE, NONE)], &[], &[]);
+        let idx = parse_directory_index(&bytes).unwrap();
+        assert_eq!(idx.files_within(3).unwrap(), []);
+        assert!(idx.files_within(2).is_err());
+    }
+
+    #[test]
+    fn one_empty_directory_cannot_occupy_two_places_in_the_tree() {
+        // The shape has five visits for five slots, but slot 3 is reached
+        // through both 1 and 2 while slot 4 is unreachable.
+        let dirs = [
+            (NONE, 1, NONE, NONE),
+            (0, 3, 2, NONE),
+            (1, 3, NONE, NONE),
+            (2, NONE, NONE, NONE),
+            (2, NONE, NONE, NONE),
+        ];
+        let bytes = build_index("/", &dirs, &[], &["A", "B", "C"]);
+        assert!(parse_directory_index(&bytes).unwrap().files().is_err());
     }
 
     #[test]
