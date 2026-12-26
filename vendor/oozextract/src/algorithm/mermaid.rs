@@ -206,7 +206,10 @@ impl MermaidLzTable {
             cmd_stream += 1;
             if cmd >= 24 {
                 let litlen = cmd & 7;
+                let matched = (cmd >> 3) & 15;
+                self.assert_le(dst + litlen + matched, dst_end)?;
                 if litlen != 0 {
+                    self.assert_le(lit_stream + litlen, lit_stream_end)?;
                     if ADD_MODE {
                         core.copy_64_add(dst, lit_stream, dst + recent_offs, litlen)
                             .at(self)?;
@@ -225,9 +228,8 @@ impl MermaidLzTable {
                     );
                 }
                 let offs_ptr = dst + recent_offs;
-                core.repeat_copy_64(dst, offs_ptr, (cmd >> 3) & 0xF)
-                    .at(self)?;
-                dst += (cmd >> 3) & 0xF;
+                core.repeat_copy_64(dst, offs_ptr, matched).at(self)?;
+                dst += matched;
                 continue;
             }
 
@@ -268,9 +270,7 @@ impl MermaidLzTable {
             dst += length;
         }
 
-        // Short commands borrow the same backing buffers as other streams.
-        // Neither the destination nor its literal source can extend past
-        // the declared window, including the last implicit run.
+        // The implicit literal run ends exactly at the segment boundary.
         self.assert_le(dst, dst_end)?;
         let length = dst_end - dst;
         self.assert_le(lit_stream + length, lit_stream_end)?;
@@ -335,6 +335,68 @@ mod tests {
             "one leading literal"
         );
         assert!(short_run(0x80 | 24, 4, None).is_err(), "one final literal");
+    }
+
+    fn one_command<const ADD: bool>(cmd: u8, literals: usize, size: usize) -> (bool, [u8; 32]) {
+        let mut out = [0xa5; 32];
+        out[..8].copy_from_slice(b"abcdefgh");
+        let mut tmp = [1, 2, 3, 4, 5, 6, 7, cmd];
+        let mut table = MermaidLzTable {
+            cmd_stream: pointer::tmp(7),
+            cmd_stream_end: pointer::tmp(8),
+            off16_stream: vec![8].into_iter(),
+            length_stream: pointer::input(0),
+            lit_stream: pointer::tmp(0),
+            lit_stream_end: pointer::tmp(literals),
+            ..Default::default()
+        };
+        let mut core = Core::new(&[], &mut out, &mut [], &mut tmp, 8, size);
+        let result = table.process::<ADD>(
+            &mut core,
+            pointer::output(8),
+            size,
+            pointer::input(0),
+            &mut -8,
+            0,
+        );
+        (result.is_ok(), out)
+    }
+
+    #[test]
+    fn a_short_command_cannot_overwrite_the_following_segment() {
+        for cmd in 24..=255 {
+            let literals = usize::from(cmd & 7);
+            let len = literals + usize::from(cmd >> 3 & 15);
+            for size in 0..=len {
+                for (ok, out) in [
+                    one_command::<false>(cmd, literals, size),
+                    one_command::<true>(cmd, literals, size),
+                ] {
+                    assert_eq!(ok, size == len, "command {cmd} with {size} available");
+                    assert!(
+                        out[8 + size..].iter().all(|&b| b == 0xa5),
+                        "command {cmd}, size {size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_command_checks_the_literal_window_before_copying() {
+        for cmd in 24..=255 {
+            let literals = usize::from(cmd & 7);
+            let len = literals + usize::from(cmd >> 3 & 15);
+            for avail in 0..literals {
+                for (ok, out) in [
+                    one_command::<false>(cmd, avail, len),
+                    one_command::<true>(cmd, avail, len),
+                ] {
+                    assert!(!ok);
+                    assert_eq!(&out[8..], &[0xa5; 24], "command {cmd}, literals {avail}");
+                }
+            }
+        }
     }
 
     #[test]
