@@ -50,6 +50,17 @@ pub(crate) struct Pointer<const DEST: u8> {
     pub index: usize,
 }
 
+pub(crate) type Stream<const DST: u8> = (Pointer<DST>, usize);
+
+// Even when the backing allocation still holds bytes, crossing a
+// declared stream boundary would read a neighbor's data.
+pub(crate) fn take<const DST: u8>(stream: &mut Stream<DST>, count: usize) -> Res<Pointer<DST>> {
+    stream.1 = stream.1.checked_sub(count).msg_of(&"stream exhausted")?;
+    let start = stream.0;
+    stream.0 += count;
+    Ok(start)
+}
+
 impl<const DEST: u8> Display for Pointer<DEST> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}[{}]", Self::INTO, self.index)

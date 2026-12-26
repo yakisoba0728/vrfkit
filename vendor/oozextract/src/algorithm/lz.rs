@@ -7,7 +7,7 @@ use crate::ooz::error::{ErrorContext, Res, ResultBuilder};
 
 pub(super) type Input = Pointer<{ PointerDest::INPUT }>;
 pub(super) type Output = Pointer<{ PointerDest::OUTPUT }>;
-pub(super) type Stream<const DST: u8> = (Pointer<DST>, usize);
+pub(super) use crate::decoder::pointer::{Stream, take};
 
 pub(super) struct Tables<const DST: u8> {
     src: Input,
@@ -148,30 +148,16 @@ impl Tables<{ PointerDest::TEMP }> {
             self.assert_eq(self.peek(core)?, 0x83)?;
             self.src += 1;
         }
-        let mut total = 0;
-        self.assert_le(self.next.index, core.tmp.len())?;
-        self.src += core.decode_multi_array(
-            self.src,
-            self.end,
-            self.next,
-            pointer::tmp(core.tmp.len()),
+        let (used, total) = core.decode_multi_array(
+            self.src..self.end,
+            self.next..pointer::tmp(core.tmp.len()),
             streams,
-            &mut total,
-            true,
             pointer::scratch(0),
         )?;
+        self.src += used;
         self.next += total;
         Ok(total)
     }
-}
-
-// Even when the backing allocation still holds bytes, crossing a
-// declared stream boundary would read a neighbor's data.
-pub(super) fn take<const DST: u8>(stream: &mut Stream<DST>, count: usize) -> Res<Pointer<DST>> {
-    stream.1 = stream.1.checked_sub(count).msg_of(&"stream exhausted")?;
-    let start = stream.0;
-    stream.0 += count;
-    Ok(start)
 }
 
 pub(super) fn literals<const DST: u8>(

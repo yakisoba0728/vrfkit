@@ -1,5 +1,6 @@
 pub(crate) mod bit_reader;
 pub(crate) mod huffman;
+mod multi;
 pub(crate) mod pointer;
 pub(crate) mod tans;
 
@@ -154,9 +155,7 @@ impl Core<'_> {
             }
         }
         self.assert_eq(used, extended)?;
-        front.p -= (24 - front.bitpos) >> 3;
-        back.p += (24 - back.bitpos) >> 3;
-        self.assert_eq(front.p, back.p)?;
+        self.assert_eq(front.position(), back.position())?;
         Ok(())
     }
 
@@ -714,16 +713,11 @@ impl Core<'_> {
             self.assert_eq(output, output_end)?;
             Ok(src - src_org)
         } else {
-            let mut decoded_size = 0;
-            let dec = self
+            let (dec, decoded_size) = self
                 .decode_multi_array(
-                    src,
-                    src_end,
-                    output,
-                    output_end,
+                    src..src_end,
+                    output..output_end,
                     &mut [Default::default(); 1],
-                    &mut decoded_size,
-                    true,
                     scratch,
                 )
                 .at(self)?;
@@ -731,267 +725,6 @@ impl Core<'_> {
             self.assert_eq(output, output_end)?;
             Ok(dec)
         }
-    }
-
-    pub fn decode_multi_array<const SRC: u8, const DST: u8, const TMP: u8>(
-        &mut self,
-        src_org: Pointer<SRC>,
-        src_end: Pointer<SRC>,
-        mut dst: Pointer<DST>,
-        dst_end: Pointer<DST>,
-        array_data: &mut [(Pointer<DST>, usize)],
-        total_size_out: &mut usize,
-        force_memmove: bool,
-        scratch: Pointer<TMP>,
-    ) -> Res<usize> {
-        let mut src = src_org;
-
-        self.assert_le(4, src_end - src)?;
-
-        let mut decoded_size = 0;
-        let mut num_arrays_in_file = self.get_byte(src)? as usize;
-        src += 1;
-        self.assert_ne(num_arrays_in_file & 0x80, 0)?;
-        num_arrays_in_file &= 0x3f;
-
-        let mut total_size = 0;
-
-        if num_arrays_in_file == 0 {
-            for arr in array_data.iter_mut() {
-                let mut chunk_dst = dst;
-                let dec = self
-                    .decode_bytes(
-                        &mut chunk_dst,
-                        src,
-                        src_end,
-                        &mut decoded_size,
-                        dst_end - dst,
-                        force_memmove,
-                        scratch,
-                    )
-                    .at(self)?;
-                dst += decoded_size;
-                *arr = (chunk_dst, decoded_size);
-                src += dec;
-                total_size += decoded_size;
-            }
-            *total_size_out = total_size;
-            return Ok(src - src_org);
-        }
-
-        let mut entropy_array_data = [Default::default(); 63];
-        let mut entropy_array_size = [0; 63];
-
-        // First loop just decodes everything to scratch
-        let mut scratch_cur = scratch;
-
-        for i in 0..num_arrays_in_file {
-            let mut chunk_dst = scratch_cur;
-            let dec = self
-                .decode_bytes(
-                    &mut chunk_dst,
-                    src,
-                    src_end,
-                    &mut decoded_size,
-                    usize::MAX,
-                    force_memmove,
-                    scratch_cur,
-                )
-                .at(self)?;
-            entropy_array_data[i] = chunk_dst;
-            entropy_array_size[i] = decoded_size;
-            scratch_cur += decoded_size;
-            total_size += decoded_size;
-            src += dec;
-        }
-        *total_size_out = total_size;
-
-        self.assert_le(3, src_end - src)?;
-
-        let q = self.get_le_bytes(src, 2).at(self)?;
-        src += 2;
-
-        let num_indexes = self
-            .entropy_block(src, src_end, total_size)
-            .at(self)?
-            .dst_size;
-
-        self.assert_le(array_data.len(), num_indexes)?;
-        let mut num_lens = num_indexes - array_data.len();
-
-        let mut interval_lenlog2 = scratch_cur;
-        scratch_cur += num_indexes;
-
-        let mut interval_indexes = scratch_cur;
-        scratch_cur += num_indexes;
-
-        if (q & 0x8000) != 0 {
-            let mut size_out = 0;
-            let n = self
-                .decode_bytes(
-                    &mut interval_indexes,
-                    src,
-                    src_end,
-                    &mut size_out,
-                    num_indexes,
-                    true,
-                    scratch_cur,
-                )
-                .at(self)?;
-            self.assert_eq(size_out, num_indexes)?;
-            src += n;
-
-            for i in 0..num_indexes {
-                let t = self.get_byte(interval_indexes + i)?;
-                self.set(interval_lenlog2 + i, t >> 4).at(self)?;
-                self.set(interval_indexes + i, t & 0xF).at(self)?;
-            }
-
-            num_lens = num_indexes;
-        } else {
-            let lenlog2_chunksize = num_lens;
-
-            let mut size_out = 0;
-            let n = self
-                .decode_bytes(
-                    &mut interval_indexes,
-                    src,
-                    src_end,
-                    &mut size_out,
-                    num_indexes,
-                    false,
-                    scratch_cur,
-                )
-                .at(self)?;
-            self.assert_eq(size_out, num_indexes)?;
-            src += n;
-
-            let n = self
-                .decode_bytes(
-                    &mut interval_lenlog2,
-                    src,
-                    src_end,
-                    &mut size_out,
-                    lenlog2_chunksize,
-                    false,
-                    scratch_cur,
-                )
-                .at(self)?;
-            self.assert_eq(size_out, lenlog2_chunksize)?;
-            src += n;
-
-            for i in 0..lenlog2_chunksize {
-                self.assert_le(self.get_byte(interval_lenlog2 + i)?, 16)?;
-            }
-        }
-
-        let mut decoded_intervals = Vec::with_capacity(num_lens);
-
-        let varbits_complen = q & 0x3FFF;
-        self.assert_le(varbits_complen, src_end - src)?;
-
-        let mut f = src;
-        let mut bits_f = 0u32;
-        let mut bitpos_f = 24;
-
-        let src_end_actual = src + varbits_complen;
-
-        let mut b = src_end_actual;
-        let mut bits_b = 0u32;
-        let mut bitpos_b = 24;
-
-        const BITMASKS: [u32; 32] = [
-            0x1, 0x3, 0x7, 0xf, 0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff, 0x3fff,
-            0x7fff, 0xffff, 0x1ffff, 0x3ffff, 0x7ffff, 0xfffff, 0x1fffff, 0x3fffff, 0x7fffff,
-            0xffffff, 0x1ffffff, 0x3ffffff, 0x7ffffff, 0xfffffff, 0x1fffffff, 0x3fffffff,
-            0x7fffffff, 0xffffffff,
-        ];
-
-        for i in 0..num_lens / 2 {
-            bits_f |= self
-                .get_be_bytes(f, 4.min(self.input.len() - f.index))
-                .at(self)? as u32
-                >> (24 - bitpos_f);
-            f += (bitpos_f + 7) >> 3;
-
-            bits_b |= self.get_le_bytes(b - 4, 4).at(self)? as u32 >> (24 - bitpos_b);
-            b -= (bitpos_b + 7) >> 3;
-
-            let numbits_f = self.get_byte(interval_lenlog2 + i * 2 + 0)? as i32;
-            let numbits_b = self.get_byte(interval_lenlog2 + i * 2 + 1)? as i32;
-
-            bits_f = (bits_f | 1).rotate_left(numbits_f as _);
-            bitpos_f += numbits_f - 8 * ((bitpos_f + 7) >> 3);
-
-            bits_b = (bits_b | 1).rotate_left(numbits_b as _);
-            bitpos_b += numbits_b - 8 * ((bitpos_b + 7) >> 3);
-
-            let value_f = bits_f & BITMASKS[numbits_f as usize];
-            bits_f &= !BITMASKS[numbits_f as usize];
-
-            let value_b = bits_b & BITMASKS[numbits_b as usize];
-            bits_b &= !BITMASKS[numbits_b as usize];
-
-            decoded_intervals.push(value_f);
-            decoded_intervals.push(value_b);
-        }
-
-        // read final one since above loop reads 2
-        if (num_lens & 1) == 1 {
-            bits_f |= self
-                .get_be_bytes(f, 4.min(self.input.len() - f.index))
-                .at(self)? as u32
-                >> (24 - bitpos_f);
-            let numbits_f = self.get_byte(interval_lenlog2 + num_lens - 1)?;
-            bits_f = (bits_f | 1).rotate_left(numbits_f as _);
-            let value_f = bits_f & BITMASKS[numbits_f as usize];
-            decoded_intervals.push(value_f);
-        }
-
-        self.assert_eq(self.get_byte(interval_indexes + num_indexes - 1)?, 0)?;
-
-        let mut indi = 0;
-        let mut leni = 0;
-        let increment_leni = (q & 0x8000) != 0;
-
-        for arr in array_data.iter_mut() {
-            let start = dst;
-
-            self.assert_lt(indi, num_indexes)?;
-
-            loop {
-                let source = self.get_byte(interval_indexes + indi)? as usize;
-                indi += 1;
-                if source == 0 {
-                    break;
-                }
-                self.assert_le(source, num_arrays_in_file)?;
-                self.assert_lt(leni, num_lens)?;
-                let cur_len = decoded_intervals[leni] as usize;
-                leni += 1;
-                let bytes_left = entropy_array_size[source - 1];
-                self.assert_le(cur_len, bytes_left)?;
-                self.assert_le(cur_len, dst_end - dst)?;
-                let blksrc = entropy_array_data[source - 1];
-                entropy_array_size[source - 1] -= cur_len;
-                entropy_array_data[source - 1] += cur_len;
-                self.copy_bytes(dst, blksrc, cur_len).at(self)?;
-                dst += cur_len;
-            }
-            if increment_leni {
-                leni += 1;
-            }
-            *arr = (start, dst - start);
-        }
-
-        self.assert_eq(indi, num_indexes)?;
-        self.assert_eq(leni, num_lens)?;
-
-        for &i in entropy_array_size[..num_arrays_in_file].iter() {
-            self.assert_eq(i, 0)?
-        }
-
-        Ok(src_end_actual - src_org)
     }
 
     fn decode_rle<const SRC: u8, const DST: u8, const TMP: u8>(
@@ -1252,13 +985,9 @@ mod entropy_tests {
         let mut core = Core::new(&src, &mut out, &mut tmp, &mut [], 0, 1);
         assert!(
             core.decode_multi_array(
-                input(0),
-                input(src.len()),
-                output(0),
-                output(1),
+                input(0)..input(src.len()),
+                output(0)..output(1),
                 &mut [(output(0), 0)],
-                &mut 0,
-                false,
                 scratch(0)
             )
             .is_err()
@@ -1446,3 +1175,6 @@ mod packed_tests {
 
 #[cfg(test)]
 mod stream_tests;
+
+#[cfg(test)]
+mod multi_tests;

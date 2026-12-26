@@ -22,6 +22,7 @@ pub struct BitReader2<const SRC: u8> {
 
 impl<const SRC: u8, const BACKWARD: bool> BitReader<SRC, BACKWARD> {
     pub fn new(source: &Core, start: Pointer<SRC>, end: Pointer<SRC>) -> Res<Self> {
+        source.get_slice(start, end - start)?;
         let (p, p_end) = if BACKWARD { (end, start) } else { (start, end) };
         let mut bits = Self {
             p,
@@ -40,7 +41,9 @@ impl<const SRC: u8, const BACKWARD: bool> BitReader<SRC, BACKWARD> {
         while self.bitpos > 0 {
             if BACKWARD {
                 self.p -= 1;
-                if self.p >= self.p_end {
+                // The logical cursor may be just before byte zero during
+                // lookahead. Real slice offsets always fit in isize.
+                if self.p.index as isize >= self.p_end.index as isize {
                     self.bits |= u32::from(source.get_byte(self.p)?) << self.bitpos;
                 }
             } else {
@@ -52,6 +55,23 @@ impl<const SRC: u8, const BACKWARD: bool> BitReader<SRC, BACKWARD> {
             self.bitpos -= 8;
         }
         Ok(())
+    }
+
+    /// Byte boundary after data already consumed, excluding any lookahead.
+    pub(super) fn position(&self) -> Pointer<SRC> {
+        let pending = (24 - self.bitpos) >> 3;
+        if BACKWARD {
+            self.p + pending
+        } else {
+            self.p - pending
+        }
+    }
+
+    /// A multi-array length has an implicit leading one, then 0..=16 bits.
+    pub(super) fn interval_length(&mut self, source: &Core, width: u8) -> Res<usize> {
+        self.assert_le(width, 16)?;
+        self.refill(source)?;
+        Ok((1 << width) | self.read_bits_no_refill_zero(i32::from(width)) as usize)
     }
 
     pub fn read_bit(&mut self, source: &Core) -> Res<bool> {
