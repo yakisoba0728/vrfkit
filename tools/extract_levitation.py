@@ -8,18 +8,16 @@ landing. A zone time candidate is not a direct actor reference.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 import json
 import math
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from effect_links import witness
 import extract_gameplay_effects as gas
@@ -254,19 +252,9 @@ def extract(export: Path, out: Path, *, with_effects=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--with-effects", action="store_true", help="include directly referenced gameplay effects")
-    args = parser.parse_args(argv)
-    try:
-        result = extract(args.export_dir, args.out_dir, with_effects=args.with_effects)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"levitation: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "effects", "rejection_reasons"):
-        print(json.dumps(result[key], sort_keys=True))
-    return int(bool(result["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "levitation", argv, error_detail=True,
+                          effects_help="include directly referenced gameplay effects",
+                          summaries=("counts", "effects", "rejection_reasons"))
 
 
 if __name__ == "__main__":

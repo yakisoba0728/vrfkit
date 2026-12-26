@@ -6,15 +6,9 @@ actor references and no account strings. Keep it private like its source.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
-from pathlib import Path
-import sys
 
-import pyarrow as pa
-
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import report_hashes, run_report_cli, staged_output, strict_json_loads, write_line
 from domain_report import source_files
 from check_connection_status import main_history
 from connection_changes import changes
@@ -81,8 +75,7 @@ def write(export, stage):
     return {
         "schema_version": 1, "replay_build": build, "counts": counts,
         "conflicts": conflicts.summary(), "controllers": controllers.counts, "fields": inputs,
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES},
-        "output_sha256": {p.name: sha(p) for p in (path, bindings)},
+        **report_hashes(stage, SOURCES),
         "scope": "Changes in distinct AFK and status pairs from main-stream views with a nonzero owner.",
     }
 
@@ -92,17 +85,8 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        report = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException):
-        print("Could not verify the connection changes and their supporting fields.", file=sys.stderr)
-        return 1
-    print(json.dumps(report["counts"], sort_keys=True))
-    return 0
+    return run_report_cli(__doc__, extract, "connections", argv, summaries=("counts",), failure=lambda _: 0,
+                          error_message="Could not verify the connection changes and their supporting fields.")
 
 
 if __name__ == "__main__":

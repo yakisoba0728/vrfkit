@@ -10,17 +10,14 @@ its route and its stream (`population`: fields or checkpoint_fields).
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import run_report_cli, sha256_file as sha, staged_output, strict_json_loads, write_line
 from domain_report import source_files
 from wire_bits import Bits as _Bits, WireError, fastarray_header, raw_hex, rows_at, text, text_mask
 
@@ -232,18 +229,9 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
                          write, prefix=".fastarray-")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True, help="New directory outside the export")
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"fastarray: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    return 1 if receipt["counts"]["rejected"] else 0
+def main(argv=None) -> int:
+    return run_report_cli(__doc__, extract, "fastarray", argv, out_help="New directory outside the export",
+                          summaries=("counts",), error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

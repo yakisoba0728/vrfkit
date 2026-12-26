@@ -8,18 +8,16 @@ See docs/INPUT_EVENTS.md.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
 import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from effect_links import witness
 import extract_gameplay_effects as effects
@@ -379,21 +377,13 @@ def extract(export, out, *, with_effects=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--with-effects", action="store_true", help="also read GAS histories (requires --checkpoints)")
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir, with_effects=args.with_effects)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"hold-interactions: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons", "input_association_errors"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    if args.with_effects:
-        print(json.dumps(receipt["effect_counts"], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"] or receipt["input_association_errors"]))
+    return run_report_cli(
+        __doc__, extract, "hold-interactions", argv, error_detail=True,
+        effects_help="also read GAS histories (requires --checkpoints)",
+        summaries=("counts", "rejection_reasons", "input_association_errors"),
+        effect_summaries=("effect_counts",),
+        failure=lambda r: r["counts"]["rejected"] or r["input_association_errors"],
+    )
 
 
 if __name__ == "__main__":

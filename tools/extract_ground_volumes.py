@@ -35,7 +35,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
@@ -517,21 +517,15 @@ def _write(export_dir: Path, stage: Path, collect) -> dict:
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True, help="New directory outside the export")
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        console(f"ground-volumes: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    if receipt["rejection_reasons"]:
-        print(json.dumps(receipt["rejection_reasons"], sort_keys=True), file=sys.stderr)
-    return 1 if receipt["counts"]["rejected"] else 0
+def main(argv=None) -> int:
+    def rejected(receipt):
+        if receipt["rejection_reasons"]:
+            print(json.dumps(receipt["rejection_reasons"], sort_keys=True), file=sys.stderr)
+        return receipt["counts"]["rejected"]
+
+    return run_report_cli(__doc__.split("\n\n")[0], extract, "ground-volumes", argv,
+                          out_help="New directory outside the export", summaries=("counts",),
+                          error_detail=True, failure=rejected, formatter_class=argparse.RawDescriptionHelpFormatter)
 
 
 if __name__ == "__main__":

@@ -6,17 +6,12 @@ See docs/INPUT_EVENTS.md for the population and interpretation limits.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 from contextlib import closing
-import json
-from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import report_hashes, run_report_cli, staged_output, strict_json_loads, write_line
 from domain_report import source_files
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
@@ -88,8 +83,7 @@ def write(export, stage):
     return {
         "schema_version": 1, "replay_build": build, "counts": evidence.counts,
         "calls": evidence.calls, "runs": evidence.runs,
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES},
-        "output_sha256": {path.name: sha(path)},
+        **report_hashes(stage, SOURCES),
         "scope": "Same-character main-stream comparisons. No completed-action or causal inference.",
     }
 
@@ -99,17 +93,8 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException):
-        print("Could not verify the input sequences or their inventory and event evidence.", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    return 0
+    return run_report_cli(__doc__, extract, "items", argv, summaries=("counts",), failure=lambda _: 0,
+                          error_message="Could not verify the input sequences or their inventory and event evidence.")
 
 
 if __name__ == "__main__":

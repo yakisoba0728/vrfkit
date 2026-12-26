@@ -1091,6 +1091,30 @@ class ReportTests(TempDirTestCase):
         self.assertEqual((code, out, err), (1, "", "sample input or output failed (ValueError)\n"))
         run.assert_called_with(Path("from"), Path("to"), with_checkpoints=False)
 
+    def test_report_cli_effects_enable_the_extra_summary_only_on_request(self):
+        run = mock.Mock(return_value={"counts": {"x": 0}, "effects": {"n": 1}, "rejection_reasons": {}})
+
+        def cli(argv):
+            return atomic_io.run_report_cli("", run, "sample", argv, effects_help="include effects",
+                                            effect_summaries=("effects",))
+
+        for options in ([], ["--with-effects"]):
+            with self.subTest(options=options):
+                code, out, error = run_cli(cli, "--export-dir", "from", "--out-dir", "to", *options)
+                expected = ['{"x": 0}', '{}'] + (['{"n": 1}'] if options else [])
+                self.assertEqual((code, out.splitlines(), error), (0, expected, ""))
+                run.assert_called_with(Path("from"), Path("to"), with_effects=bool(options))
+
+    def test_report_cli_overflow_is_a_controlled_private_error(self):
+        run = mock.Mock(side_effect=OverflowError("private"))
+        for text, expected in ((None, "sample input or output failed (OverflowError)"),
+                               ("Could not verify the input.", "Could not verify the input.")):
+            with self.subTest(text=text):
+                result = run_cli(lambda argv: atomic_io.run_report_cli(
+                    "", run, "sample", argv, **({"error_message": text} if text else {})),
+                    "--export-dir", "from", "--out-dir", "to")
+                self.assertEqual(result, (1, "", expected + "\n"))
+
     def test_report_cli_failure_callback_orders_summaries_and_stderr_diagnostic(self):
         def failure(receipt):
             print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)

@@ -635,8 +635,9 @@ def report_hashes(stage: Path, sources) -> dict:
 
 
 def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
-                   checkpoint_help=None, summaries=("counts", "rejection_reasons"),
-                   error_detail=False, failure=None) -> int:
+                   checkpoint_help=None, effects_help=None, effect_summaries=(),
+                   summaries=("counts", "rejection_reasons"), error_detail=False, error_message=None,
+                   failure=None, out_help=None, formatter_class=argparse.HelpFormatter) -> int:
     """Print the requested receipt summaries and report any rejections.
 
     By default only the exception type is public. The message may contain
@@ -645,17 +646,25 @@ def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
     """
     import pyarrow as pa
 
-    parser = argparse.ArgumentParser(description=description)
+    parser = argparse.ArgumentParser(description=description, formatter_class=formatter_class)
     parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path, help=out_help)
     if checkpoints:
         parser.add_argument("--with-checkpoints", action="store_true", help=checkpoint_help)
+    if effects_help is not None:
+        parser.add_argument("--with-effects", action="store_true", help=effects_help)
     args = parser.parse_args(argv)
     options = {"with_checkpoints": args.with_checkpoints} if checkpoints else {}
+    if effects_help is not None:
+        options["with_effects"] = args.with_effects
+        if args.with_effects:
+            summaries = (*summaries, *effect_summaries)
     try:
         receipt = extract(args.export_dir, args.out_dir, **options)
-    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        if error_detail:
+    except (OSError, TypeError, KeyError, ValueError, OverflowError, pa.ArrowException) as error:
+        if error_message is not None:
+            console(error_message, file=sys.stderr)
+        elif error_detail:
             console(f"{label}: {error}", file=sys.stderr)
         else:
             print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
