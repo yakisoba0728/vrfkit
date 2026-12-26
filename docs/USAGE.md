@@ -115,13 +115,14 @@ python tools/check_entry_survival.py --root exports --compare 13.10 13.11 --json
 
 The folder command reads top-level VRFs one at a time. Each result holds
 `export/` and a receipt keyed by replay contents, executable and checkpoint
-mode; a rerun checks the saved output hashes before skipping a replay (use a
-fresh output root if you edited a saved table). Each pass prints the corpus
-scope and `exported N / unchanged N / failed N`; a pass that finds no top-level
-`.vrf` exits 1. `--watch 15` polls every 15 seconds and prints those lines only
-when it attempted something or the scope changed; new files must be stable
-across two polls, and an unreadable folder is reported and retried. An
-unreadable subdirectory only turns the scope's counts into `?`. Ctrl+C,
+mode. Before skipping a replay, a rerun checks the saved output hashes and
+requires unambiguous JSON with a Boolean checkpoint flag. Use a fresh output root
+if you edited a saved table. Each pass prints the corpus scope and
+`exported N / unchanged N / failed N`. A pass that finds no top-level `.vrf`
+exits 1. `--watch 15` polls every 15 seconds and reports only when it attempts
+an export or the scope changes. File identity, size and timestamps must be
+stable across two polls. The command retries an unreadable folder. An unreadable
+subdirectory only turns the scope's counts into `?`. Ctrl+C,
 SIGTERM and SIGHUP cancel the current child cooperatively; a second one, or 60
 seconds without an exit, kills it.
 

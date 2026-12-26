@@ -12,7 +12,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, denied_listing, denied_lstat, run_cli
+from support import DEEP_JSON, TempDirTestCase, denied_listing, denied_lstat, run_cli
 from atomic_io import export_inputs, sha256_file
 import export_replays as batch
 import replay_timeline as timeline
@@ -321,6 +321,45 @@ class BatchTests(TempDirTestCase):
         self.assertEqual(out, report(self.corpus) + export + export)
         self.assertEqual(err, "")
         self.assertEqual(len(list(self.out.iterdir())), 2)
+
+    def test_watch_recognizes_a_same_size_replacement_with_preserved_mtime(self):
+        def on_sleep(n):
+            if n == 2:
+                old = self.replay.stat()
+                incoming = self.root / "incoming"
+                incoming.write_bytes(b"two")
+                os.utime(incoming, ns=(old.st_atime_ns, old.st_mtime_ns))
+                incoming.replace(self.replay)
+            if n == 4:
+                raise KeyboardInterrupt
+
+        code, out, err, _, run = self.watch(on_sleep)
+        self.assertEqual((code, err, run.call_count), (130, "", 2))
+        self.assertEqual(out.count("exported match.vrf"), 2)
+
+    def test_ambiguous_receipts_cannot_mark_an_export_unchanged(self):
+        with mock.patch.object(batch, "run_child", side_effect=self.child) as child:
+            self.assertEqual(run_cli(batch.main, *self.args)[0], 0)
+            target, = self.out.iterdir()
+            receipt = target / "receipt.json"
+            raw = receipt.read_text(encoding="utf-8")
+            for case, text in (("duplicate", '{"inputs":null,' + raw[1:]),
+                               ("number for flag", raw.replace("true", "1")),
+                               ("extra nonfinite", '{"x":1e309,' + raw[1:]),
+                               ("too deep", DEEP_JSON)):
+                with self.subTest(case=case):
+                    receipt.write_text(text, encoding="utf-8")
+                    code, out, err = run_cli(batch.main, *self.args)
+                    self.assertEqual((code, out), (1, report(self.corpus, failed=1)))
+                    self.assertIn("FAILED match.vrf", err)
+                    self.assertEqual(receipt.read_text(encoding="utf-8"), text)
+            child.assert_called_once()
+
+    def test_watch_refuses_an_interval_that_would_overflow_a_platform_wait(self):
+        with self.assertRaises(SystemExit) as raised:
+            run_cli(batch.main, *self.args, "--watch", 10 ** 30)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.out.exists())
 
     def test_a_file_still_growing_is_never_exported(self):
         def on_sleep(n):
