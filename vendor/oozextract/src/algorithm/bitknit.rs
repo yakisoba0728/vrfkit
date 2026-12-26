@@ -1,7 +1,5 @@
-use crate::ooz::error::{
-    End, ErrorBuilder, ErrorContext, Res, ResultBuilder, SliceErrors, WithContext,
-};
-use End::Len;
+use super::repeat_match;
+use crate::ooz::error::{ErrorBuilder, ErrorContext, Res, ResultBuilder, WithContext};
 
 #[derive(Copy, Clone)]
 struct Base<const F: usize, const A: usize, const L: usize> {
@@ -152,8 +150,6 @@ pub(crate) struct Bitknit<'a> {
     dst: usize,
     bits: u32,
     bits2: u32,
-    litmodel: [usize; 4],
-    distancelsb: [usize; 4],
 }
 
 impl ErrorContext for Bitknit<'_> {}
@@ -173,8 +169,6 @@ impl<'a> Bitknit<'a> {
             dst,
             bits: 0x10000,
             bits2: 0x10000,
-            litmodel: core::array::from_fn(|i| i),
-            distancelsb: core::array::from_fn(|i| i),
         }
     }
 
@@ -204,87 +198,29 @@ impl<'a> Bitknit<'a> {
         Ok(v)
     }
 
-    fn write_1(&mut self, v: u8) -> Res<()> {
-        self.assert_lt(self.dst, self.output.len())?;
-        if let Some(dst) = self.output.get_mut(self.dst) {
-            *dst = v
-        };
+    fn write_1(&mut self, byte: u8) -> Res<()> {
+        *self.output.get_mut(self.dst).msg_of(&"literal position")? = byte;
         self.dst += 1;
-        Ok(())
-    }
-
-    fn write_2(&mut self, v: u16) -> Res<()> {
-        let i = self.dst;
-        self.output
-            .get_mut(i..i + 2)
-            .message(|_| format!("{} out of bounds", i))?
-            .copy_from_slice(&v.to_le_bytes());
-        self.dst += 2;
         Ok(())
     }
 
     fn write_sym(&mut self, sym: u8) -> Res<()> {
-        self.assert_lt(self.dst, self.output.len())?;
-        if let Some(&m) = self
-            .output
-            .get(self.dst - self.state.last_match_dist as usize)
-        {
-            if let Some(dst) = self.output.get_mut(self.dst) {
-                *dst = sym.wrapping_add(m);
-            } else {
-                self.raise(format!("[_; {}][{}]", self.output.len(), self.dst))?;
-            }
-        } else {
-            self.raise(format!(
-                "[_; {}][{} - {}]",
-                self.output.len(),
-                self.dst,
-                self.state.last_match_dist
-            ))?;
-        }
-        self.dst += 1;
-        Ok(())
-    }
-
-    fn copy_chunks<const CHUNK_SIZE: usize>(
-        &mut self,
-        copy_length: usize,
-        match_dist: usize,
-    ) -> Res<()> {
-        self.assert_le(match_dist, self.dst)?;
-        self.assert_le(self.dst + copy_length, self.output.len())?;
-        for i in 0..copy_length / CHUNK_SIZE {
-            let dst = self.dst + i * CHUNK_SIZE;
-            let src = dst - match_dist;
-            self.output.copy_within(src..src + CHUNK_SIZE, dst);
-        }
-        let rem = copy_length % CHUNK_SIZE;
-        let dst = self.dst + copy_length - rem;
-        let src = dst - match_dist;
-        self.output.copy_within(src..src + rem, dst);
-        Ok(())
+        let distance = self.state.last_match_dist as usize;
+        let at = self
+            .dst
+            .checked_sub(distance)
+            .filter(|_| distance != 0)
+            .msg_of(&"literal history")?;
+        let predictor = *self.output.get(at).msg_of(&"literal offset")?;
+        self.write_1(sym.wrapping_add(predictor))
     }
 
     fn lookup_literal(&mut self) -> Res<usize> {
-        self.state
-            .literals
-            .get_mut(
-                #[allow(clippy::indexing_slicing)]
-                self.litmodel[self.dst & 3],
-            )
-            .err()?
-            .lookup(&mut self.bits)
+        self.state.literals[self.dst & 3].lookup(&mut self.bits)
     }
 
     fn lookup_lsb(&mut self) -> Res<usize> {
-        self.state
-            .distance_lsb
-            .get_mut(
-                #[allow(clippy::indexing_slicing)]
-                self.distancelsb[self.dst & 3],
-            )
-            .err()?
-            .lookup(&mut self.bits)
+        self.state.distance_lsb[self.dst & 3].lookup(&mut self.bits)
     }
 
     fn lookup_bits(&mut self) -> Res<usize> {
@@ -300,6 +236,12 @@ impl<'a> Bitknit<'a> {
     }
 
     pub(crate) fn decode(&mut self) -> Res<usize> {
+        let end = self
+            .output
+            .len()
+            .checked_sub(4)
+            .msg_of(&"Bitknit final states")?;
+        self.assert_le(self.dst.max(1), end)?;
         let mut recent_mask = self.state.recent_dist_mask as usize;
 
         let v = self.read_4().at(self)?;
@@ -326,14 +268,14 @@ impl<'a> Bitknit<'a> {
             self.renormalize().at(self)?;
         }
 
-        while self.dst + 4 < self.output.len() {
+        while self.dst < end {
             let mut sym = self.lookup_literal().at(self)?;
             self.renormalize().at(self)?;
 
             if sym < 256 {
                 self.write_sym(sym as u8).at(self)?;
 
-                if self.dst + 4 >= self.output.len() {
+                if self.dst >= end {
                     break;
                 }
 
@@ -383,38 +325,38 @@ impl<'a> Bitknit<'a> {
             } else {
                 let idx = (recent_mask >> (3 * sym)) & 7;
                 let mask = !7 << (3 * sym);
-                match_dist = self.state.recent_dist.get_copy(idx)?;
+                match_dist = self.state.recent_dist[idx];
                 recent_mask = (recent_mask & mask) | ((idx + 8 * recent_mask) & !mask);
             }
 
-            if match_dist == 1 {
-                let v = self.output.get_copy(self.dst - 1)?;
-                self.output.slice_mut(self.dst, Len(copy_length))?.fill(v);
-            } else if match_dist as usize > copy_length {
-                let src = self.dst - match_dist as usize;
-                self.output.copy_within(src..src + copy_length, self.dst);
-            } else if match_dist >= 8 {
-                self.copy_chunks::<8>(copy_length, match_dist as usize)
-                    .at(self)?;
-            } else if match_dist >= 4 {
-                self.copy_chunks::<4>(copy_length, match_dist as usize)
-                    .at(self)?;
-            } else {
-                #[allow(clippy::indexing_slicing)]
-                for i in 0..copy_length {
-                    self.assert_le(self.dst + i, self.output.len())?;
-                    self.assert_le(match_dist as usize, self.dst + i)?;
-                    self.output[self.dst + i] = self.output[self.dst + i - match_dist as usize];
-                }
-            }
-
+            repeat_match(
+                &mut self.output[..end],
+                self.dst,
+                match_dist as usize,
+                copy_length,
+            )?;
             self.dst += copy_length;
             self.state.last_match_dist = match_dist;
         }
-        self.write_2(self.bits as u16).at(self)?;
-        self.write_2(self.bits2 as u16).at(self)?;
+        self.output[end..end + 2].copy_from_slice(&(self.bits as u16).to_le_bytes());
+        self.output[end + 2..].copy_from_slice(&(self.bits2 as u16).to_le_bytes());
 
         self.state.recent_dist_mask = recent_mask as u32;
         Ok(self.src)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_literal_predictor_must_refer_to_emitted_history() {
+        let mut state = BitknitState::new();
+        state.last_match_dist = 2;
+        let mut output = [4; 5];
+        let mut decoder = Bitknit::new(&[], &mut output, &mut state, 1);
+        assert!(decoder.write_sym(1).is_err());
+        assert_eq!(output, [4; 5]);
     }
 }

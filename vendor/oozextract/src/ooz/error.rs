@@ -267,41 +267,6 @@ pub(crate) trait ErrorContext {
     }
 }
 
-pub(crate) trait SliceErrors<T> {
-    fn get_copy(&self, i: usize) -> Result<T, ErrorBuilder>;
-    fn slice_mut(&mut self, start: usize, end: End) -> Result<&mut [T], ErrorBuilder>;
-}
-
-impl<T: Copy> SliceErrors<T> for [T] {
-    fn get_copy(&self, i: usize) -> Result<T, ErrorBuilder> {
-        self.get(i).copied().ok_or_else(|| ErrorBuilder {
-            #[cfg(feature = "verbose_errors")]
-            message: Some(format!(
-                "Error getting {} from slice with length {}",
-                i,
-                self.len()
-            )),
-            ..Default::default()
-        })
-    }
-    fn slice_mut(&mut self, start: usize, end: End) -> Result<&mut Self, ErrorBuilder> {
-        let _len = self.len();
-        match end {
-            End::Idx(i) => self.get_mut(start..i),
-            End::Len(l) => self.get_mut(start..start + l),
-            //End::Open => slice.get_mut(start..),
-        }
-        .ok_or_else(|| ErrorBuilder {
-            #[cfg(feature = "verbose_errors")]
-            message: Some(format!(
-                "Error getting {}..{:?} from slice with length {}",
-                start, end, _len
-            )),
-            ..Default::default()
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum End {
     Idx(usize),

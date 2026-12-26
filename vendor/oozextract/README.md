@@ -31,9 +31,10 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   and literal lane consumes exactly its own declared bytes, including
   the implicit trailing literal run. Both directions use one checked
   reader for distances and extended lengths.
-- Small-block whole-match distances use checked arithmetic. Missing digits
-  and out-of-range distances return a decode error on both 32- and 64-bit
-  targets.
+- Whole blocks, Bitknit and LZNA use the same checked repeating copy.
+  Overlapping matches grow their own history. Missing distance digits,
+  oversized initial states and writes into the final state bytes return
+  decode errors on both 32- and 64-bit targets.
 - `Core::with_entropy_level` limits compressed entropy dispatch to eight
   levels per path, including nested arrays and RLE. Refusal uses the
   decoder's ordinary error result. Successful siblings reuse the budget.

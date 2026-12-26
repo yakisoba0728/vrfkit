@@ -1,10 +1,10 @@
 pub(crate) mod error;
 pub(crate) mod input;
 
-use crate::algorithm::Mermaid;
 use crate::algorithm::{Algorithm, Leviathan};
 use crate::algorithm::{Bitknit, BitknitState, Kraken};
 use crate::algorithm::{Lzna, LznaState};
+use crate::algorithm::{Mermaid, repeat_match};
 use crate::decoder::Core;
 use crate::ooz::error::End::{Idx, Len};
 use crate::ooz::error::{ErrorContext, OozError, Res, ResultBuilder, WithContext};
@@ -214,16 +214,7 @@ impl Extractor {
             QuantumHeader::WholeMatch {
                 whole_match_distance,
             } => {
-                // no test coverage
-                if whole_match_distance > offset {
-                    self.raise(format!(
-                        "Distance {} invalid - only {} bytes buffered",
-                        whole_match_distance, offset
-                    ))?
-                }
-                let from = offset - whole_match_distance;
-                let to = from + dst_bytes_left;
-                output.copy_within(from..to, offset);
+                repeat_match(output, offset, whole_match_distance, dst_bytes_left)?;
                 Ok(dst_bytes_left)
             }
             QuantumHeader::Memset { value } => {
@@ -420,5 +411,31 @@ mod tests {
         let mut digits = vec![0; 14];
         digits.push(0x80);
         assert!(distance(&digits).is_err());
+    }
+
+    #[test]
+    fn a_whole_match_grows_its_history_regardless_of_output_prefill() {
+        let seed: Vec<_> = (0..SMALL_BLOCK).map(|i| i as u8).collect();
+        let mut extractor = Extractor::new();
+        for kind in [5, 11] {
+            for distance in [1, 3, 4, 7, 8, 16, 19, 20, SMALL_BLOCK] {
+                let mut input = vec![0x8c, kind, 0xbf, 0xff];
+                input.extend(&seed);
+                input.extend([0x3f, 0xff]);
+                input.extend((0x7fff + distance as u16).to_be_bytes());
+                let mut expected = seed.clone();
+                for _ in 0..19 {
+                    expected.push(expected[expected.len() - distance]);
+                }
+                let mut out = vec![0xab; expected.len()];
+                let count = extractor.read_from_slice(&input, &mut out).unwrap();
+                assert_eq!(count, expected.len());
+                assert_eq!(&out[SMALL_BLOCK..], &expected[SMALL_BLOCK..]);
+                out.fill(0xcd);
+                let count = extractor.read(&mut input.as_slice(), &mut out).unwrap();
+                assert_eq!(count, expected.len());
+                assert_eq!(out, expected);
+            }
+        }
     }
 }

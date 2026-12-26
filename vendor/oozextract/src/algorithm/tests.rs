@@ -249,3 +249,80 @@ fn misplaced_leviathan_literals_cannot_be_read_from_the_next_lane() {
         }
     }
 }
+
+#[test]
+fn both_small_block_decoders_preserve_their_final_states() {
+    let mut out = [255; 5];
+    let mut state = BitknitState::new();
+    let sample = [0x10, 0x04, 0x10, 0, 0xcd, 0xab, 0x34, 0x12];
+    let mut decoder = Bitknit::new(&sample, &mut out, &mut state, 0);
+    assert_eq!(decoder.decode().unwrap(), sample.len());
+    assert_eq!(out, [65, 0xcd, 0xab, 0x34, 0x12]);
+
+    let mut out = [255; 9];
+    let mut state = LznaState::new();
+    let sample = [1, 2, 0xab, 0xcd, 0x12, 0x34];
+    let mut decoder = Lzna::new(&sample, &mut out, 0);
+    assert_eq!(decoder.decode_quantum(&mut state).unwrap(), sample.len());
+    assert_eq!(out, [0, 2, 0, 0, 0, 0xab, 0xcd, 0x12, 0x34]);
+}
+
+#[test]
+fn a_short_lzna_quantum_cannot_subtract_the_final_states() {
+    let mut out = [255; 9];
+    for size in 0..9 {
+        let mut state = LznaState::new();
+        let sample = [1, 2, 0xab, 0xcd, 0x12, 0x34];
+        let mut decoder = Lzna::new(&sample, &mut out[..size], 0);
+        assert!(decoder.decode_quantum(&mut state).is_err());
+    }
+}
+
+#[test]
+fn lzna_rejects_an_oversized_initial_state() {
+    for nibble in 9..=15 {
+        let mut state = LznaState::new();
+        let sample = [nibble << 4, 2];
+        let mut out = [0; 9];
+        let mut decoder = Lzna::new(&sample, &mut out, 0);
+        assert!(decoder.decode_quantum(&mut state).is_err());
+    }
+}
+
+#[test]
+fn lzna_cannot_discard_the_high_four_bits_of_a_long_state() {
+    let mut state = LznaState::new();
+    let sample = [0x81, 0x10, 0, 0, 0, 0, 0, 0, 0, 2, 0xab, 0xcd, 0x12, 0x34];
+    let mut out = [0; 9];
+    let mut decoder = Lzna::new(&sample, &mut out, 0);
+    assert!(decoder.decode_quantum(&mut state).is_err());
+}
+
+#[test]
+fn small_block_matches_agree_with_bytewise_repetition() {
+    let seed: [u8; 40] = std::array::from_fn(|i| i as u8);
+    for dst in 1..=seed.len() {
+        for distance in 1..=dst {
+            for len in 0..=seed.len() - dst {
+                let mut expected = seed;
+                for i in dst..dst + len {
+                    expected[i] = expected[i - distance];
+                }
+                let mut out = seed;
+                repeat_match(&mut out, dst, distance, len).unwrap();
+                assert_eq!(out, expected);
+            }
+        }
+    }
+    for (dst, distance, len) in [
+        (3, 0, 1),
+        (3, 4, 2),
+        (10, 1, 31),
+        (usize::MAX, 1, 1),
+        (1, 1, usize::MAX),
+    ] {
+        let mut out = seed;
+        assert!(repeat_match(&mut out, dst, distance, len).is_err());
+        assert_eq!(out, seed);
+    }
+}
