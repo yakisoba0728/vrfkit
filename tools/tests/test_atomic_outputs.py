@@ -86,22 +86,34 @@ class AtomicOutputTests(TempDirTestCase):
                 writer.assert_not_called()
                 self.assertEqual(path.read_bytes(), data)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX file descriptor identity")
     def test_replacement_between_the_mode_and_header_checks_is_refused(self):
         root = self.tmp()
         target, replacement = root / "out", root / "incoming"
         target.write_bytes(b"original")
         replacement.write_bytes(b"incoming")
         real_same = os.path.samestat
+        swapped = False
 
         def replace(first, second):
+            nonlocal swapped
             same = real_same(first, second)
-            if replacement.exists():
+            if not swapped:
+                swapped = True
                 replacement.replace(target)
-            return same
+                return same
+            return same if os.name == "posix" else False
+
+        class _PosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(os, attr)
 
         writer = mock.Mock()
-        with mock.patch.object(os.path, "samestat", replace), self.assertRaises(atomic_io.InvalidOutputError):
+        patch_os = (contextlib.nullcontext() if os.name == "posix"
+                    else mock.patch.object(atomic_io, "os", _PosixOs()))
+        with patch_os, mock.patch.object(os.path, "samestat", replace), \
+                self.assertRaises(atomic_io.InvalidOutputError):
             atomic_io.atomic_write_file(target, writer)
         writer.assert_not_called()
         self.assertEqual(target.read_bytes(), b"incoming")

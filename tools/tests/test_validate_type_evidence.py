@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import struct
 from pathlib import Path
 from unittest import mock
@@ -687,15 +688,22 @@ class SpecificationFileTests(TempDirTestCase):
 
     def test_output_never_creates_export_files_or_turns_them_into_directories(self):
         root, spec = self.fixture()
+        export_a = root / "a"
+        before_entries = set(os.listdir(export_a))
+        before_manifest = (export_a / "manifest.json").read_bytes()
         for name in ("Manifest.JSON", "checkpoint_fields.parquet/notes", "b/manifest.json/notes"):
-            path = root / "a" / name
+            path = export_a / name
             with self.subTest(name=name):
                 code, out, err = run_cli(self.main_code, root, spec, "--output", path)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("export table or manifest", err)
-                self.assertFalse(path.exists())
+                self.assertEqual(set(os.listdir(export_a)), before_entries)
+                self.assertEqual((export_a / "manifest.json").read_bytes(), before_manifest)
                 if "/" in name:
+                    self.assertFalse(path.exists())
                     self.assertFalse(path.parent.exists())
+                elif os.name != "nt":
+                    self.assertFalse(path.exists())
 
     def test_explicit_field_input_with_a_nonstandard_name_is_never_used_as_the_report(self):
         root, spec = self.fixture()
