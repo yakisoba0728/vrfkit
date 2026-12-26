@@ -81,6 +81,17 @@ def updates(out):
 
 
 class ParticipantTests(TempDirTestCase):
+    def test_descriptor_chains_independently_reproduce_each_measured_checksum(self):
+        from check_checksum_types import compatible_checksum as checksum
+
+        parent = checksum("RoundParticipantsInfos", "TArray")
+        inner = checksum("RoundParticipantsInfos", "FRoundParticipantsInfo", parent=parent)
+        penalties = checksum("PenalizedPlayers", "TArray", parent=inner)
+        self.assertEqual((parent, inner), (200612341, 2938334510))
+        self.assertEqual(checksum("RoundNumber", "int32", parent=inner), 2135048269)
+        self.assertEqual(penalties, 2079537864)
+        self.assertEqual(checksum("PenalizedPlayers", "AShooterPlayerState*", parent=penalties), 955739231)
+
     def run_reader(self, src, code=0, *, saved=False):
         out = src.parent / "out"
         args = ["--export-dir", src, "--out-dir", out]

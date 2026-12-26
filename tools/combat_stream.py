@@ -15,8 +15,9 @@ COORDS = ("time_ms", "packet_id", "actor_net_guid", "channel_index", "object_net
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet")
 
 
-def roster(export):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+def roster(export, manifest=None):
+    if manifest is None:
+        manifest = strict_json_loads((export / "manifest.json").read_bytes())
     return Roster(manifest["replay_build"], main_declarations(manifest),
                   load_net_guids(export, "path", "outer_net_guid"), Actors.read(export, include_static=True))
 

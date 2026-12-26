@@ -1046,6 +1046,69 @@ The same evidence can occur in several reports. For example, a nested
 observations. Use the population and zero-based physical row ordinal within
 the same export to find the source. Keep output private like the export.
 
+### Tactical engagements and match reports
+
+From a main-stream export, run one of the following commands. The match
+report includes every engagement file, so there is no need to run both.
+Use a new directory outside the export.
+
+```bash
+python tools/match_report.py --export-dir match-export --out-dir match-report
+python tools/extract_engagements.py --export-dir match-export --out-dir engagements
+```
+
+For a quick review, open `match-report/match.json`. Start with `coverage`,
+then compare each team's `opening_kills` and `opening_wins`, `plants` and
+`plant_wins`, and `retakes`. The denominator for `played_round_wins` is
+played rounds. `awarded_unplayed` reports the extra surrender results.
+A retake here requires a defender win and a defuse event after the plant.
+
+For a cross-round worksheet, read the Parquet tables directly.
+
+```python
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+root = Path("match-report")
+players = pq.read_table(root / "players.parquet")
+print(players.select(["player_state_net_guid", "team", "opening_kills",
+                      "trades", "blind_assists", "score_per_played_round"]))
+rows = pq.read_table(root / "player_rounds.parquet")
+print(rows.filter(rows["team_won"]).select(["round_number", "player_state_net_guid",
+                                           "role", "live_enemy_kills", "traded_deaths"]))
+```
+
+| File | Unit and fields to inspect |
+|---|---|
+| `players.parquet` | One row per observed PlayerState. `last_kills`, `last_deaths`, `last_assists` and `last_score` are the last published counter values, with their field ordinals. Missing writes are null. `score_per_played_round` divides the last bound score by played rounds |
+| `player_rounds.parquet` | One row per observed PlayerState and played round. Team, role and body are sampled at buy end. Numeric observations include first contacts, positive enemy damage taken by targets, openings, trades, deaths answered by a trade, corroborated assists, wall and post-plant kills, last-player windows, clutch awards and penalized rounds |
+| `rounds.parquet` | Played round, result, team roles, objective times, first contact, opening, aggregate kills and deaths, trades, clutch subject, gaps, transition parameters, and the union of explicitly listed penalized players |
+| `rounds.ndjson` | Detailed round evidence including start and objective event ordinals, buy-end roster links, life changes, last-player intervals and gap reasons, ceremony, penalty updates and transition to this round |
+| `contacts.ndjson` | One body damage call, including nonfatal calls. Follow `damage_row_ordinal` to the first physical field row. Fatal rows list candidate death events, kill updates, notifications, alarms and assist reports |
+| `trades.ndjson` | One credited reply. Join `first_damage_row_ordinal` and `reply_damage_row_ordinal` to contacts. `delay_ms` uses the two death event clocks |
+| `signals.ndjson` | Physical ranges of phase calls, round transitions, kill notifications, death sightings, score references, score writes and clutch signals. A nullable `damage_row_ordinal` on a notification or alarm links only a unique match |
+| `scoreboard.ndjson` | Each counter write compared with the observed marks through that row. A null score ordinal identifies a tail after the last write |
+| `rejections.ndjson` | Source, failure reason and zero-based physical row or event ordinal. Any rejection withholds the derived files' contents and makes the command exit 1 |
+
+The JSON player and round arrays match the corresponding Parquet rows.
+NetGUIDs are local to this export. Counts are observations, including zero
+when a stream has no qualifying records. Check `rounds_without_combat`,
+`incomplete_live_window`, `missing_buy_lineup`, `unresolved_openings`,
+`last_player_unknown`, `unresolved_clutch_player` and the scoreboard losses
+before comparing matches. `receipt.json` gives zero-inclusive counts, source
+and participant counts, rejection reasons, hashes of all five inputs before
+and after the scan, every local Python dependency and every output. A bad
+event clock, failed consistency check, changed input or I/O failure leaves
+the destination unpublished.
+
+The shared `match_context.py` selects team, life and signal rows while reading
+combat. A bounded buffer falls back to a fresh scan when necessary.
+`tactical_signals.py` verifies the wire declarations and array contents.
+`engagement_evidence.py` joins independent calls, events and report entries.
+`tactical_rounds.py` handles ties, trade clocks and life changes. See
+[the evidence rules](DATA.md#tactical-engagements) before aggregating.
+
 ### Following state changes
 
 See [comparing replay observations](REPLAY_EVIDENCE.md) for corpus counts,

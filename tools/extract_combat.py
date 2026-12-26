@@ -48,7 +48,7 @@ EVENTS = ["group", "raw_payload", "word0", "word1", "time1", "payload_name", "pa
           "payload_size", "payload_tag"]
 
 
-def _source(export):
+def _source(export, *collect):
     names = pa.array([*actors.FIELDS, "Owner", actors.SPAWN])
     parents = pa.array([reports.GROUP, KILL_GROUP])
 
@@ -62,7 +62,7 @@ def _source(export):
         parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
         return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
 
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
         if stream.selected(row):
             yield "damage", (i, row)
             continue
@@ -144,8 +144,8 @@ class Combat(Report):
             self.counts["complete_elements" if row["members_complete"] else "partial_elements"] += 1
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
-    def read(self, export):
-        with closing(_source(export)) as selected:
+    def read(self, export, *collect):
+        with closing(_source(export, *collect)) as selected:
             for key, block in groupby(selected, key=itemgetter(0)):
                 source = map(itemgetter(1), block)
                 if key == "history":
@@ -166,7 +166,8 @@ class Combat(Report):
                                     lambda b: text_mask(b, "group", pc.equal, "characterDeath")):
             self.emit("death_events", self.events.add(i, row))
 
-    def compare(self):
+    def ledger(self):
+        """Link damage to kill, assist, event and scoreboard witnesses in physical order."""
         count, totals = self.counts, Totals(self.roster.registry)
         for hit in self.hits:
             # Even nonfatal hits can supply evidence for a later assist.
@@ -190,6 +191,10 @@ class Combat(Report):
             count["candidate_agrees"] += bool(row["candidate_agrees"])
             count["raw_agrees"] += bool(row["raw_agrees"])
             count["after_last_score"] += row["score_row_ordinal"] is None
+
+    def compare(self):
+        self.ledger()
+        count = self.counts
         booked = SelfBooked()
         for row in self.changes.groups(self.hits):
             self.emit("comparisons", row)

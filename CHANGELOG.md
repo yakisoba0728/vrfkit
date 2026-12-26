@@ -134,10 +134,15 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
+- Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
+  `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
+  for opening contacts, trades and last-player windows. `match_report.py`
+  includes those files and writes JSON and three Parquet tables for match,
+  team, round and player review.
 - Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
   with independent round event and optional checkpoint comparisons.
 
-- 32 new extractors and 6 new checks; [USAGE.md](docs/USAGE.md#analysis-helpers)
+- Earlier work added 32 extractors and 6 checks. [USAGE.md](docs/USAGE.md#analysis-helpers)
   lists what each writes.
   - #101: `extract_gunfight_state.py`, `extract_spike_interactions.py`,
     `extract_map_targeting.py`, `extract_input_events.py`.

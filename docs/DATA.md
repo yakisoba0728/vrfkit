@@ -25,7 +25,7 @@ Physical row ratios are not semantic completeness.
 | What changed in 0.9.0 and since | [What's new in 0.9.0](#whats-new-in-090), [What's new after 0.9.0](#whats-new-after-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
-| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
+| Fights | [Tactical engagements](#tactical-engagements), [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
 | Abilities and effects | [Abilities](#abilities), [`CastTime` is not measured from `roundStarted`](#casttime-is-not-measured-from-roundstarted), [Status effects](#status-effects-and-where-they-actually-live), [Callout regions](#callout-regions-the-export-names-the-actor-not-the-callout), [Slows in the movement data](#slows-are-visible-in-the-movement-data-itself) |
 | Position and time | [Movement & position](#movement--position), [The 128 Hz tick](#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating), [Minimap projection](#minimap-projection), [World units](#replicatedmovementlocation-is-world-units-at-a-per-class-level), [Rotation quaternions](#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator) |
 | Rounds, score and the spike | [Rounds & score](#rounds--score), [Spike & objective](#spike--objective) |
@@ -1233,6 +1233,89 @@ has its own length, element indices and packed PlayerState references at
 minimal packed widths, the entire parent and the actual declarations.
 The checkpoint comparison uses the pair of round and PlayerState across
 the export. It never adds a checkpoint penalty to the main stream.
+
+Across 1,073 exports and 29 builds, the 19,998 main round numbers matched
+19,998 round events. The 676 main penalty lists contained 742 different
+round and PlayerState pairs in 153 exports. Each of 5,682 snapshot
+references corresponded to a main pair, including 585 seen in the snapshot
+before the main write. The parent descriptor reproduces as `TArray` and
+its element as `FRoundParticipantsInfo` (parent seed `2938334510`).
+The child checksums reproduce as `int32`, `TArray` and
+`AShooterPlayerState*` under the respective parents.
+
+### Tactical engagements
+
+[Run the match report](USAGE.md#tactical-engagements-and-match-reports) for
+the player and round views or `extract_engagements.py` for just the evidence
+streams. The two commands share the following definitions.
+
+- **Contact** includes each decoded damage call on a reciprocal player body.
+  `damage_taken` and `damage_dealt` are distinct RPC values. The credited
+  killer uses the explicit kill-credit parameter when present, otherwise
+  the RPC damager. A controlled pawn can send a notification. Its owner
+  receives no automatic credit. `origin_to_impact` is Euclidean distance
+  across all three axes in the coordinates of the two RPC vectors. It is
+  null without an impact. It gives no path length or visibility test.
+- **Live round** includes both the buy-end and post-round millisecond. Both
+  phases must be present. For a kill, both the damage and the unique death
+  event must be in this interval. Match a death by victim body, with the
+  damage call 0 through 50 ms later. A shared event or multiple candidates
+  leave the death time null. The result retains all candidate ordinals.
+- **First contact** uses the earliest positive enemy `DamageTaken` by
+  damage time. **Opening kill** uses the earliest live enemy kill by death
+  event time. Equal-time candidates share a list. A tie or unresolved
+  earlier team leaves individual credit null. Unlinked live deaths also
+  suppress opening credit, trades and last-player windows for that round.
+- **Trade** means a different teammate kills the same credited killer's
+  body 1 through 5,000 ms after the unique latest enemy kill in the same
+  round. Both sides must agree across the pair. A death of that body or a
+  reset, resurrection or temporary death during the interval breaks the
+  link. A single reply can answer only one death. This rule measures
+  timing and team affiliation, with no line-of-sight or intent claim.
+- **Assist** records retain the ordered RPC entries. A confirmed assist
+  needs one same-time report interaction with the same participants and
+  assist type. The player metrics count confirmed entries on live enemy
+  kills. `Assist.Blind` and `Assist.Smoke` are literal tags. Neither gives
+  the victim's view at impact. A wall kill requires an explicit true
+  `bIsWallPenetration`. A post-plant kill uses a death strictly after the
+  plant event. Equal times leave the relation unknown.
+- **Last-player windows** start when deaths leave just one observed body on
+  one team against at least one opponent. The window lists opponents at
+  entry and ends at a change to that condition or post-round. Deaths in
+  the same millisecond are applied together. A reset and a later ordered
+  resurrection of the same body in that millisecond can restore a player.
+  Missing lineups, changed bodies, unpaired life changes and temporary
+  deaths make the interval analysis unavailable for the whole round.
+  These are observed body counts. They do not establish connectivity,
+  ability to act or a game's official clutch result.
+- **Clutch award** separately requires the chosen clutch ceremony and
+  unique nonzero `ClutchPlayer` and true `bShouldDisplayCeremony` writes
+  from that actor, together in one packet at the choice time. Of 1,313
+  choices, 1,214 have that evidence. Among the rest, 84 lack the flag in
+  the tick and 15 lack both writes. Neither case borrows a prior winner.
+
+Across 1,073 exports and 29 builds, 147,945 `SoundTheAlarm` calls identified
+a calling character. The 119,381 transmitted arrays contained 134,847
+sightings. Each sighting checks the nested character reference and 192-bit
+position against the expanded child rows. Omitted and empty arrays remain
+distinct. `MulticastNotifyKilledEnemy` supplied 147,943 calls, including
+10 from controlled pawns. Both signals join on the victim body and exact
+damage millisecond. A listed killer is evidence of the transmitted list
+only. The comparison cannot establish what a client rendered.
+
+`MulticastEndRound.NewRoundNumber` identifies the **next** round. Join it
+by round number and reset time. Retain `Type` as an optional three-bit
+code. `TeamsOnMatchPoint` (checksum `3749552011`) carried 734 lists, with
+840 signed 32-bit elements at handle 3 (checksum `3383395063`). All indices,
+declared widths and terminators are checked. Only four builds also supplied
+`TeamResults` number and name pairs. They showed 1 for Blue and 2 for Red.
+The output keeps the numeric codes. They differ from the player team byte.
+
+All 370,263 main `PlayerScoreComponent.Score` writes followed a binding to
+the owning player. The derived score per round excludes unplayed awards.
+The report keeps the last scoreboard writes separate from the live damage
+ledger. On 12.10, 12.11 and 13.00 the sample supplies no main combat calls.
+A zero event count on those builds cannot establish a player's performance.
 
 ## Spike & objective
 

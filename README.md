@@ -234,6 +234,10 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   `extract_player_profiles.py`, and upgrades `extract_rounds.py` (plant site and
   position, planter, defuser) and `extract_damage_events.py` (weapon source,
   damage type, kill credit).
+- **Tactical analysis on main**. [Run `match_report.py`](docs/USAGE.md#tactical-engagements-and-match-reports)
+  for played rounds, player and team totals, opening kills, trades, assists
+  and retakes. It includes the `extract_engagements.py` evidence files.
+  `extract_round_participants.py` can check penalties against checkpoints.
 - **Typed identities and events** -- `manifest.players` (account UUID -> actor
   -> character) and event `word0`/`word1` (killer/killed NetGUID, round index);
   the server-written Event chunk independently confirms the kill log (132/132

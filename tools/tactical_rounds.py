@@ -1,0 +1,192 @@
+"""Round boundaries, opening contacts, replies and observed last-player windows."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from itertools import groupby
+from operator import itemgetter
+
+from hold_interactions import SPAWN
+from life_calls import RAISE, RESET
+from life_links import _before
+from team_state import NAMES
+
+TRADE_MS = 5000
+SIDES = tuple(name.removesuffix("Team") for name in NAMES)
+
+
+def live(item, time):
+    """A missing buy or end phase leaves the competitive interval unknown."""
+    start, stop = item["buy_end_ms"], item["post_round_ms"]
+    return start is not None and stop is not None and start <= time <= stop
+
+
+def side(teams, state, row, i):
+    """Return a team only on a complete, earlier membership witness."""
+    entry = teams.player(state, row, i) if state else None
+    if entry and (team := entry["team"]):
+        return {"name": team["name"], "role": team["role"], "code_row_ordinal": entry["code_row_ordinal"],
+                "assignment_row_ordinal": entry["assignment_row_ordinal"],
+                "membership_row_ordinal": entry["membership_row_ordinal"],
+                "role_row_ordinal": team["rows"]["TeamRole"]}
+    return None
+
+
+def body(roster, state, row, ordinal):
+    pawn, _ = roster._prior(state, SPAWN, row, ordinal)
+    link = roster.body(pawn, row, ordinal) if pawn else None
+    return link if link and link["player_state_net_guid"] == state else None
+
+
+def lineup(match, phase):
+    if phase is None:
+        return []
+    i = phase["first_row_ordinal"]
+    return [{"player_state_net_guid": state, "team": side(match.teams, state, phase, i),
+             "body": body(match.roster, state, phase, i)}
+            for state in sorted(match.roster.states)]
+
+
+def first(contacts, clock):
+    """Every row at the minimum time, with no arbitrary within-tick winner."""
+    earliest = min((c[clock] for c in contacts), default=None)
+    return [c["damage_row_ordinal"] for c in contacts if c[clock] == earliest]
+
+
+def trades(kills, life, counts):
+    """Credit one reply at most once, against a unique latest enemy kill.
+
+    The original killer must be the actual body killed in reply. A down,
+    resurrection, intervening death or a different body breaks that link.
+    Both teams are checked at both calls, including after side changes.
+    """
+    history = defaultdict(list)
+    deadlines = defaultdict(list)
+    for call in life:
+        deadlines[call["target"]["player_state_net_guid"]].append(call["time_ms"])
+    results = []
+    for time, batch in groupby(sorted(kills, key=itemgetter("death_ms")), key=itemgetter("death_ms")):
+        batch = list(batch)
+        deaths = Counter(k["victim"] for k in batch)
+        senders = {k["killer"] for k in batch if k["enemy_kill"]}
+        for hit in batch:
+            who, target = hit["killer"], hit["victim"]
+            if not hit["enemy_kill"]:
+                continue
+            if target in senders:
+                counts["same_tick_replies"] += 1
+            if deaths[target] != 1:
+                counts["ambiguous_replies"] += 1
+                continue
+            recent = [k for k in history[target] if time - k["death_ms"] <= TRADE_MS]
+            if not recent:
+                continue
+            latest = recent[-1]["death_ms"]
+            candidates = [k for k in recent if k["death_ms"] == latest]
+            if len(candidates) != 1:
+                counts["ambiguous_replies"] += 1
+                continue
+            prior, = candidates
+            if (prior["victim"] == who or prior["victim_team"] != hit["killer_team"]
+                    or prior["killer_team"] != hit["victim_team"]):
+                counts["reply_team_or_self"] += 1
+                continue
+            if (prior["killer_character"] != hit["victim_character"]
+                    or any(latest <= t <= time for state in (target, who, prior["victim"])
+                           for t in deadlines[state])):
+                counts["reply_life_break"] += 1
+                continue
+            results.append({"round_number": hit["round_number"], "delay_ms": time - latest,
+                            "first_damage_row_ordinal": prior["damage_row_ordinal"],
+                            "reply_damage_row_ordinal": hit["damage_row_ordinal"],
+                            "lost_player": prior["victim"], "traded_player": target, "reply_player": who})
+        # All simultaneous deaths end a chain. A kill on the very tick
+        # its sender dies cannot establish a surviving target for a reply.
+        for target in deaths:
+            history.pop(target, None)
+        for hit in batch:
+            if hit["enemy_kill"] and hit["killer"] not in deaths:
+                history[hit["killer"]].append(hit)
+    return results
+
+
+def life_gaps(match, item, players):
+    """Look for changes which would invalidate the starting body population."""
+    start, end = item["buy_end_ms"], item["post_round_ms"]
+    if start is None or end is None:
+        return "unbounded"
+    roster = match.roster
+    sides = set()
+    for player in players:
+        link = player["body"]
+        if not link or not player["team"]:
+            return "lineup"
+        sides.add(player["team"]["name"])
+        state, pawn = player["player_state_net_guid"], link["character_net_guid"]
+        for actor, field, expected in ((state, SPAWN, pawn), (pawn, "PlayerState", state)):
+            if any(start <= time <= end and value != expected
+                   for _, time, _, value in roster.history.get((actor, field), ())):
+                return "body_change"
+            close = roster.actors.closes.get(actor)
+            if close and start <= close["time_ms"] <= end:
+                return "body_change"
+    if sides != set(SIDES):
+        return "lineup"
+    return None
+
+
+def _timeline(kills, life):
+    ticks = defaultdict(list)
+    pairs = defaultdict(list)
+    for call in life:
+        if call["function"] not in (RESET, RAISE):
+            return None, "temporary_death"
+        target = call["target"]
+        pairs[call["time_ms"], target["player_state_net_guid"], target["character_net_guid"]].append(call)
+    for (time, state, _), calls in pairs.items():
+        if [c["function"] for c in calls] != [RESET, RAISE] or not _before(*calls):
+            return None, "life_sequence"
+        ticks[time].append((RAISE, state))
+    for hit in kills:
+        ticks[hit["death_ms"]].append(("death", hit["victim"]))
+    return sorted(ticks.items()), None
+
+
+def last_players(item, players, kills, life):
+    """Intervals implied by observed lineup, death and resurrection evidence.
+
+    Batch deaths at the same event time. Never infer recovery from a later
+    kill. An unmodelled life change invalidates the whole round.
+    """
+    teams = {p["player_state_net_guid"]: p["team"]["name"] for p in players}
+    remaining = {name: {p for p in teams if teams[p] == name} for name in SIDES}
+    opened, windows = {}, []
+    ticks, gap = _timeline(kills, life)
+    if gap:
+        return None, gap
+    for time, changes in ticks:
+        if len({state for _, state in changes}) != len(changes):
+            return None, "simultaneous_life"
+        for kind, state in changes:
+            if state not in teams:
+                return None, "unknown_player"
+            team = remaining[teams[state]]
+            if kind == RAISE and state not in team:
+                team.add(state)
+            elif kind == "death" and state in team:
+                team.remove(state)
+            else:
+                return None, "life_sequence"
+        for name, other in (SIDES, SIDES[::-1]):
+            alone = len(remaining[name]) == 1 and bool(remaining[other])
+            current = next(iter(remaining[name])) if alone else None
+            if name in opened and current != opened[name]["player_state_net_guid"]:
+                opened.pop(name)["end_ms"] = time
+            if (current is not None and name not in opened and time < item["post_round_ms"]
+                    and any(k == "death" and teams[s] == name for k, s in changes)):
+                won = item["winning_team"]
+                record = {"team": name, "player_state_net_guid": current, "start_ms": time,
+                          "end_ms": item["post_round_ms"], "opponents_at_start": sorted(remaining[other]),
+                          "team_won": name == won if won in SIDES else None}
+                windows.append(record)
+                opened[name] = record
+    return windows, None
