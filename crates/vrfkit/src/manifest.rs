@@ -365,6 +365,122 @@ mod tests {
         text
     }
 
+    #[test]
+    fn manifest_keeps_the_top_level_and_schema_counts_independent() {
+        use vrf_schema::NetFieldExport;
+        let mut cache = NetGuidCache::new();
+        cache.declare_export_group("First".into(), 7, 1).unwrap();
+        for name in ["Second", "Third"] {
+            cache.declare_export_group(name.into(), 7, 1).unwrap();
+        }
+        for (handle, name) in [(3, "drop"), (0, "A"), (0, "B"), (0, "C"), (0, "D")] {
+            cache
+                .set_field_on_group(
+                    7,
+                    NetFieldExport {
+                        handle,
+                        name: name.into(),
+                        compatible_checksum: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        let directory = vrf_testkit::TestDir::temp();
+        let path = directory.path().join("manifest.json");
+        let run = RunTotals {
+            total_packets: 10,
+            ..Default::default()
+        };
+        let mut net = NetStats::default();
+        net.bunches = 11;
+        net.malformed_packets = 12;
+        net.partial_errors = 13;
+        net.partial_fragments = 14;
+        net.partial_completed = 15;
+        net.content_blocks = 16;
+        net.rep_layout_blocks = 17;
+        net.class_net_cache_blocks = 18;
+        net.deleted_blocks = 19;
+        net.fields = 20;
+        net.rpcs = 21;
+        net.actor_opens = 22;
+        net.actor_closes = 23;
+        net.exported_guids = 24;
+        net.skipped_bits = 25;
+        net.malformed_content_blocks = 26;
+        write_manifest(
+            &path,
+            "synthetic.vrf",
+            123,
+            &preamble,
+            &cache,
+            &[],
+            &ManifestQuality {
+                run: &run,
+                net: &net,
+                error_report: &OverlayErrorReport::default(),
+                checkpoints: None,
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        let (head, rest) = text.split_once("\"quality\": {").unwrap();
+        let (stats, counts) = head.split_once("\"counts\": {").unwrap();
+        for (start, object, names) in [
+            (
+                10,
+                stats.split_once("\"stats\": {").unwrap().1,
+                &[
+                    "packet_count",
+                    "bunch_count",
+                    "malformed_packet_count",
+                    "partial_error_count",
+                    "partial_fragments",
+                    "partial_completed",
+                ][..],
+            ),
+            (
+                16,
+                counts,
+                &[
+                    "content_blocks",
+                    "rep_layout_blocks",
+                    "class_net_cache_blocks",
+                    "deleted_blocks",
+                    "fields",
+                    "rpcs",
+                    "actor_opens",
+                    "actor_closes",
+                    "exported_guids",
+                    "skipped_bits",
+                    "malformed_content_blocks",
+                ][..],
+            ),
+            (
+                1,
+                rest.split_once("\"players\": [").unwrap().1,
+                &[
+                    "dropped_field_exports",
+                    "replaced_export_groups",
+                    "renamed_field_exports",
+                ][..],
+            ),
+        ] {
+            for (n, name) in (start..).zip(names) {
+                let expected = format!("\"{name}\": {n}");
+                assert_eq!(
+                    object
+                        .lines()
+                        .filter(|line| line.trim().trim_end_matches(',') == expected)
+                        .count(),
+                    1,
+                    "{expected} missing or duplicated in {object}"
+                );
+            }
+        }
+    }
+
     /// The path says which export could not be finished.
     #[test]
     fn a_manifest_that_cannot_be_written_names_its_path() {

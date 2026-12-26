@@ -47,7 +47,7 @@ def split_args(text: str) -> list[str]:
 
 def printed_lines() -> list[tuple[str, list[str], bool]]:
     """`(format, argument expressions, in print_checkpoints)` for every
-    `eprintln!` in summary.rs, whitespace collapsed, each `report::` formatter
+    `report_line!` in summary.rs, whitespace collapsed, each `report::` formatter
     expanded into its own format string and arguments, inline `{name}`
     placeholders taking `name` as their argument."""
     source = SUMMARY_RS.read_text(encoding="utf-8")
@@ -58,7 +58,7 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
     start = source.index("fn print_checkpoints(")
     end = source.index("\nfn ", start + 1)
     out = []
-    for m in re.finditer(r'eprintln!\(\s*"((?:[^"\\]|\\.)*)"(.*?)\);', source, re.S):
+    for m in re.finditer(r'report_line!\(\s*out,\s*"((?:[^"\\]|\\.)*)"(.*?)\);', source, re.S):
         fmt, args = " ".join(m.group(1).split()), split_args(m.group(2))
         if args and args[0].startswith("report::"):
             call = re.match(r"report::(\w+)\(", args[0]).group(1)

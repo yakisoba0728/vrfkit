@@ -48,7 +48,8 @@ cargo +1.86.0 test -p vrfkit --examples --locked
 cargo +1.86.0 test -p vrf-container --no-default-features --locked
 RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --all-features --no-deps --locked
 VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrf-export --test roundtrip write_interop_files --locked -- --exact
-python -W error crates/vrf-export/tests/python_interop.py "<private-root>/interop"
+VRFKIT_INTEROP_DIR="<private-root>" cargo +1.86.0 test -p vrfkit --lib --locked driver::tests::event_writer_interop -- --exact
+python -W error crates/vrf-export/tests/python_interop.py "<private-root>/interop" --driver-events
 python -W error tools/check_ascii.py --check
 python -W error tools/apply_type_corrections.py --check
 python -W error tools/extract_checksum_types.py --export tools/fixtures/checksum_export --check

@@ -96,8 +96,10 @@ jobs:
           $env:VRFKIT_INTEROP_DIR = $root
           cargo +1.86.0 test -p vrf-export --test roundtrip write_interop_files --locked -- --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.86.0 test -p vrfkit --lib --locked driver::tests::event_writer_interop -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $interopDir = Join-Path $root 'interop'
-          python -W error crates/vrf-export/tests/python_interop.py $interopDir
+          python -W error crates/vrf-export/tests/python_interop.py $interopDir --driver-events
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Historical private-corpus audits are documented separately; this job uses public fixtures.
       - name: corpus baselines on the public fixtures

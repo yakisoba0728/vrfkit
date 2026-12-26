@@ -3,6 +3,7 @@
 //! checks against this file: change a line deliberately or not at all.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -70,8 +71,17 @@ impl RunTotals {
     }
 }
 
+// A closed stderr must not abort a completed export. Accepting a writer
+// also lets the tests verify the exact lines the Python guards consume.
+macro_rules! report_line {
+    ($out:expr $(, $($args:tt)*)?) => {{
+        let _ = writeln!($out $(, $($args)*)?);
+    }};
+}
+
 /// Print the whole `=== Export complete ===` report.
 pub(super) fn print(
+    out: &mut dyn Write,
     out_path: &Path,
     net_stats: &NetStats,
     totals: &RunTotals,
@@ -79,61 +89,71 @@ pub(super) fn print(
     checkpoints: Option<&CheckpointStats>,
     manifest_path: &Path,
 ) {
-    print_stream_counts(totals, net_stats);
-    print_net_health(net_stats);
-    print_rows_and_movement(totals);
-    print_array_routes(totals);
-    print_rpcs_and_events(totals);
-    eprintln!("  Elapsed:          {:.2?}", totals.elapsed);
+    print_stream_counts(out, totals, net_stats);
+    print_net_health(out, net_stats);
+    print_rows_and_movement(out, totals);
+    print_array_routes(out, totals);
+    print_rpcs_and_events(out, totals);
+    report_line!(out, "  Elapsed:          {:.2?}", totals.elapsed);
 
     if let Some(cp) = checkpoints {
-        print_checkpoints(cp);
+        print_checkpoints(out, cp);
     }
 
     print_file_sizes(
+        out,
         out_path,
         checkpoints.is_some(),
         manifest_path,
         totals.stale_checkpoint_note.as_deref(),
     );
-    print_overlay(&totals.sink.overlay, totals.sink.effect_blobs_decoded);
-    print_decode_errors(error_report);
+    print_overlay(out, &totals.sink.overlay, totals.sink.effect_blobs_decoded);
+    print_decode_errors(out, error_report);
 }
 
 /// The report's head: what the stream held, as the reader and the sink counted
 /// it.
-fn print_stream_counts(totals: &RunTotals, net_stats: &NetStats) {
-    eprintln!();
-    eprintln!("=== Export complete ===");
-    eprintln!("  Chunks:           {}", totals.chunks_processed);
-    eprintln!("  Unknown chunks:   {}", totals.unknown_chunks);
-    eprintln!("  ReplayData frames: {}", totals.frames);
-    eprintln!(
+fn print_stream_counts(out: &mut dyn Write, totals: &RunTotals, net_stats: &NetStats) {
+    report_line!(out);
+    report_line!(out, "=== Export complete ===");
+    report_line!(out, "  Chunks:           {}", totals.chunks_processed);
+    report_line!(out, "  Unknown chunks:   {}", totals.unknown_chunks);
+    report_line!(out, "  ReplayData frames: {}", totals.frames);
+    report_line!(
+        out,
         "  Frame skips:      {}",
         report::frame_skips(&totals.frame_skips)
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Frame times:      {} non-finite",
         totals.non_finite_frame_times
     );
-    eprintln!("  Packets:          {}", totals.total_packets);
-    eprintln!("  Export groups:    {}", totals.export_groups);
-    eprintln!("  Content blocks:   {}", net_stats.content_blocks);
-    eprintln!("  RepLayout blocks: {}", net_stats.rep_layout_blocks);
-    eprintln!("  ClassNetCache:    {}", net_stats.class_net_cache_blocks);
-    eprintln!("  Fields:           {}", net_stats.fields);
-    eprintln!("  RPCs:             {}", net_stats.rpcs);
-    eprintln!("  Actor opens:      {}", net_stats.actor_opens);
-    eprintln!("  Actor closes:     {}", net_stats.actor_closes);
-    eprintln!(
+    report_line!(out, "  Packets:          {}", totals.total_packets);
+    report_line!(out, "  Export groups:    {}", totals.export_groups);
+    report_line!(out, "  Content blocks:   {}", net_stats.content_blocks);
+    report_line!(out, "  RepLayout blocks: {}", net_stats.rep_layout_blocks);
+    report_line!(
+        out,
+        "  ClassNetCache:    {}",
+        net_stats.class_net_cache_blocks
+    );
+    report_line!(out, "  Fields:           {}", net_stats.fields);
+    report_line!(out, "  RPCs:             {}", net_stats.rpcs);
+    report_line!(out, "  Actor opens:      {}", net_stats.actor_opens);
+    report_line!(out, "  Actor closes:     {}", net_stats.actor_closes);
+    report_line!(
+        out,
         "  Partial raw rows: {} ({} bits)",
-        totals.partial_rows, totals.partial_bits
+        totals.partial_rows,
+        totals.partial_bits
     );
     // `fields` is the fields.parquet row count (check_export_baseline.py);
     // the other four must equal `RPCs:`, `Actor opens:`, `Actor closes:` and
     // `Content blocks:`, which vrf-net counts beside each sink call
     // (tools/verify_build_corpus.py checks them via the manifest).
-    eprintln!(
+    report_line!(
+        out,
         "  Sink tally:       {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
         totals.sink.fields_emitted,
         totals.sink.rpcs_emitted,
@@ -144,14 +164,27 @@ fn print_stream_counts(totals: &RunTotals, net_stats: &NetStats) {
 }
 
 /// Everything the replication reader could not read or had to drop.
-fn print_net_health(net_stats: &NetStats) {
-    eprintln!("  Bunches:          {}", net_stats.bunches);
-    eprintln!("  Malformed pkts:   {}", net_stats.malformed_packets);
-    eprintln!("  Partial bunches:  {}", report::partial_bunches(net_stats));
-    eprintln!("  Partial causes:   {}", report::partial_causes(net_stats));
-    eprintln!("  Bunch header fails: {}", net_stats.bunch_header_failures);
+fn print_net_health(out: &mut dyn Write, net_stats: &NetStats) {
+    report_line!(out, "  Bunches:          {}", net_stats.bunches);
+    report_line!(out, "  Malformed pkts:   {}", net_stats.malformed_packets);
+    report_line!(
+        out,
+        "  Partial bunches:  {}",
+        report::partial_bunches(net_stats)
+    );
+    report_line!(
+        out,
+        "  Partial causes:   {}",
+        report::partial_causes(net_stats)
+    );
+    report_line!(
+        out,
+        "  Bunch header fails: {}",
+        net_stats.bunch_header_failures
+    );
     let rpc_payloads_lost = report::count_or_unknown(net_stats.rpc_payloads_lost());
-    eprintln!(
+    report_line!(
+        out,
         "  Content failures: {} malformed / {} transform / {} field / {} RPC loss / {} unresolved RPC raw",
         net_stats.malformed_content_blocks,
         net_stats.transform_failures,
@@ -161,47 +194,62 @@ fn print_net_health(net_stats: &NetStats) {
     );
     // Blocks whose header or `content_bits` could not be read, a depth before
     // the four above; its own line because `Content failures`' format is parsed.
-    eprintln!(
+    report_line!(
+        out,
         "  Content framing fails: {}",
         net_stats.content_block_framing_failures
     );
-    eprintln!("  Skipped bits:     {}", net_stats.skipped_bits);
+    report_line!(out, "  Skipped bits:     {}", net_stats.skipped_bits);
     // Every line down to `RepLayout exports` is 0 on a healthy replay.
-    eprintln!(
+    report_line!(
+        out,
         "  Unfinished partials: {} ({} bits)",
-        net_stats.unfinished_partials, net_stats.unfinished_partial_bits
+        net_stats.unfinished_partials,
+        net_stats.unfinished_partial_bits
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Channel reopens:  {}",
         net_stats.channel_reopens_while_open
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Opens w/o spawn:  {}",
         net_stats.actor_opens_missing_spawn
     );
     // A failed open that took a live actor off its channel, and the bunches
     // dropped afterwards for want of an open channel.
-    eprintln!(
+    report_line!(
+        out,
         "  Failed reopens:   {}",
         net_stats.failed_reopens_while_open
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Unopened channel: {} bunches / {} bits",
-        net_stats.bunches_on_unopened_channel, net_stats.unopened_channel_bits
+        net_stats.bunches_on_unopened_channel,
+        net_stats.unopened_channel_bits
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Resource limits:  {} channel / {} partial reassembly",
-        net_stats.channel_state_limit_failures, net_stats.partial_resource_limit_failures
+        net_stats.channel_state_limit_failures,
+        net_stats.partial_resource_limit_failures
     );
-    eprintln!(
+    report_line!(
+        out,
         "  RepLayout exports: {}",
         net_stats.rep_layout_export_bunches
     );
-    eprintln!(
+    report_line!(
+        out,
         "  GUID mapping:     {} package maps / {} exported / {} required",
-        net_stats.package_map_exports, net_stats.exported_guids, net_stats.must_be_mapped_guids
+        net_stats.package_map_exports,
+        net_stats.exported_guids,
+        net_stats.must_be_mapped_guids
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Diagnostics:      {} retained / {} dropped",
         net_stats.diagnostics.len(),
         net_stats.diagnostics_dropped
@@ -210,45 +258,56 @@ fn print_net_health(net_stats: &NetStats) {
 
 /// Rows written, event payloads left unread, and the struct and movement
 /// decoders.
-fn print_rows_and_movement(totals: &RunTotals) {
-    eprintln!(
+fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
+    report_line!(
+        out,
         "  ReplayData unread: {} bytes",
         totals.replay_data_trailing_bytes
     );
-    eprintln!("  Movement rows:    {}", totals.movement_rows);
-    eprintln!("  NetGUID rows:     {}", totals.net_guid_rows);
-    eprintln!("  Event rows:       {}", totals.event_rows);
-    eprintln!(
+    report_line!(out, "  Movement rows:    {}", totals.movement_rows);
+    report_line!(out, "  NetGUID rows:     {}", totals.net_guid_rows);
+    report_line!(out, "  Event rows:       {}", totals.event_rows);
+    report_line!(
+        out,
         "  Event unread:     {} payload bytes",
         totals.event_trailing_bytes
     );
     // Zero included: a moved struct handle (RoundResults 93 -> 81 in 13.02)
     // shows only here.
-    eprintln!(
+    report_line!(
+        out,
         "  Struct blobs:     {} decoded / {} failed",
-        totals.sink.struct_blobs_decoded, totals.sink.struct_blobs_failed
+        totals.sink.struct_blobs_decoded,
+        totals.sink.struct_blobs_failed
     );
     if let Some(err) = &totals.sink.struct_blob_first_error {
-        eprintln!("  Struct blob err:  {err}");
+        report_line!(out, "  Struct blob err:  {err}");
     }
-    eprintln!("  Movement errors:  {}", totals.sink.movement_rpc_errors);
+    report_line!(
+        out,
+        "  Movement errors:  {}",
+        totals.sink.movement_rpc_errors
+    );
     if let Some(err) = &totals.sink.movement_first_error {
-        eprintln!("  Movement err:     {err}");
+        report_line!(out, "  Movement err:     {err}");
     }
-    eprintln!(
+    report_line!(
+        out,
         "  Movement components: {} attempted / {} complete / {} errors / {} empty",
         totals.sink.movement_component_streams,
         totals.sink.movement_component_complete,
         totals.sink.movement_component_errors,
         totals.sink.movement_component_empty
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Component envelopes: {} validated / {} payload bytes / {} unused bits",
         totals.sink.movement_component_envelopes,
         totals.sink.movement_component_payload_bytes,
         totals.sink.movement_component_unused_bits
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Component headers: {} input / {} discrepancy",
         totals.sink.movement_component_input_headers,
         totals.sink.movement_component_discrepancy_headers
@@ -256,176 +315,230 @@ fn print_rows_and_movement(totals: &RunTotals) {
 }
 
 /// The array walker and its routes, with each route's tolerances and refusals.
-fn print_array_routes(totals: &RunTotals) {
+fn print_array_routes(out: &mut dyn Write, totals: &RunTotals) {
     // Non-zero errors or truncations: bits abandoned mid-element, leaves lost.
-    eprintln!(
+    report_line!(
+        out,
         "  Array decode:     {} elements / {} fields / {} errors / {} truncations",
         totals.sink.array.elements_decoded,
         totals.sink.array.fields_emitted,
         totals.sink.array.errors,
         totals.sink.array.truncations
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Array residual:   {} root bits / {} nested bits / {} implicit ends",
         totals.sink.array.unconsumed_root_bits,
         totals.sink.array.unconsumed_nested_bits,
         totals.sink.array.implicit_terminations
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Array leaf errs:  {}",
         totals.sink.array_leaf_decode_errors
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Target locations: {} array children",
         totals.sink.targeting_world_locations_decoded
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Route children:   {}",
         report::route_children(&totals.sink)
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Reward opaque:    {} empty variants",
         totals.sink.tracked_rewards_opaque_empty_variants
     );
     // Its sibling tolerance: empty deltas whose trailing zero byte was spared.
-    eprintln!(
+    report_line!(
+        out,
         "  ActiveBlinds trailers: {} empty deltas",
         totals.sink.active_blinds_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  VisibleOverrides trailers: {} empty deltas",
         totals.sink.visible_character_overrides_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  FocusProjectiles trailers: {} empty deltas",
         totals.sink.focus_projectiles_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  EffectLocations trailers: {} empty deltas",
         totals.sink.ability_effect_locations_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  FocusProjectiles refused: {} parent updates with a mismatched declaration",
         totals.sink.focus_projectiles_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  ActorListActors trailers: {} empty deltas",
         totals.sink.actor_list_actors_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  PlayspaceAuthPlayspaces trailers: {} empty deltas",
         totals.sink.playspace_auth_playspaces_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  ActorListActors refused: {} parent updates with a mismatched declaration",
         totals.sink.actor_list_actors_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
         totals.sink.playspace_auth_playspaces_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  AttachChildren trailers: {} empty deltas",
         totals.sink.attach_children_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  AttachmentDataAssets trailers: {} empty deltas",
         totals.sink.attachment_data_assets_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  AttachChildren refused: {} parent updates with a mismatched declaration",
         totals.sink.attach_children_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
         totals.sink.attachment_data_assets_declaration_refusals
     );
 }
 
 /// RPC parameter walks, Event payloads and the class-net-cache brute force.
-fn print_rpcs_and_events(totals: &RunTotals) {
-    eprintln!("  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
-    eprintln!("  RPC param walks:  {}", totals.sink.rpc_param_walks);
-    eprintln!(
+fn print_rpcs_and_events(out: &mut dyn Write, totals: &RunTotals) {
+    report_line!(out, "  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
+    report_line!(out, "  RPC param walks:  {}", totals.sink.rpc_param_walks);
+    report_line!(
+        out,
         "  RPC suffix bits:  {}",
         totals.sink.rpc_suffix_bits_dropped
     );
-    eprintln!("  Event layout err: {}", totals.event_layout_mismatches);
-    eprintln!(
+    report_line!(
+        out,
+        "  Event layout err: {}",
+        totals.event_layout_mismatches
+    );
+    report_line!(
+        out,
         "  Event payloads:    {} decoded / {} unknown groups",
-        totals.event_payloads_decoded, totals.event_payload_unknown_groups
+        totals.event_payloads_decoded,
+        totals.event_payload_unknown_groups
     );
     if let Some(err) = &totals.event_first_layout_mismatch {
-        eprintln!("  Event layout msg: {err}");
+        report_line!(out, "  Event layout msg: {err}");
     }
-    eprintln!(
+    report_line!(
+        out,
         "  MultiContents items: {}",
         totals.sink.multi_contents_items_emitted
     );
     // The only counter that moves when the AbilitiesAndBuffs brute force
     // decodes anything.
-    eprintln!("  CNC RPC rows:     {}", totals.sink.cnc_rpcs_emitted);
+    report_line!(out, "  CNC RPC rows:     {}", totals.sink.cnc_rpcs_emitted);
     // Its failure side: `unwalked` says the fc=34 walk was tried and failed,
     // `attempted` is its denominator.
-    eprintln!(
+    report_line!(
+        out,
         "  CNC brute force:  {} attempted / {} unwalked",
-        totals.sink.cnc_bruteforce_payloads_attempted, totals.sink.cnc_bruteforce_payloads_unwalked
+        totals.sink.cnc_bruteforce_payloads_attempted,
+        totals.sink.cnc_bruteforce_payloads_unwalked
     );
-    eprintln!(
+    report_line!(
+        out,
         "  RepLayout tails:  {} decoded / {} preserved",
-        totals.sink.rep_layout_cnc_tails_decoded, totals.sink.rep_layout_cnc_tails_preserved
+        totals.sink.rep_layout_cnc_tails_decoded,
+        totals.sink.rep_layout_cnc_tails_preserved
     );
 }
 
-fn print_checkpoints(cp: &CheckpointStats) {
-    eprintln!();
-    eprintln!("=== Checkpoints ===");
-    eprintln!("  Checkpoints:      {}", cp.chunks);
-    eprintln!(
+fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
+    report_line!(out);
+    report_line!(out, "=== Checkpoints ===");
+    report_line!(out, "  Checkpoints:      {}", cp.chunks);
+    report_line!(
+        out,
         "  Checkpoint partial raw: {} rows / {} bits",
-        cp.partial_rows, cp.partial_bits
+        cp.partial_rows,
+        cp.partial_bits
     );
-    eprintln!("  Trailing bytes:   {}", cp.trailing_bytes);
-    eprintln!("  GUID entries:     {}", cp.guid_entries);
-    eprintln!(
+    report_line!(out, "  Trailing bytes:   {}", cp.trailing_bytes);
+    report_line!(out, "  GUID entries:     {}", cp.guid_entries);
+    report_line!(
+        out,
         "  GUID paths: {} literals / {} indices / {} resolved",
-        cp.literal_paths, cp.indexed_paths, cp.resolved_path_indices
+        cp.literal_paths,
+        cp.indexed_paths,
+        cp.resolved_path_indices
     );
-    eprintln!("  Group records:    {}", cp.group_records);
-    eprintln!("  Exported fields:  {}", cp.exported_fields);
-    eprintln!("  Frames:           {}", cp.frames);
-    eprintln!("  Frame packets:    {}", cp.packets);
-    eprintln!(
+    report_line!(out, "  Group records:    {}", cp.group_records);
+    report_line!(out, "  Exported fields:  {}", cp.exported_fields);
+    report_line!(out, "  Frames:           {}", cp.frames);
+    report_line!(out, "  Frame packets:    {}", cp.packets);
+    report_line!(
+        out,
         "  Checkpoint frame skips: {}",
         report::frame_skips(&cp.frame_skips)
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint frame times: {} non-finite",
         cp.non_finite_frame_times
     );
-    eprintln!("  Checkpoint rows:  {}", cp.field_rows);
-    eprintln!("  Checkpoint actors:{} rows", cp.actor_rows_written);
-    eprintln!("  Checkpoint GUID rows: {}", cp.net_guid_rows_written);
-    eprintln!("  Checkpoint blocks:{} rows", cp.block_rows_written);
-    eprintln!(
+    report_line!(out, "  Checkpoint rows:  {}", cp.field_rows);
+    report_line!(out, "  Checkpoint actors:{} rows", cp.actor_rows_written);
+    report_line!(out, "  Checkpoint GUID rows: {}", cp.net_guid_rows_written);
+    report_line!(out, "  Checkpoint blocks:{} rows", cp.block_rows_written);
+    report_line!(
+        out,
         "  Checkpoint GUID entries: {} rows",
         cp.guid_entry_rows_written
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint export groups: {} rows",
         cp.export_group_rows_written
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint export fields: {} rows",
         cp.export_field_rows_written
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint net:   {} bunches / {} blocks / {} fields / {} RPCs",
-        cp.net.bunches, cp.net.content_blocks, cp.net.fields, cp.net.rpcs
+        cp.net.bunches,
+        cp.net.content_blocks,
+        cp.net.fields,
+        cp.net.rpcs
     );
-    eprintln!("  Checkpoint partial:{}", report::partial_bunches(&cp.net));
-    eprintln!("  Checkpoint causes: {}", report::partial_causes(&cp.net));
-    eprintln!(
+    report_line!(
+        out,
+        "  Checkpoint partial:{}",
+        report::partial_bunches(&cp.net)
+    );
+    report_line!(
+        out,
+        "  Checkpoint causes: {}",
+        report::partial_causes(&cp.net)
+    );
+    report_line!(
+        out,
         "  Checkpoint loss:  {} malformed packets / {} bunch headers / {} malformed blocks / {} transform / {} field / {} RPC / {} unfinished partials ({} bits) / {} skipped bits",
         cp.net.malformed_packets,
         cp.net.bunch_header_failures,
@@ -437,15 +550,18 @@ fn print_checkpoints(cp: &CheckpointStats) {
         cp.net.unfinished_partial_bits,
         cp.net.skipped_bits
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint framing fails: {}",
         cp.net.content_block_framing_failures
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint raw:   {} unresolved RPC payloads preserved whole",
         cp.net.unresolved_rpc_payloads_preserved
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint life:  {} deleted / {} opens / {} closes / {} live reopens / {} opens without spawn",
         cp.net.deleted_blocks,
         cp.net.actor_opens,
@@ -455,35 +571,43 @@ fn print_checkpoints(cp: &CheckpointStats) {
     );
     // Not appended to `Checkpoint life:`, whose format stays as its readers
     // expect.
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint unopened: {} bunches / {} bits / {} failed reopens",
         cp.net.bunches_on_unopened_channel,
         cp.net.unopened_channel_bits,
         cp.net.failed_reopens_while_open
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint limits: {} channel / {} partial reassembly",
-        cp.net.channel_state_limit_failures, cp.net.partial_resource_limit_failures
+        cp.net.channel_state_limit_failures,
+        cp.net.partial_resource_limit_failures
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint GUIDs: {} package maps / {} RepLayout exports / {} exported / {} required",
         cp.net.package_map_exports,
         cp.net.rep_layout_export_bunches,
         cp.net.exported_guids,
         cp.net.must_be_mapped_guids
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint diag:  {} retained / {} dropped",
         cp.net.diagnostics.len(),
         cp.net.diagnostics_dropped
     );
     // Movement is a snapshot sample, not timeline data, and is not written;
     // actor rows have a table, so their dropped count should stay 0.
-    eprintln!(
+    report_line!(
+        out,
         "  Dropped:          {} actor / {} movement rows (checkpoint snapshot)",
-        cp.actor_rows_dropped, cp.movement_rows_dropped
+        cp.actor_rows_dropped,
+        cp.movement_rows_dropped
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Overlay:          {} decoded / {} errors / {} raw-skip / {} not-in-table / {} unnamed / {} conflicts / {} effect blobs",
         cp.sink.overlay.decoded_ok,
         cp.sink.overlay.decoded_err,
@@ -494,13 +618,16 @@ fn print_checkpoints(cp: &CheckpointStats) {
         cp.sink.effect_blobs_decoded
     );
     // Not `Struct blobs`: a label the main block uses would match two lines.
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint blobs: {} decoded / {} failed",
-        cp.sink.struct_blobs_decoded, cp.sink.struct_blobs_failed
+        cp.sink.struct_blobs_decoded,
+        cp.sink.struct_blobs_failed
     );
     // `Sink tally`'s twin, checked the same way against checkpoint_fields.parquet,
     // `Checkpoint net` and `Checkpoint life`.
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint sink:  {} fields / {} RPCs / {} opens / {} closes / {} content blocks",
         cp.sink.fields_emitted,
         cp.sink.rpcs_emitted,
@@ -509,13 +636,17 @@ fn print_checkpoints(cp: &CheckpointStats) {
         cp.sink.content_blocks
     );
     if let Some(error) = &cp.sink.struct_blob_first_error {
-        eprintln!("  Checkpoint blob error: {error}");
+        report_line!(out, "  Checkpoint blob error: {error}");
     }
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint fails: {} array / {} truncated RPC / {} movement",
-        cp.sink.array.errors, cp.sink.truncated_rpcs, cp.sink.movement_rpc_errors
+        cp.sink.array.errors,
+        cp.sink.truncated_rpcs,
+        cp.sink.movement_rpc_errors
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint array: {} elements / {} fields / {} truncations / {} root bits / {} nested bits / {} implicit ends",
         cp.sink.array.elements_decoded,
         cp.sink.array.fields_emitted,
@@ -524,115 +655,147 @@ fn print_checkpoints(cp: &CheckpointStats) {
         cp.sink.array.unconsumed_nested_bits,
         cp.sink.array.implicit_terminations
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint leaf:  {} typed decode errors",
         cp.sink.array_leaf_decode_errors
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint targets: {} array children",
         cp.sink.targeting_world_locations_decoded
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint route children: {}",
         report::route_children(&cp.sink)
     );
-    eprintln!("  Checkpoint RPC walks: {}", cp.sink.rpc_param_walks);
-    eprintln!(
+    report_line!(out, "  Checkpoint RPC walks: {}", cp.sink.rpc_param_walks);
+    report_line!(
+        out,
         "  Checkpoint reward opaque: {} empty variants",
         cp.sink.tracked_rewards_opaque_empty_variants
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint ActiveBlinds trailers: {} empty deltas",
         cp.sink.active_blinds_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint VisibleOverrides trailers: {} empty deltas",
         cp.sink.visible_character_overrides_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint FocusProjectiles trailers: {} empty deltas",
         cp.sink.focus_projectiles_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint EffectLocations trailers: {} empty deltas",
         cp.sink.ability_effect_locations_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
         cp.sink.focus_projectiles_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint ActorListActors trailers: {} empty deltas",
         cp.sink.actor_list_actors_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint PlayspaceAuthPlayspaces trailers: {} empty deltas",
         cp.sink.playspace_auth_playspaces_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint ActorListActors refused: {} parent updates with a mismatched declaration",
         cp.sink.actor_list_actors_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
         cp.sink.playspace_auth_playspaces_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint AttachChildren trailers: {} empty deltas",
         cp.sink.attach_children_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint AttachmentDataAssets trailers: {} empty deltas",
         cp.sink.attachment_data_assets_empty_trailers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint AttachChildren refused: {} parent updates with a mismatched declaration",
         cp.sink.attach_children_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
         cp.sink.attachment_data_assets_declaration_refusals
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint movement: {} failures",
         cp.sink.movement_rpc_errors
     );
     if let Some(error) = &cp.sink.movement_first_error {
-        eprintln!("  Checkpoint movement error: {error}");
+        report_line!(out, "  Checkpoint movement error: {error}");
     }
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
         cp.sink.movement_component_streams,
         cp.sink.movement_component_complete,
         cp.sink.movement_component_errors,
         cp.sink.movement_component_empty
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint component envelopes: {} validated / {} payload bytes / {} unused bits",
         cp.sink.movement_component_envelopes,
         cp.sink.movement_component_payload_bytes,
         cp.sink.movement_component_unused_bits
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint component headers: {} input / {} discrepancy",
-        cp.sink.movement_component_input_headers, cp.sink.movement_component_discrepancy_headers
+        cp.sink.movement_component_input_headers,
+        cp.sink.movement_component_discrepancy_headers
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint suffix:{} RPC bits",
         cp.sink.rpc_suffix_bits_dropped
     );
-    eprintln!(
+    report_line!(
+        out,
         "  Checkpoint MultiContents: {} items",
         cp.sink.multi_contents_items_emitted
     );
-    eprintln!("  Checkpoint CNC:   {} RPC rows", cp.sink.cnc_rpcs_emitted);
-    eprintln!(
-        "  Checkpoint CNC brute force: {} attempted / {} unwalked",
-        cp.sink.cnc_bruteforce_payloads_attempted, cp.sink.cnc_bruteforce_payloads_unwalked
+    report_line!(
+        out,
+        "  Checkpoint CNC:   {} RPC rows",
+        cp.sink.cnc_rpcs_emitted
     );
-    eprintln!(
+    report_line!(
+        out,
+        "  Checkpoint CNC brute force: {} attempted / {} unwalked",
+        cp.sink.cnc_bruteforce_payloads_attempted,
+        cp.sink.cnc_bruteforce_payloads_unwalked
+    );
+    report_line!(
+        out,
         "  Checkpoint tails: {} decoded / {} preserved",
-        cp.sink.rep_layout_cnc_tails_decoded, cp.sink.rep_layout_cnc_tails_preserved
+        cp.sink.rep_layout_cnc_tails_decoded,
+        cp.sink.rep_layout_cnc_tails_preserved
     );
 }
 
@@ -665,6 +828,7 @@ pub(super) fn stale_checkpoint_note(out_path: &Path, with_checkpoints: bool) -> 
 }
 
 fn print_file_sizes(
+    out: &mut dyn Write,
     out_path: &Path,
     with_checkpoints: bool,
     manifest_path: &Path,
@@ -672,18 +836,18 @@ fn print_file_sizes(
 ) {
     let size = |name: &str| file_size(&out_path.join(name));
 
-    eprintln!();
+    report_line!(out);
     for table in MAIN_TABLES {
-        eprintln!("  {:<18}{} bytes", format!("{table}:"), size(table));
+        report_line!(out, "  {:<18}{} bytes", format!("{table}:"), size(table));
     }
     if with_checkpoints {
         for table in CHECKPOINT_TABLES {
-            eprintln!("  {table}: {} bytes", size(table));
+            report_line!(out, "  {table}: {} bytes", size(table));
         }
     }
-    eprintln!("  manifest.json:    {}", manifest_path.display());
+    report_line!(out, "  manifest.json:    {}", manifest_path.display());
     if let Some(note) = stale_checkpoint_note {
-        eprintln!("  DROPPED TABLE:    {note}");
+        report_line!(out, "  DROPPED TABLE:    {note}");
     }
 }
 
@@ -696,35 +860,37 @@ fn file_size(path: &Path) -> String {
 /// The typed ratio's denominator is every row offered: replicated properties
 /// and RPC parameters, whose type coverage differs widely, so the label names
 /// it rather than reading as "of all fields".
-fn print_overlay(overlay: &OverlayStats, effect_blobs_decoded: u64) {
+fn print_overlay(out: &mut dyn Write, overlay: &OverlayStats, effect_blobs_decoded: u64) {
     let total = overlay.decoded_ok
         + overlay.decoded_err
         + overlay.raw_or_skip
         + overlay.not_in_table
         + overlay.no_field_name;
-    eprintln!();
-    eprintln!("=== Type overlay ===");
-    eprintln!("  Decoded OK:       {}", overlay.decoded_ok);
-    eprintln!("  Decode errors:    {}", overlay.decoded_err);
-    eprintln!("  Raw/Skip:         {}", overlay.raw_or_skip);
-    eprintln!("  Not in table:     {}", overlay.not_in_table);
-    eprintln!("  No field name:    {}", overlay.no_field_name);
-    eprintln!("  Rows offered:     {total}");
-    eprintln!(
+    report_line!(out);
+    report_line!(out, "=== Type overlay ===");
+    report_line!(out, "  Decoded OK:       {}", overlay.decoded_ok);
+    report_line!(out, "  Decode errors:    {}", overlay.decoded_err);
+    report_line!(out, "  Raw/Skip:         {}", overlay.raw_or_skip);
+    report_line!(out, "  Not in table:     {}", overlay.not_in_table);
+    report_line!(out, "  No field name:    {}", overlay.no_field_name);
+    report_line!(out, "  Rows offered:     {total}");
+    report_line!(
+        out,
         "  Typed:            {} (properties + RPC parameters)",
         typed_share(overlay.decoded_ok, total)
     );
     // Rows the handle fallback would have typed, refused because the replay
     // declared a different, non-numeric name at that handle. They land in
     // `Not in table`; only this line tells the two apart.
-    eprintln!(
+    report_line!(
+        out,
         "  Handle conflicts: {} refused",
         overlay.handle_conflicts_refused
     );
     // Outside the ratio: the buckets are decided before the effect pass, so
     // these rows already count as `Not in table`; adding them to `Decoded OK`
     // would double-count them and move a figure the baseline pins.
-    eprintln!("  Effect blobs:     {effect_blobs_decoded}");
+    report_line!(out, "  Effect blobs:     {effect_blobs_decoded}");
 }
 
 /// `decoded_ok` as a share of the `total` rows offered, or `?` when none
@@ -738,33 +904,46 @@ fn typed_share(decoded_ok: u64, total: u64) -> String {
 
 /// Top-15 decode error breakdown, shown whenever there are any: the permanent
 /// schema-drift diagnostic across game builds.
-fn print_decode_errors(error_report: &OverlayErrorReport) {
+fn print_decode_errors(out: &mut dyn Write, error_report: &OverlayErrorReport) {
     // Gated on the report, which merges ReplayData and checkpoints, not on
     // `overlay.decoded_err`, which is ReplayData alone.
     if error_report.total_errors() == 0 {
         return;
     }
-    eprintln!();
-    eprintln!(
+    report_line!(out);
+    report_line!(
+        out,
         "=== Decode error report ({} distinct buckets, {} total) ===",
         error_report.bucket_count(),
         error_report.total_errors()
     );
     // The kind column is as wide as the longest label, `Unclassified`.
-    eprintln!(
+    report_line!(
+        out,
         "  {:>7}  {:<12}  {:>5}  {:<20}  {:<30}  group_path",
-        "count", "kind", "bits", "type", "field_name"
+        "count",
+        "kind",
+        "bits",
+        "type",
+        "field_name"
     );
     for row in &error_report.top_n(15) {
         let gp_display = display_tail(&row.group_path, 60);
-        eprintln!(
+        report_line!(
+            out,
             "  {:>7}  {:<12}  {:>5}  {:<20}  {:<30}  {}",
-            row.count, row.error_kind, row.bit_count, row.declared_type, row.field_name, gp_display
+            row.count,
+            row.error_kind,
+            row.bit_count,
+            row.declared_type,
+            row.field_name,
+            gp_display
         );
     }
     // Printed even when zero so an absent cap line cannot be confused with
     // skipped accounting; the whole report still returns early on zero errors.
-    eprintln!(
+    report_line!(
+        out,
         "  {:>7}  errors past the {}-bucket cap, not attributed to a field",
         error_report.overflow_errors(),
         vrf_decode::MAX_OVERLAY_ERROR_BUCKETS
@@ -793,6 +972,7 @@ mod tests {
         // Given: zero controls, then different accumulated values in each pass.
         let mut totals = super::RunTotals::default();
         let mut cp = super::CheckpointStats::default();
+        totals.chunks_processed = 23;
         for extra in [false, true] {
             if extra {
                 let result = vrf_movement::RpcDecodeResult {
@@ -809,11 +989,10 @@ mod tests {
                 cp.sink.record_movement_decode(Ok(&result));
                 cp.sink.record_movement_decode(Ok(&result));
             }
-            // When: the real summary functions consume the same sink counters
-            // that the manifest enumerates. Retained --nocapture output is
-            // independently checked by the movement audit parser.
+            let mut output = Vec::new();
             let path = std::path::Path::new(".");
             super::print(
+                &mut output,
                 path,
                 &vrf_net::stats::NetStats::default(),
                 &totals,
@@ -821,17 +1000,43 @@ mod tests {
                 Some(&cp),
                 path,
             );
-            // Then: each pass retains its own aggregate; no movement loss.
-            assert_eq!(
-                totals.sink.movement_component_payload_bytes,
-                u64::from(extra) * 32
-            );
-            assert_eq!(
-                cp.sink.movement_component_payload_bytes,
-                u64::from(extra) * 64
-            );
-            assert_eq!(totals.sink.movement_rpc_errors, 0);
-            assert_eq!(cp.sink.movement_rpc_errors, 0);
+            let text = String::from_utf8(output).unwrap();
+            let lines: Vec<_> = text
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            assert!(lines.iter().any(|line| line == "Chunks: 23"));
+            for (prefix, n) in [
+                ("", u64::from(extra)),
+                ("Checkpoint ", 2 * u64::from(extra)),
+            ] {
+                let movement = if prefix.is_empty() {
+                    "Movement"
+                } else {
+                    "movement"
+                };
+                let component = if prefix.is_empty() {
+                    "Component"
+                } else {
+                    "component"
+                };
+                for expected in [
+                    format!(
+                        "{prefix}{movement} components: {n} attempted / {n} complete / 0 errors / 0 empty"
+                    ),
+                    format!(
+                        "{prefix}{component} envelopes: {n} validated / {} payload bytes / {} unused bits",
+                        n * 32,
+                        n * 3
+                    ),
+                ] {
+                    assert_eq!(
+                        lines.iter().filter(|line| **line == expected).count(),
+                        1,
+                        "{expected}: {text}"
+                    );
+                }
+            }
         }
     }
 

@@ -9,8 +9,7 @@
 //! stderr report whose labels the Python harnesses parse.
 
 /// Best effort, where std's panics: a closed or full stderr must not fail an
-/// export, least of all one already published. The name is kept because
-/// `tools/tests/test_summary_counters.py` reads the summary's literals from it.
+/// export, least of all one already published.
 macro_rules! eprintln {
     ($($line:tt)*) => {{
         use std::io::Write as _;
@@ -431,6 +430,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let manifest_path = destination.join(MANIFEST);
 
     summary::print(
+        &mut std::io::stderr().lock(),
         &destination,
         net_stats,
         &totals,
@@ -531,6 +531,90 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn event_writer_interop() {
+        use vrf_testkit::{add_f32, add_fstring, add_i32, add_u32};
+
+        // Capture the exact records passed to the events table, in order.
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut table: TableSink<EventsTable, Vec<u8>> =
+            TableSink::Worker(writers::WriterThread::spawn("events", move |batches, _| {
+                for row in batches.into_iter().flatten() {
+                    send.send(row).unwrap();
+                }
+                Ok(())
+            }));
+        let mut totals = RunTotals::default();
+        let mut raw = Vec::new();
+        add_u32(&mut raw, 8);
+        add_u32(&mut raw, 17);
+        add_u32(&mut raw, 29);
+        add_fstring(&mut raw, "EReplayEventGroup::CharacterDeath");
+        add_f32(&mut raw, 1.5);
+        for group in ["characterDeath", "unknown", "roundStarted"] {
+            let mut event = Vec::new();
+            add_fstring(&mut event, "synthetic");
+            add_fstring(&mut event, group);
+            add_fstring(&mut event, "metadata");
+            add_u32(&mut event, 1500);
+            add_u32(&mut event, 1510);
+            add_i32(&mut event, raw.len() as i32);
+            event.extend_from_slice(&raw);
+            event.extend([1, 2]);
+            write_event(&event, &mut table, &mut totals).unwrap();
+        }
+        table.finish().unwrap();
+        let rows: Vec<_> = receive.into_iter().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(totals.event_rows, 3);
+        assert_eq!(totals.event_trailing_bytes, 6);
+        assert_eq!(totals.event_payloads_decoded, 1);
+        assert_eq!(totals.event_payload_unknown_groups, 1);
+        assert_eq!(totals.event_layout_mismatches, 1);
+        assert!(
+            totals
+                .event_first_layout_mismatch
+                .unwrap()
+                .starts_with("roundStarted ")
+        );
+        for (row, group) in rows
+            .iter()
+            .zip(["characterDeath", "unknown", "roundStarted"])
+        {
+            assert_eq!(row.id, "synthetic");
+            assert_eq!(row.metadata, "metadata");
+            assert_eq!(row.group, group);
+            assert_eq!((row.time1, row.time2), (1500, 1510));
+            assert_eq!(row.payload_size, raw.len() as i32);
+            assert_eq!(row.raw_payload, raw);
+        }
+        let first = &rows[0];
+        assert_eq!(
+            (first.word0, first.word1, first.payload_tag),
+            (Some(17), Some(29), Some(8))
+        );
+        assert_eq!(
+            first.payload_name.as_deref(),
+            Some("EReplayEventGroup::CharacterDeath")
+        );
+        assert_eq!(first.payload_seconds, Some(1.5));
+        for row in &rows[1..] {
+            assert_eq!((row.word0, row.word1, row.payload_tag), (None, None, None));
+            assert_eq!(
+                (row.payload_name.as_deref(), row.payload_seconds),
+                (None, None)
+            );
+        }
+        if let Some(root) = std::env::var_os("VRFKIT_INTEROP_DIR") {
+            let dir = PathBuf::from(root).join("interop");
+            fs::create_dir_all(&dir).unwrap();
+            let file = fs::File::create(dir.join("events_interop.parquet")).unwrap();
+            let mut writer = vrf_export::EventWriter::new(file).unwrap();
+            writer.push_batch(rows.into_iter()).unwrap();
+            writer.finish().unwrap();
+        }
+    }
 
     const CHUNKS: usize = 1_000;
 
