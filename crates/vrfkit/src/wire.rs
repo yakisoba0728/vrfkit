@@ -60,11 +60,13 @@ pub enum Route {
     AbilityTunings,
     HaloAction,
     BombBeep,
+    ZoomTransition,
+    ZoomCooldown,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -86,6 +88,8 @@ impl Route {
         Self::AbilityTunings,
         Self::HaloAction,
         Self::BombBeep,
+        Self::ZoomTransition,
+        Self::ZoomCooldown,
     ];
 }
 
@@ -178,6 +182,9 @@ pub enum Value {
     HaloAction(Option<u8>),
     /// One MulticastBeep. The tick state is absent on an empty call.
     BombBeep(Option<u8>),
+    /// Two-bit code. The observation's route distinguishes TransitionState
+    /// from CooldownOption. The source row identifies the component.
+    ZoomCode(u8),
 }
 
 impl Value {
@@ -199,6 +206,7 @@ impl Value {
                     + usize::from(stop.stop_movement_time.is_some()),
             ),
             Self::HaloAction(code) | Self::BombBeep(code) => (1, usize::from(code.is_some())),
+            Self::ZoomCode(_) => (1, 1),
             Self::AbilityTunings(items) => (items.len(), 6),
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
@@ -223,6 +231,8 @@ pub enum Error {
     Declaration,
     #[error("missing, split or malformed asset words")]
     Asset,
+    #[error("unmeasured numeric code, width or raw field")]
+    Code,
     #[error(transparent)]
     Array(#[from] ArrayError),
     #[error(transparent)]
@@ -365,6 +375,7 @@ impl Capture {
                 | Error::ContinuousEffect(_)
                 | Error::Melee(_)
                 | Error::Notification(_)
+                | Error::Code
                 | Error::Asset,
             ) => totals.wire_errors += 1,
         }

@@ -5,6 +5,7 @@ use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 use vrf_testkit::{BitWrite, BitWriter};
 
 mod notification_calls;
+mod zoom;
 const BUILD: &str = "++Ares-Core+release-13.11";
 const GUN: &str = "/Game/Equippables/Guns/Synthetic.Synthetic_C";
 const SKIN: [u32; 4] = [2532819111, 2485766016, 2510043805, 2442512846];

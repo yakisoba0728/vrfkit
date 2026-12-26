@@ -13,6 +13,7 @@ use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
 pub(super) mod notifications;
+mod zoom;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
 const CONTROLLER: &str =
@@ -99,6 +100,7 @@ const SWITCH: &[Signature] = &[
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     modifiers: ModifierLayout,
+    zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
     empty_vectors_without_children: bool,
@@ -121,6 +123,7 @@ impl Plan {
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
             modifiers,
+            zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
             empty_vectors_without_children: matches!(
@@ -174,6 +177,8 @@ impl Plan {
 
 pub(super) fn property(row: &FieldRecord) -> Option<Route> {
     match row.field_name.as_deref()? {
+        "TransitionState" => Some(Route::ZoomTransition),
+        "CooldownOption" => Some(Route::ZoomCooldown),
         "SlotModifiers" => Some(Route::SlotModifiers),
         "MultiContents" => Some(Route::MultiContents),
         "TrackedRewards" => Some(Route::TrackedRewards),
@@ -255,6 +260,21 @@ fn payload(row: &FieldRecord) -> Result<(&[u8], u32), Error> {
     Ok((raw, row.bit_count))
 }
 
+/// One fully occupied, zero-padded code of the declared width. A typed
+/// projection of this field, if present, must match the original value.
+fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
+    match row.raw_bits.as_deref() {
+        Some([value])
+            if row.bit_count == width
+                && u32::from(*value) < 1 << width
+                && (row.value.is_none() || row.value_i64() == Some(i64::from(*value))) =>
+        {
+            Ok(*value)
+        }
+        _ => Err(Error::Code),
+    }
+}
+
 fn gun(path: &str) -> bool {
     path.starts_with("/Game/Equippables/Guns/") && path.ends_with("_C") && !path.contains(':')
 }
@@ -267,6 +287,9 @@ impl Plan {
         row: &FieldRecord,
         scope: SnapshotScope,
     ) -> Result<Value, Error> {
+        if matches!(route, Route::ZoomTransition | Route::ZoomCooldown) {
+            return self.zoom.read(cache, row, route, scope);
+        }
         let path = row.group_path.as_ref();
         let group = cache.get_group_by_path(path).ok_or(Error::Declaration)?;
         let h = row.handle;

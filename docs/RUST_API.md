@@ -413,6 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `AbilityTunings` | One complete `ReplicatedAbilityTunings` array with the live tag name, numeric type code, four explicit value fields and the class package when present. |
 | `HaloAction` | A character's complete `UpdateHalosEvent` with an optional numeric communication action. |
 | `BombBeep` | A timed bomb's complete `MulticastBeep` with an optional numeric tick state. |
+| `ZoomTransition`, `ZoomCooldown` | Two-bit `TransitionState` and `CooldownOption` codes with the source component identity. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -429,6 +430,12 @@ Successful `consumed_bits` counts the full windows including framing,
 `elements` counts explicit writes, and `leaves` counts their members.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
+
+For `ZoomCode`, use the observation's route to distinguish the two
+properties. `ZoomMultiplier` can send either one. `AnimatedZoom` has sent
+only `CooldownOption` with value 1. The reader checks each property's live
+declaration and its component's name and owning actor. A zero is a real
+write. A missing write supplies no value. Repeated writes stay separate.
 
 For `HaloAction` and `BombBeep`, `None` means an exact nine-bit call without
 an argument. A value requires the correct live parameter group. An empty
