@@ -38,10 +38,10 @@ from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
 from wire_bits import (InputError, column_records, column_rows, indexed_member, load_net_guids, optional_scalar,
                        owner_reference, read_parquet, read_selected, remember_component, require_projection,
-                       require_selected_keys,
-                       require_text_columns, selected_batches, text_mask, valid_window)
+                       require_selected_keys, require_text_columns, selected_batches, text_mask, valid_window)
 
 
+_REQUIRED = ("fields.parquet", "net_guids.parquet", "events.parquet")
 MAGAZINE_PATH = "MagazineAmmo"
 SHOT_EFFECT_ID = "ReplayPlayContinuousEffectAtLocation.EffectID"
 #: Gun-scoped RPC whose actor is the magazine's outer (the weapon).
@@ -409,32 +409,24 @@ def _ammo_changes(streams: _Streams, outer_of: dict, round_starts: list,
             if before is None or after is None or before == after:
                 continue
             delta = after - before
+            amounts = {"before": before, "after": after, "delta": delta}
             if weapon is not None and delta > 0:
                 start = bisect.bisect_left(round_starts, before_ms)
                 if start == len(round_starts) or round_starts[start] > time_ms:
                     increases[weapon].append({
-                        "time_ms": time_ms, "packet_id": packet_id,
-                        "before_ms": before_ms, "before_packet_id": before_packet,
-                        "magazine_component_guid": component,
-                        "before": before, "after": after, "delta": delta,
+                        "magazine_component_guid": component, "time_ms": time_ms, "packet_id": packet_id,
+                        "before_ms": before_ms, "before_packet_id": before_packet, **amounts,
                     })
             rpcs = None
             if delta < 0:
                 rpcs = _near(streams.weapon_rpc_times.get(weapon, []), time_ms, 300) if weapon else None
                 tally[WEAPON_RPC_TALLY[1 + min(rpcs, 2)] if weapon else "no_weapon"] += 1
             changes.append({
-                "time_ms": time_ms,
-                "magazine_component_guid": component,
-                "weapon_guid": weapon,
-                "before": before,
-                "after": after,
-                "delta": delta,
-                "kind": "decrease" if delta < 0 else "increase",
+                "time_ms": time_ms, "magazine_component_guid": component, "weapon_guid": weapon,
+                **amounts, "kind": "decrease" if delta < 0 else "increase",
                 "round_start_within_150ms": bool(_near(round_starts, time_ms, 150)),
                 # Global timing only: EffectID has no demonstrated weapon join.
-                "global_effect_id_within_300ms": (
-                    bool(_near(streams.shot_times, time_ms, 300)) if delta < 0 else None
-                ),
+                "global_effect_id_within_300ms": bool(_near(streams.shot_times, time_ms, 300)) if delta < 0 else None,
                 "weapon_rpc_within_300ms": rpcs,
             })
     return changes, tally, increases
@@ -483,13 +475,9 @@ def _equip_intervals(inventory: dict, outer_of: dict, closes: dict | None,
                 continue
             end_ms, boundary = _interval_end(compact, index, actor_closes)
             intervals.append({
-                "inventory_component_guid": component,
-                "inventory_actor_guid": actor,
-                "owner_guid": outer_of.get(component),
-                "source_field": source_field,
-                "weapon_guid": weapon,
-                "from_ms": start_ms,
-                "to_ms": end_ms,
+                "inventory_component_guid": component, "inventory_actor_guid": actor,
+                "owner_guid": outer_of.get(component), "source_field": source_field,
+                "weapon_guid": weapon, "from_ms": start_ms, "to_ms": end_ms,
                 "duration_ms": end_ms - start_ms if end_ms is not None else None,
                 "end_boundary": boundary,
             })
@@ -576,20 +564,10 @@ def _magazine_increases(reloads: list, increases_by_weapon: dict) -> list:
         interval["reset_boundary_crossed"] = interval["end_boundary"] == "round_reset"
         for change in evidence:
             joined.append({
-                "state_machine_guid": interval["state_machine_guid"],
-                "weapon_guid": weapon,
-                "reload_from_ms": interval["from_ms"],
-                "reload_from_packet_id": interval["from_packet_id"],
-                "reload_to_ms": end,
-                "reload_to_packet_id": interval.get("to_packet_id"),
-                "magazine_component_guid": change["magazine_component_guid"],
-                "time_ms": change["time_ms"],
-                "packet_id": change["packet_id"],
-                "before_ms": change["before_ms"],
-                "before_packet_id": change["before_packet_id"],
-                "before": change["before"],
-                "after": change["after"],
-                "delta": change["delta"],
+                "state_machine_guid": interval["state_machine_guid"], "weapon_guid": weapon,
+                "reload_from_ms": start_key[0], "reload_from_packet_id": start_key[1],
+                "reload_to_ms": end, "reload_to_packet_id": interval.get("to_packet_id"),
+                **change,
                 "evidence": "reload-state interval with same-weapon magazine increase",
             })
     return joined
@@ -639,15 +617,9 @@ def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
                          if streams.state_groups[player] == PLAYER_STATE_GROUPS[1] else "BombPlayerState")
                 join_source = f"OwnerExclusivePlayerInfo.Owner@time -> {state}.Owner@time"
             balances.append({
-                "time_ms": time_ms,
-                "packet_id": packet_id,
-                "owner_exclusive_info_guid": info_guid,
-                "owner_controller_guid": controller,
-                "player_state_guid": player,
-                "player_join_source": join_source,
-                "round_info_slot": slot,
-                "value_kind": value_kind,
-                "money": value,
+                "time_ms": time_ms, "packet_id": packet_id, "owner_exclusive_info_guid": info_guid,
+                "owner_controller_guid": controller, "player_state_guid": player, "player_join_source": join_source,
+                "round_info_slot": slot, "value_kind": value_kind, "money": value,
             })
     starts = [row for row in balances if row["value_kind"] == "StartOfRoundMoney"]
     if starts and not any(row["money"] for row in starts):
@@ -670,16 +642,11 @@ def _team_loadouts(team_samples: dict, ambiguous: Counter) -> list:
         for (time_ms, _), values in sorted(by_time.items()):
             total = values.get("LoadoutValue")
             average = values.get("AverageLoadoutValue")
+            matches = average * 5 == total if average is not None and total is not None else None
             loadouts.append({
-                "time_ms": time_ms,
-                "team_state_guid": team_guid,
-                "team_slot": slot,
-                "loadout_value": total,
-                "average_loadout_value": average,
-                "average_times_five_matches_total": (
-                    average * 5 == total if average is not None and total is not None else None
-                ),
-                "source": source,
+                "time_ms": time_ms, "team_state_guid": team_guid, "team_slot": slot,
+                "loadout_value": total, "average_loadout_value": average,
+                "average_times_five_matches_total": matches, "source": source,
             })
     return loadouts
 
@@ -697,11 +664,8 @@ def _money_decreases(money: dict, outer_of: dict, switch_windows: list,
                 continue
             decrease = {
                 "time_ms": time_ms,
-                "money_component_guid": component,
-                "player_state_guid": player,
-                "before": before,
-                "after": after,
-                "amount": -delta,
+                "money_component_guid": component, "player_state_guid": player,
+                "before": before, "after": after, "amount": -delta,
                 "evidence": "MoneyManagementComponent.Money decrease",
             }
             window = _team_switch_window(switch_windows, time_ms)
@@ -795,8 +759,7 @@ def _attribution_coverage(equip_intervals: list, round_balances: list) -> dict:
 
 def build(export_dir: Path) -> dict:
     """Build evidence-labelled observations for one export directory."""
-    required = ("fields.parquet", "net_guids.parquet", "events.parquet")
-    missing = [name for name in required if not (export_dir / name).is_file()]
+    missing = [name for name in _REQUIRED if not (export_dir / name).is_file()]
     if missing:
         raise ValueError(f"missing required export tables: {', '.join(missing)}")
 
@@ -825,6 +788,7 @@ def build(export_dir: Path) -> dict:
         streams.money, outer_of, switch_windows, ambiguous)
     snapshots = _transaction_snapshots(streams.purchase_updates, money_decreases, round_starts, ambiguous)
 
+    closed = sum(end is not None for _, end in switch_windows)
     observations = {
         "schema_version": 1,
         "evidence_rules": dict(EVIDENCE_RULES),
@@ -844,8 +808,7 @@ def build(export_dir: Path) -> dict:
         "money_decreases_in_team_switch_window": _stable_rows(switch_window_decreases),
         "team_switch_windows": {
             "switches": len(switch_windows),
-            "closed_by_round_start": sum(end is not None for _, end in switch_windows),
-            "closed_by_end_of_stream": sum(end is None for _, end in switch_windows),
+            "closed_by_round_start": closed, "closed_by_end_of_stream": len(switch_windows) - closed,
         },
         "transaction_snapshots": _stable_rows(snapshots),
         "attribution_coverage": _attribution_coverage(equip_intervals, round_balances),
@@ -870,21 +833,17 @@ def build(export_dir: Path) -> dict:
 
 def summary(result, out):
     yield f"wrote {out}"
-    for name in ("ammo_changes", "equip_intervals", "reload_intervals",
-                 "reload_magazine_increases",
-                 "defuse_progress_transitions", "defuse_completions",
-                 "round_balances", "team_loadouts", "money_decreases",
-                 "money_decreases_in_team_switch_window", "transaction_snapshots"):
-        yield f"  {name}: {len(result[name])}"
+    for name, rows in result.items():
+        if isinstance(rows, list) and name != "quality_gaps":
+            yield f"  {name}: {len(rows)}"
     yield f"  suppressed zero round starts: {result['suppressed_zero_round_starts']}"
     yield f"  equip interval ends: {json.dumps(result['equip_end_boundary_counts'])}"
     for key, value in result["ambiguous_same_packet_counts"].items():
         yield f"  ambiguous same-packet {key}: {value}"
     yield f"  missing component GUID: {result['missing_component_guid']}"
-    for key, value in result["untyped_value_counts"].items():
-        yield f"  untyped {key}: {value}"
-    for key, value in result["nonfinite_value_counts"].items():
-        yield f"  non-finite {key}: {value}"
+    for label, counts in (("untyped", "untyped_value_counts"), ("non-finite", "nonfinite_value_counts")):
+        for key, value in result[counts].items():
+            yield f"  {label} {key}: {value}"
     yield (f"  ammo decreases by weapon RPCs within 300 ms: "
            f"{json.dumps(result['ammo_decrease_weapon_rpc_within_300ms'])}")
     windows = result["team_switch_windows"]
@@ -895,7 +854,7 @@ def summary(result, out):
 
 
 def _input_hashes(export_dir):
-    files = ["fields.parquet", "net_guids.parquet", "events.parquet"]
+    files = list(_REQUIRED)
     if is_file(export_dir / "actors.parquet"):
         files.append("actors.parquet")
     return {name: sha256_file(export_dir / name) for name in files}
