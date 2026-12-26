@@ -4,6 +4,7 @@
 // Each test crate uses a different subset.
 #![allow(dead_code, unused_imports)]
 
+use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 
@@ -13,6 +14,45 @@ use vrf_transform::{SeededTransform, TransformVersion, seed_for};
 
 pub use vrf_testkit::replay::*;
 pub use vrf_testkit::*;
+use vrfkit::SchemaError;
+
+pub fn unknown_event_chunk() -> Vec<u8> {
+    let mut event = Vec::new();
+    add_fstring(&mut event, "synthetic-event");
+    add_fstring(&mut event, "unknown-test-group");
+    add_fstring(&mut event, "");
+    add_u32(&mut event, 1500);
+    add_u32(&mut event, 1501);
+    add_i32(&mut event, 3);
+    event.extend([0x12, 0x34, 0x56, 0xff]); // final byte is outside declared payload
+    chunk(3, &event)
+}
+
+pub fn schema_cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a SchemaError> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(schema) = error.downcast_ref::<SchemaError>() {
+            return Some(schema);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// A declaration of eight slots ending before its field flag and frame tail.
+/// Schema limits must win over the subsequent truncation error.
+pub fn truncated_group_frame() -> Vec<u8> {
+    let mut frames = BitWriter::new();
+    frames
+        .i32(0)
+        .f32(1.0)
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(1)
+        .fstring("TooLarge")
+        .int_packed(8);
+    pack(&frames)
+}
 
 pub struct Run {
     pub code: Option<i32>,

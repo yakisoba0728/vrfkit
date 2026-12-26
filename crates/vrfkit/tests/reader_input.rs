@@ -28,21 +28,9 @@ fn repeated_scratch_labels_are_isolated_and_cleaned_up() {
     assert!(!marker.parent().unwrap().exists());
 }
 
-fn event() -> Vec<u8> {
-    let mut bytes = Vec::new();
-    add_fstring(&mut bytes, "synthetic");
-    add_fstring(&mut bytes, "unknown");
-    add_fstring(&mut bytes, "");
-    add_u32(&mut bytes, 1);
-    add_u32(&mut bytes, 2);
-    add_i32(&mut bytes, 3);
-    bytes.extend([0x12, 0x34, 0x56, 0xff]);
-    chunk(3, &bytes)
-}
-
 fn mixed_replay() -> Vec<u8> {
     let mut data = replay_preamble();
-    data.extend(event());
+    data.extend(unknown_event_chunk());
     let complete = unresolved_packet_with(3, &[false; 7]);
     let partial = unfinished_partial_packet();
     for time in [1.0, 2.0] {
@@ -53,7 +41,7 @@ fn mixed_replay() -> Vec<u8> {
         data.extend(chunk(99, &[]));
         data.extend(chunk(2, &[8; 17]));
         data.extend(chunk(0, &header_payload()));
-        data.extend(event());
+        data.extend(unknown_event_chunk());
     }
     data
 }
@@ -134,7 +122,7 @@ fn skipped_payloads_still_refuse_negative_or_out_of_file_lengths() {
     for kind in [0, 1, 2, 3, 99] {
         for size in [-1, i32::MAX] {
             let mut data = replay_preamble();
-            data.extend(event());
+            data.extend(unknown_event_chunk());
             add_u32(&mut data, kind);
             add_i32(&mut data, size);
             fs::write(&path, &data).unwrap();
@@ -157,7 +145,7 @@ fn skipped_payloads_still_refuse_negative_or_out_of_file_lengths() {
 #[test]
 fn stopping_at_an_event_preserves_original_error_over_a_later_failure() {
     let mut data = replay_preamble();
-    data.extend(event());
+    data.extend(unknown_event_chunk());
     add_u32(&mut data, 1);
     add_i32(&mut data, -1);
     let dir = scratch("reader-input", "stop");
@@ -194,7 +182,7 @@ fn large_sparse_skipped_chunks_are_counted_without_decoding() {
             .unwrap();
         file.seek(SeekFrom::Current(32 * 1024 * 1024)).unwrap();
     }
-    file.write_all(&event()).unwrap();
+    file.write_all(&unknown_event_chunk()).unwrap();
     drop(file);
     let summary = ReplayReader
         .read_path(&path, |_| Ok::<(), Infallible>(()))
