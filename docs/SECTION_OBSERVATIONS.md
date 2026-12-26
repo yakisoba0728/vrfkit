@@ -124,7 +124,7 @@ f32(previous - DeltaLife) for overheal decay, and resets have no incoming
 edge. Mismatches and missing predecessors stay visible. A null
 `ChangedComponent` reference has no predecessor. Disjoint groups break
 continuity through their final physical row, including when another
-section of the same component appears between those rows.
+section or another object of the same actor appears between those rows.
 
 Two ordering policies decide `continuity.eligible` (time order) and
 `packet_view.eligible` (packet order); `continuity.game_life` and
@@ -132,7 +132,10 @@ Two ordering policies decide `continuity.eligible` (time order) and
 channel open records (dormancy is not destruction); ties, regressed clocks,
 actor/object and scope changes, resets, malformed observations and missing or
 changed opaque tokens censor a link. A change of actor class on wake also
-breaks continuity. A token must contain a complete, nonempty bit window. Packet order also orders distinct
+breaks continuity. An actor or channel boundary that contradicts the other
+clock produces `lifecycle_clock_conflict`. Equal clocks retain their own
+tie rules. A token must contain a complete, nonempty bit window.
+Packet order also orders distinct
 packets within one millisecond, but same-packet observations stay tied, and
 checkpoint packet IDs are a separate counter never spliced in
 (`provenance.population` is `main_only`).

@@ -194,6 +194,37 @@ class TimelineTests(TempDirTestCase):
             self.assertIn("persistent_barrier_epoch", nodes[2][view]["reasons"])
             self.assertTrue(nodes[3][view]["eligible"])
 
+    def test_a_disjoint_group_on_another_object_still_interrupts_this_actor(self):
+        for invalid in (True, False):
+            gap = observation(1, 1, ref=88, obj=3)
+            gap["source_rows"].append({"physical_row_ordinal": 3})
+            gap["ambiguity_reasons"] = ["disjoint_physical_segments"]
+            if invalid:
+                gap["schema_errors"] = ["wrong declaration"]
+            nodes = run([gap, observation(2, 2), observation(4, 4), observation(5, 5)])["nodes"]
+            for view in ("continuity", "packet_view"):
+                with self.subTest(invalid=invalid, view=view):
+                    self.assertIn("persistent_barrier_epoch", nodes[-2][view]["reasons"])
+                    self.assertTrue(nodes[-1][view]["eligible"])
+
+    def test_the_other_clock_can_disprove_an_apparent_active_lifetime(self):
+        rows = [observation(1, 10, packet=10), observation(2, 20, packet=20)]
+        for actors, view in (([event(0, 1, packet=25)], "continuity"),
+                             ([event(0, 25, packet=1)], "packet_view"),
+                             ([event(0, 0), event(1, 25, "close", packet=5)], "continuity"),
+                             ([event(0, 0), event(1, 5, "close", packet=25)], "packet_view")):
+            with self.subTest(actors=actors, view=view):
+                node = run(rows, actors)["nodes"][-1]
+                self.assertFalse(node[view]["eligible"])
+                life = node["actor_lifecycle"] if view == "continuity" else node["packet_view"]["actor_lifecycle"]
+                self.assertEqual(life["actor_status"], "lifecycle_clock_conflict")
+                self.assertEqual(life["channel_status"], "lifecycle_clock_conflict")
+
+    def test_a_later_lifecycle_boundary_on_the_same_packet_is_not_a_reversal(self):
+        node = run([observation(1, 10), observation(2, 20)], [event(0, 1), event(1, 25, "close", packet=20)])["nodes"][-1]
+        self.assertTrue(node["continuity"]["eligible"])
+        self.assertFalse(node["packet_view"]["eligible"])
+
     def test_a_null_reference_names_no_shared_component(self):
         node = run([observation(1, 1, ref=0), observation(2, 2, ref=0)])["nodes"][-1]
         self.assertIsNone(node["previous_node_id"])

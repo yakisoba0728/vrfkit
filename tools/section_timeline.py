@@ -71,16 +71,25 @@ def _traces(rows):
     return actors, channels
 
 
-def _checked(active, coordinate):
+def _checked(active, coordinate, history, index, other):
     if active is None:
         return None, "no_active_actor"
     if (active["actor_net_guid"] != coordinate["actor_net_guid"]
             or active["channel_index"] != coordinate["channel_index"]):
         return None, "active_identity_mismatch"
+    if other:
+        # A strict reversal in the other clock disproves this join. A tie
+        # in that clock leaves the two ordering policies independent.
+        event = coordinate[other]
+        previous = history[index - 1][1].get(other)
+        following = history[index][1].get(other) if index < len(history) else None
+        if (active.get(other) is not None and active[other] > event
+                or previous is not None and previous > event or following is not None and following < event):
+            return None, "lifecycle_clock_conflict"
     return dict(active), "active"
 
 
-def active_at(history, coordinate):
+def active_at(history, coordinate, *, cross_check=False):
     """The open record active at a coordinate's time. The whole trace must be
     ordered first: sorting would hide damaged lifetime evidence, and the order
     of two tables' rows within one ms is unknown."""
@@ -101,10 +110,10 @@ def active_at(history, coordinate):
     states, error_at, reason = _states(history)
     if error_at is not None and error_at < count:
         return None, reason
-    return _checked(states[count], coordinate)
+    return _checked(states[count], coordinate, history, count, "packet_id" if cross_check else None)
 
 
-def active_at_packet(history, coordinate):
+def active_at_packet(history, coordinate, *, cross_check=False):
     """As active_at, by main packet id; events in the coordinate's own packet
     are unordered. The whole trace is validated, then only its prefix read."""
     if not isinstance(history, _History):
@@ -124,12 +133,12 @@ def active_at_packet(history, coordinate):
     index = bisect.bisect_left(packets, packet_id)
     if index < len(packets) and packets[index] == packet_id:
         return None, "same_packet_boundary"
-    return _checked(states[index], coordinate)
+    return _checked(states[index], coordinate, history, index, "time_ms" if cross_check else None)
 
 
 def _lifetime(actors, channels, ident, active=active_at):
-    actor, a_status = active(actors.get(ident["actor_net_guid"], ()), ident)
-    channel, c_status = active(channels.get(ident["channel_index"], ()), ident)
+    actor, a_status = active(actors.get(ident["actor_net_guid"], ()), ident, cross_check=True)
+    channel, c_status = active(channels.get(ident["channel_index"], ()), ident, cross_check=True)
     matched = actor is not None and channel is not None and actor == channel
     return {"status": "active" if matched else "unresolved", "actor_status": a_status,
             "channel_status": c_status, "actor_open": actor, "channel_open": actor if matched else channel}
@@ -294,15 +303,17 @@ def _build(traces, source, array):
         last_objects[actor_id], last_clocks[actor_id] = object_id, clock
         # An invalid group can straddle a valid one. Break adjacency again
         # after its final row, so a node inside it cannot seed the next link.
-        if scope in barrier_ends:
+        if scope in barrier_ends or actor_id in barrier_ends:
             scope_epochs[scope] += 1
-            if min(ordinals) > barrier_ends[scope]:
-                del barrier_ends[scope]
+            for key in (scope, actor_id):
+                if key in barrier_ends and min(ordinals) > barrier_ends[key]:
+                    del barrier_ends[key]
         origin = {"physical_row_ordinals": ordinals, "route": obs["route"], "coordinate": ident}
         if state["status"] != "validated_array" or obs.get("schema_errors"):
             scope_epochs[scope] += 1
             if len(ordinals) > 1:
-                barrier_ends[scope] = max(barrier_ends.get(scope, -1), max(ordinals))
+                key = actor_id if max(ordinals) - min(ordinals) + 1 > len(ordinals) else scope
+                barrier_ends[key] = max(barrier_ends.get(key, -1), max(ordinals))
             barriers.append({"kind": "schema_invalid" if obs.get("schema_errors") else state["status"],
                 "actor_object": list(scope), "epoch_after": scope_epochs[scope], "origin": origin,
                 "schema_errors": obs.get("schema_errors", []),
@@ -315,7 +326,7 @@ def _build(traces, source, array):
         if reset or raw_ambiguities:
             scope_epochs[scope] += 1
         if "disjoint_physical_segments" in raw_ambiguities:
-            barrier_ends[scope] = max(barrier_ends.get(scope, -1), max(ordinals))
+            barrier_ends[actor_id] = max(barrier_ends.get(actor_id, -1), max(ordinals))
         relation = state.get("relation")
         if isinstance(relation, dict) and relation.get("matches") is False:
             warnings.append({"kind": "scalar_relation_mismatch", "origin": origin, "relation": relation})
