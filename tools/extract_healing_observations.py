@@ -7,6 +7,8 @@ heal-name gates, the heal source and recipient corroboration and the summaries."
 from __future__ import annotations
 import bisect, collections, json
 from contextlib import closing
+from operator import itemgetter
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -19,6 +21,7 @@ from player_identity import load_player_bodies
 from wire_bits import InputError, iter_selected, load_net_guids, require_text_columns, require_u32_keys, text_mask
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
+_clock = itemgetter("time_ms", "packet_id")
 ROUTE = "MulticastNotifyHeal"
 OUTER_GROUP = sections.OUTER_GROUP
 PARAM_GROUP = "/Script/ShooterGame.DamageableComponent:MulticastNotifyHeal"
@@ -126,11 +129,13 @@ def _child(name):
     return child is not None and child[1] in MEMBERS
 
 
-def validate_row_schema(r, outer_handle):
+def validate_row_schema(r, outer_handle, declared=None):
     name = r["field_name"]
     if (r["group_path"] != OUTER_GROUP or r["handle"] != outer_handle
             or not sections.valid_coordinates(sections.coordinate_key(r), r["compatible_checksum"])):
         raise InputError("foreign heal row scope")
+    if name in OPTIONAL and declared is not None and OPTIONAL[name] not in declared:
+        raise InputError("observed optional heal row lacks its declaration")
     if name in TOP and r["compatible_checksum"] != TOP[name][1]:
         raise InputError("heal parameter checksum differs")
     if _child(name) and r["compatible_checksum"] is not None:
@@ -191,6 +196,9 @@ def active_instance(rows, guid, event):
     if ((prior and clocks[prior - 1][0] == event[0])
             or (prior < len(clocks) and clocks[prior][0] == event[0])):
         return None, "lifecycle_boundary_same_time"
+    if ((prior and clocks[prior - 1][1] > event[1])
+            or (prior < len(clocks) and clocks[prior][1] < event[1])):
+        return None, "lifecycle_time_regression"
     if not prior:
         return None, "no_prior_actor_open"
     if replay_at is not None and replay_at < prior:
@@ -209,27 +217,20 @@ def _evidence(rows, guid, event):
 
 
 def edge(name, by):
-    q = by.get(name, [])
-    if not q:
-        return {"status": "absent", "value": None, "source_rows": []}
-    if len(q) != 1:
-        return {"status": "duplicate", "value": None, "source_rows": [x[0] for x in q]}
-    try:
-        v = typed_ref(q[0][1])
-    except IntegrityError:
-        raise
-    except InputError as e:
-        return {
-            "status": "invalid",
-            "value": None,
-            "source_rows": [q[0][0]],
-            "error": str(e),
-        }
-    return {
-        "status": "null" if v == 0 else "present",
-        "value": v,
-        "source_rows": [q[0][0]],
-    }
+    items = by.get(name, ())
+    result = dict(status="absent", value=None, source_rows=[ordinal for ordinal, _ in items])
+    if len(items) > 1:
+        result["status"] = "duplicate"
+    elif items:
+        try:
+            value = typed_ref(items[0][1])
+        except IntegrityError:
+            raise
+        except InputError as error:
+            result.update(status="invalid", error=str(error))
+        else:
+            result.update(status="null" if value == 0 else "present", value=value)
+    return result
 
 
 def amount_of(group):
@@ -258,6 +259,91 @@ def _reference_row(ordinal, row):
     return sections.raw(row, ordinal, "main_reference_evidence")
 
 
+def _actor(instance):
+    return dict(channel_index=instance["channel_index"], class_path=instance["class_path"],
+                open_source_row=instance["_ordinal"])
+
+
+def _latest(scoped, field, evidence):
+    selected = [(o, r) for o, r in scoped if r["field_name"] == field]
+    if not selected:
+        return dict(status="absent", value=None, source_rows=[])
+    latest = _clock(selected[-1][1])
+    matches = [(o, r) for o, r in selected if _clock(r) == latest]
+    values = {typed_ref(row) for _, row in matches}
+    value = next(iter(values)) if len(values) == 1 else None
+    return dict(status="conflict" if value is None else "null" if value == 0 else "present",
+                value=value, source_rows=[evidence(o, row) for o, row in matches])
+
+
+def _references(source, instance, event, rows, players, evidence):
+    """Only the selected actor and channel may corroborate a causer.
+
+    Compare the packet and time independently. A later packet with an
+    earlier timestamp cannot corroborate an update between the two.
+    """
+    previous = opened = _clock(instance)
+    scoped = []
+    for ordinal, row in rows:
+        if row["channel_index"] != instance["channel_index"] or row["group_path"] != instance["class_path"]:
+            continue
+        stamp = _clock(row)
+        if stamp < opened or stamp > event:
+            if (stamp < opened and stamp[1] > opened[1]) or (stamp > event and stamp[1] < event[1]):
+                raise IntegrityError("reference clock conflicts with lifecycle")
+            continue
+        if stamp[0] < previous[0] or not previous[1] <= stamp[1] <= event[1]:
+            raise IntegrityError("reference clock regression")
+        previous = stamp
+        if stamp < event:
+            scoped.append((ordinal, row))
+        if stamp[0] == event[0]:
+            source["status"] = "reference_update_same_time"
+    source["reference_history"] = [evidence(o, row) for o, row in scoped]
+    if source["status"] == "reference_update_same_time":
+        return
+    for field in ("Owner", "Instigator"):
+        source[field.lower()] = _latest(scoped, field, evidence)
+    candidates = {edge["value"] for edge in (source["owner"], source["instigator"])
+                  if edge["status"] == "present" and edge["value"] in players}
+    source["manifest_character_candidates"] = sorted(candidates)
+    source["status"] = ("corroborated_static_manifest_character" if len(candidates) == 1 else
+                        "conflicting_manifest_characters" if candidates else "no_manifest_character_reference")
+
+
+def _source(by, actors, event, refs, players, evidence):
+    causer = edge(ROUTE + ".HealCauser", by)
+    source = {
+        "status": causer["status"],
+        "causer": causer,
+        "event_instigator": edge(ROUTE + ".EventInstigator", by),
+        "event_instigator_pawn": edge(ROUTE + ".EventInstigatorPawn", by),
+        "actor": None,
+        "owner": {"status": "not_evaluated"},
+        "instigator": {"status": "not_evaluated"},
+        "manifest_character_candidates": [],
+    }
+    if causer["status"] == "present":
+        guid = causer["value"]
+        instance, source["status"] = active_instance(actors, guid, event)
+        source["lifecycle_evidence"] = [
+            dict(physical_row_ordinal=row["_ordinal"], time_ms=row["time_ms"], packet_id=row["packet_id"],
+                 channel_index=row["channel_index"], event=row["event"], class_path=row["class_path"])
+            for row in _evidence(actors, guid, event)
+        ]
+        if instance:
+            source["actor"] = dict(actor_net_guid=guid, **_actor(instance))
+            _references(source, instance, event, refs.get(guid, ()), players, evidence)
+    pawn = source["event_instigator_pawn"]
+    pawn["static_manifest_character"] = pawn.get("value") in players
+    pawn["static_manifest_subject"] = players.get(pawn.get("value"))
+    source["event_instigator"]["semantics"] = (
+        "PlayerController NetGUID (the pawn's Controller and Owner); does not join "
+        "to actors.parquet or net_guids; no heal-credit meaning"
+    )
+    return source
+
+
 def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared,
                       *, evidence=_reference_row):
     group = sections.parse_group(ROUTE, key, items, guid_paths, segments, declared)
@@ -268,11 +354,6 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     by = collections.defaultdict(list)
     for ordinal, r in items:
         by[r["field_name"]].append((ordinal, r))
-    top = {n: edge(n, by) for n in (
-        "MulticastNotifyHeal.EventInstigator",
-        "MulticastNotifyHeal.EventInstigatorPawn",
-        "MulticastNotifyHeal.HealCauser",
-    )}
     amount = amount_of(group)
     reasons = set(group["ambiguity_reasons"]) - {"array_validation_failed",
                                                  "scalar_delta_relation_mismatch"}
@@ -281,111 +362,12 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     if group["schema_errors"]:
         reasons.add("foreign_or_invalid_schema")
     event = key[:2]
-    causer = top["MulticastNotifyHeal.HealCauser"]
-    source = {
-        "status": causer["status"],
-        "causer": causer,
-        "event_instigator": top["MulticastNotifyHeal.EventInstigator"],
-        "event_instigator_pawn": top["MulticastNotifyHeal.EventInstigatorPawn"],
-        "actor": None,
-        "owner": {"status": "not_evaluated"},
-        "instigator": {"status": "not_evaluated"},
-        "manifest_character_candidates": [],
-    }
-    if causer["status"] == "present":
-        inst, st = active_instance(actors, causer["value"], event)
-        source["status"] = st
-        source["lifecycle_evidence"] = [
-            {
-                "physical_row_ordinal": x["_ordinal"],
-                "time_ms": x["time_ms"],
-                "packet_id": x["packet_id"],
-                "channel_index": x["channel_index"],
-                "event": x["event"],
-                "class_path": x["class_path"],
-            }
-            for x in _evidence(actors, causer["value"], event)
-        ]
-        if inst:
-            source["actor"] = {
-                "actor_net_guid": causer["value"],
-                "channel_index": inst["channel_index"],
-                "class_path": inst["class_path"],
-                "open_source_row": inst["_ordinal"],
-            }
-            scoped = [
-                x
-                for x in refs.get(causer["value"], [])
-                if x[1]["channel_index"] == inst["channel_index"]
-                and x[1]["group_path"] == inst["class_path"]
-                and (inst["time_ms"], inst["packet_id"])
-                <= (x[1]["time_ms"], x[1]["packet_id"])
-                < event
-            ]
-            source["reference_history"] = [evidence(o, row) for o, row in scoped]
-            relevant_refs = [
-                x for x in refs.get(causer["value"], [])
-                if x[1]["channel_index"] == inst["channel_index"]
-                and x[1]["group_path"] == inst["class_path"]
-                and (x[1]["time_ms"], x[1]["packet_id"]) <= event
-            ]
-            if any(x[1]["time_ms"] == event[0] for x in relevant_refs):
-                source["status"] = "reference_update_same_time"
-            else:
-                for field in ("Owner", "Instigator"):
-                    q = [x for x in scoped if x[1]["field_name"] == field]
-                    if not q:
-                        source[field.lower()] = {
-                            "status": "absent",
-                            "value": None,
-                            "source_rows": [],
-                        }
-                        continue
-                    p = max((x[1]["time_ms"], x[1]["packet_id"]) for x in q)
-                    q = [x for x in q if (x[1]["time_ms"], x[1]["packet_id"]) == p]
-                    vals = {typed_ref(row) for _, row in q}
-                    value = next(iter(vals)) if len(vals) == 1 else None
-                    source[field.lower()] = {
-                        "status": ("conflict" if len(vals) != 1 else
-                                   "null" if value == 0 else "present"),
-                        "value": value,
-                        "source_rows": [evidence(o, row) for o, row in q],
-                    }
-                candidates = {
-                    e["value"]
-                    for e in (source["owner"], source["instigator"])
-                    if e["status"] == "present" and e["value"] in players
-                }
-                source["manifest_character_candidates"] = sorted(candidates)
-                source["status"] = (
-                    "corroborated_static_manifest_character"
-                    if len(candidates) == 1
-                    else (
-                        "conflicting_manifest_characters"
-                        if len(candidates) > 1
-                        else "no_manifest_character_reference"
-                    )
-                )
-    pawn = source["event_instigator_pawn"]
-    pawn["static_manifest_character"] = pawn.get("value") in players
-    pawn["static_manifest_subject"] = players.get(pawn.get("value"))
-    source["event_instigator"]["semantics"] = (
-        "PlayerController NetGUID (the pawn's Controller and Owner); does not join "
-        "to actors.parquet or net_guids; no heal-credit meaning"
-    )
-    recipient_instance, recipient_status = active_instance(actors, key[3], event)
-    recipient = {
-        "actor_net_guid": key[3],
-        "lifecycle_status": recipient_status,
-        "static_manifest_character": key[3] in players,
-        "subject": players.get(key[3]),
-    }
-    if recipient_instance:
-        recipient.update(
-            channel_index=recipient_instance["channel_index"],
-            class_path=recipient_instance["class_path"],
-            open_source_row=recipient_instance["_ordinal"],
-        )
+    source = _source(by, actors, event, refs, players, evidence)
+    instance, status = active_instance(actors, key[3], event)
+    recipient = dict(actor_net_guid=key[3], lifecycle_status=status,
+                     static_manifest_character=key[3] in players, subject=players.get(key[3]))
+    if instance:
+        recipient.update(_actor(instance))
     return {
         "population": "main",
         "identity": group["identity"],
@@ -414,8 +396,6 @@ def extract(export, *, array=list):
     groups = collections.defaultdict(list)
     selected = 0
     segments = collections.Counter()
-    last_key = None
-    last_selected_ordinal = None
     for o, r in iter_selected_fields(export / "fields.parquet", True):
         n = r["field_name"] or ""
         if n in ("Owner", "Instigator"):
@@ -424,27 +404,15 @@ def extract(export, *, array=list):
         if n.startswith("MulticastNotifyHeal."):
             if outer_handle is None:
                 raise IntegrityError("observed heal row lacks its declaration")
-            if (
-                n in OPTIONAL
-                and r["group_path"] == OUTER_GROUP
-                and r["handle"] == outer_handle
-                and OPTIONAL[n] not in declared
-            ):
+            if (n in OPTIONAL and r["group_path"] == OUTER_GROUP and r["handle"] == outer_handle
+                    and OPTIONAL[n] not in declared):
                 raise IntegrityError("observed optional heal row lacks its declaration")
             selected += 1
             k = sections.coordinate_key(r)
-            groups[k].append((o, r))
-            if (
-                k != last_key
-                or last_selected_ordinal is None
-                or o != last_selected_ordinal + 1
-            ):
+            group = groups[k]
+            if not group or o != group[-1][0] + 1:
                 segments[k] += 1
-            last_key = k
-            last_selected_ordinal = o
-        else:
-            last_key = None
-            last_selected_ordinal = o
+            group.append((o, r))
     cp = array()
     with sections.checkpoint_rows(export, manifest, iter_selected_fields, False, CHECKPOINT_FIELD_COLS) as rows:
         for o, r in rows:
@@ -452,7 +420,7 @@ def extract(export, *, array=list):
                 raise IntegrityError("observed heal row lacks its declaration")
             record = sections.raw(r, o, "checkpoint")
             try:
-                validate_row_schema(r, outer_handle)
+                validate_row_schema(r, outer_handle, declared)
                 record["schema_status"] = "matches_main_route"
             except InputError as e:
                 record["schema_status"] = "foreign_or_invalid"
@@ -518,9 +486,7 @@ def extract(export, *, array=list):
         "summaries": {
             "population": "main validated unambiguous serialized HealTaken/DeltaLife observations; no effective-HP or player-credit semantics",
             "validated_observations": valid_count,
-            "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(
-                by_recipient
-            ),
+            "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(by_recipient),
             "serialized_heal_amount_sum_by_section_path": dict(by_section),
         },
         "counts": {

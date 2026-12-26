@@ -339,6 +339,28 @@ class SectionObservationTests(support.TempDirTestCase):
                         self.assertTrue(result["schema_errors"])
                         self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
 
+    def test_reset_never_treats_an_unrelated_parameter_as_a_scalar(self):
+        route, rows, manifest = fixture("MulticastSectionLifeChange")
+        for name in ("AnotherRoute.LifeResult", None, 123):
+            bad = dict(rows[-1][1], field_name=name)
+            items = [*rows, (len(rows), bad)]
+            for group in (items, as_tuples(items)):
+                with self.subTest(name=name, tuples=group is not items):
+                    observation = parse_fixture((route, group, manifest))
+                    self.assertTrue(observation["schema_errors"])
+                    self.assertFalse(observation["section_state"]["eligible_for_state_comparison"])
+                    self.assertEqual(observation["source_rows"][-1]["field_name"], name)
+
+    def test_group_identifiers_cannot_coerce_row_coordinates(self):
+        route, rows, manifest = fixture()
+        identity = tool.coordinate_key(rows[0][1])
+        for i in (0, 1, 2, 3, 4, 6):
+            wrong = (*identity[:i], float(identity[i]), *identity[i + 1:])
+            with self.subTest(index=i):
+                item = tool.parse_group(route, wrong, rows, {}, 1, tool.declarations(manifest))
+                self.assertTrue(item["schema_errors"])
+                self.assertFalse(item["section_state"]["eligible_for_state_comparison"])
+
     def test_duplicate_route_name_or_checksum_cannot_shadow_an_exact_outer_entry(self):
         for change in ({"name": "Foreign"}, {"compatible_checksum": 0}):
             _, _, manifest = fixture()

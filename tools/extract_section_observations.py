@@ -246,6 +246,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     errors = []
     previous = -1
     ordered_ordinals = True
+    valid_key = valid_coordinates(key, None)
     for item in rows:
         ordinal, r = item
         ordered_ordinals = ordered_ordinals and type(ordinal) is int and ordinal > previous
@@ -261,7 +262,9 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                 coordinate = coordinate_key(r)
             except KeyError:
                 coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
-        if not valid_coordinates(coordinate, checksum):
+        if not isinstance(name, str):
+            name = ""
+        if not valid_key or not valid_coordinates(coordinate, checksum):
             errors.append({"source_row": ordinal, "error": "invalid section coordinate or checksum"})
         if coordinate != key:
             errors.append({"source_row": ordinal, "error": "row coordinate differs from group"})
@@ -285,7 +288,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                     errors.append({"source_row": ordinal, "error": "unknown section child name"})
                 elif fields.get(member_handle) != (child_name, checksums[member_handle]):
                     errors.append({"source_row": ordinal, "error": "section child declaration/handle differs"})
-            elif top_name in (parent_name, scalar_name):
+            elif top_name is not None and top_name in (parent_name, scalar_name):
                 expected_handle = parent_handle if top_name == parent_name else scalar_handle
                 expected = (top_name, checksums[expected_handle])
                 if (relation == "damage" and top_name == parent_name

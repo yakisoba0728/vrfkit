@@ -17,7 +17,7 @@ def ref(v):
 
 
 def row(name, crc=None, raw=b"", bits=0, **kw):
-    return field_row(dict(time_ms=1000, packet_id=2, channel_index=3, actor_net_guid=40, object_net_guid=41,
+    return field_row(dict(time_ms=1000, packet_id=3, channel_index=3, actor_net_guid=40, object_net_guid=41,
                           group_path=tool.OUTER_GROUP, handle=6, field_name=name, compatible_checksum=crc,
                           bit_count=bits, raw_bits=raw), **kw)
 
@@ -426,6 +426,50 @@ class Tests(TempDirTestCase):
             with self.subTest(index=index), self.assertRaises(tool.InputError):
                 tool.validate_row_schema(child, 6)
 
+    def test_checkpoint_claim_needs_the_optional_main_declaration(self):
+        for handle, name in ((7, "EventInstigator"), (8, "EventInstigatorPawn"), (9, "HealCauser")):
+            edge = next(r for r in fixture() if r["field_name"] == tool.ROUTE + "." + name)
+            path = self.make(rows=[], checkpoint=[edge])
+            doc = manifest()
+            fields = doc["net_field_export_groups"][1]["fields"]
+            fields.remove(next(f for f in fields if f["handle"] == handle))
+            (path / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+            with self.subTest(handle=handle):
+                item, = tool.extract(path)["checkpoint_observations"]
+                self.assertEqual(item["schema_status"], "foreign_or_invalid")
+                self.assertIn("declaration", item["schema_error"])
+                self.assertEqual(item["field_name"], edge["field_name"])
+
+    def test_selected_owner_reference_cannot_cross_a_packet_boundary_out_of_order(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
+                 "channel_index": 9, "class_path": cls}
+        for t, packet in ((900, 4), (900, 0), (1001, 1)):
+            owner = row("Owner", None, *ref(50), time_ms=t, packet_id=packet, channel_index=9,
+                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            with self.subTest(t=t, packet=packet), self.assertRaisesRegex(tool.IntegrityError, "clock"):
+                tool.extract(self.make([owner, *fixture()], [actor]))
+
+    def test_owner_history_cannot_select_one_of_two_incomparable_updates(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = dict(event="open", actor_net_guid=70, time_ms=50, packet_id=1,
+                     channel_index=9, class_path=cls)
+        refs = [row("Owner", None, *ref(guid), time_ms=t, packet_id=p, channel_index=9,
+                    actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=guid)
+                for guid, t, p in ((40, 300, 5), (50, 700, 3))]
+        for order in (refs, refs[::-1]):
+            with self.subTest(time=order[0]["time_ms"]), self.assertRaisesRegex(tool.IntegrityError, "clock"):
+                tool.extract(self.make(order + [dict(r, packet_id=6) for r in fixture()], [actor]))
+
+    def test_actor_lookup_requires_both_sides_of_the_event_to_be_consistent(self):
+        opened = dict(event="open", actor_net_guid=70, time_ms=80, packet_id=2,
+                      channel_index=9, class_path="/Game/Abilities/Other.Other_C")
+        closed = dict(opened, time_ms=150, packet_id=4, event="close")
+        for event in ((90, 1), (120, 5)):
+            with self.subTest(event=event):
+                self.assertEqual(tool.active_instance({70: [opened, closed]}, 70, event),
+                                 (None, "lifecycle_time_regression"))
+
     def test_a_missing_owner_clock_cannot_supply_a_manifest_source(self):
         cls = "/Game/Abilities/Other.Other_C"
         actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
@@ -564,7 +608,7 @@ class Tests(TempDirTestCase):
 
         def owner(t, value):
             raw, width = ref(value)
-            return row("Owner", None, raw, width, time_ms=t, packet_id=t, channel_index=9,
+            return row("Owner", None, raw, width, time_ms=t, packet_id=2 if t < 1000 else 4, channel_index=9,
                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=value)
 
         later = [dict(r, time_ms=1200, packet_id=1200) for r in fixture()]
@@ -781,6 +825,9 @@ def linear_active_instance(rows, guid, event):
         return None, "ambiguous_actor_lifecycle"
     if any(x["time_ms"] == event[0] for x in seq):
         return None, "lifecycle_boundary_same_time"
+    # In an otherwise ordered trace, inserting the event must preserve both clocks.
+    if any((x["time_ms"] - event[0]) * (x["packet_id"] - event[1]) < 0 for x in seq):
+        return None, "lifecycle_time_regression"
     prior = [x for x in seq if (x["time_ms"], x["packet_id"]) < event]
     if not prior:
         return None, "no_prior_actor_open"

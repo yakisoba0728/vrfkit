@@ -104,8 +104,11 @@ that typing fails with `untyped reference`: re-export it.
 pawn a manifest player's `SpawnedCharacter` named (`tools/player_identity.py`).
 Missing or regressing lifecycle clocks leave the source unresolved. A wake
 may change channel only after a dormancy record matching the active actor
-and channel. A selected owner or instigator reference without a clock
-cannot be placed in that history and stops publication.
+and channel. The heal must fit between the same actor boundaries on both
+the packet and millisecond clocks. A selected owner or instigator reference
+with a missing clock or contradictory order stops publication. A checkpoint
+row can match an optional main parameter only if the main declaration
+includes it.
 
 ## Timeline
 
