@@ -383,11 +383,9 @@ def export_dirs(corpus: Path | None, exports) -> tuple[list[Path], list[Path]]:
     corpus keeps only that and the checkpoint declaration tables); staging and
     backup siblings an interrupted export leaves are skipped and listed.
     """
-    found = [Path(e) for e in exports or []]
-    if corpus is None:
-        return found, []
-    children, skipped = export_scan.child_exports(corpus, "manifest.json")
-    return found + children, skipped
+    found = [Path(e) for e in exports or ()]
+    children, skipped = ([], []) if corpus is None else export_scan.child_exports(corpus, "manifest.json")
+    return export_scan.unique_exports(found + children), skipped
 
 
 def load_declarations(dirs) -> tuple[dict, collections.Counter]:

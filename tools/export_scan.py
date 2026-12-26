@@ -77,6 +77,11 @@ def child_exports(parent: Path, marker: str = "fields.parquet", *,
     return candidates, skipped
 
 
+def unique_exports(directories: Iterable[Path]) -> list[Path]:
+    """Count one resolved directory once, preserving first-seen order."""
+    return list(dict.fromkeys(path.resolve() for path in directories))
+
+
 def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, *,
                      include_manifest: bool = False,
                      error: type[Exception] = ValueError,

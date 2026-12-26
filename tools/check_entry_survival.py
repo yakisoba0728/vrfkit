@@ -94,7 +94,7 @@ from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_fil
                        refuse_input_path, strict_json_loads)
 from check_component_remaps import PATHS_RS, remap_entries, table_source, unparsed_entries
 from export_scan import (child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
-                         read_checkpoint_declarations, unfinished_exports)
+                         read_checkpoint_declarations, unfinished_exports, unique_exports)
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -123,7 +123,9 @@ KINDS = ("table", "handle", "scoped", "checksum", "route", "remap", "alias")
 #: field-missing.
 GROUP_ONLY = ("remap", "alias")
 
-BUILD_RE = re.compile(r"release-(?:(china)-)?(\d+)\.(\d+)\Z")
+_RELEASE = r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})\Z"
+BUILD_RE = re.compile(r"(?:^|\+)release-" + _RELEASE)
+COMPARE_RELEASE = re.compile(_RELEASE)
 #: The lineages a run may judge; `global` is every unprefixed `release-MM.mm`.
 REGIONS = ("global", "china")
 STR, unescape, is_fname_index = mirror.STR, mirror.unescape, mirror.is_fname_index
@@ -192,7 +194,7 @@ def parse_routes(routes: str) -> list[Entry]:
     declared, body = blocks[0]
     row = re.compile(
         r'\s*(\w+)\s*=>\s*(route_children_\w+),\s*"([^"]+)",\s*'
-        r'(?:Property|Rpc|Nested)\(\s*' + STR + r',\s*' + STR + r',\s*([\d_]+)\s*\);',
+        r'(?:Property|Rpc|Nested)\(\s*' + STR + r',\s*' + STR + r',\s*([0-9][0-9_]*)\s*\);',
         re.S)
     entries = []
     seen = set()
@@ -202,13 +204,16 @@ def parse_routes(routes: str) -> list[Entry]:
         if match is None:
             raise EntryParseError(f"unreadable measured route at entry {len(entries) + 1}")
         variant, counter, label, group, name, checksum = match.groups()
-        crc = int(checksum.replace("_", ""))
+        crc = mirror.u32_literal(checksum.replace("_", ""))
+        group, name = unescape(group), unescape(name)
+        if not group or not name:
+            raise EntryParseError("empty measured route group or name")
         for field, value in (("route", variant), ("counter", counter), ("label", label),
                              ("checksum", crc)):
             if (field, value) in seen:
                 raise EntryParseError(f"duplicate measured {field}: {value!r}")
             seen.add((field, value))
-        entries.append(Entry("route", unescape(group), unescape(name), crc))
+        entries.append(Entry("route", group, name, crc))
         cursor = match.end()
     mirror.check_count("measured_routes!", int(declared), body.count("=>"), len(entries))
     return entries
@@ -388,7 +393,7 @@ def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[P
             raise InputError(f"--export {export} holds no manifest.json")
         found.append(export)
     # Repeating --root or naming an export twice must not inflate the sample.
-    return list(dict.fromkeys(path.resolve() for path in found))
+    return unique_exports(found)
 
 
 def _intern(value):
@@ -479,8 +484,8 @@ def _build_match(build: str) -> re.Match:
 
 
 def build_version(build: str) -> tuple[int, int]:
-    m = _build_match(build)
-    return int(m.group(2)), int(m.group(3))
+    major, minor = release(build).split(".")
+    return int(major), int(minor)
 
 
 def build_region(build: str) -> str:
@@ -491,19 +496,15 @@ def build_region(build: str) -> str:
 def release(build: str) -> str:
     """`MM.mm`, the version alone: a global and a regional build of one release
     share it, which is why `short` must not be used to tell them apart."""
-    major, minor = build_version(build)
-    return f"{major}.{minor:02d}"
+    return _build_match(build)[2]
 
 
 def short(build: str) -> str:
     """`MM.mm` for a global build, `china-MM.mm` for a regional one: the label
     keeps the lineage, so `13.11` and `china-13.11` stay two builds in every
     report line, expected-finding match and `--compare` argument."""
-    region = build_region(build)
-    return release(build) if region == "global" else f"{region}-{release(build)}"
-
-
-COMPARE_RELEASE = re.compile(r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})\Z")
+    region, version = _build_match(build).groups()
+    return f"{region}-{version}" if region else version
 
 
 def parse_compare(values: list[str], region: str) -> tuple[str, list[str]]:

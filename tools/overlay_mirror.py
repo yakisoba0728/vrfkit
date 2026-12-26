@@ -109,9 +109,12 @@ def _unique(what: str, keys, *, ordered=False) -> None:
         previous = key
 
 
-def _number(value):
+def u32_literal(value):
+    """Decode a decimal Rust u32, including a long run of leading zeros."""
+    if not value.isascii() or not value.isdecimal():
+        raise ParseError(f"not an ASCII decimal u32: {value!r}")
     value = value.lstrip("0") or "0"
-    if not value.isascii() or len(value) > 10 or int(value) > 0xFFFFFFFF:
+    if len(value) > 10 or int(value) > 0xFFFFFFFF:
         raise ParseError(f"out of range u32: {value}")
     return int(value)
 
@@ -146,7 +149,7 @@ def overlay_entries(src: str) -> list[tuple[str, str, str]]:
 def handle_entries(src: str) -> list[tuple[str, int, str]]:
     """`(group, handle, field name)` for every `OVERLAY_HANDLE_TABLE` entry."""
     declared, body = array_body(src, _HANDLE_HEADER, "OVERLAY_HANDLE_TABLE")
-    entries = [(unescape(g), _number(h), unescape(n)) for g, h, n in
+    entries = [(unescape(g), u32_literal(h), unescape(n)) for g, h, n in
                _items("OVERLAY_HANDLE_TABLE", body, _HANDLE_PATTERN, declared, "OverlayHandleEntry {")]
     _unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
     return entries
@@ -155,7 +158,7 @@ def handle_entries(src: str) -> list[tuple[str, int, str]]:
 def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
     """`(field name, group, checksum, FieldType text)` for every `SCOPED_TYPES` entry."""
     declared, body = array_body(src, _SCOPED_HEADER, "SCOPED_TYPES")
-    entries = [(unescape(n), unescape(g), _number(c), t)
+    entries = [(unescape(n), unescape(g), u32_literal(c), t)
                for n, g, c, t in _items("SCOPED_TYPES", body, _SCOPED_PATTERN, declared, "FieldType::")]
     _unique("SCOPED_TYPES", (e[:3] for e in entries), ordered=True)
     return entries
@@ -164,7 +167,7 @@ def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
 def checksum_entries(src: str) -> list[tuple[int, str]]:
     """`(checksum, FieldType text)` for every `CHECKSUM_TYPES` entry."""
     declared, body = array_body(src, _CHECKSUM_HEADER, "CHECKSUM_TYPES")
-    entries = [(_number(c), t) for c, t in
+    entries = [(u32_literal(c), t) for c, t in
                _items("CHECKSUM_TYPES", body, _CHECKSUM_PATTERN, declared, "FieldType::")]
     _unique("CHECKSUM_TYPES", (c for c, _ in entries), ordered=True)
     return entries

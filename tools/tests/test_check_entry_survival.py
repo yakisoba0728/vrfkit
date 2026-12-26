@@ -550,6 +550,14 @@ class ParseTests(unittest.TestCase):
     }
 """
 
+    def test_routes_require_a_nonempty_wire_identity_and_a_u32_checksum(self):
+        parsed = guard.parse_routes(self.ROUTES.replace("1_2", "4_294_967_295"))
+        self.assertEqual(parsed[0].checksum, 0xFFFFFFFF)
+        for before, after in (("1_2", "4294967296"), ("1_2", "_12"), ("1_2", "\u0661\u0662"),
+                              ('"*"', '""'), ('"P"', '""')):
+            with self.subTest(after=after), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace(before, after))
+
     def test_property_rpc_and_nested_routes_use_the_same_descriptor_format(self):
         parsed = guard.parse_routes(self.ROUTES)
         self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
@@ -613,6 +621,13 @@ class RegionTests(TempDirTestCase):
         for bad in ("++Ares-Core+release-cn-13.11", "release-china-13", "13.11"):
             with self.assertRaises(guard.InputError, msg=bad):
                 guard.build_version(bad)
+
+    def test_noncanonical_release_labels_cannot_fill_a_judgeable_build(self):
+        for suffix in ("13.1", "13.001", "013.01", "013.00", "china-13.1", "\u0661\u0663.01"):
+            with self.subTest(suffix=suffix), self.assertRaises(guard.InputError):
+                guard.build_version("++Ares-Core+release-" + suffix)
+        with self.assertRaises(guard.InputError):
+            guard.short("++Ares-Core+prerelease-13.01")
 
     def test_load_export_skips_and_counts_another_region(self):
         d = self.tmp() / "e"

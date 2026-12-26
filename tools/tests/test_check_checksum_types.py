@@ -678,6 +678,15 @@ class MainTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
+    def test_repeated_exports_do_not_inflate_the_declaration_count(self):
+        d = write_export(self.root, "e", {INVENTORY: [(2, "Owner", OWNER)]})
+        alias = d / ".." / d.name
+        dirs, skipped = cct.export_dirs(None, [d, alias])
+        self.assertEqual((dirs, skipped), ([d], []))
+        code, out, err = run_main("--export", d, "--export", alias, "--corpus", self.root)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("inputs: 1 export(s), 1 main declarations,", out)
+
     def test_json_directory_is_an_output_error(self):
         d = write_export(self.root, "e", {INVENTORY: [(2, "Owner", OWNER)]})
         code, _, err = run_main("--export", d, "--json", self.root)
