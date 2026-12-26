@@ -5,8 +5,8 @@ use std::io::{self, Write};
 
 use crate::gameplay::{
     self, CustodyInterval, CustodySource, Death, DeathIdentity, DeathRound, KillMatch,
-    KillObservation, MatchSummary, PlayedRound, RewardEnd, RewardLedger, RewardLife, SiteSource,
-    SpikeHolder, Team,
+    KillObservation, MatchSummary, PlayedRound, Player, RewardEnd, RewardLedger, RewardLife,
+    RoundWin, SiteSource, SpikeHolder, Team,
 };
 use crate::json::{Object, Optional, ascii};
 use crate::{ReadError, ReplayError, ReplaySummary, ValidationVerdict};
@@ -70,88 +70,14 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
     let mut out = String::new();
     let mut root = Object::begin(&mut out, 0);
     let ledger = &game.ledger;
-    let counts = game.rounds.counts;
-    let teams = game.roster.team_coverage;
-    let verdict = match replay.block_verdict() {
-        ValidationVerdict::Passed => "passed",
-        ValidationVerdict::ValidationFailed => "failed",
-        ValidationVerdict::NoContentBlocks => "no_content_blocks",
-    };
     root.add("schema_version", 1)
         .add(
             "replay_build",
             ascii(&replay.metadata.header.replay_version.branch),
         )
-        .object("coverage", |o| {
-            o.add("block_verdict", ascii(verdict))
-                .add("skipped_checkpoints", replay.skipped_checkpoint_chunks)
-                .add("partial_rows", replay.partial_rows)
-                .add("decode_errors", replay.decode_error_count)
-                .add("unknown_events", game.unknown_events)
-                .add("team_reports_supported", teams.supported)
-                .add("kill_data_supported", ledger.kill_data_supported)
-                .add("kill_data_parents", ledger.kill_data_parents);
-        })
-        .object("counts", |o| {
-            o.add("players", game.roster.players().count())
-                .add("team_pairs", teams.pairs)
-                .add("unmatched_team_pairs", teams.unmatched_pairs)
-                .add("unpaired_team_fields", teams.unpaired_fields)
-                .add("played", game.rounds.played.len())
-                .add("awarded", game.rounds.awarded.len())
-                .add("deaths", ledger.deaths.len())
-                .add("matched", ledger.matched())
-                .add("unmatched_observations", ledger.unmatched().count())
-                .add("actor_wakes", ledger.actor_wakes)
-                .add("spike_owner_writes", game.custody.owner_writes)
-                .add("spike_inventory_writes", game.custody.inventory_writes)
-                .add("custody_intervals", game.custody.intervals.len())
-                .add(
-                    "unknown_holders",
-                    game.custody
-                        .intervals
-                        .iter()
-                        .filter(|r| r.holder == SpikeHolder::Unknown)
-                        .count(),
-                )
-                .add("reward_windows", rewards.windows)
-                .add("reward_lives", rewards.lives.len())
-                .add("reward_actors", rewards.info_actors)
-                .add("linked_reward_actors", rewards.linked_actors)
-                .add(
-                    "unobserved_reward_slots_truncated",
-                    rewards.unobserved_slots_truncated,
-                )
-                .add("unknown_phases", counts.unknown_phases)
-                .add("repeated_phases", counts.repeated_phases)
-                .add("repeated_named_rpcs", counts.repeated_named_rpcs)
-                .add("unstarted_final_rounds", counts.unstarted_final_rounds)
-                .add("unplaced_starts", counts.unplaced_starts)
-                .add("repeated_starts", counts.repeated_starts)
-                .add("repeated_ceremonies", counts.repeated_ceremonies)
-                .add("unresolved_ceremonies", counts.unresolved_ceremonies)
-                .add("unplaced_spike_events", counts.unplaced_spike_events)
-                .add("repeated_spike_values", counts.repeated_spike_values)
-                .add("recovered_defuse_taps", counts.recovered_defuse_taps)
-                .add("truncated_plant_calls", counts.truncated_plant_calls);
-        })
-        .array("players", game.roster.players(), |out, level, player| {
-            let mut o = Object::begin(out, level);
-            o.add("actor_net_guid", player.player_state_net_guid)
-                .add(
-                    "team",
-                    Optional(player.team().map(|team| ascii(team.as_str()))),
-                )
-                .add("blue_reports", player.reports_for(Team::Blue))
-                .add("red_reports", player.reports_for(Team::Red))
-                .add("character_net_guid", Optional(player.character_net_guid()))
-                .array(
-                    "character_net_guids",
-                    player.character_net_guids.iter().copied(),
-                    number,
-                );
-            o.finish();
-        })
+        .object("coverage", |o| coverage(o, game, replay))
+        .object("counts", |o| counts(o, game, rewards))
+        .array("players", game.roster.players(), player)
         .array("conflicting_bodies", game.roster.conflicts(), number)
         .array("rounds", &game.rounds.played, |out, level, r| {
             let index = r
@@ -163,10 +89,8 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
         .array("custody", &game.custody.intervals, custody)
         .array("awarded", &game.rounds.awarded, |out, level, w| {
             let mut o = Object::begin(out, level);
-            o.add("round_number", w.round_number)
-                .add("winning_team", ascii(w.winning_team.as_str()))
-                .add("winning_role", ascii(w.winning_role.as_str()))
-                .add("result", ascii(w.result.as_str()));
+            o.add("round_number", w.round_number);
+            result(&mut o, Some(w));
             o.finish();
         })
         .array("deaths", &ledger.deaths, death)
@@ -174,6 +98,103 @@ fn report(game: &MatchSummary, rewards: &RewardLedger, replay: &ReplaySummary) -
         .array("rewards", &rewards.lives, reward);
     root.finish();
     out
+}
+
+fn coverage(o: &mut Object<'_>, game: &MatchSummary, replay: &ReplaySummary) {
+    let ledger = &game.ledger;
+    let verdict = match replay.block_verdict() {
+        ValidationVerdict::Passed => "passed",
+        ValidationVerdict::ValidationFailed => "failed",
+        ValidationVerdict::NoContentBlocks => "no_content_blocks",
+    };
+    o.add("block_verdict", ascii(verdict))
+        .add("skipped_checkpoints", replay.skipped_checkpoint_chunks)
+        .add("partial_rows", replay.partial_rows)
+        .add("decode_errors", replay.decode_error_count)
+        .add("unknown_events", game.unknown_events)
+        .add(
+            "team_reports_supported",
+            game.roster.team_coverage.supported,
+        )
+        .add("kill_data_supported", ledger.kill_data_supported)
+        .add("kill_data_parents", ledger.kill_data_parents);
+}
+
+fn counts(o: &mut Object<'_>, game: &MatchSummary, rewards: &RewardLedger) {
+    let counts = game.rounds.counts;
+    let teams = game.roster.team_coverage;
+    let ledger = &game.ledger;
+    o.add("players", game.roster.players().count())
+        .add("team_pairs", teams.pairs)
+        .add("unmatched_team_pairs", teams.unmatched_pairs)
+        .add("unpaired_team_fields", teams.unpaired_fields)
+        .add("played", game.rounds.played.len())
+        .add("awarded", game.rounds.awarded.len())
+        .add("deaths", ledger.deaths.len())
+        .add("matched", ledger.matched())
+        .add("unmatched_observations", ledger.unmatched().count())
+        .add("actor_wakes", ledger.actor_wakes)
+        .add("spike_owner_writes", game.custody.owner_writes)
+        .add("spike_inventory_writes", game.custody.inventory_writes)
+        .add("custody_intervals", game.custody.intervals.len())
+        .add(
+            "unknown_holders",
+            game.custody
+                .intervals
+                .iter()
+                .filter(|r| r.holder == SpikeHolder::Unknown)
+                .count(),
+        )
+        .add("reward_windows", rewards.windows)
+        .add("reward_lives", rewards.lives.len())
+        .add("reward_actors", rewards.info_actors)
+        .add("linked_reward_actors", rewards.linked_actors)
+        .add(
+            "unobserved_reward_slots_truncated",
+            rewards.unobserved_slots_truncated,
+        )
+        .add("unknown_phases", counts.unknown_phases)
+        .add("repeated_phases", counts.repeated_phases)
+        .add("repeated_named_rpcs", counts.repeated_named_rpcs)
+        .add("unstarted_final_rounds", counts.unstarted_final_rounds)
+        .add("unplaced_starts", counts.unplaced_starts)
+        .add("repeated_starts", counts.repeated_starts)
+        .add("repeated_ceremonies", counts.repeated_ceremonies)
+        .add("unresolved_ceremonies", counts.unresolved_ceremonies)
+        .add("unplaced_spike_events", counts.unplaced_spike_events)
+        .add("repeated_spike_values", counts.repeated_spike_values)
+        .add("recovered_defuse_taps", counts.recovered_defuse_taps)
+        .add("truncated_plant_calls", counts.truncated_plant_calls);
+}
+
+fn player(out: &mut String, level: usize, player: &Player) {
+    let mut o = Object::begin(out, level);
+    o.add("actor_net_guid", player.player_state_net_guid)
+        .add(
+            "team",
+            Optional(player.team().map(|team| ascii(team.as_str()))),
+        )
+        .add("blue_reports", player.reports_for(Team::Blue))
+        .add("red_reports", player.reports_for(Team::Red))
+        .add("character_net_guid", Optional(player.character_net_guid()))
+        .array(
+            "character_net_guids",
+            player.character_net_guids.iter().copied(),
+            number,
+        );
+    o.finish();
+}
+
+fn result(o: &mut Object<'_>, win: Option<&RoundWin>) {
+    o.add(
+        "winning_team",
+        Optional(win.map(|w| ascii(w.winning_team.as_str()))),
+    )
+    .add(
+        "winning_role",
+        Optional(win.map(|w| ascii(w.winning_role.as_str()))),
+    )
+    .add("result", Optional(win.map(|w| ascii(w.result.as_str()))));
 }
 
 fn reward(out: &mut String, level: usize, row: &RewardLife) {
@@ -273,40 +294,32 @@ fn round(out: &mut String, level: usize, row: &PlayedRound, plant_custody_index:
         )
         .add("buy_end_ms", Optional(row.buy_end_ms))
         .add("post_round_ms", Optional(row.post_round_ms))
-        .add("side_switch_ms", Optional(row.side_switch_ms))
-        .add(
-            "winning_team",
-            Optional(win.map(|w| ascii(w.winning_team.as_str()))),
-        )
-        .add(
-            "winning_role",
-            Optional(win.map(|w| ascii(w.winning_role.as_str()))),
-        )
-        .add("result", Optional(win.map(|w| ascii(w.result.as_str()))))
-        .add(
-            "attacker_team",
-            Optional(
-                win.and_then(|w| w.attacker_team())
-                    .map(|t| ascii(t.as_str())),
-            ),
-        )
-        .add("plant_ms", Optional(s.plant_ms))
-        .add("plant_custody_index", Optional(plant_custody_index))
-        .add("plant_site", Optional(s.site.map(|(site, _)| site as u8)))
-        .add("plant_site_source", Optional(site_source))
-        .add("defuse_ms", Optional(s.defuse_ms))
-        .add("explode_ms", Optional(s.explode_ms))
-        .add("plant_x", Optional(s.location.map(|v| v[0])))
-        .add("plant_y", Optional(s.location.map(|v| v[1])))
-        .add("plant_z", Optional(s.location.map(|v| v[2])))
-        .add("planter_guid", Optional(s.planter_guid))
-        .add("defuser_guid", Optional(s.defuser_guid))
-        .add("defuse_reached_half", Optional(s.defuse_reached_half))
-        .add("plant_attempts", Optional(s.plant_attempts))
-        .add("defuse_taps", Optional(s.defuse_taps))
-        .add("ceremony", Optional(row.ceremony.as_deref().map(ascii)))
-        .add("ultimates_used", Optional(row.ultimates_used))
-        .add("switch_events", row.switch_events);
+        .add("side_switch_ms", Optional(row.side_switch_ms));
+    result(&mut o, win);
+    o.add(
+        "attacker_team",
+        Optional(
+            win.and_then(|w| w.attacker_team())
+                .map(|t| ascii(t.as_str())),
+        ),
+    )
+    .add("plant_ms", Optional(s.plant_ms))
+    .add("plant_custody_index", Optional(plant_custody_index))
+    .add("plant_site", Optional(s.site.map(|(site, _)| site as u8)))
+    .add("plant_site_source", Optional(site_source))
+    .add("defuse_ms", Optional(s.defuse_ms))
+    .add("explode_ms", Optional(s.explode_ms))
+    .add("plant_x", Optional(s.location.map(|v| v[0])))
+    .add("plant_y", Optional(s.location.map(|v| v[1])))
+    .add("plant_z", Optional(s.location.map(|v| v[2])))
+    .add("planter_guid", Optional(s.planter_guid))
+    .add("defuser_guid", Optional(s.defuser_guid))
+    .add("defuse_reached_half", Optional(s.defuse_reached_half))
+    .add("plant_attempts", Optional(s.plant_attempts))
+    .add("defuse_taps", Optional(s.defuse_taps))
+    .add("ceremony", Optional(row.ceremony.as_deref().map(ascii)))
+    .add("ultimates_used", Optional(row.ultimates_used))
+    .add("switch_events", row.switch_events);
     o.finish();
 }
 
