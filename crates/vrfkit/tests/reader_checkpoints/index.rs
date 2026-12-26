@@ -218,3 +218,33 @@ fn changed_extents_types_and_timestamps_stop_before_metadata() {
         ));
     }
 }
+
+#[test]
+fn ability_lookup_opens_only_the_requested_snapshot_and_resets_after_errors() {
+    use vrfkit::gameplay::abilities::read_checkpoint;
+    let dir = scratch("checkpoint-index", "ability");
+    let path = dir.join("ability.vrf");
+    let mut data = replay_preamble();
+    let plain = snapshot("Other", &frame(2.0, &[], 0, &[&unresolved_packet()]));
+    data.extend(chunk(2, &checkpoint(7, &plain, 0)));
+    data.extend(chunk(2, &checkpoint(7, &[3], 0)));
+    data.extend(chunk(1, &[0]));
+    data.extend(chunk(2, &checkpoint(7, &plain, 0)));
+    fs::write(&path, data).unwrap();
+    let mut reader = CheckpointReader::open(&path).unwrap();
+    assert!(matches!(
+        read_checkpoint(&mut reader, 3),
+        Err(ReadError::Replay(ReplayError::CheckpointIndex { .. }))
+    ));
+    for i in [2, 0, 2] {
+        assert!(matches!(
+            read_checkpoint(&mut reader, 1),
+            Err(ReadError::Replay(ReplayError::CheckpointSchema { .. }))
+        ));
+        let (snapshot, summary) = read_checkpoint(&mut reader, i).unwrap();
+        assert_eq!(snapshot.checkpoint_index, i);
+        assert_eq!(summary.field_rows, 1);
+        assert_eq!(summary.metadata.identity.checkpoint_index, i);
+        assert!(snapshot.updates().is_empty() && snapshot.frames().is_empty());
+    }
+}

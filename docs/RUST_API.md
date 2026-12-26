@@ -891,6 +891,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   archive all start with fresh decoding state. Unknown ordinals return
   `ReadError::Replay(ReplayError::CheckpointIndex { .. })` before callbacks.
 
+For a typed view of [saved cast positions](GAMEPLAY_API.md#saved-cast-positions),
+pass the open index to `gameplay::abilities::read_checkpoint`. It returns
+the selected snapshot and its ordinary `CheckpointSummary`. Player and
+character evidence from the completed snapshot stays separate from the
+evidence available at the original field.
+
 Opening validates the preamble, outer extents and checkpoint headers.
 Malformed headers stop indexing. The scan skips archive bodies, ReplayData
 and Event bodies. Unsupported branches can still be indexed. Reading a
@@ -1104,6 +1110,7 @@ or check values it has no reason to retain.
 | `vrf-decode` | `temporary_death::decode(raw, bit_count, build, route)` returns changed sections from a complete [temporary-death](LIVES.md#separate-temporary-deaths-from-kills) `LifeChangeEvents` window. Use `Route::Base` or `Route::Point` on the measured full branch. Resolve section references in the same replay. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
 | `vrfkit` | [Connection histories](GAMEPLAY_API.md#connection-history) via `gameplay::connections::read_path` or `connections::Builder`. Preserves sparse member origins, every controller assignment and conflicts between views. |
+| `vrfkit` | [Cast statistics and healing](GAMEPLAY_API.md#cast-statistics-and-healing) via `gameplay::abilities::read_path`, `abilities::Builder` or `abilities::read_checkpoint`. Includes per-member source rows, sparse updates, repeated casts and explicit reasons for unmatched comparisons. |
 | `vrfkit` | [Target registrations](GAMEPLAY_API.md#target-registrations) via `gameplay::targets::read_path` or `targets::Builder`. Looks up reusable bytes by main packet and checks independent snapshots against actor lifetimes. |
 | `vrfkit` | [Main-stream gameplay](GAMEPLAY_API.md#read-a-match) via `gameplay::read_path`, `MatchBuilder` or `RosterBuilder`. Includes a reconnect roster, team reports, two round clocks, Spike events, [custody](GAMEPLAY_API.md#spike-custody), rewards and a death ledger with independent KillData evidence. Available without default features. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

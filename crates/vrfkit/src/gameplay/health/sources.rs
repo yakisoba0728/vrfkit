@@ -85,7 +85,7 @@ impl AssistSource {
     }
 }
 
-/// The two earlier reciprocal writes that identify a body.
+/// The two reciprocal writes that identify a body in one population.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Body {

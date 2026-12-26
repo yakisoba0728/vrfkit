@@ -2,6 +2,7 @@
 //! children and then give the same callbacks to the ability reader.
 
 mod healing;
+mod snapshots;
 mod windows;
 
 use super::*;

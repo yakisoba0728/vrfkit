@@ -8,6 +8,7 @@ Parquet. The low-level [Event helpers](#contract),
 [connection history](#connection-history),
 [gameplay effect histories](#gameplay-effect-histories),
 [damage and health histories](#damage-and-health-histories),
+[cast statistics and healing](#cast-statistics-and-healing),
 [target registrations](#target-registrations),
 [packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
 and [typed record projections](#typed-record-projections) remain available
@@ -508,6 +509,113 @@ candidate clock rows retained until matching. To process just the original
 calls with packet-local storage, select `vrfkit::wire::health::ROUTES` and
 consume `Value::Health` in the Reader callback. The existing match CLI and
 `gameplay::damage_events` projection keep their original scope.
+
+## Cast statistics and healing
+
+Use `gameplay::abilities::read_path` to follow `AbilityCastsThisRound`
+across main-stream updates and compare healing counters with independent
+calls. Each `Write<T>` retains its last explicit field ordinal, including
+writes of zero. Account comparisons stay in memory. Neither the cast
+history nor the saved positions contain subjects, hashes of subjects or
+the enclosing array bytes.
+
+```rust
+use vrfkit::gameplay::abilities::{self, Prefix};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (h, _) = abilities::read_path("match.vrf")?;
+    for change in h.changes() {
+        let frame = &h.frames()[change.frame];
+        let effect = &frame.values.effects[usize::from(change.effect)];
+        for target in &change.targets {
+            if let Some(Prefix::Unique(proof)) = &target.healing {
+                let value = &effect.targets[usize::from(target.index)];
+                println!("cast {}, state {}, value {}, {} calls, lag {} ms",
+                         frame.cast, value.player_state.value, value.value.value,
+                         proof.calls.len(), proof.lag_ms);
+                for &index in &proof.calls {
+                    if let Some((call, _)) = h.heal_evidence(index) {
+                        println!("  heal starts at field {}", call.fields.start);
+                    }
+                }
+            }
+        }
+    }
+    println!("{:?}", h.coverage);
+    Ok(())
+}
+```
+
+| Accessor | Evidence |
+|---|---|
+| `updates()` | Every component update, including clears. `fields` is a half-open physical range ending just after the parent. `widths` records the exact handle and bit count of each row. `shapes` records nested paths, capacities, transmitted positions and any extra terminator. |
+| `frames()` | The contents of each position after applying an update, including unchanged positions. `values.player` requires one earlier matching PlayerState account. `source` also requires independent reciprocal body references. A controlled form needs its own state, instigator and a common owner for the form, body and state. |
+| `casts()` and `cast_frames(i)` | First and last frame indices and every intervening observation of the same cast. Within a component, match the resolved player state, round, slot, cast time and location against the preceding array. Equal keys are ranked from the end. A missing identity starts a separate observation. |
+| `changes()` | New or changed effects with the current targets. Match effects by statistic and string table plus key, then targets by player state. Only a unique predecessor supplies a difference. Disappearing records have no implied negative value. |
+| `heals()` and `health()` | All original heal calls, including unresolved origins, missing inventory and calls unused by a comparison. `Heal.counter` indexes `changes()` and its target list. `heal_evidence(i)` returns the call and its supporting links. |
+
+An update truncates the previous array to its announced capacity and
+must supply every new position. A complete scalar replacement at a cast
+position clears its former child arrays first. The reader checks each
+projected child against the exact parent bits and the packet's declaration.
+The measured maximum capacities are 16 casts, five locations, three
+effects per cast and five targets per effect. `coverage.parent_bits` counts
+each outer array once. `projected_bits` includes all retained child widths.
+
+Only statistic 9 with the combat report table and the `HealingDone` key
+receives the counter comparison. A call needs a confirmed origin, sender,
+controller, recipient, unambiguous round and one prior inventory selection.
+The comparison groups calls by character, sending state, round, slot and
+recipient state. It checks consecutive unconsumed calls preceding the
+explicit target write, rounding each addition to `f32`. The starting value
+is the previous observation, or zero for an initial comparison. That
+choice is recorded in `Proof.comparison.from_zero`.
+
+`Prefix::Unique` means exactly one prefix agreed arithmetically. The call
+has no direct cast reference. Counts with one fewer or one more call and
+times shifted by 100 ms are controls only. An unchanged value consumes no
+call. An ambiguous or unmatched comparison leaves the group unresolved
+for subsequent comparisons. Use `h.unresolved(reason)` to count each reason.
+
+For an existing pass, select `abilities::Builder::WIRE_ROUTES` or a
+superset. Pass every callback to a fresh builder and call `finish` with the
+successful summary. The builder checks the [health history](#damage-and-health-histories),
+multi-item inventory, ordered round starts and physical counts. It refuses
+invalid evidence or a missing baseline. Checkpoint callbacks are independent.
+
+### Saved cast positions
+
+Use [direct checkpoint reads](RUST_API.md#direct-checkpoint-reads) to
+inspect a single snapshot without replaying earlier casts.
+
+```rust
+use vrfkit::{CheckpointReader, gameplay::abilities};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = CheckpointReader::open("match.vrf")?;
+    if let Some(cp) = file.at_or_before(150_000) {
+        let (saved, _) = abilities::read_checkpoint(&mut file, cp.checkpoint_index)?;
+        for update in saved.updates() {
+            for f in &saved.frames()[update.observed.frames.clone()] {
+                println!("position {}, slot {}, player {:?}",
+                         f.position, f.values.slot.value, f.player);
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Each call starts field and actor ordinals at zero, with a new registry and
+empty arrays. `SavedUpdate.observed.body` and `SavedFrame.values.player`
+can use only earlier writes. In a checkpoint the matching PlayerState can
+arrive several packets later at the same timestamp. `SavedUpdate.body`
+and `SavedFrame.player` use the completed snapshot. `SavedFrame.source`
+requires both to agree. Ambiguous assignments stay absent. Duplicate
+component arrays, repeated writes to the same supporting property, mixed
+times and sparse initial positions are errors. A snapshot supplies no
+main-stream cast ID, inferred call sequence or cross-snapshot identity.
+
 
 ## Target registrations
 

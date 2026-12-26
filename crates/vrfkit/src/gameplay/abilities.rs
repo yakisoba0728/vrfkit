@@ -1,4 +1,4 @@
-//! Sparse ability statistics in the main stream.
+//! Sparse ability statistics in the main stream and indexed checkpoints.
 //!
 //! Each update keeps the component's array indices separately from cast
 //! identity. A repeated value retains the ordinal of the last explicit
@@ -23,6 +23,7 @@
 mod casts;
 mod healing;
 mod loadout;
+mod snapshot;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
 pub use loadout::Slot;
+pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, read_checkpoint};
 pub use sources::Possession;
 pub use vrf_decode::FVector;
 
@@ -40,14 +42,14 @@ use super::{GameplayKind, RecordProvenance, RoundStart, health, native_event};
 use crate::wire::Route;
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary};
 
-/// One field and the zero-based main field ordinal of its last write.
+/// One field and the zero-based field ordinal of its last write in this population.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Write<T> {
     pub ordinal: u64,
     pub value: T,
 }
 
-/// A single earlier PlayerState account write matched the cast subject.
+/// A single PlayerState account write matched the cast subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Player {
     pub player_state_net_guid: u32,
@@ -79,6 +81,7 @@ pub struct Effect {
 /// Current contents of a cast slot after applying an entire update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Values {
+    /// Matched only against account writes preceding this field.
     pub player: Write<Option<Player>>,
     pub slot: Write<u8>,
     pub round: Write<i32>,
@@ -125,7 +128,7 @@ pub struct Update {
     pub fields: Range<u64>,
     pub widths: Vec<FieldWidth>,
     pub shapes: Vec<Shape>,
-    /// Range in [`History::frames`], including unchanged positions.
+    /// Range in [`History::frames`] or [`Snapshot::frames`], including unchanged positions.
     pub frames: Range<usize>,
     pub body: Option<health::Body>,
     pub possession: Option<Possession>,
@@ -372,8 +375,7 @@ impl Builder {
             ReplayEvent::Metadata(meta) => {
                 let branch = &meta.header.replay_version.branch;
                 self.layout = ModifierLayout::for_branch(branch);
-                self.legacy =
-                    self.layout == Some(ModifierLayout::Components) && !branch.ends_with("-12.03");
+                self.legacy = window::legacy(branch);
             }
             ReplayEvent::Records(batch) => self.records(*batch)?,
             ReplayEvent::ContainerEvent(chunk) => self.event(chunk)?,
@@ -410,18 +412,13 @@ impl Builder {
         Ok(())
     }
 
-    fn cast_update(&mut self, batch: ReplayRecords<'_>, first: usize, last: usize) -> Result<()> {
-        let rows = &batch.fields[first..=last];
-        let parent = &batch.fields[last];
-        let mut update = Update {
-            source: RecordProvenance::of(parent),
-            fields: self.fields + first as u64..self.fields + last as u64 + 1,
-            widths: Vec::new(),
-            shapes: Vec::new(),
-            frames: 0..0,
-            body: None,
-            possession: None,
-        };
+    fn cast_update(
+        &mut self,
+        batch: ReplayRecords<'_>,
+        first: u64,
+        rows: &[crate::FieldRecord],
+    ) -> Result<()> {
+        let mut update = Update::new(first, rows)?;
         let previous = self.active.previous(&update, &self.history)?;
         let old = previous
             .clone()
@@ -434,17 +431,10 @@ impl Builder {
             legacy: self.legacy,
         };
         let values = decoder.decode(&mut self.stage, &mut update, rows, old)?;
-        update.widths = rows
-            .iter()
-            .map(|f| FieldWidth {
-                handle: f.handle,
-                bit_count: f.bit_count,
-            })
-            .collect();
         let counts = &mut self.history.coverage;
         counts.cast_rows += rows.len() as u64;
         counts.empty_updates += u64::from(rows.len() == 1);
-        counts.parent_bits += u64::from(parent.bit_count);
+        counts.parent_bits += u64::from(rows.last().expect("cast parent").bit_count);
         counts.projected_bits += rows.iter().map(|f| u64::from(f.bit_count)).sum::<u64>();
         self.history.apply(update, values, previous);
         Ok(())
@@ -461,25 +451,14 @@ impl Builder {
             .iter()
             .filter(|v| v.route == Route::MultiContents)
             .peekable();
-        let mut first = None;
-        for (i, row) in batch.fields.iter().enumerate() {
-            let ordinal = self.fields + i as u64;
-            if row.group_path.as_ref() == window::GROUP
-                || row
-                    .field_name
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with(window::ROOT))
-            {
-                let start = *first.get_or_insert(i);
-                if row.handle == 2 {
-                    self.cast_update(batch, start, i)?;
-                    first = None;
+        for input in window::inputs(batch.fields, self.fields) {
+            let (ordinal, row) = match input? {
+                window::Input::Cast(first, rows) => {
+                    self.cast_update(batch, first, rows)?;
+                    continue;
                 }
-                continue;
-            }
-            if first.is_some() {
-                return Err(Error::Window);
-            }
+                window::Input::Other(ordinal, row) => (ordinal, row),
+            };
             let actors = self.health.actors();
             self.accounts.observe(row, ordinal, batch.schema, actors)?;
             if let Some(write) =
@@ -497,11 +476,8 @@ impl Builder {
                 batch.schema,
                 actors,
                 layout,
-                multi.next_if(|v| v.fields.start == i),
+                multi.next_if(|v| v.fields.start as u64 == ordinal - self.fields),
             )?;
-        }
-        if first.is_some() {
-            return Err(Error::Window);
         }
         if multi.next().is_some() {
             return Err(Error::Inventory);

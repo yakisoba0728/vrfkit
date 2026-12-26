@@ -26,6 +26,12 @@ pub struct Possession {
 #[derive(Default)]
 pub(super) struct Accounts(BTreeMap<u32, (RecordProvenance, Write<Subject>)>);
 
+pub(super) enum Account {
+    Unrelated,
+    First,
+    Replacement,
+}
+
 impl Accounts {
     pub fn observe(
         &mut self,
@@ -33,12 +39,12 @@ impl Accounts {
         ordinal: u64,
         schema: PacketSchema<'_>,
         actors: &Actors,
-    ) -> Result<()> {
+    ) -> Result<Account> {
         const ID: (&str, u32) = ("UniqueId", 1496955607);
         if (row.handle != 20 && row.field_name.as_deref() != Some(ID.0))
             || vrf_decode::canonical_group(&row.group_path) != BOMB_PLAYER_STATE
         {
-            return Ok(());
+            return Ok(Account::Unrelated);
         }
         if row.handle != 20
             || row.object_net_guid.is_some()
@@ -50,21 +56,24 @@ impl Accounts {
             return Err(Error::Actor);
         }
         let value = Subject::from(checked_unique(row).ok_or(Error::Actor)?);
-        self.0.insert(
+        let prior = self.0.insert(
             row.actor_net_guid,
             (RecordProvenance::of(row), Write { ordinal, value }),
         );
-        Ok(())
+        Ok(if prior.is_some() {
+            Account::Replacement
+        } else {
+            Account::First
+        })
     }
 
     pub fn resolve(
         &self,
         subject: &Subject,
-        row: &FieldRecord,
+        at: RecordProvenance,
         ordinal: u64,
         actors: &Actors,
     ) -> Option<Player> {
-        let at = RecordProvenance::of(row);
         let mut candidates = self.0.iter().filter_map(|(&state, (source, id))| {
             (id.ordinal < ordinal
                 && &id.value == subject
@@ -84,7 +93,7 @@ impl Accounts {
 const SMONK: &str = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C";
 const RIFT: &str = "/Game/Characters/Rift/Rift_PC.Rift_PC_C";
 
-fn original(path: &str) -> Option<&'static str> {
+pub(super) fn original(path: &str) -> Option<&'static str> {
     match path {
         "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C" => Some(SMONK),
         "/Game/Characters/Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C" => {

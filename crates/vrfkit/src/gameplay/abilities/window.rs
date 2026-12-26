@@ -24,6 +24,12 @@ const TABLES: &[&str] = &[
     "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings",
 ];
 
+pub(super) fn legacy(branch: &str) -> bool {
+    use vrf_decode::replicated::ModifierLayout;
+    ModifierLayout::for_branch(branch) == Some(ModifierLayout::Components)
+        && !branch.ends_with("-12.03")
+}
+
 // Full property names distinguish sibling members such as the two Values.
 // The component reserves 25 slots. Most of them arrive incrementally.
 pub(super) fn signature(handle: u32, legacy: bool) -> Option<(&'static str, u32)> {
@@ -122,6 +128,64 @@ impl Stage {
             Self::Locations if checkpoint && branch.ends_with("-13.02") => Ok(()),
             _ => Err(Error::Declaration),
         }
+    }
+}
+
+/// Split physical fields into complete cast updates and unrelated rows.
+/// A child window cannot cross a packet or skip an unrelated field.
+pub(super) enum Input<'a> {
+    Cast(u64, &'a [FieldRecord]),
+    Other(u64, &'a FieldRecord),
+}
+
+fn selected(row: &FieldRecord) -> bool {
+    row.group_path.as_ref() == GROUP
+        || row
+            .field_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with(ROOT))
+}
+
+pub(super) fn inputs(
+    fields: &[FieldRecord],
+    offset: u64,
+) -> impl Iterator<Item = Result<Input<'_>>> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let row = fields.get(i)?;
+        let start = i;
+        let ordinal = offset + start as u64;
+        i += 1;
+        if !selected(row) {
+            return Some(Ok(Input::Other(ordinal, row)));
+        }
+        while fields[i - 1].handle != 2 {
+            if !fields.get(i).is_some_and(selected) {
+                return Some(Err(Error::Window));
+            }
+            i += 1;
+        }
+        Some(Ok(Input::Cast(ordinal, &fields[start..i])))
+    })
+}
+
+impl Update {
+    pub(super) fn new(start: u64, rows: &[FieldRecord]) -> Result<Self> {
+        Ok(Self {
+            source: RecordProvenance::of(rows.last().ok_or(Error::Window)?),
+            fields: start..start + rows.len() as u64,
+            widths: rows
+                .iter()
+                .map(|row| super::FieldWidth {
+                    handle: row.handle,
+                    bit_count: row.bit_count,
+                })
+                .collect(),
+            shapes: Vec::new(),
+            frames: 0..0,
+            body: None,
+            possession: None,
+        })
     }
 }
 
@@ -485,10 +549,12 @@ impl<'a> Cursor<'a, '_> {
         let ordinal = self.ordinal;
         let row = self.physical(node, 3, window)?;
         let subject = roster::read_account(row).ok_or(Error::Window)?;
-        let value = self
-            .context
-            .accounts
-            .resolve(&subject, row, ordinal, self.context.actors);
+        let value = self.context.accounts.resolve(
+            &subject,
+            RecordProvenance::of(row),
+            ordinal,
+            self.context.actors,
+        );
         Ok(Write { ordinal, value })
     }
 
