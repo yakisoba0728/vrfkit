@@ -42,7 +42,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
@@ -377,16 +377,14 @@ def summarize(document: dict, out: Path):
     s = document["summary"]
     yield (f"{s['ammo_writes']} ammo write(s), {s['zoom_records']} zoom record(s), "
            f"{s['state_records']} state transition(s) for {s['players']} player(s)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  ammo writes by resource: {s['ammo_resources']}"
     yield f"  zoom TransitionState (raw): {s['zoom_transition_states']}"
     yield f"  zoom CooldownOption (raw): {s['zoom_cooldown_options']}"
     for name, rows, columns in (("ammo", document["ammo"], ("subject", "resource", "delta")),
                                 ("zoom", document["zoom"], ("subject", "target_fov", "transition_state")),
                                 ("state", document["state_transitions"], ("subject", "state"))):
-        yield f"  non-null {name}: " + ", ".join(
-            f"{c} {sum(r[c] is not None for r in rows)}/{len(rows)}" for c in columns)
+        yield non_null_line(rows, columns, name)
     yield f"wrote {out}"
 
 

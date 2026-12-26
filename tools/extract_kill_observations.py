@@ -14,7 +14,7 @@ import struct
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from atomic_io import count_lines, load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
 from export_scan import declaration_members, grouped_declarations, is_u32
 from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, field_scope, iter_selected,
@@ -376,9 +376,7 @@ def extract(export, *, hashes=None):
 
 def summarize(document, out):
     yield f"wrote {out}: {len(document['observations'])} serialized updates"
-    for table, counts in document["counts"].items():
-        for key, value in counts.items():
-            yield f"  {table}.{key}: {value}"
+    yield from count_lines(document["counts"], nested=True)
 
 
 def main(argv=None):

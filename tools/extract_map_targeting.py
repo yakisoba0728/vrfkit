@@ -44,7 +44,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts, source_files
 from export_scan import read_round_starts
 from extract_recovered_rpcs import observation, schema_for
@@ -442,8 +442,7 @@ def summarize(document: dict, out: Path):
     s = document["summary"]
     yield (f"{s['cursor_samples']} cursor sample(s), {s['click_events']} click event(s) "
            f"({s['click_locations']} location(s))")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  clicks by kind: {s['clicks_by_kind']}"
     yield f"  clicks by ability: {s['clicks_by_ability']}"
     if "recovery" in document:
@@ -451,12 +450,8 @@ def summarize(document: dict, out: Path):
         yield (f"  recovered {r['clicks']} click call(s) in {r['decoded']} decoded RPCs, "
                f"{r['rejected']} rejected")
     for name, rows in (("cursor", document["cursor_samples"]), ("clicks", document["clicks"])):
-        yield f"  non-null {name}: " + ", ".join(
-            f"{c} {sum(r[c] is not None for r in rows)}/{len(rows)}"
-            for c in ("subject", "round_number", "ability"))
-    yield "  non-null cursor x/y/z: " + ", ".join(
-        f"{c} {sum(r[c] is not None for r in document['cursor_samples'])}/{len(document['cursor_samples'])}"
-        for c in ("x", "y", "z"))
+        yield non_null_line(rows, ("subject", "round_number", "ability"), name)
+    yield non_null_line(document["cursor_samples"], ("x", "y", "z"), "cursor x/y/z")
     yield f"wrote {out}"
 
 

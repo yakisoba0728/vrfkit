@@ -62,7 +62,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import read_round_starts
@@ -786,18 +786,13 @@ def _summary(plants, defuses) -> dict:
 def summarize(document: dict, out: Path):
     s = document["summary"]
     yield f"{s['plant_attempts']} plant attempt(s), {s['defuse_attempts']} defuse attempt(s)"
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  plant outcomes: {s['plant_outcomes']}"
     yield f"  defuse outcomes: {s['defuse_outcomes']}"
     yield f"  plants by site: {s['plants_by_site']}"
-    plants, defuses = document["plant_attempts"], document["defuse_attempts"]
-    yield "  non-null plants: " + ", ".join(
-        f"{c} {sum(r[c] is not None for r in plants)}/{len(plants)}"
-        for c in ("subject", "round_number", "duration_ms", "plant_x", "site", "bomb_net_guid"))
-    yield "  non-null defuses: " + ", ".join(
-        f"{c} {sum(r[c] is not None for r in defuses)}/{len(defuses)}"
-        for c in ("subject", "round_number", "duration_ms", "defuser_net_guid", "progress_last"))
+    common = ("subject", "round_number", "duration_ms")
+    yield non_null_line(document["plant_attempts"], (*common, "plant_x", "site", "bomb_net_guid"), "plants")
+    yield non_null_line(document["defuse_attempts"], (*common, "defuser_net_guid", "progress_last"), "defuses")
     yield f"wrote {out}"
 
 

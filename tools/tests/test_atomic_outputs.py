@@ -881,6 +881,50 @@ class SharedCliGuardTests(TempDirTestCase):
                 self.assertIn("FAILED: output aliases an input or implementation file", err)
         self.assertEqual(built, [], "build() must not run for a refused output")
 
+    def test_export_views_fail_cleanly_when_a_numeric_projection_overflows(self):
+        out = self.tmp() / "old"
+        out.write_bytes(b"prior")
+        build = mock.Mock(side_effect=OverflowError("invalid measurement"))
+        for mode, call in (
+                ("json", lambda argv: atomic_io.run_json_cli("", build, None, argv)),
+                ("parquet", lambda argv: atomic_io.parquet_cli(
+                    "", build, pa_schema(), "rows", argv, source=Path(__file__))),
+                ("missing", lambda argv: atomic_io.parquet_cli(
+                    "", lambda _: ([{}], {}, []), pa_schema(), "rows", argv, source=Path(__file__)))):
+            with self.subTest(mode=mode):
+                status, stdout, stderr = run_cli(call, "--export", self.tmp(), "--out", out)
+                self.assertEqual((status, out.read_bytes()), (1, b"prior"))
+                self.assertIn("FAILED", stderr)
+                self.assertNotIn("wrote", stdout)
+
+    def test_summary_lines_distinguish_empty_null_and_zero(self):
+        counts = {"zero": 0, "source": {"missing": 0, "seen": 1}}
+        self.assertEqual(list(atomic_io.count_lines(counts, nested=True)),
+                         ["  zero: 0", "  source.missing: 0", "  source.seen: 1"])
+        self.assertEqual(list(atomic_io.count_lines(counts)), ["  zero: 0", "  source: {'missing': 0, 'seen': 1}"])
+        self.assertEqual(atomic_io.non_null_line([], ("x", "y"), "angles"),
+                         "  non-null angles: x 0/0, y 0/0")
+        rows = [{"x": v} for v in (False, 0, None)]
+        self.assertEqual(atomic_io.non_null_line(rows, ("x",), "shots"), "  non-null shots: x 2/3")
+        self.assertEqual(atomic_io.non_null_line(rows, ("x",)), "  non-null: x 2")
+
+    def test_parquet_views_never_silently_coerce_an_output_value(self):
+        import pyarrow as pa
+        out = self.tmp() / "data.parquet"
+        out.write_bytes(b"prior")
+        for kind, value in ((pa.int32(), 4.75), (pa.int64(), 1.0), (pa.list_(pa.int64()), [1.5]),
+                            (pa.float64(), float("nan")), (pa.float64(), float("inf")),
+                            (pa.string(), b"bytes")):
+            schema = pa.schema([("n", kind)])
+            with self.subTest(kind=kind, value=value):
+                code, stdout, stderr = run_cli(
+                    lambda argv: atomic_io.parquet_cli("", lambda _: ([dict(n=value)], {}, []), schema,
+                                                       "rows", argv, source=Path(__file__)),
+                    "--export", self.tmp(), "--out", out)
+                self.assertEqual((code, out.read_bytes()), (1, b"prior"))
+                self.assertNotIn("wrote", stdout)
+                self.assertIn("FAILED", stderr)
+
     def test_parquet_publish_failure_does_not_report_success(self):
         export = self.tmp()
         out = self.tmp() / "view.parquet"

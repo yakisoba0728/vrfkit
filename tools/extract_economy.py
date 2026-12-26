@@ -69,7 +69,7 @@ from typing import NamedTuple
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, path_exists, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, path_exists, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
@@ -638,14 +638,11 @@ def _purchases(export, bodies, subjects, reads: _Reads, rounds: tuple, counts) -
 def summarize(document: dict, out: Path):
     yield (f"{document['summary']['round_snapshots']} round snapshot(s) for "
            f"{document['summary']['players']} player(s), {document['summary']['purchases']} purchase(s)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  purchases by transaction source: {document['summary']['purchases_by_transaction_source']}"
-    snapshots = document["round_snapshots"]
-    yield "  non-null: " + ", ".join(
-        f"{column} {sum(r[column] is not None for r in snapshots)}"
-        for column in ("subject", "round_number", "start_money", "end_money", "end_loadout_value",
-                       "end_money_before_rewards", "total_money_granted", "money_low"))
+    yield non_null_line(document["round_snapshots"],
+                        ("subject", "round_number", "start_money", "end_money", "end_loadout_value",
+                         "end_money_before_rewards", "total_money_granted", "money_low"))
     yield f"wrote {out}"
 
 

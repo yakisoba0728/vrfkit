@@ -43,7 +43,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, load_manifest, run_json_cli
 from domain_report import closed_counts
 from input_event import BUILDS as ACTION_BUILDS
 from wire_bits import OTHER_TYPED, Bits, WireError, iter_selected, require_selected_keys, text_mask, valid_window
@@ -315,8 +315,7 @@ def _summary(subtypes, players) -> dict:
 def summarize(document: dict, out: Path):
     s = document["summary"]
     yield f"{s['events']} input event(s) from {s['players']} PlayerID value(s)"
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  tags: {s['tag_distribution']}"
     yield f"  flags: {s['flag_distribution']}"
     yield f"  bit lengths: {s['bit_length_distribution']}"

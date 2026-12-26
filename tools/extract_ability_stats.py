@@ -48,7 +48,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from extract_economy import declared_members
 from player_identity import manifest_subjects
 from export_scan import is_u32
@@ -504,13 +504,10 @@ def summarize(document: dict, out: Path):
         yield "  not declared in this export: " + ", ".join(document["undeclared_arrays"])
     yield (f"{s['casts']} cast(s) by {s['players']} player(s): {s['effects']} effect(s), "
            f"{s['affected_targets']} affected target(s), {s['effect_locations']} effect location(s)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  effects by localized stat: {s['effects_by_localized_stat']}"
-    casts = document["casts"]
-    yield "  non-null: " + ", ".join(
-        f"{c} {sum(x[c] is not None for x in casts)}"
-        for c in ("player_uuid", "slot", "round", "round_phase", "cast_time", "cast_x", "destroyed_count"))
+    yield non_null_line(document["casts"], ("player_uuid", "slot", "round", "round_phase", "cast_time",
+                                             "cast_x", "destroyed_count"))
     yield f"wrote {out}"
 
 

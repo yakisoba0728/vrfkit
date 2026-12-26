@@ -13,7 +13,7 @@ import struct
 import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
-from atomic_io import run_json_cli, sha256_file as file_sha
+from atomic_io import count_lines, run_json_cli, sha256_file as file_sha
 from domain_lifetimes import Dormancy
 from domain_report import source_files
 from export_scan import is_u32
@@ -398,12 +398,7 @@ def summarize(document, out):
     counts = document['counts']
     yield (f"wrote {out}: {counts['character_death_events']} character-death events, "
            f"{counts['matched_pairs']} matched observations")
-    for key, value in counts.items():
-        if isinstance(value, dict):
-            for subkey, count in value.items():
-                yield f"  {key}.{subkey}: {count}"
-        else:
-            yield f"  {key}: {value}"
+    yield from count_lines(counts, nested=True)
 
 
 def main(argv=None):

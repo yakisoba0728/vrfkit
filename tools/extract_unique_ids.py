@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
+from atomic_io import count_lines, is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
 from domain_report import closed_counts
 from wire_bits import ExactBits, InputError, WireError, iter_selected, require_text_columns, text_mask
 
@@ -342,8 +342,7 @@ def summarize(document: dict, out: Path):
            f"{s['checkpoint_rows']} checkpoint, {s['distinct_ids']} distinct id(s), "
            f"{s['matched_rows']} matched manifest subject(s), "
            f"{s['unmatched_rows']} unmatched")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  prefixes: {s['prefixes']}"
     yield f"  types: {s['types']}"
     yield f"  group paths: {s['group_paths']}"

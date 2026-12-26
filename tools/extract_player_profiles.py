@@ -35,7 +35,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
+from atomic_io import count_lines, load_manifest, path_exists, run_json_cli, strict_json_loads
 from domain_report import closed_counts
 from export_scan import is_u32
 from levitation_force import CNC as FORCE_GROUP
@@ -447,8 +447,7 @@ def summarize(document: dict, out: Path):
     s = document["summary"]
     yield (f"{s['players']} player(s): {s['loadouts_joined']} loadout(s), {s['crosshair_profiles']} "
            f"crosshair profile(s), {len(document['force_modules'])} force module apply(ies)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  competitive tiers: {s['competitive_tiers']}"
     yield f"  server frame time ms: {s['server_frame_time_ms']}"
     yield f"wrote {out}"

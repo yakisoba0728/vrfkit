@@ -291,12 +291,38 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
 
             document = extract(args.export, array=array) if spool_arrays else extract(args.export)
             atomic_write_json(args.out, document, **options)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, pa.ArrowException) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
         console(line)
     return 0
+
+
+def count_lines(counts, *, nested=False):
+    """Print count mappings in their declared order, optionally expanding one level."""
+    for key, value in counts.items():
+        if nested and isinstance(value, dict):
+            for label, number in value.items():
+                yield f"  {key}.{label}: {number}"
+        else:
+            yield f"  {key}: {value}"
+
+
+def non_null_line(rows, columns, name=None):
+    """A named block of a multi-table view includes its own denominator."""
+    label, suffix = ("", "") if name is None else (" " + name, f"/{len(rows)}")
+    return f"  non-null{label}: " + ", ".join(
+        f"{key} {sum(row[key] is not None for row in rows)}{suffix}" for key in columns)
+
+
+def _preserved(original, stored):
+    # Arrow can silently truncate fractional identifiers, including inside lists.
+    if type(original) is not type(stored):
+        return False
+    if isinstance(stored, list):
+        return len(original) == len(stored) and all(_preserved(a, b) for a, b in zip(original, stored))
+    return original == stored and (not isinstance(stored, float) or math.isfinite(stored))
 
 
 def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
@@ -314,22 +340,20 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     try:
         refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 1
-    console(f"{len(rows)} {noun}")
-    for key, value in counts.items():
-        console(f"  {key}: {value}")
-    console("  non-null: " + ", ".join(
-        f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
-    for problem in problems:
-        console(f"FAILED: {problem}", file=sys.stderr)
-    if problems:
-        return 1
-    try:
+        console(f"{len(rows)} {noun}")
+        for line in count_lines(counts):
+            console(line)
+        console(non_null_line(rows, schema.names))
+        for problem in problems:
+            console(f"FAILED: {problem}", file=sys.stderr)
+        if problems:
+            return 1
         table = pa.Table.from_pylist(rows, schema=schema)
+        for name in schema.names:
+            if any(not _preserved(row[name], value) for row, value in zip(rows, table[name].to_pylist(), strict=True)):
+                raise ValueError(f"invalid or lossy projection for {name}")
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (OSError, ValueError, OverflowError, pa.ArrowException) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     console(f"wrote {args.out}")
