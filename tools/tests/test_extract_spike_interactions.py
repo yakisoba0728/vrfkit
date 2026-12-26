@@ -7,7 +7,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase
+from support import ExportTestCase, replace_column_value
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_interactions as spike
 
@@ -579,9 +579,7 @@ class ProxyPlanterTests(SpikeFixture):
         self.write([*self.base_rows(), *flat(self.instigator(1500, 5, B["pawn"]),
                                              planted(6000, 31, self.WINGMAN))],
                    spawns={self.WINGMAN: 1400})
-        table = pq.read_table(self.export / "actors.parquet")
-        pq.write_table(table.set_column(3, "class_path", pa.array([self.PAWN_CLASS])),
-                       self.export / "actors.parquet")
+        replace_column_value(self.export / "actors.parquet", "class_path", self.PAWN_CLASS)
         plant, = spike.build(self.export)["plant_attempts"]
         self.assertEqual(plant["subject"], "subject-b")
         self.assertEqual(plant["via_proxy_class"], "Pawn_Aggrobot_SeekerNade_C")

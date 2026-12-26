@@ -1,5 +1,6 @@
 import unittest
 
+import support  # Adds tools/ to sys.path when running this module alone.
 from domain_lifetimes import Dormancy
 
 

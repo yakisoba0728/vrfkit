@@ -193,6 +193,10 @@ class BatchTests(TempDirTestCase):
 
     def test_a_second_signal_kills_the_running_export_and_a_third_changes_nothing(self):
         other = signal.SIGBREAK if os.name == "nt" else signal.SIGTERM
+        # A background shell can pass SIG_IGN through exec. Exercise the CLI's
+        # normal foreground handlers and restore the runner's policy afterwards.
+        for signum, handler in ((signal.SIGINT, signal.default_int_handler), (other, signal.SIG_DFL)):
+            self.addCleanup(signal.signal, signum, signal.signal(signum, handler))
         for first, second in ((signal.SIGINT, signal.SIGINT), (other, other), (other, signal.SIGINT)):
             before = [signal.getsignal(signum) for signum in (signal.SIGINT, other)]
             signals, killed = [first, second], []
