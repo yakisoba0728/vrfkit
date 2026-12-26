@@ -48,7 +48,9 @@ def _retirement(old, new, actors):
         return None
     actor = old["actor_net_guid"]
     end = actors.closes.get(actor)
-    earlier = bool(end and end["channel_index"] == old["channel_index"]
+    # A wake changes the live channel without registering a new target.
+    channel = actors.last_channel(actor) if actors.woken(actor) else old["channel_index"]
+    earlier = bool(end and end["channel_index"] == channel
                    and old["time_ms"] <= end["time_ms"] <= new["time_ms"]
                    and old["packet_id"] <= end["packet_id"] < new["packet_id"])
     return {"actor_net_guid": actor, "first_row_ordinal": old["first_row_ordinal"],

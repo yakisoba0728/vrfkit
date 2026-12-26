@@ -73,6 +73,22 @@ class TargetHistoryTests(unittest.TestCase):
         self.assertEqual((last["agrees"], last["order_agrees"], last["without_skips_agrees"]),
                          (True, False, False))
 
+    def test_retirement_uses_the_channel_in_force_after_each_wake(self):
+        rows = [sample(i) for i in range(255)] + [sample(255, 0)]
+        opened = dict(close(0, 0, 0), event="open", class_path=BODY)
+        events = [opened, dict(opened, event="dormant", time_ms=100, packet_id=11),
+                  dict(opened, time_ms=150, packet_id=12, channel_index=500),
+                  dict(opened, event="dormant", time_ms=200, packet_id=15, channel_index=500),
+                  dict(opened, time_ms=230, packet_id=16, channel_index=54)]
+        for channel in (3, 500, 54):
+            actors = Actors([*events, close(0, 2510, 1267, ch=channel)])
+            last = list(allocations(rows, actors))[-1]
+            batch = list(aim_history.allocation_ticks(rows, actors))[-1]
+            with self.subTest(channel=channel):
+                self.assertEqual(last["previous_use"]["closed_before"], channel == 54)
+                self.assertEqual(last["predicted"], 0 if channel == 54 else None)
+                self.assertEqual(batch["predicted"], [0] if channel == 54 else [])
+
     def test_tick_never_allocates_twice_or_releases_a_live_duplicate(self):
         full = [sample(i) for i in range(255)] + [sample(255, 1)]
         last = list(aim_history.allocation_ticks(full, Actors([])))[-1]

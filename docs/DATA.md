@@ -373,7 +373,9 @@ a measured wire shape.
   range from 0 through 254. [Compare a whole millisecond](REPLAY_EVIDENCE.md#follow-a-reusable-id)
   before inferring an allocation order from actor NetGUIDs. Skip an
   occupied value until its prior actor has a strictly earlier close
-  packet. Keep the transmitted ID even when the prediction differs.
+  packet. A wake after dormancy moves the actor to the channel named in
+  that wake. Check the close against the last such channel. Keep the
+  transmitted ID even when the prediction differs.
   Checkpoints have their own attachment records.
 * `AresInventory.SlotModifiers` has [three layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts).
   The early form points to components. The two inline forms carry

@@ -12,7 +12,7 @@ from effect_links import actor_ref, witness
 from inventory_slots import BUILDS, reference
 from player_identity import PLAYER_STATE_GROUPS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, same_coordinates
 
 ROOT = "/Game/Characters/"
 PAWNS = {
@@ -54,8 +54,10 @@ class Possession:
         actor, key = row["actor_net_guid"], row["field_name"]
         opened = self.roster.actors.at(actor, row)
         if (self.roster.build not in BUILDS or not opened or actor & 1 or not relevant(row)
+                or not same_coordinates(row, row)
                 or row["group_path"] != opened["class_path"] or row["channel_index"] != opened["channel_index"]):
             raise WireError("pawn_actor")
+        check_typed_column(row, "value_i64", "pawn_reference")
         if key == "PlayerState":
             decl = self.roster.declared.get(row["group_path"], {})
             if (decl.get(14) != STATE or row["handle"] != 14 or row["object_net_guid"] is not None

@@ -73,6 +73,20 @@ AT = dict(time_ms=100, packet_id=12)
 
 
 class ActorTests(unittest.TestCase):
+    def test_wire_key_aliases_cannot_bind_a_roster_or_assign_an_aggregate(self):
+        for record in [*records(), row(30, "AggregateKills", 4)]:
+            for key in ("handle", "compatible_checksum", "channel_index", "object_net_guid"):
+                if record[key] is None:
+                    continue
+                damaged = dict(record, **{key: float(record[key])})
+                with self.subTest(name=record["field_name"], key=key):
+                    idx, out = read([damaged])
+                    self.assertNotEqual(out[0]["status"], "decoded")
+                    self.assertFalse(idx.counters)
+                    if record["field_name"] == "UniqueId":
+                        self.assertTrue(out[0]["redacted"])
+                        self.assertIsNone(out[0]["raw_bits_hex"])
+
     def test_misnamed_or_misrouted_account_windows_have_only_coordinates(self):
         original = row(90, "UniqueId", TWO)
         protected = {"BombPlayerState_C": (20, 23), "Swiftplay_EoRCredits_PlayerState_C": (20, 23),

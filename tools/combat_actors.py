@@ -16,7 +16,7 @@ from effect_links import actor_ref, witness
 from hold_interactions import SPAWN, state_value
 from inventory_slots import BUILDS, reference
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, same_coordinates
 
 SCORES = "/Script/ShooterGame.BasicCombatStatsComponent"
 COUNTERS = {"AggregateKills": (2, 1809942570), "AggregateDeaths": (3, 2265733878),
@@ -46,13 +46,12 @@ class Roster:
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         group, name = row["group_path"], row["field_name"]
         opening = self.actors.at(actor, row)
-        if (self.build not in BUILDS or not opening or actor & 1
+        if (self.build not in BUILDS or not opening or actor & 1 or not same_coordinates(row, row)
                 or opening["channel_index"] != row["channel_index"] or not relevant(row)):
             raise WireError("combat_actor")
-        if (any(row.get(k) is not None for k in ("value_bool", "value_f64"))
-                or (name != "UniqueId" and row.get("value_str") is not None)
-                or (row["value_i64"] is not None and type(row["value_i64"]) is not int)):
-            raise WireError("combat_columns")
+        if name == "UniqueId" and row["value_i64"] is not None:
+            raise WireError("combat_identity_columns")
+        check_typed_column(row, "value_str" if name == "UniqueId" else "value_i64", "combat_columns")
         if name in COUNTERS:
             if (actor not in self.states or not obj or obj & 1
                     or self.registry.get(obj) != ("BasicCombatStatsComponent", actor)):
@@ -70,8 +69,6 @@ class Roster:
         if name == "PlayerState":
             return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
         if name == "UniqueId":
-            if row["value_i64"] is not None:
-                raise WireError("combat_identity_columns")
             return accounts.decode_checked(row["raw_bits"], row["bit_count"], row["value_str"])
         return scalar(row, "<i", "value_i64")
 
