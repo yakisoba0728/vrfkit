@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use vrf_bitio::BitReader;
 
+use crate::groups::BOMB_PLAYER_STATE;
 use crate::{ActorRecord, FieldRecord, MovementProvenance, MovementRecord, ReplayRecords};
 
 use super::ActorReference;
 
-const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
 const SPAWNED_CHARACTER_CHECKSUM: u32 = 1_413_303_948;
 
 /// A validated body reference, borrowing the complete unmodified field row.

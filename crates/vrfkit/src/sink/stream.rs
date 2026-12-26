@@ -288,10 +288,6 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
     }
 }
 
-/// Bomb-mode PlayerState, whose `Subject` and `SpawnedCharacter` feed the
-/// manifest `players` array (see `PlayerIdentity`).
-pub(super) const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
-
 /// Legacy framing for the unresolved instance name `AbilitiesAndBuffsComponent`.
 /// The minimum count that framed all 9,274 reference bodies as handle 1 was 34.
 /// Each count from 34 through 65 gives that handle the same six bits, including
@@ -408,7 +404,10 @@ impl ExportSink<'_> {
             }
             // A disconnect replicates it again as 0, which is not a NetGUID.
             PlayerField::SpawnedCharacter => {
-                if let Some(c) = character.filter(|c| *c != 0).map(|c| c as u32) {
+                if let Some(c) = character
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|c| *c != 0)
+                {
                     entry.character_net_guids.retain(|&g| g != c);
                     entry.character_net_guids.push(c);
                 }
@@ -772,6 +771,7 @@ impl ReplicationSink for ExportSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::groups::BOMB_PLAYER_STATE;
     use crate::sink::test_fixtures::{
         Rig, actor_block, channel_open, rpc_parameter, subobject_block,
     };
@@ -2697,6 +2697,11 @@ mod tests {
                 vec![8, 7],
             ),
             (BOMB_PLAYER_STATE, vec![(SPAWNED, 0)], vec![]),
+            (
+                BOMB_PLAYER_STATE,
+                vec![(SPAWNED, -1), (SPAWNED, i64::from(u32::MAX) + 2)],
+                vec![],
+            ),
             (BOMB_PLAYER_STATE, vec![(POSSESSED, 412)], vec![]),
             (
                 BOMB_PLAYER_STATE,
