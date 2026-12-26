@@ -27,7 +27,7 @@ use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
-use crate::terminal::safe;
+use crate::terminal::{safe, status};
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -80,18 +80,18 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
             resolve_json_destination(Path::new(output))
         })
         .transpose()?;
-    eprintln!("reading {}...", safe(path));
+    status!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
-    eprintln!("branch: {}", safe(branch));
-    eprintln!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
+    status!("branch: {}", safe(branch));
+    status!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
     let run = walk_replay(input, &replay, include_payloads)?;
     let json = render_document(path, branch, &run);
     match destination {
         Some(out) => write_json_file(out, &json)?,
-        None => println!("{json}"),
+        None => writeln!(std::io::stdout().lock(), "{json}")?,
     }
     print_receipt(&run);
     Ok(())
@@ -240,7 +240,7 @@ fn checkpoint_members(cp: &DiagCheckpointStats) -> Vec<(&'static str, u64)> {
 /// reconciliation without parsing JSON.
 fn print_receipt(run: &DiagRun) {
     let (main, cp) = (&run.main_failures, &run.checkpoint.failures);
-    eprintln!(
+    status!(
         "diag: main failures {} (payloads preserved {}, real loss {}, reconciled {}) | \
          checkpoint failures {} (payloads preserved {}, real loss {}, reconciled {})",
         main.total_failures(),

@@ -348,16 +348,17 @@ impl OutputTransaction {
             )
         })?;
         if let Some(backup) = prior {
-            if let Some(warning) = discard_prior_output(&backup) {
-                let _ = writeln!(
+            if let Some(message) = discard_prior_output(&backup) {
+                warning(
                     warnings,
-                    "warning: export published, but {}",
-                    safe(&warning)
+                    &format!("warning: export published, but {message}"),
                 );
             } else if let Err(error) = sync(parent) {
-                let _ = writeln!(
+                warning(
                     warnings,
-                    "warning: export published, but backup removal could not be synced: {error}"
+                    &format!(
+                        "warning: export published, but backup removal could not be synced: {error}"
+                    ),
                 );
             }
         }
@@ -486,15 +487,23 @@ impl Drop for OutputTransaction {
             return;
         }
         if let Err(error) = remove_generated(&self.staging) {
-            let _ = writeln!(
-                io::stderr(),
-                "warning: unpublished staging directory {} could not be removed: {error}; \
-                 it is not an export -- delete it once no export to {} is running",
-                self.staging.display(),
-                self.destination.display()
+            warning(
+                &mut io::stderr(),
+                &format!(
+                    "warning: unpublished staging directory {} could not be removed: {error}; \
+                     it is not an export -- delete it once no export to {} is running",
+                    self.staging.display(),
+                    self.destination.display()
+                ),
             );
         }
     }
+}
+
+/// Paths and I/O errors can contain terminal controls or line breaks.
+/// Failure to print a warning must not fail the export or panic in Drop.
+fn warning(out: &mut dyn Write, message: &str) {
+    let _ = writeln!(out, "{}", safe(message));
 }
 
 /// Name, on `warnings`, every sibling an earlier export to `destination` left
@@ -514,10 +523,12 @@ fn report_leftovers(
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) => {
-            let _ = writeln!(
+            warning(
                 warnings,
-                "warning: could not list {} to look for leftovers of an interrupted export: {error}",
-                parent.display()
+                &format!(
+                    "warning: could not list {} to look for leftovers of an interrupted export: {error}",
+                    parent.display()
+                ),
             );
             return;
         }
@@ -527,11 +538,13 @@ fn report_leftovers(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                let _ = writeln!(
+                warning(
                     warnings,
-                    "warning: could not read an entry of {} while looking for leftovers of an \
-                     interrupted export: {error}",
-                    parent.display()
+                    &format!(
+                        "warning: could not read an entry of {} while looking for leftovers of an \
+                         interrupted export: {error}",
+                        parent.display()
+                    ),
                 );
                 continue;
             }
@@ -544,11 +557,13 @@ fn report_leftovers(
             Ok(file_type) if file_type.is_dir() => leftovers.push((entry.path(), kind)),
             Ok(_) => {}
             Err(error) => {
-                let _ = writeln!(
+                warning(
                     warnings,
-                    "warning: could not tell whether {} is a leftover of an interrupted export: \
-                     {error}",
-                    entry.path().display()
+                    &format!(
+                        "warning: could not tell whether {} is a leftover of an interrupted export: \
+                         {error}",
+                        entry.path().display()
+                    ),
                 );
             }
         }
@@ -556,20 +571,14 @@ fn report_leftovers(
     leftovers.sort();
     let destination_missing = !destination.exists();
     for (path, kind) in leftovers {
-        let _ = writeln!(
+        warning(
             warnings,
-            "{}",
-            safe(&leftover_warning(
-                &path,
-                kind,
-                destination,
-                destination_missing
-            ))
+            &leftover_warning(&path, kind, destination, destination_missing),
         );
     }
 }
 
-/// One line per leftover, ASCII only (the cp949 console rule), and shaped so
+/// One line per leftover, shaped so
 /// no `check_export_baseline.py` counter pattern (`Label:  123`) can match it.
 fn leftover_warning(
     path: &Path,
@@ -1224,6 +1233,23 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert!(message.contains(&kept[0].display().to_string()));
         assert_eq!(fs::read(kept[0].join(MANIFEST)).unwrap(), b"new complete");
+    }
+
+    #[test]
+    fn a_failed_leftover_scan_keeps_the_warning_on_one_line() {
+        let root = TestDir::temp();
+        let missing = root.path().join("missing\nparent\x1b");
+        let mut warnings = Vec::new();
+        super::report_leftovers(
+            &missing.join("export"),
+            &missing,
+            OsStr::new("export"),
+            &mut warnings,
+        );
+        let message = String::from_utf8(warnings).unwrap();
+        assert_eq!(message.lines().count(), 1, "{message:?}");
+        assert!(message.contains("missing\\nparent"), "{message:?}");
+        assert!(!message.contains('\x1b'), "{message:?}");
     }
 
     /// A killed export's leftover: a footerless table and no manifest.

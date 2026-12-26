@@ -11,6 +11,7 @@ mod terminal;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
+use terminal::status;
 
 /// Exit status for a command line the CLI cannot read (not UTF-8).
 const EXIT_BAD_ARGS: u8 = 2;
@@ -21,7 +22,7 @@ fn main() -> ExitCode {
     let args = match utf8_args(std::env::args_os()) {
         Ok(args) => args,
         Err(bad) => {
-            eprintln!("error: argument is not valid UTF-8: {bad:?}");
+            status!("error: argument is not valid UTF-8: {bad:?}");
             return ExitCode::from(EXIT_BAD_ARGS);
         }
     };
@@ -31,11 +32,11 @@ fn main() -> ExitCode {
         // Usage can contain the trusted, multi-line help text. Its dynamic
         // arguments are escaped where that text is assembled.
         Err(vrfkit::ReplayError::Usage(message)) => {
-            eprintln!("error: {message}");
+            status!("error: {message}");
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("error: {}", terminal::safe(&e.to_string()));
+            status!("error: {}", terminal::safe(&e.to_string()));
             ExitCode::FAILURE
         }
     }

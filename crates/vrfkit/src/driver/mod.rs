@@ -8,15 +8,6 @@
 //! [`publish`] stages and publishes the directory, and [`summary`] prints the
 //! stderr report whose labels the Python harnesses parse.
 
-/// Best effort, where std's panics: a closed or full stderr must not fail an
-/// export, least of all one already published.
-macro_rules! eprintln {
-    ($($line:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($line)*);
-    }};
-}
-
 pub(crate) mod checkpoints;
 mod publish;
 mod summary;
@@ -44,7 +35,7 @@ use crate::error::{CliError, io_at};
 use crate::manifest::{self, ManifestQuality};
 use crate::pass::{Chunk, Pass, PassSummary, Replay, net_guid_record, sorted_net_guid_entries};
 use crate::reader_input::{CheckpointInput, FileInput};
-use crate::terminal::safe;
+use crate::terminal::{safe, status};
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
 use writers::TableSink;
@@ -95,7 +86,7 @@ impl Options<'_> {
 
     fn stage(&self, message: &str) {
         if self.progress {
-            eprintln!("export: {message}");
+            status!("export: {message}");
         }
     }
 
@@ -106,7 +97,7 @@ impl Options<'_> {
         move |position, len| {
             self.check()?;
             if self.progress && (position == len || last.elapsed().as_millis() >= 500) {
-                eprintln!(
+                status!(
                     "export: main {}% ({position}/{len} bytes)",
                     position.saturating_mul(100) / len.max(1)
                 );
@@ -310,12 +301,12 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let with_checkpoints = options.checkpoints;
     let start = Instant::now();
 
-    eprintln!("reading {}...", safe(vrf_path));
+    status!("reading {}...", safe(vrf_path));
     let (preamble, input) = FileInput::open(Path::new(vrf_path))?;
     let file_size = input.len();
     let checkpoint_input = with_checkpoints.then(|| input.checkpoints()).transpose()?;
     let replay = Replay::new(&preamble);
-    eprintln!(
+    status!(
         "branch: {}, flags: 0x{:04X}, compressed: {}, duration: {} ms",
         safe(replay.branch),
         replay.flags,

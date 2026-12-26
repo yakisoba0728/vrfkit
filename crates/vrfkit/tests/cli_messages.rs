@@ -190,6 +190,11 @@ fn validate_prints_empty_sections_with_a_zero_count() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn full_device() -> fs::File {
+    fs::File::options().write(true).open("/dev/full").unwrap()
+}
+
 /// A stdout that cannot take the text is an ordinary I/O failure, not a panic.
 /// `/dev/full` refuses every write with ENOSPC.
 #[cfg(target_os = "linux")]
@@ -207,22 +212,40 @@ fn a_full_stdout_is_an_error_not_a_panic() {
         &["validate", "--version"],
         &["inspect", replay],
         &["inspect", replay, "--json"],
+        &["gameplay", replay],
+        &["gameplay", replay, "--json"],
+        &["validate", replay],
+        &["diag", replay],
     ] {
-        let full = std::fs::File::options()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
             .args(args)
-            .stdout(full)
+            .stdout(full_device())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
         assert!(
-            stderr.starts_with("error: I/O error:"),
+            stderr
+                .lines()
+                .any(|line| line.starts_with("error: I/O error:")),
             "{args:?}: {stderr}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_stderr_preserves_command_verdicts_and_usage_errors() {
+    let dir = scratch("cli_messages", "full_error");
+    let path = dir.join("match.vrf");
+    fs::write(&path, replay()).unwrap();
+    for (command, expected) in [("validate", 2), ("diag", 0), ("unknown", 1)] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+            .args([command, path_arg(&path)])
+            .stderr(full_device())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{command}");
     }
 }
 
@@ -235,14 +258,10 @@ fn a_full_stderr_does_not_fail_a_published_export() {
     let replay = dir.join("match.vrf");
     std::fs::write(&replay, replay_preamble()).unwrap();
     let out = dir.join("out");
-    let full = std::fs::File::options()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
         .args(["export", path_arg(&replay), "--out", path_arg(&out)])
         .args(["--checkpoints", "--progress"])
-        .stderr(full)
+        .stderr(full_device())
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(0));
