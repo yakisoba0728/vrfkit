@@ -1072,7 +1072,24 @@ python tools/extract_ability_resources.py --export-dir <export> --out-dir <resou
 python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --with-checkpoints
 python tools/extract_blinds.py --export-dir <export> --out-dir <blinds> --with-checkpoints
 python tools/extract_lives.py --export-dir <export> --out-dir <lives> --with-checkpoints
+python tools/extract_round_participants.py --export-dir <export> --out-dir <participants> --with-checkpoints
 ```
+
+For round penalties, open `participants/updates.ndjson`. Each line identifies
+one `RoundParticipantsInfos` field by physical row ordinal. In `changes`, a
+zero-based `round` points to the original `roundStarted` event. A later write
+can update several earlier rounds at once. A null `penalized_players` means
+this update omitted the list. An empty list means an explicit empty write.
+Use only rows with a null `checkpoint_index` to count main-stream writes.
+Deduplicate by round and PlayerState NetGUID to count distinct observations.
+The replay gives no reason for the penalty.
+
+Omit `--with-checkpoints` for a main-only export. When enabled, the command
+checks snapshot declarations and actor channels independently. A snapshot
+can contain a reference before its main write. `snapshot_before_main` counts
+those references. A malformed parent contributes no changes. A rejection or
+a missing round number makes the command exit 1 with diagnostics in
+`receipt.json`.
 
 For a smoke release, start with `releases.ndjson` and follow its
 `physical_row_ordinal` to `release_row` in `aim.ndjson`. Use the first

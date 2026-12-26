@@ -1213,12 +1213,26 @@ otherwise reports a 999-round reserve.
 | Per-team round results (13.09) | `RoundResults[round].TeamResults[index].{TeamName,TeamNumber,TeamRole,TeamOutcome}` | ✅ additive, sparse and declaration-driven; the enum outcome is kept numeric, and the raw parent blob is preserved |
 | Team score | derived / `BaseTeamState.Wins`/`Points` | ✅ (R1–R5 invariants verified) |
 | Round number | `events.roundStarted` word0 / `RoundNumber` | ✅ |
+| Round penalty lists | `RoundParticipantsInfos[].{RoundNumber,PenalizedPlayers[]}` on the Bomb or Swiftplay game state | `extract_round_participants.py` checks sparse updates against the event payload and manifest player states. A penalty alone supplies no evidence of its cause |
 | Half / side swap / overtime | `events.switchTeams` | ✅ |
 | Per-round team economy | `TeamEconomy` (13.01) / `BaseTeamState` (13.02) | ✅ |
 | Round-loss streak | `BombGameState_C.CurrentLossStreak` / `LossStreakTeam` (Swiftplay's game state carries `LossStreakTeam` too) | ✅ exact identity: Int32, 0..2 on every observed row; ObjectNetGuid, GUID 0 or the `RedTeam` / `BlueTeam` object in `net_guids` |
 | Match-timer override flag | `BombGameState_C.ShouldOverrideMatchTimer` (and Swiftplay's) | ✅ Bool, exact identity. Always sent in the same packet as `OverrideMatchTimerText`: true with its formatted-number form, false with its empty form, on every observed row |
 | Round-end ceremony and its subject | `{Default,Ace,Clutch,Closer,Flawless,Thrifty,TeamAce}Ceremony_C.bShouldDisplayCeremony`; `ClutchCeremony_C.ClutchPlayer`, `CloserCeremony_C.CloserPlayer`; `FlawlessCeremony_C.FlawlessTeam`, `ThriftyCeremony_C.SalvagingTeam`, `TeamAceCeremony_C.TeamAcingTeam`; `ThriftyCeremony_C.{Blue,Red}TeamStartingAvgInventoryValue` | ✅ exact identity: Bool; ObjectNetGuid (GUID 0, or a `BombPlayerState_C` / Swiftplay player-state actor, or the `RedTeam` / `BlueTeam` object in `net_guids`); Int32. In every packet that carries both, the flag is true exactly when the ceremony's player or team is non-null. The ceremony actor chosen for a round is `ChosenCeremonyForRound` |
 | Match-timer override text | `BombGameState_C.OverrideMatchTimerText` (and Swiftplay's) | ✅ `FTextTree`, exact identity: the FText history tree as JSON in `value_str` -- the empty history 255 (`{"flags":0,"history":255,"kind":"empty"}`) or history 4, a number the game formats itself (`kind: "as_number"`, a `source.double`, the `format` options -- always two integral and two fractional digits here -- and a `culture`). Observed source values 0.01..36.95. What the number counts down is not established. See [below](#history-4-a-formatted-number) |
+
+### Round participation evidence
+
+`RoundParticipantsInfos` is a replicated array with parent checksum
+`200612341`. For a measured parent handle `h`, the number at `h+1`
+(`2135048269`) is a 32-bit integer equal to the zero-based index. Its first
+main write is within 1 ms of the matching `roundStarted` payload. A later
+write can carry just `PenalizedPlayers` at `h+2` (`2079537864`). That array
+has its own length, element indices and packed PlayerState references at
+`h+3` (`955739231`). The reader checks both terminators at both levels,
+minimal packed widths, the entire parent and the actual declarations.
+The checkpoint comparison uses the pair of round and PlayerState across
+the export. It never adds a checkpoint penalty to the main stream.
 
 ## Spike & objective
 

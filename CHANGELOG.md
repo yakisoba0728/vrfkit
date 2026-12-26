@@ -134,6 +134,9 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 
 ### Python tools
 
+- Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
+  with independent round event and optional checkpoint comparisons.
+
 - 32 new extractors and 6 new checks; [USAGE.md](docs/USAGE.md#analysis-helpers)
   lists what each writes.
   - #101: `extract_gunfight_state.py`, `extract_spike_interactions.py`,
