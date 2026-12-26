@@ -188,7 +188,8 @@ impl<const DEST: u8> std::ops::Sub<i32> for Pointer<DEST> {
 // Literal runs carry three length bits and common matches carry four.
 // Use fixed-width head/tail stores for disjoint slices, writing exactly
 // their length. Overlap between the two stores writes the same bytes.
-#[inline]
+// Inlining exposes the common 3-bit and 4-bit lengths to the optimizer.
+#[inline(always)]
 fn copy_run(dst: &mut [u8], src: &[u8]) {
     let n = dst.len();
     match n {
@@ -282,7 +283,9 @@ impl Core<'_> {
         Ok(())
     }
 
-    /// copies 8 bytes at a time from src into dest, including previously copied bytes if ranges overlap
+    /// Copy eight bytes at a time, reading earlier writes on overlap.
+    /// Only a backward match can grow its own history. In that case
+    /// bounding the destination also bounds the entire source.
     #[inline(always)]
     pub fn repeat_copy_64<const DEST: u8, const SRC: u8>(
         &mut self,
@@ -290,7 +293,7 @@ impl Core<'_> {
         src: Pointer<SRC>,
         bytes: usize,
     ) -> Res<()> {
-        if dest.dest() != src.dest() {
+        if dest.dest() != src.dest() || src.index >= dest.index {
             return self.copy_bytes(dest, src, bytes);
         }
 
@@ -301,12 +304,12 @@ impl Core<'_> {
             PointerDest::Temp => self.tmp,
         };
         let (src, dst) = (src.index, dest.index);
-        let end = src.max(dst).checked_add(bytes).msg_of(&"copy length")?;
+        let end = dst.checked_add(bytes).msg_of(&"copy length")?;
         let buf = buf.get_mut(..end).msg_of(&(src, dst, bytes))?;
         if src + bytes <= dst {
             let (history, tail) = buf.split_at_mut(dst);
             copy_run(tail, &history[src..src + bytes]);
-        } else if src >= dst || bytes <= 8 {
+        } else if bytes <= 8 {
             buf.copy_within(src..src + bytes, dst);
         } else {
             // This match grows its own history, eight bytes at a time.
