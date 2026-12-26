@@ -82,6 +82,20 @@ class ScopedTypeGenerationTests(TempDirTestCase):
                 with self.assertRaises(ValueError):
                     gen.load(path)
 
+    def test_invalid_checksums_and_missing_evidence_scope_are_rejected(self):
+        entry = gen.load(gen.EVIDENCE)[0]
+
+        def load(**overrides):
+            return gen._entries({"schema_version": 1, "entries": [dict(entry, **overrides)]})
+
+        for value in (0, 2**32, -1, 1.0, False):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "nonzero u32"):
+                load(checksum=value)
+        self.assertEqual(load(checksum=2**32 - 1)[0]["checksum"], 2**32 - 1)
+        for builds in ([" "], ["b", "\t"], ["b", "b"]):
+            with self.subTest(builds=builds), self.assertRaisesRegex(ValueError, "observed_builds"):
+                load(observed_builds=builds)
+
     def test_check_fails_for_a_changed_type(self):
         temp = self.tmp()
         path = temp / "scoped.rs"

@@ -34,6 +34,42 @@ import summary_counters as sc
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
 
+    def test_interrupting_one_file_removes_the_partial_copy(self):
+        root = self.tmp()
+        target = root / "result"
+        target.write_bytes(b"old")
+        handles = []
+
+        def interrupted(stream):
+            handles.append(stream)
+            stream.write(b"partial")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            atomic_io.atomic_write_file(target, interrupted)
+        self.assertTrue(handles[0].closed)
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_directory_containment_resolves_dot_segments_and_requires_a_child(self):
+        root = self.tmp() / "output"
+        root.mkdir()
+        self.assertEqual(atomic_io.require_descendant(root, root, allow_root=True), root)
+        self.assertEqual(atomic_io.require_descendant(root / "child", root), root / "child")
+        with self.assertRaisesRegex(ValueError, "operate on containment root"):
+            atomic_io.require_descendant(root / "child" / "..", root)
+        with self.assertRaisesRegex(ValueError, "escapes containment root"):
+            atomic_io.require_descendant(root / ".." / "outside", root, allow_root=True)
+
+    def test_pair_paths_must_be_distinct_and_neither_may_contain_the_other(self):
+        root = self.tmp()
+        first = root / "one"
+        for left, right in ((first, first), (first, first / "two"), (first / "two", first)):
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "separate files"):
+                with atomic_io.staged_pair(left, right):
+                    self.fail("a conflicting pair entered publication")
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_pair_recovers_without_hard_links_and_keeps_backup_on_restore_failure(self):
         root = self.tmp()
         first, second = root / "one", root / "two"

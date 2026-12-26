@@ -11,6 +11,7 @@ Which files are scripts is discovered, not listed: a file in tools/ with an
 added. Library modules have no guard and are skipped; `NOT_ARGPARSE` names the
 scripts that have a guard but no command line, each with its reason.
 """
+import ast
 import concurrent.futures
 import os
 import re
@@ -20,7 +21,7 @@ import unittest
 from support import TOOLS
 
 
-MAIN_GUARD = re.compile(r"^if __name__ == ['\"]__main__['\"]:", re.M)
+MAIN_GUARD = re.compile(r"^if[ \t]+__name__[ \t]*==[ \t]*['\"]__main__['\"]:", re.M)
 
 #: Scripts with a main guard whose `--help` is not an argparse usage line.
 NOT_ARGPARSE = {
@@ -55,7 +56,12 @@ def run_help(script: str) -> subprocess.CompletedProcess:
 class DirectScriptImportTests(unittest.TestCase):
     def test_discovery_finds_the_scripts_and_skips_the_libraries(self):
         found = scripts()
-        self.assertGreater(len(found), 40)
+        guarded = {path.name for path in TOOLS.glob("*.py")
+                   for node in ast.parse(path.read_bytes()).body if isinstance(node, ast.If)
+                   if any(isinstance(expr, ast.Constant) and expr.value == "__main__"
+                          for expr in ast.walk(node.test))}
+        self.assertEqual(set(found), guarded)
+        self.assertGreaterEqual(len(found), 90)
         for name in (*ORIGINAL_SCRIPTS, "verify_build_corpus.py", "check_docs.py"):
             self.assertIn(name, found)
         for library in ("atomic_io.py", "wire_bits.py", "summary_counters.py", "corpus_scan.py"):
@@ -66,6 +72,7 @@ class DirectScriptImportTests(unittest.TestCase):
     def test_the_main_guard_pattern_is_what_it_claims(self):
         self.assertTrue(MAIN_GUARD.search('x = 1\nif __name__ == "__main__":\n    main()\n'))
         self.assertTrue(MAIN_GUARD.search("if __name__ == '__main__':\n    pass\n"))
+        self.assertTrue(MAIN_GUARD.search("if __name__=='__main__':\n    pass\n"))
         self.assertFalse(MAIN_GUARD.search("    if __name__ == '__main__':\n"))
         self.assertFalse(MAIN_GUARD.search("# if __name__ == '__main__':\n"))
 
