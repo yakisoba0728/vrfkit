@@ -171,9 +171,8 @@ class Decoder:
                 raise WireError("effect_member")
             check_typed_column(row, PROJECTIONS[k], "effect_projection")
         actor = first["actor_net_guid"]
-        opened = self.actors.at(actor, first)
-        if (not opened or opened["channel_index"] != first["channel_index"]
-                or opened["class_path"] != self.controller
+        opened = self.actors.on_channel(first)
+        if (not opened or opened["class_path"] != self.controller
                 or self.registry.get(first["object_net_guid"]) != ("LocationalEffectManager", actor)):
             raise WireError("effect_controller")
         return opened["physical_row_ordinal"]

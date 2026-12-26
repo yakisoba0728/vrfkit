@@ -218,9 +218,8 @@ def decode(rows, build, declared, guids, actors):
     if not same_coordinates(first, first):
         raise WireError("force_component")
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
-    opening = actors.at(actor, first)
+    opening = actors.on_channel(first)
     if (not actor or actor & 1 or not obj or obj & 1 or not opening
-            or opening["channel_index"] != first["channel_index"]
             or guids.get(obj) != ("ForceModuleManager", actor)):
         raise WireError("force_component")
     if first["group_path"] == BASE:

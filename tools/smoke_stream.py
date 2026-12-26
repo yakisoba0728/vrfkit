@@ -32,9 +32,9 @@ def spawns(export, actors):
             continue
         a = row["actor_net_guid"]
         point = tuple(row["spawn_"+k] for k in "xyz")
-        valid = actors.at(a, row)
+        valid = actors.on_channel(row)
         if (not valid or a & 1 or valid["physical_row_ordinal"] != i or valid["class_path"] != row["class_path"]
-                or valid["channel_index"] != row["channel_index"] or valid["packet_id"] != row["packet_id"]
+                or valid["packet_id"] != row["packet_id"]
                 or valid["time_ms"] != row["time_ms"] or not finite_measurements(point)):
             raise WireError("smoke_spawn")
         coords[a] = point

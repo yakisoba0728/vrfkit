@@ -147,9 +147,9 @@ class Decoder:
                 or self.declared.get(CNC, {}).get(h) != (fn, CALLS[fn][1])):
             raise WireError("damage_route")
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
-        opening = self.actors.at(actor, first)
+        opening = self.actors.on_channel(first)
         label, owner = self.registry.get(obj, (None, None))
-        if (not opening or opening["channel_index"] != first["channel_index"] or not obj
+        if (not opening or not obj
                 or actor % 2 != obj % 2 or owner != actor or label not in ("Damageable", "DamageHandlerComponent")):
             raise WireError("damage_source")
         return fn, opening["class_path"]

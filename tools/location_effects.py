@@ -171,9 +171,9 @@ class Decoder:
                 or self.declared.get(CNC, {}).get(first["handle"]) != (fn, ROUTES[fn][1])):
             raise WireError("location_call")
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
-        opening = self.actors.at(actor, first)
+        opening = self.actors.on_channel(first)
         path = CONTROLLER.format("Janus" if self.build in JANUS else "Replay")
-        if (not opening or opening["class_path"] != path or opening["channel_index"] != first["channel_index"]
+        if (not opening or opening["class_path"] != path
                 or not obj or obj & 1 or self.registry.get(obj) != ("ReplayEffect", actor)):
             raise WireError("location_controller")
         args = effects.command_parameters(rows, self.signatures[fn], NEEDED[fn])

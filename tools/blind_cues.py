@@ -82,9 +82,9 @@ def _members(roster, rows, fn):
             or roster.declared.get(group, {}).get(1) != (fn, crc)):
         raise WireError("cue_function")
     obj, actor = first["object_net_guid"], first["actor_net_guid"]
-    opened = roster.actors.at(actor, first)
+    opened = roster.actors.on_channel(first)
     if (not obj or obj & 1 or not actor or actor & 1 or roster.registry.get(obj) != (component, actor)
-            or not opened or opened["channel_index"] != first["channel_index"]):
+            or not opened):
         raise WireError("cue_component")
     ctrl = phase_clocks.JANUS if roster.build in movement_effects.JANUS else phase_clocks.REPLAY
     if fn == AT and opened["class_path"] != ctrl:

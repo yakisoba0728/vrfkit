@@ -81,8 +81,8 @@ def _number(row):
 
 def _actor(roster, row):
     actor = row["actor_net_guid"]
-    opened = roster.actors.at(actor, row)
-    if not opened or actor & 1 or row["channel_index"] != opened["channel_index"]:
+    opened = roster.actors.on_channel(row)
+    if not opened or actor & 1:
         raise WireError("actor")
     return opened["class_path"]
 

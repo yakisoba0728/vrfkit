@@ -110,8 +110,8 @@ class Decoder:
             raise WireError("aim_empty")
         row = self._members(rows)
         actor, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
-        opening = self.actors.at(actor, row)
-        if (not opening or actor & 1 or any(row[k] != opening[k] for k in ("time_ms", "packet_id", "channel_index"))):
+        opening = self.actors.on_channel(row)
+        if not opening or actor & 1 or any(row[k] != opening[k] for k in ("time_ms", "packet_id")):
             raise WireError("aim_open")
         expected = COMPONENTS[group]
         if opening["class_path"] == SEEKER:

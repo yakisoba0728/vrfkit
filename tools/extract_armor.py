@@ -98,8 +98,8 @@ def _prevent_death(reader, row):
     actor = row["actor_net_guid"]
     if reader.registry.get(row["object_net_guid"]) != (sig.PREVENT, actor):
         return False
-    opened = reader.actors.at(actor, row)
-    return (opened and opened["class_path"] == PHOENIX and opened["channel_index"] == row["channel_index"])
+    opened = reader.actors.on_channel(row)
+    return opened and opened["class_path"] == PHOENIX
 
 
 def _record(file, rows, event, status):

@@ -141,11 +141,10 @@ class Sources:
     def _observe(self, i, row):
         roster = self.roster
         a, name = row["actor_net_guid"], row["field_name"]
-        opened = roster.actors.at(a, row)
+        opened = roster.actors.on_channel(row)
         try:
             if (roster.build not in BUILDS - UNOBSERVED or not opened or a & 1 or name not in REFERENCES
-                    or opened["class_path"] not in CLASSES or row["group_path"] != opened["class_path"]
-                    or row["channel_index"] != opened["channel_index"]):
+                    or opened["class_path"] not in CLASSES or row["group_path"] != opened["class_path"]):
                 raise WireError("blind_actor")
             _typed(row, "value_i64")
             value = actor_ref(row, roster.declared)

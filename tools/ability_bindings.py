@@ -60,9 +60,8 @@ class Loadout:
 
     def _check(self, row):
         a, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
-        opened = self.roster.actors.at(a, row)
+        opened = self.roster.actors.on_channel(row)
         if (not opened or a & 1 or not opened["class_path"].endswith("_PC_C")
-                or not is_u32(row["channel_index"]) or row["channel_index"] != opened["channel_index"]
                 or not is_u32(obj) or not obj or obj & 1 or obj == a):
             raise WireError("loadout_actor")
         if group == INVENTORY and self.roster.registry.get(obj) != ("InventoryComponent", a):

@@ -52,10 +52,10 @@ class Possession:
 
     def _value(self, row):
         actor, key = row["actor_net_guid"], row["field_name"]
-        opened = self.roster.actors.at(actor, row)
+        opened = self.roster.actors.on_channel(row)
         if (self.roster.build not in BUILDS or not opened or actor & 1 or not relevant(row)
                 or not same_coordinates(row, row)
-                or row["group_path"] != opened["class_path"] or row["channel_index"] != opened["channel_index"]):
+                or row["group_path"] != opened["class_path"]):
             raise WireError("pawn_actor")
         check_typed_column(row, "value_i64", "pawn_reference")
         if key == "PlayerState":

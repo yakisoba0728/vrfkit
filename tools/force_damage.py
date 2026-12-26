@@ -83,10 +83,7 @@ def decode(rows, build, declared, guids, actors):
             or declared.get(CNC, {}).get(slot) != (fn, crc)):
         raise WireError("damage_call")
     actor = first["actor_net_guid"]
-    opening = actors.at(actor, first)
-    label, owner = guids.get(first["object_net_guid"], (None, None))
-    if (not opening or opening["channel_index"] != first["channel_index"]
-            or owner != actor or label != "DamageHandlerComponent"):
+    if not actors.on_channel(first) or guids.get(first["object_net_guid"]) != ("DamageHandlerComponent", actor):
         raise WireError("damage_actor")
     params = declared.get(BASE + ":" + fn, {})
     result, previous = {}, -1

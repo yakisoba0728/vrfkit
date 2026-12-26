@@ -160,9 +160,8 @@ class Decoder:
     def decode(self, row):
         group, h, name = row["group_path"], row["handle"], row["field_name"]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        opened = self.actors.at(actor, row)
-        if (not opened or actor & 1 or opened["channel_index"] != row["channel_index"]
-                or self.build not in BUILDS):
+        opened = self.actors.on_channel(row)
+        if not opened or actor & 1 or self.build not in BUILDS:
             raise WireError("team_actor")
         if group == TEAM:
             if (not obj or obj & 1 or self.registry.get(obj) != ("BombTeam", actor)

@@ -45,12 +45,10 @@ def route(build, row, actors, declared, fn, slot, checksum):
     """Require an in-lifetime actor RPC with its own build and cache."""
     if not same_coordinates(row, row):
         raise WireError("cellular_route")
-    actor = row["actor_net_guid"]
-    opened = actors.at(actor, row)
+    opened = actors.on_channel(row)
     path = opened["class_path"] if opened else None
     version = build.removeprefix(PREFIX)
-    if (build not in BUILDS or version not in VERSIONS.get(path, ())
-            or row["object_net_guid"] is not None or row["channel_index"] != opened["channel_index"]
+    if (build not in BUILDS or version not in VERSIONS.get(path, ()) or row["object_net_guid"] is not None
             or row["group_path"] != path + CNC or row["handle"] != slot.get(path)
             or declared.get(path + CNC, {}).get(row["handle"]) != (fn, checksum)):
         raise WireError("cellular_route")

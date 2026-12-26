@@ -91,9 +91,8 @@ class Decoder:
                 or row["group_path"] != GROUP or row["handle"] != handle
                 or self.fields[handle] != (row["field_name"], row["compatible_checksum"])):
             raise WireError("blind_declaration")
-        opening = self.actors.at(a, row)
-        if (not opening or a & 1 or opening["channel_index"] != row["channel_index"]
-                or not obj or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
+        if (not self.actors.on_channel(row) or a & 1 or not obj or obj & 1
+                or self.registry.get(obj) != (COMPONENT, a)):
             raise WireError("blind_component")
 
     def duration(self, row):

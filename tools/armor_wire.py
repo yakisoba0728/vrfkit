@@ -300,9 +300,8 @@ class Decoder:
             if (group not in SECTION_CACHES or first["handle"] != 2 or j != i + 1
                     or not field_scope(other, None)):
                 raise WireError("armor_pair")
-        opened = self.actors.at(actor, first)
-        if (not opened or opened["class_path"] not in ITEMS
-                or opened["channel_index"] != first["channel_index"]):
+        opened = self.actors.on_channel(first)
+        if not opened or opened["class_path"] not in ITEMS:
             raise WireError("armor_actor")
         item = opened["class_path"]
         if group in (NATIVE, NATIVE + CNC) and self.version in ("11.06", "12.06", "12.07"):

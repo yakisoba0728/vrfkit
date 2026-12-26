@@ -229,9 +229,8 @@ class Decoder:
             raise WireError("report_parent")
         children = main_children(rows, "report_coordinates")
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
-        who = self.actors.at(actor, parent)
-        if (not who or who["class_path"] != OWNER or who["channel_index"] != parent["channel_index"]
-                or actor & 1 or not obj or obj & 1 or obj == actor):
+        who = self.actors.on_channel(parent)
+        if not who or who["class_path"] != OWNER or actor & 1 or not obj or obj & 1 or obj == actor:
             raise WireError("report_source")
         tree = self._array(2, PARENT[0], parent["raw_bits"], parent["bit_count"], children)
         if next(children, None) is not None:

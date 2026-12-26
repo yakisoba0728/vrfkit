@@ -47,8 +47,8 @@ class BodySignals:
     def _value(self, row):
         a, obj = row["actor_net_guid"], row["object_net_guid"]
         r = self.roster
-        actor = r.actors.at(a, row)
-        if (a not in self.bodies or not actor or a & 1 or row["channel_index"] != actor["channel_index"]
+        actor = r.actors.on_channel(row)
+        if (a not in self.bodies or not actor or a & 1
                 or not obj or obj & 1 or r.registry.get(obj) != ("InventoryComponent", a)):
             raise WireError("resource_life_actor")
         if (r.build not in self.builds or row["group_path"] != INVENTORY or row["handle"] != self.handle

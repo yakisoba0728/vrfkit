@@ -97,10 +97,9 @@ class Decoder:
     def decode(self, row):
         group, key = row["group_path"], row["field_name"]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        active = self.actors.at(actor, row)
+        active = self.actors.on_channel(row)
         if (self.build not in BUILDS or not same_coordinates(row, row)
-                or not active or actor & 1 or active["class_path"] != ACTOR.get(group)
-                or active["channel_index"] != row["channel_index"]):
+                or not active or actor & 1 or active["class_path"] != ACTOR.get(group)):
             raise WireError("charge_actor")
         if group in COMPONENT:
             if not obj or obj & 1 or self.registry.get(obj) != (COMPONENT[group], actor):

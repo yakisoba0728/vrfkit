@@ -74,8 +74,7 @@ class Equipment:
             channel = row.get("channel_index")
             if not is_u32(time_ms) or not is_u32(packet_id) or not is_u32(channel):
                 raise WireError(ROW)
-            opened = actors.at(actor, row)
-            if not opened or opened.get("channel_index") != channel:
+            if not actors.on_channel(row):
                 raise WireError(ACTOR)
 
             obj = row.get("object_net_guid")

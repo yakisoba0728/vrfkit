@@ -45,9 +45,9 @@ class Roster:
     def _value(self, row):
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         group, name = row["group_path"], row["field_name"]
-        opening = self.actors.at(actor, row)
+        opening = self.actors.on_channel(row)
         if (self.build not in BUILDS or not opening or actor & 1 or not same_coordinates(row, row)
-                or opening["channel_index"] != row["channel_index"] or not relevant(row)):
+                or not relevant(row)):
             raise WireError("combat_actor")
         if name == "UniqueId" and row["value_i64"] is not None:
             raise WireError("combat_identity_columns")

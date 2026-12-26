@@ -157,9 +157,8 @@ class Decoder:
         if group_path != CNC or slot not in self.routes:
             raise WireError("health_scope")
         fn = self.routes[slot][0]
-        opened = self.actors.at(actor, first)
-        if (not opened or not obj or actor % 2 != obj % 2 or opened["channel_index"] != first["channel_index"]
-                or (placed and opened["class_path"] is not None)
+        opened = self.actors.on_channel(first)
+        if (not opened or not obj or actor % 2 != obj % 2 or (placed and opened["class_path"] is not None)
                 or self.registry.get(obj) != ("DamageHandlerComponent", actor)):
             raise WireError("health_actor")
         actor_class = opened["class_path"]

@@ -18,9 +18,8 @@ def decode(rows, roster):
         raise WireError("kill_scope")
     parent = rows[-1][1]
     actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
-    opening = roster.actors.at(actor, parent)
+    opening = roster.actors.on_channel(parent)
     if (not same_coordinates(parent, parent) or not opening or actor not in roster.states
-            or opening["channel_index"] != parent["channel_index"]
             or not obj or obj & 1 or roster.registry.get(obj) != ("PlayerMatchStatsComponent", actor)
             or parent["group_path"] != kills.GROUP or parent["handle"] != 2
             or (parent["field_name"], parent["compatible_checksum"]) != kills.PARENT

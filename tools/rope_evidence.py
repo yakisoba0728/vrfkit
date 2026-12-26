@@ -106,8 +106,7 @@ class Evidence:
         event = users.user_values(rows, decoder.declared, decoder.registry, decoder.build)
         i, row = next((i, r) for i, r in rows if r["field_name"] == "ChangeId")
         actor = row["actor_net_guid"]
-        opening = decoder.actors.at(actor, row)
-        if not opening or opening["channel_index"] != row["channel_index"]:
+        if not decoder.actors.on_channel(row):
             raise WireError("rope_user_actor")
         self.changes[actor, row["time_ms"], row["packet_id"]].append(i)
         return event

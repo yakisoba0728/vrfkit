@@ -66,9 +66,9 @@ def _read(row, handle, declarations, actors):
             or (row["field_name"], row["compatible_checksum"]) != MEMBER
             or declared.members.get(group, {}).get(handle) != MEMBER):
         raise WireError("respawn_declaration")
-    opened = actors[scope].at(actor, row)
+    opened = actors[scope].on_channel(row)
     if (not actor or actor & 1 or not opened or opened["class_path"] != group
-            or opened["channel_index"] != row["channel_index"] or row["object_net_guid"] is not None):
+            or row["object_net_guid"] is not None):
         raise WireError("respawn_actor")
     check_typed_column(row, "value_i64", "respawn_columns")
     value = scalar(row, "<i", "value_i64")

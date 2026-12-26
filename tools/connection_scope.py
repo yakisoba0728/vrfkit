@@ -128,8 +128,8 @@ class Scope:
                 or any(not is_u32(row[k]) for k in
                        ("packet_id", "time_ms", "channel_index", "handle", "compatible_checksum", "bit_count"))):
             raise WireError("connection_origin")
-        opened = self.actors.at(actor, row)
-        if not opened or opened["class_path"] != row["group_path"] or opened["channel_index"] != row["channel_index"]:
+        opened = self.actors.on_channel(row)
+        if not opened or opened["class_path"] != row["group_path"]:
             raise WireError("connection_actor")
 
     def reference(self, row):

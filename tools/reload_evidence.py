@@ -81,9 +81,8 @@ class Equipment:
 
     def _value(self, row):
         actor, name, obj = row["actor_net_guid"], row["field_name"], row["object_net_guid"]
-        opened = self.decoder.actors.at(actor, row)
-        if (not opened or actor & 1 or not same_coordinates(row, row)
-                or opened["channel_index"] != row["channel_index"] or self.decoder.build not in BUILDS):
+        opened = self.decoder.actors.on_channel(row)
+        if not opened or actor & 1 or not same_coordinates(row, row) or self.decoder.build not in BUILDS:
             raise WireError("equipment_actor")
         check_typed_column(row, "value_i64", "equipment_projection")
         if name == "Owner":

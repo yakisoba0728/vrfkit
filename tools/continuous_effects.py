@@ -166,8 +166,8 @@ class Decoder:
 
     def _target(self, first, members, client):
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
-        opened = self.actors.at(actor, first)
-        if not opened or opened["channel_index"] != first["channel_index"]:
+        opened = self.actors.on_channel(first)
+        if not opened:
             raise WireError("effect_actor")
         if client:
             if obj is not None or actor & 1 or opened["class_path"] + SUFFIX != first["group_path"]:

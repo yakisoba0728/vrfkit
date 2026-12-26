@@ -144,8 +144,8 @@ class Decoder:
             raise WireError("spike_build_or_rows")
         row = rows[0][1]
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
-        opened = self.actors.at(actor, row)
-        if not same_coordinates(row, row) or not opened or actor & 1 or opened["channel_index"] != row["channel_index"]:
+        opened = self.actors.on_channel(row)
+        if not same_coordinates(row, row) or not opened or actor & 1:
             raise WireError("spike_actor")
         group, h, name = row["group_path"], row["handle"], row["field_name"]
         if group == CACHE:

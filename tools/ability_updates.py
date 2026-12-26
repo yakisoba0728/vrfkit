@@ -154,9 +154,8 @@ class Decoder:
             raise WireError("cast_parent")
         children = main_children(rows, "cast_position")
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
-        who = self.roster.actors.at(actor, parent)
-        if (not who or actor & 1 or not who["class_path"].endswith("_PC_C")
-                or who["channel_index"] != parent["channel_index"] or not obj or obj & 1
+        who = self.roster.actors.on_channel(parent)
+        if (not who or actor & 1 or not who["class_path"].endswith("_PC_C") or not obj or obj & 1
                 or obj == actor or self.roster.registry.get(obj) != (COMPONENT, actor)):
             raise WireError("cast_component")
         tree = self._array(2, ARRAY, parent["raw_bits"], parent["bit_count"], children, last)
