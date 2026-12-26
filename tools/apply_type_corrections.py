@@ -17,6 +17,7 @@ import fnmatch
 import re
 import sys
 from collections import Counter
+from itertools import product
 from pathlib import Path
 
 from atomic_io import atomic_write_text, console
@@ -26,10 +27,12 @@ TABLE_RS = Path(__file__).parent.parent / "crates" / "vrf-decode" / "src" / "tab
 
 
 def pins(spec) -> list[tuple[str, str, str]]:
-    """`(group, field, FieldType::T)` rows from `(group, T, field or fields)`."""
-    return [(group, field, f"FieldType::{ftype}")
-            for group, ftype, fields in spec
-            for field in ((fields,) if isinstance(fields, str) else fields)]
+    """Expand (groups, T, fields) in group then field order. A string is one name."""
+    def names(value):
+        return (value,) if isinstance(value, str) else value
+
+    return [(group, field, f"FieldType::{ftype}") for groups, ftype, fields in spec
+            for group, field in product(names(groups), names(fields))]
 
 
 def rep_movement(rotation: str, location: str) -> str:
@@ -41,6 +44,7 @@ BYTE_WHOLE = rep_movement("ByteComponents", "RoundWholeNumber")
 TIMED_BOMB = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
 COMP_BOMB_EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
 DAMAGE = "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_"
+DAMAGE_CALLS = (DAMAGE + "Base", DAMAGE + "Point")
 
 #: Gekko's Wingman, the table's one two-decimal ReplicatedMovement (the other
 #: pawns are scoped): its first update is 100x the actors.parquet spawn on all
@@ -78,13 +82,13 @@ CORRECTIONS = pins([
     # "215"/"216" are hardcoded FName indices, not handles: on every group that
     # sends them they carry 1710918439 / 4109980037 at 3 bits and decode to 3
     # and 1. The weapon groups are WEAPON_PINS.
-    *[(group, "EnumRemainingBits", ("215", "216")) for group in (
+    ((
         TIMED_BOMB,
         "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C",
         "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C",
         "/Script/ShooterGame.OwnerExclusivePlayerInfo",
         character_asset("Phoenix/S0/Ability_Q/Production/Projectile_Phoenix_Q_FlameWall_ThroughWall"),
-    )],
+    ), "EnumRemainingBits", ("215", "216")),
     # 32 bits on all 32,978,229 rows in 42 character/pawn groups (714 exports):
     # a finite, actor-monotonic Float in seconds of server time, offset from
     # replay time per file (~10 s on 672 of 714), so estimate the offset.
@@ -94,8 +98,8 @@ CORRECTIONS = pins([
     ("*SmokeScreen*", BYTE_WHOLE, "ReplicatedMovement"),
     (SEEKER_NADE_GROUP, rep_movement("ShortComponents", "RoundTwoDecimals"),
      "ReplicatedMovement"),
-    *[(group, BYTE_WHOLE, "ReplicatedMovement") for group in GAME_OBJECT_BYTE_ROTATOR_GROUPS],
-    *[(group, "Int64", "EffectID") for group in EFFECT_ID_INT64],
+    (GAME_OBJECT_BYTE_ROTATOR_GROUPS, BYTE_WHOLE, "ReplicatedMovement"),
+    (EFFECT_ID_INT64, "Int64", "EffectID"),
     # No row is 8 bits: the only two payloads, 97 and 105 bits, are the inline
     # FNames "Red" and "Blue", which an independent reader consumes exactly on
     # all 748,381 rows. The team name as sent, mapped to no side.
@@ -104,10 +108,8 @@ CORRECTIONS = pins([
     # are 8/16/24 bits and even (dynamic NetGUIDs), 114 of 115 resolving to a
     # weapon. Scales: impact location whole units, origin two decimals,
     # direction and normal unit vectors.
-    (DAMAGE + "Base", "ObjectNetGuid", "EquippableUsed"),
-    (DAMAGE + "Point", "ObjectNetGuid", "EquippableUsed"),
-    (DAMAGE + "Base", "VectorNetQuantize { scale: 100 }", "DamageOrigin"),
-    (DAMAGE + "Point", "VectorNetQuantize { scale: 100 }", "DamageOrigin"),
+    (DAMAGE_CALLS, "ObjectNetGuid", "EquippableUsed"),
+    (DAMAGE_CALLS, "VectorNetQuantize { scale: 100 }", "DamageOrigin"),
     (DAMAGE + "Point", "VectorNetQuantize { scale: 1 }",
      ("DamageImpactLocation", "DamageImpactBoneRelativeLocation")),
     (DAMAGE + "Point", "VectorNetQuantizeNormal", ("DamageDirection", "DamageImpactNormal")),
@@ -124,10 +126,7 @@ CORRECTIONS = pins([
     # non-zero values are odd (static), each resolving to one of 190 FXC_*
     # finisher classes; Context's are even and resolve to a *_PC_C pawn on
     # 62,162 of 62,162. The handle drifts by build, so the name keys it.
-    (DAMAGE + "Base", "ObjectNetGuid",
-     ("DeathMontageEffectOverride", "DeathMontageEffectOverrideContext")),
-    (DAMAGE + "Point", "ObjectNetGuid",
-     ("DeathMontageEffectOverride", "DeathMontageEffectOverrideContext")),
+    (DAMAGE_CALLS, "ObjectNetGuid", ("DeathMontageEffectOverride", "DeathMontageEffectOverrideContext")),
     # No DamagedBone pin: its FName decodes, 9-bit hardcoded names included
     # (177 of 581 payloads).
 ])
@@ -137,13 +136,27 @@ CORRECTIONS = pins([
 WEAPON_PINS = pins([("/Game/Equippables/*", "EnumRemainingBits", ("215", "216"))])
 
 BOMB_PLAYER_STATE = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
-TIDAL_WAVE_CHUNK = (character_asset("Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk"))
+BOMB_STATE = "/Game/GameModes/Bomb/BombGameState.BombGameState_C"
+COMBAT_REPORT = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C"
+VO_TEAM = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam"
+VO_ALL = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll"
+TAKE_CONTROL = character_asset("States/PossessableActorComponent") + ":SetRotation"
+HAWK_SOURCE = character_asset("Guide/S0/Ability_E/GameObject_Guide_E_HawkFlash_FlashSource")
+EQUIPMENT = ("/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C", "/Game/Equippables/*",
+             character_asset("Gumshoe/S0/Ability_4/Ability_Gumshoe_4_CageTrap"))
+LOCAL_EFFECT = "/Script/ShooterGame.LocationalEffectManagerComponent:ClientPlayOneShotEffectAtLocation"
+REPLAY_EFFECTS = ("/Script/ShooterGame.ReplayEffectComponent:ReplayPlayOneShotEffectAtLocation",
+                  "/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect",
+                  "/Script/ShooterGame.EffectManagerComponent:ReplayRecordContinuousEffect")
+CLIENT_CONTINUOUS = "/Script/ShooterGame.AresEquippable:MulticastPlayContinuousEffectFromClient"
+CLIENT_ONE_SHOT = "/Script/ShooterGame.AresEquippable:MulticastPlayOneShotEffectFromClient"
+TIDAL_WAVE_CHUNK = character_asset("Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk")
 FLAME_WALL = ("/Game/Characters/Phoenix/S0/Ability_Q/Production/"
               "GameObject_Phoenix_Q_FlameWallManager_Production."
               "GameObject_Phoenix_Q_FlameWallManager_Production_C:MulticastAddSmokeScreenPoint")
 FORCE_MODULE = "/Script/ShooterGame.ForceModuleManagerComponent:NetMulticastApplyForceModule"
-ABILITY_STATS = (character_asset("_Core/Comp_AbilityStatisticsReplicator"))
-HAWK_FLASH = (character_asset("Guide/S0/Ability_E/Projectile_Guide_E_HawkFlash"))
+ABILITY_STATS = character_asset("_Core/Comp_AbilityStatisticsReplicator")
+HAWK_FLASH = character_asset("Guide/S0/Ability_E/Projectile_Guide_E_HawkFlash")
 INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 
 #: Fields no declaration types, typed anyway. The bar is higher than for a
@@ -165,7 +178,7 @@ INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 #: * ZoomMultiplierComponent CooldownOption/TransitionState: 2 bits, where
 #:   width cannot tell an enum from a SerializedInt.
 #: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01.
-CLAY_SATCHEL = (character_asset("Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming"))
+CLAY_SATCHEL = character_asset("Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming")
 
 ADDITIONS = pins([
     # Attachment offsets: all 27,506 vectors (111823753) and 23,389 short
@@ -175,13 +188,11 @@ ADDITIONS = pins([
     (CLAY_SATCHEL, "RotationShort", "RotationOffset"),
     # Both declared CombatReport handles: all 84,867 payloads consume exactly
     # as packed NetGUIDs and resolve to icon paths; no other group is admitted.
-    ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
-     "ObjectNetGuid", "DamageIcon"),
+    (COMBAT_REPORT, "ObjectNetGuid", "DamageIcon"),
     # HUDConfig on the same group: all 2,354,093 rows consume exactly as one
     # packed NetGUID and every one resolves to a HUD-config class path; the
     # same name on other groups stays untyped.
-    ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
-     "ObjectNetGuid", "HUDConfig"),
+    (COMBAT_REPORT, "ObjectNetGuid", "HUDConfig"),
     # Crosshair settings, each decoded with exact consumption on 13.01-13.05
     # payloads. B also names a 32-bit property (checksum 943211507), so it is
     # typed by exact identity in tools/fixtures/scoped_type_evidence.json.
@@ -205,12 +216,11 @@ ADDITIONS = pins([
     (TIDAL_WAVE_CHUNK + ":MulticastInitialize", "ObjectNetGuid", "PreviousChunk"),
     (TIDAL_WAVE_CHUNK + ":MulticastWallStartLinger", "Double", "LingerWallStopPosition"),
     (TIDAL_WAVE_CHUNK + ":MulticastWallStartLinger", "Bool", "FinalEndpointReached"),
-    ("/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave."
-     "GameObject_Mage_X_TidalWave_C:MulticastStopWave", "Bool", "FinalEndpointReached"),
+    (character_asset("Mage/S0/Ability_X/GameObject_Mage_X_TidalWave") + ":MulticastStopWave",
+     "Bool", "FinalEndpointReached"),
     # 246 rows: 126 of 16 bits resolve as IntPacked to a *Ceremony_C actor
     # (126/126), 120 are the 8-bit null written at round start; none is odd.
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C", "ObjectNetGuid",
-     "ChosenCeremonyForRound"),
+    (BOMB_STATE, "ObjectNetGuid", "ChosenCeremonyForRound"),
     # Phoenix's wall: every row 192 bits (3 x f64); Translation reads as map
     # coordinates and Scale3D is (1, 1, 1) on every row. Its checksums differ from
     # Viper's, so the checksum fallback cannot carry Viper's types over. Its
@@ -220,15 +230,8 @@ ADDITIONS = pins([
     # 3 + 16 x (flags set), which only RotationShort produces, consumed exactly;
     # the named twin ReplayPlayContinuousEffectAtLocation.Rotation is RotationShort.
     # The other `249` (747197698, below) is an FTransform's FQuat.
-    ("/Script/ShooterGame.LocationalEffectManagerComponent:ClientPlayOneShotEffectAtLocation",
-     "RotationShort", "249"),
-    ("/Script/ShooterGame.ReplayEffectComponent:ReplayPlayContinuousEffectAtLocation",
-     "RotationShort", "249"),
-    ("/Script/ShooterGame.ReplayEffectComponent:ReplayPlayOneShotEffectAtLocation",
-     "RotationShort", "249"),
-    ("/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect", "RotationShort", "249"),
-    ("/Script/ShooterGame.EffectManagerComponent:ReplayRecordContinuousEffect",
-     "RotationShort", "249"),
+    ((LOCAL_EFFECT, "/Script/ShooterGame.ReplayEffectComponent:ReplayPlayContinuousEffectAtLocation",
+      *REPLAY_EFFECTS), "RotationShort", "249"),
     # A seed: 120,853 rows of 32 bits, 120,852 distinct over the full range.
     # Int32 follows FRandomStream's int32 seed.
     ("/Script/ShooterGame.NetworkedRandomNumberGeneratorComponent", "Int32",
@@ -246,14 +249,12 @@ ADDITIONS = pins([
     ("/Script/ShooterGame.FiniteSpeedMovementComponent", "Float", "MaximumRange"),
     # A movement clock: 32 bits on all 4,571,175 rows (714 exports), a finite
     # Float monotonic per actor; its epoch (actor spawn or not) is not established.
-    ("/Script/ShooterGame.FiniteSpeedMovementComponent", "Float", "ServerMovementTime"),
-    ("/Script/ShooterGame.SplineMovementComponent", "Float", "ServerMovementTime"),
-    ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent", "Float",
-     "ServerMovementTime"),
-    (character_asset("Components/Comp_Projectile_FloatCurveMovement"), "Float", "ServerMovementTime"),
+    (("/Script/ShooterGame.FiniteSpeedMovementComponent", "/Script/ShooterGame.SplineMovementComponent",
+      "/Script/ShooterGame.PrecalculatedProjectileMovementComponent",
+      character_asset("Components/Comp_Projectile_FloatCurveMovement")), "Float", "ServerMovementTime"),
     # ReplayLastTransformUpdateTimeStamp on nine pawn groups that lacked it; the
     # evidence is at its /Game/Characters/ correction.
-    *[(group, "Float", "ReplayLastTransformUpdateTimeStamp") for group in (
+    ((
         character_asset("Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile"),
         character_asset("Clay/S0/Ability_E/Pawn_Clay_E_Boomba"),
         character_asset("Guide/S0/Ability_Q/Pawn_Guide_Q_PossessableScout"),
@@ -263,7 +264,7 @@ ADDITIONS = pins([
         character_asset("Pine/S0/Ability_E/Pawn_Pine_E_RadEater"),
         character_asset("Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC"),
         character_asset("Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2"),
-    )],
+    ), "Float", "ReplayLastTransformUpdateTimeStamp"),
     # Live per-player credits, 32-bit LE i32 on every row: Money is 800 on all
     # ten actors at pistol-round start and 0..9000 in steps of 50;
     # StartOfRoundMoney 800 for active players, else 0; TotalMoneyGranted cumulative.
@@ -348,26 +349,15 @@ ADDITIONS = pins([
     # `Transform: FTransform -> Rotation: FQuat`); W is not sent, sqrt(1 - |xyz|^2):
     # all 12,698,371 rows are 192 bits with |xyz| <= 1. Its value_str is the
     # quaternion's (x,y,z), not Euler angles.
-    *[(group, "VectorDouble", "248") for group in (
-        "/Script/ShooterGame.LocationalEffectManagerComponent:ClientPlayOneShotEffectAtLocation",
-        "/Script/ShooterGame.ReplayEffectComponent:ReplayPlayOneShotEffectAtLocation",
-        "/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect",
-        "/Script/ShooterGame.EffectManagerComponent:ReplayRecordContinuousEffect",
-    )],
-    *[(group, "VectorDouble", ("249", "Translation", "Scale3D")) for group in (
-        "/Script/ShooterGame.EffectManagerComponent:MulticastPlayContinuousEffect",
-        "/Script/ShooterGame.AresEquippable:MulticastPlayContinuousEffectFromClient",
-        "/Script/ShooterGame.EffectManagerComponent:MulticastPlayOneShotEffect",
-        "/Script/ShooterGame.AresEquippable:MulticastPlayOneShotEffectFromClient",
-    )],
+    ((LOCAL_EFFECT, *REPLAY_EFFECTS), "VectorDouble", "248"),
+    (("/Script/ShooterGame.EffectManagerComponent:MulticastPlayContinuousEffect", CLIENT_CONTINUOUS,
+      "/Script/ShooterGame.EffectManagerComponent:MulticastPlayOneShotEffect", CLIENT_ONE_SHOT),
+     "VectorDouble", ("249", "Translation", "Scale3D")),
     # The holder's EffectManager (checksum 1051633025): 3,112,054 rows at 16/24
     # bits, exact IntPacked, every value resolving to an `EffectManager` whose
     # outer is the pawn holding the weapon. Both twins: typing one leaves the
     # other raw at 0 decode errors.
-    ("/Script/ShooterGame.AresEquippable:MulticastPlayContinuousEffectFromClient",
-     "ObjectNetGuid", "EffectManagerComponent"),
-    ("/Script/ShooterGame.AresEquippable:MulticastPlayOneShotEffectFromClient",
-     "ObjectNetGuid", "EffectManagerComponent"),
+    ((CLIENT_CONTINUOUS, CLIENT_ONE_SHOT), "ObjectNetGuid", "EffectManagerComponent"),
     # The same FQuat under `SpawnTransform` (1874998526): 183,577 rows, all 192
     # bits, |xyz| <= 1. The vectors after it are 3 x f64 too; PlantLocation and
     # BombLocation report byte-identical coordinates on all 9 plants.
@@ -507,12 +497,11 @@ ADDITIONS = pins([
 
     # Measured checksum donors: each checksum reproduces from the name + C++ type
     # and every sampled row consumes exactly as the listed FieldType (29 builds).
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Int32", "RandomSeed"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Bool", "ToAllies"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Bool", "ToSelf"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Double", "MustBeInRangeToStart"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll", "Bool", "ToEnemies"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll", "Double", "Must Be in Range to Start"),
+    (VO_TEAM, "Int32", "RandomSeed"),
+    (VO_TEAM, "Bool", ("ToAllies", "ToSelf")),
+    (VO_TEAM, "Double", "MustBeInRangeToStart"),
+    (VO_ALL, "Bool", "ToEnemies"),
+    (VO_ALL, "Double", "Must Be in Range to Start"),
     ("/Script/ShooterGame.SlotModifierComponent", "ObjectNetGuid", "Inventory"),
     ("/Script/ShooterGame.AresGameStateBase:MulticastResetForRespawn", "ObjectNetGuid", "ShooterCharacter"),
     ("/Script/ShooterGame.ShooterGameState:MulticastEnterPlayspace", "ObjectNetGuid", "PlayspaceComponent"),
@@ -524,65 +513,63 @@ ADDITIONS = pins([
     ("/Script/ShooterGame.OwnerExclusivePlayerInfo", "Int32", "StartOfRoundMoneyCache"),
     ("/Game/Audio/Core/AmbientAudio.AmbientAudio_C:MulticastPlayAmbientAudio", "Int32", "RandomInt"),
     ("/Script/ShooterGame.OwnerExclusivePlayerInfo", "Int32", "StartOfRoundLoadoutValueCache"),
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm", "ObjectNetGuid", "CallingCharacter"),
+    (BOMB_STATE + ":SoundTheAlarm", "ObjectNetGuid", "CallingCharacter"),
     (character_asset("Smonk/Smonk_PC"), "Bool", "bShouldUseMeshMaterialManager"),
     ("/Script/ShooterGame.AresWorldSettings", "Float", "TimeDilation"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Double", "InitialDelay"),
-    ("/Game/Characters/States/PossessableActorComponent.PossessableActorComponent_C:SetRotation", "RotationShort", "InControlRotation"),
-    ("/Game/Characters/States/PossessableActorComponent.PossessableActorComponent_C:SetRotation", "ObjectNetGuid", "PossessingController"),
-    ("/Game/Characters/States/PossessableActorComponent.PossessableActorComponent_C:SetRotation", "ObjectNetGuid", "OriginalPawn"),
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C", "Bool", "bShouldPerformanceInstabilityTrackingBeEnabled"),
+    (VO_TEAM, "Double", "InitialDelay"),
+    (TAKE_CONTROL, "RotationShort", "InControlRotation"),
+    (TAKE_CONTROL, "ObjectNetGuid", ("PossessingController", "OriginalPawn")),
+    (BOMB_STATE, "Bool", "bShouldPerformanceInstabilityTrackingBeEnabled"),
     ("/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C", "ObjectNetGuid", "AssignedTeamState"),
     ("/Script/ShooterGame.SplineMovementComponent", "Float", "ServerPosition"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Bool", "WaitsOnAnnouncer"),
+    (VO_TEAM, "Bool", "WaitsOnAnnouncer"),
     ("/Script/ShooterGame.CharacterPrerequisiteComponent", "ObjectNetGuid", "ComponentReference"),
     ("/Script/ShooterGame.FiniteSpeedMovementComponent", "Float", "ProjectileGravityScale"),
     ("/Script/ShooterGame.StealthComponent", "Bool", "bStealthIsActive"),
     ("/Script/ShooterGame.AbilityTrackingComponent", "Bool", "bHasTrackedSubobjects"),
-    ("/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam", "Double", "QueueTimeout"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombPickedUpRPC", "ObjectNetGuid", "NewBombHolder"),
+    (VO_TEAM, "Double", "QueueTimeout"),
+    (COMP_BOMB_EVENTS + ":BombPickedUpRPC", "ObjectNetGuid", "NewBombHolder"),
     ("/Game/Equippables/Bomb/BombEquippable.BombEquippable_C:MulticastPlayBombPickedUpAudio", "ObjectNetGuid", "NewCharacter"),
     (character_asset("Components/Comp_Ability_CooldownComponent"), "Double", "DEPRECATED_CooldownSeconds"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombDroppedRPC", "ObjectNetGuid", "OldBombHolder"),
-    ("/Game/Characters/States/PossessableActorComponent.PossessableActorComponent_C:SetRotation", "Bool", "ClearPossessingController"),
+    (COMP_BOMB_EVENTS + ":BombDroppedRPC", "ObjectNetGuid", "OldBombHolder"),
+    (TAKE_CONTROL, "Bool", "ClearPossessingController"),
     ("/Script/ShooterGame.BlueprintResourceVisualizationComponent", "ObjectNetGuid", "Icon"),
     (character_asset("BountyHunter/S0/Ability_E/Ability_E_BountyHunter_ReconDivebomb"),
      "Bool", "ProjectileHasBeenDestroyed"),
     ("/Script/ShooterGame.StealthComponent", "Bool", "bReplicates"),
     ("/Script/ShooterGame.CustomPath:MulticastAddPoint", "VectorDouble", "NewPoint"),
-    ("/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C:CallPlayerMovingInSlowField", "Bool", "PlayerMovingInSlowField"),
+    (character_asset("Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production") + ":CallPlayerMovingInSlowField", "Bool", "PlayerMovingInSlowField"),
     ("/Script/ShooterGame.SimpleVisualTimelineStealthComp", "Bool", "bCanBeConcealed"),
     ("/Script/ShooterGame.AresWorldSettings", "Float", "WorldGravityZ"),
     ("/Script/ShooterGame.GameFeatureTogglesComponent", "Bool", "bMegapacketApplied"),
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C", "Bool", "bReplicatedHasBegunPlay"),
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C", "Bool", "bBotDesiredCharactersReady"),
+    (BOMB_STATE, "Bool", ("bReplicatedHasBegunPlay", "bBotDesiredCharactersReady")),
     ("/Script/ShooterGame.SyncedTimerComponent:MulticastSetNetExpireTime", "Float", "NewNetExpireTime"),
     ("/Script/ShooterGame.ShooterCharacter:MulticastItemPickedUp", "Bool", "bCurrentWasDropped"),
-    ("/Game/GameModes/Bomb/BombGameState.BombGameState_C", "Int32", "ElapsedTime"),
+    (BOMB_STATE, "Int32", "ElapsedTime"),
     ("/Game/Voting/Surrender/SurrenderNoOption.SurrenderNoOption_C", "Int32", "Votes"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombPlantStartRPC", "ObjectNetGuid", "Planter"),
+    (COMP_BOMB_EVENTS + ":BombPlantStartRPC", "ObjectNetGuid", "Planter"),
     (character_asset("AggroBot/S0/ReclaimOrbs/GameObject_Aggrobot_Reclaim_Orb_Turret"), "Bool", "bHidden"),
     (character_asset("Components/Comp_Ability_ReclaimableUsable"), "Bool", "bIsUsable"),
     (character_asset("Killjoy/S0/Ability_E/Ability_Killjoy_E_Turret"), "ObjectNetGuid", "Turret"),
-    ("/Game/Characters/Guide/S0/Ability_E/GameObject_Guide_E_HawkFlash_FlashSource.GameObject_Guide_E_HawkFlash_FlashSource_C:MultiCastSetMinimapPulse", "Bool", "Pulsate"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombDefuseStartRPC", "ObjectNetGuid", "Defuser"),
+    (HAWK_SOURCE + ":MultiCastSetMinimapPulse", "Bool", "Pulsate"),
+    (COMP_BOMB_EVENTS + ":BombDefuseStartRPC", "ObjectNetGuid", "Defuser"),
     ("/Script/ShooterGame.BaseTeamState", "ObjectNetGuid", "TeamExclusiveTeamInfo"),
     (character_asset("Terra/S0/Ability_E/Ability_Terra_E_RewindTime"), "Bool", "bIsRecording"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombCarrierKilledRPC", "ObjectNetGuid", "OldCarrier"),
+    (COMP_BOMB_EVENTS + ":BombCarrierKilledRPC", "ObjectNetGuid", "OldCarrier"),
     ("/Game/Voting/Surrender/SurrenderVote.SurrenderVote_C", "Float", "TotalTimeForCurrentState"),
     ("/Script/ShooterGame.TeamExclusiveTeamInfo", "ObjectNetGuid", "TeamState"),
     ("/Game/Voting/Surrender/SurrenderNoOption.SurrenderNoOption_C", "Int32", "VotesNeeded"),
     ("/Script/ShooterGame.SpawnActorStateComponent:MulticastConfirmActorSpawned", "ObjectNetGuid", "SpawnedActor"),
     ("/Script/ShooterGame.AbilityRadiusComponent", "Float", "RuntimeRadius"),
-    ("/Script/ShooterGame.ForceModuleManagerComponent:NetMulticastApplyForceModule", "ObjectNetGuid", "ContextActor"),
+    (FORCE_MODULE, "ObjectNetGuid", "ContextActor"),
     ("/Script/ShooterGame.StealthComponent", "ObjectNetGuid", "SubscribedToComponent"),
-    ("/Game/Characters/Wushu/S0/Ability_X/Comp_Wushu_X_DaggerResource.Comp_Wushu_X_DaggerResource_C:Multicast Update Daggers", "Int32", "DaggersRemaining"),
+    (character_asset("Wushu/S0/Ability_X/Comp_Wushu_X_DaggerResource") + ":Multicast Update Daggers", "Int32", "DaggersRemaining"),
     ("/Script/ShooterGame.SpawnActorStateComponent:MulticastConfirmActorSpawned", "Bool", "bValidActor"),
     (character_asset("Terra/S0/Ability_E/Ability_Terra_E_RewindTime"), "VectorDouble", "RewindEndPointLocation"),
     (character_asset("AggroBot/S0/ReclaimOrbs/GameObject_Aggrobot_Reclaim_Orb_Turret"), "VectorDouble", "Position"),
     (character_asset("Rift/S0/Ability_X/GameObject_Rift_X_Markers"), "Bool", ("Is Placed In World", "IsOwnerAlive")),
     (character_asset("Terra/S0/Ability_E/Ability_Terra_E_RewindTime"), "Bool", "bIsRewinding"),
-    ("/Game/Characters/Guide/S0/Ability_E/GameObject_Guide_E_HawkFlash_FlashSource.GameObject_Guide_E_HawkFlash_FlashSource_C:Multicast Set Flash Duration", "Double", "MaxFlashDuration"),
+    (HAWK_SOURCE + ":Multicast Set Flash Duration", "Double", "MaxFlashDuration"),
     ("/Script/ShooterGame.InPerilHandlerComponent:Multicast_OnInPerilAttributeChanged", "ObjectNetGuid", "AbilitySystem"),
     (character_asset("Rift/Global/Comp_Rift_TargetingPawnHandler"), "ObjectNetGuid", "SpawnedTargetingForm"),
     ("/Game/GameModes/Bomb/BombDetonationActor.BombDetonationActor_C:ReplicateBombHit", "ObjectNetGuid", "HitCharacter"),
@@ -591,29 +578,25 @@ ADDITIONS = pins([
     (character_asset("Terra/S0/Ability_E/Ability_Terra_E_RewindTime"), "Double", "RewindPathSplineLength"),
     (character_asset("Nox/S0/Ability_E/Ability_Nox_FlashTrap"), "ObjectNetGuid", "FlashTrap"),
     (character_asset("BountyHunter/S0/Global/Trails/Path_BountyHunter_Trail"), "ObjectNetGuid", "TrackedActor"),
-    ("/Game/Characters/Grenadier/S0/Ability_E/Gameobject_Grenadier_E_SuppressionPulse.Gameobject_Grenadier_E_SuppressionPulse_C:Expand Sphere", "Double", "Time to Expand"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombDefuseCheckpointReachedRPC", "Int32", "CheckpointNumber"),
-    ("/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombDefuseCheckpointReachedRPC", "Double", "Progress"),
+    (character_asset("Grenadier/S0/Ability_E/Gameobject_Grenadier_E_SuppressionPulse") + ":Expand Sphere", "Double", "Time to Expand"),
+    (COMP_BOMB_EVENTS + ":BombDefuseCheckpointReachedRPC", "Int32", "CheckpointNumber"),
+    (COMP_BOMB_EVENTS + ":BombDefuseCheckpointReachedRPC", "Double", "Progress"),
     ("/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C:ForceRegenPoolUpdate", "Double", "RegenPool"),
     ("/Script/ShooterGame.MeleeAttackStateComponent:MulticastHitImpact", "Bool", "bWasBackstab"),
-    ("/Game/Characters/States/StateComponent_TimedState_WaitForKill.StateComponent_TimedState_WaitForKill_C:MulticastKill", "ObjectNetGuid", "KilledActor"),
-    ("/Game/Characters/Breach/S0/Ability_E/GameObject_Breach_E_SweetSpotFissure.GameObject_Breach_E_SweetSpotFissure_C:SetSizeFromCharge", "Double", "ChargePercent"),
+    (character_asset("States/StateComponent_TimedState_WaitForKill") + ":MulticastKill", "ObjectNetGuid", "KilledActor"),
+    (character_asset("Breach/S0/Ability_E/GameObject_Breach_E_SweetSpotFissure") + ":SetSizeFromCharge", "Double", "ChargePercent"),
     ("/Script/ShooterGame.ReadyingStateComponent", "Bool", "bAlwaysFastEquipNormalSpeed"),
     ("/Game/Interactable/RespawningDestructible.RespawningDestructible_C:OnDie", "ObjectNetGuid", "DamageCauser"),
     (character_asset("BountyHunter/S0/Global/Trails/Path_BountyHunter_Trail"), "Int32", "OptionalID"),
     ("/Script/ShooterGame.InPerilHandlerComponent:Multicast_OnInPerilAttributeChanged", "Float", "NewValue"),
     ("/Script/ShooterGame.InPerilHandlerComponent:Multicast_OnInPerilAttributeChanged", "Float", "OldValue"),
-    ("/Game/Characters/Iris/S0/Ability_4/Ability_Iris_Thumper.Ability_Iris_Thumper_C:SetAnimSwapEffectData", "Bool", "UsingAltAnims"),
+    (character_asset("Iris/S0/Ability_4/Ability_Iris_Thumper") + ":SetAnimSwapEffectData", "Bool", "UsingAltAnims"),
     # AttachComponent: checksum 924082277 reproduces as a U*Component* pointer;
     # 226,169 rows over 234 groups and all 29 builds are exact IntPacked NetGUIDs.
-    ("/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C", "ObjectNetGuid", "AttachComponent"),
-    ("/Game/Equippables/*", "ObjectNetGuid", "AttachComponent"),
-    (character_asset("Gumshoe/S0/Ability_4/Ability_Gumshoe_4_CageTrap"), "ObjectNetGuid", "AttachComponent"),
+    (EQUIPMENT, "ObjectNetGuid", "AttachComponent"),
     # CosmeticRandomSeed: checksum 2863861815 reproduces as int32; 155,367 rows
     # over 210 groups and all 29 builds are exactly 32 bits.
-    ("/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C", "Int32", "CosmeticRandomSeed"),
-    ("/Game/Equippables/*", "Int32", "CosmeticRandomSeed"),
-    (character_asset("Gumshoe/S0/Ability_4/Ability_Gumshoe_4_CageTrap"), "Int32", "CosmeticRandomSeed"),
+    (EQUIPMENT, "Int32", "CosmeticRandomSeed"),
     # UniqueId: checksum 1496955607 reproduces as FUniqueNetIdRepl; 14,356 rows
     # on 28 builds are 408 bits (prefix 248, type FString "Riot", UUID FString).
     (BOMB_PLAYER_STATE, "UniqueNetIdRepl", "UniqueId"),

@@ -129,15 +129,9 @@ OBJECT_UNREPRODUCED = "object class not among the candidates, or a nested member
 #: here stops the run (exit 2): it would otherwise be silently untestable.
 CPP_TYPES = {
     "Bool": FieldTypeSpec(("bool", "uint8"), NOT_REPRODUCED),
-    "Byte": FieldTypeSpec(("uint8",), ENUM_CAPABLE),
-    "EnumByte": FieldTypeSpec(("uint8",), ENUM_CAPABLE),
-    "EnumRemainingBits": FieldTypeSpec(("uint8",), ENUM_CAPABLE),
-    "Int32": FieldTypeSpec(("int32",), NOT_REPRODUCED),
-    "UInt32": FieldTypeSpec(("uint32",), NOT_REPRODUCED),
-    "Int64": FieldTypeSpec(("int64",), NOT_REPRODUCED),
-    "UInt64": FieldTypeSpec(("uint64",), NOT_REPRODUCED),
-    "Float": FieldTypeSpec(("float",), NOT_REPRODUCED),
-    "Double": FieldTypeSpec(("double",), NOT_REPRODUCED),
+    **dict.fromkeys(("Byte", "EnumByte", "EnumRemainingBits"), FieldTypeSpec(("uint8",), ENUM_CAPABLE)),
+    **{type_: FieldTypeSpec((type_.lower(),), NOT_REPRODUCED)
+       for type_ in ("Int32", "UInt32", "Int64", "UInt64", "Float", "Double")},
     "FString": FieldTypeSpec(("FString",), NOT_REPRODUCED),
     "UniqueNetIdRepl": FieldTypeSpec(("FUniqueNetIdRepl",), NOT_REPRODUCED),
     "FText": FieldTypeSpec(("FText",), NOT_REPRODUCED),

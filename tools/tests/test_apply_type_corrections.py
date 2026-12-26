@@ -41,6 +41,16 @@ def whole_table(overrides=None, drop=(), extra=()) -> str:
 
 
 class PinTests(unittest.TestCase):
+    def test_shared_group_pins_expand_in_group_then_field_order(self):
+        rows = atc.pins([(("EditorOnly", "Game"), "Bool", iter(("Open", "Ready"))),
+                         ("Both", "FName", "Label")])
+        self.assertEqual(rows, [("EditorOnly", "Open", "FieldType::Bool"),
+                                ("EditorOnly", "Ready", "FieldType::Bool"),
+                                ("Game", "Open", "FieldType::Bool"),
+                                ("Game", "Ready", "FieldType::Bool"),
+                                ("Both", "Label", "FieldType::FName")])
+
+
     def test_every_addition_names_a_real_field_type(self):
         """Each addition is well formed (`FieldType::X`) and appears once."""
         seen = set()
