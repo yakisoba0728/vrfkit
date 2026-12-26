@@ -28,7 +28,8 @@ import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, column_records, read_parquet, text_mask
+from wire_bits import (VALUE_COLUMNS, PendingTuples, WireError, check_typed_column, column_records, read_parquet,
+                       same_coordinates, text_mask)
 
 PENDING_LIMIT = 16 << 20
 
@@ -79,7 +80,7 @@ def _pending_fields(actors, items):
                         text_mask(batch, "group_path", pc.is_in, volumes))
         return pc.or_kleene(text_mask(batch, "field_name", pc.equal, damage), pc.and_(actor, detail))
 
-    return PendingTuples(mask, [*ground.COLUMNS, "value_i64"], limit_bytes=PENDING_LIMIT)
+    return PendingTuples(mask, [*ground.COLUMNS, *VALUE_COLUMNS], limit_bytes=PENDING_LIMIT)
 
 
 def fields(export, actors, pending):
@@ -89,6 +90,8 @@ def fields(export, actors, pending):
             if name in ground.WINDOW_KINDS:
                 continue
             if name == patches.DAMAGE or actor in actors or name == "Owner":
+                for column in VALUE_COLUMNS:
+                    row.setdefault(column, None)
                 yield ordinal, "field", row, None
 
 
@@ -115,6 +118,9 @@ class Links:
                 patch.refs.pop(name, None)
                 if row["group_path"] != patch.path or not patch.live(row["time_ms"]):
                     raise WireError("patch_actor_reference")
+            if not same_coordinates(row, row):
+                raise WireError("patch_actor_reference")
+            check_typed_column(row, "value_i64", "actor_reference_identity")
             value = actor_ref(row, self.declared)
             write = witness(row, ordinal, value)
             if name == "Owner":

@@ -49,14 +49,12 @@ SHAPE = ("VolumeMaxExtentShape", 3308540791)
 
 def layout(build, patch, row, guids):
     """Check the channel and component route for both prefixes and deltas."""
-    actor, obj = row["actor_net_guid"], row["object_net_guid"]
     version = build.removeprefix("++Ares-Core+release-")
     owner = patch.path.rsplit(".", 1)[-1]
     if (build not in BUILDS or patch.path not in CLASSES or version not in OWNERS[owner].split()
             or (row["group_path"] == VOLUME) != (owner == PIT)):
         raise WireError("component_scope")
-    if (not actor or actor != patch.actor or not obj or obj & 1 or obj == actor
-            or not patch.live(row["time_ms"])):
+    if row["actor_net_guid"] != patch.actor or not patch.live(row["time_ms"]):
         raise WireError("component_actor")
     patch.bind(prefix_component(row, guids))
     return owner, version

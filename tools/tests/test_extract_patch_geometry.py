@@ -206,6 +206,19 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(p["final"]["items_before_write"], 1)
         self.assertEqual(p["history"]["fragment_ids"], 2)
 
+    def test_close_packet_is_inclusive_but_a_later_packet_cannot_borrow_the_closed_actor(self):
+        for packet, rejected in ((8, 0), (9, 1)):
+            root = self.tmp()
+            src = export(root, [*component(), dict(delta(), packet_id=packet)])
+            path = src / "actors.parquet"
+            start, = read_parquet(path).to_pylist()
+            close = dict(start, event="close", time_ms=50, packet_id=8)
+            pq.write_table(pa.Table.from_pylist([start, close]), path)
+            receipt = report.extract(src, root / "out")
+            with self.subTest(packet=packet):
+                self.assertEqual(receipt["counts"]["rejected"], rejected)
+                self.assertEqual(receipt["counts"]["components"], 1 - rejected)
+
     def test_wrong_channel_or_too_early_window_cannot_be_used(self):
         for bad in [dict(channel_index=8), dict(packet_id=1)]:
             receipt, out = self.run_report([*component(), {**delta(), **bad}])
