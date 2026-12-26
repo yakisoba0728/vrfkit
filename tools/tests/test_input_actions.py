@@ -371,6 +371,44 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(record["input"])
             self.assertEqual(bytes.fromhex(record["data_parameter"]["raw_bits_hex"]), raw)
 
+    def test_ambiguous_or_coercible_controller_declarations_do_not_authorize_a_decode(self):
+        for defect in ("repeat_group", "repeat_handle", "boolean", "float"):
+            root = self.tmp()
+            src = generate(root, call(select(0)))
+            path = src / "manifest.json"
+            doc = json.loads(path.read_bytes())
+            groups = doc["net_field_export_groups"]
+            fields = groups[0]["fields"]
+            if defect == "repeat_group":
+                groups.append(groups[0])
+            elif defect == "repeat_handle":
+                fields.append(fields[0])
+            elif defect == "boolean":
+                fields[0]["handle"] = False
+            else:
+                fields[0]["compatible_checksum"] = 1158893449.0
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                tool.extract(src, root / "result")
+            self.assertFalse((root / "result").exists())
+
+    def test_identical_missing_coordinates_cannot_establish_a_call(self):
+        root = self.tmp()
+        coords = ("time_ms", "packet_id", "actor_net_guid", "channel_index")
+        rows = [dict(r, **{key: None}) for key in coords for r in call(select(0))]
+        self.assert_rejected_parameters(generate(root, rows), root / "result", len(coords))
+
+    def test_typed_identifiers_never_coerce_to_controller_coordinates(self):
+        for column in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle", "compatible_checksum"):
+            root = self.tmp()
+            src = generate(root, call(select(0)))
+            path = src / "fields.parquet"
+            table = read_parquet(path)
+            table = table.set_column(table.schema.get_field_index(column), column, table[column].cast(pa.float64()))
+            pq.write_table(table, path)
+            with self.subTest(column=column):
+                self.assert_rejected_parameters(src, root / "result", 1)
+
     def test_signed_player_ids_and_window_error_order(self):
         p, d = call(select(0), pid=-(1 << 31))
         bad = dict(p, compatible_checksum=0)

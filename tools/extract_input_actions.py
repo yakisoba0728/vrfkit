@@ -17,10 +17,12 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from domain_report import source_files
+from export_scan import is_u32
 from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
+from replication_schema import main_declarations
 from wire_bits import (PendingTuples, WireError, column_records, iter_selected, raw_hex,
                        read_parquet, text_mask, valid_window)
 
@@ -53,17 +55,9 @@ COUNTERS = ("parameter_rows", "calls", "decoded", "rejected", "state_rows", "inv
 
 
 def _declared(manifest):
-    seen = set()
-    for group in manifest["net_field_export_groups"]:
-        if group["path"] not in (CONTROLLER, ARGUMENTS):
-            continue
-        for field in group["fields"]:
-            key = (group["path"], field["handle"])
-            if key in DECLARATIONS:
-                if (field["name"], field["compatible_checksum"]) != DECLARATIONS[key]:
-                    return False
-                seen.add(key)
-    return seen == DECLARATIONS.keys()
+    groups = main_declarations(manifest, paths=(CONTROLLER, ARGUMENTS))
+    return all(groups.get(group, {}).get(handle) == member
+               for (group, handle), member in DECLARATIONS.items())
 
 
 def _classes(export):
@@ -80,7 +74,7 @@ def _classes(export):
 def _id(row):
     if not valid_window(row.raw_bits, row.bit_count):
         raise WireError("invalid_window")
-    if row.bit_count != 32 or row.compatible_checksum != ID_CHECKSUM:
+    if row.bit_count != 32 or type(row.compatible_checksum) is not int or row.compatible_checksum != ID_CHECKSUM:
         raise WireError("player_id_identity")
     value = int.from_bytes(row.raw_bits, "little", signed=True)
     typed = row.value_i64
@@ -156,9 +150,14 @@ def _record(player, data, build, declared, characters, inventory, classes):
         if not declared:
             raise WireError("rpc_declaration")
         p, d = player[1], data[1]
-        if (p.group_path != CONTROLLER or p.handle != 0 or d.handle != 0
-                or d.compatible_checksum != DATA_CHECKSUM):
+        if (p.group_path != CONTROLLER or type(p.handle) is not int or p.handle != 0
+                or type(d.handle) is not int or d.handle != 0
+                or type(d.compatible_checksum) is not int or d.compatible_checksum != DATA_CHECKSUM):
             raise WireError("route_identity")
+        if (not is_u32(p.time_ms) or not is_u32(p.packet_id) or not is_u32(p.channel_index)
+                or not is_u32(p.actor_net_guid)
+                or p.object_net_guid is not None and not is_u32(p.object_net_guid)):
+            raise WireError("capture_coordinates")
         pid = _id(p)
         if d.value_i64 is not None or d.other_typed:
             raise WireError("input_data_overlay")

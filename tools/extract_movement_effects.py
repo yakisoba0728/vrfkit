@@ -19,7 +19,7 @@ from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text_mask
+from wire_bits import WireError, check_typed_column, iter_selected, load_net_guids, raw_hex, text_mask
 
 EQUIP = "NewCurrentEquippable"
 INPUTS = ("manifest.json", "actors.parquet", "net_guids.parquet", "fields.parquet", "movement.parquet")
@@ -57,6 +57,7 @@ def _equipment(row, index, build, declared, registry):
             or declared.get(INVENTORY, {}).get(handle) != (EQUIP, 3387035138)
             or registry.get(row["object_net_guid"]) != ("InventoryComponent", actor)):
         raise WireError("inventory_identity")
+    check_typed_column(row, "value_i64", "inventory_projection")
     item = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
     return {"physical_row_ordinal": index, "actor_net_guid": actor, "component_net_guid": row["object_net_guid"],
             "item_net_guid": item, "packet_id": row["packet_id"], "time_ms": row["time_ms"],
@@ -71,7 +72,7 @@ def _fields(export):
         return pc.or_kleene(pc.or_kleene(routed, calls),
                             text_mask(batch, "field_name", pc.equal, EQUIP))
 
-    columns = [*actions.COLUMNS, "value_f64", "value_str"]
+    columns = [*actions.COLUMNS, "value_f64", "value_bool", "value_str"]
     return iter_selected(export / "fields.parquet", columns, mask)
 
 
@@ -189,7 +190,8 @@ def main(argv=None):
     return run_report_cli(
         __doc__, extract, "movement effects", argv,
         summaries=("counts", "kinds", "emitters", "rejection_reasons"),
-        error_detail=True, failure=lambda r: r["counts"]["rejected"])
+        error_detail=True, failure=lambda r: any(
+            r["counts"][key] for key in ("rejected", "input_errors", "invalid_equipment")))
 
 
 if __name__ == "__main__":

@@ -36,6 +36,10 @@ stops publication. The action's `player_id` is the first parameter read
 as a little-endian i32. Only `value_i64` may accompany this parameter
 and it must agree with the bytes. `InputEventData` must be untyped.
 Missing optional columns in legacy exports count as empty.
+The four required coordinates (actor, channel, packet and time) must
+be unsigned 32-bit integers. An object is optional. Two missing clocks
+cannot establish a call. Duplicate controller groups or handles and
+non-integer declaration keys stop publication.
 
 Look up the unique preceding `PlayerId` on a Bomb or Swiftplay
 end-of-round-credits PlayerState, then the last preceding `SpawnedCharacter`

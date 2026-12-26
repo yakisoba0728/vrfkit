@@ -11,7 +11,8 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, check_effect_pairs, parse_array, require_vector_double, valid_window
+from wire_bits import (InputError, WireError, check_effect_pairs, check_typed_column, parse_array,
+                       require_vector_double, valid_window)
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -27,6 +28,7 @@ MEMBERS = {
     22: ("248", 598402184), 23: ("249", 2526428638), 24: ("StartMovementTime", 2613419017),
 }
 PARAMETER_FIELDS = tuple((CALL + "." + MEMBERS[h][0], MEMBERS[h][1]) for h in PARAMETERS)
+PROJECTIONS = ("value_i64", "value_i64", "value_str", "value_str", "value_str", "value_str", "value_f64")
 JANUS = frozenset("++Ares-Core+release-" + v for v in (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02",
     "12.03", "12.04", "12.05", "12.06"))
@@ -167,6 +169,7 @@ class Decoder:
                     or row["group_path"] != CNC or row["handle"] != 2
                     or row["field_name"] != name or row["compatible_checksum"] != checksum):
                 raise WireError("effect_member")
+            check_typed_column(row, PROJECTIONS[k], "effect_projection")
         actor = first["actor_net_guid"]
         opened = self.actors.at(actor, first)
         if (not opened or opened["channel_index"] != first["channel_index"]
@@ -225,9 +228,14 @@ class Decoder:
         first, wait, floats, objects, position, rotation, clock = (row for _, row in rows)
         container = _ref(first)
         name, kind = self._container(container)
-        if (_ref(wait) != 0 or clock["bit_count"] != 32 or clock["raw_bits"] != struct.pack("<f", -1.)
+        if (_ref(wait) != 0 or not valid_window(clock["raw_bits"], clock["bit_count"], 32)
+                or clock["raw_bits"] != struct.pack("<f", -1.)
                 or clock["value_f64"] not in (None, -1.)):
             raise WireError("effect_sentinels")
+        # A float width can compare equal to the integer in a cached key.
+        for row in (floats, objects):
+            if not valid_window(row["raw_bits"], row["bit_count"]):
+                raise WireError("effect_array_width")
         vals = self._arrays(3, floats["raw_bits"], floats["bit_count"], floats["value_str"])
         expected = ("Intensity", "Flag", "Material", "Count")
         if (tuple(vals) != tuple(k for k in expected if k in vals) or "Material" not in vals

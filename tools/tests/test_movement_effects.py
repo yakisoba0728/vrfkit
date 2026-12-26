@@ -255,6 +255,26 @@ class MovementEffectTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 decoded(bad)
 
+    def test_no_foreign_projection_can_be_silently_ignored(self):
+        for i in range(7):
+            allowed = ("value_i64", "value_i64", "value_str", "value_str", "value_str", "value_str", "value_f64")[i]
+            for k, v in (("value_i64", 0), ("value_f64", 0.), ("value_str", ""), ("value_bool", False)):
+                if k != allowed:
+                    bad = rows()
+                    bad[i][k] = v
+                    with self.subTest(i=i, key=k), self.assertRaises(WireError):
+                        decoded(bad)
+
+    def test_malformed_width_cannot_reuse_a_cached_array_or_match_the_sentinel(self):
+        reader = wire.Decoder(BUILD, DECL, WORLD, Actors(actors()))
+        reader.decode(list(enumerate(rows())))
+        for i in (2, 3, 6):
+            for change in malformed_windows(rows()[i]):
+                bad = rows()
+                bad[i] = change
+                with self.subTest(i=i, change=change), self.assertRaises(WireError):
+                    reader.decode(list(enumerate(bad)))
+
     def test_signed_zero_float_json_matches_rust_writer(self):
         # Rust push_f64 renders -0.0 as the JSON token "-0".
         for raw, token, agrees in ((-0., "-0", True), (0., "-0", False), (-0., "0", False)):
@@ -462,6 +482,21 @@ class ExtractionTests(TempDirTestCase):
             tool.extract(src, out)
         with self.assertRaises(ValueError):
             tool.extract(src, src / "new")
+
+    def test_cli_rejects_corrupt_supporting_observations(self):
+        for key, data in (
+                ("invalid_equipment", [dict(equip(), value_bool=False)]),
+                ("invalid_equipment", [dict(equip(), handle=99)]),
+                ("input_errors", inputs.call(b"\x00"))):
+            root = self.tmp()
+            src = fixture(root, rows(), before=data)
+            with self.subTest(key=key, data=data):
+                status, stdout, _ = run_cli(tool.main, "--export-dir", src, "--out-dir", root / "out")
+                self.assertEqual(status, 1)
+                self.assertEqual(json.loads(stdout.splitlines()[0])[key], 1)
+                event, = records(root / "out")
+                self.assertIsNone(event["equipment"])
+                self.assertEqual(event["status"], "decoded")
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), []))
