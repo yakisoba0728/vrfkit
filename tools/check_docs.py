@@ -61,7 +61,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
-from atomic_io import console, path_exists, strict_json_loads, walk_directories
+from atomic_io import console, is_file, strict_json_loads, walk_directories
 from package_release import workspace_version
 import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
@@ -83,10 +83,7 @@ GENERATED_INVENTORY = {
     "crates/vrf-decode/src/scoped_types.rs": "tools/generate_scoped_types.py",
     "crates/vrf-transform/tests/data/native_vectors.rs": "tools/capture_native_transforms.py",
 }
-GENERATED_INVENTORY_DOCS = (
-    "CONTRIBUTING.md",
-    ".github/PULL_REQUEST_TEMPLATE.md",
-)
+GENERATED_INVENTORY_DOCS = ("CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md")
 
 #: Named in the docs but not shipped here.
 EXTERNAL_SCRIPTS = {"compute_metrics.py", "python_interop.py"}
@@ -117,31 +114,29 @@ def read_object(path: Path) -> dict:
     return value
 
 
+def _scripts(directory, pattern):
+    return {p.name for p in directory.iterdir() if p.match(pattern) and is_file(p)}
+
+
 def _tools() -> set[str]:
-    return {p.name for p in (REPO / "tools").iterdir() if p.match("*.py")}
+    return _scripts(REPO / "tools", "*.py")
 
 
 def _crates() -> set[str]:
-    return {p.name for p in (REPO / "crates").iterdir() if path_exists(p / "Cargo.toml")}
+    return {p.name for p in (REPO / "crates").iterdir() if is_file(p / "Cargo.toml")}
 
 
 def check_tools(usage: str, shipped=None) -> list[str]:
     """Every shipped tool is documented, and every documented tool ships."""
-    problems = []
-    if shipped is None:
-        shipped = _tools()
+    shipped = _tools() if shipped is None else shipped
     named = {n for n in SCRIPT_RE.findall(usage) if not n.startswith("test_")}
-
-    for name in sorted(shipped - named):
-        problems.append(f"tools/{name} exists but docs/USAGE.md never mentions it")
-    for name in sorted(named - shipped - EXTERNAL_SCRIPTS):
-        problems.append(f"docs/USAGE.md names tools/{name}, which does not exist")
-    return problems
+    missing = [f"tools/{name} exists but docs/USAGE.md never mentions it" for name in sorted(shipped - named)]
+    return missing + [f"docs/USAGE.md names tools/{name}, which does not exist"
+                      for name in sorted(named - shipped - EXTERNAL_SCRIPTS)]
 
 
 def check_crates(usage: str, crates=None) -> list[str]:
-    if crates is None:
-        crates = _crates()
+    crates = _crates() if crates is None else crates
     rows = "\n".join(line for line in usage.splitlines() if line.lstrip().startswith("|"))
     return [f"crate {c} has no row in the docs/USAGE.md layer table"
             for c in sorted(crates) if f"`{c}`" not in rows]
@@ -253,8 +248,7 @@ def check_table_sizes(docs: dict[str, str]) -> list[str]:
 #: Every doc this guard reads. README and USAGE must *quote* the live numbers;
 #: the rest only must not contradict them (CLAUDE.md quotes no counts by
 #: design, so this tier adds no obligation there).
-ALL_DOCS = ("README.md", "docs/USAGE.md", "docs/DATA.md", "CONTRIBUTING.md",
-            "CLAUDE.md")
+ALL_DOCS = ("README.md", "docs/USAGE.md", "docs/DATA.md", "CONTRIBUTING.md", "CLAUDE.md")
 
 #: Docs whose relative links are checked beyond `ALL_DOCS` and docs/*.md. They
 #: carry links only: no count obligation, so they are not in `ALL_DOCS`.
@@ -531,15 +525,11 @@ def check_generated_inventory(docs: dict[str, str]) -> list[str]:
     """Every live generated target is named wherever contributors check it."""
     problems = []
     for name, text in docs.items():
+        template = name.endswith("PULL_REQUEST_TEMPLATE.md")
         for target, generator in GENERATED_INVENTORY.items():
-            target_claim = Path(target).name if name.endswith("PULL_REQUEST_TEMPLATE.md") else target
-            if f"`{target_claim}`" not in text:
-                problems.append(f"{name}: generated inventory is missing `{target_claim}`")
-            if (
-                not name.endswith("PULL_REQUEST_TEMPLATE.md")
-                and f"`{generator}`" not in text
-            ):
-                problems.append(f"{name}: generated inventory is missing `{generator}`")
+            claims = (Path(target).name,) if template else (target, generator)
+            problems.extend(f"{name}: generated inventory is missing `{claim}`"
+                            for claim in claims if f"`{claim}`" not in text)
     return problems
 
 
@@ -563,9 +553,7 @@ def baseline_table_figures(export: dict | None = None) -> dict[str, tuple[int, i
     return figures
 
 
-def check_baseline_figures(
-    docs: dict[str, str], figures: dict[str, tuple[int, int]]
-) -> list[str]:
+def check_baseline_figures(docs: dict[str, str], figures: dict[str, tuple[int, int]]) -> list[str]:
     """Every measured export row in active docs must match the live baseline."""
     problems = []
     for doc_name, text in docs.items():
@@ -577,18 +565,13 @@ def check_baseline_figures(
             )
             matches = list(pattern.finditer(text))
             if not matches:
-                problems.append(
-                    f"{doc_name}: measured export table is missing {table_name}"
-                )
+                problems.append(f"{doc_name}: measured export table is missing {table_name}")
                 continue
             for match in matches:
                 if tuple(map(measured_digits, match.groups())) != tuple(map(str, expected)):
                     line = text.count("\n", 0, match.start()) + 1
-                    problems.append(
-                        f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
-                        f"{match[2]} bytes, baseline says {expected[0]:,} / "
-                        f"{expected[1]:,}"
-                    )
+                    problems.append(f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
+                                    f"{match[2]} bytes, baseline says {expected[0]:,} / {expected[1]:,}")
     return problems
 
 
@@ -621,16 +604,12 @@ def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
     """The buckets must still add up, and the keys must still be there: a
     missing key would leave every line quoting it unchecked while
     `stale_overlay_counters` skipped it and this printed OK."""
-    problems = []
-    needed = set(OVERLAY_PARTITION) | {"overlay_rows_offered"} | set(
-        OVERLAY_COUNTER_KEYS.values())
-    for key in sorted(needed - counters.keys()):
-        problems.append(
-            f"export_02d4d478.json: counters.{key} is missing, so every doc "
-            f"line quoting it went unchecked")
-    if needed - counters.keys():
-        return problems
+    needed = {*OVERLAY_PARTITION, "overlay_rows_offered", *OVERLAY_COUNTER_KEYS.values()}
+    if missing := needed - counters.keys():
+        return [f"export_02d4d478.json: counters.{key} is missing, so every doc line quoting it went unchecked"
+                for key in sorted(missing)]
 
+    problems = []
     total = sum(counters[k] for k in OVERLAY_PARTITION)
     offered = counters["overlay_rows_offered"]
     if not offered:
@@ -644,8 +623,7 @@ def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
     return problems
 
 
-def stale_overlay_counters(docs: dict[str, str],
-                           counters: dict[str, int]) -> list[str]:
+def stale_overlay_counters(docs: dict[str, str], counters: dict[str, int]) -> list[str]:
     """Every quoted overlay counter, in any doc, that is not the live one.
 
     Scoped to the printed `Label: N` form, so prose that merely names a bucket
@@ -689,14 +667,12 @@ def stale_overlay_counters(docs: dict[str, str],
     return problems
 
 
-def check_overlay_counters_present(readme: str,
-                                   counters: dict[str, int]) -> list[str]:
+def check_overlay_counters_present(readme: str, counters: dict[str, int]) -> list[str]:
     """README must still carry the block, not merely not contradict it:
     deleting it would satisfy `stale_overlay_counters` with nothing quoted."""
     return [f"README.md: overlay summary block is missing `{label}:`"
             for label, key in OVERLAY_COUNTER_KEYS.items()
-            if key in counters
-            and not re.search(rf"{re.escape(label)}:\s*[\d,]+", readme)]
+            if key in counters and not re.search(rf"{re.escape(label)}:\s*[\d,]+", readme)]
 
 
 def measured_counts(problems: list[str] | None = None) -> dict[str, int]:
@@ -872,7 +848,7 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     counts and any problems, including ignored Rust or skipped Python tests.
     """
     if modules is None:
-        modules = sorted(p.name for p in (REPO / "tools" / "tests").iterdir() if p.match("test_*.py"))
+        modules = sorted(_scripts(REPO / "tools/tests", "test_*.py"))
     children = _Children()
     pool = ThreadPoolExecutor(max_workers=pool_workers())
     try:
@@ -913,10 +889,8 @@ def _suite_problems(docs, every):
     """Check both measured suites and all platform-specific claims."""
     rust, tools_n, run_problems = measure_tests()
     platform = suite_platform(sys.platform)
-    run_problems += unquoted_test_counts(
-        docs, {"rust": rust, "tools": tools_n}, platform=platform)
-    by_suite = {suite: {str(c), f"{c:,}"}
-                for suite, c in (("Rust", rust), ("Python", tools_n))}
+    run_problems += unquoted_test_counts(docs, {"rust": rust, "tools": tools_n}, platform=platform)
+    by_suite = {suite: {str(c), f"{c:,}"} for suite, c in (("Rust", rust), ("Python", tools_n))}
     live = by_suite["Rust"] | by_suite["Python"]
     for name, text in every.items():
         run_problems += [
@@ -998,8 +972,7 @@ def check_docs(fast: bool) -> int:
           f"{len(checks)} checks")
 
     if problems:
-        print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)",
-              file=sys.stderr)
+        print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)", file=sys.stderr)
         for p in problems:
             console(f"    {p}", file=sys.stderr)
         return 1

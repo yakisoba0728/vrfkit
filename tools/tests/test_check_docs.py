@@ -59,6 +59,30 @@ class ToolCoverageTests(unittest.TestCase):
 
 
 class CrateCoverageTests(TempDirTestCase):
+    def test_only_files_define_shipped_tools_and_crates(self):
+        root = self.tmp()
+        (root / "tools" / "package.py").mkdir(parents=True)
+        (root / "tools" / "tool.py").touch()
+        (root / "crates" / "folder" / "Cargo.toml").mkdir(parents=True)
+        (root / "crates" / "crate").mkdir()
+        (root / "crates" / "crate" / "Cargo.toml").touch()
+        with patch.object(guard, "REPO", root):
+            with self.subTest("tools"):
+                self.assertEqual(guard._tools(), {"tool.py"})
+            with self.subTest("crates"):
+                self.assertEqual(guard._crates(), {"crate"})
+
+    def test_non_module_directories_do_not_get_discovered_as_suites(self):
+        root = self.tmp()
+        tests = root / "tools" / "tests"
+        (tests / "test_fake.py").mkdir(parents=True)
+        (tests / "test_module.py").touch()
+        with (patch.object(guard, "REPO", root),
+              patch.object(guard, "_measure_rust", return_value=(2, [])),
+              patch.object(guard, "_measure_module", return_value=(3, []))):
+            self.assertEqual(guard.measure_tests(), (2, 3, []))
+
+
     def test_a_missing_crate_row_is_reported(self):
         problems = guard.check_crates("`vrf-bitio` only")
         self.assertTrue(problems)
