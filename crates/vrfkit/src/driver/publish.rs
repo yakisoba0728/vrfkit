@@ -2,7 +2,9 @@
 //!
 //! A run writes into `.{out}.vrfkit-staging-{pid}-{nonce}` beside the
 //! destination and publishes by renaming it over `--out`, moving any prior
-//! output aside to `.{out}.vrfkit-previous-{pid}-{nonce}` in between. `Drop`
+//! output aside to `.{out}.vrfkit-previous-{pid}-{nonce}` in between. When
+//! the component would be too long, `{out}` is the reserved name `.` and
+//! the decimal nonce begins with a destination tag. `Drop`
 //! removes staging when decoding fails. A failed publication keeps completed
 //! staging for recovery and names it in the error. A killed
 //! process (`Stop-Process -Force`, power loss, a console Ctrl+C: no handler is
@@ -721,7 +723,34 @@ fn foreign_entries(directory: &Path) -> io::Result<ForeignEntries> {
     Ok(foreign)
 }
 
+// Leave 49 bytes in a 255-byte component for the leading dot, infix,
+// "previous", two hyphens and the largest decimal u32 PID and u64 nonce.
+const MAX_STEM: usize = 206;
+
+/// Stable FNV-1a over the native name. Used only to identify potential
+/// leftovers in warnings. Creation still claims an unused PID/nonce path
+/// and publication never removes paths discovered by a scan.
+fn destination_tag(name: &OsStr) -> String {
+    let hash = name
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    format!("{hash:020}")
+}
+
 fn generated_name(destination_name: &OsStr, kind: &str, nonce: u64) -> OsString {
+    if destination_name.len() > MAX_STEM {
+        // No usable destination has "." as its final component. Keep the
+        // scanner's exact grammar, including the two decimal runs.
+        return format!(
+            "..{GENERATED_INFIX}{kind}-{}-{}{nonce}",
+            std::process::id(),
+            destination_tag(destination_name)
+        )
+        .into();
+    }
     let mut name = OsString::from(".");
     name.push(destination_name);
     name.push(format!(
@@ -739,27 +768,41 @@ fn generated_name(destination_name: &OsStr, kind: &str, nonce: u64) -> OsString 
 /// matches, and case-sensitively: an export to `Out` does not see the
 /// leftovers of one to `out` (`tools/export_scan.py` skips both anyway).
 fn generated_kind(name: &OsStr, destination_name: &OsStr) -> Option<&'static str> {
-    let rest = name
-        .as_encoded_bytes()
-        .strip_prefix(b".")?
-        .strip_prefix(destination_name.as_encoded_bytes())?
-        .strip_prefix(GENERATED_INFIX.as_bytes())?;
-    [STAGING, PREVIOUS].into_iter().find(|kind| {
-        rest.strip_prefix(kind.as_bytes())
-            .and_then(|tail| tail.strip_prefix(b"-"))
-            .is_some_and(is_pid_and_nonce)
-    })
+    let body = name.as_encoded_bytes().strip_prefix(b".")?;
+    // Some long names fit with small PIDs in older releases. Still report
+    // those full names, even when a new run uses the compact spelling.
+    let rest = if let Some(rest) = body.strip_prefix(destination_name.as_encoded_bytes()) {
+        rest
+    } else if destination_name.len() > MAX_STEM {
+        let rest = body
+            .strip_prefix(b".")?
+            .strip_prefix(GENERATED_INFIX.as_bytes())?;
+        return suffix_kind(rest, destination_tag(destination_name).as_bytes());
+    } else {
+        return None;
+    };
+    suffix_kind(rest.strip_prefix(GENERATED_INFIX.as_bytes())?, &[])
 }
 
-/// `{pid}-{nonce}`: two non-empty runs of ASCII digits joined by one `-`.
-fn is_pid_and_nonce(tail: &[u8]) -> bool {
-    let mut parts = tail.split(|&byte| byte == b'-');
-    let (Some(pid), Some(nonce), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
+/// Match a kind and two nonempty runs of ASCII digits, with the fixed
+/// destination tag at the front of the second run for a compact name.
+fn suffix_kind(rest: &[u8], tag: &[u8]) -> Option<&'static str> {
+    let mut parts = rest.split(|&byte| byte == b'-');
+    let (Some(kind), Some(pid), Some(tail), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
     };
-    [pid, nonce]
+    let nonce = tail.strip_prefix(tag)?;
+    if ![pid, nonce]
         .iter()
         .all(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    [STAGING, PREVIOUS]
+        .into_iter()
+        .find(|k| k.as_bytes() == kind)
 }
 
 /// The next nonce's path; each caller claims it its own way.
@@ -1365,6 +1408,48 @@ mod tests {
 
         let (_transaction, warnings) = begin_capturing(&destination);
         assert_eq!(warnings, "", "near misses must not be reported");
+    }
+
+    #[test]
+    fn long_components_leave_room_for_both_kinds_and_the_largest_nonce() {
+        let long = "a".repeat(255);
+        let other = format!("{}b", &long[..254]);
+        for kind in [STAGING, PREVIOUS] {
+            let name = generated_name(OsStr::new(&long), kind, u64::MAX);
+            assert!(name.len() <= 255, "{}", name.len());
+            assert_eq!(generated_kind(&name, OsStr::new(&long)), Some(kind));
+            assert_eq!(generated_kind(&name, OsStr::new(&other)), None);
+            let legacy = format!(".{}.vrfkit-{kind}-3-5", &long[..216]);
+            assert_eq!(
+                generated_kind(OsStr::new(&legacy), OsStr::new(&long[..216])),
+                Some(kind)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_length_destination_can_stage_replace_and_find_an_interrupted_export() {
+        let root = TestDir::temp();
+        let long = "a".repeat(255);
+        let destination = prior_output(&root, &long);
+        let (first, quiet) = begin_capturing(&destination);
+        assert!(quiet.is_empty());
+        let (second, warnings) = begin_capturing(&destination);
+        assert!(
+            warnings.contains(&first.path().display().to_string()),
+            "{warnings}"
+        );
+        let other = root.path().join(format!("{}b", &long[..254]));
+        let (_third, quiet) = begin_capturing(&other);
+        assert!(quiet.is_empty(), "{quiet}");
+        fs::write(second.path().join(MANIFEST), b"replacement").unwrap();
+        second.publish().unwrap();
+        assert_eq!(
+            fs::read(destination.join(MANIFEST)).unwrap(),
+            b"replacement"
+        );
+        assert!(first.path().exists());
     }
 
     #[test]
