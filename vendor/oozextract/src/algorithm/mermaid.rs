@@ -5,6 +5,7 @@ use crate::decoder::pointer::{Pointer, PointerDest};
 use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 
 type Streams = Tables<{ PointerDest::TEMP }>;
+type Temp = Pointer<{ PointerDest::TEMP }>;
 
 #[derive(Debug)]
 pub struct Mermaid;
@@ -159,15 +160,15 @@ struct MermaidLzTable {
     //    L = flagbyte + 5
     //    Copy L bytes from match pointed by next offset from |off32_stream|,
     //    relative to start of block.
-    cmd_stream: Pointer<{ PointerDest::TEMP }>,
-    cmd_stream_end: Pointer<{ PointerDest::TEMP }>,
+    cmd_stream: Temp,
+    cmd_stream_end: Temp,
 
     /// Length stream
-    length_stream: Pointer<{ PointerDest::INPUT }>,
+    length_stream: Input,
 
     /// Literal stream
-    lit_stream: Pointer<{ PointerDest::TEMP }>,
-    lit_stream_end: Pointer<{ PointerDest::TEMP }>,
+    lit_stream: Temp,
+    lit_stream_end: Temp,
 
     /// Near offsets
     off16_stream: std::vec::IntoIter<u16>,
@@ -192,8 +193,8 @@ impl MermaidLzTable {
         let mut cmd_stream = self.cmd_stream;
         let cmd_stream_end = self.cmd_stream_end;
         let mut length_stream = self.length_stream;
-        let mut lit_stream = self.lit_stream;
-        let lit_stream_end = self.lit_stream_end;
+        let mut lit = self.lit_stream;
+        let lit_end = self.lit_stream_end;
         let mut far_offsets = self.off32_stream[segment].iter();
         let mut recent_offs = *saved_dist;
         let dst_begin = dst;
@@ -209,15 +210,8 @@ impl MermaidLzTable {
                 let matched = (cmd >> 3) & 15;
                 self.assert_le(dst + litlen + matched, dst_end)?;
                 if litlen != 0 {
-                    self.assert_le(lit_stream + litlen, lit_stream_end)?;
-                    if ADD_MODE {
-                        core.copy_64_add(dst, lit_stream, dst + recent_offs, litlen)
-                            .at(self)?;
-                    } else {
-                        core.repeat_copy_64(dst, lit_stream, litlen).at(self)?;
-                    }
+                    write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, litlen)?;
                     dst += litlen;
-                    lit_stream += litlen;
                 }
                 if (cmd >> 7) == 0 {
                     recent_offs = -i32::from(
@@ -233,30 +227,10 @@ impl MermaidLzTable {
                 continue;
             }
 
-            // Commands 0..=2 share one length stream and extension rule.
-            let length = if cmd > 2 {
-                cmd + 5
-            } else {
-                self.assert_lt(length_stream, src_end)?;
-                let mut size = core.get_byte(length_stream).at(self)? as usize;
-                length_stream += 1;
-                if size > 251 {
-                    self.assert_le(length_stream + 2, src_end)?;
-                    size += core.get_le_bytes(length_stream, 2).at(core)? * 4;
-                    length_stream += 2;
-                }
-                size + [64, 91, 29][cmd]
-            };
+            let length = read_length(core, cmd, &mut length_stream, src_end)?;
             self.assert_le(dst + length, dst_end)?;
             if cmd == 0 {
-                self.assert_le(lit_stream + length, lit_stream_end)?;
-                if ADD_MODE {
-                    core.copy_64_add(dst, lit_stream, dst + recent_offs, length)
-                        .at(self)?;
-                } else {
-                    core.repeat_copy_64(dst, lit_stream, length).at(self)?;
-                }
-                lit_stream += length;
+                write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, length)?;
             } else {
                 let source = if cmd == 1 {
                     dst - self.off16_stream.next().msg_of(&"offset_stream_empty")? as usize
@@ -273,21 +247,51 @@ impl MermaidLzTable {
         // The implicit literal run ends exactly at the segment boundary.
         self.assert_le(dst, dst_end)?;
         let length = dst_end - dst;
-        self.assert_le(lit_stream + length, lit_stream_end)?;
-        if ADD_MODE {
-            core.copy_64_add(dst, lit_stream, dst + recent_offs, length)
-                .at(self)?;
-        } else {
-            core.repeat_copy_64(dst, lit_stream, length).at(self)?;
-        }
-        lit_stream += length;
-
+        write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, length)?;
         self.assert_eq(far_offsets.len(), 0)?;
         *saved_dist = recent_offs;
         self.length_stream = length_stream;
-        self.lit_stream = lit_stream;
+        self.lit_stream = lit;
         Ok(())
     }
+}
+
+#[inline(always)]
+fn write_literals<const ADD: bool>(
+    core: &mut Core,
+    dst: Output,
+    src: &mut Temp,
+    end: Temp,
+    recent: i32,
+    len: usize,
+) -> Res<()> {
+    core.assert_le(*src + len, end)?;
+    if ADD {
+        core.copy_64_add(dst, *src, dst + recent, len)?;
+    } else {
+        core.copy_bytes(dst, *src, len)?;
+    }
+    *src += len;
+    Ok(())
+}
+
+// Commands 0..=2 share one length stream and extension rule.
+fn read_length(core: &mut Core, cmd: usize, cursor: &mut Input, end: Input) -> Res<usize> {
+    let base = match cmd {
+        0 => 64,
+        1 => 91,
+        2 => 29,
+        _ => return Ok(cmd + 5),
+    };
+    core.assert_lt(*cursor, end)?;
+    let mut size = usize::from(core.get_byte(*cursor)?);
+    *cursor += 1;
+    if size > 251 {
+        core.assert_le(*cursor + 2, end)?;
+        size += core.get_le_bytes(*cursor, 2)? * 4;
+        *cursor += 2;
+    }
+    Ok(size + base)
 }
 
 #[cfg(test)]
@@ -378,6 +382,29 @@ mod tests {
                         "command {cmd}, size {size}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn all_short_commands_emit_their_literals_then_the_matching_history() {
+        for cmd in 24..=255 {
+            let literals = usize::from(cmd & 7);
+            let len = literals + usize::from(cmd >> 3 & 15);
+            for (add, (ok, out)) in [
+                (false, one_command::<false>(cmd, literals, len)),
+                (true, one_command::<true>(cmd, literals, len)),
+            ] {
+                assert!(ok);
+                let mut want = b"abcdefgh".to_vec();
+                for i in 0..literals {
+                    let history = if add { want[i] } else { 0 };
+                    want.push(history.wrapping_add(i as u8 + 1));
+                }
+                for i in literals..len {
+                    want.push(want[i]);
+                }
+                assert_eq!(&out[..8 + len], &want, "command {cmd}, add {add}");
             }
         }
     }
