@@ -86,14 +86,15 @@ import re
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import overlay_mirror as mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, load_manifest,
                        refuse_input_path, strict_json_loads)
-from check_component_remaps import remap_entries, table_source, unparsed_entries
-from export_scan import (child_exports, declaration_groups, is_generated_sibling,
-                         join_checkpoint_declarations, read_checkpoint_declarations)
+from check_component_remaps import PATHS_RS, remap_entries, table_source, unparsed_entries
+from export_scan import (child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
+                         read_checkpoint_declarations, unfinished_exports)
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -370,13 +371,6 @@ class Replay:
     fields: frozenset   # (group, name, checksum, handle)
 
 
-def unfinished_exports(root: Path) -> list[Path]:
-    """Child directories holding tables but no `manifest.json` (written last):
-    an interrupted export or a partial copy."""
-    return sorted(c for c in root.iterdir() if is_dir(c) and not is_generated_sibling(c.name)
-                  and not is_file(c / "manifest.json") and any(c.glob("*.parquet")))
-
-
 def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[Path]:
     """Children of each root holding `manifest.json`, then the named exports.
     Staging and backup siblings are skipped and listed (export_scan.py); a
@@ -424,15 +418,14 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
         for f in members:
             stats.main_fields += 1
             name, checksum = f.get("name"), f.get("compatible_checksum")
-            if not isinstance(name, str) or type(checksum) is not int:
+            if not isinstance(name, str) or not name or type(checksum) is not int:
                 # Counted and failed like an orphaned checkpoint field. Kept
                 # under None, a nameless field at a mapped handle resolved
                 # through the handle alone.
                 stats.fields_without_identity += 1
                 continue
             handle = f.get("handle")
-            if not 0 <= checksum < 1 << 32 or (
-                    handle is not None and not (type(handle) is int and 0 <= handle < 1 << 32)):
+            if not is_u32(checksum) or (handle is not None and not is_u32(handle)):
                 raise InputError(f"{directory}: invalid checksum or handle for {path}.{name}")
             fields.add((path, sys.intern(name), checksum, handle))
 
@@ -442,33 +435,39 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
     if has_groups != is_file(field_file):
         raise InputError(f"{directory}: only one of the two checkpoint declaration tables")
     if has_groups:
-        import pyarrow as pa
-        import pyarrow.compute as pc
-
-        stats.exports_with_checkpoints += 1
-        gt, ft = read_checkpoint_declarations(group_file, field_file, path_index=True)
-        groups.update(map(_intern, pc.unique(gt["group_path"]).to_pylist()))
-        stats.checkpoint_groups += gt.num_rows
-        joined, repeated = join_checkpoint_declarations(
-            gt.append_column("declared", pa.repeat(True, gt.num_rows)), ft, allow_repeated=True)
-        stats.repeated_checkpoint_groups += repeated
-        declared = pc.is_valid(joined["declared"])
-        mine, theirs = joined["path_name_index"], joined["group_path_index"]
-        same = pc.or_(pc.fill_null(pc.equal(mine, theirs), False),
-                      pc.and_(pc.is_null(mine), pc.is_null(theirs)))
-        stats.orphan_checkpoint_fields += joined["declared"].null_count
-        mismatches = pc.sum(pc.and_(declared, pc.invert(same))).as_py() or 0
-        stats.path_index_mismatches += mismatches
-        if joined["declared"].null_count or mismatches:
-            joined = joined.filter(pc.and_(declared, same))
-        identity = ["group_path", "rendered_name", "compatible_checksum", "handle"]
-        unique = joined.group_by(identity, use_threads=False).aggregate([])
-        fields.update(zip(map(_intern, unique["group_path"].to_pylist()),
-                          map(_intern, unique["rendered_name"].to_pylist()),
-                          unique["compatible_checksum"].to_pylist(), unique["handle"].to_pylist()))
-        stats.checkpoint_fields += ft.num_rows
+        _read_checkpoint(group_file, field_file, stats, groups, fields)
     stats.exports += 1
     return Replay(str(directory), build, frozenset(groups), frozenset(fields))
+
+
+def _read_checkpoint(group_file, field_file, stats, groups, fields):
+    """Add only declarations joined by scope, group ordinal and path index."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from wire_bits import column_rows, column_values
+
+    stats.exports_with_checkpoints += 1
+    gt, ft = read_checkpoint_declarations(group_file, field_file, path_index=True)
+    if gt["group_path"].null_count:
+        raise InputError(f"{group_file}: invalid group_path")
+    groups.update(map(_intern, column_values(pc.unique(gt["group_path"]))))
+    stats.checkpoint_groups += gt.num_rows
+    joined, repeated = join_checkpoint_declarations(
+        gt.append_column("declared", pa.repeat(True, gt.num_rows)), ft, allow_repeated=True)
+    stats.repeated_checkpoint_groups += repeated
+    declared = pc.is_valid(joined["declared"])
+    mine, theirs = joined["path_name_index"], joined["group_path_index"]
+    same = pc.or_(pc.fill_null(pc.equal(mine, theirs), False),
+                  pc.and_(pc.is_null(mine), pc.is_null(theirs)))
+    stats.orphan_checkpoint_fields += joined["declared"].null_count
+    mismatches = pc.sum(pc.and_(declared, pc.invert(same))).as_py() or 0
+    stats.path_index_mismatches += mismatches
+    if joined["declared"].null_count or mismatches:
+        joined = joined.filter(pc.and_(declared, same))
+    identity = ["group_path", "rendered_name", "compatible_checksum", "handle"]
+    unique = joined.group_by(identity, use_threads=False).aggregate([])
+    fields.update((_intern(g), _intern(n), c, h) for g, n, c, h in column_rows(unique))
+    stats.checkpoint_fields += ft.num_rows
 
 
 def _build_match(build: str) -> re.Match:
@@ -504,7 +503,7 @@ def short(build: str) -> str:
     return release(build) if region == "global" else f"{region}-{release(build)}"
 
 
-COMPARE_RELEASE = re.compile(r"(?:(china)-)?([0-9]+\.[0-9]{2})\Z")
+COMPARE_RELEASE = re.compile(r"(?:(china)-)?((?:0|[1-9][0-9]*)\.[0-9]{2})\Z")
 
 
 def parse_compare(values: list[str], region: str) -> tuple[str, list[str]]:
@@ -555,27 +554,32 @@ class Tally:
         return {(n, c) for b in builds for (n, c, _) in self.by_group(b).get(group, ())}
 
 
-def _declared_entries(r: Replay, overlay: Overlay) -> tuple[set, set, list]:
-    """One replay's `(declared entries, conflicted handle entries,
-    [(entry, wire name, checksum), ...])`."""
-    conflicted: set = set()
-    notes: list = []
-    for group, name, checksum, handle in r.fields:
-        resolved = overlay.resolve(group, name, checksum, handle)
-        if resolved is not None and resolved.step in ("table", "alias"):
-            notes.append((resolved.entry, name, checksum))
-        if handle is not None:
-            via, state = overlay.handle_state(group, name, handle)
-            if state == "hit":
-                notes.append((via, name, checksum))
-            elif state == "conflict":
-                conflicted.add(via)
-        if checksum is not None:
-            for entry in (overlay.scoped.get((name, group, checksum)), overlay.checksums.get(checksum),
-                          overlay.routes.get((group, name, checksum))
-                          or overlay.routes.get(("*", name, checksum))):
-                if entry is not None:
-                    notes.append((entry, name, checksum))
+def _declaration_lookup(overlay):
+    """Resolve a declaration once per catalog, including misses and conflicts."""
+    @lru_cache(maxsize=32768)
+    def lookup(identity):
+        group, name, checksum, handle = identity
+        resolved = overlay.resolve(*identity)
+        via, state = overlay.handle_state(group, name, handle) if handle is not None else (None, "")
+        entries = (
+            resolved.entry if resolved and resolved.step in ("table", "alias") else None,
+            via if state == "hit" else None,
+            overlay.scoped.get((name, group, checksum)), overlay.checksums.get(checksum),
+            overlay.routes.get((group, name, checksum)) or overlay.routes.get(("*", name, checksum)),
+        )
+        notes = tuple((entry, name, checksum) for entry in entries if entry is not None)
+        return notes, via if state == "conflict" else None
+    return lookup
+
+
+def _declared_entries(r: Replay, overlay: Overlay, lookup) -> tuple[set, set, list]:
+    """Deduplicate hits and conflicts separately within this replay only."""
+    conflicted, notes = set(), []
+    for identity in r.fields:
+        matches, conflict = lookup(identity)
+        notes.extend(matches)
+        if conflict is not None:
+            conflicted.add(conflict)
     hit = {entry for entry, _, _ in notes}
     for group in r.groups:
         for table in (overlay.remaps, overlay.alias_entries):
@@ -629,12 +633,13 @@ def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tall
     literal_keyed = kinds["scoped"] + [e for e in kinds["route"] if e.group != "*"]
     carried = kinds["checksum"] + [e for e in kinds["route"] if e.group == "*"]
 
+    lookup = _declaration_lookup(overlay)
     for r in replays:
         build = r.build
         groups_by_build[build].append(r.groups)
         group_replays[build].update(r.groups)
         declarations[build].update(r.fields)
-        hit, conflicted, notes = _declared_entries(r, overlay)
+        hit, conflicted, notes = _declared_entries(r, overlay, lookup)
         for entry, name, checksum in notes:
             identities[entry][build].add((name, checksum))
         for entry in hit:
@@ -979,6 +984,8 @@ def load_expected(path: Path) -> list[dict]:
         for k in ("entry", "build", "reason", "evidence"):
             if not isinstance(item[k], str) or not item[k].strip():
                 raise ValueError(f"{path}: item {i} has no {k}")
+        if not COMPARE_RELEASE.fullmatch(item["build"]):
+            raise ValueError(f"{path}: item {i}: invalid build {item['build']!r}")
         key = (item["entry"], item["build"], item["finding"])
         if key in seen:
             raise ValueError(f"{path}: item {i} repeats {key}")
@@ -1177,23 +1184,7 @@ def to_json(tally_: Tally, catalog: Catalog, judgement: Judgement, stale: list) 
     }
 
 
-def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats: LoadStats,
-        verbose: bool = False, show: str | None = None,
-        json_path: Path | None = None, expected_name: str = EXPECTED_JSON.name) -> int:
-    overlay = Overlay(catalog)
-    t = tally(replays, catalog, overlay)
-    if len(t.builds) < 2:
-        print(f"FAILED: {len(t.builds)} build(s) in the input -- survival is a comparison "
-              f"between builds, so nothing was judged", file=sys.stderr)
-        return 2
-    judgement = judge(t, catalog, overlay)
-    judgeable = {short(b) for b in t.builds[1:] if t.replays[b] >= MIN_CONTEXT}
-    listed = len(expected)
-    expected = [item for item in expected
-                if ("china" if item["build"].startswith("china-") else "global") == stats.region]
-    stale = apply_expected(judgement.findings, expected, judgeable)
-    matched = sum(f.expected is not None for f in judgement.findings)
-
+def _print_results(t, catalog, stats, judgement, judgeable, verbose, show):
     kinds = catalog.by_kind()
     print(f"entry survival: {stats.exports} export(s), {len(t.builds)} builds; "
           f"reference window >= {REFERENCE_REPLAYS} replays, alpha {ALPHA:g}, "
@@ -1217,13 +1208,13 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
     print(f"region: {stats.region}; exports skipped as another region: "
           f"{sum(stats.other_region.values())}")
     for build, count in sorted(stats.other_region.items()):
-        print(f"  {build}: {count}")
+        console(f"  {build}: {count}")
     print()
     for line in summary_lines(t, judgement):
-        print(line)
+        console(line)
     print()
     for line in finding_lines(judgement, verbose):
-        print(line)
+        console(line)
     dead = never_declared(t, catalog)
     dc = collections.Counter(e.kind for e in dead)
     print()
@@ -1231,11 +1222,31 @@ def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats
           + ", ".join(f"{dc[k]} {k}" for k in KINDS))
     if verbose:
         for e in dead:
-            print(f"  {e.label}")
+            console(f"  {e.label}")
     if show:
         print()
         for line in show_lines(t, catalog, show):
-            print(line)
+            console(line)
+
+
+def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats: LoadStats,
+        verbose: bool = False, show: str | None = None,
+        json_path: Path | None = None, expected_name: str = EXPECTED_JSON.name) -> int:
+    overlay = Overlay(catalog)
+    t = tally(replays, catalog, overlay)
+    if len(t.builds) < 2:
+        print(f"FAILED: {len(t.builds)} build(s) in the input -- survival is a comparison "
+              f"between builds, so nothing was judged", file=sys.stderr)
+        return 2
+    judgement = judge(t, catalog, overlay)
+    judgeable = {short(b) for b in t.builds[1:] if t.replays[b] >= MIN_CONTEXT}
+    listed = len(expected)
+    expected = [item for item in expected
+                if ("china" if item["build"].startswith("china-") else "global") == stats.region]
+    stale = apply_expected(judgement.findings, expected, judgeable)
+    matched = sum(f.expected is not None for f in judgement.findings)
+
+    _print_results(t, catalog, stats, judgement, judgeable, verbose, show)
     if json_path is not None:
         atomic_write_text(json_path, json.dumps(to_json(t, catalog, judgement, stale), indent=1))
 
@@ -1331,16 +1342,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         catalog = load_catalog(Sources.from_repo())
-    except EntryParseError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (EntryParseError, OSError, ValueError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     try:
         expected = load_expected(args.expected)
     except (OSError, ValueError) as exc:
-        print(f"FAILED: expected list: {exc}", file=sys.stderr)
+        console(f"FAILED: expected list: {exc}", file=sys.stderr)
         return 1
     stats = LoadStats(region=args.region)
     try:
+        if args.show:
+            re.compile(args.show)  # Refuse an invalid expression before reading the exports.
         dirs = discover(args.root, args.export, stats)
         if not dirs:
             print("FAILED: no export (a directory holding manifest.json) under "
@@ -1348,14 +1361,15 @@ def main(argv: list[str] | None = None) -> int:
                   else "FAILED: name exports with --root or --export", file=sys.stderr)
             return 2
         if args.json:
-            refuse_input_path(args.json, [args.expected, Path(__file__), *(
-                p for d in dirs for p in export_inputs(d))])
+            refuse_input_path(args.json, [args.expected, Path(__file__), TABLE_RS, SCOPED_RS,
+                                         CHECKSUM_RS, OVERLAY_RS, ROUTES_RS, PATHS_RS,
+                                         *(p for d in dirs for p in export_inputs(d))])
         if args.compare:
             expected = [item for item in expected if item["build"] == args.compare[1]]
         return run(_replays(dirs, stats, args.compare), catalog, expected, stats,
                    args.verbose, args.show, args.json, expected_name=args.expected.name)
-    except (InputError, OSError, ValueError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, re.error, OverflowError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
 
 

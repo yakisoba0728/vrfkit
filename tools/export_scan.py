@@ -53,6 +53,12 @@ def _candidate(path: Path, marker: str, include_manifest: bool) -> bool:
     return is_file(path / marker) or (include_manifest and is_file(path / "manifest.json"))
 
 
+def unfinished_exports(root: Path) -> list[Path]:
+    """List child exports with a table but no manifest. Propagate listing errors."""
+    return sorted(c for c in root.iterdir() if is_dir(c) and not is_generated_sibling(c.name)
+                  and not is_file(c / "manifest.json") and any(p.suffix == ".parquet" for p in c.iterdir()))
+
+
 def child_exports(parent: Path, marker: str = "fields.parquet", *,
                   include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
     """Split `parent`'s direct child directories into candidates
@@ -138,7 +144,8 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     (the group's as `group_path_index`). Each checker decides what an
     unmatched field means."""
     import pyarrow as pa
-    from wire_bits import read_parquet
+    import pyarrow.compute as pc
+    from wire_bits import checkpoint_coordinate, read_parquet
 
     def plain(table):
         # A join cannot unify differing row-group dictionaries. Decode each
@@ -147,6 +154,14 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
             if pa.types.is_dictionary(field.type):
                 values = table.column(index).cast(field.type.value_type)
                 table = table.set_column(index, field.with_type(values.type), values)
+            if field.name in (*CHECKPOINT_KEYS, "group_path_index", "path_name_index"):
+                # Normalize wider integer keys before the join. Preserve nulls
+                # so each checker can distinguish orphans and missing indices.
+                column = table.column(index)
+                if column.type != pa.uint32():
+                    values = (column.cast(pa.uint32()) if pa.types.is_null(column.type)
+                              else checkpoint_coordinate(table, field.name))
+                    table = table.set_column(index, field.with_type(values.type), values)
         return table
 
     group_columns = ["checkpoint_index", "ordinal", *(["path_name_index"] if path_index else []),
@@ -156,7 +171,25 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     fields = read_parquet(fields_pq, columns=[
         *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
         "handle", "compatible_checksum", "rendered_name"])
-    return plain(groups), plain(fields)
+    groups, fields = plain(groups), plain(fields)
+    for table, name in ((groups, "group_path"), (fields, "rendered_name")):
+        column = table[name]
+        # A missing path is an orphan for the checksum checker. Other
+        # callers may reject it even when no field refers to that group.
+        if name == "group_path" and column.null_count == len(column):
+            continue
+        if table.num_rows and ((name == "rendered_name" and column.null_count)
+                               or column.type not in (pa.string(), pa.large_string())
+                               or pc.any(pc.equal(column, "")).as_py()):
+            raise ValueError(f"{fields_pq.parent}: invalid {name}")
+    for key in ("compatible_checksum", "handle"):
+        try:
+            if fields.num_rows and checkpoint_coordinate(fields, key).null_count:
+                raise ValueError(f"null {key}")
+        except ValueError as exc:
+            raise ValueError(f"{fields_pq}: declaration is not (path, name, u32 handle, u32 checksum): "
+                             f"{exc}") from exc
+    return groups, fields
 
 
 def join_checkpoint_declarations(groups, fields, *, allow_repeated=False):

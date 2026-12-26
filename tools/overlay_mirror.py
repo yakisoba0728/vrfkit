@@ -16,9 +16,9 @@ import re
 STR = r'"([^"\\]*(?:\\.[^"\\]*)*)"'
 FIELD_TYPE = r"(FieldType::\w+(?:\s*\{[^}]*\})?)"
 
-_CONTINUATION = re.compile(r"\\\r?\n\s*")
-_STR_DOTALL = re.compile(STR, re.S)
-_STR_PLAIN = re.compile(STR)
+_ESCAPE = re.compile(r"\\(\r?\n[ \t\r\n]*|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)")
+_SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\": "\\"}
+_STRING = re.compile(STR, re.S)
 _OVERLAY_HEADER = re.compile(
     r"pub static OVERLAY_TABLE: \[OverlayEntry; (\d+)\] = \[")
 _HANDLE_HEADER = re.compile(
@@ -56,8 +56,24 @@ def unescape(raw: str) -> str:
     """
     if "\\" not in raw:
         return raw
-    raw = _CONTINUATION.sub("", raw)
-    return raw.replace('\\"', '"').replace("\\\\", "\\")
+
+    def substitute(match):
+        token = match[1]
+        if token in _SIMPLE:
+            return _SIMPLE[token]
+        if token.startswith(("\r", "\n")):
+            return ""
+        if token.startswith("x") and len(token) == 3 and int(token[1:], 16) < 128:
+            return chr(int(token[1:], 16))
+        if token.startswith("u{"):
+            digits = token[2:-1].replace("_", "")
+            if 1 <= len(digits) <= 6 and token[2] != "_":
+                value = int(digits, 16)
+                if value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF:
+                    return chr(value)
+        raise ParseError(f"invalid Rust string escape {match[0]!r}")
+
+    return _ESCAPE.sub(substitute, raw)
 
 
 def array_body(src: str, header: str | re.Pattern, what: str) -> tuple[int, str]:
@@ -81,20 +97,48 @@ def check_count(what: str, declared: int, literal: int, parsed: int) -> None:
             f"literals, but {parsed} parsed -- the rest would go unchecked")
 
 
-def _unique(what: str, keys) -> None:
+def _unique(what: str, keys, *, ordered=False) -> None:
     seen = set()
+    previous = None
     for key in keys:
         if key in seen:
             raise ParseError(f"{what}: {key!r} is declared twice")
+        if ordered and seen and key < previous:
+            raise ParseError(f"{what}: binary search requires sorted keys")
         seen.add(key)
+        previous = key
+
+
+def _number(value):
+    value = value.lstrip("0") or "0"
+    if not value.isascii() or len(value) > 10 or int(value) > 0xFFFFFFFF:
+        raise ParseError(f"out of range u32: {value}")
+    return int(value)
+
+
+def _items(what, body, pattern, declared=None, token=None):
+    """Check the gaps as well as the number of matches. An item can use no literals."""
+    if "//" in body:
+        body = re.sub(STR + r"|//[^\n]*", lambda m: m[0] if m[1] is not None else "", body, flags=re.S)
+    matches = list(pattern.finditer(body))
+    if declared is not None:
+        check_count(what, declared, body.count(token) if token else len(matches), len(matches))
+    end = 0
+    for match in matches:
+        gap = body[end:match.start()].strip()
+        if gap != ("," if end else ""):
+            raise ParseError(f"{what}: unexpected text between entries")
+        end = match.end()
+        yield match.groups()
+    if body[end:].strip() not in ("", ","):
+        raise ParseError(f"{what}: unparsed array entry")
 
 
 def overlay_entries(src: str) -> list[tuple[str, str, str]]:
     """`(group, field name, FieldType text)` for every `OVERLAY_TABLE` entry."""
     declared, body = array_body(src, _OVERLAY_HEADER, "OVERLAY_TABLE")
     entries = [(unescape(g), unescape(n), t)
-               for g, n, t in _OVERLAY_PATTERN.findall(body)]
-    check_count("OVERLAY_TABLE", declared, body.count("OverlayEntry {"), len(entries))
+               for g, n, t in _items("OVERLAY_TABLE", body, _OVERLAY_PATTERN, declared, "OverlayEntry {")]
     _unique("OVERLAY_TABLE", ((g, n) for g, n, _ in entries))
     return entries
 
@@ -102,10 +146,8 @@ def overlay_entries(src: str) -> list[tuple[str, str, str]]:
 def handle_entries(src: str) -> list[tuple[str, int, str]]:
     """`(group, handle, field name)` for every `OVERLAY_HANDLE_TABLE` entry."""
     declared, body = array_body(src, _HANDLE_HEADER, "OVERLAY_HANDLE_TABLE")
-    entries = [(unescape(g), int(h), unescape(n))
-               for g, h, n in _HANDLE_PATTERN.findall(body)]
-    check_count("OVERLAY_HANDLE_TABLE", declared, body.count("OverlayHandleEntry {"),
-                len(entries))
+    entries = [(unescape(g), _number(h), unescape(n)) for g, h, n in
+               _items("OVERLAY_HANDLE_TABLE", body, _HANDLE_PATTERN, declared, "OverlayHandleEntry {")]
     _unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
     return entries
 
@@ -113,19 +155,18 @@ def handle_entries(src: str) -> list[tuple[str, int, str]]:
 def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
     """`(field name, group, checksum, FieldType text)` for every `SCOPED_TYPES` entry."""
     declared, body = array_body(src, _SCOPED_HEADER, "SCOPED_TYPES")
-    entries = [(unescape(n), unescape(g), int(c), t)
-               for n, g, c, t in _SCOPED_PATTERN.findall(body)]
-    check_count("SCOPED_TYPES", declared, body.count("FieldType::"), len(entries))
-    _unique("SCOPED_TYPES", (e[:3] for e in entries))
+    entries = [(unescape(n), unescape(g), _number(c), t)
+               for n, g, c, t in _items("SCOPED_TYPES", body, _SCOPED_PATTERN, declared, "FieldType::")]
+    _unique("SCOPED_TYPES", (e[:3] for e in entries), ordered=True)
     return entries
 
 
 def checksum_entries(src: str) -> list[tuple[int, str]]:
     """`(checksum, FieldType text)` for every `CHECKSUM_TYPES` entry."""
     declared, body = array_body(src, _CHECKSUM_HEADER, "CHECKSUM_TYPES")
-    entries = [(int(c), t) for c, t in _CHECKSUM_PATTERN.findall(body)]
-    check_count("CHECKSUM_TYPES", declared, body.count("FieldType::"), len(entries))
-    _unique("CHECKSUM_TYPES", (c for c, _ in entries))
+    entries = [(_number(c), t) for c, t in
+               _items("CHECKSUM_TYPES", body, _CHECKSUM_PATTERN, declared, "FieldType::")]
+    _unique("CHECKSUM_TYPES", (c for c, _ in entries), ordered=True)
     return entries
 
 
@@ -141,10 +182,7 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
         raise ParseError("GROUP_ALIASES: array end not found")
     body = src[start:end]
     body = body[body.index("= &[") + 4:]
-    pairs = [(unescape(a), unescape(b)) for a, b in _PAIR_PATTERN.findall(body)]
-    literals = len(_STR_DOTALL.findall(body))
-    check_count("GROUP_ALIASES", len(pairs), literals // 2 if literals % 2 == 0 else -1,
-                len(pairs))
+    pairs = [(unescape(a), unescape(b)) for a, b in _items("GROUP_ALIASES", body, _PAIR_PATTERN)]
     if not pairs:
         raise ParseError("GROUP_ALIASES: parsed no pair")
     _unique("GROUP_ALIASES", (a for a, _ in pairs))
@@ -156,8 +194,8 @@ def engine_object_refs(src: str) -> list[str]:
     m = _ENGINE_PATTERN.search(src)
     if m is None:
         raise ParseError("ENGINE_OBJECT_REFS: not found")
-    names = [unescape(n) for n in _STR_PLAIN.findall(m.group(2))]
-    check_count("ENGINE_OBJECT_REFS", int(m.group(1)), len(names), len(names))
+    names = [unescape(n) for n, in _items("ENGINE_OBJECT_REFS", m[2], _STRING, int(m[1]))]
+    _unique("ENGINE_OBJECT_REFS", names)
     return names
 
 

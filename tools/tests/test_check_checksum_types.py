@@ -224,6 +224,22 @@ class ParseTests(unittest.TestCase):
                     ValueError, "unparsable FieldType"):
                 cct.parse_field_type(text)
 
+    def test_field_type_enumeration_cannot_skip_new_variants(self):
+        def source(middle):
+            return "pub enum FieldType {\n Raw,\n " + middle + "\n Skip,\n}\n"
+
+        self.assertEqual(cct.parse_field_type_variants(source("One(u32), Two { x: u32 },")),
+                         ("Raw", "One", "Two", "Skip"))
+        for text in ("One,\n One,", "Hidden!(Ty),", "bad syntax here,", "Broken {",
+                     "One(u32)Two,", "A { x: u32 } { y: u32 },"):
+            with self.subTest(text=text), self.assertRaises(cct.TableError):
+                cct.parse_field_type_variants(source(text))
+
+    def test_ambiguous_field_type_parameters_are_refused(self):
+        for params in ("scale", "scale:", ": 100", "scale: 10, scale: 100", "scale: 1, , max: 2"):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                cct.parse_field_type("FieldType::VectorNetQuantize { " + params + " }")
+
     def test_every_field_type_variant_is_classified(self):
         """A new FieldType must be given a C++ spelling (or a reason) before
         this check can be trusted with it; main() refuses to run otherwise."""
@@ -783,6 +799,7 @@ class MainTests(TempDirTestCase):
             "a field without a handle": manifest({k: v for k, v in good.items() if k != "handle"}),
             "a field that is not an object": manifest("CorrectionIndex"),
             "a null name": manifest(dict(good, name=None)),
+            "an empty name": manifest(dict(good, name="")),
             "a checksum as text": manifest(dict(good, compatible_checksum=str(CORRECTION_INDEX))),
             "a handle past u32": manifest(dict(good, handle=1 << 32)),
         }
@@ -840,6 +857,8 @@ class MainTests(TempDirTestCase):
             "a handle past u32": dict(handle=pa.array([1 << 32], pa.int64())),
             "a checksum as text": dict(checksum=pa.array([str(CORRECTION_INDEX)])),
             "a null name": dict(rendered_name=pa.array([None], pa.string())),
+            "an empty name": dict(rendered_name=pa.array([""])),
+            "a list handle": dict(handle=pa.array([[30]])),
         }
         for label, column in cases.items():
             with self.subTest(label):
@@ -881,6 +900,16 @@ class MainTests(TempDirTestCase):
                         cct.TableError, r"is not \(path, name, u32 handle, u32 checksum\)"):
                     cct.checkpoint_declarations(d / "checkpoint_export_groups.parquet",
                                                 d / "checkpoint_export_fields.parquet")
+
+    def test_json_report_cannot_overwrite_a_catalog_input(self):
+        d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+        src = self.root / "synthetic-catalog"
+        src.write_bytes(b"old")
+        with repo_resolver(), mock.patch.object(cct, "TABLE_RS", src):
+            code, _, stderr = run_main("--export", str(d), "--json", str(src))
+        self.assertEqual(code, 2)
+        self.assertIn("aliases an input", stderr)
+        self.assertEqual(src.read_bytes(), b"old")
 
     def test_corpus_children_and_generated_siblings(self):
         write_export(self.root, "a", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})

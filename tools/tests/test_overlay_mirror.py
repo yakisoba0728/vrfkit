@@ -46,6 +46,13 @@ class UnescapeTests(unittest.TestCase):
         self.assertEqual(mirror.unescape("/Game/X\\\n    /Y.Y_C"), "/Game/X/Y.Y_C")
         self.assertEqual(mirror.unescape("/Game/X\\\r\n\t/Y.Y_C"), "/Game/X/Y.Y_C")
 
+    def test_escaped_ascii_and_unicode_keep_the_rust_literal_value(self):
+        self.assertEqual(mirror.unescape(r"\x41\u{42}\u{1_f642}\r\n\t\0"), "AB\U0001f642\r\n\t\0")
+        self.assertEqual(mirror.unescape(r"\\x41"), r"\x41")
+        for raw in (r"\x80", r"\u{d800}", r"\u{110000}", r"\q"):
+            with self.subTest(literal=raw), self.assertRaises(mirror.ParseError):
+                mirror.unescape(raw)
+
     def test_plain_text_is_unchanged(self):
         self.assertEqual(mirror.unescape("/Game/Plain.Plain_C"), "/Game/Plain.Plain_C")
 
@@ -141,6 +148,33 @@ pub static OVERLAY_TABLE: [OverlayEntry; 3] = [
         self.assertEqual(mirror.handle_entries(HANDLES), [
             ("/Game/A.A_C", 7, "Health"), ("/Game/B.B_C", 7, "Armor")])
 
+    def test_binary_search_keys_must_be_strictly_ordered_u32_values(self):
+        for decl, body, parser in (
+            ("pub static CHECKSUM_TYPES: [(u32, FieldType); 2]", "({}, FieldType::Int32)",
+             mirror.checksum_entries),
+            ("static SCOPED_TYPES: [(&str, &str, u32, FieldType); 2]",
+             '("X", "A", {}, FieldType::Bool)', mirror.scoped_entries)):
+            for numbers in ((2, 1), (1, 1 << 32)):
+                src = decl + " = [\n" + "".join(body.format(n) + ",\n" for n in numbers) + "];\n"
+                with self.subTest(array=decl, numbers=numbers), self.assertRaises(mirror.ParseError):
+                    parser(src)
+        with self.assertRaises(mirror.ParseError):
+            mirror.handle_entries(HANDLES.replace("handle: 7", f"handle: {1 << 32}"))
+
+    def test_unparsed_array_items_are_not_hidden_by_matching_length_counts(self):
+        for parser, source in ((mirror.overlay_entries, OVERLAY), (mirror.handle_entries, HANDLES)):
+            with self.subTest(parser=parser), self.assertRaises(mirror.ParseError):
+                parser(source.replace("\n];", "\n    unexpected!(),\n];"))
+
+    def test_comments_cannot_supply_entries_and_double_slashes_inside_strings_survive(self):
+        header = "pub static CHECKSUM_TYPES: [(u32, FieldType); 1] = [\n"
+        with self.assertRaises(mirror.ParseError):
+            mirror.checksum_entries(header + "// (1, FieldType::Bool),\n];")
+        self.assertEqual(mirror.checksum_entries(
+            header + "// (1, FieldType::Bool),\n (2, FieldType::Bool),\n];"), [(2, "FieldType::Bool")])
+        source = HANDLES.replace("Health", "Scope//Key").replace("handle: 7", "handle: 00000000007")
+        self.assertEqual(mirror.handle_entries(source)[0], ("/Game/A.A_C", 7, "Scope//Key"))
+
     def test_the_same_handle_in_one_group_twice_is_refused(self):
         dup = HANDLES.replace('"/Game/B.B_C"', '"/Game/A.A_C"')
         with self.assertRaisesRegex(mirror.ParseError, "OVERLAY_HANDLE_TABLE"):
@@ -203,6 +237,13 @@ class ResolutionConstantTests(unittest.TestCase):
             mirror.group_aliases("const GROUP_ALIASES: &[(&str, &str)] = &[\n];")
         with self.assertRaisesRegex(mirror.ParseError, "declared twice"):
             mirror.group_aliases(ALIASES.replace("/Game/Other.Other_C", "/Game/Dev/Eor/State.State_C"))
+
+    def test_constant_parsers_reject_stray_tokens_and_duplicate_references(self):
+        with self.assertRaises(mirror.ParseError):
+            mirror.group_aliases(ALIASES.replace("\n];", "\n    NEW_ALIAS,\n];"))
+        for body in ('"Owner", "Owner"', '"Owner", NEW, "Instigator"'):
+            with self.subTest(body=body), self.assertRaises(mirror.ParseError):
+                mirror.engine_object_refs(f"const ENGINE_OBJECT_REFS: [&str; 2] = [{body}];")
 
     def test_engine_object_refs(self):
         src = 'const ENGINE_OBJECT_REFS: [&str; 2] = ["Owner", "Instigator"];'

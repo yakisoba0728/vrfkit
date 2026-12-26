@@ -165,6 +165,24 @@ class CheckpointCallerJoinTests(TempDirTestCase):
         write_export(d, "13.01", {}, checkpoint=(groups, fields))
         return d
 
+    def test_invalid_checkpoint_keys_cannot_join_by_equality(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for key in ("checkpoint_index", "group_ordinal"):
+            for value in (False, 0.0, -1, 1 << 32):
+                d = self.checkpoint_export([(0, 0, 5, "/A")], [(0, 0, 5, 1, 10, "X")])
+                for kind in ("groups", "fields"):
+                    path = d / f"checkpoint_export_{kind}.parquet"
+                    name = "ordinal" if key == "group_ordinal" and kind == "groups" else key
+                    rows = pq.read_table(path)
+                    pq.write_table(rows.set_column(rows.schema.get_field_index(name), name, pa.array([value])), path)
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, key):
+                        guard.load_export(d, guard.LoadStats())
+                    with self.assertRaisesRegex(cct.TableError, key):
+                        cct.load_declarations([d])
+
     def test_two_denied_checkpoint_tables_are_not_an_absent_pair(self):
         d = self.checkpoint_export([], [])
         with denied_stat(d / "checkpoint_export_groups.parquet"), denied_stat(

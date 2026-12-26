@@ -53,7 +53,6 @@ import overlay_mirror
 from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
                        strict_json_loads)
 import export_scan
-from check_entry_survival import unfinished_exports
 
 REPO = Path(__file__).resolve().parents[1]
 DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
@@ -271,13 +270,13 @@ def parse_field_type(text: str) -> tuple[str, dict]:
     if not m:
         raise ValueError(f"unparsable FieldType: {text!r}")
     params = {}
-    for part in (m.group(2) or "").split(","):
-        part = part.strip()
-        if not part:
-            continue
-        key, _, value = part.partition(":")
-        value = value.strip().rsplit("::", 1)[-1]
-        params[key.strip()] = int(value) if value.isdigit() else value
+    if m[2] is not None:
+        for part in m[2].strip().removesuffix(",").split(","):
+            item = re.fullmatch(r"([^\W\d]\w*)\s*:\s*((?:\w+::)*\w+)", part.strip())
+            if not item or item[1] in params:
+                raise ValueError(f"unparsable FieldType: {text!r}")
+            value = item[2].rsplit("::", 1)[-1]
+            params[item[1]] = int(value) if value.isdigit() else value
     return m.group(1), params
 
 
@@ -328,8 +327,17 @@ def parse_field_type_variants(src: str) -> tuple:
     if not m:
         raise TableError("decode.rs: `pub enum FieldType` not found")
     body = re.sub(r"//[^\n]*", "", m.group(1))
-    body = re.sub(r"\{[^}]*\}", "", body)
-    variants = tuple(re.findall(r"^\s*(\w+)\s*,?\s*$", body, re.M))
+    declaration = re.compile(r"\s*([^\W\d]\w*)(?:\s*(?:\{[^{}]*\}|\([^()]*\)))?\s*(?:,|$)")
+    names = []
+    cursor = 0
+    body = body.rstrip()
+    while cursor < len(body):
+        item = declaration.match(body, cursor)
+        if item is None or item[1] in names:
+            raise TableError("decode.rs: ambiguous or unsupported FieldType declaration")
+        names.append(item[1])
+        cursor = item.end()
+    variants = tuple(names)
     if not set(UNTYPED_VARIANTS) <= set(variants):
         # An empty or partial read would make "every variant is classified"
         # true of nothing.
@@ -420,7 +428,7 @@ def _require_identities(source, identities) -> None:
     or `untestable` for a checksum written as text."""
     for identity in identities:
         group, name, handle, checksum = identity
-        if not (isinstance(group, str) and isinstance(name, str)
+        if not (isinstance(group, str) and group and isinstance(name, str) and name
                 and export_scan.is_u32(handle) and export_scan.is_u32(checksum)):
             raise TableError(f"{source}: declaration {identity!r} is not (path, name, u32 "
                              f"handle, u32 checksum)")
@@ -457,7 +465,7 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
     keys = export_scan.CHECKPOINT_KEYS
     try:
         groups, fields = export_scan.read_checkpoint_declarations(groups_pq, fields_pq)
-    except (pa.ArrowException, OSError) as exc:
+    except (pa.ArrowException, OSError, ValueError) as exc:
         raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: "
                          f"{exc}") from exc
     for source, table in ((groups_pq, groups), (fields_pq, fields)):
@@ -467,22 +475,14 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
                              f"the export schema writes them as non-null u32")
     try:
         joined, _ = export_scan.join_checkpoint_declarations(groups, fields)
-    except pa.ArrowException as exc:
-        raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: {exc}") from exc
-    except ValueError as exc:
+        orphans = joined["group_path"].null_count
+        if orphans:
+            joined = joined.filter(pc.is_valid(joined["group_path"]))
+        keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
+        unique = joined.group_by(keys, use_threads=False).aggregate([])
+    except (pa.ArrowException, ValueError) as exc:
         raise TableError(f"{groups_pq}: {exc}") from exc
-    orphans = joined["group_path"].null_count
-    keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
-    unique = joined.filter(pc.is_valid(joined["group_path"])).group_by(keys).aggregate([])
-    columns = [unique.column(k) for k in keys]
-    identities = list(zip(*(column.to_pylist() for column in columns)))
-    # The native non-null Arrow types already prove the identity contract.
-    # Reduced exports can use wider integers and need the per-value check.
-    if not (all(col.type in (pa.string(), pa.large_string()) for col in columns[:2])
-            and all(col.type == pa.uint32() for col in columns[2:])
-            and all(col.null_count == 0 for col in columns)):
-        _require_identities(fields_pq, identities)
-    return fields.num_rows, orphans, identities
+    return fields.num_rows, orphans, list(zip(*(unique[k].to_pylist() for k in keys)))
 
 
 def class_candidates(groups) -> list[str]:
@@ -1188,6 +1188,19 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
       f"{declared_counts['checkpoint declarations without a group']} without a group), "
       f"{len(skipped)} generated sibling dir(s) skipped")
     p(f"declared identities (group, name, handle, checksum): {n_ids}")
+    _print_verdicts(report)
+    _print_seeds(report, checker, siblings)
+    partition = ("match", "mismatch", "untestable", "no carrier in the input")
+    p(f"\nchecksum_table.rs: {sum(table_counts[k] for k in partition)} checksums")
+    for key in partition + ("of which carried by more than one name",):
+        p(f"  {table_counts[key]:>7}  {key}")
+    p(f"\nchecksum trials: {checker.trials}; expected chance reproductions "
+      f"{checker.trials / 2 ** 32:.4f} (trials / 2^32)")
+    _print_mismatches(report, table_bad, outcome, expected_path)
+
+
+def _print_verdicts(report):
+    p = console
     p("not checked:")
     for reason in ("function slots (ClassNetCache groups)", "not typed by vrfkit (no resolution)",
                    "not typed by vrfkit (Raw)", "not typed by vrfkit (Skip)"):
@@ -1219,6 +1232,10 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
     for build in sorted(report.by_build):
         cells = " / ".join(str(report.by_build[build][v]) for v in VERDICTS)
         p(f"  {build:>6}  {cells}")
+
+
+def _print_seeds(report, checker, siblings):
+    p = console
     p("parent chains (typed identities whose verdict came from that seed):")
     for label, _ in checker.seeds.named[1:]:
         p(f"  {report.chain_hits[label]:>7}  {label}")
@@ -1237,12 +1254,10 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
         p(f"  {sum(report.chain_rederived.values()):>7}  in use")
         for key in CHAIN_CROSS_CHECK:
             p(f"  {report.chain_rederived[key]:>7}  {key}")
-    partition = ("match", "mismatch", "untestable", "no carrier in the input")
-    p(f"\nchecksum_table.rs: {sum(table_counts[k] for k in partition)} checksums")
-    for key in partition + ("of which carried by more than one name",):
-        p(f"  {table_counts[key]:>7}  {key}")
-    p(f"\nchecksum trials: {checker.trials}; expected chance reproductions "
-      f"{checker.trials / 2 ** 32:.4f} (trials / 2^32)")
+
+
+def _print_mismatches(report, table_bad, outcome, expected_path):
+    p = console
     p(f"\nmismatches: {len(report.mismatches)} identities, {len(table_bad)} checksum_table.rs carriers")
     p(f"  {len(outcome.unexpected_rows):>7} / {len(outcome.unexpected_carriers):<5} unexpected "
       f"(identities / carriers): no item lists the shape, so each fails the run")
@@ -1326,6 +1341,55 @@ def exit_status(report: Report, table_bad, outcome=None,
                f"{report.by_verdict['untestable']} are untestable and say nothing either way.")
 
 
+def _resolver():
+    resolver = Resolver.from_repo()
+    variants = set(parse_field_type_variants(DECODE_RS.read_text(encoding="utf-8")))
+    unknown = sorted(variants - set(CPP_TYPES) - set(UNTYPED_VARIANTS))
+    if unknown:
+        raise TableError(f"FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
+                         "add their C++ spelling (or an untestable reason) first")
+    tabled = {parse_field_type(t)[0] for table in (resolver.entries, resolver.scoped, resolver.checksums)
+              for t in table.values()}
+    stray = sorted(tabled - variants)
+    if stray:
+        raise TableError(f"the tables use FieldType variant(s) {stray} that decode.rs does not declare")
+    return resolver
+
+
+def _document(report, table_bad, outcome, tested, orphans):
+    listed = {id(row) for row in outcome.expected_rows}
+    rows = [{**r, "builds": sorted(r["builds"]), "expected": id(r) in listed}
+            for r in report.rows]
+    listed = {id(carrier) for carrier in outcome.expected_carriers}
+    carriers = []
+    for carrier in table_bad:
+        checksum, field_type, name, spelling, seed = carrier
+        carriers.append({"checksum": checksum, "field_type": field_type, "name": name,
+                         "reproduces": spelling, "seed": seed,
+                         "expected": id(carrier) in listed})
+    items = [{**r.item._asdict(), "state": r.state, "identities": len(r.identities),
+              "carriers": len(r.carriers), "why": r.why} for r in outcome.results]
+    return {"identities": rows, "checksum_table_mismatches": carriers,
+            "expected_items": items, "tested_identities": tested, "orphan_checkpoint_fields": orphans}
+
+
+def _inputs(args):
+    if args.corpus is not None and not is_dir(args.corpus):
+        raise ValueError(f"--corpus {args.corpus} is not a directory")
+    dirs, skipped = export_dirs(args.corpus, args.export)
+    unfinished = export_scan.unfinished_exports(args.corpus) if args.corpus is not None else []
+    if args.json:
+        refuse_input_path(args.json, [args.expected, Path(__file__), TABLE_RS, SCOPED_RS,
+                                     CHECKSUM_RS, OVERLAY_RS, DECODE_RS,
+                                     *(p for d in dirs for p in export_inputs(d))])
+    if not dirs:
+        raise ValueError("no export to read (give --export or --corpus)")
+    for directory in dirs:
+        if not is_file(directory / "manifest.json"):
+            raise ValueError(f"no manifest.json in {directory}")
+    return dirs, skipped, unfinished
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1341,45 +1405,15 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        if args.corpus is not None and not is_dir(args.corpus):
-            raise ValueError(f"--corpus {args.corpus} is not a directory")
-        dirs, skipped = export_dirs(args.corpus, args.export)
-        if args.json:
-            refuse_input_path(args.json, [args.expected, Path(__file__), *(
-                p for d in dirs for p in export_inputs(d))])
-        if not dirs:
-            raise ValueError("no export to read (give --export or --corpus)")
-        for directory in dirs:
-            if not is_file(directory / "manifest.json"):
-                raise ValueError(f"no manifest.json in {directory}")
-        resolver = Resolver.from_repo()
-        variants = parse_field_type_variants(DECODE_RS.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 2
-    unknown = sorted(set(variants) - set(CPP_TYPES) - set(UNTYPED_VARIANTS))
-    if unknown:
-        console(f"FAILED: FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
-                f"add their C++ spelling (or an untestable reason) first", file=sys.stderr)
-        return 2
-    tabled = {parse_field_type(t)[0] for t in (*resolver.entries.values(), *resolver.scoped.values(),
-                                               *resolver.checksums.values())}
-    stray = sorted(tabled - set(variants))
-    if stray:
-        console(f"FAILED: the tables use FieldType variant(s) {stray} that decode.rs does not "
-                f"declare", file=sys.stderr)
-        return 2
-
-    seeds = Seeds()
-    try:
+        dirs, skipped, unfinished = _inputs(args)
+        resolver = _resolver()
+        seeds = Seeds()
         expected = load_expected(args.expected, {label for label, _ in seeds.named})
+        ids, declared_counts = load_declarations(dirs)
     except ExpectedListError as exc:
         console(f"FAILED: expected list: {exc}", file=sys.stderr)
         return 2
-
-    try:
-        ids, declared_counts = load_declarations(dirs)
-    except (OSError, TableError) as exc:
+    except (OSError, ValueError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     checker = Checker(seeds, object_spellings(class_candidates({i.group for i in ids.values()})))
@@ -1390,7 +1424,6 @@ def main(argv=None) -> int:
                              declared_checksums(ids))
     print_report(report, table_counts, table_bad, checker, declared_counts, skipped, len(ids),
                  siblings, outcome, args.expected)
-    unfinished = unfinished_exports(args.corpus) if args.corpus is not None else []
     print(f"unfinished (tables without manifest.json): {len(unfinished)}")
     for directory in unfinished:
         console(f"  {directory}")
@@ -1398,20 +1431,7 @@ def main(argv=None) -> int:
     orphans = declared_counts["checkpoint declarations without a group"]
     tested = report.by_verdict["match"] + len(report.mismatches)
     if args.json is not None:
-        listed = {id(row) for row in outcome.expected_rows}
-        rows = [{**r, "builds": sorted(r["builds"]), "expected": id(r) in listed}
-                for r in report.rows]
-        listed = {id(carrier) for carrier in outcome.expected_carriers}
-        carriers = []
-        for carrier in table_bad:
-            checksum, field_type, name, spelling, seed = carrier
-            carriers.append({"checksum": checksum, "field_type": field_type, "name": name,
-                             "reproduces": spelling, "seed": seed,
-                             "expected": id(carrier) in listed})
-        items = [{**r.item._asdict(), "state": r.state, "identities": len(r.identities),
-                  "carriers": len(r.carriers), "why": r.why} for r in outcome.results]
-        document = {"identities": rows, "checksum_table_mismatches": carriers,
-                    "expected_items": items, "tested_identities": tested, "orphan_checkpoint_fields": orphans}
+        document = _document(report, table_bad, outcome, tested, orphans)
         try:
             atomic_write_text(args.json, json.dumps(document, indent=1))
         except (OSError, ValueError) as exc:

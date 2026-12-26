@@ -700,7 +700,7 @@ def require_checkpoint_keys(table, *columns):
             raise InputError(f"null {column} in a checkpoint table")
 
 
-def _checkpoint_coordinate(table, name):
+def checkpoint_coordinate(table, name):
     """A checkpoint join coordinate is a u32 even in a wider Parquet column."""
     values = table[name]
     if values.type == pa.uint32():
@@ -729,10 +729,10 @@ def pack_u32_keys(scope, ordinal):
 
 def _checkpoint_join_keys(table, keys):
     """Pack the two checked u32s, keeping the path index as an independent witness."""
-    scope = _checkpoint_coordinate(table, keys[0])
-    ordinal = _checkpoint_coordinate(table, keys[1])
+    scope = checkpoint_coordinate(table, keys[0])
+    ordinal = checkpoint_coordinate(table, keys[1])
     if len(keys) == 3:
-        _checkpoint_coordinate(table, keys[2])
+        checkpoint_coordinate(table, keys[2])
     return pack_u32_keys(scope, ordinal)
 
 
@@ -740,7 +740,7 @@ def _selected_checkpoint_groups(groups, keys, select, slots):
     require_checkpoint_keys(groups, *keys, "group_path")
     require_text_columns(groups.schema, "group_path")
     if slots:
-        _checkpoint_coordinate(groups, "declared_slots")
+        checkpoint_coordinate(groups, "declared_slots")
     packed = _checkpoint_join_keys(groups, keys)
     # A duplicate in another path can still invalidate a selected group.
     counts = pc.value_counts(packed)
@@ -794,7 +794,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
             require_checkpoint_keys(batch, *field_columns)
             for name in ("handle", "compatible_checksum", "slot"):
                 if name in field_columns:
-                    _checkpoint_coordinate(batch, name)
+                    checkpoint_coordinate(batch, name)
             keys = _checkpoint_join_keys(batch, field_keys)
             if not selected:
                 continue
