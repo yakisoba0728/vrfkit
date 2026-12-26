@@ -41,12 +41,12 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
+from domain_report import closed_counts
 from input_event import BUILDS as ACTION_BUILDS
-from wire_bits import OTHER_TYPED, Bits, WireError, iter_selected, text_mask, valid_window
+from wire_bits import OTHER_TYPED, Bits, WireError, iter_selected, require_selected_keys, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -127,11 +127,17 @@ def _input_rows(path, build):
     # Older builds usually have no capture RPC. Check the field names before
     # loading the payloads, but always process a match on an unfamiliar build.
     if isinstance(build, str) and build not in ACTION_BUILDS:
-        with closing(iter_selected(path, ["field_name"], _mask)) as probe:
+        with closing(iter_selected(path, ["field_name"], _mask, text_columns=("field_name",))) as probe:
             if next(probe, None) is None:
                 return
-    yield from iter_selected(path, _COLUMNS, _mask, batch_size=16384, as_tuple=True,
-                             presence=OTHER_TYPED)
+
+    def checked(batch):
+        selected = _mask(batch)
+        require_selected_keys(batch, selected, _COLUMNS[:4], ("object_net_guid",))
+        return selected
+
+    yield from iter_selected(path, _COLUMNS, checked, batch_size=16384, as_tuple=True,
+                             presence=OTHER_TYPED, text_columns=("field_name",))
 
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:
@@ -188,16 +194,15 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
             pid = _player_id(typed, width, raw, counts, other_typed)
             has_pid = True
         else:
+            if typed is not None or other_typed:
+                raise WireError("unexpected typed value on InputEventData")
             data = (raw, width)
     finish()
 
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:  # a counter the summary would never print
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     document = {"schema_version": SCHEMA_VERSION, "build": replay_build, "include_events": include_events,
                 "players": _players(players), "subtypes": _subtypes(subtypes),
                 "summary": _summary(subtypes, players),
-                "counts": counts}
+                "counts": closed_counts(counts, COUNT_KEYS)}
     if include_events:
         document["events"] = events
     return document

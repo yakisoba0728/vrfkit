@@ -74,6 +74,9 @@ It reads a 32-bit `PlayerID` as a signed integer. A lone `value_i64`
 is usable if it fits in i32. When raw bytes are present, they must be
 exactly four bytes and agree with any typed integer. A value in any
 other typed column makes the ID unusable. The tool counts unusable IDs.
+It stops on a typed projection of `InputEventData`, a non-text field
+name column or an invalid call coordinate. The optional object may be
+null. The two parameters must have the same valid coordinates to pair.
 In that report the fifth body bit is a continuation bit for
 tags 4 and 8 and part of the code for tag 10. Its 36-bit tag-0 `sequence`
 is the code concatenated with the clock. In all 10,427,302 same-player
