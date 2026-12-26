@@ -18,7 +18,8 @@ from match_context import INPUTS, Match
 from tactical_rounds import SIDES
 
 METRICS = ("live_enemy_kills", "live_deaths", "opening_kills", "opening_deaths", "opening_team_wins",
-           "first_contacts", "trades", "traded_deaths", "confirmed_assists", "blind_assists",
+           "first_contacts", "first_contacts_received", "first_damager_openings", "opening_trades",
+           "traded_opening_deaths", "trades", "traded_deaths", "confirmed_assists", "blind_assists",
            "smoke_assists", "post_plant_kills", "wall_penetration_kills", "last_player_windows",
            "clutch_awards", "penalized_rounds")
 SCORES = {"AggregateKills": "kills", "AggregateDeaths": "deaths", "AggregateAssists": "assists"}
@@ -41,7 +42,11 @@ ROUND_FIELDS = {
     "post_round_ms": pa.uint32(), "winning_team": pa.string(), "winning_role": pa.string(),
     "attacker_team": pa.string(), "result": pa.string(), "plant_ms": pa.uint32(),
     "plant_site": pa.int32(), "defuse_ms": pa.uint32(), "explode_ms": pa.uint32(),
-    "post_plant_outcome": pa.string(), "first_contact_damager": pa.uint32(),
+    "post_plant_outcome": pa.string(), "plant_lineup_gap": pa.string(),
+    "attackers_at_plant": pa.list_(pa.uint32()), "defenders_at_plant": pa.list_(pa.uint32()),
+    "first_contact_ms": pa.uint32(), "first_contact_damager": pa.uint32(), "first_contact_victim": pa.uint32(),
+    "first_contact_pair_opened": pa.bool_(), "first_contact_damager_opened": pa.bool_(),
+    "opening_death_ms": pa.uint32(), "opening_trade_player": pa.uint32(), "opening_trade_delay_ms": pa.uint32(),
     "opening_killer": pa.uint32(), "opening_victim": pa.uint32(),
     "opening_team": pa.string(), "opening_team_won": pa.bool_(), "live_enemy_kills": pa.int64(),
     "live_deaths": pa.int64(), "trades": pa.int64(), "last_player_gap": pa.string(),
@@ -100,12 +105,19 @@ def _player_rounds(item, row, states, diagnostics):
                         "body_at_buy_end": (player.get("body") or {}).get("character_net_guid"),
                         "team_won": engagements._winner(item, team.get("name")), **_metrics()}
     if item["first_contact_damager"] is not None:
-        table[item["first_contact_damager"]]["first_contacts"] = 1
+        first = table[item["first_contact_damager"]]
+        first["first_contacts"] = 1
+        first["first_damager_openings"] = int(item["first_contact_damager_opened"] is True)
+        table[item["first_contact_victim"]]["first_contacts_received"] = 1
     if item["opening_killer"] is not None:
         opener = table[item["opening_killer"]]
         opener["opening_kills"] = 1
         opener["opening_team_wins"] = int(item["opening_team_won"] is True)
-        table[item["opening_victim"]]["opening_deaths"] = 1
+        loss = table[item["opening_victim"]]
+        loss["opening_deaths"] = 1
+        if item["opening_trade_player"] is not None:
+            table[item["opening_trade_player"]]["opening_trades"] = 1
+            loss["traded_opening_deaths"] = 1
     for window in item["last_player_windows"] or ():
         table[window["player_state_net_guid"]]["last_player_windows"] += 1
     if row["clutch_player"] is not None:
@@ -164,16 +176,29 @@ def _players(by_round, states, scores, diagnostics):
 
 
 def _teams(rounds):
-    for name in SIDES:
+    def outnumbered(plants, own, other):
+        return [r for r in plants if r[own] is not None and r[other] is not None and len(r[own]) < len(r[other])]
+
+    for name, opponent in (SIDES, SIDES[::-1]):
         won = [r for r in rounds if r["winning_team"] == name]
         openers = [r for r in rounds if r["opening_team"] == name]
-        plants = [r for r in rounds if r["attacker_team"] == name and r["plant_ms"] is not None]
+        attack = [r for r in rounds if r["attacker_team"] == name]
+        defense = [r for r in rounds if r["attacker_team"] == opponent]
+        plants = [r for r in attack if r["plant_ms"] is not None]
+        faced = [r for r in defense if r["plant_ms"] is not None]
+        fewer = outnumbered(plants, "attackers_at_plant", "defenders_at_plant")
+        behind = outnumbered(faced, "defenders_at_plant", "attackers_at_plant")
         yield {"team": name, "played_round_wins": len(won),
+               "attack_rounds": len(attack), "defense_rounds": len(defense),
                "attack_wins": sum(r["winning_role"] == "attacker" for r in won),
                "defense_wins": sum(r["winning_role"] == "defender" for r in won),
                "opening_kills": len(openers), "opening_wins": sum(r["opening_team_won"] is True for r in openers),
+               "openers_traded": sum(r["opening_trade_player"] is not None for r in openers),
                "plants": len(plants), "plant_wins": sum(r["winning_team"] == name for r in plants),
-               "retakes": sum(r["post_plant_outcome"] == "defender_defuse" for r in won)}
+               "plants_outnumbered": len(fewer), "plant_wins_outnumbered": sum(r["winning_team"] == name for r in fewer),
+               "plants_faced": len(faced), "retakes": sum(r["post_plant_outcome"] == "defender_defuse" for r in faced),
+               "plants_faced_outnumbered": len(behind),
+               "retakes_outnumbered": sum(r["post_plant_outcome"] == "defender_defuse" for r in behind)}
 
 
 def summarize(data):

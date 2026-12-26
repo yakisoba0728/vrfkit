@@ -1301,14 +1301,22 @@ streams. The two commands share the following definitions.
   event time. Equal-time candidates share a list. A tie or unresolved
   earlier team leaves individual credit null. Unlinked live deaths also
   suppress opening credit, trades and last-player windows for that round.
+- **First pair** compares the first positive enemy hit's damager and
+  victim with the opening kill's credited killer and victim, in either
+  order. `first_contact_pair_opened` is null unless both pairs are unique.
+  `first_contact_damager_opened` is defined only for the same two players.
+  It says which of them got the kill, without implying a duel, mutual fire
+  or uninterrupted contact. `first_contact_ms` is a damage clock and
+  `opening_death_ms` is an event clock. Their difference can be negative.
 - **Trade** means a different teammate kills the same credited killer's
   body 1 through 5,000 ms after the unique latest enemy kill in the same
   round. Both sides must agree across the pair. A later possible enemy
   kill with an unknown team prevents credit to the earlier one. A tie
-  leaves the reply ambiguous. A death of that body or a
-  reset, resurrection or temporary death during the interval breaks the
-  link. A single reply can answer only one death. This rule measures
-  timing and team affiliation, with no line-of-sight or intent claim.
+  leaves the reply ambiguous. An intervening death of that body, reset,
+  resurrection or temporary death breaks the link. A single reply can
+  answer only one death. The rule measures timing and team affiliation,
+  with no line-of-sight or intent claim. `opening_trade_player` and
+  `opening_trade_delay_ms` require a reply to that exact opening row.
 - **Assist** records retain the ordered RPC entries. A confirmed assist
   needs one same-time report interaction with the same participants and
   assist type. The player metrics count confirmed entries on live enemy
@@ -1327,6 +1335,14 @@ streams. The two commands share the following definitions.
   deaths make the interval analysis unavailable for the whole round.
   These are observed body counts. They do not establish connectivity,
   ability to act or a game's official clutch result.
+- **Plant lineup** lists the PlayerStates of observed bodies by side at
+  the plant event. It starts from the buy-end lineup and uses the same
+  sequence of deaths and revivals as last-player windows. The round result
+  supplies the attacking team. A contrary role, an event outside the live
+  round, a death or revival at the plant millisecond, or a gap anywhere
+  in the sequence leaves both lists null. A round with no live body damage
+  also lacks coverage. An empty list means zero remaining observed bodies
+  on that side. It does not identify the planter or establish elimination.
 - **Clutch award** separately requires the chosen clutch ceremony and
   unique nonzero `ClutchPlayer` and true `bShouldDisplayCeremony` writes
   from that actor, together in one packet at the choice time. Of 1,313

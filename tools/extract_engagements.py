@@ -21,11 +21,12 @@ from tactical_signals import ALARM, END, KILL, PHASE
 
 OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "rejections")
 GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
-        "life_sequence", "unlinked_death")
+        "life_sequence", "unlinked_death", "no_live_damage")
 COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
           "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "played_surrenders",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
-          "opening_kills", "tied_opening_kills",
+          "opening_kills", "tied_opening_kills", "comparable_openings", "first_pair_openings",
+          "first_damager_openings", "opening_trades", "known_plant_lineups", "unknown_plant_lineups",
           "unresolved_openings", "opening_team_wins", "same_tick_replies", "ambiguous_replies",
           "reply_team_or_self", "reply_unknown_team", "reply_life_break", "late_damage_for_live_death",
           "last_player_windows", "last_player_unknown",
@@ -74,7 +75,28 @@ def _objective(item, counts):
     return {"attacker": "attacker_win", "defender": "defender_win"}.get(winner)
 
 
-def _openings(item, contacts, kills, counts, missing):
+def _opening_pair(contact, opening, trades, counts):
+    """Compare two credited pairs without ordering the damage and event clocks."""
+    paired = damager = trade = None
+    if contact and opening:
+        counts["comparable_openings"] += 1
+        paired = {contact["damager"], contact["victim"]} == {opening["killer"], opening["victim"]}
+        if paired:
+            damager = contact["damager"] == opening["killer"]
+            counts["first_pair_openings"] += 1
+            counts["first_damager_openings"] += damager
+    if opening:
+        trade = _single([t for t in trades if t["first_damage_row_ordinal"] == opening["damage_row_ordinal"]])
+        counts["opening_trades"] += trade is not None
+    return {"first_contact_ms": contact["time_ms"] if contact else None,
+            "first_contact_victim": contact["victim"] if contact else None,
+            "opening_death_ms": opening["death_ms"] if opening else None,
+            "first_contact_pair_opened": paired, "first_contact_damager_opened": damager,
+            "opening_trade_player": trade["reply_player"] if trade else None,
+            "opening_trade_delay_ms": trade["delay_ms"] if trade else None}
+
+
+def _openings(item, contacts, kills, counts, missing, trades=()):
     positive = [r for r in contacts if r["live_damage"] and r["damage_taken"] > 0]
     damage = tactics.first([r for r in positive if r["enemy_damage"]], "time_ms")
     contact = _single([r for r in positive if r["damage_row_ordinal"] in damage])
@@ -94,7 +116,8 @@ def _openings(item, contacts, kills, counts, missing):
     won = _winner(item, candidate["killer_team"]) if candidate else None
     counts["opening_kills"] += candidate is not None
     counts["opening_team_wins"] += won is True
-    return {"first_enemy_damage_rows": damage, "first_contact_damager": contact["damager"] if contact else None,
+    return {**_opening_pair(contact, candidate, trades, counts),
+            "first_enemy_damage_rows": damage, "first_contact_damager": contact["damager"] if contact else None,
             "opening_enemy_kill_rows": opening,
             "opening_killer": candidate["killer"] if candidate else None,
             "opening_victim": candidate["victim"] if candidate else None,
@@ -182,19 +205,14 @@ class Analysis:
         counts["rounds_without_combat"] += not contacts
         kills = [r for r in contacts if r["fatal"] and r["live_kill"]]
         life = [r for r in self.life[n] if tactics.live(item, r["time_ms"])]
-        openings = _openings(item, contacts, kills, counts, n in self.missing)
         trades = tactics.trades(kills, life, counts) if n not in self.missing else []
+        openings = _openings(item, contacts, kills, counts, n in self.missing, trades)
         self.rows["trades"].extend(trades)
 
         gap = "unlinked_death" if n in self.missing else tactics.life_gaps(match, item, players)
-        windows = None
-        if not gap:
-            windows, gap = tactics.last_players(item, players, kills, life)
-        if gap:
-            counts["last_player_unknown"] += 1
-            counts["last_player_" + gap] += 1
-        else:
-            counts["last_player_windows"] += len(windows)
+        if not gap and not any(r["live_damage"] for r in contacts):
+            gap = "no_live_damage"
+        pressure = tactics.pressure(item, players, kills, life, gap, counts)
         choice = _single(self.chosen[n])
         award = None
         if item["ceremony"] == "ClutchCeremony_C":
@@ -206,12 +224,12 @@ class Analysis:
                           and r["time_ms"] == item["reset_ms"]])
         counts["unlinked_transitions"] -= before is not None
         events = {column: match.objectives.get((name, item[column])) for name, column in SPIKE_COLUMNS.items()}
-        return {**item, **openings, "start_event_ordinal": match.starts[n]["event_row_ordinal"],
+        return {**item, **openings, **pressure, "start_event_ordinal": match.starts[n]["event_row_ordinal"],
                 "objective_event_ordinals": events, "post_plant_outcome": _objective(item, counts),
                 "transition_to_round": before, "penalty_updates": match.penalties[n],
                 "buy_end_row_ordinal": phase["first_row_ordinal"] if phase else None,
-                "players_at_buy_end": players, "life_changes": life, "last_player_windows": windows,
-                "last_player_gap": gap, "clutch_award": award, "trades": len(trades),
+                "players_at_buy_end": players, "life_changes": life, "clutch_award": award,
+                "trades": len(trades),
                 "live_enemy_kills": sum(r["enemy_kill"] is True for r in kills),
                 "live_deaths": len(kills), "unlinked_live_death": n in self.missing}
 

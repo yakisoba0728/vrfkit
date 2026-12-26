@@ -179,12 +179,8 @@ def _timeline(kills, life):
     return sorted(ticks.items()), None
 
 
-def last_players(item, players, kills, life):
-    """Intervals implied by observed lineup, death and resurrection evidence.
-
-    Batch deaths at the same event time. Never infer recovery from a later
-    kill. An unmodelled life change invalidates the whole round.
-    """
+def _frames(players, kills, life):
+    """Apply simultaneous events together and retain each resulting lineup."""
     teams = {p["player_state_net_guid"]: p["team"]["name"] for p in players}
     bodies = {p["player_state_net_guid"]: p["body"]["character_net_guid"] for p in players}
     for hit in kills:
@@ -199,7 +195,11 @@ def last_players(item, players, kills, life):
         if state in bodies and target["character_net_guid"] != bodies[state]:
             return None, "body_change"
     remaining = {name: {p for p in teams if teams[p] == name} for name in SIDES}
-    opened, windows = {}, []
+
+    def snapshot():
+        return {name: sorted(states) for name, states in remaining.items()}
+
+    initial, frames = snapshot(), []
     ticks, gap = _timeline(kills, life)
     if gap:
         return None, gap
@@ -216,17 +216,64 @@ def last_players(item, players, kills, life):
                 team.remove(state)
             else:
                 return None, "life_sequence"
+        frames.append((time, {teams[s] for k, s in changes if k == "death"}, snapshot()))
+    return (initial, frames), None
+
+
+def _windows(item, frames):
+    opened, windows = {}, []
+    for time, losses, remaining in frames:
         for name, other in (SIDES, SIDES[::-1]):
             alone = len(remaining[name]) == 1 and bool(remaining[other])
-            current = next(iter(remaining[name])) if alone else None
+            current = remaining[name][0] if alone else None
             if name in opened and current != opened[name]["player_state_net_guid"]:
                 opened.pop(name)["end_ms"] = time
             if (current is not None and name not in opened and time < item["post_round_ms"]
-                    and any(k == "death" and teams[s] == name for k, s in changes)):
+                    and name in losses):
                 won = item["winning_team"]
                 record = {"team": name, "player_state_net_guid": current, "start_ms": time,
-                          "end_ms": item["post_round_ms"], "opponents_at_start": sorted(remaining[other]),
+                          "end_ms": item["post_round_ms"], "opponents_at_start": remaining[other],
                           "team_won": name == won if won in SIDES else None}
                 windows.append(record)
                 opened[name] = record
-    return windows, None
+    return windows
+
+
+def _plant_gap(item, players, frames):
+    if not live(item, item["plant_ms"]):
+        return "outside_live"
+    attack = item["attacker_team"]
+    if attack not in SIDES:
+        return "unknown_role"
+    for player in players:
+        team = player["team"]
+        expected = "attacker" if team["name"] == attack else "defender"
+        if team.get("role") and team["role"] != expected:
+            return "role_conflict"
+    if any(t == item["plant_ms"] for t, _, _ in frames):
+        return "simultaneous_life"
+    return None
+
+
+def pressure(item, players, kills, life, gap, counts):
+    """A single validated life sequence for last-player windows and the plant."""
+    windows = attackers = defenders = plant_gap = None
+    timeline, gap = (None, gap) if gap else _frames(players, kills, life)
+    initial, frames = timeline or ({}, ())
+    if gap:
+        counts["last_player_unknown"] += 1
+        counts["last_player_" + gap] += 1
+    else:
+        windows = _windows(item, frames)
+        counts["last_player_windows"] += len(windows)
+    if item["plant_ms"] is not None:
+        plant_gap = gap or _plant_gap(item, players, frames)
+        if plant_gap:
+            counts["unknown_plant_lineups"] += 1
+        else:
+            counts["known_plant_lineups"] += 1
+            alive = next((state for t, _, state in reversed(frames) if t < item["plant_ms"]), initial)
+            attackers = alive[item["attacker_team"]]
+            defenders = alive[next(name for name in SIDES if name != item["attacker_team"])]
+    return {"last_player_windows": windows, "last_player_gap": gap, "plant_lineup_gap": plant_gap,
+            "attackers_at_plant": attackers, "defenders_at_plant": defenders}

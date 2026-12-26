@@ -65,6 +65,38 @@ class MatchTests(TempDirTestCase):
         for r, player in zip(rows, doc["players"], strict=True):
             self.assertEqual([r[k] for k in report.METRICS], [player[k] for k in report.METRICS])
 
+    def test_first_pair_and_retakes_expose_the_denominators_and_wire_times(self):
+        doc, rows = self.publish(source.fixture(self.tmp()))
+        red, blue = doc["teams"]
+        self.assertEqual((red["attack_rounds"], blue["defense_rounds"], blue["plants_faced"]), (1, 1, 1))
+        self.assertEqual((red["defense_rounds"], blue["attack_rounds"], red["plants_faced"]), (0, 0, 0))
+        self.assertEqual((red["opening_kills"], red["openers_traded"], red["opening_wins"]), (1, 0, 0))
+        row, = doc["rounds"]
+        self.assertEqual((row["first_contact_ms"], row["opening_death_ms"]), (100, 94))
+        self.assertEqual((row["first_contact_damager"], row["first_contact_victim"]), (30, 90))
+        self.assertIs(row["first_contact_pair_opened"], True)
+        self.assertIs(row["first_contact_damager_opened"], True)
+        self.assertIsNone(row["opening_trade_delay_ms"])
+        self.assertIsNone(row["attackers_at_plant"])
+        self.assertIsNone(row["defenders_at_plant"])
+        self.assertEqual(row["plant_lineup_gap"], "lineup")
+        self.assertEqual((rows[0]["first_damager_openings"], rows[1]["first_contacts_received"]), (1, 1))
+
+    def test_plant_disadvantage_is_only_counted_with_a_complete_snapshot(self):
+        planted = dict(winning_team="Blue", winning_role="defender", attacker_team="Red", plant_ms=5000,
+                       opening_team="Red", opening_trade_player=5, opening_team_won=False,
+                       post_plant_outcome="defender_defuse", attackers_at_plant=[1, 2], defenders_at_plant=[5])
+        other = dict(planted, attackers_at_plant=None, defenders_at_plant=None, opening_team=None,
+                     opening_trade_player=None, post_plant_outcome="defender_win")
+        red, blue = report._teams([planted, other])
+        self.assertEqual((red["plants"], red["openers_traded"], red["plant_wins"]), (2, 1, 0))
+        self.assertEqual((blue["plants_faced"], blue["retakes"], blue["plants_faced_outnumbered"],
+                          blue["retakes_outnumbered"]), (2, 1, 1, 1))
+        red, blue = report._teams([dict(planted, attackers_at_plant=[], winning_team="Red",
+                                        winning_role="attacker", post_plant_outcome="attacker_win")])
+        self.assertEqual((red["plants_outnumbered"], red["plant_wins_outnumbered"]), (1, 1))
+        self.assertEqual(blue["plants_faced_outnumbered"], 0)
+
     def test_later_component_binding_does_not_establish_an_earlier_score(self):
         rows = source.records()
         binding = next(r for r in rows if r["field_name"] == "PlayerScoreComponent")

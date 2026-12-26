@@ -1085,6 +1085,12 @@ then compare each team's `opening_kills` and `opening_wins`, `plants` and
 `plant_wins`, and `retakes`. The denominator for `played_round_wins` is
 played rounds. `awarded_unplayed` reports the extra surrender results.
 A retake here requires a defender win and a defuse event after the plant.
+Use `attack_rounds` and `defense_rounds` for side splits. Compare
+`retakes` with `plants_faced` and `retakes_outnumbered` with
+`plants_faced_outnumbered`. Compare `plant_wins_outnumbered` with
+`plants_outnumbered` on attack. Outnumbered means strictly fewer
+observed bodies at plant. The report omits unknown lineups from those
+splits. Inspect `known_plant_lineups` and `unknown_plant_lineups` first.
 
 For a cross-round worksheet, read the Parquet tables directly.
 
@@ -1102,11 +1108,29 @@ print(rows.filter(rows["team_won"]).select(["round_number", "player_state_net_gu
                                            "role", "live_enemy_kills", "traded_deaths"]))
 ```
 
+To review opening kills that drew a verifiable reply, select rounds with
+an identified player credited for the trade.
+
+```python
+import pyarrow.compute as pc
+
+rounds = pq.read_table(root / "rounds.parquet")
+answered = rounds.filter(pc.is_valid(rounds["opening_trade_player"]))
+print(answered.select(["round_number", "first_contact_pair_opened",
+                       "opening_killer", "opening_victim", "opening_trade_player",
+                       "opening_trade_delay_ms", "opening_team_won"]))
+```
+
+`openers_traded` counts a team's opening killers who were then traded.
+`opening_trades` credits the replying player and `traded_opening_deaths`
+credits the teammate whose death they answered. `first_damager_openings`
+counts opening kills by the first damager against that first target.
+
 | File | Unit and fields to inspect |
 |---|---|
 | `players.parquet` | One row per observed PlayerState. `last_kills`, `last_deaths`, `last_assists` and `last_score` are the last published counter values, with their field ordinals. Missing writes are null. `score_per_played_round` divides the last bound score by played rounds |
 | `player_rounds.parquet` | One row per observed PlayerState and played round. Team, role and body are sampled at buy end. Numeric observations include first contacts, positive enemy damage taken by targets, openings, trades, deaths answered by a trade, corroborated assists, wall and post-plant kills, last-player windows, clutch awards and penalized rounds |
-| `rounds.parquet` | Played round, result, team roles, objective times, first contact, opening, aggregate kills and deaths, trades, clutch subject, gaps, transition parameters, and the union of explicitly listed penalized players |
+| `rounds.parquet` | Played round, result, team roles, objective times, `attackers_at_plant`, `defenders_at_plant`, `plant_lineup_gap`, first contact, opening and reply, aggregate kills and deaths, trades, clutch subject, gaps, transition parameters, and the union of explicitly listed penalized players |
 | `rounds.ndjson` | Detailed round evidence including start and objective event ordinals, buy-end roster links, life changes, last-player intervals and gap reasons, ceremony, penalty updates and transition to this round |
 | `contacts.ndjson` | One body damage call, including nonfatal calls. Follow `damage_row_ordinal` to the first physical field row. Fatal rows list candidate death events, kill updates, notifications, alarms and assist reports |
 | `trades.ndjson` | One credited reply. Join `first_damage_row_ordinal` and `reply_damage_row_ordinal` to contacts. `delay_ms` uses the two death event clocks |

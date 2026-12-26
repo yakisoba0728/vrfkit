@@ -65,6 +65,33 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual((result["opening_killer"], result["opening_team_won"]), (4, True))
         self.assertEqual((counts["tied_first_contacts"], counts["opening_team_wins"]), (1, 1))
 
+    def test_first_pair_identity_uses_credit_and_two_independent_clocks(self):
+        first = kill(3, 2000, 4, 1)
+        for killer, victim, pair, damager in ((4, 1, True, True), (1, 4, True, False), (5, 1, False, None)):
+            end = kill(4, 2400, killer, victim)
+            counts = Counter()
+            result = _openings(ITEM, [first, end], [end], counts, False)
+            self.assertEqual((result["first_contact_ms"], result["opening_death_ms"]), (2005, 2400))
+            self.assertEqual((result["first_contact_damager"], result["first_contact_victim"]), (4, 1))
+            self.assertIs(result["first_contact_pair_opened"], pair)
+            self.assertIs(result["first_contact_damager_opened"], damager)
+            self.assertEqual((counts["comparable_openings"], counts["first_pair_openings"],
+                              counts["first_damager_openings"]), (1, int(pair), int(damager is True)))
+
+    def test_opening_reply_is_bound_to_the_death_row_even_in_a_chain(self):
+        hits = [kill(1, 2000, 1, 4), kill(2, 2500, 5, 1), kill(3, 3100, 2, 5)]
+        trades = rounds.trades(hits, [], Counter())
+        counts = Counter()
+        result = _openings(ITEM, hits, hits, counts, False, trades[::-1])
+        self.assertEqual((result["opening_trade_player"], result["opening_trade_delay_ms"]), (5, 500))
+        self.assertEqual(counts["opening_trades"], 1)
+        hits[1]["death_ms"] = 2000
+        result = _openings(ITEM, hits, hits, counts, False, trades)
+        for key in ("opening_death_ms", "first_contact_pair_opened", "first_contact_damager_opened",
+                    "opening_trade_player", "opening_trade_delay_ms"):
+            self.assertIsNone(result[key], key)
+        self.assertEqual(counts["opening_trades"], 1)
+
     def test_same_event_time_does_not_acquire_an_order_from_field_rows(self):
         hits = [kill(3, 2000, 1, 4), kill(4, 2000, 5, 2)]
         result = _openings(ITEM, hits, hits, Counter(), False)
@@ -180,26 +207,67 @@ class TradeTests(unittest.TestCase):
         self.assertEqual([(e["lost_player"], e["reply_player"]) for e in trades], [(4, 5), (1, 2)])
 
 
+def last_players(item, players, kills, life):
+    data = rounds.pressure(dict(item, plant_ms=None), players, kills, life, None, Counter())
+    return data["last_player_windows"], data["last_player_gap"]
+
+
 class PressureTests(unittest.TestCase):
+    def test_plant_lineup_applies_ordered_revivals_and_preserves_empty_sides(self):
+        deaths = [kill(1, 1500, 4, 1), kill(2, 1700, 5, 2), kill(3, 2000, 5, 3)]
+        item = dict(ITEM, attacker_team="Red", plant_ms=2300)
+        counts = Counter()
+
+        def at(plant):
+            return rounds.pressure(dict(item, plant_ms=plant), lineup(), deaths, revived(1), None, counts)
+        data = at(2001)
+        self.assertEqual((data["attackers_at_plant"], data["defenders_at_plant"], data["plant_lineup_gap"]),
+                         ([], [4, 5, 6], None))
+        self.assertEqual(at(2501)["attackers_at_plant"], [1])
+        self.assertEqual(at(1999)["attackers_at_plant"], [3])
+        self.assertEqual(counts["known_plant_lineups"], 3)
+        for time in (2000, 2500):
+            result = at(time)
+            self.assertEqual(result["plant_lineup_gap"], "simultaneous_life")
+            self.assertIsNone(result["attackers_at_plant"])
+        self.assertEqual(at(999)["plant_lineup_gap"], "outside_live")
+        self.assertIsNone(at(None)["plant_lineup_gap"])
+        self.assertEqual(counts["unknown_plant_lineups"], 3)
+
+    def test_plant_lineup_requires_consistent_evidence_for_both_roles_and_lives(self):
+        item = dict(ITEM, attacker_team="Blue", plant_ms=2800)
+        players = lineup()
+        counts = Counter()
+
+        def at(team, gap=None):
+            return rounds.pressure(dict(item, attacker_team=team), players, [], [], gap, counts)
+        self.assertEqual(at("Blue")["attackers_at_plant"], [4, 5, 6])
+        self.assertEqual(at(None)["plant_lineup_gap"], "unknown_role")
+        self.assertEqual(at("Blue", "temporary_death")["plant_lineup_gap"], "temporary_death")
+        players[1]["team"]["role"] = "attacker"
+        self.assertEqual(at("Blue")["plant_lineup_gap"], "role_conflict")
+        self.assertEqual(at("Red")["defenders_at_plant"], [4, 5, 6])
+        self.assertEqual((counts["known_plant_lineups"], counts["unknown_plant_lineups"]), (2, 3))
+
     def test_a_last_player_on_the_terminal_tick_has_no_interval(self):
         deaths = [kill(1, 2000, 4, 1), kill(2, 11000, 4, 2)]
-        self.assertEqual(rounds.last_players(ITEM, lineup(), deaths, []), ([], None))
+        self.assertEqual(last_players(ITEM, lineup(), deaths, []), ([], None))
 
     def test_tied_loss_and_revival_do_not_create_an_instantaneous_second_life(self):
         deaths = [kill(1, 2000, 4, 1), kill(2, 2500, 4, 1)]
-        self.assertEqual(rounds.last_players(ITEM, lineup(), deaths, revived(1)), (None, "simultaneous_life"))
+        self.assertEqual(last_players(ITEM, lineup(), deaths, revived(1)), (None, "simultaneous_life"))
 
     def test_simultaneous_deaths_open_a_single_window_per_team(self):
         deaths = [kill(1, 2000, 4, 1), kill(2, 2000, 4, 2),
                   kill(3, 2000, 3, 4), kill(4, 2000, 3, 5), kill(5, 2500, 6, 3)]
-        result, gap = rounds.last_players(ITEM, lineup(), deaths, [])
+        result, gap = last_players(ITEM, lineup(), deaths, [])
         self.assertIsNone(gap)
         self.assertEqual([(r["player_state_net_guid"], r["opponents_at_start"], r["end_ms"], r["team_won"])
                           for r in result], [(3, [6], 2500, False), (6, [3], 2500, True)])
 
     def test_reset_and_resurrect_pair_can_end_a_window_and_a_later_death_reopen_it(self):
         deaths = [kill(1, 2000, 4, 1), kill(2, 2200, 4, 2), kill(3, 3000, 5, 2)]
-        result, gap = rounds.last_players(ITEM, lineup(), deaths, revived(2))
+        result, gap = last_players(ITEM, lineup(), deaths, revived(2))
         self.assertIsNone(gap)
         self.assertEqual([(e["start_ms"], e["end_ms"]) for e in result], [(2200, 2500), (3000, 11000)])
 
@@ -209,7 +277,7 @@ class PressureTests(unittest.TestCase):
                       [reset, dict(raised, time_ms=2501)],
                       [reset, dict(raised, target=dict(raised["target"], character_net_guid=99))]):
             with self.subTest(calls=calls):
-                windows, gap = rounds.last_players(ITEM, lineup(), [kill(1, 2000, 4, 2)], calls)
+                windows, gap = last_players(ITEM, lineup(), [kill(1, 2000, 4, 2)], calls)
                 self.assertIsNone(windows)
                 self.assertTrue(gap)
 
@@ -218,7 +286,7 @@ class PressureTests(unittest.TestCase):
         for more, calls in (([kill(3, 3000, 4, 2)], []), ([kill(3, 3000, 4, 9)], []),
                             ([], [call(TEMP, 3)]), ([], revived(3))):
             with self.subTest(more=more, calls=calls):
-                windows, gap = rounds.last_players(ITEM, lineup(), deaths + more, calls)
+                windows, gap = last_players(ITEM, lineup(), deaths + more, calls)
                 self.assertIsNone(windows)
                 self.assertTrue(gap)
 
@@ -227,11 +295,11 @@ class PressureTests(unittest.TestCase):
         for change, gap in (({"victim_character": 50}, "body_change"), ({"victim_team": "Blue"}, "team_change"),
                             ({"killer_team": "Red"}, "team_change")):
             with self.subTest(change=change):
-                self.assertEqual(rounds.last_players(ITEM, lineup(), [dict(hit, **change)], []), (None, gap))
+                self.assertEqual(last_players(ITEM, lineup(), [dict(hit, **change)], []), (None, gap))
         calls = revived(1)
         for entry in calls:
             entry["target"]["character_net_guid"] = 50
-        self.assertEqual(rounds.last_players(ITEM, lineup(), [hit], calls), (None, "body_change"))
+        self.assertEqual(last_players(ITEM, lineup(), [hit], calls), (None, "body_change"))
 
     def test_a_mid_round_change_of_team_code_invalidates_the_lineup(self):
         roster = SimpleNamespace(history={}, actors=SimpleNamespace(closes={}))

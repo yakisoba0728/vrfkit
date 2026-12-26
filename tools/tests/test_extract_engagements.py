@@ -128,6 +128,20 @@ class EngagementTests(TempDirTestCase):
                 self.assertGreater(receipt["counts"]["rejected"], 0)
                 self.assertTrue(receipt["counts"]["analysis_withheld"])
 
+    def test_no_live_damage_cannot_establish_that_every_starter_remained_at_plant(self):
+        match = tool.Match(source.fixture(self.tmp()))
+        match.roster.states = {30, 90}
+        match.combat.hits.clear()
+        match.combat.events.events.clear()
+        match.combat.counts["death_events"] = 0
+        data = tool.Analysis(match)
+        item, = data.rows["rounds"]
+        self.assertIsNone(item["attackers_at_plant"])
+        self.assertIsNone(item["defenders_at_plant"])
+        self.assertEqual(item["plant_lineup_gap"], "no_live_damage")
+        self.assertEqual(data.counts["last_player_no_live_damage"], 1)
+        self.assertEqual(data.counts["unknown_plant_lineups"], 1)
+
     def test_dotted_suffix_on_a_scalar_slot_is_never_a_parameter(self):
         for name in ("Score", "ClutchPlayer", "PlayerScoreComponent", "AssignedTeamState", "SpawnedCharacter"):
             rows = source.records()

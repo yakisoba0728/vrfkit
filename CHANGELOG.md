@@ -156,9 +156,10 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   the click row. Multi-click vector checks require exact finite coordinates.
 - Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
   `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
-  for opening contacts, trades and last-player windows. `match_report.py`
-  includes those files and writes JSON and three Parquet tables for match,
-  team, round and player review.
+  for opening pairs, trades, last-player windows and the observed lineup
+  at plant. `match_report.py` includes those files and writes JSON and
+  three Parquet tables for match, team, round and player review. Compare
+  opening trades and outnumbered retakes using the reported denominators.
 - Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
   with independent round event and optional checkpoint comparisons.
 - Add `extract_respawn_counts.py` to compare checkpoint character and
