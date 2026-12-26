@@ -55,11 +55,13 @@ ABILITY_EFFECT_LOCATIONS_COUNTERS = ("ability_effect_locations_empty_trailers",)
 
 # Added with the ActorListTransitionContext.Actors and
 # PlayspaceComponent.AuthPlayspaces single-object array routes.
-SINGLE_OBJECT_ARRAY_COUNTERS = (
-    "actor_list_actors_empty_trailers", "actor_list_actors_declaration_refusals",
-    "playspace_auth_playspaces_empty_trailers", "playspace_auth_playspaces_declaration_refusals",
-    "attach_children_empty_trailers", "attach_children_declaration_refusals",
-    "attachment_data_assets_empty_trailers", "attachment_data_assets_declaration_refusals",
+_ACTOR_ARRAYS = (("ActorListActors", "actor_list_actors"),
+                 ("PlayspaceAuthPlayspaces", "playspace_auth_playspaces"))
+_ATTACHMENT_ARRAYS = (("AttachChildren", "attach_children"),
+                      ("AttachmentDataAssets", "attachment_data_assets"))
+SINGLE_OBJECT_ARRAY_COUNTERS = tuple(
+    name + suffix for _, name in _ACTOR_ARRAYS + _ATTACHMENT_ARRAYS
+    for suffix in ("_empty_trailers", "_declaration_refusals")
 )
 
 # Current native ComponentDataStream counters. A baseline, summary or manifest
@@ -123,6 +125,50 @@ SINK_NET_EQUAL = (
     ("sink_content_blocks", "content_blocks"),
 )
 
+
+def _trailer(label, key):
+    # Empty deltas whose trailing zero byte was spared: a measured tolerance.
+    return label + " trailers: {} empty deltas", key + "_empty_trailers", "PG"
+
+
+def _refused(label, key):
+    # Count rejected parent updates (raw kept), not distinct declarations.
+    return (label + " refused: {} parent updates with a mismatched declaration",
+            key + "_declaration_refusals", "PG")
+
+
+def _checkpoint(rows, *, lower=False):
+    """Mirror the driver's shared main/checkpoint layouts, retaining proper names."""
+    for fmt, keys, readers in rows:
+        if lower:
+            fmt = fmt[0].lower() + fmt[1:]
+        yield "Checkpoint " + fmt, " ".join("cp_" + key for key in keys.split()), readers
+
+
+_MOVEMENT = (
+    ("Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
+     "movement_skipped_properties movement_skipped_property_bits movement_fast_forward_flags", "G"),
+    ("Movement components: {} attempted / {} complete / {} errors / {} empty",
+     "movement_component_streams movement_component_complete movement_component_errors "
+     "movement_component_empty", "PG"),
+    ("Component envelopes: {} validated / {} payload bytes / {} unused bits",
+     "movement_component_envelopes movement_component_payload_bytes "
+     "movement_component_unused_bits", "PG"),
+    ("Component headers: {} input / {} discrepancy",
+     "movement_component_input_headers movement_component_discrepancy_headers", "PG"),
+)
+_TRAILERS = (
+    _trailer("ActiveBlinds", "active_blinds"),
+    _trailer("VisibleOverrides", "visible_character_overrides"),
+    _trailer("FocusProjectiles", "focus_projectiles"),
+    _trailer("EffectLocations", "ability_effect_locations"),
+    _refused("FocusProjectiles", "focus_projectiles"),
+    *(_trailer(*route) for route in _ACTOR_ARRAYS),
+    *(_refused(*route) for route in _ACTOR_ARRAYS),
+    *(_trailer(*route) for route in _ATTACHMENT_ARRAYS),
+    *(_refused(*route) for route in _ATTACHMENT_ARRAYS),
+)
+
 #: Who reads a line. P: check_export_baseline.py pins every key. G:
 #: check_decode_errors_corpus.py gates on it. `cp_` keys are the
 #: `=== Checkpoints ===` block, printed only
@@ -178,16 +224,7 @@ LINES = (
     # `decoded` keeps a stopped decoder (0 decoded, 0 failed) from reading clean.
     ("Struct blobs: {} decoded / {} failed", "struct_blobs_decoded struct_blobs_failed", "PG"),
     ("Movement errors: {}", "movement_rpc_errors", "G"),
-    ("Movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
-     "movement_skipped_properties movement_skipped_property_bits movement_fast_forward_flags", "G"),
-    ("Movement components: {} attempted / {} complete / {} errors / {} empty",
-     "movement_component_streams movement_component_complete movement_component_errors "
-     "movement_component_empty", "PG"),
-    ("Component envelopes: {} validated / {} payload bytes / {} unused bits",
-     "movement_component_envelopes movement_component_payload_bytes "
-     "movement_component_unused_bits", "PG"),
-    ("Component headers: {} input / {} discrepancy",
-     "movement_component_input_headers movement_component_discrepancy_headers", "PG"),
+    *_MOVEMENT,
     ("Array decode: {} elements / {} fields / {} errors / {} truncations",
      "array_elements_decoded array_fields_emitted array_errors array_truncations", "G"),
     ("Array residual: {} root bits / {} nested bits / {} implicit ends",
@@ -200,31 +237,7 @@ LINES = (
     (ROUTE_CHILDREN, " ".join(ROUTES), "PG"),
     # A measured opaque shape, legitimately nonzero; not a decode-error count.
     ("Reward opaque: {} empty variants", "tracked_rewards_opaque_empty_variants", "PG"),
-    # Empty deltas whose trailing zero byte was spared: a measured tolerance.
-    ("ActiveBlinds trailers: {} empty deltas", "active_blinds_empty_trailers", "PG"),
-    ("VisibleOverrides trailers: {} empty deltas", "visible_character_overrides_empty_trailers",
-     "PG"),
-    ("FocusProjectiles trailers: {} empty deltas", "focus_projectiles_empty_trailers", "PG"),
-    ("EffectLocations trailers: {} empty deltas", "ability_effect_locations_empty_trailers",
-     "PG"),
-    # One per routed parent update whose handle or member declaration differ:
-    # refused, raw kept. Not a count of distinct declarations.
-    ("FocusProjectiles refused: {} parent updates with a mismatched declaration",
-     "focus_projectiles_declaration_refusals", "PG"),
-    ("ActorListActors trailers: {} empty deltas", "actor_list_actors_empty_trailers", "PG"),
-    ("PlayspaceAuthPlayspaces trailers: {} empty deltas",
-     "playspace_auth_playspaces_empty_trailers", "PG"),
-    ("ActorListActors refused: {} parent updates with a mismatched declaration",
-     "actor_list_actors_declaration_refusals", "PG"),
-    ("PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
-     "playspace_auth_playspaces_declaration_refusals", "PG"),
-    ("AttachChildren trailers: {} empty deltas", "attach_children_empty_trailers", "PG"),
-    ("AttachmentDataAssets trailers: {} empty deltas",
-     "attachment_data_assets_empty_trailers", "PG"),
-    ("AttachChildren refused: {} parent updates with a mismatched declaration",
-     "attach_children_declaration_refusals", "PG"),
-    ("AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
-     "attachment_data_assets_declaration_refusals", "PG"),
+    *_TRAILERS,
     ("Truncated RPCs: {}", "truncated_rpcs", "G"),
     ("RPC param walks: {}", "rpc_param_walks", "PG"),
     # Legitimately nonzero (ActiveGameplayEffects custom delta): pinned, not gated.
@@ -305,42 +318,8 @@ LINES = (
     ("Checkpoint RPC walks: {}", "cp_rpc_param_walks", "PG"),
     ("Checkpoint reward opaque: {} empty variants",
      "cp_tracked_rewards_opaque_empty_variants", "PG"),
-    ("Checkpoint ActiveBlinds trailers: {} empty deltas", "cp_active_blinds_empty_trailers",
-     "PG"),
-    ("Checkpoint VisibleOverrides trailers: {} empty deltas",
-     "cp_visible_character_overrides_empty_trailers", "PG"),
-    ("Checkpoint FocusProjectiles trailers: {} empty deltas", "cp_focus_projectiles_empty_trailers",
-     "PG"),
-    ("Checkpoint EffectLocations trailers: {} empty deltas",
-     "cp_ability_effect_locations_empty_trailers", "PG"),
-    ("Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
-     "cp_focus_projectiles_declaration_refusals", "PG"),
-    ("Checkpoint ActorListActors trailers: {} empty deltas",
-     "cp_actor_list_actors_empty_trailers", "PG"),
-    ("Checkpoint PlayspaceAuthPlayspaces trailers: {} empty deltas",
-     "cp_playspace_auth_playspaces_empty_trailers", "PG"),
-    ("Checkpoint ActorListActors refused: {} parent updates with a mismatched declaration",
-     "cp_actor_list_actors_declaration_refusals", "PG"),
-    ("Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
-     "cp_playspace_auth_playspaces_declaration_refusals", "PG"),
-    ("Checkpoint AttachChildren trailers: {} empty deltas",
-     "cp_attach_children_empty_trailers", "PG"),
-    ("Checkpoint AttachmentDataAssets trailers: {} empty deltas",
-     "cp_attachment_data_assets_empty_trailers", "PG"),
-    ("Checkpoint AttachChildren refused: {} parent updates with a mismatched declaration",
-     "cp_attach_children_declaration_refusals", "PG"),
-    ("Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
-     "cp_attachment_data_assets_declaration_refusals", "PG"),
-    ("Checkpoint movement properties: {} skipped / {} skipped bits / {} fast-forward flags",
-     "cp_movement_skipped_properties cp_movement_skipped_property_bits cp_movement_fast_forward_flags", "G"),
-    ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
-     "cp_movement_component_streams cp_movement_component_complete "
-     "cp_movement_component_errors cp_movement_component_empty", "PG"),
-    ("Checkpoint component envelopes: {} validated / {} payload bytes / {} unused bits",
-     "cp_movement_component_envelopes cp_movement_component_payload_bytes "
-     "cp_movement_component_unused_bits", "PG"),
-    ("Checkpoint component headers: {} input / {} discrepancy",
-     "cp_movement_component_input_headers cp_movement_component_discrepancy_headers", "PG"),
+    *_checkpoint(_TRAILERS),
+    *_checkpoint(_MOVEMENT, lower=True),
     ("Checkpoint suffix:{} RPC bits", "cp_rpc_suffix_bits_dropped", "PG"),
     ("Checkpoint CNC: {} RPC rows", "cp_cnc_rpcs_emitted", "P"),
     ("Checkpoint CNC brute force: {} attempted / {} unwalked",
