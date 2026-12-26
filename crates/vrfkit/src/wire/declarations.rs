@@ -13,6 +13,7 @@ use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
 pub(super) mod notifications;
+mod voice;
 mod zoom;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
@@ -51,10 +52,6 @@ const FORCE: &str = "/Script/ShooterGame.ForceModuleManagerComponent";
 const FORCE_CNC: &str = "/Script/ShooterGame.ForceModuleManagerComponent_ClassNetCache";
 const CLEANUP: &str =
     "/Script/ShooterGame.ForceModuleManagerComponent:NetMulticastEnforceEndOfLifeCleanup";
-const TEAM: &str = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam";
-const ALL: &str = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll";
-const PROTOTYPE: &str = "/Game/Characters/_Prototypes/SherryPrototypes/Paprika/\
-    AudPaprikaVOComponent.AudPaprikaVOComponent_C_ClassNetCache";
 
 type Signature = (&'static str, u32);
 const ATTACHMENTS: Signature = ("AttachmentDataAssetIds", 1222263353);
@@ -91,11 +88,6 @@ pub(super) const REWARDS: &[Signature] = &[
     ("RewardGrantStrategy", 3589631714),
     ("Source", 1118571008),
 ];
-const ALLIES: &[Signature] = &[("SpecificAllies", 2068114329), ("SpecificAllies", 32891797)];
-const SWITCH: &[Signature] = &[
-    ("Group_4_2284C73E48C4CFE92376BB9EBCB23D16", 4015796765),
-    ("State_5_0CB1F7E342A29E59B5B9D880FA5BEB5A", 90970890),
-];
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
@@ -112,8 +104,7 @@ pub(super) struct Plan {
     contents: bool,
     predicted: bool,
     cleanup: bool,
-    switches: u32,
-    allies: Option<u32>,
+    voice: voice::Layout,
 }
 
 impl Plan {
@@ -161,16 +152,7 @@ impl Plan {
             contents: !matches!(version, "12.10" | "13.00"),
             predicted: !matches!(version, "12.02" | "12.04" | "12.10" | "12.11" | "13.08"),
             cleanup: !matches!(version, "12.10" | "12.11"),
-            switches: match version {
-                "11.06" | "11.07" | "11.08" | "11.09" => 7,
-                _ => 8,
-            },
-            allies: match version {
-                "12.05" | "12.06" | "12.07" => Some(16),
-                "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.10" | "13.11"
-                | "china-13.11" => Some(17),
-                _ => None,
-            },
+            voice: voice::Layout::new(version),
         })
     }
 }
@@ -192,6 +174,10 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
 
 pub(super) fn parameter(row: &FieldRecord) -> Option<Route> {
     match row.field_name.as_deref()? {
+        "TriggerVOLineToTeam.Event" | "TriggerVOLineToAll.Event" => Some(Route::VoiceEvent),
+        "TriggerVOLineToTeam.Priority" | "TriggerVOLineToAll.Priority" => {
+            Some(Route::VoicePriority)
+        }
         "TriggerVOLineToTeam.AKSwitchArray" => Some(Route::TeamSwitches),
         "TriggerVOLineToAll.AkSwitchArray" => Some(Route::AllSwitches),
         "TriggerVOLineToTeam.SpecificAllies" => Some(Route::SpecificAllies),
@@ -491,57 +477,29 @@ impl Plan {
         path: &str,
         h: u32,
     ) -> Result<Value, Error> {
-        let cnc = cache
-            .get_group_by_path(&row.group_path)
-            .ok_or(Error::Declaration)?;
-        let group = cache.get_group_by_path(path).ok_or(Error::Declaration)?;
-        let function = |slot, sig| row.handle == slot && declares(cnc, slot, &[sig]);
-        let check = |slot, signature: &[Signature]| {
-            h == slot
-                && row.compatible_checksum == Some(signature[0].1)
-                && declares(group, slot, signature)
-        };
-        let (raw, bits) = payload(row)?;
-        if route == Route::ForceCleanup {
-            if !self.cleanup {
-                return Err(Error::Unmeasured);
-            }
-            require(
-                cnc.path == FORCE_CNC
-                    && path == CLEANUP
-                    && function(2, ("NetMulticastEnforceEndOfLifeCleanup", 2899835460))
-                    && check(0, CLEANED),
-            )?;
-            return Ok(Value::ForceCleanup(decode::force_cleanup(raw, bits)?));
+        if route != Route::ForceCleanup {
+            return self.voice(cache, route, row, path, h);
         }
-        let team = route != Route::AllSwitches;
-        if !team && !self.characters {
+        if !self.cleanup {
             return Err(Error::Unmeasured);
         }
-        require(
-            (cnc.path.starts_with("/Game/Audio/VOComponent/") || cnc.path == PROTOTYPE)
-                && cnc.path.ends_with("_ClassNetCache")
-                && if team {
-                    path == TEAM && function(2, ("TriggerVOLineToTeam", 2373596187))
-                } else {
-                    path == ALL && function(1, ("TriggerVOLineToAll", 1677810941))
-                },
+        let group = call_group(
+            cache,
+            Some(path),
+            FORCE_CNC,
+            2,
+            ("NetMulticastEnforceEndOfLifeCleanup", 2899835460),
+            CLEANUP,
         )?;
-        if route == Route::SpecificAllies {
-            require(check(self.allies.ok_or(Error::Unmeasured)?, ALLIES))?;
-            return Ok(Value::SpecificAllies(decode::specific_allies(
-                raw, bits, h,
-            )?));
-        }
-        let name = if team {
-            "AKSwitchArray"
-        } else {
-            "AkSwitchArray"
-        };
-        require(check(self.switches, &[(name, 529631908)]) && declares(group, h + 1, SWITCH))?;
-        Ok(Value::VoiceSwitches(decode::voice_switches(
-            raw, bits, h, team,
-        )?))
+        require(
+            row.group_path.as_ref() == FORCE_CNC
+                && row.handle == 2
+                && h == 0
+                && row.compatible_checksum == Some(CLEANED[0].1)
+                && declares(group, 0, CLEANED),
+        )?;
+        let (raw, bits) = payload(row)?;
+        Ok(Value::ForceCleanup(decode::force_cleanup(raw, bits)?))
     }
 }
 

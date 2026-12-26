@@ -414,6 +414,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `HaloAction` | A character's complete `UpdateHalosEvent` with an optional numeric communication action. |
 | `BombBeep` | A timed bomb's complete `MulticastBeep` with an optional numeric tick state. |
 | `ZoomTransition`, `ZoomCooldown` | Two-bit `TransitionState` and `CooldownOption` codes with the source component identity. |
+| `VoiceEvent` | Wwise event NetGUID, name and outer package within a team or all-player voice request. |
+| `VoicePriority` | The request kind and transmitted three-bit priority code. |
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -430,6 +432,13 @@ Successful `consumed_bits` counts the full windows including framing,
 `elements` counts explicit writes, and `leaves` counts their members.
 Each enabled checkpoint reports its own counts in `CheckpointEvent::Summary`.
 Keep references in the scope that supplied them.
+
+For `VoiceEvent` and `VoicePriority`, `VoiceRequest` records whether the
+function was `TriggerVOLineToTeam` or `TriggerVOLineToAll`. Each observation
+covers one parameter and checks the source component, its outer actor
+and the current parameter declaration. A request can include additional
+recipient flags. Hearing and playback cannot be established from these
+parameters. Keep repeated requests and any adjacent raw fields.
 
 For `ZoomCode`, use the observation's route to distinguish the two
 properties. `ZoomMultiplier` can send either one. `AnimatedZoom` has sent

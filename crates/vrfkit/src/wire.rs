@@ -62,11 +62,13 @@ pub enum Route {
     BombBeep,
     ZoomTransition,
     ZoomCooldown,
+    VoiceEvent,
+    VoicePriority,
 }
 
 impl Route {
     /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::SlotModifiers,
         Self::MultiContents,
         Self::AttachmentDataAssetIds,
@@ -90,6 +92,8 @@ impl Route {
         Self::BombBeep,
         Self::ZoomTransition,
         Self::ZoomCooldown,
+        Self::VoiceEvent,
+        Self::VoicePriority,
     ];
 }
 
@@ -145,6 +149,25 @@ pub struct AbilityTuning {
     pub class_package: Option<std::sync::Arc<str>>,
 }
 
+/// Which function the source called. Neither implies playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VoiceRequest {
+    ToTeam,
+    ToAll,
+}
+
+/// The Wwise event reference in a request. The name and outer package
+/// are resolved in the same registry as the component in the source row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VoiceEvent {
+    pub request: VoiceRequest,
+    pub net_guid: u32,
+    pub name: std::sync::Arc<str>,
+    pub package: std::sync::Arc<str>,
+}
+
 /// A value copied only when the entire observation is supported.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -185,6 +208,13 @@ pub enum Value {
     /// Two-bit code. The observation's route distinguishes TransitionState
     /// from CooldownOption. The source row identifies the component.
     ZoomCode(u8),
+    /// An individual Event parameter with a registered Wwise event.
+    VoiceEvent(VoiceEvent),
+    /// An individual Priority parameter. No priority names are inferred.
+    VoicePriority {
+        request: VoiceRequest,
+        code: u8,
+    },
 }
 
 impl Value {
@@ -206,7 +236,7 @@ impl Value {
                     + usize::from(stop.stop_movement_time.is_some()),
             ),
             Self::HaloAction(code) | Self::BombBeep(code) => (1, usize::from(code.is_some())),
-            Self::ZoomCode(_) => (1, 1),
+            Self::ZoomCode(_) | Self::VoiceEvent(_) | Self::VoicePriority { .. } => (1, 1),
             Self::AbilityTunings(items) => (items.len(), 6),
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
@@ -466,6 +496,10 @@ impl Capture {
         self.block(cache, earlier);
         let value = self
             .plan
+            .filter(|_| {
+                self.scope == SnapshotScope::Main
+                    || !matches!(route, Route::VoiceEvent | Route::VoicePriority)
+            })
             .ok_or(Error::Unmeasured)
             .and_then(|plan| plan.rpc(cache, route, row, group, handle));
         self.record(std::slice::from_ref(row), route, value);
