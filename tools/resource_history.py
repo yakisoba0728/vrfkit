@@ -16,6 +16,12 @@ TIME = itemgetter("time_ms")
 SLOT = itemgetter("object_net_guid", "group_path", "handle")
 
 
+def precedes(earlier, later):
+    """Physical fields must advance and neither replay clock may go backwards."""
+    return (ORDER(earlier) < ORDER(later) and TIME(earlier) <= TIME(later)
+            and earlier["packet_id"] <= later["packet_id"])
+
+
 def _equal(row, other):
     if other is None:
         return None
@@ -29,9 +35,7 @@ class History:
         self.writes = defaultdict(lambda: defaultdict(list))
         self.rejected = defaultdict(list)
         for row in records:
-            if (row["checkpoint_index"] is not None or self.rows and (
-                    ORDER(row) <= ORDER(self.rows[-1]) or TIME(row) < TIME(self.rows[-1])
-                    or row["packet_id"] < self.rows[-1]["packet_id"])):
+            if row["checkpoint_index"] is not None or self.rows and not precedes(self.rows[-1], row):
                 raise WireError("resource_order")
             a, key = row["actor_net_guid"], SLOT(row)
             prior = None

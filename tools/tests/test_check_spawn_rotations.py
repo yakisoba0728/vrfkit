@@ -94,6 +94,28 @@ class RotationTests(TempDirTestCase):
             self.assertEqual(doc[expected]["angles"], 1)
             self.assertEqual(doc["short" if expected == "byte" else "byte"]["angles"], 0)
 
+    def test_malformed_coordinates_and_rival_projections_are_not_spawn_evidence(self):
+        actor, field = sample()
+        for source, column, invalid in (
+                ("actors", "time_ms", 10.), ("actors", "spawn_roll", False),
+                ("fields", "packet_id", 7.), ("fields", "handle", 10.),
+                ("fields", "compatible_checksum", 2749104612.), ("fields", "value_f64", 0.)):
+            with self.subTest(source=source, column=column):
+                root = self.tmp()
+                (root / "manifest.json").write_text("{}", encoding="utf-8")
+                write_rows(root / "actors.parquet", [actor])
+                write_rows(root / "fields.parquet", [field], FIELD_SCHEMA)
+                replace_column_value(root / (source + ".parquet"), column, invalid)
+                code, out, err = run_cli(check.main, root, "--compare-typed")
+                self.assertNotEqual(code, 0, out + err)
+                self.assertNotIn("Traceback", err)
+
+    def test_incomplete_angle_or_velocity_triples_cannot_prove_a_width(self):
+        for sample in ((), (0, 0), (0, 0, False), (0, 0, 0, 0)):
+            with self.subTest(sample=sample):
+                self.assertFalse(check._angles_match(sample, (0, 0, 0), 16))
+                self.assertFalse(check._vector_match((0, 0, 0), sample, 1))
+
     def test_angles_use_circular_rounding_and_allow_the_independent_spawn_quantum(self):
         actor, field = sample()
         actor["spawn_roll"] = 360 - 360 / 512 - 0.002

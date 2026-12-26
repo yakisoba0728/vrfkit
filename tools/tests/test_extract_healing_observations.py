@@ -17,7 +17,7 @@ def ref(v):
 
 
 def row(name, crc=None, raw=b"", bits=0, **kw):
-    return field_row(dict(time_ms=1000, packet_id=2, channel_index=3, actor_net_guid=40, object_net_guid=41,
+    return field_row(dict(time_ms=1000, packet_id=3, channel_index=3, actor_net_guid=40, object_net_guid=41,
                           group_path=tool.OUTER_GROUP, handle=6, field_name=name, compatible_checksum=crc,
                           bit_count=bits, raw_bits=raw), **kw)
 
@@ -144,6 +144,35 @@ class Tests(TempDirTestCase):
         data = manifest()
         data["quality"] = {"checkpoints_enabled": enabled, "checkpoints": None}
         (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_section_reports_refuse_a_snapshot_table_that_appears_before_publication(self):
+        from unittest.mock import patch
+        import section_timeline
+
+        for reader in (tool, tool.sections, section_timeline):
+            with self.subTest(reader=reader.__name__):
+                folder = self.make()
+                self.set_quality(folder, False)
+                snapshots = folder / "checkpoint_fields.parquet"
+                data = snapshots.read_bytes()
+                snapshots.unlink()
+                output = folder / "previous.json"
+                output.write_bytes(b"previous")
+                calls = collections.Counter()
+                digest = reader.sha
+
+                def replace(path):
+                    calls[path.name] += 1
+                    if path.name == "manifest.json" and calls[path.name] == 2:
+                        snapshots.write_bytes(data)
+                    return digest(path)
+
+                with patch.object(reader, "sha", replace):
+                    code, _, error = run_cli(reader.main, "--export", folder, "--out", output)
+                self.assertEqual(code, 1, error)
+                self.assertIn("input changed", error)
+                self.assertEqual(output.read_bytes(), b"previous")
+
 
     def test_default_export_without_checkpoint_table_matches_empty_table(self):
         p = self.make()
@@ -383,6 +412,14 @@ class Tests(TempDirTestCase):
         with self.assertRaisesRegex(tool.InputError, "required heal parameter declarations differ"):
             tool.declarations(data)
 
+    def test_two_parameter_handles_cannot_claim_the_same_observed_heal_label_and_checksum(self):
+        for h in (0, 1, 7, 8, 9):
+            doc = manifest()
+            fields = doc["net_field_export_groups"][1]["fields"]
+            fields.append(dict(next(f for f in fields if f["handle"] == h), handle=90))
+            with self.subTest(handle=h), self.assertRaisesRegex(tool.InputError, "duplicate"):
+                tool.declarations(doc)
+
     def test_a_replay_with_no_heal_declaration_and_no_rows_has_zero_observations(self):
         p = self.make(rows=[])
         data = manifest()
@@ -404,6 +441,91 @@ class Tests(TempDirTestCase):
         document = tool.extract(p)
         self.assertEqual(document["observations"], [])
         self.assertEqual(document["counts"]["amount_validated"], 0)
+
+    def test_an_exact_outer_entry_does_not_override_conflicting_declarations(self):
+        for change in ({"handle": 37, "name": "Other"}, {"handle": 37, "compatible_checksum": 11},
+                       {"name": "Other", "compatible_checksum": 7}):
+            data = manifest()
+            outer = data["net_field_export_groups"][0]["fields"]
+            outer.append(dict(outer[0], **change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "outer"):
+                tool.declarations(data)
+
+    def test_checkpoint_coordinates_and_child_names_follow_the_same_rules(self):
+        for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid",
+                    "object_net_guid", "handle", "compatible_checksum"):
+            parent = fixture()[0]
+            with self.subTest(key=key), self.assertRaises(tool.InputError):
+                tool.validate_row_schema(dict(parent, **{key: float(parent[key])}), 6)
+        for index in ("00", "\u0660", "8192"):
+            child = fixture()[1]
+            child["field_name"] = child["field_name"].replace("[0]", "[" + index + "]")
+            with self.subTest(index=index), self.assertRaises(tool.InputError):
+                tool.validate_row_schema(child, 6)
+
+    def test_checkpoint_claim_needs_the_optional_main_declaration(self):
+        for handle, name in ((7, "EventInstigator"), (8, "EventInstigatorPawn"), (9, "HealCauser")):
+            edge = next(r for r in fixture() if r["field_name"] == tool.ROUTE + "." + name)
+            path = self.make(rows=[], checkpoint=[edge])
+            doc = manifest()
+            fields = doc["net_field_export_groups"][1]["fields"]
+            fields.remove(next(f for f in fields if f["handle"] == handle))
+            (path / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+            with self.subTest(handle=handle):
+                item, = tool.extract(path)["checkpoint_observations"]
+                self.assertEqual(item["schema_status"], "foreign_or_invalid")
+                self.assertIn("declaration", item["schema_error"])
+                self.assertEqual(item["field_name"], edge["field_name"])
+
+    def test_selected_owner_reference_cannot_cross_a_packet_boundary_out_of_order(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
+                 "channel_index": 9, "class_path": cls}
+        for t, packet in ((900, 4), (900, 0), (1001, 1)):
+            owner = row("Owner", None, *ref(50), time_ms=t, packet_id=packet, channel_index=9,
+                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            with self.subTest(t=t, packet=packet), self.assertRaisesRegex(tool.IntegrityError, "clock"):
+                tool.extract(self.make([owner, *fixture()], [actor]))
+
+    def test_owner_history_cannot_select_one_of_two_incomparable_updates(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = dict(event="open", actor_net_guid=70, time_ms=50, packet_id=1,
+                     channel_index=9, class_path=cls)
+        refs = [row("Owner", None, *ref(guid), time_ms=t, packet_id=p, channel_index=9,
+                    actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=guid)
+                for guid, t, p in ((40, 300, 5), (50, 700, 3))]
+        for order in (refs, refs[::-1]):
+            with self.subTest(time=order[0]["time_ms"]), self.assertRaisesRegex(tool.IntegrityError, "clock"):
+                tool.extract(self.make(order + [dict(r, packet_id=6) for r in fixture()], [actor]))
+
+    def test_actor_lookup_requires_both_sides_of_the_event_to_be_consistent(self):
+        opened = dict(event="open", actor_net_guid=70, time_ms=80, packet_id=2,
+                      channel_index=9, class_path="/Game/Abilities/Other.Other_C")
+        closed = dict(opened, time_ms=150, packet_id=4, event="close")
+        for event in ((90, 1), (120, 5)):
+            with self.subTest(event=event):
+                self.assertEqual(tool.active_instance({70: [opened, closed]}, 70, event),
+                                 (None, "lifecycle_time_regression"))
+
+    def test_a_missing_owner_clock_cannot_supply_a_manifest_source(self):
+        cls = "/Game/Abilities/Other.Other_C"
+        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
+                 "channel_index": 9, "class_path": cls}
+        for key in ("time_ms", "packet_id"):
+            owner = row("Owner", None, *ref(50), time_ms=900, packet_id=1, channel_index=9,
+                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            owner[key] = None
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                tool.extract(self.make([owner, *fixture()], [actor]))
+
+    def test_a_wake_cannot_change_a_causers_class(self):
+        cls = "/Game/Test.Original_C"
+        opened = dict(actor_net_guid=70, time_ms=10, packet_id=1, channel_index=9, event="open", class_path=cls)
+        actors = [opened, dict(opened, event="dormant", time_ms=11, packet_id=2),
+                  dict(opened, time_ms=12, packet_id=3, class_path="/Game/Test.Different_C")]
+        source = tool.extract(self.make(actors=actors))["observations"][0]["source_corroboration"]
+        self.assertEqual(source["status"], "actor_reopened_without_unique_active_instance")
+        self.assertIsNone(source["actor"])
 
     def test_a_changed_outer_heal_checksum_is_not_an_absent_declaration(self):
         p = self.make(rows=[])
@@ -523,7 +645,7 @@ class Tests(TempDirTestCase):
 
         def owner(t, value):
             raw, width = ref(value)
-            return row("Owner", None, raw, width, time_ms=t, packet_id=t, channel_index=9,
+            return row("Owner", None, raw, width, time_ms=t, packet_id=2 if t < 1000 else 4, channel_index=9,
                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=value)
 
         later = [dict(r, time_ms=1200, packet_id=1200) for r in fixture()]
@@ -622,6 +744,63 @@ class Tests(TempDirTestCase):
                 out.write_text("old", encoding="utf-8")
                 self.assertEqual(tool.main(["--export", str(p), "--out", str(out)]), 1)
                 self.assertEqual(out.read_text(encoding="utf-8"), "old")
+
+    def test_a_schema_error_cannot_corroborate_a_heal_source_or_manifest_subject(self):
+        cases = (("HealCauser", "causer"), ("EventInstigator", "event_instigator"),
+                 ("EventInstigatorPawn", "event_instigator_pawn"))
+        for field, edge in cases:
+            for declared_elsewhere in (False, True):
+                with self.subTest(edge=edge, shadow=declared_elsewhere):
+                    rows = fixture()
+                    target = next(r for r in rows if r["field_name"] == tool.ROUTE + "." + field)
+                    target["compatible_checksum"] = 17
+                    folder = self.make(rows)
+                    if declared_elsewhere:
+                        data = manifest()
+                        data["net_field_export_groups"][1]["fields"].append(
+                            {"handle": 12, "name": field, "compatible_checksum": 17})
+                        (folder / "manifest.json").write_bytes(json.dumps(data).encode())
+                    doc = tool.extract(folder)
+                    observation, = doc["observations"]
+                    source = observation["source_corroboration"]
+                    self.assertEqual((source[edge]["status"], source[edge]["value"]), ("invalid", None))
+                    self.assertEqual(doc["counts"]["source_edge_status"][edge]["invalid"], 1)
+                    self.assertTrue(observation["schema_errors"])
+                    if edge == "event_instigator_pawn":
+                        self.assertIsNone(source[edge]["static_manifest_subject"])
+                    if edge == "causer":
+                        self.assertEqual(source["status"], "invalid")
+
+    def test_actor_and_clock_numeric_aliases_do_not_supply_a_recipient(self):
+        actor = dict(actor_net_guid=40, channel_index=3, event="open", time_ms=10,
+                     packet_id=1, class_path="/Game/Characters/X.X_C")
+        for key in ("actor_net_guid", "time_ms", "packet_id"):
+            folder = self.make(actors=[actor])
+            path = folder / "fields.parquet"
+            table = pa.Table.from_pylist(fixture(), schema=SCHEMA)
+            wrong = table.column(key).cast(pa.float64())
+            pq.write_table(table.set_column(table.schema.get_field_index(key), key, wrong), path)
+            with self.subTest(key=key):
+                obs, = tool.extract(folder)["observations"]
+                recipient = obs["recipient_corroboration"]
+                self.assertNotEqual(recipient["lifecycle_status"], "active")
+                if key == "actor_net_guid":
+                    self.assertIsNone(recipient["subject"])
+                    self.assertFalse(recipient["static_manifest_character"])
+
+    def test_empty_section_fields_still_require_text_route_names(self):
+        for name in ("fields", "checkpoint_fields"):
+            folder = self.make(rows=[])
+            path = folder / (name + ".parquet")
+            schema = SCHEMA if name == "fields" else CHECKPOINT_SCHEMA
+            table = pa.Table.from_pylist([], schema=schema)
+            index = schema.get_field_index("field_name")
+            pq.write_table(table.set_column(index, "field_name", pa.array([], type=pa.binary())), path)
+            for reader in (tool, tool.sections):
+                with self.subTest(name=name, reader=reader.__name__), self.assertRaisesRegex(
+                        tool.InputError, "field_name"):
+                    reader.extract(folder)
+
 
     def test_an_invalid_edge_is_counted_not_just_labelled(self):
         # A malformed reference window keeps the amount, marks the edge
@@ -734,12 +913,15 @@ def linear_active_instance(rows, guid, event):
     seq = rows.get(guid, [])
     if any(x["time_ms"] is None or x["packet_id"] is None for x in seq):
         return None, "missing_lifecycle_clock"
-    if any((b["time_ms"], b["packet_id"]) < (a["time_ms"], a["packet_id"]) for a, b in zip(seq, seq[1:])):
+    if any(b["time_ms"] < a["time_ms"] or b["packet_id"] < a["packet_id"] for a, b in zip(seq, seq[1:])):
         return None, "lifecycle_time_regression"
     if len({(x["time_ms"], x["packet_id"]) for x in seq}) != len(seq):
         return None, "ambiguous_actor_lifecycle"
     if any(x["time_ms"] == event[0] for x in seq):
         return None, "lifecycle_boundary_same_time"
+    # In an otherwise ordered trace, inserting the event must preserve both clocks.
+    if any((x["time_ms"] - event[0]) * (x["packet_id"] - event[1]) < 0 for x in seq):
+        return None, "lifecycle_time_regression"
     prior = [x for x in seq if (x["time_ms"], x["packet_id"]) < event]
     if not prior:
         return None, "no_prior_actor_open"
@@ -765,6 +947,8 @@ def linear_active_instance(rows, guid, event):
             dormant = False
         elif boundary["event"] == "dormant":
             if active is not None:
+                if boundary["channel_index"] != active["channel_index"]:
+                    return None, "ambiguous_actor_lifecycle"
                 dormant = True
     return (active, "active") if active is not None else (None, "actor_closed")
 
@@ -843,6 +1027,16 @@ class IndexedLifecycleTests(unittest.TestCase):
         rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken])})
         active, status = tool.active_instance(rows, 70, (40, 4))
         self.assertEqual((status, active["channel_index"], active["_ordinal"]), ("active", 10, 2))
+
+    def test_only_the_active_channel_and_a_monotone_packet_clock_can_explain_a_wake(self):
+        opened = dict(time_ms=10, packet_id=7, channel_index=9, actor_net_guid=70, event="open")
+        slept = dict(opened, time_ms=20, packet_id=8, event="dormant")
+        wake = dict(opened, time_ms=30, packet_id=9)
+        for invalid, expected in ((dict(slept, channel_index=10), "ambiguous_actor_lifecycle"),
+                                  (dict(slept, packet_id=6), "lifecycle_time_regression")):
+            with self.subTest(row=invalid):
+                self.assertEqual(tool.active_instance({70: [opened, invalid, wake]}, 70, (40, 10)),
+                                 (None, expected))
 
     def test_a_close_on_another_channel_is_an_identity_mismatch(self):
         opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,

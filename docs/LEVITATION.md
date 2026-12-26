@@ -16,6 +16,13 @@ proxy pool. `--with-effects` adds the
 and matches explicit context references. Physical row ordinals are zero
 based within each input table. Keep these reports private.
 
+Every selected window must have integer wire coordinates. An array or
+parameterless call carrying a typed value, or a scalar with a second
+populated value column, produces a rejection. The omitted stop parameter
+and a transmitted false bit are distinct. Movement comparisons need
+three finite numeric coordinates. Boolean and text columns supply no
+position evidence.
+
 In the 1,073-replay corpus, 44 recordings declared the relevant classes.
 All counts below are physical observations, with checkpoint snapshots
 kept separate. A proxy pool can survive multiple casts.
@@ -101,7 +108,8 @@ The nine ordered parameters include the zone as `Source`, the same
 and duration 4.0 s. `SourceLocation` matches the zone spawn within 0.06
 units per axis. None matches another zone at that tolerance. For each,
 one later `NetMulticastRemoveForceModule` gives the same handle number
-and type on that component. The observed span is 859 to 4,014 ms.
+and type on that component. Both packet and time must be at or after
+application. The observed span is 859 to 4,014 ms.
 
 The same 70 characters have a same-tick
 `Default__Buff_Paprika_X_BigLevitate_C` item with source = caster,
@@ -113,7 +121,8 @@ matching that triple. They are separate observations.
 All 70 lift histories have an explicit deletion. Forty-two share the
 removal tick. For the rest, deletion minus force removal ranges from
 -22 to +8 ms. In 39 cases a `characterDeath` for that character occurs
-8 to 30 ms before removal. No such event was within 50 ms of the
+8 to 30 ms before removal. A death without a timestamp cannot supply
+an offset. No such event was within 50 ms of the
 two-second shifted control. These comparisons do not establish a removal
 cause. Never substitute requested duration for a missing end.
 
@@ -140,6 +149,8 @@ cause. Never substitute requested duration for a missing end.
    on its opening tick. In the remaining case the rifle's owner becomes
    a character. A same-tick `ItemSlot.Contents` write names that rifle,
    and the character's preceding `ItemSlots` binds the slot at index zero.
+   The binding has to precede the contents row in file order. Neither
+   its packet number nor its replay time may be later than that row.
    The same inventory names the rifle in `NewCurrentEquippable` 156 ms
    later. This last write was a cross-check.
 

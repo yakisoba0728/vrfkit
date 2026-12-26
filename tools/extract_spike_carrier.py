@@ -12,9 +12,10 @@ export must type `Owner`/`Instigator` (value_i64); older ones do not.
 A player is every pawn a `SpawnedCharacter` value names (player_identity.py),
 including one from before a reconnect; `carrier_identity_provenance` says which.
 
-`Owner` is custody (in the backpack too); `AresInventory.NewCurrentEquippable`
-sets `in_hand`. The pickup RPC `MulticastPlayBombPickedUpAudio` always agrees
-with `Owner` and is not read.
+`Owner` includes backpack custody. `in_hand` requires a matching inventory
+selection during custody or one still set from earlier in its opening frame.
+The pickup RPC `MulticastPlayBombPickedUpAudio` agreed with `Owner` in
+the measured sample and is not read.
 
 An EquippableGroundPickup_C (on the floor) or EquippablePickupProjectile_C
 (mid-air after a drop) owner means loose. Any other non-player owner, such as
@@ -36,13 +37,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
                        refuse_input_path, run_file_cli)
-from player_identity import EARLIER_PROVENANCE, player_bodies
-from wire_bits import column_values, iter_selected, text_mask
+from domain_lifetimes import actor_boundaries, lifetime_index
+from export_scan import is_u32, ordered_round_starts
+from player_identity import EARLIER_PROVENANCE, actor_references, player_bodies
+from wire_bits import (InputError, column_values, event_table, optional_scalar, owner_reference,
+                       remember_component, require_field_keys)
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -52,17 +55,6 @@ HOLDER_KINDS = ("player", "proxy", "loose", "unknown")
 
 #: Owner classes that mean nobody carries it, matched on the leaf name.
 LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
-
-#: The only field rows `build()` reads: the proxy `Instigator` walk, the
-#: `Owner` custody log and the AresInventory in-hand writes.
-FIELD_NAMES = ("Instigator", "Owner", "CurrentEquippable", "NewCurrentEquippable")
-FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
-                 "group_path", "field_name", "value_i64")
-#: `player_identity` needs its rows from the same projected field scan.
-PLAYER_FIELD = "SpawnedCharacter"
-SELECTED_FIELD_NAMES = (*FIELD_NAMES, PLAYER_FIELD)
-ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
-EVENT_COLUMNS = ("group", "time1", "metadata")
 
 
 def leaf(class_path: str | None) -> str:
@@ -77,7 +69,7 @@ def classify_owner(owner: int, owner_class: str | None,
     if owner in pawn_subject:
         return "player", owner, ""
     name = leaf(owner_class)
-    if any(k in name for k in LOOSE_CLASSES):
+    if name.rsplit(".", 1)[-1] in LOOSE_CLASSES:
         return "loose", None, ""
     source = instigator.get(owner)
     if source in pawn_subject:
@@ -120,28 +112,13 @@ def unresolved(rows, events) -> list[str]:
     return problems
 
 
-def _read_actors(path: Path):
-    """Projected actors columns; `packet_id` is optional in older exports."""
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        columns = list(ACTOR_COLUMNS)
-        if "packet_id" in source.schema_arrow.names:
-            columns.append("packet_id")
-        table = source.read(columns=columns, use_threads=False)
-    actors = {name: column_values(table[name]) for name in columns}
-    if "packet_id" not in actors:
-        actors["packet_id"] = [None] * len(table)
-    return actors
-
-
 def _read_events(path: Path):
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        columns = [*EVENT_COLUMNS, "word0"]
-        table = source.read(columns=columns, use_threads=False)
+    table = event_table(path, optional=("metadata", "word0"))
     events = {c: column_values(table[c]) for c in table.column_names}
     if "word0" not in events and "metadata" not in events:
         raise ValueError("events require word0 or legacy metadata")
     for group, tick in zip(events["group"], events["time1"]):
-        if group in ("roundStarted", "spikePlanted") and type(tick) is not int:
+        if group in ("roundStarted", "spikePlanted") and not is_u32(tick):
             raise ValueError(f"missing or invalid {group} time")
     return events
 
@@ -149,52 +126,55 @@ def _read_events(path: Path):
 def load(out_dir: Path):
     for name in ("fields.parquet", "actors.parquet", "manifest.json"):
         if not path_exists(out_dir / name):
-            raise SystemExit(f"no {name} in {out_dir} -- run `vrfkit export` first")
+            raise ValueError(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
-    # Batches are filtered in order, which keeps physical order within a
-    # timestamp/packet tie. Probe on the one dictionary column and stream so
-    # the selected rows are never all held as Python objects.
-    wanted = pa.array(SELECTED_FIELD_NAMES)
-    fields = iter_selected(
-        out_dir / "fields.parquet", list(FIELD_COLUMNS),
-        lambda batch: text_mask(batch, "field_name",
-                                pc.is_in, wanted),
-        probe_columns=["field_name"], as_tuple=True, require_columns=True)
-
-    a = _read_actors(out_dir / "actors.parquet")
+    fields = actor_references(out_dir, "CurrentEquippable", "NewCurrentEquippable")
+    actors = actor_boundaries(out_dir / "actors.parquet")
     manifest = load_manifest(out_dir)
 
     events = {}
     ev_path = out_dir / "events.parquet"
     if path_exists(ev_path):
         events = _read_events(ev_path)
-    return fields, a, manifest, events
+    return fields, actors, manifest, events
 
 
-def _custody_changes(log, histories, close, classes, players):
-    """Merge proxy updates into the owning bomb's timeline, without looking ahead."""
+def _custody_changes(log, histories, close, actors, players):
+    """Merge proxy changes into the bomb lifetime in field order."""
+    def classify(position, owner, source):
+        events = actors.get(owner, ())
+        index = lifetime_index(events, position)
+        name = None
+        if index:
+            _, event, name = events[index - 1]
+            if event == "close":
+                source = None
+                name = events[index - 2][2] if index > 1 and events[index - 2][1] == "open" else None
+        elif events:
+            # Owner can precede the pickup's open by a packet in this frame.
+            # The class can name that loose object. No future write names a player.
+            first, event, path = events[0]
+            if (event == "open" and first[0] == position[0] and (len(events) == 1 or events[1][0][0] > first[0])
+                    and leaf(path).rsplit(".", 1)[-1] in LOOSE_CLASSES):
+                name = path
+        return (*classify_owner(owner, name, players, {owner: source}), leaf(name) or None)
+
     log.sort(key=itemgetter(0))
     for n, (position, owner) in enumerate(log):
-        if close is not None and position[:2] > close:
-            raise ValueError(f"bomb Owner at {position[:2]} follows actor close at {close}")
-        end = log[n + 1][0] if n + 1 < len(log) else None
-        cls = classes.get(owner)
-        kind, carrier, proxy = classify_owner(owner, cls, players, {})
-        history = histories.get(owner)
-        if kind != "unknown" or not history:
-            yield position[0], owner, kind, carrier, proxy
-            continue
+        end = log[n + 1][0] if n + 1 < len(log) else close
+        history = histories.get(owner, ())
         index = bisect.bisect_right(history, position, key=itemgetter(0))
-        source = history[index - 1][1] if index else None
-        current = classify_owner(owner, cls, players, {owner: source})
-        yield position[0], owner, *current
+        current = classify(position, owner, history[index - 1][1] if index else None)
+        yield position, owner, *current
+        if current[0] in ("player", "loose"):
+            continue
         for i in range(index, len(history)):
             when, source = history[i]
-            if (end is not None and when >= end) or (close is not None and when[:2] > close):
+            if end is not None and when >= end:
                 break
-            updated = classify_owner(owner, cls, players, {owner: source})
+            updated = classify(when, owner, source)
             if updated != current:
-                yield when[0], owner, *updated
+                yield when, owner, *updated
                 current = updated
 
 
@@ -207,121 +187,124 @@ def _round_starts(events: dict) -> tuple[list, int]:
     numbers = events["word0"] if "word0" in events else events.get("metadata", [])
     for grp, t1, number in zip(events.get("group", []), events.get("time1", []), numbers):
         if grp == "roundStarted":
-            if "word0" not in events:
-                try:
+            if "word0" not in events and isinstance(number, str):
+                if (number.isascii() and number.isdecimal() and len(number) <= 10
+                        and number == str(int(number))):
                     number = int(number)
-                except (TypeError, ValueError, OverflowError):
-                    number = None
             if type(number) is not int or not 0 <= number < 2**31:
                 malformed += 1
                 number = None
             round_starts.append((t1, number))
-    round_starts.sort(key=lambda r: r[0])
-    return round_starts, malformed
+    return ordered_round_starts(round_starts), malformed
 
 
 class _Custody(NamedTuple):
     owner_log: dict  # bomb -> every Owner write on its channel
     histories: dict  # actor -> its actor-level Instigator changes, clears included
-    in_hand: dict  # (pawn, bomb) -> AresInventory write times
+    inventory: dict  # pawn -> [(position, current equippable)]
     spawned_rows: list
     error: str | None  # the first unusable custody row
-    rows_seen: int
 
 
-def _read_custody(fields, bombs: set) -> _Custody:
-    owner_log = defaultdict(list)
-    histories = defaultdict(list)
-    in_hand: dict[tuple[int, int], list[int]] = {}
-    spawned_rows = []
-    error = None
-    rows_seen = 0
+def _read_custody(fields) -> _Custody:
+    owner_log, histories, inventory = defaultdict(list), defaultdict(list), defaultdict(list)
+    spawned_rows, components, error = [], {}, None
     with closing(fields):
         for ordinal, row in fields:
-            t, packet, actor, obj, grp, name, value = row
-            rows_seen = ordinal + 1
-            if name == PLAYER_FIELD:
-                spawned_rows.append(dict(zip(FIELD_COLUMNS, row, strict=True)))
-            elif error is not None:
+            actor, obj = row["actor_net_guid"], row["object_net_guid"]
+            grp, name, value = row["group_path"], row["field_name"], row["value_i64"]
+            if name == "SpawnedCharacter":
+                spawned_rows.append(row)
                 continue
-            elif name == "Instigator":
-                if obj is None:
+            if error is not None:
+                continue
+            try:
+                require_field_keys(ordinal, row)
+                position = row["time_ms"], row["packet_id"], ordinal
+                if name == "Instigator" and obj is not None:
+                    continue
+                if not isinstance(grp, str):
+                    raise InputError(f"{name} at row {ordinal} has no group_path")
+                if name == "Owner":
+                    if obj is not None or leaf(grp) != BOMB_CLASS:
+                        continue
+                    owner_reference(row)
+                elif name == "Instigator" or grp.rsplit(".", 1)[-1] == "AresInventory":
+                    optional_scalar(row, "ref")
+                else:
+                    continue
+                if name in ("Owner", "Instigator"):
                     if value is None:
-                        error = f"Instigator row at {t} ms has no typed value; re-export"
-                    else:
-                        histories[actor].append(((t, packet, ordinal), value))
-            elif not isinstance(grp, str):
-                error = f"{name} at row {ordinal} has no group_path"
-            elif name == "Owner":
-                if obj is None and BOMB_CLASS in grp:
-                    if value is None:
-                        error = f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export"
-                    else:
-                        owner_log[actor].append(((t, packet, ordinal), value))
-            elif grp.endswith("AresInventory") and value in bombs:
-                in_hand.setdefault((actor, value), []).append(t)
-    return _Custody(owner_log, histories, in_hand, spawned_rows, error, rows_seen)
+                        raise InputError(f"{name} row at {position[0]} ms has no typed value; re-export")
+                    target = owner_log if name == "Owner" else histories
+                    target[actor].append((position, value))
+                else:
+                    remember_component(components, row)
+                    inventory[actor].append((position, value))
+            except InputError as exc:
+                # Finish collecting SpawnedCharacter. The identity reader diagnoses it first.
+                error = str(exc)
+    for writes in inventory.values():
+        writes.sort(key=itemgetter(0))
+    return _Custody(owner_log, histories, inventory, spawned_rows, error)
 
 
-def _bomb_closes(actors: dict, bombs: set, proxies: set, histories: dict, rows_seen: int) -> dict:
-    """{bomb: its first close (time, packet)}; also bounds each proxy's history
-    by its actor's lifetime."""
-    bomb_close = {}
-    for t, packet, g, ev in zip(actors["time_ms"], actors["packet_id"],
-                                actors["actor_net_guid"], actors["event"]):
-        if packet is None:
-            packet = 0 if ev == "open" else 0xFFFFFFFF
-        if ev == "close" and g in bombs:
-            bomb_close.setdefault(g, (t, packet))
-        if g in proxies and ev in ("open", "close"):
-            # Actor events have no shared row ordinal with fields. Bound a
-            # lifetime by the start of its open packet and end of its close packet.
-            position = -1 if ev == "open" else rows_seen
-            histories[g].append(((t, packet, position), None))
-    for owner in proxies:
-        histories[owner].sort(key=itemgetter(0))
-    return bomb_close
+def _bomb_lifetimes(log, events):
+    """Group owner writes by open. A close leaves a real gap until the next open."""
+    lifetimes = defaultdict(list)
+    for position, owner in log:
+        index = lifetime_index(events, position)
+        if index and events[index - 1][1] == "close":
+            raise ValueError(f"bomb Owner at {position[:2]} follows actor close at {events[index - 1][0][:2]}")
+        if index and leaf(events[index - 1][2]) not in ("", BOMB_CLASS):
+            raise ValueError("bomb Owner on an actor of a different class")
+        lifetimes[index].append((position, owner))
+    for index, entries in lifetimes.items():
+        if index < len(events) and events[index][1] != "close":
+            raise ValueError("bomb Owner without a unique actor lifetime")
+        yield entries, events[index][0] if index < len(events) else None
 
 
-def _bomb_intervals(bomb: int, changes: list, close: tuple | None, classes: dict, bodies,
-                    in_hand: dict) -> list:
+def _in_hand(writes, bomb, position, until):
+    """A write within custody or an uncleared equip in its opening frame."""
+    index = bisect.bisect_left(writes, position, key=itemgetter(0))
+    if index and writes[index - 1][0][0] == position[0] and writes[index - 1][1] == bomb:
+        return True
+    for n in range(index, len(writes)):
+        when, value = writes[n]
+        if until is not None and when >= until:
+            break
+        if value == bomb:
+            return True
+    return False
+
+
+def _bomb_intervals(bomb: int, changes: list, close: tuple | None, bodies, inventory: dict) -> list:
     """One bomb's custody changes as intervals, the last ending at its close."""
     rows = []
-    for n, (t, owner, kind, carrier, proxy) in enumerate(changes):
-        end = changes[n + 1][0] if n + 1 < len(changes) else (close[0] if close else None)
-        held = in_hand.get((owner, bomb), [])
+    for n, (position, owner, kind, carrier, proxy, owner_class) in enumerate(changes):
+        until = changes[n + 1][0] if n + 1 < len(changes) else close
+        t, end = position[0], until[0] if until else None
         rows.append({
-            "bomb_net_guid": bomb,
-            "from_ms": t,
-            "to_ms": end,
+            "bomb_net_guid": bomb, "from_ms": t, "to_ms": end,
             "duration_ms": (end - t) if end is not None else None,
             "owner_net_guid": owner,
             # None, never "": "" would group as a real category.
-            "owner_class": leaf(classes.get(owner)) or None,
-            "holder_kind": kind,
-            "carrier_pawn_guid": carrier,
+            "owner_class": owner_class, "holder_kind": kind, "carrier_pawn_guid": carrier,
             "carrier_subject": bodies.subjects.get(carrier) or None,
             # The manifest's (last) SpawnedCharacter or an earlier one.
             "carrier_identity_provenance": bodies.provenance.get(carrier),
             "via_proxy_class": proxy or None,
-            "in_hand": any(t <= h and (end is None or h <= end) for h in held),
+            "in_hand": _in_hand(inventory.get(owner, ()), bomb, position, until),
         })
     return rows
 
 
 def build(out_dir: Path):
-    fields, a, manifest, events = load(out_dir)
-
-    # Dynamic actors (the spike, pawns) appear only in actors.parquet. A flat
-    # map: a GUID recycled for another class would need time scoping.
-    guid_class: dict[int, str] = {}
-    for g, cp in zip(a["actor_net_guid"], a["class_path"]):
-        if cp:
-            guid_class.setdefault(g, cp)
-    bombs = {g for g, cp in guid_class.items() if BOMB_CLASS in cp}
+    fields, actors, manifest, events = load(out_dir)
     round_starts, malformed_round_meta = _round_starts(events)
     round_ts = [t for t, _ in round_starts]
-    custody = _read_custody(fields, bombs)
+    custody = _read_custody(fields)
 
     # A SpawnedCharacter error still wins over a custody-row error.
     bodies = player_bodies(manifest, custody.spawned_rows)
@@ -329,13 +312,16 @@ def build(out_dir: Path):
         raise ValueError(custody.error)
     proxies = {owner for log in custody.owner_log.values() for _, owner in log
                if owner in custody.histories and owner not in bodies.subjects}
-    bomb_close = _bomb_closes(a, bombs, proxies, custody.histories, custody.rows_seen)
+    for owner in proxies:
+        history = custody.histories[owner]
+        history.extend((position, None) for position, _, _ in actors.get(owner, ()))
+        history.sort(key=itemgetter(0))
 
-    rows: list[dict] = []
+    rows = []
     for bomb, log in sorted(custody.owner_log.items()):
-        close = bomb_close.get(bomb)
-        changes = list(_custody_changes(log, custody.histories, close, guid_class, bodies.subjects))
-        rows.extend(_bomb_intervals(bomb, changes, close, guid_class, bodies, custody.in_hand))
+        for entries, close in _bomb_lifetimes(log, actors.get(bomb, ())):
+            changes = list(_custody_changes(entries, custody.histories, close, actors, bodies.subjects))
+            rows.extend(_bomb_intervals(bomb, changes, close, bodies, custody.inventory))
     for row in rows:
         index = bisect.bisect_right(round_ts, row["from_ms"]) - 1
         row["round_number"] = round_starts[index][1] if index >= 0 else None
@@ -345,19 +331,11 @@ def build(out_dir: Path):
 
 
 SCHEMA = pa.schema([
-    pa.field("round_number", pa.int32()),
-    pa.field("bomb_net_guid", pa.int64()),
-    pa.field("from_ms", pa.int64()),
-    pa.field("to_ms", pa.int64()),
-    pa.field("duration_ms", pa.int64()),
-    pa.field("owner_net_guid", pa.int64()),
-    pa.field("owner_class", pa.string()),
-    pa.field("holder_kind", pa.string()),
-    pa.field("carrier_pawn_guid", pa.int64()),
-    pa.field("carrier_subject", pa.string()),
-    pa.field("carrier_identity_provenance", pa.string()),
-    pa.field("via_proxy_class", pa.string()),
-    pa.field("in_hand", pa.bool_()),
+    ("round_number", pa.int32()), ("bomb_net_guid", pa.int64()),
+    ("from_ms", pa.int64()), ("to_ms", pa.int64()), ("duration_ms", pa.int64()),
+    ("owner_net_guid", pa.int64()), ("owner_class", pa.string()), ("holder_kind", pa.string()),
+    ("carrier_pawn_guid", pa.int64()), ("carrier_subject", pa.string()),
+    ("carrier_identity_provenance", pa.string()), ("via_proxy_class", pa.string()), ("in_hand", pa.bool_()),
 ])
 
 
@@ -412,14 +390,12 @@ def main() -> int:
     try:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
-    except (OSError, ValueError, KeyError) as exc:
+        table = pa.Table.from_pylist(rows, schema=SCHEMA)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
-    cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
-    table = pa.Table.from_pydict(cols, schema=SCHEMA)
     atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-
     console(f"wrote {args.out} ({len(rows)} custody intervals)")
     _print_report(rows, events, malformed_round_meta, identity)
     if args.show:

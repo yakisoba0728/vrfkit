@@ -89,9 +89,18 @@ one that no item names by its exact shape fails the run.
 
 ### The resolver is vrfkit's
 
-The resolution is a Python port. Against `resolve_field_type_with_checksum`
-itself, all 12,937 distinct identities the corpus declares resolve to the same
-`FieldType`. On 7 real exports (11.06--13.06, main and checkpoint), every
+The two Python checkers collected the same 14,343 distinct identities from
+3,457,835 main and 57,128,135 checkpoint declarations across 1,073 exports
+and 29 builds. Both matched `resolve_field_type_with_checksum` and its
+cached-hash variant at `dae52f52` on every identity, including 6,547 with
+no resolution. `Raw` and `Skip` count as explicit table decisions here.
+The [public test cases](../tools/fixtures/overlay_resolution.json) pair
+Rust's result with the expected Python diagnostic for each lookup. They
+include conflicting handles, alias lookups, an engine reference shadowing
+a checksum, and a scoped type used outside its group.
+
+The earlier corpus check matched all 12,937 distinct identities.
+On 7 real exports (11.06--13.06, main and checkpoint), every
 identity it calls typed carries a `value_*` on every row and every one it
 calls untyped carries none, apart from the effect-blob children the effect
 decoder fills after the overlay declines them. ClassNetCache function rows

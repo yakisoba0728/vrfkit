@@ -5,7 +5,7 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_bindings import Loadout, Rounds
 from combat_actors import Roster
 from movement_evidence import Actors
@@ -63,6 +63,12 @@ def compare(ctx, *rows):
 
 
 class Links(unittest.TestCase):
+    def test_resource_owner_rejects_an_equal_floating_point_channel(self):
+        ctx = context()
+        record = ctx.owner(5, owner(channel_index=4.))
+        self.assertEqual(record["status"], "resource_owner")
+        self.assertIsNone(compare(ctx)[0]["owner_net_guid"])
+
     def test_references_must_precede_a_write_in_every_coordinate(self):
         for i, kw in ((9, {}), (10, {}), (8, dict(time_ms=1501)), (8, dict(packet_id=11))):
             ctx = context(assigned=False)

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import subprocess
 import sys
+from threading import TIMEOUT_MAX
 import time
 
-from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, is_file,
-                       is_link, path_lexists, sha256_file, staging_directory)
+from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, file_stamp,
+                       is_file, is_link, path_lexists, sha256_file, staging_directory, strict_json_loads)
 from corpus_scan import CorpusScan, discover, find_replays, scope_line
 from export_scan import WORKING_PREFIX
 from summary_counters import (kill_tree, managed_process, rearmed_signals, spawn_options,
@@ -69,8 +69,9 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
         saved = target / "receipt.json"
         if is_link(target) or not is_file(saved):
             raise ValueError(f"unrecognized output: {target}")
-        record = json.loads(saved.read_text(encoding="utf-8"))
+        record = strict_json_loads(saved.read_text(encoding="utf-8"))
         if (not isinstance(record, dict) or record.get("inputs") != receipt
+                or record["inputs"]["checkpoints"] is not checkpoints
                 or record.get("tables") != table_hashes(target / "export", checkpoints)):
             raise ValueError(f"output changed, use a fresh directory: {target}")
         return "unchanged"
@@ -120,8 +121,7 @@ def export_pass(args, root, exe, done, previous):
     seen = {}
     for source in scan.files:
         try:
-            stat = source.stat()
-            seen[source] = stamp = (stat.st_size, stat.st_mtime_ns, binary_hash)
+            seen[source] = stamp = (file_stamp(source), binary_hash)
             # --watch polls twice before opening a newly arrived or growing file.
             if args.watch and (previous.get(source) != stamp or done.get(source) == stamp):
                 continue
@@ -172,9 +172,11 @@ def main(argv=None):
     parser.add_argument("--low-resource", action="store_true")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="rescan after each interval (minimum 5)")
     args = parser.parse_args(argv)
-    if not args.exe.is_file() or not args.corpus.is_dir() or (args.watch is not None and args.watch < 5):
-        parser.error("provide an executable, a replay directory and a valid polling interval")
+    if args.watch is not None and not 5 <= args.watch <= TIMEOUT_MAX:
+        parser.error(f"--watch must be between 5 and {int(TIMEOUT_MAX)} seconds")
     try:
+        if not args.exe.is_file() or not args.corpus.is_dir():
+            parser.error("provide an executable and a replay directory")
         root, exe = args.out.resolve(), args.exe.resolve()
         if root.is_relative_to(args.corpus.resolve()):
             parser.error("choose an output outside the replay folder")

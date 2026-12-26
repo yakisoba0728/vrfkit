@@ -19,20 +19,14 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import load_manifest, run_json_cli
-from domain_lifetimes import Dormancy
-from export_scan import is_u32
-from player_identity import FINAL_PROVENANCE, player_bodies
-from wire_bits import (InputError, column_records, iter_selected, read_parquet,
-                       require_u32_keys, text_mask)
+from domain_lifetimes import Dormancy, channel_opening
+from player_identity import FINAL_PROVENANCE, actor_references, player_bodies
+from wire_bits import (ACTOR_COORDINATES as JOIN_KEYS, column_records, optional_scalar, owner_reference,
+                       read_parquet, require_u32_keys)
 
 
-JOIN_KEYS = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 ACTOR_COLUMNS = (*JOIN_KEYS, "event", "class_path")
-FIELD_COLUMNS = (*JOIN_KEYS, "object_net_guid", "group_path", "field_name", "value_i64")
 ACTOR_EVENTS = ("open", "close", "dormant")
 UNRESOLVED_REASONS = (
     "channel_reused_without_close", "same_packet_channel_reopen_ambiguous",
@@ -52,7 +46,7 @@ def classify_candidate(class_path: str | None) -> dict | None:
     if len(parts) < 5 or parts[:3] != ["", "Game", "Characters"]:
         return None
     character = parts[3]
-    if character.startswith("_"):
+    if character.startswith("_") or not all(parts[3:]):
         return None
     evidence = next((part for part in parts[4:-1]
                      if part.casefold() == "abilities"
@@ -74,30 +68,25 @@ def _position(row: dict) -> tuple[int, int]:
 def _reference(rows: list[dict], field: str) -> dict:
     evidence = []
     for row in rows:
-        if row.get("field_name") != field or row.get("value_i64") is None:
-            continue
-        guid = row["value_i64"]
-        if not is_u32(guid):
-            raise InputError(f"invalid {field} value_i64 reference")
-        evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
+        if row["field_name"] == field:
+            if field == "Owner":
+                owner_reference(row)
+            else:
+                optional_scalar(row, "ref")
+            if (guid := row["value_i64"]) is not None:
+                evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
     values = sorted({row["net_guid"] for row in evidence if row["net_guid"] != 0})
-    only_null = bool(evidence) and not values
-    return {
-        "net_guid": values[0] if len(values) == 1 else None,
-        "status": "resolved" if len(values) == 1 else
-                  ("null_reference" if only_null else
-                   ("missing" if not values else "conflicting_updates")),
-        "evidence": evidence,
-    }
+    if len(values) == 1:
+        return {"net_guid": values[0], "status": "resolved", "evidence": evidence}
+    status = "conflicting_updates" if values else "null_reference" if evidence else "missing"
+    return {"net_guid": None, "status": status, "evidence": evidence}
 
 
 def _sources(export_dir):
     """Share the field projection while resolving identity before actor joins."""
     manifest = load_manifest(export_dir)
-    names = pa.array(["Owner", "Instigator", "SpawnedCharacter"])
     spawned, references = [], []
-    for ordinal, row in iter_selected(export_dir / "fields.parquet", list(FIELD_COLUMNS),
-                                      lambda b: text_mask(b, "field_name", pc.is_in, names)):
+    for ordinal, row in actor_references(export_dir, channel=True):
         if row["field_name"] == "SpawnedCharacter":
             spawned.append(row)
         else:
@@ -114,20 +103,13 @@ def _sources(export_dir):
     return bodies, actors, fields_by_actor
 
 
-def _channel_at(channels: list, position: tuple[int, int]) -> int:
-    """The channel the lifetime was on; `channels` holds (from position, channel)."""
-    return next(channel for start, channel in reversed(channels) if start <= position)
-
-
-def _bounded(rows: list[dict], instance: dict, end: tuple[int, int] | None,
-             before: tuple[int, int] | None) -> list[dict]:
-    """The actor's field rows on its channel, from this lifetime's open to its end."""
-    start = _position(instance)
+def _bounded(rows, instance, before):
+    """The actor must still hold the channel on both clocks when it writes."""
+    events = tuple(enumerate((instance, *instance["following_events"])))
     return [row for row in rows
-            if _position(row) >= start
-            and row["channel_index"] == _channel_at(instance["channels"], _position(row))
-            and (end is None or _position(row) <= end)
-            and (before is None or _position(row) < before)]
+            if (before is None or (row["time_ms"] <= before[0] and row["packet_id"] <= before[1]
+                                   and _position(row) != before))
+            and channel_opening(events, row, allow_close=True, allow_open_packet=True)]
 
 
 def _player_link(references: tuple, players: dict, ambiguous: bool) -> tuple[int | None, bool]:
@@ -146,8 +128,8 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
                and row.get("group_path") == instance["class_path"]]
     owner = _reference(related, "Owner")
     instigator = _reference(related, "Instigator")
-    link, two_players = _player_link((owner, instigator), bodies.subjects,
-                                     instance["same_packet_reopen"])
+    ambiguous = instance["same_packet_reopen"] or instance["wake_class_conflict"] or ended_by == "wake_class_conflict"
+    link, two_players = _player_link((owner, instigator), bodies.subjects, ambiguous)
     reasons = {
         ended_by,
         "wake_class_conflict" if instance["wake_class_conflict"] else None,
@@ -165,21 +147,15 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
     events = instance["following_events"]
     return {
         **instance["classification"],
-        "actor_net_guid": instance["actor_net_guid"],
-        "channel_index": instance["channel_index"],
-        "class_path": instance["class_path"],
-        "opened_time_ms": instance["time_ms"],
-        "opened_packet_id": instance["packet_id"],
-        "closed_time_ms": close_row["time_ms"] if close_row else None,
-        "closed_packet_id": close_row["packet_id"] if close_row else None,
+        **{k: instance[k] for k in ("actor_net_guid", "channel_index", "class_path")},
+        "opened_time_ms": instance["time_ms"], "opened_packet_id": instance["packet_id"],
+        **{f"closed_{k}": close_row[k] if close_row else None for k in ("time_ms", "packet_id")},
         "lifecycle_status": "closed" if close_row else "right_censored",
         "last_seen_event_time_ms": max([instance["time_ms"]] + [row["time_ms"] for row in events]),
         "dormant_observations": [{"time_ms": row["time_ms"], "packet_id": row["packet_id"]}
                                  for row in events if row["event"] == "dormant"],
-        "replicated_owner": owner,
-        "replicated_instigator": instigator,
-        "linked_player_net_guid": link,
-        "linked_player_subject": bodies.subjects.get(link),
+        "replicated_owner": owner, "replicated_instigator": instigator,
+        "linked_player_net_guid": link, "linked_player_subject": bodies.subjects.get(link),
         "player_reference_provenance": (
             None if not link else
             "manifest_character_net_guid_reference"
@@ -191,13 +167,9 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
 
 def _unlink_ambiguous(record: dict) -> None:
     """Its channel reopened in the packet that closed it: keep no player link."""
-    record["linked_player_net_guid"] = None
-    record["linked_player_subject"] = None
-    record["player_reference_provenance"] = None
-    record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"] + [
-        "same_packet_channel_reopen_ambiguous",
-        "no_unambiguous_manifest_player_reference",
-    ]))
+    record.update(linked_player_net_guid=None, linked_player_subject=None, player_reference_provenance=None)
+    record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"]) | {
+        "same_packet_channel_reopen_ambiguous", "no_unambiguous_manifest_player_reference"})
 
 
 class _Lifetimes:
@@ -215,13 +187,12 @@ class _Lifetimes:
 
     def _finish(self, instance: dict, close_row: dict | None, ended_by: str | None,
                 before: tuple[int, int] | None) -> None:
-        end = _position(close_row) if close_row else None
-        bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, end, before)
+        bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, before)
         self.records.append(_record(instance, close_row, ended_by, bounded, self._bodies))
 
     def _release(self, actor: int) -> dict:
         instance = self._open.pop(actor)
-        channel = instance["channels"][-1][1]
+        channel = instance["current_channel"]
         if self._awake_on.get(channel) == actor:
             del self._awake_on[channel]
         return instance
@@ -253,16 +224,15 @@ class _Lifetimes:
             self._finish(previous, None, ended_by, position)
         if woken is not None:
             self.wakes += 1
-            if woken["channels"][-1][1] != channel:
-                woken["channels"].append((position, channel))
             woken["following_events"].append(row)
         else:
             classification = classify_candidate(class_path)
             if not classification:
                 return
             woken = {**row, "classification": classification, "following_events": [],
-                     "channels": [(position, channel)], "same_packet_reopen": same_packet,
+                     "same_packet_reopen": same_packet,
                      "wake_class_conflict": conflict}
+        woken["current_channel"] = channel
         self._open[guid] = woken
         self._awake_on[channel] = guid
 
@@ -320,8 +290,8 @@ def build(export_dir: Path) -> dict:
         else:
             lifetimes.followed(row)
     lifetimes.finish_open()
-    records = sorted(lifetimes.records, key=lambda r: (r["opened_time_ms"], r["opened_packet_id"],
-                                                       r["channel_index"], r["actor_net_guid"]))
+    records = sorted(lifetimes.records, key=itemgetter(
+        "opened_time_ms", "opened_packet_id", "channel_index", "actor_net_guid"))
     return {
         "schema_version": 1,
         "semantics": "candidate actor lifecycles; not an ability cast ledger",
@@ -340,10 +310,8 @@ def summary(document, out):
     yield "  linked via an earlier SpawnedCharacter pawn: {}; player identity: {}".format(
         totals["linked_via_non_final_spawned_character"],
         json.dumps(totals["player_identity"], sort_keys=True))
-    yield "  unresolved reasons: {}".format(
-        json.dumps(totals["unresolved_reasons"], sort_keys=True))
-    yield "  actor events seen: {}".format(
-        json.dumps(totals["actor_events_seen"], sort_keys=True))
+    for key in ("unresolved_reasons", "actor_events_seen"):
+        yield f"  {key.replace('_', ' ')}: {json.dumps(totals[key], sort_keys=True)}"
     yield "  went dormant: {}; conflicting manifest character guids: {}".format(
         totals["went_dormant"], totals["conflicting_manifest_character_guids"])
     yield "  lifetimes continued by a wake: {}".format(totals["woke_from_dormancy"])

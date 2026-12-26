@@ -21,7 +21,10 @@ retain those differences.
 The measurements below cover 1,073 replays from 29 builds, including
 china-13.11, and 20,009 checkpoint populations. Each checkpoint has its
 own actors, declarations and identity witnesses. Use `checkpoint_index`
-even when two checkpoints have equal IDs.
+even when two checkpoints have equal IDs. The checker requires a nonempty
+`checkpoint_id` on each selected checkpoint field. For a given index the
+label must agree with any labels in its actors and declarations. Older
+actor and declaration tables can omit the label column.
 
 ## Read an original array
 

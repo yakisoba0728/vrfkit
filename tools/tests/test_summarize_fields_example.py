@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -93,6 +94,17 @@ class SummarizeFieldsTests(TempDirTestCase):
         counts = example.summarize_fields(self.table(), 3)
         self.assertEqual(counts["rows_with_overlay"] + counts["rows_without_overlay"],
                          counts["field_rows"])
+
+    def test_incomplete_iteration_cannot_publish_a_partial_count(self):
+        source = self.table()
+        original = pq.ParquetFile.iter_batches
+
+        def first_only(reader, **options):
+            yield next(original(reader, **options))
+
+        with mock.patch.object(pq.ParquetFile, "iter_batches", first_only):
+            with self.assertRaisesRegex(ValueError, "read row count differs from Parquet metadata"):
+                example.summarize_fields(source, 2)
 
     def test_an_empty_table_is_all_zeros_not_an_error(self):
         counts = example.summarize_fields(self.table([]), 8)

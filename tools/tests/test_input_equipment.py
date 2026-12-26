@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from input_equipment import Equipment
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
@@ -192,9 +192,8 @@ class EquipmentTests(unittest.TestCase):
             with self.subTest(object=bad), self.assertRaises(WireError):
                 make_equipment([(1, make_row(obj=bad))], reg=registry(obj=bad))
         for actor in (0, 11, None, True):
-            with self.subTest(actor=actor), self.assertRaises(WireError):
-                make_equipment([(1, make_row(actor=actor))],
-                               actors=roster(open_row(actor=actor if actor else 0)))
+            with self.subTest(actor=actor), self.assertRaisesRegex(WireError, "input_equipment_actor"):
+                make_equipment([(1, make_row(actor=actor))])
         for obj in (0, 21, None, True):
             with self.subTest(obj=obj), self.assertRaises(WireError):
                 make_equipment([(1, make_row(obj=obj))])
@@ -215,6 +214,11 @@ class EquipmentTests(unittest.TestCase):
                 ("non_tuple", {OBJECT: ["InventoryComponent", ACTOR]})):
             with self.subTest(registry=label), self.assertRaises(WireError):
                 make_equipment([(1, make_row())], reg=reg)
+
+    def test_component_must_be_a_separate_dynamic_guid_even_with_a_matching_outer(self):
+        for obj in (ACTOR, 1 << 32):
+            with self.subTest(obj=obj), self.assertRaisesRegex(WireError, "input_equipment_component"):
+                make_equipment([(1, make_row(obj=obj))], reg=registry(obj=obj))
 
     def test_malformed_packed_data(self):
         cases = (

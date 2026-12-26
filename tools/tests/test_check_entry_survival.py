@@ -324,6 +324,14 @@ class ExpectedListTests(TempDirTestCase):
         self.assertIn("expected list: 1 item(s): matched 0, stale 0, not applicable 1; "
                       "1 of another region filtered", out)
 
+    def test_mistyped_release_cannot_disappear_as_not_applicable(self):
+        path = self.tmp() / "expected.json"
+        for build in ("13", "13.2", "13.02 ", "013.02", "cn-13.02", "release-13.02"):
+            with self.subTest(build=build):
+                path.write_text(json.dumps({"expected": [dict(self.ITEM, build=build)]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "build"):
+                    guard.load_expected(path)
+
     def test_an_item_without_a_reason_is_refused(self):
         tmp = self.tmp()
         path = tmp / "expected.json"
@@ -445,6 +453,20 @@ class ResolutionTests(unittest.TestCase):
             aliases=[("/Game/Swift.Swift_C", "/Game/Bomb.Bomb_C")])
         self.overlay = guard.Overlay(self.cat)
 
+    def test_tally_resolves_repeated_fields_once_per_catalog_without_losing_conflicts(self):
+        reps = many("13.01", 20, {STATE: [("Somewhere", 7, 26), ("248", 8, 26)]})
+        cat = catalog(table(STATE, "bArmed"), guard.Entry("handle", STATE, "bArmed", handle=26, ftype=BOOL))
+        overlay = guard.Overlay(cat)
+        with mock.patch.object(overlay, "resolve", wraps=overlay.resolve) as resolve:
+            tally = guard.tally(reps, cat, overlay)
+        self.assertEqual(resolve.call_count, 2)
+        entry = cat.entries[1]
+        self.assertEqual(tally.conflicts[entry][reps[0].build], 20)
+        self.assertEqual(tally.hits[entry][reps[0].build], 20)
+        self.assertEqual(tally.identities[entry][reps[0].build], {("248", 8)})
+        other = catalog(table(STATE, "Somewhere"))
+        self.assertEqual(judge(reps, other)[0].hits[other.entries[0]][reps[0].build], 20)
+
     def test_the_b_prefixed_spelling_reaches_the_entry(self):
         r = self.overlay.resolve(STATE, "IsQueued", 1, 2)
         self.assertEqual(r.entry.name, "bIsQueued")
@@ -528,6 +550,25 @@ class ParseTests(unittest.TestCase):
     }
 """
 
+    def test_route_arrow_in_a_rust_string_is_not_a_declaration(self):
+        parsed = guard.parse_routes(self.ROUTES.replace('"P"', '"P=>Q"'))
+        self.assertEqual(parsed[0].name, "P=>Q")
+
+    def test_route_length_must_also_be_a_rust_decimal(self):
+        for value in ("\u0663", "1" * 5000):
+            with self.subTest(value=value[:5]), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace("3;", value + ";", 1))
+        self.assertEqual(guard.parse_routes(self.ROUTES.replace("3;", "0" * 5000 + "3;", 1)),
+                         guard.parse_routes(self.ROUTES))
+
+    def test_routes_require_a_nonempty_wire_identity_and_a_u32_checksum(self):
+        parsed = guard.parse_routes(self.ROUTES.replace("1_2", "4_294_967_295"))
+        self.assertEqual(parsed[0].checksum, 0xFFFFFFFF)
+        for before, after in (("1_2", "4294967296"), ("1_2", "_12"), ("1_2", "\u0661\u0662"),
+                              ('"*"', '""'), ('"P"', '""')):
+            with self.subTest(after=after), self.assertRaises(guard.EntryParseError):
+                guard.parse_routes(self.ROUTES.replace(before, after))
+
     def test_property_rpc_and_nested_routes_use_the_same_descriptor_format(self):
         parsed = guard.parse_routes(self.ROUTES)
         self.assertEqual([(e.group, e.name, e.checksum) for e in parsed],
@@ -591,6 +632,13 @@ class RegionTests(TempDirTestCase):
         for bad in ("++Ares-Core+release-cn-13.11", "release-china-13", "13.11"):
             with self.assertRaises(guard.InputError, msg=bad):
                 guard.build_version(bad)
+
+    def test_noncanonical_release_labels_cannot_fill_a_judgeable_build(self):
+        for suffix in ("13.1", "13.001", "013.01", "013.00", "china-13.1", "\u0661\u0663.01"):
+            with self.subTest(suffix=suffix), self.assertRaises(guard.InputError):
+                guard.build_version("++Ares-Core+release-" + suffix)
+        with self.assertRaises(guard.InputError):
+            guard.short("++Ares-Core+prerelease-13.01")
 
     def test_load_export_skips_and_counts_another_region(self):
         d = self.tmp() / "e"
@@ -714,6 +762,43 @@ class RegionTests(TempDirTestCase):
 
 
 class LoadTests(TempDirTestCase):
+    def test_checkpoint_fields_cannot_use_missing_or_mistyped_identity_members(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for key, wrong in (("group_path", 7), ("group_path", None), ("rendered_name", 1),
+                           ("rendered_name", None), ("handle", True), ("handle", None),
+                           ("compatible_checksum", 11.0), ("compatible_checksum", None)):
+            d = self.tmp() / "export"
+            write_export(d, "13.01", {}, checkpoint=([(0, 0, 1, STATE)], [(0, 0, 1, 26, 11, "bArmed")]))
+            kind = "groups" if key == "group_path" else "fields"
+            path = d / f"checkpoint_export_{kind}.parquet"
+            rows = read_parquet(path)
+            pq.write_table(rows.set_column(rows.schema.get_field_index(key), key, pa.array([wrong])), path)
+            with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, key):
+                guard.load_export(d, guard.LoadStats())
+
+    def test_bad_show_regex_is_a_controlled_cli_failure_without_a_new_report(self):
+        root = self.tmp()
+        write_committed_findings(root)
+        report = root / "report"
+        report.write_bytes(b"old")
+        code, _, stderr = run_cli(guard.main, "--root", root, "--show", "[", "--json", report)
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED", stderr)
+        self.assertEqual(report.read_bytes(), b"old")
+
+    def test_output_does_not_overwrite_a_table_used_for_resolution(self):
+        root = self.tmp()
+        write_committed_findings(root)
+        src = root / "synthetic-catalog"
+        src.write_bytes(b"old")
+        with repo_catalog(), mock.patch.object(guard, "TABLE_RS", src):
+            code, _, stderr = run_cli(guard.main, "--root", root, "--json", src)
+        self.assertEqual(code, 2)
+        self.assertIn("aliases an input", stderr)
+        self.assertEqual(src.read_bytes(), b"old")
+
     def test_join_uses_values_across_checkpoint_row_group_dictionaries(self):
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -761,6 +846,13 @@ class LoadTests(TempDirTestCase):
             "replay_build": f"++Ares-Core+release-{build}",
             "net_field_export_groups": [{"path": STATE, "fields": self.INCOMPLETE}]}),
             encoding="utf-8")
+
+    def test_empty_main_name_is_not_a_declaration_at_the_mapped_handle(self):
+        root = self.tmp() / "export"
+        write_export(root, "13.01", {STATE: [("", 11, 26)]})
+        stats = guard.LoadStats()
+        self.assertFalse(guard.load_export(root, stats).fields)
+        self.assertEqual(stats.fields_without_identity, 1)
 
     def test_a_field_without_a_name_or_checksum_is_counted_not_declared(self):
         """Kept under None with no tally, a nameless field at a mapped handle

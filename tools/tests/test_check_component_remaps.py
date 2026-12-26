@@ -309,6 +309,14 @@ class MainTests(TempDirTestCase):
         self.assertEqual(code, 1, out + err)
         self.assertIn("broken  ZoomStateMachine", out)
 
+    def test_multiple_remap_tables_cannot_hide_unchecked_entries(self):
+        paths = self.tmp() / "paths.rs"
+        table = ("const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[\n"
+                 '    ("ZoomStateMachine", "/Script/X.Y", GroupKind::RepLayout),\n];\n')
+        paths.write_text(table * 2, encoding="utf-8")
+        with mock.patch.object(guard, "PATHS_RS", paths), self.assertRaises(guard.ParseError):
+            guard.checked_remaps(guard.table_source())
+
     def test_missing_table_markers_fail_cleanly(self):
         """A paths.rs without the table must fail, not raise through main."""
         paths = self.tmp() / "paths.rs"
@@ -326,6 +334,31 @@ class MainTests(TempDirTestCase):
                     code, out, err = self.run_main([(NATIVE, "CurrentState")] * 100)
                 self.assertEqual(code, 1, out + err)
                 self.assertIn("FAILED: parsed no pairs out of paths.rs", err)
+
+    def test_a_missing_or_unreadable_rust_table_does_not_raise_through_the_cli(self):
+        paths = self.tmp() / "paths.rs"
+        for value in (None, b"\xff"):
+            with self.subTest(value=value), mock.patch.object(guard, "PATHS_RS", paths):
+                if value:
+                    paths.write_bytes(value)
+                code, out, err = self.run_main([(NATIVE, "CurrentState")])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED:", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_comments_cannot_activate_a_remap_or_hide_an_unsupported_item(self):
+        paths = self.tmp() / "paths.rs"
+        first = f'("ZoomStateMachine", "{NATIVE}", GroupKind::RepLayout),'
+        second = '("Other", "/Script/X.Y", GroupKind::RepLayout),'
+        start = "const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[\n"
+        for rows in ("// " + first + "\n" + second, first + "\nNEXT_PAIR,",
+                     first + "\n" + first, first + "\n" + first.replace(NATIVE, "/Script/X.Y")):
+            with self.subTest(rows=rows), mock.patch.object(guard, "PATHS_RS", paths):
+                paths.write_text(start + rows + "\n];", encoding="utf-8")
+                code, out, err = self.run_main([(NATIVE, "CurrentState")])
+                self.assertEqual(code, 1, out + err)
+                self.assertNotIn("OK:", out)
+                self.assertIn("FAILED:", err)
 
     def test_main_fails_a_pair_whose_kind_has_no_rule(self):
         """With the table's kinds replaced: paths.rs has only the two kinds
@@ -375,6 +408,23 @@ class PairParsingTests(unittest.TestCase):
         self.assertEqual([leaf for leaf, *_ in entries],
                          ["ZoomStateMachine", "Comp_Ability_CooldownComponent1"])
         self.assertEqual(guard.unparsed_entries(table, entries), 0)
+
+    def test_catalog_and_remap_checker_share_escapes_comments_and_kind_rules(self):
+        from entry_catalog import parse_remap_targets
+        pair = r'("A\x42", "/Script/X.\u{59}", GroupKind::RepLayout),'
+        other = r'("AB", "/Script/X.Y", GroupKind::ClassNetCache),'
+        table = pair + "\n// " + pair + "\n" + other
+        self.assertEqual(guard.remap_entries(table), [("AB", "/Script/X.Y", "RepLayout"),
+                                                       ("AB", "/Script/X.Y", "ClassNetCache")])
+        self.assertEqual([e.group for e in parse_remap_targets(table)],
+                         ["/Script/X.Y", "/Script/X.Y_ClassNetCache"])
+
+    def test_survival_cannot_collapse_an_unknown_or_duplicate_route_into_a_layout(self):
+        from entry_catalog import EntryParseError, parse_remap_targets
+        pair = '("A", "/Script/X.Y", GroupKind::RepLayout),'
+        for data in (pair.replace("RepLayout", "Future"), pair * 2, pair + "PAIR,"):
+            with self.subTest(data=data), self.assertRaises(EntryParseError):
+                parse_remap_targets(data)
 
     def test_an_entry_the_pattern_cannot_read_is_counted(self):
         """A pair nothing checks must not pass as a table with one fewer pair."""

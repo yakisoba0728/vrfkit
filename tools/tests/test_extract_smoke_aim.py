@@ -5,8 +5,6 @@ import json
 import struct
 from unittest.mock import patch
 
-import pyarrow.parquet as pq
-
 from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 import test_ability_resources as gear
 import test_combat_actors as people
@@ -16,7 +14,7 @@ import test_health_sources as heroes
 import test_input_actions as buttons
 import test_smoke_fields as f
 from test_smoke_geometry import movement
-from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
+from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, field_row
 import extract_smoke_aim as tool
 
 MACHINE = 410
@@ -250,14 +248,14 @@ class SmokeReport(TempDirTestCase):
         src, out = fixture(root, sequence()), root / "result"
         args = ["--export-dir", src, "--out-dir", out]
         path = src / "movement.parquet"
-        original = tool.write
+        original = tool.Report.receipt
 
-        def replace(export, stage, saved):
-            doc = original(export, stage, saved)
+        def replace(*args, **kwargs):
+            doc = original(*args, **kwargs)
             path.write_bytes(b"changed")
             return doc
 
-        with patch.object(tool, "write", side_effect=replace):
+        with patch.object(tool.Report, "receipt", replace):
             code, stdout, stderr = run_cli(tool.main, *args)
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("ValueError", stderr)

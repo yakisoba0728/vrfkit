@@ -13,14 +13,13 @@ from ability_updates import ARRAY, GROUP
 import combat_actors
 from combat_reports import grouped
 import controlled_pawns
-from extract_section_observations import FIELDS
 from hold_interactions import SPAWN
 from inventory_slots import INVENTORY, MULTI, SINGLE, SLOT_FIELDS, SHIFTED
 import phase_clocks
 import phase_samples
 from player_identity import PLAYER_STATE_GROUPS
 import team_state
-from wire_bits import iter_selected, text_mask
+from wire_bits import FIELDS, iter_selected, text_mask
 
 FORMS = {p for p in controlled_pawns.PAWNS if p.endswith("_PC_C")}
 OWNERS = set(PLAYER_STATE_GROUPS) | {controlled_pawns.PAWNS[k] for k in FORMS}

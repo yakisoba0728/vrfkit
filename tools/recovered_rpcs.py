@@ -12,8 +12,17 @@ import math
 import struct
 
 import rpc_signatures as sig
+from export_scan import is_u32
 from replication_schema import main_declarations
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, check_typed_column, field_scope, same_coordinates
+
+
+def check_field(row, column, reason, *, expected=None):
+    """Check both the main stream coordinates and any supplied scalar evidence."""
+    if (not field_scope(row, None) or not same_coordinates(row, row)
+            or not is_u32(row["bit_count"])):
+        raise WireError(reason)
+    check_typed_column(row, column, reason, expected=expected)
 
 
 @dataclass(frozen=True)
@@ -41,7 +50,7 @@ ARMOR_CACHE = sig.DAMAGE_CLASSES[sig.ARMOR] + sig.CNC
 
 def armor_function(schema, handle):
     """Check the Blueprint declaration before reading a split call or an old body."""
-    if handle not in sig.DAMAGE:
+    if not is_u32(handle) or handle not in sig.DAMAGE:
         raise WireError("armor_function")
     fn = sig.DAMAGE[handle]
     schema.require(ARMOR_CACHE, handle, fn.name, fn.checksum)
@@ -102,9 +111,7 @@ def _array(bits, name, nested):
         raise WireError("array_count")
     expected = tuple(h for h, _, _ in nested)
     result = []
-    for i in range(size):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(size):
         members = _members(bits)
         if tuple(members) != expected:
             raise WireError("array_members")
@@ -126,8 +133,6 @@ def _array(bits, name, nested):
         for member in members.values():
             member.finish()
         result.append(value)
-    if bits.packed():
-        raise WireError("array_terminator")
     return result
 
 
@@ -283,8 +288,7 @@ def decode(leaf, raw, width, schema, registry):
         if any(schema.checkpoint_slots.get(p) != {n} for p, n in sig.TRAP_SLOTS.items()):
             raise WireError("slot_count_conflict")
     bits = ExactBits(raw, width)
-    if width % 8 and raw[-1] >> (width % 8):
-        raise WireError("nonzero_padding")
+    bits.check_padding("nonzero_padding")
     # ClassNetCache clamps a single declared slot to a two-value range.
     handle = bits.serialize_int(max(slots, 2))
     function = functions.get(handle)

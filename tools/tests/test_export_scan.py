@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from support import REPO, TempDirTestCase, denied_stat, run_cli
+from support import REPO, TempDirTestCase, denied_stat, read_parquet, run_cli
 import atomic_io
 import check_checksum_types as cct
 import check_entry_survival as guard
@@ -124,6 +124,33 @@ class GeneratedSiblingTests(TempDirTestCase):
         self.assertIn(".a.vrfkit-staging-1-0", note)
 
 
+class FieldScanTests(TempDirTestCase):
+    def test_unexpected_failure_cancels_pending_parallel_scans(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        release, calls = Event(), []
+        shutdown = ThreadPoolExecutor.shutdown
+
+        def scan(directory, before):
+            calls.append(directory)
+            if directory.name == "0":
+                raise RuntimeError("scan failed")
+            release.wait(5)
+
+        def cancel(pool, **kwargs):
+            shutdown(pool, wait=False, cancel_futures=kwargs["cancel_futures"])
+            release.set()
+            shutdown(pool, **kwargs)
+
+        root = self.tmp()
+        exports = [root / str(i) for i in range(15)]
+        with patch.object(ThreadPoolExecutor, "shutdown", cancel), self.assertRaisesRegex(RuntimeError, "scan failed"):
+            export_scan.scan_field_exports(scan, 2, exports)
+        self.assertLessEqual(len(calls), 3)
+
+
 class CheckpointDeclarationTests(TempDirTestCase):
     def tables(self, path_index):
         import pyarrow as pa
@@ -164,6 +191,24 @@ class CheckpointCallerJoinTests(TempDirTestCase):
         d = self.tmp() / "e"
         write_export(d, "13.01", {}, checkpoint=(groups, fields))
         return d
+
+    def test_invalid_checkpoint_keys_cannot_join_by_equality(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for key in ("checkpoint_index", "group_ordinal"):
+            for value in (False, 0.0, -1, 1 << 32):
+                d = self.checkpoint_export([(0, 0, 5, "/A")], [(0, 0, 5, 1, 10, "X")])
+                for kind in ("groups", "fields"):
+                    path = d / f"checkpoint_export_{kind}.parquet"
+                    name = "ordinal" if key == "group_ordinal" and kind == "groups" else key
+                    rows = read_parquet(path)
+                    pq.write_table(rows.set_column(rows.schema.get_field_index(name), name, pa.array([value])), path)
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, key):
+                        guard.load_export(d, guard.LoadStats())
+                    with self.assertRaisesRegex(cct.TableError, key):
+                        cct.load_declarations([d])
 
     def test_two_denied_checkpoint_tables_are_not_an_absent_pair(self):
         d = self.checkpoint_export([], [])

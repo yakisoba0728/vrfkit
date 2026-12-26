@@ -51,10 +51,10 @@ class Origins:
         if row["field_name"] == "Owner":
             return self.gear.observe(i, row)
         actor = row["actor_net_guid"]
-        opened = self.decoder.actors.at(actor, row)
+        opened = self.decoder.actors.on_channel(row)
         try:
             if (not opened or actor & 1 or self.decoder.build not in BUILDS
-                    or opened["channel_index"] != row["channel_index"] or opened["class_path"] != row["group_path"]):
+                    or opened["class_path"] != row["group_path"]):
                 raise WireError("source_actor")
             value, status = actor_ref(row, self.decoder.declared), "decoded"
         except WireError as error:

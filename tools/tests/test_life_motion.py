@@ -68,6 +68,13 @@ class ResetMotion(support.TempDirTestCase):
             with self.assert_parquet_error(WireError, reason):
                 self.read([reset()], rows).compare(reset())
 
+    def test_nullable_or_boolean_pose_is_not_a_reset_match(self):
+        for name in ("pos_x", "pos_y", "pos_z", "yaw"):
+            for value in (True, "1", None):
+                row = sample(500, 30) | {name: value}
+                with self.subTest(column=name, value=value), self.assert_parquet_error(WireError, "life_motion_value"):
+                    self.read([reset()], [row]).compare(reset())
+
     def test_malformed_movement_integers_are_rejected(self):
         cases = [("time_ms", 500.5), ("packet_id", -1), ("character_net_guid", 80.0),
                  ("timestamp", -1), ("timestamp", 2**32)]

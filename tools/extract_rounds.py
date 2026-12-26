@@ -31,7 +31,6 @@ RPC is counted separately. `ceremony` is the class of the actor
 from __future__ import annotations
 
 import bisect
-import re
 from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
@@ -40,10 +39,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
-from export_scan import is_i64, is_u32
-from wire_bits import (InputError, column_rows, finite_vector_text, iter_selected,
-                       read_selected, require_u32_keys, text_mask)
+from atomic_io import parquet_cli
+from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named
+from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
+                       require_projection, require_text_columns, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -76,9 +75,9 @@ HALF_SECTION = 1
 DEFUSE_SLACK_MS = 100
 _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
                    PLANTED_RPC, RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
+                   PLANT_START, PLANT_START + ".Planter", PLANT_START + ".PlantSite",
                    DEFUSE_START, DEFUSE_STOP,
                    *PHASE_RPCS.values()])
-_SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "value_i64", "value_str")
 
 SCHEMA = pa.schema([
@@ -126,51 +125,14 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
 
 def _mask(batch):
     def selected(names):
-        return pc.or_(pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, PLANT_START)),
-                      pc.starts_with(names, "RoundResults["))
+        return pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, "RoundResults["))
 
     return text_mask(batch, "field_name", selected)
 
 
-def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str):
-    """{actor/net GUID: the one value of `column`} over the rows `mask` keeps in
-    `file`, or {} when the export has no such table (a hand-made fixture). A
-    GUID named two ways maps to None and is counted under `key`."""
-    path = export / f"{file}.parquet"
-    if not path_exists(path):
-        return {}
-    guid = "net_guid" if file == "net_guids" else "actor_net_guid"
-    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,))
-    out = {}
-    conflicted = set()
-    for g, value in zip(rows[guid], rows[column]):
-        if value is None:
-            out.setdefault(g, None)
-            continue
-        if g in conflicted:
-            continue
-        previous = out.get(g)
-        if previous is None:
-            out[g] = value
-        elif previous != value:
-            counts[key] += 1
-            out[g] = None
-            conflicted.add(g)
-    return out
-
-
 def _site_actors(export: Path, counts: Counter) -> dict:
-    """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
-    names = _named(export, "net_guids", "path",
-                   lambda batch: text_mask(batch, "path", pc.starts_with, "BombDestination_"),
-                   counts, "BombDestination GUIDs named two sites")
-    out = {}
-    for guid, path in names.items():
-        if path:
-            match = _SITE_NAME.match(path)
-            if match:
-                out[guid] = ord(match.group(1)) - ord("A")
-    return out
+    sites = bomb_destinations(export, counts, "BombDestination GUIDs named two sites", optional=True)
+    return {guid: ord(letter) - ord("A") for guid, (letter, _) in sites.items() if letter}
 
 
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
@@ -187,7 +149,7 @@ class _Fields:
     def __init__(self):
         self.rounds, self.results = [], {}
         self.observed = []  # (what, time, value) of every value filed into a round by time
-        self.attempts, self.fields_seen = set(), set()
+        self.attempts, self.plant_calls, self.fields_seen = [], {}, set()
         self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
         self.rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
         self.starts, self.stops = Counter(), Counter()
@@ -204,6 +166,8 @@ def _checked(ordinal: int, row: dict) -> tuple:
         raise InputError(f"fields row {ordinal} has invalid value_i64")
     if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
         raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")
+    if name in (PLANTED_AT_SITE, RPC_PLANT_SITE) and value not in (None, 0, 1, 2):
+        raise InputError(f"fields row {ordinal} has unknown plant site")
     return name, row["time_ms"], value
 
 
@@ -267,19 +231,27 @@ def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
         counts["CurrentDefuseSection rows"] += 1
         seen.sections.append((t, value))
     elif name.startswith(PLANT_START):
-        seen.attempts.add((row.get("packet_id"), t))
+        key = t, row.get("packet_id"), row.get("actor_net_guid"), row.get("object_net_guid")
+        members = seen.plant_calls.get(key)
+        if members is None or name in members:
+            members = seen.plant_calls[key] = set()
+            seen.attempts.append(t)
+        members.add(name)
     elif name in seen.rpc_times:
         seen.rpc_times[name].append(t)
     else:
-        index, _, member = name[len("RoundResults["):].partition("].")
-        if member:  # the last write of each member wins
-            numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
-            seen.results.setdefault(int(index), {})[member] = value if numeric else row["value_str"]
+        index, member = indexed_member(name, "RoundResults")
+        if member.startswith("TeamResults["):
+            indexed_member(member, "TeamResults")
+        numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
+        seen.results.setdefault(index, {})[member] = value if numeric else row["value_str"]
 
 
 def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
     fields = export / "fields.parquet"
     with pq.ParquetFile(fields, pre_buffer=False) as source:
+        require_projection(source, ("time_ms", "field_name", "value_i64", "value_str"))
+        require_text_columns(source.schema_arrow, "field_name", "value_str")
         have = set(source.schema_arrow.names)
     seen = _Fields()
     for ordinal, row in iter_selected(fields, [c for c in _FIELD_COLUMNS if c in have], _mask):
@@ -319,11 +291,9 @@ def _check_phase_rpcs(rounds: list, rpc_times: dict, counts: Counter, problems: 
 
 def _read_events(export: Path, counts: Counter) -> tuple:
     """`(roundStarted items, spike items, ultimate times, side switch times)` of events.parquet."""
-    columns = ["group", "time1", "word0"]
-    with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
-        events = source.read(columns=columns, use_threads=False)
+    events = event_table(export / "events.parquet", ["group", "time1", "word0"])
     ultimates, switches, round_started, spike_events = [], [], [], []
-    for ordinal, (group, t, word) in enumerate(column_rows(events.select(columns))):
+    for ordinal, (group, t, word) in enumerate(column_rows(events)):
         if group == "roundStarted":
             if word is not None and not is_u32(word):
                 raise InputError(f"events row {ordinal} has invalid word0")
@@ -414,7 +384,7 @@ def _activity(opens: list, seen: _Fields, ultimates: list) -> _Activity:
         if index >= 0:
             defusers.setdefault(index, []).append((t, who))
     return _Activity(
-        _per_round(opens, (t for _, t in seen.attempts), size) if seen.attempts else None,
+        _per_round(opens, seen.attempts, size) if seen.attempts else None,
         _per_round(opens, seen.taps, size) if DEFUSE_STATE in seen.fields_seen else None,
         reached if DEFUSE_SECTION in seen.fields_seen else None,
         _per_round(opens, ultimates, size) if ultimates else None,
@@ -433,9 +403,13 @@ def _set_activity(r: dict, ordinal: int, activity: _Activity) -> None:
     if activity.ultimates is not None:
         r["ultimates_used"] = activity.ultimates[ordinal]
     if r["defuse_ms"] is not None:
-        named = [who for t, who in activity.defusers.get(ordinal, ())
-                 if who and t <= r["defuse_ms"] + DEFUSE_SLACK_MS]
-        r["defuser_guid"] = named[-1] if named else None
+        low = r["plant_ms"] or 0
+        high = r["defuse_ms"] + DEFUSE_SLACK_MS
+        # A zero is an explicit clear. An untyped legacy row supplies no value.
+        for t, who in reversed(activity.defusers.get(ordinal, ())):
+            if low <= t <= high and who is not None:
+                r["defuser_guid"] = who or None
+                break
 
 
 def _join_result(r: dict, by_number: dict, counts: Counter, problems: list) -> None:
@@ -482,7 +456,7 @@ def _count_switches(rounds: list, opens: list, switches: list, counts: Counter) 
     """Only roundStarted declares a round number in word0, so a switch is placed by time."""
     switch_rounds = _per_round(opens, switches, len(rounds))
     counts["switchTeams events on a side-switch round"] = sum(
-        r["side_switch_ms"] is not None and bool(found) for r, found in zip(rounds, switch_rounds))
+        found for r, found in zip(rounds, switch_rounds) if r["side_switch_ms"] is not None)
     counts["switchTeams events after the last played round"] = sum(
         bisect.bisect_right(opens, t) > len(rounds) for t in switches)
 
@@ -562,13 +536,18 @@ def _check_team_results(entry: dict, team, role, counts: Counter, problems: list
     teams = {}
     for member, value in entry.items():
         if member.startswith("TeamResults["):
-            index, _, field = member[len("TeamResults["):].partition("].")
+            index, field = indexed_member(member, "TeamResults")
             teams.setdefault(index, {})[field] = value
     counts["TeamResults entries"] += len(teams)
+    seen = set()
+    missing = not any(r.get("TeamName") == team for r in teams.values())
     for result in teams.values():
-        if (result.get("TeamName") == team) != (result.get("TeamRole") == role):
+        name, side = result.get("TeamName"), result.get("TeamRole")
+        if (missing or name in seen or name not in OTHER_TEAM or side not in ("attacker", "defender")
+                or role not in ("attacker", "defender") or (name == team) != (side == role)):
             counts["TeamResults disagreeing with the winner"] += 1
             problems.append(f"TeamResults {result} disagrees with winner {team} ({role})")
+        seen.add(name)
 
 
 def main(argv=None) -> int:

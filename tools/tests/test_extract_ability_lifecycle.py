@@ -153,7 +153,7 @@ class AbilityLifecycleTests(TempDirTestCase):
                           self.actor(20, 2, 7, 100, "dormant"),
                           self.actor(25, 3, 7, 200, "open", path),
                           self.actor(30, 4, 8, 100, "open", path),
-                          self.actor(40, 5, 8, 100, "close")],
+                          self.actor(40, 8, 8, 100, "close")],
                          [self.field(31, 6, 7, 100, "Owner", 60),
                           self.field(35, 7, 8, 100, "Owner", 50)])
         self.assertEqual([row["actor_net_guid"] for row in doc["records"]], [100, 200])
@@ -164,6 +164,34 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertEqual(first["replicated_owner"]["net_guid"], 50)
         self.assertEqual(first["linked_player_subject"], "player-50")
         self.assertEqual(doc["totals"]["woke_from_dormancy"], 1)
+
+    def test_owner_writes_need_both_clocks_and_an_active_channel(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        actors = [self.actor(10, 10, 7, 100, "open", path), self.actor(20, 20, 7, 100, "dormant"),
+                  self.actor(30, 30, 8, 100, "open", path), self.actor(40, 40, 8, 100, "close")]
+        for ms, packet, channel, valid in ((11, 9, 7, False), (10, 10, 7, True), (20, 20, 7, True),
+                                            (25, 25, 7, False), (31, 29, 8, False), (30, 30, 8, True),
+                                            (39, 41, 8, False), (40, 40, 8, True)):
+            with self.subTest(ms=ms, packet=packet, channel=channel):
+                row, = self.write(actors, [self.field(ms, packet, channel, 100, "Owner", 50)])["records"]
+                self.assertEqual(row["linked_player_net_guid"], 50 if valid else None)
+
+    def test_wake_class_conflict_keeps_references_without_a_player_link(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        other = "/Game/Characters/Sarge/S0/Ability_E/Wall.Wall_C"
+        actors = [self.actor(10, 10, 7, 100, "open", path), self.actor(20, 20, 7, 100, "dormant"),
+                  self.actor(30, 30, 8, 100, "open", other)]
+        fields = [self.field(15, 15, 7, 100, "Owner", 50), self.field(35, 35, 8, 100, "Owner", 50, other)]
+        for row in self.write(actors, fields)["records"]:
+            with self.subTest(path=row["class_path"]):
+                self.assertEqual(row["replicated_owner"]["net_guid"], 50)
+                self.assertIn("wake_class_conflict", row["unresolved_reasons"])
+                self.assertIsNone(row["linked_player_subject"])
+
+    def test_missing_character_or_asset_segment_is_not_an_ability_class(self):
+        for path in ("/Game/Characters//S0/Ability_E/A.A_C", "/Game/Characters/Sarge/S0/Ability_E/"):
+            with self.subTest(path=path):
+                self.assertIsNone(lifecycle.classify_candidate(path))
 
     def test_a_wake_under_another_class_is_a_conflict_not_a_continuation(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
@@ -346,6 +374,32 @@ class AbilityLifecycleTests(TempDirTestCase):
         for filename in ("actors.parquet", "fields.parquet"):
             for column, value in (("actor_net_guid", 100.0), ("channel_index", 7.0)):
                 self.assert_rejected(filename, column, value)
+
+    def test_lifecycle_links_require_one_verified_typed_reference(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        state = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+        for name in ("Owner", "Instigator", "SpawnedCharacter"):
+            for column, value in (("raw_bits", b"\x00"), ("value_bool", False), ("bit_count", 7)):
+                with self.subTest(field=name, column=column):
+                    row = self.field(20, 2, 7, 100, name, 50, state if name == "SpawnedCharacter" else path)
+                    self.write([self.actor(10, 1, 7, 100, "open", path)], [row])
+                    fields = self.root / "fields.parquet"
+                    with pq.ParquetFile(fields) as table:
+                        source = table.read()
+                    extra = {"raw_bits": b"\x64", "bit_count": 8, column: value}
+                    for key, item in extra.items():
+                        source = source.append_column(key, pa.array([item]))
+                    pq.write_table(source, fields)
+                    with self.assertRaises(ValueError):
+                        lifecycle.build(self.root)
+
+    def test_self_owner_is_not_an_instigator(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        actors = [self.actor(10, 1, 7, 100, "open", path)]
+        doc = self.write(actors, [self.field(20, 2, 7, 100, "Instigator", 100)])
+        self.assertEqual(doc["records"][0]["replicated_instigator"]["net_guid"], 100)
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            self.write(actors, [self.field(20, 2, 7, 100, "Owner", 100)])
 
     def test_rejects_malformed_value_i64_on_linked_reference(self):
         for value in (50.5, 50.0, "50", True, -1, 2**32):

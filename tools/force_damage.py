@@ -8,14 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
 from atomic_io import write_line
 from continuous_values import scalar, small
-from effect_links import witness
-from inventory_slots import BUILDS, reference
-from wire_bits import WireError, iter_selected, text_mask
+from effect_links import witness, witness_mask
+from inventory_slots import BUILDS, row_reference
+from wire_bits import (COORDINATE_COLUMNS as ID, VALUE_COLUMNS, WireError, check_typed_column,
+                       iter_selected, same_coordinates)
 
 BASE = "/Script/ShooterGame.DamageableComponent"
 CNC = BASE + "_ClassNetCache"
@@ -38,7 +36,6 @@ POSITIONS = ((0, 1, 2, 3, 5, 7, 15, 18, 19, 20, 22, 27),
              (0, 1, 2, 3, 5, 7, 16, 20, 21, 22, 24, 29))
 LATE = {"13.10", "13.11", "china-13.11"}
 MIDDLE = {"13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09"}
-ID = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 
 
 def wanted(event):
@@ -46,14 +43,27 @@ def wanted(event):
     return event["kind"] == "apply" and (name.startswith("ForceModule_Tag_") or name == "DeathForceModule_C")
 
 
-def _read(key, row):
-    if key.startswith("b"):
+def check_column(row, expected):
+    check_typed_column(row, expected, "damage_typed_column")
+
+
+def read_scalar(row, key):
+    """Shared scalar witnesses for complete and partial Damageable calls."""
+    if key.startswith("b") or key == "DeathMontageEffectOverrideIsQueued":
+        check_column(row, "value_bool")
         return bool(small(row, 1, "value_bool"))
-    if key in ("DamageTaken", "DamageDealt", "NetTimestamp"):
+    if key in ("DamageTaken", "DamageDealt", "NetTimestamp", "FalloffMultiplier", "HealTaken", "DecayApplied"):
+        check_column(row, "value_f64")
         return scalar(row, "<f", "value_f64")
-    if key in ("RespawnNumber", "VictimRespawnNumber"):
+    check_column(row, "value_i64")
+    if key in ("RespawnNumber", "VictimRespawnNumber", "LifeChangeEventIndex", "KillsForKiller", "KillsForVictim"):
         return scalar(row, "<i", "value_i64")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    if key == "RegionalDamage":
+        return small(row, 8, "value_i64")
+    value = row_reference(row)
+    if key == "DamageIconOverride" and value:
+        raise WireError("damage_icon")
+    return value
 
 
 def decode(rows, build, declared, guids, actors):
@@ -70,19 +80,16 @@ def decode(rows, build, declared, guids, actors):
             or declared.get(CNC, {}).get(slot) != (fn, crc)):
         raise WireError("damage_call")
     actor = first["actor_net_guid"]
-    opening = actors.at(actor, first)
-    label, owner = guids.get(first["object_net_guid"], (None, None))
-    if (not opening or opening["channel_index"] != first["channel_index"]
-            or owner != actor or label != "DamageHandlerComponent"):
+    if not actors.on_channel(first) or guids.get(first["object_net_guid"]) != ("DamageHandlerComponent", actor):
         raise WireError("damage_actor")
     params = declared.get(BASE + ":" + fn, {})
     result, previous = {}, -1
     for (i, row), name, checksum, h in zip(rows, KEYS, CHECKS[fn], positions):
-        if (i <= previous or any(first[k] != row[k] for k in ID)
+        if (i <= previous or not same_coordinates(row, first)
                 or row["field_name"] != fn + "." + name or row["compatible_checksum"] != checksum
                 or params.get(h) != (name, checksum)):
             raise WireError("damage_member")
-        result[name] = _read(name, row)
+        result[name] = read_scalar(row, name)
         previous = i
     return result
 
@@ -103,16 +110,11 @@ class Observations:
 
 
 def _calls(export, queries):
-    keys = pa.array(sorted({(a << 32) | t for a, t in queries}), pa.uint64())
-    names = pa.array([fn + "." + name for fn in CALLS for name in KEYS[:len(CHECKS[fn])]])
-
-    def mask(batch):
-        ids = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
-        time = pc.add(ids, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(time, keys), text_mask(batch, "field_name", pc.is_in, names))
+    names = [fn + "." + name for fn in CALLS for name in KEYS[:len(CHECKS[fn])]]
+    mask = witness_mask(queries, "field_name", names)
 
     pending = []
-    columns = [*ID, "field_name", "compatible_checksum", "raw_bits", "bit_count", "value_i64", "value_f64", "value_bool"]
+    columns = [*ID, "field_name", "compatible_checksum", "raw_bits", "bit_count", *VALUE_COLUMNS]
     for i, row in iter_selected(export / "fields.parquet", columns, mask):
         if pending and row["field_name"].endswith(".DamageTaken"):
             yield pending

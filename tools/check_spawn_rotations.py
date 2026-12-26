@@ -20,7 +20,7 @@ from check_rep_movement_levels import FIELD, LEVELS, MIN_SPAWN, SPAWN_SLACK
 from atomic_io import console
 from export_scan import discover_exports
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import iter_text_matches
+from wire_bits import VALUE_COLUMNS, finite_vectors, iter_text_matches, require_u32_keys, same_coordinates
 
 NET_TOSS = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C"
 KEY = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -40,11 +40,13 @@ def summary():
 def _angles_match(actual, spawn, width):
     # Independent quantization at spawn (16 bits) and on movement (8 or 16).
     tolerance = 180 / (1 << width) + 180 / (1 << 16)
-    return all(abs((x - y + 180) % 360 - 180) <= tolerance for x, y in zip(actual, spawn))
+    return finite_vectors(actual, spawn) and all(
+        abs((x - y + 180) % 360 - 180) <= tolerance for x, y in zip(actual, spawn))
 
 
 def _vector_match(actual, spawn, scale):
-    return all(abs(x - y) <= 0.5 / scale + SPAWN_SLACK for x, y in zip(actual, spawn))
+    return finite_vectors(actual, spawn) and all(
+        abs(x - y) <= 0.5 / scale + SPAWN_SLACK for x, y in zip(actual, spawn))
 
 
 def _score(row, anchor, counts, compare):
@@ -82,17 +84,23 @@ def inspect(export, group, counts, compare):
     opens = defaultdict(list)
     actors = iter_text_matches(export / "actors.parquet", [*KEY, *POINT, *VELOCITY, *ROTATION],
                                class_path=group, event="open")
-    for _, actor in actors:
+    for ordinal, actor in actors:
+        require_u32_keys(ordinal, actor, "actors", *KEY)
         key = tuple(actor[k] for k in KEY)
         vectors = tuple(tuple(actor[k] for k in names) for names in (POINT, VELOCITY, ROTATION))
-        valid = all(x is not None and math.isfinite(x) for v in vectors for x in v)
+        valid = finite_vectors(*vectors)
         opens[key[:2]].append((key, vectors if valid and math.hypot(*vectors[0]) >= MIN_SPAWN else None))
-    fields = iter_text_matches(export / "fields.parquet", [*KEY, *WIRE], group_path=group, field_name=FIELD)
+    fields = iter_text_matches(export / "fields.parquet", [*KEY, *WIRE], optional=VALUE_COLUMNS[:-1],
+                               group_path=group, field_name=FIELD)
     for _, row in fields:
         counts["rows"] += 1
         key = tuple(row[k] for k in KEY)
+        if not same_coordinates(row, row):
+            counts["rejected"] += 1
+            continue
         candidates = opens.pop(key[:2], [])
-        if (None in key or row["object_net_guid"] is not None or row["handle"] != 10
+        if (any(row.get(k) is not None for k in VALUE_COLUMNS[:-1])
+                or row["object_net_guid"] is not None or row["handle"] != 10
                 or row["compatible_checksum"] != 2749104612 or len(candidates) > 1):
             counts["rejected"] += 1
             continue

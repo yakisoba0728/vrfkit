@@ -21,7 +21,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from atomic_io import atomic_write_json, console, refuse_input_path, sha256_file, strict_json_loads
+from atomic_io import atomic_write_json, console, file_stamp, refuse_input_path, sha256_file, strict_json_loads
 
 
 KEY = ("packet", "actor", "object", "channel", "update_index")
@@ -72,9 +72,8 @@ def f32(value, name):
     return rounded, struct.unpack("<I", packed)[0]
 
 
-def records(path, receipt, max_line_bytes, *, preserve_negative_zero=False):
+def records(path, receipt, max_line_bytes):
     """Yield bounded strict JSON objects; hash the decoded JSONL bytes."""
-    before = path.stat()
     digest = hashlib.sha256()
     lines = 0
     opener = gzip.open if path.suffix == ".gz" else open
@@ -87,18 +86,14 @@ def records(path, receipt, max_line_bytes, *, preserve_negative_zero=False):
             try:
                 obj = strict_json_loads(line, ComparisonError, "duplicate JSON member",
                                         "non-standard JSON numeric constant",
-                                        preserve_negative_zero=preserve_negative_zero)
+                                        preserve_negative_zero=True)
             except (ValueError, UnicodeError, RecursionError) as exc:
                 raise ComparisonError(f"invalid JSON object at line {lines}") from exc
             if not isinstance(obj, dict):
                 raise ComparisonError(f"expected JSON object at line {lines}")
             yield obj
-    after = path.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-        raise ComparisonError("input changed during comparison")
     receipt.update(logical_content_sha256=digest.hexdigest(), lines=lines,
-                   compressed=path.suffix == ".gz", file_bytes=after.st_size)
+                   compressed=path.suffix == ".gz", file_bytes=path.stat().st_size)
 
 
 def _values(row, *, reference):
@@ -119,7 +114,7 @@ def _values(row, *, reference):
         values = [row.get(name) for name in FLOATS]
     actual = [number(v, name) for name, v in zip(FLOATS, values)]
     rounded = [f32(v, name) for name, v in zip(FLOATS, actual)]
-    if not reference and any(v != q for v, (q, _bits) in zip(actual, rounded)):
+    if not reference and any(v != q for v, (q, _bits) in zip(values, rounded)):
         raise ComparisonError("Rust values must be exact f32 values expanded to JSON f64")
     move_type = uint(row.get("move_type"), "move_type", 8)
     if move_type != 1:
@@ -139,7 +134,7 @@ def _insert(connection, table, values):
 def load_reference(connection, path, receipt, max_rows, max_line_bytes):
     count = represented = 0
     # The C# export spells -0.0 as `-0`, and the comparison is on f32 bits.
-    for row in records(path, receipt, max_line_bytes, preserve_negative_zero=True):
+    for row in records(path, receipt, max_line_bytes):
         count += 1
         if count > max_rows:
             raise ComparisonError("reference row limit exceeded")
@@ -254,9 +249,12 @@ def compare(reference_path, rust_path, *, max_rows=10_000_000,
                         (max_db_bytes, "max_db_bytes")):
         if type(value) is not int or value <= 0:
             raise ComparisonError(f"{name} must be positive")
+    if max_line_bytes >= sys.maxsize:
+        raise ComparisonError("max_line_bytes is too large for this platform")
     if max_db_bytes < 65536:
         raise ComparisonError("max_db_bytes must be at least 65536")
     reference_path, rust_path = Path(reference_path), Path(rust_path)
+    before = {path: file_stamp(path) for path in (reference_path, rust_path)}
     report = {"schema_version": 1, "status": "fail", "reference": {}, "rust": {},
               "contract": "unique wire-update identity and f32-quantized latest-move parity",
               "join_fields": list(KEY),
@@ -316,6 +314,8 @@ def compare(reference_path, rust_path, *, max_rows=10_000_000,
                         and report["rust"]["rows"] == report["reference"]["represented_moves"]):
                     report["status"] = "pass"
             report["database_bytes"] = (Path(directory) / "comparison.sqlite").stat().st_size
+    if any(file_stamp(path) != stamp for path, stamp in before.items()):
+        raise ComparisonError("input changed during comparison")
     return report
 
 

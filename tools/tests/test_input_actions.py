@@ -53,6 +53,11 @@ class PayloadTests(unittest.TestCase):
                 self.assertEqual(slots.reference(raw, len(raw) * 8, guid), guid)
                 with self.assertRaisesRegex(WireError, "reference_disagreement"):
                     slots.reference(raw, len(raw) * 8, alias)
+                row = {"raw_bits": raw, "bit_count": len(raw) * 8, "value_i64": guid}
+                self.assertEqual(slots.row_reference(row), guid)
+                self.assertEqual(slots.row_reference(dict(row, value_i64=None)), guid)
+                with self.assertRaisesRegex(WireError, "reference_disagreement"):
+                    slots.row_reference(dict(row, value_i64=alias))
 
     def test_sequence_steps_are_button_changes_at_the_same_time(self):
         words = []
@@ -223,6 +228,31 @@ class ExtractionTests(TempDirTestCase):
                          ["unknown_player_id", "mapped", "cleared", "mapped", "ambiguous_player_id"])
         self.assertEqual(actions(root / "result")[3]["association"]["character_net_guid"], 804)
 
+    def test_associations_cannot_use_later_timestamps_even_with_a_lower_physical_ordinal(self):
+        binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)
+        value = row(slots.SINGLE, "Contents", 0, 914122246, packed(666), 802, 900)
+        for key, n in (("time_ms", 101), ("packet_id", 12)):
+            for i in range(4):
+                with self.subTest(column=key, row=i):
+                    root = self.tmp()
+                    rows = [*state(), dict(binding), dict(value), *call(select(0))]
+                    rows[i][key] = n
+                    tool.extract(generate(root, rows), root / "result")
+                    action, = actions(root / "result")
+                    self.assertEqual(action["status"], "decoded")
+                    self.assertNotIn("item_net_guid", action["slot_observation"] or {})
+                    if i < 2:
+                        self.assertNotEqual(action["association"]["status"], "mapped")
+
+    def test_a_state_on_another_object_never_supplies_a_character(self):
+        for key, bad in (("object_net_guid", 710), ("time_ms", None), ("actor_net_guid", 0)):
+            with self.subTest(column=key):
+                root = self.tmp()
+                rows = [dict(write, **{key: bad}) for write in state()]
+                result = tool.extract(generate(root, [*rows, *call(select(0))]), root / "result")
+                self.assertEqual(result["counts"]["resolved_characters"], 0)
+                self.assertEqual(result["counts"]["invalid_state_rows"], 2)
+
     def test_damaged_state_and_inventory_do_not_reuse_previous_values(self):
         root = self.tmp()
         binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)
@@ -371,6 +401,62 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(record["input"])
             self.assertEqual(bytes.fromhex(record["data_parameter"]["raw_bits_hex"]), raw)
 
+    def test_ambiguous_or_coercible_controller_declarations_do_not_authorize_a_decode(self):
+        for defect in ("repeat_group", "repeat_handle", "boolean", "float"):
+            root = self.tmp()
+            src = generate(root, call(select(0)))
+            path = src / "manifest.json"
+            doc = json.loads(path.read_bytes())
+            groups = doc["net_field_export_groups"]
+            fields = groups[0]["fields"]
+            if defect == "repeat_group":
+                groups.append(groups[0])
+            elif defect == "repeat_handle":
+                fields.append(fields[0])
+            elif defect == "boolean":
+                fields[0]["handle"] = False
+            else:
+                fields[0]["compatible_checksum"] = 1158893449.0
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                tool.extract(src, root / "result")
+            self.assertFalse((root / "result").exists())
+
+    def test_a_capture_cannot_use_the_same_guid_for_actor_and_subobject(self):
+        root = self.tmp()
+        rows = [dict(r, object_net_guid=r["actor_net_guid"]) for r in call(select(0))]
+        self.assert_rejected_parameters(generate(root, rows), root / "result", 1)
+
+    def test_item_classes_require_text_and_unsigned_actor_identifiers(self):
+        for key, kind in (("actor_net_guid", pa.float64()), ("class_path", pa.binary()), ("event", pa.binary())):
+            with self.subTest(key=key):
+                root = self.tmp()
+                src = generate(root, call(item(8, 666)))
+                path = src / "actors.parquet"
+                table = read_parquet(path)
+                table = table.set_column(table.schema.get_field_index(key), key, table[key].cast(kind))
+                pq.write_table(table, path)
+                with self.assertRaisesRegex(ValueError, key):
+                    tool.extract(src, root / "result")
+                self.assertFalse((root / "result").exists())
+
+    def test_identical_missing_coordinates_cannot_establish_a_call(self):
+        root = self.tmp()
+        coords = ("time_ms", "packet_id", "actor_net_guid", "channel_index")
+        rows = [dict(r, **{key: None}) for key in coords for r in call(select(0))]
+        self.assert_rejected_parameters(generate(root, rows), root / "result", len(coords))
+
+    def test_typed_identifiers_never_coerce_to_controller_coordinates(self):
+        for column in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle", "compatible_checksum"):
+            root = self.tmp()
+            src = generate(root, call(select(0)))
+            path = src / "fields.parquet"
+            table = read_parquet(path)
+            table = table.set_column(table.schema.get_field_index(column), column, table[column].cast(pa.float64()))
+            pq.write_table(table, path)
+            with self.subTest(column=column):
+                self.assert_rejected_parameters(src, root / "result", 1)
+
     def test_signed_player_ids_and_window_error_order(self):
         p, d = call(select(0), pid=-(1 << 31))
         bad = dict(p, compatible_checksum=0)
@@ -499,6 +585,35 @@ class ExtractionTests(TempDirTestCase):
                 self.assertEqual(pending.overflow, budget == 0)
                 records = tool.observations(export, manifest, Counter(), Counter(), collected=pending)
                 self.assertEqual([r["status"] for r in records], ["decoded", "player_id_disagreement"])
+
+    def test_join_tally_keeps_rejected_and_unrequested_calls_in_the_denominator(self):
+        jump = window(3, BitWriter().write(1, 2))
+        p, d = call(select(0))
+        rows = [*state(), *call(jump), p, d, dict(p, value_i64=25), d, p, field_row(field_name="gap"), d]
+        src = generate(self.tmp(), rows)
+        manifest = json.loads((src / "manifest.json").read_bytes())
+        counts = Counter()
+        selected = list(tool.observations(src, manifest, counts, Counter(), want=lambda v: v["tag"] == 3))
+        self.assertEqual(counts["calls"], 5)
+        self.assertEqual([r["status"] for r in selected],
+                         ["decoded", "player_id_disagreement", "missing_data", "missing_player_id"])
+
+    def test_input_join_selects_accepted_calls_only_after_validating_every_window(self):
+        raw = window(3, BitWriter().write(1, 2))
+        p, d = call(select(0))
+        rows = [*state(), *call(raw), p, d, dict(p, value_i64=25), d,
+                p, dict(d, bit_count=1), p, field_row(field_name="gap"), d, *call(raw)]
+        src = generate(self.tmp(), rows)
+        manifest = json.loads((src / "manifest.json").read_bytes())
+        all_records = list(tool.observations(src, manifest, Counter(), Counter()))
+        want = lambda value: value["tag"] == 3 and value["pressed"]
+        records, errors, fields = tool.following_fields(
+            src, manifest, ["field_name"], tool._mask, want, list)
+        self.assertEqual(errors, {})
+        self.assertEqual([r["status"] for r in records], [
+            "decoded", "player_id_disagreement", "input_width", "missing_data", "missing_player_id", "decoded"])
+        self.assertEqual(records, [r for r in all_records if not r["input"] or want(r["input"])])
+        self.assertEqual([i for i, _ in fields], [i for i, r in enumerate(rows) if r["field_name"] != "gap"])
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, generate(self.tmp(), []))

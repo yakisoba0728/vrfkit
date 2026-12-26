@@ -10,19 +10,21 @@ its route and its stream (`population`: fields or checkpoint_fields).
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
+from contextlib import closing
+from functools import partial
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
-from domain_report import source_files
-from wire_bits import Bits as _Bits, WireError, fastarray_header, raw_hex, rows_at, text, text_mask
+from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from domain_report import stream_hashes
+from export_scan import SAMPLED_26, SAMPLED_29, release_builds
+from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits as _Bits, InputError, WireError,
+                       fastarray_header, field_pairs, iter_selected, raw_hex, remember_checkpoint,
+                       same_coordinates, text_mask)
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -39,33 +41,19 @@ ROUTES = {
 ROUTE_BY_IDENTITY = {identity: route for route, identity in ROUTES.items()}
 STREAMS = ("fields", "checkpoint_fields")
 
-
-def _builds(*versions: str) -> frozenset[str]:
-    return frozenset(f"++Ares-Core+release-{v}" for v in versions)
-
-
 #: (route, stream) -> builds whose windows were all walked exactly, in
 #: agreement with an independent reader: measured, not supported. Another build
 #: rejects as `unvalidated_build`, an empty set as `unvalidated_*_route`, and
 #: the exit is nonzero. cnc_h1 has no 12.10/12.11 or checkpoint windows; its
 #: 13.00 entry rests on six windows (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
-_LEGACY = ("11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-           "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09")
-_LATE = ("13.08", "13.09", "13.10", "13.11", "china-13.11")
 ACCEPTED_BUILDS = {
-    ("cnc_h1", "fields"): _builds(
-        *_LEGACY, "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
+    ("cnc_h1", "fields"): SAMPLED_26 | release_builds("13.00"),
     ("cnc_h1", "checkpoint_fields"): frozenset(),
-    ("chained_cnc_h1", "fields"): _builds(
-        *_LEGACY, "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
-    ("chained_cnc_h1", "checkpoint_fields"): _builds(
-        *_LEGACY, "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", *_LATE),
+    ("chained_cnc_h1", "fields"): SAMPLED_29,
+    ("chained_cnc_h1", "checkpoint_fields"): SAMPLED_29,
 }
 #: Per-observation totals, reported overall and for every route and stream.
 METRICS = ("rows", "structural_exact", "rejected", "deleted_items", "changed_items", "raw_fields")
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path", "handle", "field_name",
-           "compatible_checksum", "bit_count", "raw_bits"]
 
 
 class Bits(_Bits):
@@ -103,62 +91,51 @@ def decode(raw: bytes, bit_count: int) -> dict:
             "consumed_bits": reader.pos}
 
 
-def route_mask(groups: pa.Array, names: pa.Array) -> pa.Array:
-    """True where a row's (group_path, field_name) is exactly one route's pair."""
-    pairs = [pc.fill_null(pc.and_(pc.equal(groups, group), pc.equal(names, name)), False)
-             for group, name in ROUTES.values()]
-    mask = pairs[0]
-    for pair in pairs[1:]:
-        mask = pc.or_(mask, pair)
-    return mask
-
-
+_ROUTES = field_pairs(ROUTES.values())
 _ROUTE_NAMES = pa.array(sorted({name for _, name in ROUTES.values()}))
 
 
-def _route_positions(batch, unselected):
-    """Resolve exact pairs only at field-name hits, preserving physical order."""
-    pairs = batch.select(["group_path", "field_name"])
-    named = pc.indices_nonzero(text_mask(
-        batch, "field_name", pc.is_in, _ROUTE_NAMES))
-    if not len(named):
-        return named
-    candidates = pairs.take(named)
-    exact = route_mask(text(candidates, "group_path"), text(candidates, "field_name"))
-    positions = named.filter(exact)
+def _mask(batch, unselected):
+    """Keep exact pairs. Count route names under other groups in the same pass."""
+    exact = _ROUTES(batch)
     if unselected is not None:
-        unselected[0] += len(named) - len(positions)
-    return positions
+        named = text_mask(batch, "field_name", pc.is_in, _ROUTE_NAMES)
+        unselected[0] += pc.sum(pc.and_(named, pc.invert(exact))).as_py() or 0
+    return exact
 
 
 def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
-    """(physical row ordinal, row) of every route row, in one pass. When
-    `unselected` is a one-element list, the rows `unselected_route_name_rows`
-    counts are added to it by the same pass."""
+    """Physical ordinals and fields on the measured routes, including rejections."""
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
-    ordinal = 0
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=32768, columns=columns, use_threads=False):
-            positions = _route_positions(batch, unselected)
-            yield from rows_at(batch, positions, ordinal)
-            ordinal += batch.num_rows
+    labels = {}
+    rows = iter_selected(path, columns, partial(_mask, unselected=unselected), batch_size=32768,
+                         require_columns=True, text_columns=("group_path", "field_name"),
+                         presence=("projected", VALUE_COLUMNS))
+    with closing(rows):
+        for index, row in rows:
+            if checkpoint and not remember_checkpoint(labels, row):
+                raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
+            if not same_coordinates(row, row):
+                raise InputError(f"invalid FastArray coordinates at row {index}")
+            if not row["projected"]:
+                del row["projected"]
+            yield index, row
 
 
 def unselected_route_name_rows(path: Path) -> int:
-    """Rows carrying a route's field name under a group no route pairs it
-    with: counted, neither selected nor decoded (0 on every measured export)."""
+    """Count a valid route name under another group without loading payloads."""
     total = [0]
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(columns=["group_path", "field_name"],
                                          batch_size=65536, use_threads=False):
-            _route_positions(batch, total)
+            _mask(batch, total)
     return total[0]
 
 
 def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
     route = ROUTE_BY_IDENTITY.get((row["group_path"], row["field_name"]))
     result = {"population": population, "route": route, "physical_row_ordinal": ordinal,
-              "identity": {k: v for k, v in row.items() if k != "raw_bits"},
+              "identity": {k: v for k, v in row.items() if k not in ("raw_bits", "projected")},
               "raw_bits_hex": raw_hex(row["raw_bits"])}
     try:
         if route is None or population not in STREAMS:
@@ -169,7 +146,8 @@ def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
                             else "unvalidated_main_route")
         if build not in accepted:
             raise WireError("unvalidated_build")
-        if row["handle"] != ROUTE_HANDLE:
+        if (type(row["handle"]) is not int or row["handle"] != ROUTE_HANDLE
+                or row.get("compatible_checksum") is not None or row.get("projected")):
             raise WireError("route_identity")
         result["structure"] = decode(row["raw_bits"], row["bit_count"])
         result["status"] = "structural_exact"
@@ -201,8 +179,8 @@ def tally(counts: Counter, prefix: str, record: dict) -> None:
 
 def extract(export_dir: Path, out_dir: Path) -> dict:
     def write(stage: Path) -> dict:
-        manifest = strict_json_loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("replay_build"), str):
+        manifest = load_manifest(export_dir)
+        if not isinstance(manifest.get("replay_build"), str):
             raise ValueError("manifest must declare a replay_build string")
         build = manifest["replay_build"]
         counts, reasons = empty_counts(), Counter()
@@ -211,39 +189,30 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
             for stream in STREAMS:
                 path = export_dir / f"{stream}.parquet"
                 unselected = [0]
-                for ordinal, row in selected_rows(path, stream == "checkpoint_fields", unselected):
-                    record = observation(row, ordinal, stream, build)
-                    counts[stream + "_rows"] += 1
-                    tally(counts, "", record)
-                    tally(counts, f"{record['route']}.{stream}.", record)
-                    if record["structure"] is None:
-                        reasons[record["status"]] += 1
-                    write_line(handle, record)
+                with closing(selected_rows(path, stream == "checkpoint_fields", unselected)) as rows:
+                    for ordinal, row in rows:
+                        record = observation(row, ordinal, stream, build)
+                        counts[stream + "_rows"] += 1
+                        tally(counts, "", record)
+                        tally(counts, f"{record['route']}.{stream}.", record)
+                        if record["structure"] is None:
+                            reasons[record["status"]] += 1
+                        write_line(handle, record)
                 counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
         return {"schema_version": SCHEMA_VERSION, "replay_build": build,
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
                            for route, (group, name) in ROUTES.items()},
                 "counts": dict(counts), "rejection_reasons": dict(reasons),
-                "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
-                "extractor_sha256": sha(Path(__file__)), "observations_sha256": sha(output),
-                "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
+                **stream_hashes(stage, __file__, "observations", extractor=Path(__file__).name,
+                                wire_bits="wire_bits.py"),
                 "scope": "Numeric FastArray boundaries; no field names, gameplay meanings, casts, or player attribution."}
     return staged_output(export_dir, out_dir, ("manifest.json", *(f"{s}.parquet" for s in STREAMS)),
                          write, prefix=".fastarray-")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True, help="New directory outside the export")
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"fastarray: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    return 1 if receipt["counts"]["rejected"] else 0
+def main(argv=None) -> int:
+    return run_report_cli(__doc__, extract, "fastarray", argv, out_help="New directory outside the export",
+                          summaries=("counts",), error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

@@ -6,12 +6,9 @@ that a target was known at release. Missing links and ties stay visible.
 """
 from __future__ import annotations
 
-from collections import Counter
-
 from ability_resources import AMOUNT, TARGETING
-from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, ndjson_reader, report_tool, sha256_file as sha, strict_json_loads
+from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_resources as resources
 import extract_input_actions as actions
@@ -42,21 +39,9 @@ def _load(root, name):
     return ndjson_reader(root, name, loads=strict_json_loads)
 
 
-class Report:
+class Report(StreamReport):
     def __init__(self, handles):
-        self.files = handles
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons = Counter()
-
-    def reject(self, key, count=1):
-        self.reasons[key] += count
-        self.counts["rejected"] += count
-
-    def emit(self, name, row):
-        if row.get("status", "decoded") != "decoded":
-            self.reject(row["status"])
-        self.counts[name] += 1
-        write_line(self.files[name], row)
+        super().__init__(handles, COUNTS)
 
     def _controls(self, controls):
         for row in controls:
@@ -133,7 +118,7 @@ class Report:
                     self.counts["snapshot_steps"] += row["checkpoint_index"] is not None
                     self.counts["reversal_values"] += bool(row["coordinate"] and row["coordinate"]["direct_error"])
 
-        manifest = strict_json_loads((export / "manifest.json").read_bytes())
+        manifest = load_manifest(export)
         edges = Edges.read(export, manifest, pawns, collected=inputs)
         self.counts["controller_calls"] = edges.calls
         for reason, n in edges.rejected.items():
@@ -172,19 +157,12 @@ def write(export, stage, saved):
     with ndjson_files(stage, OUTPUTS) as handles:
         report = Report(handles)
         build = report.run(export, root, saved)
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
-            "counts": report.counts, "rejection_reasons": report.reasons, "windows_ms": WINDOWS,
-            **report_hashes(stage, SOURCES),
-            "resource_receipt_sha256": sha(root / "receipt.json")}
+    return report.receipt(stage, SOURCES, build, with_checkpoints=saved, windows_ms=WINDOWS,
+                          resource_receipt_sha256=sha(root / "receipt.json"))
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (resources.CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".smoke-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "smoke", argv, checkpoints=True)
+extract, main = report_tool(
+    __doc__, "smoke", INPUTS, write, prefix=".smoke-", checkpoints=resources.CHECKPOINTS)
 
 
 if __name__ == "__main__":

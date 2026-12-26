@@ -54,7 +54,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from atomic_io import console
+from atomic_io import console, is_file
+from overlay_mirror import STR, ParseError, array_items, declaration, require_unique, unescape
 
 REPO = Path(__file__).resolve().parents[1]
 PATHS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "paths.rs"
@@ -63,7 +64,7 @@ PATHS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "paths.rs"
 #: or rustfmt-wrapped. Any absolute target path is read (`/Script/...` and
 #: Blueprint `/Game/..._C`); `unparsed_entries` fails a pair it cannot read.
 PAIR_RE = re.compile(
-    r'\(\s*"([^"]+)",\s*"(/[^"]+)",\s*GroupKind::(\w+)\s*,?\s*\)', re.S
+    r"\(\s*" + STR + r",\s*" + STR + r",\s*GroupKind::(\w+)\s*,?\s*\)", re.S
 )
 
 #: Field names that mark a ClassNetCache block rather than a RepLayout property.
@@ -97,22 +98,42 @@ class Verdict(NamedTuple):
 def table_source() -> str:
     """The body of the Rust remap table, as text; empty if its markers are absent."""
     src = PATHS_RS.read_text(encoding="utf-8")
-    start = src.find("const KNOWN_SUBOBJECT_CLASS_PATHS")
-    if start < 0:
+    header = declaration(src, r"const KNOWN_SUBOBJECT_CLASS_PATHS\b", PATHS_RS.name, missing=None)
+    if header is None:
         return ""
-    end = src.find("\n];", start)
-    return src[start:end] if end >= 0 else ""
+    end = src.find("\n];", header.end())
+    return src[header.start():end] if end >= 0 else ""
+
+
+def _declarations(table):
+    body = re.sub(r"^\s*const KNOWN_SUBOBJECT_CLASS_PATHS\b[^=]*=\s*&\s*\[", "", table)
+    return array_items("KNOWN_SUBOBJECT_CLASS_PATHS", body.strip().removesuffix("];"), PAIR_RE)
 
 
 def remap_entries(table: str | None = None) -> list[tuple[str, str, str]]:
-    """`(leaf, class path, GroupKind)` for every entry of the Rust table."""
-    return PAIR_RE.findall(table_source() if table is None else table)
+    """(leaf, absolute class path, GroupKind) for each readable mapping."""
+    table = table_source() if table is None else table
+    pairs = ((unescape(leaf), unescape(path), kind) for leaf, path, kind in _declarations(table))
+    return [p for p in pairs if p[0] and p[1].startswith("/")]
 
 
 def unparsed_entries(table: str, entries) -> int:
-    """Entries `PAIR_RE` did not read (each carries one `GroupKind::`): pairs
-    this check would never look at."""
-    return table.count("GroupKind::") - len(entries)
+    """Count every declaration omitted for a missing leaf or a relative class path."""
+    return sum(1 for _ in _declarations(table)) - len(entries)
+
+
+def checked_remaps(table: str):
+    entries = remap_entries(table)
+    if not entries:
+        raise ParseError(f"parsed no pairs out of {PATHS_RS.name}")
+    missing = unparsed_entries(table, entries)
+    if missing:
+        raise ParseError(f"{missing} remap entries in {PATHS_RS.name} did not parse")
+    for leaf, _, kind in entries:
+        if kind not in ("RepLayout", "ClassNetCache"):
+            raise ParseError(f"{leaf} has unsupported GroupKind {kind!r}")
+    require_unique("KNOWN_SUBOBJECT_CLASS_PATHS", ((leaf, kind) for leaf, _, kind in entries))
+    return entries
 
 
 def class_net_cache_verdict(leaf, native, rows_by_group, cnc_bare) -> Verdict:
@@ -193,7 +214,6 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     skipped. Streamed in Arrow batches, projecting only the two columns.
     """
     import pyarrow as pa
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
     from wire_bits import require_projection, require_text_columns, text_mask
 
@@ -237,24 +257,12 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     fields = args.export / "fields.parquet"
-    if not fields.is_file():
-        console(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
-        return 2
-
-    table = table_source()
-    entries = remap_entries(table)
-    if not entries:
-        print(f"FAILED: parsed no pairs out of {PATHS_RS.name}", file=sys.stderr)
-        return 1
-    missing = unparsed_entries(table, entries)
-    if missing:
-        print(f"FAILED: {missing} entr{'y' if missing == 1 else 'ies'} of the "
-              f"remap table in {PATHS_RS.name} did not parse, so nothing here "
-              f"would check them", file=sys.stderr)
-        return 1
-
     import pyarrow as pa
     try:
+        if not is_file(fields):
+            console(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
+            return 2
+        entries = checked_remaps(table_source())
         rows, cnc_bare = row_counts(args.export)
         results = verdicts(entries, rows, cnc_bare)
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:

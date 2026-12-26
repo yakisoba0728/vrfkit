@@ -10,8 +10,8 @@ from blind_assets import resolve
 from blind_history import History
 from blind_manager import ARRAY, GROUP, LONGEST, Decoder
 from combat_reports import COORDS
-from movement_evidence import checkpoint_registries
-from replication_schema import Declarations, read_declarations
+from movement_evidence import snapshot_evidence
+from replication_schema import Declarations
 from wire_bits import WireError, iter_selected, text_mask
 
 COLUMNS = [*COORDS, "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits",
@@ -147,9 +147,5 @@ def checkpoints(export, manifest):
                               manager_mask, probe_columns=["group_path", "field_name"]))
     if not rows:
         return Population([], [])
-    indices = {row["checkpoint_index"] for _, row in rows}
-    if None in indices:
-        raise WireError("blind_missing_index")
-    declared = read_declarations(export, manifest, {GROUP})
-    registries, actors = checkpoint_registries(export, indices)
+    declared, registries, actors = snapshot_evidence(export, manifest, {GROUP}, rows)
     return _configured(read(rows, manifest["replay_build"], declared, registries, actors), registries)

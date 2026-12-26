@@ -8,15 +8,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
-import math
+from itertools import pairwise
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from domain_lifetimes import Dormancy
+from domain_lifetimes import replay_openings
 from effect_links import witness
-from inventory_slots import reference
-from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, valid_window
+from export_scan import is_u32
+from inventory_slots import row_reference
+from wire_bits import (OBJECT_COORDINATES, WireError, check_typed_column, finite_measurements, iter_selected,
+                       movement_key, pack_u32_keys, require_u32_keys, same_coordinates, valid_window)
 
 # The measured owners, including those that only send the component prefix.
 CLASSES = {
@@ -106,7 +108,7 @@ def positions(export, queries):
             return None
         p, i, row = entry
         xyz = [row["pos_" + axis] for axis in "xyz"]
-        if not all(v is not None and math.isfinite(v) for v in xyz):
+        if not finite_measurements(xyz):
             return None
         return {"physical_row_ordinal": i, "packet_id": p, "time_ms": row["time_ms"],
                 "age_ms": time_ms - row["time_ms"], **dict(zip("xyz", xyz))}
@@ -117,7 +119,8 @@ def positions(export, queries):
 class Patch:
     """One unambiguous patch actor. Cell state advances in field row order."""
 
-    def __init__(self, actor, path, opened, closed, woken=()):
+    def __init__(self, actor, path, opened, closed, woken=(), *, opening=None, close_packet=None):
+        self.opening, self.close_packet = opening, close_packet
         self.actor, self.path = actor, path
         self.opened, self.closed = opened, closed
         self.woken = woken  # wake-up `open` rows, which continue the lifetime (domain_lifetimes)
@@ -132,15 +135,20 @@ class Patch:
         self.writes = []
         self.effects = self.damage = 0
 
-    def channel(self, row, opened):
-        """The channel in force at `row`: the latest preceding wake-up's, else the `opened` row's."""
+    def channel(self, row, opened=None):
+        """The channel in force at the write, including the open and close packets."""
+        opened = opened or self.opening
+        packet = row["packet_id"]
+        if (not is_u32(packet) or packet < opened["packet_id"]
+                or self.close_packet is not None and packet > self.close_packet):
+            return None
         for woke in reversed(self.woken):
-            if woke["packet_id"] <= row["packet_id"] and woke["time_ms"] <= row["time_ms"]:
+            if woke["packet_id"] <= packet and woke["time_ms"] <= row["time_ms"]:
                 return woke["channel_index"]
         return opened["channel_index"]
 
     def live(self, time_ms):
-        return self.opened <= time_ms and (self.closed is None or time_ms <= self.closed)
+        return is_u32(time_ms) and self.opened <= time_ms and (self.closed is None or time_ms <= self.closed)
 
     def bind(self, component):
         if not component or self.component not in (None, component):
@@ -193,11 +201,12 @@ class Patch:
                     raise WireError("patch_cell_identity")
                 seen.add(item["item_id"])
                 hull = item["hull"]
-                if (not item["complete"] or item["fields"].get("Status") not in range(4)
+                status = item["fields"].get("Status")
+                if (item["complete"] is not True or type(status) is not int or status not in range(4)
                         or type(item["fields"].get("bIsActive")) is not bool or not hull
                         or len(hull["points_xy"]) < 3
-                        or not all(x is not None and math.isfinite(x) for x in (hull["floor"], hull["ceiling"]))
-                        or not all(math.isfinite(v) for point in hull["points_xy"] for v in point)):
+                        or not finite_measurements((hull["floor"], hull["ceiling"]))
+                        or not all(finite_measurements(point, size=2) for point in hull["points_xy"])):
                     raise WireError("patch_cell_shape")
                 self.changes += 1
                 self.replacements += item["item_id"] in self.cells
@@ -223,7 +232,7 @@ class Patch:
         cells = self.snapshot()
         out = {
             "kind": "effect" if effect is not None else "damage_causer", "physical_row_ordinal": ordinal,
-            **{k: row[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid")},
+            **{k: row[k] for k in OBJECT_COORDINATES},
             "patch_net_guid": self.actor, "patch_class": self.path, "component_net_guid": self.component,
             "patch_owner": self.refs.get("Owner"), "patch_instigator": self.refs.get("Instigator"),
             "component_active": self.prefix.get("bIsActive"), "final_count": self.prefix.get("FinalCount"),
@@ -255,18 +264,21 @@ FINAL_COUNT = ("FinalCount", 2642881703)
 
 def damage_causer(row, declared, guids):
     actor, obj = row["actor_net_guid"], row["object_net_guid"]
-    if (not actor or not obj or row["group_path"] != DAMAGE_CNC or row["field_name"] != DAMAGE
+    if (not same_coordinates(row, row) or not actor or not obj
+            or row["group_path"] != DAMAGE_CNC or row["field_name"] != DAMAGE
             or row["handle"] != 0 or row["compatible_checksum"] != DAMAGE_PARAM[1]
             or declared.get(DAMAGE_CNC, {}).get(0) != DAMAGE_CALL
             or declared.get(DAMAGE_ARGS, {}).get(5) != DAMAGE_PARAM
             or guids.get(obj) not in (("DamageHandlerComponent", actor), ("Damageable", actor))):
         raise WireError("damage_identity")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    check_typed_column(row, "value_i64", "damage_overlay")
+    return row_reference(row)
 
 
 def prefix_component(row, guids):
     actor, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
-    if (group not in ("PatchVolume", VOLUME)
+    if (not same_coordinates(row, row) or not actor or not obj or obj & 1
+            or group not in ("PatchVolume", VOLUME)
             or guids.get(obj) != ("PatchVolume" if group == "PatchVolume" else "GroundVolume", actor)):
         raise WireError("patch_prefix_identity")
     return obj
@@ -284,40 +296,47 @@ def prefix_value(row, identity, guids):
     if identity == COMPONENT_ACTIVE:
         if row["handle"] != 1 or not valid_window(raw, width, 1) or raw[0] > 1:
             raise WireError("component_active_width")
+        check_typed_column(row, "value_bool", "component_overlay", expected=bool(raw[0]))
         return bool(raw[0])
     if row["handle"] not in (20, 21, 22) or not valid_window(raw, width, 32):
         raise WireError("final_count_width")
     count = int.from_bytes(raw, "little", signed=True)
     if count < 0:
         raise WireError("final_count_range")
+    check_typed_column(row, "value_i64", "component_overlay", expected=count)
     return count
 
 
 def actors(records):
-    """Build an actor index only for the ten measured classes."""
-    opened, closed, woken = {}, {}, defaultdict(list)
-    candidates, conflicts = set(), set()
-    dormancy = Dormancy()
-    for r in records:
-        guid, path = r["actor_net_guid"], r["class_path"]
-        woke = dormancy.continues(guid, r["event"])
-        if r["event"] == "open":
-            if path in CLASSES:
-                candidates.add(guid)
-            if woke and opened[guid][0] == path:
-                woken[guid].append(r)
-                continue
-            if guid in opened:
-                conflicts.add(guid)
-            opened[guid] = (path, r["time_ms"])
-        elif r["event"] == "close":
-            if guid in closed:
-                conflicts.add(guid)
-            closed[guid] = r["time_ms"]
-    patches = {}
-    for actor, (path, time) in opened.items():
-        if actor in candidates:
-            if actor in conflicts or not actor or actor & 1 or closed.get(actor, time) < time:
+    """Only one continuous lifetime can supply a patch and its spawn record."""
+    histories, seen = {}, set()
+    for row in records:
+        actor = row["actor_net_guid"]
+        if not is_u32(actor):
+            raise WireError("patch_actor_identity")
+        if actor not in histories and row["event"] == "open" and row["class_path"] in CLASSES:
+            if actor in seen:
                 raise WireError("patch_actor_identity")
-            patches[actor] = Patch(actor, path, time, closed.get(actor), tuple(woken.get(actor, ())))
+            histories[actor] = []
+        seen.add(actor)
+        if actor in histories:
+            histories[actor].append(row)
+    patches = {}
+    for actor, rows in histories.items():
+        first, last = rows[0], rows[-1]
+        # The effects report only needs time. Geometry also needs packets and channels.
+        keys = ("time_ms", *(k for k in ("packet_id", "channel_index") if k in first))
+        if (not actor or actor & 1
+                or any(row["event"] == "close" for row in rows[:-1])
+                or any(not is_u32(row.get(key)) for row in rows for key in keys)
+                or any(b[k] < a[k] for a, b in pairwise(rows) for k in keys if k != "channel_index")):
+            raise WireError("patch_actor_identity")
+        lifecycle = rows if "channel_index" in first else [dict(r, channel_index=None) for r in rows]
+        _, _, conflict = replay_openings(lifecycle)
+        if conflict:
+            raise WireError("patch_actor_identity")
+        closed = last["time_ms"] if last["event"] == "close" else None
+        woken = tuple(r for r in rows[1:] if r["event"] == "open")
+        patches[actor] = Patch(actor, first["class_path"], first["time_ms"], closed, woken, opening=first,
+                               close_packet=last.get("packet_id") if closed is not None else None)
     return patches

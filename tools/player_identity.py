@@ -15,15 +15,18 @@ export. Not time-scoped: 347 effect rows on 24 pawns share the naming write's
 
 from __future__ import annotations
 
+import bisect
 from collections import defaultdict
 from dataclasses import dataclass
+from operator import itemgetter
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest
 from export_scan import is_u32
-from wire_bits import PendingTuples, iter_selected, text_mask
+from wire_bits import VALUE_COLUMNS, PendingTuples, iter_selected, optional_scalar, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -41,19 +44,15 @@ FINAL_PROVENANCE = "manifest.players.character_net_guid (SpawnedCharacter)"
 EARLIER_PROVENANCE = "fields.SpawnedCharacter history (earlier pawn of a manifest player)"
 
 COUNT_KEYS = (
-    "spawned_character_rows",
-    "spawned_character_rows_other_groups",
-    "spawned_character_rows_nested",
-    "untyped_spawned_character_rows",
-    "player_body_pawns",
-    "non_final_spawned_character_pawns",
-    "pawns_claimed_by_multiple_player_states",
-    "conflicting_subject_pawns",
-    "spawned_character_player_states_not_in_manifest",
-    "manifest_history_disagreements",
+    "spawned_character_rows", "spawned_character_rows_other_groups",
+    "spawned_character_rows_nested", "untyped_spawned_character_rows",
+    "player_body_pawns", "non_final_spawned_character_pawns",
+    "pawns_claimed_by_multiple_player_states", "conflicting_subject_pawns",
+    "spawned_character_player_states_not_in_manifest", "manifest_history_disagreements",
     "manifest_characters_without_history",
 )
 
+PENDING_LIMIT = 1 << 20
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid",
             "group_path", "field_name", "value_i64"]
 
@@ -77,9 +76,21 @@ def _mask(batch):
     return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
 
 
-def _spawned_pending(limit_bytes):
+def actor_references(export, *extra, channel=False):
+    """Read player, owner and instigator writes in physical order with any raw evidence."""
+    columns = [*_COLUMNS, "channel_index"] if channel else _COLUMNS
+    optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
+    names = pa.array(["SpawnedCharacter", "Owner", "Instigator", *extra])
+    # Owner writes are dense. Stream once in half-sized batches to bound the raw windows.
+    return iter_selected(export / "fields.parquet", [*columns, *optional],
+                         lambda batch: text_mask(batch, "field_name", pc.is_in, names),
+                         batch_size=32768, require_columns=columns, fill_missing=optional)
+
+
+def pending_bodies(limit_bytes=None):
     """The standalone SpawnedCharacter selection, for a wider shared scan."""
-    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit_bytes)
+    limit = PENDING_LIMIT if limit_bytes is None else limit_bytes
+    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit)
 
 
 def spawned_character_rows(fields_path: Path) -> list[dict]:
@@ -147,11 +158,13 @@ def _spawn_history(rows, counts):
             counts["spawned_character_rows_nested"] += 1
             continue
         value = row["value_i64"]
+        if value is not None and not is_u32(value):
+            raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
+        if "raw_bits" in row:  # actor_references carries a full projection
+            optional_scalar(row, "ref")
         if value is None:
             counts["untyped_spawned_character_rows"] += 1
             continue
-        if not is_u32(value):
-            raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
         for key in ("actor_net_guid", "packet_id", "time_ms"):
             if not is_u32(row[key]):
                 raise ValueError(f"SpawnedCharacter {key} must be a u32")
@@ -237,8 +250,37 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     return PlayerBodies(bodies, provenance, conflicts, history, counts)
 
 
-def load_player_bodies(export_dir: Path, manifest: dict | None = None) -> PlayerBodies:
+def load_player_bodies(export_dir: Path, manifest: dict | None = None, *, pending=None) -> PlayerBodies:
     """`player_bodies` for one export directory."""
     if manifest is None:
         manifest = load_manifest(export_dir)
-    return player_bodies(manifest, spawned_character_rows(export_dir / "fields.parquet"))
+    path = export_dir / "fields.parquet"
+    rows = (spawned_character_rows(path) if pending is None else
+            [row for _, row in pending.dict_rows(path)])
+    return player_bodies(manifest, rows)
+
+
+def owner_history(writes, bodies):
+    """Look up an actor's owner through a packet or a (packet, ordinal) key.
+
+    Equal keys keep file order. A clear or a null supersedes the last owner.
+    """
+    position_of = itemgetter(0)
+    for history in writes.values():
+        history.sort(key=position_of)
+
+    def holder(actor, position, counts):
+        history = writes.get(actor, ())
+        at = bisect.bisect_right(history, position, key=position_of) - 1
+        if at < 0:
+            counts["records without an owner write"] += 1
+            return None, None
+        owner = history[at][1]
+        if not owner:
+            counts["records whose owner is null" if owner is None else "records whose owner is zero"] += 1
+            return None, None
+        subject = bodies.get(owner)
+        counts["records whose owner is not a player body"] += subject is None
+        return owner, subject
+
+    return holder

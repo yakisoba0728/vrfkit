@@ -6,17 +6,12 @@ See docs/INPUT_EVENTS.md for the population and interpretation limits.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 from contextlib import closing
-import json
-from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import load_manifest, report_hashes, report_tool, write_line
 from domain_report import source_files
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
@@ -24,11 +19,9 @@ from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet
+from wire_bits import WireError, event_rows, iter_selected, load_net_guids
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 SOURCES = source_files(__file__)
 
 
@@ -60,7 +53,7 @@ def _writes(export, build, *, collect=()):
 
 
 def write(export, stage):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in actions.BUILDS:
         raise WireError("item_build")
@@ -72,9 +65,7 @@ def write(export, stage):
     pending = actions.pending_rows()
     with closing(_writes(export, build, collect=(pending,))) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
-    events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = Evidence(gear, list(column_records(events)))
-    del events
+    evidence = Evidence(gear, event_rows(export))
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"
@@ -88,28 +79,15 @@ def write(export, stage):
     return {
         "schema_version": 1, "replay_build": build, "counts": evidence.counts,
         "calls": evidence.calls, "runs": evidence.runs,
-        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES},
-        "output_sha256": {path.name: sha(path)},
+        **report_hashes(stage, SOURCES),
         "scope": "Same-character main-stream comparisons. No completed-action or causal inference.",
     }
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".item-sequences-")
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException):
-        print("Could not verify the input sequences or their inventory and event evidence.", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
-    return 0
+extract, main = report_tool(
+    __doc__, "items", INPUTS, write, prefix=".item-sequences-",
+    summaries=("counts",), failure=lambda _: 0,
+    error_message="Could not verify the input sequences or their inventory and event evidence.")
 
 
 if __name__ == "__main__":

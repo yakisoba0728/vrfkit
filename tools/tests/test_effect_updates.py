@@ -159,6 +159,23 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(decode(rows("defuse"))["floats"], {"FXC.Rate": 1.})
         self.assertEqual(decode(rows("smoke"))["vectors"], {"FXC.FinalLocation": (0., 0., 65.)})
 
+    def test_foreign_columns_do_not_survive_update_or_record_validation(self):
+        for kind in ("percentage", "location", "beam", "tick", "defuse", "smoke"):
+            for i, row in enumerate(rows(kind)):
+                data = rows(kind)
+                key = row["field_name"].partition(".")[2]
+                if key in ("bLocalOnly", "bLocalEffect", "bTransient"):
+                    data[i]["value_str"] = ""
+                else:
+                    data[i]["value_bool"] = False
+                with self.subTest(kind=kind, key=key), self.assertRaises(WireError):
+                    decode(data)
+        for key, wrong in (("EffectID", {"value_i64": 1024.0}), ("bTransient", {"value_bool": 0})):
+            data = rows("percentage")
+            next(r for r in data if r["field_name"].endswith("." + key)).update(wrong)
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decode(data)
+
     def test_wrong_slot_checksum_signature_or_coordinates(self):
         for kind, group, handle in (("percentage", CNC, 3), ("location", LOC, 8), ("tick", CNC, 4)):
             seq = rows(kind)

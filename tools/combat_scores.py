@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_death_payload
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_issue
 from wire_bits import raw_hex
 
 BOMB = "DmgType_ObjectiveBombPlantExplosion"
@@ -19,7 +19,7 @@ class Deaths:
         self.events = defaultdict(list)
 
     def add(self, i, row):
-        issue = validate_death_payload(row) if row["group"] == "characterDeath" else "group"
+        issue = event_issue(row, "characterDeath", "group")
         if issue is None:
             self.events[row["word1"]].append((i, row["time1"], row["word0"]))
         return {"event_row_ordinal": i, "status": issue or "decoded",

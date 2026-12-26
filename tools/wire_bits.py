@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from io import BytesIO
+from itertools import repeat
 import math
 import re
 import struct
@@ -18,6 +20,21 @@ MAX_FIELDS = 128
 PROPERTY_SUFFIX = re.compile(r"_\d+_[0-9A-F]{32}$")
 _VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 VALUE_COLUMNS = tuple(_VALUE_TYPES)
+# Canonical field projections. Tuple readers rely on this order even when
+# the Parquet columns are stored in a different order.
+ACTOR_COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
+OBJECT_COORDINATES = (*ACTOR_COORDINATES, "object_net_guid")
+GROUP_COORDINATES = (*OBJECT_COORDINATES, "group_path")
+COORDINATE_COLUMNS = (*GROUP_COORDINATES, "handle")
+FIELD_LABELS = ("group_path", "field_name")
+FIELD_IDENTITY = (*GROUP_COORDINATES, "field_name", "handle", "compatible_checksum", "bit_count")
+PROPERTY_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path",
+                    "field_name", "bit_count", "raw_bits", *VALUE_COLUMNS]
+RAW_FIELDS = [*COORDINATE_COLUMNS, "field_name", "compatible_checksum", "bit_count", "raw_bits"]
+FIELDS = [*RAW_FIELDS, *VALUE_COLUMNS]
+CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
+# Readers checking a value_i64 against the wire still need to detect other projections.
+OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
 
 
 def read_parquet(path, **options):
@@ -34,7 +51,11 @@ def read_parquet(path, **options):
     if options.keys() <= {"columns", "use_threads"} and (
             columns is None or isinstance(columns, list) and len(set(columns)) == len(columns)):
         with pq.ParquetFile(path, pre_buffer=False) as source:
-            if columns is None or set(columns).issubset(source.schema_arrow.names):
+            names = source.schema_arrow.names
+            if columns is None or set(columns).issubset(names):
+                # ParquetFile returns every column with a matching name.
+                if len(set(names)) != len(names):
+                    require_projection(source, names if columns is None else columns)
                 return source.read(**options)
     with pa.OSFile(str(path), "rb") as source:
         return pq.read_table(source, pre_buffer=False, **options)
@@ -46,6 +67,32 @@ class InputError(ValueError):
 
 class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
+
+
+def declaration_index(members, duplicate, *, missing=None, unique=()):
+    """Index a scope by handle, retaining legacy omissions where permitted.
+
+    Flattened RPC parameters have only the function's handle. A name and
+    checksum used to select such a parameter must identify a single slot.
+    Other identities, including nested array members, may legitimately recur.
+    """
+    fields = {}
+    for handle, name, crc in members:
+        if handle is None and missing:
+            raise InputError(missing)
+        if handle in fields:
+            raise InputError(duplicate)
+        identity = name, crc
+        if identity in unique and identity in fields.values():
+            raise InputError("duplicate top-level parameter declaration")
+        fields[handle] = identity
+    return fields
+
+
+def has_other_typed(row):
+    """A non-integer projection, as individual values or the OTHER_TYPED scan flag."""
+    return (row.get("other_typed", False) is not False or row.get("value_f64") is not None
+            or row.get("value_bool") is not None or row.get("value_str") is not None)
 
 
 def check_typed_column(row, column, reason, *, expected=None):
@@ -69,9 +116,87 @@ def require_u32_keys(ordinal, row, source, *keys):
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
+_FIELD_KEYS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid")
+_CHANNEL_KEYS = (*_FIELD_KEYS, "channel_index")
+
+
+def _invalid_field_key(row, first, keys, optional_clocks=False):
+    for key in keys:
+        value = row[key]
+        if value != first[key]:
+            return key
+        if value is None and (key == "object_net_guid" or optional_clocks and key in ("time_ms", "packet_id")):
+            continue
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            return key
+    # Actor writes have no subobject. GUID zero records an unresolved reference.
+    if row["object_net_guid"] and row["object_net_guid"] == row["actor_net_guid"]:
+        return "object_net_guid"
+    return None
+
+
+def same_coordinates(row, first, *, same_handle=True):
+    """Check each RPC or array member, including its head, before joining.
+
+    An RPC shares one handle throughout. Array leaves have their own.
+
+    Checksums belong to individual parameters. They may be absent, but
+    Python's equality between bool, float and int is never wire evidence.
+    """
+    if _invalid_field_key(row, first, _CHANNEL_KEYS):
+        return False
+    handle, checksum = row["handle"], row["compatible_checksum"]
+    return (type(handle) is int and 0 <= handle <= 0xFFFFFFFF and (not same_handle or handle == first["handle"])
+            and isinstance(row["group_path"], str) and row["group_path"] == first["group_path"]
+            and (checksum is None or type(checksum) is int and 0 <= checksum <= 0xFFFFFFFF))
+
+
+def field_scope(row, scope):
+    """Main fields have neither checkpoint key. Snapshot IDs may repeat across indices."""
+    index, label = row.get("checkpoint_index"), row.get("checkpoint_id")
+    if scope is None:
+        return index is None and label is None
+    return (type(index) is int and 0 <= index <= 0xFFFFFFFF and index == scope
+            and isinstance(label, str) and bool(label))
+
+
+def remember_checkpoint(labels, row):
+    """Validate and remember the one text ID belonging to this checkpoint index."""
+    index, label = row.get("checkpoint_index"), row.get("checkpoint_id")
+    return (index is not None and field_scope(row, index)
+            and labels.setdefault(index, label) == label)
+
+
+def same_array_source(row, parent):
+    """Match physical fields within a single array or registration."""
+    return (same_coordinates(row, parent, same_handle=False)
+            and field_scope(row, parent.get("checkpoint_index"))
+            and row.get("checkpoint_id") == parent.get("checkpoint_id"))
+
+
+def valid_array_index(index):
+    """Match a canonical child ordinal that can fit in a wire array."""
+    return (len(index) <= len(str(MAX_ELEMENTS)) and index.isascii() and index.isdecimal()
+            and (len(index) == 1 or index[0] != "0") and int(index) < MAX_ELEMENTS)
+
+
+def indexed_member(name, root):
+    """Split a replicated array leaf. The wire index is canonical ASCII decimal."""
+    index, _, member = name[len(root) + 1:].partition("].")
+    if not member or not valid_array_index(index):
+        raise InputError(f"invalid {root} index or member")
+    return int(index), member
+
+
 def require_field_clock(ordinal, row):
     """A selected field must have both clocks before entering a history."""
     require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id")
+
+
+def require_field_keys(ordinal, row, *, optional_clocks=False):
+    """Check coordinates used to group property writes and RPC parameters."""
+    if key := _invalid_field_key(row, row, _FIELD_KEYS, optional_clocks):
+        raise InputError(f"fields row {ordinal} has invalid {key}")
 
 
 def packed_guid(value: int) -> bytes:
@@ -96,6 +221,11 @@ def raw_hex(raw):
     return raw.hex()
 
 
+def empty_payload(row):
+    """An empty command carries a zero bit count and no raw buffer."""
+    return type(row["bit_count"]) is int and row["bit_count"] == 0 and row["raw_bits"] is None
+
+
 def valid_window(raw, bit_count, width=None):
     """An exact byte buffer for the declared bit count and optional fixed width."""
     return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
@@ -118,6 +248,18 @@ def finite_vector_text(text):
     """Return an exported vector only if all three coordinates are finite."""
     point = vector_text(text)
     return point if point is not None and all(map(math.isfinite, point)) else None
+
+
+def finite_measurements(values, *, size=None):
+    """Accept finite Arrow numbers only. Booleans and formatted numerals are not coordinates."""
+    if size is not None and (not isinstance(values, (tuple, list)) or len(values) != size):
+        return False
+    return all(type(value) in (int, float) and math.isfinite(value) for value in values)
+
+
+def finite_vectors(*vectors):
+    """Require three finite numeric coordinates in every position, angle or velocity."""
+    return all(finite_measurements(vector, size=3) for vector in vectors)
 
 
 def same_number(left, right):
@@ -174,6 +316,18 @@ def vector_double(text, raw, bit_count):
     return None, "missing"
 
 
+def counted_vector(text, raw, bit_count, counts, nonfinite):
+    """Decode one VectorDouble and account for an alternate source or disagreement."""
+    point, status = vector_double(text, raw, bit_count)
+    if status == "nonfinite":
+        counts[nonfinite] += 1
+    elif status == "disagree":
+        counts["vector rows where typed and raw disagree"] += 1
+    elif status == "raw":
+        counts["vector rows read from raw bits"] += 1
+    return point
+
+
 def require_vector_double(raw, bit_count, width_error, value_error):
     """Require three finite doubles from a complete window, preserving the caller's reasons."""
     point, source = vector_double(None, raw, bit_count)
@@ -214,14 +368,17 @@ class Bits:
         return (value >> shift) & ((1 << width) - 1)
 
     def read(self, width: int) -> int:
-        if width < 0 or width > 64 or self.pos + width > self.end:
+        if type(width) is not int or not 0 <= width <= 64 or self.pos + width > self.end:
             raise WireError(self.TRUNCATED)
         return self._next(width)
 
+    def _require_width(self, width):
+        if type(width) is not int or not 0 <= width <= self.remaining():
+            raise WireError(self.OVERRUN)
+
     def take(self, width: int) -> "Bits":
         """A reader over exactly the next `width` bits, which this one skips."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         sub = object.__new__(type(self))
         sub.raw, sub.pos, sub.end = self.raw, self.pos, self.pos + width
         self.pos += width
@@ -229,8 +386,7 @@ class Bits:
 
     def take_bytes(self, width: int) -> bytes:
         """The next `width` bits as bytes, LSB first from bit 0."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         start = self.pos
         if (start | width) & 7 == 0:
             self.pos += width
@@ -249,13 +405,26 @@ class Bits:
 
     def take_int(self, width: int) -> int:
         """The next `width` bits as an unsigned integer, LSB first."""
-        if width < 0 or width > self.remaining():
-            raise WireError(self.OVERRUN)
+        self._require_width(width)
         return self._next(width)
 
     def i32(self) -> int:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
+
+    def fstring(self, *, terminator="FString lacks its terminator"):
+        """Read one null-terminated archive string, including unaligned fields."""
+        length = self.i32()
+        if not length:
+            return ""
+        unit = 1 if length > 0 else 2
+        width = abs(length) * unit * 8
+        if width > self.remaining():
+            raise WireError(self.TRUNCATED)
+        data = self.take_bytes(width)
+        if data[-unit:] != b"\0" * unit:
+            raise WireError(terminator)
+        return data[:-unit].decode("utf-8" if unit == 1 else "utf-16-le")
 
     def packed(self, *, runaway_first=False) -> int:
         """Unreal SerializeIntPacked, seven value bits and one continue bit.
@@ -301,11 +470,11 @@ class Bits:
     def serialize_int(self, value_max: int) -> int:
         """Unreal FBitReader::SerializeInt: bits LSB first while
         value + mask < value_max, so the width depends on the bits read."""
-        if value_max < 1:
+        if type(value_max) is not int or value_max < 1:
             raise WireError("serialize_int_max")
         # Before the highest set bit of value_max, even an all-ones
         # prefix plus the next mask is strictly below value_max.
-        width = int(value_max).bit_length() - 1
+        width = value_max.bit_length() - 1
         if self.pos + width > self.end:
             self.pos = self.end  # preserve the bitwise reader's short-read position
             raise WireError(self.TRUNCATED)
@@ -321,9 +490,108 @@ class ExactBits(Bits):
 
     REQUIRE_MINIMAL = True
 
+    def check_padding(self, reason):
+        """For a complete raw field, check unused high bits without advancing."""
+        if self.end % 8 and self.raw[-1] >> (self.end % 8):
+            raise WireError(reason)
+
+    def array_indices(self, count, *, index_error="array_index", end_error="array_terminator"):
+        """Read a dense array's one-based indices, then its final zero on exhaustion.
+
+        The route checks the count and consumes one complete element per iteration.
+        Sparse updates use parse_array instead.
+        """
+        if type(count) is not int or count < 0:
+            raise WireError("array_count")
+        for i in range(count):
+            if self.packed() != i + 1:
+                raise WireError(index_error)
+            yield i
+        if self.packed():
+            raise WireError(end_error)
+
+    def member(self, handle, reason="array_member"):
+        """Read an expected one-based member header and isolate its bounded payload."""
+        if type(handle) is not int or not 0 <= handle < 0xFFFFFFFF or self.packed() != handle + 1:
+            raise WireError(reason)
+        return self.take(self.packed())
+
     def finish(self):
         if self.remaining():
             raise WireError("residual_bits")
+
+
+_SCALAR_COLUMN = {"float": "value_f64", "bool": "value_bool", "int": "value_i64",
+                  "ref": "value_i64", "enum": "value_i64", "i64": "value_i64"}
+_SCALAR_BOUNDS = {"ref": (0, 1 << 32), "int": (-(1 << 31), 1 << 31), "enum": (0, 256),
+                  "i64": (-(1 << 63), 1 << 63)}
+_SCALAR_PROJECTIONS = {kind: (column, _VALUE_TYPES[column], *(k for k in VALUE_COLUMNS if k != column))
+                       for kind, column in _SCALAR_COLUMN.items()}
+_packed_reference = lru_cache(maxsize=4096)(packed_guid)
+
+
+def optional_scalar(row, kind, *, allow_double=False):
+    """A typed value or an exact raw fallback for the gunfight and spike views.
+
+    Invalid projections are input errors. A missing or unreadable raw
+    fallback returns None. Callers account for non-finite values separately.
+    """
+    column, expected, a, b, c = _SCALAR_PROJECTIONS[kind]
+    typed = row[column]
+    if (typed is not None and type(typed) is not expected
+            or row[a] is not None or row[b] is not None or row[c] is not None):
+        raise WireError(f"invalid projection for {column}")
+    if typed is not None and kind in _SCALAR_BOUNDS:
+        low, high = _SCALAR_BOUNDS[kind]
+        if not low <= typed < high:
+            raise InputError(f"{column} outside the {kind} range")
+    raw, width = row["raw_bits"], row["bit_count"]
+    if raw is None:
+        return typed, False
+    value = None
+    if valid_window(raw, width):
+        if kind == "ref":
+            if typed is not None:
+                if width == len(raw) * 8 and raw == _packed_reference(typed):
+                    return typed, False
+            else:
+                try:
+                    bits = ExactBits(raw, width)
+                    value = bits.packed()
+                    bits.finish()
+                except WireError:
+                    return None, False
+        elif kind == "int" and width == 32:
+            value, = struct.unpack("<i", raw)
+        elif kind == "i64" and width == 64:
+            value, = struct.unpack("<q", raw)
+        elif kind == "enum" and 0 < width <= 8:
+            value = raw[0] & ((1 << width) - 1)
+        elif kind == "bool" and width == 1:
+            value = bool(raw[0] & 1)
+        elif kind == "float" and (width == 32 or allow_double and width == 64):
+            value, = struct.unpack("<f" if width == 32 else "<d", raw)
+    if typed is not None:
+        if (value is None or not same_number(typed, value)
+                and not (kind == "float" and math.isnan(typed) and math.isnan(value))):
+            raise InputError(f"{column} disagrees with the raw {kind} window")
+        return typed, False
+    return value, value is not None
+
+
+def owner_reference(row):
+    """Check the Owner property, keeping an absent typed owner unknown."""
+    value, _ = optional_scalar(row, "ref")
+    if value and value == row["actor_net_guid"]:
+        raise InputError("Owner cannot be the actor itself")
+    return row["value_i64"]
+
+
+def remember_component(owners, row):
+    """A nonzero component GUID belongs to just one actor within the stream."""
+    obj, actor = row["object_net_guid"], row["actor_net_guid"]
+    if obj and owners.setdefault(obj, actor) != actor:
+        raise InputError(f"conflicting actor for component {obj}")
 
 
 class ArrayBits(Bits):
@@ -373,8 +641,8 @@ def _array_window(raw, bit_count, allowed, canonical, allow_trailer):
         raise InputError("invalid raw array window") from exc
     if not bit_count:
         raise InputError("invalid raw array window")
-    if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
-        raise WireError("array_padding")
+    if canonical:
+        bits.check_padding("array_padding")
     capacity = bits.packed()
     if capacity > MAX_ELEMENTS:
         raise InputError("array capacity exceeds limit")
@@ -405,8 +673,8 @@ def _array_window(raw, bit_count, allowed, canonical, allow_trailer):
 
 
 def exact_ref(raw, width):
-    """A packed ObjectNetGuid that fills its whole leaf."""
-    bits = ArrayBits(raw, width)
+    """A minimally packed ObjectNetGuid that fills its whole leaf."""
+    bits = ExactBits(raw, width)
     value = bits.packed()
     if bits.remaining():
         raise InputError("ObjectNetGuid did not consume its leaf")
@@ -498,15 +766,33 @@ def load_net_guids(export, *columns):
     return out
 
 
+def event_table(path, columns=("group", "time1"), *, optional=(), all_columns=False):
+    """Read projected event evidence in physical order, even for an empty export."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        names = source.schema_arrow.names
+        selected = names if all_columns else [*columns, *(key for key in optional if key in names)]
+        require_projection(source, [*columns, *selected])
+        require_text_columns(source.schema_arrow, "group")
+        return source.read(columns=selected, use_threads=False).select(selected)
+
+
+def event_rows(export, *, all_columns=False):
+    """Full payload evidence for group validation in physical event order."""
+    columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+               "payload_seconds", "raw_payload"]
+    table = event_table(export / "events.parquet", columns, all_columns=all_columns)
+    require_text_columns(table.schema, "payload_name")
+    return column_records(table)
+
+
 def character_deaths(export):
     """Yield physical ordinal, clock and victim for each characterDeath event.
 
     Callers account for missing evidence separately. A populated key must
     have the exported integer type and range before any match or subtraction.
     """
-    columns = ["group", "time1", "word1"]
-    table = read_parquet(export / "events.parquet", columns=columns)
-    for ordinal, row in enumerate(column_records(table.select(columns))):
+    table = event_table(export / "events.parquet", ["group", "time1", "word1"])
+    for ordinal, row in enumerate(column_records(table)):
         if row["group"] == "characterDeath":
             for key in ("time1", "word1"):
                 if row[key] is not None:
@@ -541,29 +827,24 @@ def value_masks(batch, *, with_overlap=False):
     return populated, overlap
 
 
+def _require_text(kind, name):
+    if pa.types.is_dictionary(kind):
+        kind = kind.value_type
+    if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
+        raise InputError(f"expected a string column for {name}")
+
+
 def require_text_columns(schema, *names):
     """Reject non-text labels before casting them to strings for a mask or join."""
     for name in names:
-        kind = schema.field(name).type
-        if pa.types.is_dictionary(kind):
-            kind = kind.value_type
-        if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
-            raise InputError(f"expected a string column for {name}")
+        _require_text(schema.field(name).type, name)
 
 
 def text(batch, name):
     """A batch column as strings, for Arrow-side masks."""
-    return pc.cast(batch.column(name), pa.string())
-
-
-def property_names(column):
-    """Strip the GUID suffix once per distinct name, including in plain exports."""
-    if isinstance(column, pa.ChunkedArray):
-        return pa.chunked_array([property_names(chunk) for chunk in column.chunks], type=pa.string())
-    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
-        column = pc.dictionary_encode(pc.cast(column, pa.string()))
-    names = pc.replace_substring_regex(column.dictionary, PROPERTY_SUFFIX.pattern, "")
-    return names.take(column.indices)
+    column = batch.column(name)
+    _require_text(column.type, name)
+    return pc.cast(column, pa.string())
 
 
 def _string_dictionary(column):
@@ -586,6 +867,43 @@ def text_mask(batch, name, predicate, *args):
         return pa.chunked_array([_dictionary_mask(chunk, predicate, args) for chunk in column.chunks],
                                 type=pa.bool_())
     return _dictionary_mask(column, predicate, args)
+
+
+def field_pairs(pairs):
+    """Match exact non-null (group_path, field_name) pairs.
+
+    Give each group a bit. A name can be valid in several groups.
+    Evaluate both on the local dictionary, preserving each row's alignment.
+    """
+    groups, names = {}, {}
+    for group, name in pairs:
+        flag = groups.setdefault(group, 1 << len(groups))
+        names[name] = names.get(name, 0) | flag
+    if len(groups) > 64:
+        raise ValueError("field_pairs supports at most 64 distinct groups")
+    dtype = pa.uint8() if len(groups) <= 8 else pa.uint64()
+
+    def flags(batch, name, lookup):
+        column = batch.column(name)
+        if _string_dictionary(column):
+            return string_codes(column, lambda word: lookup.get(word, 0), dtype)
+        keys = pa.array(list(lookup), pa.string())
+        indices = pc.index_in(text(batch, name), keys)
+        return pa.array(list(lookup.values()), dtype).take(indices)
+
+    def mask(batch):
+        left = flags(batch, "group_path", groups)
+        right = flags(batch, "field_name", names)
+        return pc.fill_null(pc.not_equal(pc.bit_wise_and(left, right), pa.scalar(0, dtype)), False)
+
+    return mask
+
+
+def owner_or_group(batch, groups):
+    """Actor-level Owner writes plus the requested component groups, even unnamed fields."""
+    owners = text_mask(batch, "field_name", pc.equal, "Owner")
+    owner = pc.and_(pc.fill_null(owners, False), pc.is_null(batch.column("object_net_guid")))
+    return pc.or_(owner, text_mask(batch, "group_path", pc.is_in, groups))
 
 
 def _dictionary_mask(column, predicate, args):
@@ -661,13 +979,18 @@ def column_values(column, intern=None):
 
 def column_rows(table):
     """Tuples in projection order, sharing repeated dictionary strings."""
+    if not table.num_columns:
+        return repeat((), table.num_rows)
     return zip(*(column_values(column) for column in table.columns), strict=True)
 
 
 def column_records(table, names=None):
     """Like table.to_pylist(), yielding one record at a time after projection."""
-    if names is None:
-        names = table.column_names
+    names = table.column_names if names is None else tuple(names)
+    if len(names) != table.num_columns:
+        raise ValueError("record labels must match the projection width")
+    if len(set(names)) != len(names):
+        raise KeyError("ambiguous record labels")
     for row in column_rows(table):
         yield dict(zip(names, row, strict=True))
 
@@ -686,6 +1009,35 @@ def uint32_column(column, name, source):
     raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
 
 
+def require_selected_keys(batch, selected, required, nullable=()):
+    """Validate field coordinates without checking unrelated rows.
+
+    Native uint32 columns already establish the range. For older exports,
+    select before casting so even a negative foreign value is irrelevant.
+    """
+    keys = (*required, *nullable)
+    pair = "actor_net_guid" in keys and "object_net_guid" in keys
+    guids = {}
+    for key in keys:
+        values = batch.column(key)
+        identity = pair and key in ("actor_net_guid", "object_net_guid")
+        if not identity and values.type == pa.uint32() and (not values.null_count or key in nullable):
+            continue
+        hits = values.filter(selected)
+        if pa.types.is_dictionary(hits.type):
+            hits = pc.dictionary_decode(hits)
+        if key in required and hits.null_count:
+            raise InputError(f"fields.parquet has a null {key}")
+        if len(hits) > hits.null_count:
+            checked = uint32_column(hits, key, "fields")
+            if identity:
+                guids[key] = checked
+    if len(guids) == 2:
+        actor, obj = guids["actor_net_guid"], guids["object_net_guid"]
+        if pc.any(pc.and_(pc.not_equal(obj, 0), pc.equal(actor, obj))).as_py():
+            raise InputError("fields.parquet has a self-referential object_net_guid")
+
+
 def movement_key(batch, name):
     """Check a movement coordinate before arithmetic or key comparisons."""
     column = uint32_column(batch[name], name, "movement")
@@ -700,7 +1052,7 @@ def require_checkpoint_keys(table, *columns):
             raise InputError(f"null {column} in a checkpoint table")
 
 
-def _checkpoint_coordinate(table, name):
+def checkpoint_coordinate(table, name):
     """A checkpoint join coordinate is a u32 even in a wider Parquet column."""
     values = table[name]
     if values.type == pa.uint32():
@@ -729,15 +1081,18 @@ def pack_u32_keys(scope, ordinal):
 
 def _checkpoint_join_keys(table, keys):
     """Pack the two checked u32s, keeping the path index as an independent witness."""
-    scope = _checkpoint_coordinate(table, keys[0])
-    ordinal = _checkpoint_coordinate(table, keys[1])
+    scope = checkpoint_coordinate(table, keys[0])
+    ordinal = checkpoint_coordinate(table, keys[1])
     if len(keys) == 3:
-        _checkpoint_coordinate(table, keys[2])
+        checkpoint_coordinate(table, keys[2])
     return pack_u32_keys(scope, ordinal)
 
 
 def _selected_checkpoint_groups(groups, keys, select, slots):
     require_checkpoint_keys(groups, *keys, "group_path")
+    require_text_columns(groups.schema, "group_path")
+    if slots:
+        checkpoint_coordinate(groups, "declared_slots")
     packed = _checkpoint_join_keys(groups, keys)
     # A duplicate in another path can still invalidate a selected group.
     counts = pc.value_counts(packed)
@@ -751,7 +1106,23 @@ def _selected_checkpoint_groups(groups, keys, select, slots):
     return selected, conflicts
 
 
-def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
+def checkpoint_labels(table, labels, selected=None):
+    """A single label per index. Legacy tables can omit the label entirely."""
+    indices = checkpoint_coordinate(table, "checkpoint_index")
+    if indices.null_count:
+        raise InputError("null checkpoint_index")
+    if "checkpoint_id" not in table.schema.names:
+        return
+    require_text_columns(table.schema, "checkpoint_id")
+    identities = pa.table({"index": indices, "label": pc.cast(table["checkpoint_id"], pa.string())})
+    if selected is not None:
+        identities = identities.filter(selected)
+    for index, label in column_rows(identities.group_by(["index", "label"], use_threads=False).aggregate([])):
+        if not label or labels.setdefault(index, label) != label:
+            raise InputError("invalid or conflicting checkpoint_id")
+
+
+def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None, labels=None):
     """Return selected groups and the checkpoint indices with conflicting joins.
 
     Match by ordinal, cross-checking the path index. Some readers accept a
@@ -772,18 +1143,28 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         field_columns = [*field_keys, "handle", "rendered_name"]
         if checksum:
             field_columns.append("compatible_checksum")
+        slots = slots or "declared_slots" in g.schema_arrow.names
         if slots:
             group_columns.append("declared_slots")
+        check_slot = "slot" in f.schema_arrow.names
+        if check_slot:
+            field_columns.append("slot")
         for source, names in ((g, group_columns), (f, field_columns)):
             if missing := set(names).difference(source.schema_arrow.names):
                 raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
-        selected, conflicts = _selected_checkpoint_groups(
-            g.read(columns=group_columns, use_threads=False), group_keys, select, slots
-        )
+        require_text_columns(f.schema_arrow, "rendered_name")
+        labels = {} if labels is None else labels
+        groups = g.read(columns=[*group_columns, "checkpoint_id"], use_threads=False)
+        checkpoint_labels(groups, labels)
+        selected, conflicts = _selected_checkpoint_groups(groups.select(group_columns), group_keys, select, slots)
         wanted = pa.array(list(selected), pa.uint64())
         by_index = list(selected.values())
-        for batch in f.iter_batches(columns=field_columns, use_threads=False):
+        for batch in f.iter_batches(columns=[*field_columns, "checkpoint_id"], use_threads=False):
+            checkpoint_labels(batch, labels)
             require_checkpoint_keys(batch, *field_columns)
+            for name in ("handle", "compatible_checksum", "slot"):
+                if name in field_columns:
+                    checkpoint_coordinate(batch, name)
             keys = _checkpoint_join_keys(batch, field_keys)
             if not selected:
                 continue
@@ -799,7 +1180,13 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
                         conflicts.add(group.scope)
                         continue
                     row = row[1:]
-                group.fields.append(row)
+                # Full checkpoint declarations carry both a slot and its
+                # handle. Even a familiar name on a different slot is invalid.
+                if ((check_slot and row[-1] != row[0])
+                        or group.slots is not None and row[0] >= group.slots):
+                    conflicts.add(group.scope)
+                    continue
+                group.fields.append(row[:-1] if check_slot else row)
     return selected.values(), conflicts
 
 
@@ -828,6 +1215,33 @@ def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_col
     return out
 
 
+def unique_names(pairs):
+    """Keep the sole non-null label per GUID and report every conflict once."""
+    names, conflicts = {}, set()
+    for guid, name in pairs:
+        if name is None:
+            names.setdefault(guid, None)
+        elif not isinstance(name, str):
+            raise InputError("invalid actor or registry path")
+        elif guid not in conflicts:
+            old = names.get(guid)
+            if old is not None and old != name:
+                conflicts.add(guid)
+                names[guid] = None
+            else:
+                names[guid] = name
+    return names, conflicts
+
+
+def actor_class_names(export):
+    """Per-GUID actor classes and conflicts, ignoring null closing paths."""
+    table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
+    guids = uint32_column(table["actor_net_guid"], "actor_net_guid", "actors")
+    if guids.null_count:
+        raise InputError("actors.parquet has a null actor_net_guid")
+    return unique_names(zip(column_values(guids), column_values(table["class_path"]), strict=True))
+
+
 def selected_guid_names(export, guids, *, actors=False):
     """Selected registry paths or actor classes, preserving repeats and null names."""
     if actors:
@@ -838,6 +1252,14 @@ def selected_guid_names(export, guids, *, actors=False):
     table = read_selected(path, [key, name], lambda b: pc.is_in(b[key], value_set=wanted),
                           u32_keys=(key,))
     return zip(table[key], table[name], strict=True)
+
+
+def _statistic_index(source, name):
+    """Row group metadata indexes Parquet leaves, not top-level Arrow fields."""
+    require_projection(source, (name,))
+    schema = source.schema
+    matches = [i for i, leaf in enumerate(schema.names) if leaf == name and schema.column(i).path == name]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _row_group_outside(group, index, low, high):
@@ -858,7 +1280,13 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
     """
     if not len(positions):
         return
-    hits = batch.take(positions)
+    if batch.num_columns:
+        hits = batch.take(positions)
+    else:
+        # With no columns, take skips bounds checks and Table loses the
+        # result length. A null array costs no value or validity buffer.
+        checked = pa.nulls(batch.num_rows).take(positions)
+        hits = pa.record_batch([checked], names=["_"]).select([])
     names = hits.schema.names
     if tuple_columns is not None and names != tuple_columns:
         hits = hits.select(tuple_columns)
@@ -866,9 +1294,8 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
 
 
 def _numbered_rows(hits, positions, ordinal, names=None):
-    for at, row in zip(positions.to_numpy().tolist(), column_rows(hits), strict=True):
-        if names is not None:
-            row = dict(zip(names, row, strict=True))
+    rows = column_rows(hits) if names is None else column_records(hits, names)
+    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
         yield ordinal + at, row
 
 
@@ -882,7 +1309,7 @@ class _PendingSelection:
     def _select(self, batch):
         if self._error is None:
             try:
-                return self._mask(batch)
+                return _checked_mask(batch, self._mask(batch))
             except (KeyError, pa.ArrowException) as exc:
                 self._error = exc.with_traceback(None)
         return pa.repeat(False, batch.num_rows)
@@ -913,6 +1340,14 @@ def _compact_batch(batch):
     return pa.RecordBatch.from_arrays(columns, names=batch.schema.names) if changed else batch
 
 
+def _presence_columns(columns, presence):
+    if presence is None:
+        return columns
+    if columns is None or presence[0] in columns:
+        raise ValueError("presence requires explicit columns and a distinct label")
+    return [*columns, *presence[1]]
+
+
 def _with_presence(batch, columns, presence, *, allow_missing=False):
     """Project selected columns plus a bit for any populated optional input."""
     label, optional = presence
@@ -940,7 +1375,7 @@ class PendingTuples(_PendingSelection):
         super().__init__(mask)
         self.columns = tuple(columns)
         self.presence = presence
-        self.read_columns = self.columns if presence is None else (*self.columns, *presence[1])
+        self.read_columns = tuple(_presence_columns(self.columns, presence))
         if not self.columns:
             raise ValueError("columns required")
         self._remaining = limit_bytes
@@ -994,26 +1429,31 @@ class PendingTuples(_PendingSelection):
             raise self._error
 
 
-def _collect_rows(batch, ordinal, primary, collect, primary_columns):
-    def checked(mask):
-        if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
-                or len(mask) != batch.num_rows):
-            raise ValueError("expected one boolean per input row")
-        return mask
+def _checked_mask(batch, mask):
+    if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
+            or len(mask) != batch.num_rows):
+        raise ValueError("expected one boolean per input row")
+    return mask
 
-    masks, sparse = [checked(primary)], []
+
+def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, presence):
+    masks, sparse = [primary], []
     for pending in collect:
         if isinstance(pending, PendingTuples):
             if not pending.overflow:
-                pending._append(batch, ordinal, checked(pending._select(batch)))
+                pending._append(batch, ordinal, pending._select(batch))
         else:
             sparse.append(pending)
-            masks.append(checked(pending._select(batch)))
-    if primary_columns is not None:
+            masks.append(pending._select(batch))
+    if not sparse:
+        positions = pc.indices_nonzero(primary)
+        if presence is not None and len(positions):
+            batch = _with_presence(batch, primary_columns, presence, allow_missing=order is None)
+    if presence is None and primary_columns is not None:
         # A legacy export may omit optional columns from either projection.
         batch = batch.select([i for i, name in enumerate(batch.schema.names) if name in primary_columns])
     if not sparse:
-        yield from rows_at(batch, pc.indices_nonzero(primary), ordinal)
+        yield from rows_at(batch, positions, ordinal, tuple_columns=order)
         return
     union = primary
     for mask in masks[1:]:
@@ -1032,12 +1472,14 @@ def _collect_rows(batch, ordinal, primary, collect, primary_columns):
             yield item
 
 
-def iter_text_matches(path, columns, **labels):
+def iter_text_matches(path, columns, /, *, optional=(), **labels):
     """Probe sparse row groups by label before reading the payload columns.
 
-    Each label is one string or an iterable of accepted strings. Yield the
-    physical ordinal and a row containing both payload and label columns.
-    Require the complete projection even when the file has no matching rows.
+    Each label is one string or an iterable of accepted strings. The file
+    path is positional so the registry's path column can also be a filter.
+    Yield the physical ordinal and both payload and label columns.
+    Require every named label and payload column even on empty inputs.
+    Return additional optional columns where the source carries them.
     """
     if not labels:
         raise ValueError("expected at least one text filter")
@@ -1052,23 +1494,28 @@ def iter_text_matches(path, columns, **labels):
         return matches
 
     projection = list(dict.fromkeys([*columns, *labels]))
-    return iter_selected(path, projection, selected, probe_columns=list(labels), require_columns=True)
+    return iter_selected(path, [*projection, *optional], selected, probe_columns=list(labels),
+                         require_columns=projection, text_columns=tuple(labels))
 
 
-def require_projection(source, columns):
-    """Check required columns even if a Parquet reader yields no batches."""
+def require_projection(source, columns, *, optional=False):
+    """Check projected names even if the reader yields no batches. Optional names may be absent."""
     schema = source.schema_arrow
-    required = set(columns)
-    missing = required.difference(schema.names)
-    if missing:
+    names = schema.names
+    if optional and len(set(names)) == len(names):
+        return
+    required = set(names if columns is None else columns)
+    missing = required.difference(names)
+    if missing and not optional:
         raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
-    ambiguous = [name for name in required if schema.get_field_index(name) < 0]
+    ambiguous = [name for name in required - missing if schema.get_field_index(name) < 0]
     if ambiguous:
         raise KeyError(f"ambiguous Parquet columns: {', '.join(sorted(ambiguous))}")
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False, require_columns=False, collect=(), presence=None):
+                  as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=(),
+                  fill_missing=()):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -1084,44 +1531,56 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     projected columns for wide rows. `as_tuple` yields each row as a tuple in
     the requested column order. A missing column on a selected batch is an
     error in this mode because it would shift every following value.
-    Set `require_columns` to check the projection even for an empty result.
-    Other readers may deliberately request optional fields for old exports.
+    Set `require_columns` to True to check the projection even on an empty
+    result, or pass the required subset alongside optional columns.
+    `text_columns` also checks the types of specific labels before filtering.
+    For old exports, `fill_missing` lists optional columns to append as
+    nulls before the main mask and projection. Probes and required columns
+    still need real data. By default, missing optional dict keys are omitted.
 
     For presence=(label, names), append one Boolean indicating whether any
     of those optional columns has a non-null value. The mask sees the input
     columns and the result retains only this flag alongside the projection.
     For a full scan, pass PendingRows or PendingTuples filters in collect.
     PendingTuples columns widen the scan without adding keys to primary
-    row dicts. Drain the pending selections after consuming this iterator.
+    row dicts. They can share a tuple or presence projection because their
+    filters run on the original columns. Drain them after the iterator.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
-    if presence is not None and (columns is None or collect):
-        raise ValueError("presence requires explicit columns and no primary collection")
-    if collect and (window is not None or probe_columns is not None or as_tuple):
-        raise ValueError("collect requires a full scan yielding dicts")
+    read_columns = _presence_columns(columns, presence)
+    if collect and (window is not None or probe_columns is not None):
+        raise ValueError("collect requires a full scan")
+    if (as_tuple or presence) and any(not isinstance(p, PendingTuples) for p in collect):
+        raise ValueError("tuple and presence projections require PendingTuples collectors")
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        if require_columns and columns is not None:
-            require_projection(source, columns)
-        primary_columns = None
-        if collect and columns is not None:
-            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
-                                  for name in pending.read_columns if name not in columns)
-            if extra:
-                primary_columns = set(columns)
-                columns = [*columns, *extra]
+        require_projection(source, columns, optional=require_columns is not True)
+        if require_columns and require_columns is not True and columns is not None:
+            require_projection(source, require_columns)
+        missing = ()
+        if fill_missing:
+            if columns is None or not set(fill_missing) <= set(columns):
+                raise ValueError("fill_missing requires projected columns")
+            missing = tuple(dict.fromkeys(k for k in fill_missing if k not in source.schema_arrow.names))
+            require_projection(source, set(fill_missing) - set(missing))
+        if text_columns:
+            require_text_columns(source.schema_arrow, *(k for k in text_columns if k not in missing))
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
-        read_columns = columns
-        if presence is not None:
-            read_columns = [*columns, *presence[1]]
-            if as_tuple:
+            if presence is not None:
                 order.append(presence[0])
+        primary_columns = columns if presence is not None else None
+        if collect and read_columns is not None:
+            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
+                                  for name in pending.read_columns if name not in read_columns)
+            if extra:
+                primary_columns = columns
+                read_columns = [*read_columns, *extra]
         for ordinal, batch, selected in selected_batches(
-                source, read_columns, mask, window, probe_columns, batch_size=batch_size):
+                source, read_columns, mask, window, probe_columns, batch_size=batch_size, missing=missing):
             if collect:
-                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns)
+                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns, order, presence)
             else:
                 # indices_nonzero ignores nulls, like filter's default drop.
                 positions = pc.indices_nonzero(selected)
@@ -1133,7 +1592,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
             del batch, selected
 
 
-def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
+def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536, missing=()):
     """Yield physical base ordinal, projected batch and mask from an open ParquetFile.
 
     As in iter_selected, time windows and probes can skip whole row groups.
@@ -1143,8 +1602,7 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
     if window is None and probe_columns is None:
         plan = [None]  # one stream over every row group
     else:
-        index = (source.schema_arrow.names.index(window[0])
-                 if window is not None else None)
+        index = _statistic_index(source, window[0]) if window is not None else None
         if probe_columns is not None:
             require_projection(source, probe_columns)
         plan = range(source.num_row_groups)
@@ -1156,7 +1614,7 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
                 ordinal += meta.num_rows
                 continue
             if probe_columns is not None:
-                if not any(pc.any(mask(probe)).as_py() for probe in source.iter_batches(
+                if not any(pc.any(_checked_mask(probe, mask(probe))).as_py() for probe in source.iter_batches(
                         batch_size=65536, columns=probe_columns, use_threads=False,
                         row_groups=[group])):
                     ordinal += meta.num_rows
@@ -1164,6 +1622,10 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
             options["row_groups"] = [group]
         for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                          use_threads=False, **options):
-            yield ordinal, batch, mask(batch)
+            if missing:
+                nulls = pa.nulls(batch.num_rows)
+                batch = pa.RecordBatch.from_arrays([*batch.columns, *([nulls] * len(missing))],
+                                                   names=[*batch.schema.names, *missing])
+            yield ordinal, batch, _checked_mask(batch, mask(batch))
             ordinal += batch.num_rows
             del batch

@@ -2,7 +2,7 @@
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import cellular_grid as cg
 import cellular_neighbors as neighbors
 from cellular_fixtures import BUILD, DECL, P, T, actor, grid
@@ -36,6 +36,13 @@ class NeighborTests(unittest.TestCase):
         empty = data(valid=False)
         self.assertIsNone(empty["nodes"])
         self.assertIsNone(empty["max_matches_state_3"])
+
+    def test_bad_spawn_types_have_no_world_frame(self):
+        for key in ("spawn_x", "spawn_y", "spawn_yaw"):
+            for bad in (False, "0"):
+                with self.subTest(key=key, bad=bad):
+                    opened = actor(T, **{key: bad}).opens[200]
+                    self.assertIsNone(neighbors._frame(opened))
 
     def test_all_quarter_turns_and_negative_yaw(self):
         for angle, q, xy in ((0., 0, (210., 20.)), (44., 0, (210., 20.)), (46., 1, (10., 220.)),

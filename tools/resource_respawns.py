@@ -10,18 +10,16 @@ import pyarrow.compute as pc
 from combat_reports import _typed
 from continuous_values import scalar
 from effect_links import witness
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
-from extract_section_observations import FIELDS
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
 ITEM = ("/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/"
         "Ability_Smonk_E_MapTargetSmokeV2.Ability_Smonk_E_MapTargetSmokeV2_C")
 LIFE = ("RespawnNumber", 1835148649)
-ULTIMATE = "EReplayEventGroup::CharacterUltimateUsed"
 OBSERVED = BUILDS - {"++Ares-Core+release-" + version for version in ("12.10", "12.11", "13.00")}
 DIRECT = frozenset(f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C" for agent in (
     "AggroBot", "BountyHunter", "Breach", "Cable", "Cashew", "Clay", "Deadeye", "Grenadier",
@@ -47,8 +45,8 @@ class BodySignals:
     def _value(self, row):
         a, obj = row["actor_net_guid"], row["object_net_guid"]
         r = self.roster
-        actor = r.actors.at(a, row)
-        if (a not in self.bodies or not actor or a & 1 or row["channel_index"] != actor["channel_index"]
+        actor = r.actors.on_channel(row)
+        if (a not in self.bodies or not actor or a & 1
                 or not obj or obj & 1 or r.registry.get(obj) != ("InventoryComponent", a)):
             raise WireError("resource_life_actor")
         if (r.build not in self.builds or row["group_path"] != INVENTORY or row["handle"] != self.handle
@@ -83,12 +81,12 @@ class BodySignals:
         return result
 
     def event(self, i, row):
-        if row["group"] != "characterUltimateUsed" and row["payload_name"] != ULTIMATE:
+        if not event_candidate(row, "characterUltimateUsed"):
             return None
         a = row["word0"]
         if a not in self.bodies:
             return None
-        issue = validate_event_payload(row, 1, 11, ULTIMATE) if row["group"] == "characterUltimateUsed" else "group"
+        issue = event_issue(row, "characterUltimateUsed", "group")
         result = dict(event_row_ordinal=i, actor_net_guid=a, time_ms=row["time1"], status=issue or "decoded")
         if not issue:
             self.ults[a].append(result)

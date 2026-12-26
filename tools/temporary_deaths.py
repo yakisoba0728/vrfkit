@@ -6,7 +6,7 @@ from continuous_effects import PREFIX, same_coordinates
 from continuous_values import small
 from damage_arrays import LIFE
 from damage_calls import read_value
-from inventory_slots import reference
+from inventory_slots import row_reference
 import life_calls
 import temporary_sections as sections
 from temporary_signatures import DIRECT, OLD, POINT, ROUTES, fields
@@ -33,8 +33,7 @@ def _placeholder(row):
     if bits.read(n) or 1 + (y if y >= 0 else ~y).bit_length() != n or (n == 1 and y):
         raise WireError("down_origin")
     bits.finish()
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("down_padding")
+    bits.check_padding("down_padding")
     return n
 
 
@@ -70,7 +69,7 @@ def _outer(args):
     equip = None
     if gun:
         _typed(gun, "value_i64")
-        equip = reference(gun["raw_bits"], gun["bit_count"], gun["value_i64"])
+        equip = row_reference(gun)
         if not equip or equip & 1 or gun["bit_count"] not in (16, 24):
             raise WireError("down_equippable")
     recover = args.pop("bRecoversInstantly", None)

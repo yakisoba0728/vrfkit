@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import firing_geometry as geometry
 
 X, Y = (1., 0., 0.), (0., -1., 0.)
@@ -34,6 +34,18 @@ def compare(shot=None, damage=None, registry=REGISTRY):
 
 
 class VectorTests(unittest.TestCase):
+    def test_missing_or_nonfinite_axes_cannot_establish_a_match_or_a_ray(self):
+        for bad in ((1., 0.), (1., 0., 0., 0.), (1., 0., math.nan), (1., 0., math.inf)):
+            for quantized in (False, True):
+                for position in range(3):
+                    args = [ZERO, X, (100., 0., 0.)]
+                    args[position] = bad
+                    with self.subTest(bad=bad, position=position, quantized=quantized):
+                        self.assertIsNone(geometry.interval(*args, quantized=quantized))
+            with self.subTest(bad=bad):
+                self.assertFalse(geometry._agrees(X, bad, 32767))
+                self.assertFalse(geometry._agrees(bad, X, 32767))
+
     def test_saturated_direction_is_not_a_metric_ray(self):
         lower = -32768 / 32767
         for observed in ((lower, lower, 1.), (1., lower, 1.), (1., 1., 1.)):

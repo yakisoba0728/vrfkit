@@ -12,17 +12,16 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
-from domain_report import source_files
+from atomic_io import ndjson_files, run_report_cli, staged_output
+from domain_report import Report, source_files
 import combat_stream as stream
 from continuous_effects import split_calls
 from damage_arrays import LIFE
 import damage_calls as damage
-from extract_section_observations import FIELDS
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import PendingTuples, WireError, iter_selected, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
 SOURCES = source_files(__file__)
@@ -126,21 +125,13 @@ def _call(rows, component, hits):
     return dict(item, status="decoded")
 
 
-class Health:
+class Health(Report):
     def __init__(self, roster, files):
-        self.roster, self.files = roster, files
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
+        super().__init__(files, COUNTS)
+        self.roster = roster
         self.functions = Counter(dict.fromkeys(FUNCTIONS, 0))
-        self.reasons = Counter()
         self.sections = Sections(roster.registry)
         self.intervals = Intervals()
-
-    def emit(self, name, item):
-        self.counts[name] += 1
-        if item.get("status", "decoded") != "decoded":
-            self.reasons[item["status"]] += 1
-            self.counts["rejected"] += 1
-        write_line(self.files[name], item)
 
     def _read(self, export, pending):
         args = self.roster.build, self.roster.declared, self.roster.registry, self.roster.actors
@@ -209,9 +200,8 @@ def write(export, stage, *, pending=None):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Health(roster, files)
         report.run(export, pending)
-    return {"schema_version": 1, "replay_build": roster.build, "counts": report.counts,
-            "rejection_reasons": report.reasons, "decoded_functions": report.functions, "balance_tolerance": EPSILON,
-            **report_hashes(stage, SOURCES)}
+    return report.receipt(stage, SOURCES, roster.build,
+                          decoded_functions=report.functions, balance_tolerance=EPSILON)
 
 
 def extract(export, out):

@@ -59,6 +59,18 @@ ROUND_RESULTS_BREAK = dict(
 
 
 class InvariantTests(unittest.TestCase):
+    def test_passing_check_count_does_not_depend_on_reading_the_source(self):
+        failed = guard.invariants(dict(HEALTHY, rounds_objective=0, players=0, damage_dealt=0.0))
+        self.assertEqual([s.split()[0] for s in failed], ["R1", "R2", "R3", "R4", "R5"])
+        with mock.patch("inspect.getsource", side_effect=OSError("source unavailable")):
+            self.assertEqual(guard.invariant_count(), len(failed))
+
+    def test_a_replay_map_cannot_name_an_empty_build_or_nul_path(self):
+        for key, path in (("", "test.vrf"), (" ", "test.vrf"), ("x\0", "test.vrf"), ("x", "y\0.vrf")):
+            with self.subTest(key=key, path=path), self.assertRaisesRegex(ValueError, "replays"):
+                guard._replay_map({"replays": {key: path}}, Path("baseline.json"))
+
+
     def test_a_healthy_run_violates_nothing(self):
         self.assertEqual(guard.invariants(HEALTHY), [])
 
@@ -612,6 +624,25 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(written["replays"], replays)
                 self.assertEqual(set(written["metrics"]), {"custom"})
 
+    def test_update_cannot_pin_invalid_replay_names_even_outside_the_selection(self):
+        baseline = self.root / "replays.json"
+        # The exporter is allowed to read files without an extension, but a
+        # replay label saved in a metrics baseline must pass its schema check.
+        bad = self.root / "wrong.bin"
+        bad.write_bytes(self.replay.read_bytes())
+        for name, label in (("test", str(bad)), ("other", "bad.zip"),
+                            ("other", ""), ("other", "directory.vrf\\")):
+            replays = {"test": str(self.replay), name: label}
+            original = json.dumps({"replays": replays, "metrics": {name: HEALTHY}}).encode()
+            baseline.write_bytes(original)
+            with self.subTest(name=name, label=label), mock.patch.object(
+                    guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as run:
+                code, output = self.run_main(["--baseline", baseline, "--update"])
+                self.assertEqual(code, 2, output)
+                self.assertIn(f"replays.{name} must name a .vrf file", output)
+                run.assert_not_called()
+                self.assertEqual(baseline.read_bytes(), original)
+
     def test_scoped_update_refuses_invalid_unselected_stored_records(self):
         replays = {"test": str(self.replay), "other": str(self.replay)}
         baseline = self.root / "bad.json"
@@ -643,6 +674,28 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 0, output)
         written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(written["metrics"], {"test": guard.extract(RAW_METRICS), "other": HEALTHY})
+
+    def test_matching_single_team_scores_cannot_pass_as_a_healthy_run(self):
+        fresh = copy.deepcopy(RAW_METRICS)
+        fresh["objective"]["team_score"] = {"Blue": 6}
+        baseline = self.root / "missing_team.json"
+        baseline.write_text(json.dumps({"metrics": {"test": guard.extract(fresh)}}), encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(fresh, "ok", "")):
+            code, output = self.run_main(["--baseline", baseline])
+        self.assertEqual(code, 1, output)
+        self.assertIn("team_score", output)
+
+    def test_scoped_update_cannot_preserve_an_invariant_breach(self):
+        baseline = self.root / "bad_old_score.json"
+        replays = {"test": str(self.replay), "other": str(self.replay)}
+        original = json.dumps({"replays": replays, "metrics": {"other": dict(HEALTHY, rounds_rpc=0)}})
+        baseline.write_text(original, encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as work:
+            code, output = self.run_main(["--baseline", baseline, "--update"])
+        self.assertEqual(code, 2, output)
+        self.assertIn("R2", output)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), original)
+        work.assert_not_called()
 
     def test_update_refuses_a_malformed_fresh_team_score_shape(self):
         fresh = copy.deepcopy(RAW_METRICS)

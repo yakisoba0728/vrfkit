@@ -3,7 +3,6 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import signal
 import sys
 from types import SimpleNamespace
@@ -463,6 +462,14 @@ class EquivalenceTests(TempDirTestCase):
             with self.assertRaises(ValueError):
                 bench.fingerprint(directory, log, False, 6)
 
+    def test_bad_checkpoint_suffix_trailing_bytes_movement_or_tallies_invalidate_sample(self):
+        directory, log = self.make_export(True)
+        for key in ("cp_rpc_suffix_bits_dropped", "cp_trailing_bytes", "movement_component_streams",
+                    "cp_movement_component_input_headers", "cp_sink_actor_opens", "rpcs_emitted"):
+            log.write_text(valid_log(True, **{key: 1}), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.fingerprint(directory, log, True, 6)
+
     def test_printed_network_errors_invalidate_an_otherwise_clean_sample(self):
         directory, log = self.make_export()
         for key in (*sc.NET_ZERO, "rpc_payloads_lost"):
@@ -612,6 +619,28 @@ class MainTests(TempDirTestCase):
         self.assertNotEqual(report["provenance_before"]["input"], report["provenance_after"]["input"])
         self.assertIsNone(report["comparison"])
 
+    def test_inconsistent_worker_results_never_reach_the_public_report(self):
+        exe = self.executable("baseline")
+        data = {"wall_seconds": 1.0, **bench.resource_metrics(None, 1.0, "Linux")}
+        worker = {"status": "completed", "exit_code": 0, "measurements": data}
+        valid = {"tables": {}, "manifest_sha256": "a", "counters": {}, "output_bytes": 1, "parquet_bytes": 1}
+        args = SimpleNamespace(checkpoints=False, low_resource=False, timeout=10, keep_exports=False)
+        for bad in ({"exit_code": False}, {"status": "private/path"},
+                    {"measurements": data | {"unrecognized": "private/path"}},
+                    {"measurements": data | {"io_input_blocks": 0.5}},
+                    {"measurements": data | {"cpu_total_seconds": 3.0, "cpu_user_seconds": 1.0,
+                                               "cpu_system_seconds": 1.0, "cpu_utilization_percent": 200.0}},
+                    {"measurements": data | {"cpu_total_seconds": 2.0, "cpu_user_seconds": 1.0,
+                                               "cpu_system_seconds": 1.0, "cpu_utilization_percent": 300.0}}):
+            with (self.subTest(bad=bad), mock.patch.object(bench, "run_worker", return_value=worker | bad),
+                  mock.patch.object(bench, "fingerprint", return_value=valid)):
+                args.work_dir = self.tmp()
+                sample, failure, _ = bench._run_sample(args, {"baseline": exe, "input": self.replay},
+                                                        6, ("measured", 0, "baseline"), None)
+                self.assertNotIn("private/path", json.dumps(sample))
+                self.assertIsNotNone(failure)
+                self.assertFalse(sample["valid"])
+
     def test_invalid_arguments_never_start_an_export(self):
         exe = self.executable("baseline")
         saved = self.root / "saved.json"
@@ -622,7 +651,7 @@ class MainTests(TempDirTestCase):
         common = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
                   "--replay", str(self.replay), "--output", str(self.root / "report.json"),
                   "--work-dir", str(self.root / "private-work")]
-        for extra in (["--repeats", "0"], ["--warmups", "-1"], ["--timeout", "nan"],
+        for extra in (["--repeats", "0"], ["--warmups", "-1"], ["--timeout", "nan"], ["--timeout", "1e30"],
                       ["--output", str(disguised / saved.name)],
                       ["--work-dir", str(disguised / saved.name)],
                       ["--timeout", "0"], ["--output", str(self.replay)],

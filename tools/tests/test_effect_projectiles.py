@@ -138,6 +138,14 @@ class ProjectileTests(unittest.TestCase):
             self.assertIsNone(call(change={index: {"raw_bits": packed(80)}}, fields={55: (index, {})})[0])
             self.assertEqual(call(fields={55: (index, {})})[0]["ability_at_stop"][index - 10], 55)
 
+    def test_conflicting_instigator_projections_invalidate_the_latest_witness(self):
+        for change in ({"value_bool": False}, {"value_str": ""}, {"value_f64": 20.}, {"channel_index": 7.}):
+            with self.subTest(change=change):
+                result, _, records = call(fields={35: (31, change)})
+                self.assertIsNone(result)
+                self.assertIsNone(records[35]["value"])
+                self.assertNotEqual(records[35]["status"], "decoded")
+
     def test_bad_instigator_breaks_the_series_and_keeps_the_window(self):
         self.assertEqual(call(build="later")[2][31]["status"], "source_actor")
         path = GUIDE + "Ability_Guide_E_HawkFlash.Ability_Guide_E_HawkFlash_C"

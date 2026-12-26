@@ -14,10 +14,9 @@ from blind_assets import CAUSERS, DECOY, GUIDE, HAWK, ITEMS
 from blind_manager import UNOBSERVED
 from combat_reports import _typed
 from effect_links import REFERENCES, actor_ref, witness
-from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, text_mask
 
 SOURCES = {**CAUSERS, HAWK: GUIDE}
 CLASSES = SOURCES | ITEMS
@@ -141,11 +140,10 @@ class Sources:
     def _observe(self, i, row):
         roster = self.roster
         a, name = row["actor_net_guid"], row["field_name"]
-        opened = roster.actors.at(a, row)
+        opened = roster.actors.on_channel(row)
         try:
             if (roster.build not in BUILDS - UNOBSERVED or not opened or a & 1 or name not in REFERENCES
-                    or opened["class_path"] not in CLASSES or row["group_path"] != opened["class_path"]
-                    or row["channel_index"] != opened["channel_index"]):
+                    or opened["class_path"] not in CLASSES or row["group_path"] != opened["class_path"]):
                 raise WireError("blind_actor")
             _typed(row, "value_i64")
             value = actor_ref(row, roster.declared)

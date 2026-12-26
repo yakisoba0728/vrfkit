@@ -6,15 +6,12 @@ a hit, and empirical estimates never replace a recorded duration.
 """
 from __future__ import annotations
 
-from collections import Counter
-import sys
 
-from ability_bindings import Rounds, event_rows
+from ability_bindings import Rounds
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_tool
+from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 from blind_assets import CONFIGS
 import blind_bursts
 import blind_casts
@@ -32,13 +29,11 @@ from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import PendingRows, PendingTuples, WireError
+from wire_bits import PendingRows, PendingTuples, WireError, event_rows
 
 PENDING_LIMIT = 16 << 20  # Per selection, with independent rereads on overflow.
 
 INPUTS = (*outcomes.INPUTS, "movement.parquet")
-CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
-               "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 SOURCES = source_files(__file__)
 OUTPUTS = ("rounds", "phases", "clocks", "inventory", "teams", "references", "updates", "statistics", "amounts",
            "respawns", "ultimates", "source_references", "tracks", "cues", "bursts", "effects", "holds",
@@ -50,21 +45,9 @@ COUNTS = (*OUTPUTS, "rejected", "manager_rows", "snapshot_rows", "cue_rows", "ef
           "cleared_causers")
 
 
-class Report:
+class Report(StreamReport):
     def __init__(self, files):
-        self.files = files
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons = Counter()
-
-    def reject(self, reason):
-        self.counts["rejected"] += 1
-        self.reasons[reason] += 1
-
-    def emit(self, name, row):
-        if row.get("status", "decoded") != "decoded":
-            self.reject(row["status"])
-        self.counts[name] += 1
-        write_line(self.files[name], row)
+        super().__init__(files, COUNTS)
 
     def _context(self, export, stream, *collect):
         events = list(event_rows(export))
@@ -174,7 +157,7 @@ class Report:
         people = Participants(roster, team_state.Decoder(roster.build, roster.declared, roster.registry, roster.actors))
         entries, valid = self._main(export, Stream(roster, people=people))
         if saved:
-            manifest = strict_json_loads((export / "manifest.json").read_bytes())
+            manifest = load_manifest(export)
             snapshots = blind_populations.checkpoints(export, manifest)
             for write in snapshots.writes:
                 self.counts["snapshot_rows"] += len(write["windows"])
@@ -193,21 +176,13 @@ def write(export, stage, saved):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved)
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
-            "counts": report.counts, "rejection_reasons": report.reasons,
-            "movement_shift_ticks": blind_motion.SHIFT, "movement_window_ms": blind_motion.WINDOW,
-            "phase_tolerance_ms": blind_casts.LAG, "statistic_window_ms": blind_casts.WINDOW,
-            **report_hashes(stage, SOURCES)}
+    return report.receipt(stage, SOURCES, build, with_checkpoints=saved,
+                          movement_shift_ticks=blind_motion.SHIFT, movement_window_ms=blind_motion.WINDOW,
+                          phase_tolerance_ms=blind_casts.LAG, statistic_window_ms=blind_casts.WINDOW)
 
 
-def extract(export, out, *, with_checkpoints=False):
-    inputs = INPUTS + (CHECKPOINTS if with_checkpoints else ())
-    return staged_output(export, out, inputs, lambda stage: write(export, stage, with_checkpoints), prefix=".blinds-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "blind", argv, checkpoints=True)
+extract, main = report_tool(__doc__, "blind", INPUTS, write, prefix=".blinds-", checkpoints=CHECKPOINTS)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

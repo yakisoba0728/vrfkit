@@ -3,7 +3,6 @@ checked against the player's Money at each round end."""
 from __future__ import annotations
 
 import json
-import struct
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,7 +16,8 @@ H = {"Owner": 11, "TrackedRewards": 18, "RewardName": 28, "InstancesOfReward": 3
      "RewardGrantStrategy": 31, "Source": 32, rr.EORB: 34, rr.PLAYERS: 47,
      "SubjectUniqueId": 48, "bIsAfk": 49, "ConnectionStatus": 50}
 REWARDS = list(range(19, 28))
-INFO, STATE_GUID, CONTROLLER, SUBJECT = 900, 500, 206, "s" * 36
+INFO, STATE_GUID, CONTROLLER = 900, 500, 206
+SUBJECT = "-".join("a" * width for width in (8, 4, 4, 4, 12))
 
 
 def fstring(text):
@@ -113,6 +113,32 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def build(self, rows, **kw):
         return rr.build(self.write(rows, **kw))
 
+    def test_money_rows_from_a_reassigned_component_cannot_certify_a_reward(self):
+        rows = [*won_round(), dict(money(1200, 1), actor_net_guid=STATE_GUID + 20)]
+        path = self.write(rows) / "fields.parquet"
+        table = read_parquet(path)
+        values = [78 if name == MONEY else None for name in table["group_path"].to_pylist()]
+        pq.write_table(table.append_column("object_net_guid", pa.array(values, pa.uint32())), path)
+        with self.assertRaisesRegex(ValueError, "component"):
+            rr.build(self.export)
+
+    def test_a_controller_cannot_be_the_info_actor(self):
+        path = self.write(won_round()) / "fields.parquet"
+        table = read_parquet(path)
+        values = [INFO if r["field_name"] == "Owner" else r["value_i64"] for r in table.to_pylist()]
+        pq.write_table(table.set_column(table.schema.get_field_index("value_i64"), "value_i64",
+                                        pa.array(values, pa.int64())), path)
+        with self.assertRaisesRegex(ValueError, "Owner"):
+            rr.build(self.export)
+
+    def test_a_reward_balance_cannot_come_from_a_self_owned_component(self):
+        path = self.write(won_round()) / "fields.parquet"
+        table = read_parquet(path)
+        components = [STATE_GUID if name == MONEY else None for name in table["group_path"].to_pylist()]
+        pq.write_table(table.append_column("object_net_guid", pa.array(components, pa.uint32())), path)
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            rr.build(self.export)
+
     def test_credits_are_the_little_endian_second_window_and_the_round_end_agrees(self):
         rows, counts, problems = self.build(won_round(values={1: 3000, 4: 2, 5: -1}))
         self.assertEqual(problems, [])
@@ -175,6 +201,13 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         parts = [pa.table([c.dictionary_encode() for c in part.columns], names=table.column_names)
                  for part in (table.slice(0, 2), table.slice(2))]
         self.assertEqual(rr._mask(pa.concat_tables(parts).slice(1)).to_pylist(), expected[1:])
+
+    def test_reward_mask_preserves_null_entries_inside_each_dictionary(self):
+        def dictionary(values):
+            return pa.DictionaryArray.from_arrays([0, 1, 2], pa.array(values))
+        batch = pa.record_batch([dictionary([None, OEPI, MONEY]), dictionary(["Owner", None, "Money"])],
+                                names=["group_path", "field_name"])
+        self.assertEqual(rr._mask(batch).to_pylist(), [None, None, True])
 
     def test_same_packet_money_and_truncation_respect_physical_order(self):
         _, counts, problems = self.build([
@@ -269,6 +302,83 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(counts["round ends: balance already the expected value, no Money row"], 0)
         self.assertEqual(counts["round ends: unexplained"], 1)
 
+    def test_overtime_start_can_pay_a_separate_missing_player_grant(self):
+        start = element("OvertimeStart", 0, 5000)
+        missing = element("MissingPlayer(s)", 0, 1200)
+        window = rewards_window(20, 2, [(0, start), (1, missing)])
+        for early in (True, False):
+            writes = [window, end_of_round(20, 5000)]
+            writes.insert(0 if early else 2, dict(money(20, 6200), packet_id=10 if early else 30))
+            with self.subTest(early=early):
+                _, counts, problems = self.build([*writes, money(31, 2500)])
+                self.assertEqual(problems, [])
+                self.assertEqual(counts["round ends: equal, overtime reset plus missing-player grant"], 1)
+                self.assertEqual(counts["Money written earlier at the timestamp of E"], int(early))
+
+    def test_overtime_extension_needs_exact_evidence_from_one_packet(self):
+        for name, amount, base, seen, packet in (
+                ("MissingPlayer(s)", 1200, 5000, 6201, 20),
+                ("MissingPlayer(s)", 1200, 4999, 6200, 20),
+                ("MissingPlayer(s)", 1200, 5000, 6200, 19),
+                ("MissingPlayer(s)", -200, 5000, 4800, 20),
+                ("Other", 1200, 5000, 6200, 20)):
+            window = rewards_window(20, 2, [(0, element("OvertimeStart", 0, 5000)),
+                                            (1, element(name, 0, amount))])
+            with self.subTest(name=name, amount=amount, base=base, seen=seen, packet=packet):
+                _, counts, problems = self.build([dict(window, packet_id=packet), end_of_round(20, base),
+                                                  money(20, seen)])
+                self.assertEqual(counts["round ends: unexplained"], 1)
+                self.assertEqual(len(problems), 1)
+
+    def test_earlier_grant_is_not_reported_as_a_write_after_e(self):
+        window = rewards_window(20, 2, [(0, element("LoseRound", 1, 1900)),
+                                        (1, element("RoundNumStart", 0, 2400))])
+        _, counts, problems = self.build([money(20, 4400), window, end_of_round(20, 100)])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: equal, a round-start grant in earlier Money"], 1)
+        self.assertEqual(counts["round ends: equal, a round-start grant added after E"], 0)
+
+    def test_overtime_grant_needs_an_observed_same_tick_balance(self):
+        window = rewards_window(20, 2, [(0, element("OvertimeStart", 0, 5000)),
+                                        (1, element("MissingPlayer(s)", 0, 1200))])
+        _, counts, problems = self.build([window, end_of_round(20, 5000), money(21, 6200)])
+        self.assertEqual(counts["round ends: unexplained"], 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_conflicting_resets_never_pick_the_last_value(self):
+        window = rewards_window(20, 2, [(0, element("GameStart", 0, 800)),
+                                        (1, element("OvertimeStart", 0, 5000))])
+        _, counts, problems = self.build([window, end_of_round(20, 5000), money(20, 5000)])
+        self.assertEqual(counts["round ends: unexplained"], 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_reset_before_e_is_the_observed_balance_unless_the_packet_writes_again(self):
+        reset = rewards_window(20, 1, [(0, element("OvertimeStart", 0, 5000))])
+        for later in ([], [money(21, 3300)], [money(20, 3300)]):
+            with self.subTest(later=later):
+                _, counts, problems = self.build([money(20, 5000), reset, end_of_round(20, 100), *later])
+                conflict = bool(later and later[0]["time_ms"] == 20)
+                self.assertEqual(len(problems), int(conflict))
+                self.assertEqual(counts["round ends: equal, reset to the GameStart/OvertimeStart credits"],
+                                 1 - int(conflict))
+
+    def test_prior_balance_cannot_hide_a_conflicting_reset(self):
+        reset = rewards_window(20, 1, [(0, element("GameStart", 0, 800))])
+        for prior, expected in ((800, 1), (100, 0)):
+            _, counts, _ = self.build([money(10, prior), reset, end_of_round(20, 100), money(21, 500)])
+            self.assertEqual(counts["round ends: balance already the expected value, no Money row"], expected)
+            self.assertEqual(counts["round ends: unexplained"], 1 - expected)
+
+    def test_earlier_same_packet_money_cannot_be_reported_as_absent(self):
+        first, end = won_round()[:2]
+        for value in (3800, 3801, None):
+            with self.subTest(value=value):
+                _, counts, _ = self.build([first, money(8000, value), end, money(8100, 3800)])
+                self.assertEqual(counts["round ends: equal"], int(value == 3800))
+                self.assertEqual(counts["round ends: unexplained"], int(value == 3801))
+                self.assertEqual(counts["round ends: earlier Money without a value"], int(value is None))
+                self.assertEqual(counts["Money written earlier at the timestamp of E"], 1)
+
     def test_a_round_end_or_money_without_a_value_is_its_own_category(self):
         window = rewards_window(1000, 1, [(0, element("WinRound", 1, 3000))])
         for label, rows, key in (
@@ -280,6 +390,25 @@ class ExtractRoundRewardsTests(TempDirTestCase):
                 self.assertEqual({k: counts[k] for k in rr.ROUND_KEYS if counts[k]},
                                  {"round ends": 1, f"round ends: {key}": 1})
                 self.assertEqual(counts["Money rows without a value"], label == "Money")
+
+    def test_reconnecting_controllers_need_consistent_links_in_both_directions(self):
+        changed = row(300, OEPI, "Owner", handle=H["Owner"], i64=208)
+        reconnect = row(350, STATE, "Owner", actor=STATE_GUID, i64=208)
+        rows, counts, problems = self.build([changed, reconnect, *won_round()])
+        self.assertEqual((problems, counts["round ends: equal"], rows[0]["subject"]), ([], 1, SUBJECT))
+        for updates in ([changed], [dict(changed, actor_net_guid=902, value_i64=CONTROLLER)],
+                        [dict(changed, actor_net_guid=902), reconnect], [dict(changed, value_i64=None)]):
+            with self.subTest(updates=updates):
+                rows, counts, problems = self.build([*updates, *won_round()])
+                self.assertTrue(problems)
+                self.assertEqual(counts["round ends: info not joined to a PlayerState"], 1)
+                self.assertIsNone(rows[0]["subject"])
+                self.assertIsNone(rows[0]["player_state_net_guid"])
+
+    def test_a_clear_after_the_award_preserves_the_unambiguous_identity(self):
+        clears = [dict(r, time_ms=7000, packet_id=7000, value_i64=0) for r in owners()]
+        rows, counts, problems = self.build([*won_round(), *clears])
+        self.assertEqual((problems, counts["round ends: equal"], rows[0]["subject"]), ([], 1, SUBJECT))
 
     def test_a_run_whose_round_ends_join_no_player_and_check_nothing_fails(self):
         _, counts, problems = self.build(won_round(), joined=False)
@@ -297,6 +426,111 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         _, _, problems = self.build([*rounds, row(5, OEPI, "TrackedRewards[0].Rewards", handle=REWARDS[1],
                                                   window=leaf(32, 3000))])
         self.assertIn("1 child Rewards row(s) have no leaf in their parent window", problems)
+
+    def test_a_second_child_cannot_hide_a_conflict_or_reuse_one_parent(self):
+        credit = row(1000, OEPI, "TrackedRewards[0].Rewards", handle=REWARDS[1], window=leaf(32, 3000))
+        status = row(10, OEPI, f"{rr.PLAYERS}[0].ConnectionStatus", handle=H["ConnectionStatus"], i64=4)
+        cases = ([*won_round(), dict(credit, raw_bits=leaf(32, 99)[0]), credit],
+                 [*won_round(), credit, credit],
+                 [players_window(10, 4, 0), status, status],
+                 [players_window(10, 1, 0), players_window(10, 4, 0), status])
+        for i, updates in enumerate(cases):
+            with self.subTest(i=i):
+                self.write(updates)
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
+
+    def test_status_and_rewards_children_require_a_canonical_slot_and_declared_handle(self):
+        for name, handle, value in (
+                ("TrackedRewards[0].NotRewards", REWARDS[1], {"window": leaf(32, 3000)}),
+                ("TrackedRewards[0].Rewards", H["Source"], {"window": leaf(32, 3000)}),
+                (f"{rr.PLAYERS}[+0].ConnectionStatus", H["ConnectionStatus"], {"i64": 4}),
+                (f"{rr.PLAYERS}[00].ConnectionStatus", H["ConnectionStatus"], {"i64": 4}),
+                (f"{rr.PLAYERS}[0].ConnectionStatus", H["bIsAfk"], {"i64": 4}),
+                (f"{rr.PLAYERS}[0].ConnectionStatus", H["ConnectionStatus"], {"i64": 4, "boolean": True})):
+            child = row(1000, OEPI, name, handle=handle, **value)
+            with self.subTest(name=name, handle=handle, value=value):
+                self.write([players_window(1000, 4, 0), *won_round(), child])
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
+
+    def test_noncanonical_arrays_and_wrong_member_widths_never_prove_a_grant(self):
+        one = won_round()[0]
+        for handle, width, value in ((H["RewardGrantStrategy"], 3, 1), (H["RewardGrantStrategy"], 2, 3),
+                                     (H["Source"], 2, 0), (H["InstancesOfReward"], 8, 1), (999, 32, 0)):
+            with self.subTest(handle=handle, width=width), self.assertRaises(ValueError):
+                update = rewards_window(1001, 1, [(0, [(handle, leaf(width, value))])])
+                self.build([one, update])
+        raw = one["raw_bits"]
+        for edits in ({"raw_bits": bytes([raw[0] | 1, 0]) + raw[1:], "bit_count": one["bit_count"] + 8},
+                      {"handle": H["Source"]}, {"value_i64": 1}):
+            with self.subTest(edits=list(edits)), self.assertRaises(ValueError):
+                self.build([dict(one, **edits)])
+
+    def test_disconnection_needs_the_expected_account_frame_and_status_widths(self):
+        for prefix, kind in ((1, "Riot"), (0xF8, "Other")):
+            subject = BitWriter().write(prefix, 8).extend(fstring(kind)).extend(fstring(SUBJECT)).to_bytes()
+            leaves = [(H["SubjectUniqueId"], subject), (H["ConnectionStatus"], leaf(3, 1))]
+            window = row(10, OEPI, rr.PLAYERS, handle=H[rr.PLAYERS], window=array(1, [(0, leaves)]))
+            with self.subTest(prefix=prefix, kind=kind):
+                _, counts, problems = self.build([window, *won_round(money_after=900)])
+                self.assertTrue(problems)
+                self.assertEqual(counts["SubjectUniqueId leaves not read"], 1)
+                self.assertEqual(counts["round ends: player not connected or AFK"], 0)
+        for member, bits, value in (("bIsAfk", 2, 2), ("ConnectionStatus", 8, 1),
+                                    ("ConnectionStatus", 3, 7), ("ConnectionStatus", 3, 0)):
+            window = array(1, [(0, [(H[member], leaf(bits, value))])])
+            with self.subTest(member=member, value=value), self.assertRaises(ValueError):
+                self.build([row(10, OEPI, rr.PLAYERS, handle=H[rr.PLAYERS], window=window)])
+
+    def test_contradictory_money_and_owners_cannot_certify_an_equal_round_end(self):
+        for index, edits in ((0, {"value_bool": False}), (1, {"value_bool": True}),
+                             (1, {"raw_bits": leaf(32, 801)[0], "bit_count": 32}),
+                             (2, {"raw_bits": leaf(32, 3801)[0], "bit_count": 32}),
+                             (2, {"value_i64": 3800 + 2**32})):
+            rows = won_round()
+            rows[index].update(edits)
+            with self.subTest(index=index, fields=list(edits)):
+                self.write(rows)
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
+        self.write(won_round())
+        path = self.export / "fields.parquet"
+        table = read_parquet(path)
+        for key, kind in (("time_ms", pa.float64()), ("actor_net_guid", pa.float64()),
+                          ("handle", pa.float64()), ("packet_id", pa.float64()), ("value_i64", pa.float64())):
+            with self.subTest(column=key):
+                pq.write_table(table.set_column(table.schema.get_field_index(key), key, table[key].cast(kind)), path)
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
+        for key, val in (("object_net_guid", 12), ("value_f64", 0.), ("value_str", "")):
+            with self.subTest(column=key):
+                pq.write_table(table.append_column(key, [pa.array([val] + [None] * (len(table) - 1))]), path)
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
+
+    def test_a_missing_strategy_cannot_prove_an_immediate_grant(self):
+        window = rewards_window(1000, 1, [(0, [(REWARDS[1], leaf(32, 800))])])
+        _, counts, problems = self.build([window, end_of_round(1000, 800), money(1000, 1600)])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: unobserved reward slots"], 1)
+        self.assertEqual(sum(counts[k] for k in rr.ROUND_KEYS if k.startswith("round ends: equal")), 0)
+
+    def test_children_must_belong_to_the_same_actor_channel_as_the_window(self):
+        child = row(1000, OEPI, "TrackedRewards[0].Rewards", handle=REWARDS[1], window=leaf(32, 3000))
+        self.write([*won_round(), child])
+        path = self.export / "fields.parquet"
+        table = read_parquet(path)
+        pq.write_table(table.append_column("channel_index", [pa.array([7] * (len(table) - 1) + [8])]), path)
+        out = self.tmp() / "out"
+        out.write_bytes(b"old")
+        code, stdout, err = run_cli(rr.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, out.read_bytes()), (1, b"old"))
+        self.assertIn("child Rewards rows equal to their leaf: 0", stdout)
+        self.assertIn("1 child Rewards row(s) have no leaf", err)
+
+    def test_conflicting_children_for_a_strategy_or_source_do_not_pass_unchecked(self):
+        for member, width, val in (("InstancesOfReward", 32, 3), ("Source", 3, 5), ("RewardGrantStrategy", 2, 0)):
+            child = row(1000, OEPI, f"TrackedRewards[0].{member}", handle=H[member],
+                        window=leaf(width, val), i64=val)
+            with self.subTest(member=member):
+                self.write([*won_round(), child])
+                self.assert_export_refused(rr.main, self.export, self.tmp() / "out", prior=b"old")
 
     def test_a_rename_ends_a_life_and_keeps_the_leaves_it_did_not_resend(self):
         rows, counts, _ = self.build([

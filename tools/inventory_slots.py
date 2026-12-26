@@ -5,7 +5,8 @@ ItemSlots reference selects a slot object which can itself change contents.
 """
 from __future__ import annotations
 
-from wire_bits import Bits, InputError, WireError, parse_array
+from export_scan import is_u32, release_builds
+from wire_bits import Bits, InputError, WireError, has_other_typed, parse_array
 
 INVENTORY = "/Script/ShooterGame.AresInventory"
 SINGLE = "/Script/ShooterGame.ItemSlot"
@@ -21,16 +22,9 @@ SLOT_CHECKSUMS = (
     4068933807, 1245407178, 1485752356, 3761418049, 3897092232,
 )
 
-
-def _branches(*suffixes):
-    return frozenset(f"++Ares-Core+release-{s}" for s in suffixes)
-
-
-LEGACY = _branches("11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
-                   "12.00", "12.01", "12.02", "12.03")
-INLINE = _branches("12.04", "12.05", "12.06", "12.07", "12.08", "12.09", "12.10",
-                   "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08")
-SHIFTED = _branches("13.09", "13.10", "13.11", "china-13.11")
+LEGACY = release_builds("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03")
+INLINE = release_builds("12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08")
+SHIFTED = release_builds("13.09 13.10 13.11 china-13.11")
 BUILDS = LEGACY | INLINE | SHIFTED
 
 
@@ -42,6 +36,11 @@ def reference(raw, width, typed=None):
     if typed is not None and (type(typed) is not int or typed != guid):
         raise WireError("reference_disagreement")
     return guid
+
+
+def row_reference(row):
+    """Read a canonical GUID and check any exported integer against the same wire window."""
+    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
 
 
 def _array(raw, width, handles, previous_count=0):
@@ -82,8 +81,11 @@ def slot_modifiers(row, build):
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h = 26 if build in SHIFTED else 25
-    if (row["group_path"], row["field_name"], row["handle"], row["compatible_checksum"]) != (
-            INVENTORY, "SlotModifiers", h, 94312920):
+    if has_other_typed(row) or row.get("value_i64") is not None:
+        raise WireError("modifier_overlay")
+    if (type(row["handle"]) is not int or type(row["compatible_checksum"]) is not int
+            or (row["group_path"], row["field_name"], row["handle"], row["compatible_checksum"]) != (
+                INVENTORY, "SlotModifiers", h, 94312920)):
         raise WireError("modifier_identity")
     legacy = build in LEGACY
     handles = (h + 1,) if legacy else (h + 1, h + 2)
@@ -115,8 +117,10 @@ def slot_value(row, build, previous_count=0):
     h, checksum = row["handle"], row["compatible_checksum"]
     group, name = row["group_path"], row["field_name"]
     raw, width = row["raw_bits"], row["bit_count"]
-    if row.get("other_typed") or (group == MULTI and row.get("value_i64") is not None):
+    if has_other_typed(row) or (group == MULTI and row.get("value_i64") is not None):
         raise WireError("slot_overlay")
+    if not is_u32(h) or not is_u32(checksum):
+        raise WireError("slot_identity")
     if (group, name) == (INVENTORY, "ItemSlots"):
         index = h - 2
         if not 0 <= index < (17 if build in SHIFTED else 16) or checksum != SLOT_CHECKSUMS[index]:
@@ -129,6 +133,11 @@ def slot_value(row, build, previous_count=0):
     raise WireError("contents_identity")
 
 
+def _by(write, at):
+    time, packet = write[3]
+    return time <= at[0] and packet <= at[1]
+
+
 class InventoryState:
     """Latest preceding raw observations in one main stream. A damaged
     binding invalidates the prior entry and leaves the selection unresolved."""
@@ -137,38 +146,55 @@ class InventoryState:
         self.slots = {}
         self.items = {}
 
+    def discard(self, row):
+        """Invalidate an affected write before any decoding or declaration check."""
+        actor, obj = row["actor_net_guid"], row["object_net_guid"]
+        if row["group_path"] != INVENTORY:
+            return self.items.pop((actor, obj), None)
+        if is_u32(row["handle"]):
+            return self.slots.pop((actor, row["handle"] - 2), None)
+        else:
+            # The index is lost. No previous binding on this actor is safe.
+            for key in tuple(self.slots):
+                if key[0] == actor:
+                    del self.slots[key]
+
     def observe(self, ordinal, row, build):
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
+        prior = self.discard(row)
+        if not is_u32(actor) or not is_u32(obj) or not actor or not obj or actor == obj:
+            raise WireError("slot_object")
+        clock = row["time_ms"], row["packet_id"]
+        if not all(map(is_u32, clock)) or prior and not _by(prior, clock):
+            raise WireError("slot_clock")
         if row["group_path"] == INVENTORY:
-            key = actor, row["handle"] - 2
-            self.slots.pop(key, None)
-            _, slot = slot_value(row, build)
-            self.slots[key] = (ordinal, obj, slot)
+            index, slot = slot_value(row, build)
+            self.slots[actor, index] = (ordinal, obj, slot, clock)
         else:
             key = actor, obj
-            _, group, previous = self.items.pop(key, (None, None, []))
-            count, writes = slot_value(row, build, len(previous) if group == MULTI else 0)
+            previous = prior[2] if prior and prior[1] == MULTI else []
+            count, writes = slot_value(row, build, len(previous))
             items = previous[:count]
             for index, value in writes:
                 if index == len(items):
                     items.append((ordinal, value))
                 else:
                     items[index] = (ordinal, value)
-            self.items[key] = (ordinal, row["group_path"], items)
+            self.items[key] = (ordinal, row["group_path"], items, clock)
 
-    def lookup(self, actor, index, item_index):
-        slot = self.slots.get((actor, index))
-        if slot is None:
+    def lookup(self, actor, index, item_index, *, at=None):
+        slot = self.slots.get((actor, index)) if is_u32(actor) and is_u32(index) else None
+        if slot is None or at and not _by(slot, at):
             return {"status": "unknown_slot"}
-        ordinal, inventory, slot_guid = slot
+        ordinal, inventory, slot_guid, _ = slot
         entry = {"slot_row_ordinal": ordinal, "inventory_net_guid": inventory,
                  "slot_net_guid": slot_guid}
         contents = self.items.get((actor, slot_guid)) if slot_guid else None
-        if contents is None:
+        if contents is None or at and not _by(contents, at):
             return {**entry, "status": "unknown_contents"}
-        ordinal, _, items = contents
+        ordinal, _, items, _ = contents
         entry["contents_row_ordinal"] = ordinal
-        if item_index >= len(items):
+        if not is_u32(item_index) or item_index >= len(items):
             return {**entry, "status": "index_unavailable"}
         entry["contents_row_ordinal"], guid = items[item_index]
         return {**entry, "status": "observed" if guid else "empty", "item_net_guid": guid}

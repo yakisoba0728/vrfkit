@@ -9,15 +9,13 @@ from __future__ import annotations
 import math
 import struct
 
+from export_scan import SAMPLED_12_10_TO_13_00, release_builds
 from wire_bits import WireError
 
-BUILDS = frozenset(f"++Ares-Core+release-{s}" for s in (
-    "12.08", "12.09", "12.10", "12.11", "13.00", "13.01", "13.02", "13.04",
-    "13.05", "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11"))
-NO_RELINQUISH = frozenset(f"++Ares-Core+release-{s}" for s in ("12.10", "12.11", "13.00"))
-EARLY_SELECTION = frozenset(f"++Ares-Core+release-{s}" for s in (
-    "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06"))
-LATE_SELECTION = frozenset(f"++Ares-Core+release-{s}" for s in ("13.10", "13.11"))
+BUILDS = release_builds("12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11")
+NO_RELINQUISH = SAMPLED_12_10_TO_13_00
+EARLY_SELECTION = release_builds("12.08 12.09 13.01 13.02 13.04 13.05 13.06")
+LATE_SELECTION = release_builds("13.10 13.11")
 
 # These are input associations. A press is never evidence of a completed
 # action. In particular primary can be an ability, melee or gun input.

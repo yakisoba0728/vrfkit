@@ -82,6 +82,36 @@ def examples():
 
 
 class FieldTests(unittest.TestCase):
+    def test_every_fissure_write_needs_exact_coordinate_and_identity_types(self):
+        from wire_fixtures import rpc_key_aliases
+
+        decoder = reader()
+        for sample, _ in examples():
+            for (_, key), (bad,) in rpc_key_aliases([sample]):
+                with self.subTest(name=sample["field_name"], key=key), self.assertRaises(WireError):
+                    decoder.decode(bad)
+        for width in (False, 0.):
+            with self.subTest(width=width), self.assertRaises(WireError):
+                decoder.decode(row(CNC, 0, None, bits=width))
+
+    def test_fissure_columns_are_optional_but_must_be_exclusive_and_correctly_typed(self):
+        decoder = reader()
+        for sample, expected in examples():
+            name = sample["field_name"]
+            valid = {float: "value_f64", int: "value_i64", tuple: "value_str", bool: "value_bool"}.get(type(expected))
+            if valid:
+                shown = "(3.25,70.5,-2)" if valid == "value_str" else expected
+                self.assertEqual(decoder.decode(dict(sample, **{valid: shown})), expected)
+            for key, other in (("value_f64", 0.), ("value_str", ""), ("value_bool", False), ("value_i64", 1)):
+                if key != valid:
+                    with self.subTest(name=name, key=key), self.assertRaises(WireError):
+                        decoder.decode(dict(sample, **{key: other}))
+        for sample in (dict(row(COOL, 4, b"\1", bits=1), value_bool=1),
+                       dict(row(CHARGE, 2, bytes(4)), value_i64=False),
+                       dict(row(COOL, 3, struct.pack("<d", 1.0)), value_f64=1)):
+            with self.subTest(field=sample["field_name"]), self.assertRaises(WireError):
+                decoder.decode(sample)
+
     def test_all_charge_writes_and_rejections(self):
         decoder = reader()
         for val, expected in examples():
@@ -114,6 +144,10 @@ class FieldTests(unittest.TestCase):
             reader().decode(row(STATS, 8, struct.pack("<ddd", *POS)) | {"field_name": ROOT_ARRAY + "[0]." + SLOT})
         with self.assertRaises(WireError):
             reader().decode(row(STATS, 4, b"\5") | {"value_i64": 4})
+
+    def test_an_omitted_charge_is_untyped_even_when_the_overlay_is_zero(self):
+        with self.assertRaisesRegex(WireError, "charge_projection"):
+            reader().decode(dict(row(CNC, 1, bytes(2), bits=9), value_i64=0))
 
     def test_charge_argument_does_not_synthesize_zero_from_omission(self):
         for raw in (b"\0\2", b"\x01\0"):

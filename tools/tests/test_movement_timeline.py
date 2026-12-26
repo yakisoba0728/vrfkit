@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import movement_input_fixtures as f
 import movement_pipe_fixtures as pipe
 import movement_timeline as mt
@@ -53,6 +53,13 @@ class MovementTimelineTests(unittest.TestCase):
                        {"raw_bits": b"\x81", "value_bool": None}):
             with self.assertRaises(WireError):
                 mt.field(f.write() | change, f.BUILD, known, f.roster())
+
+    def test_write_declaration_needs_integer_handles_and_checksums(self):
+        for name in (mt.MODE, mt.HELD):
+            record = f.write(name)
+            for key in ("handle", "compatible_checksum"):
+                with self.subTest(name=name, key=key), self.assertRaisesRegex(WireError, "declaration"):
+                    self.field(dict(record, **{key: float(record[key])}))
 
     def test_write_requires_an_exact_binary_window(self):
         for row in malformed_windows(f.write()):

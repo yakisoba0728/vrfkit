@@ -7,7 +7,7 @@ import unittest
 
 import pyarrow as pa
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import cellular_footsteps as f
 import cellular_grid as grid
 import cellular_neighbors as neighbors
@@ -15,7 +15,7 @@ from cellular_fixtures import (BASE, BUILD, C, FOOT, OPEN, OPEN_PC, P, PACKAGE, 
                                SHOT, TAGS, T, actor, footstep, grid as raw_grid, pair, pulse, sample)
 from movement_evidence import Actors, Movement
 from wire_bits import WireError
-from wire_fixtures import array, malformed_windows, packed
+from wire_fixtures import array, malformed_windows, packed, rpc_key_aliases
 
 VERSION = BUILD + "13.01"
 
@@ -45,6 +45,13 @@ class PulseTests(unittest.TestCase):
                          {**SCHEMA, key: {0: ("Another", 2424469202)}},
                          {**SCHEMA, key: {0: ("PlayerMovingInSlowField", 0)}}):
                 self.assertRaises(WireError, f.pulse, pulse(present), VERSION, decl, actor())
+
+    def test_marker_and_explicit_pulse_require_binary_payloads(self):
+        for present in (True, False):
+            row = pulse(present)
+            for raw in (bytearray(row["raw_bits"]), memoryview(row["raw_bits"])):
+                with self.subTest(present=present, kind=type(raw)), self.assertRaises(WireError):
+                    f.pulse(row | {"raw_bits": raw}, VERSION, SCHEMA, actor())
 
     def test_flag_and_envelope_require_exact_route_body_and_padding(self):
         for present in (True, False):
@@ -82,6 +89,16 @@ class PulseTests(unittest.TestCase):
 
 
 class FootstepTests(unittest.TestCase):
+    def test_footstep_manager_cannot_be_the_pawn(self):
+        source = [(i, row | {"object_net_guid": 100}) for i, row in footstep()]
+        with self.assertRaises(WireError):
+            read(source, registry=REG | {100: ("EffectManager", 100)})
+
+    def test_numeric_coordinate_aliases_cannot_complete_an_rpc(self):
+        for key, changed in rpc_key_aliases([r for _, r in footstep()]):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(list(enumerate(changed)))
+
     def test_additional_pawns_are_recipients_and_use_their_own_clocks(self):
         for build, relative in (
             ("13.04", "AggroBot/S0/Ability_X/Pawn_Aggrobot_RollyPolly.Pawn_Aggrobot_RollyPolly_C"),

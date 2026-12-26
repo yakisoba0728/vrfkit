@@ -2,9 +2,9 @@ import json
 import re
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
-
-from support import DEEP_JSON, TempDirTestCase
+from support import DEEP_JSON, TempDirTestCase, denied_listing, run_cli
 import check_baseline_schemas as schemas
 
 
@@ -26,6 +26,19 @@ class BaselineSchemaTests(TempDirTestCase):
 
     def test_committed_baselines_are_schema_valid_and_cross_consistent(self):
         self.assertEqual(schemas.validate_repository(), [])
+
+    def test_cli_reports_every_problem_on_a_redirected_windows_console(self):
+        code, out, err = run_cli(schemas.main, prog="check_baseline_schemas")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"{len(schemas.KNOWN_BASELINES)} committed baselines", out)
+        for name, expected in (("unknown.json", "unknown.json"), ("결과.json", r"\uacb0\uacfc.json")):
+            with self.subTest(name=name), patch.object(schemas, "validate_repository",
+                                                      return_value=["drift", f"bad baseline {name}"]):
+                code, out, err = run_cli(schemas.main, prog="check_baseline_schemas", encoding="cp1252")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED: 2", err)
+                self.assertIn("drift", err)
+                self.assertIn(expected, err)
 
     def test_obsolete_movement_contract_is_named_and_refused(self):
         for name in ("export_02d4d478.json", "checkpoint_02d4d478.json"):
@@ -151,10 +164,18 @@ class BaselineSchemaTests(TempDirTestCase):
                 (root / name).write_text(json.dumps(doc), encoding="utf-8")
                 self.assertIn(problem, schemas.validate_repository(root))
 
+    def test_a_listing_failure_explains_why_no_baseline_was_checked(self):
+        root = self.tmp()
+        with denied_listing(root):
+            problems = schemas.validate_repository(root)
+        self.assertIn("cannot list", " ".join(problems))
+
     def test_unknown_baseline_json_fails_closed(self):
         root = self.tmp()
         (root / "unvalidated.json").write_text("{}", encoding="utf-8")
+        (root / "extra.JSON").write_text("{}", encoding="utf-8")
         problems = schemas.validate_repository(root)
+        self.assertTrue(any("extra.JSON" in p and "unknown" in p for p in problems), problems)
         self.assertTrue(any("unvalidated.json" in p and "unknown" in p for p in problems),
                         problems)
 
@@ -194,6 +215,12 @@ class BaselineSchemaTests(TempDirTestCase):
         for expected in ("replays.12.10", "kills", "players", "damage_dealt",
                          "team_score.Red"):
             self.assertIn(expected, joined)
+
+    def test_invalid_replay_labels_cannot_pass_the_suffix_check(self):
+        for name in (".vrf", "sub/.vrf", "sub\\.VRF", "bad\0name.vrf", "x.vrf/"):
+            with self.subTest(name=name):
+                self.assertTrue(schemas.validate_bench_baseline(
+                    Path("bench.json"), {"export": 1.0, "replay": name}))
 
     def test_replay_extensions_match_case_insensitive_discovery(self):
         for filename, validate, section in (
@@ -241,6 +268,26 @@ class BaselineSchemaTests(TempDirTestCase):
             data["branches"]["release"] = 2
             data["totals"] = {k: 2 * entry[k] for k in schemas.CORPUS_TOTALS}
             self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
+
+    def test_corpus_requires_oracle_evidence_and_exact_decimal_percentages(self):
+        path = Path("build_sample.json")
+        for key, invalid in (("blocks", 0), ("branch", " "), ("branch", "two branches"),
+                             ("rate", "100.00000000000000000000001"), ("rate", "-1e-400"),
+                             ("rate", "1e1"), ("rate", "9_9"), ("rate", " 100")):
+            data = self._corpus_baseline()
+            data["per_file"]["sample.vrf"][key] = invalid
+            if key == "blocks":
+                data["totals"][key] = invalid
+            if key == "branch":
+                data["branches"] = {invalid: 1}
+            with self.subTest(key=key, invalid=invalid):
+                problems = schemas.validate_corpus_baseline(path, data)
+                self.assertIn(f"sample.vrf.{key}", " ".join(problems))
+        for rate in ("100.000000", "99.999999999999999999", "0", "0.0"):
+            data = self._corpus_baseline()
+            data["per_file"]["sample.vrf"]["rate"] = rate
+            with self.subTest(valid=rate):
+                self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
 
     def test_corpus_rate_must_be_a_percentage_string(self):
         data = self._corpus_baseline()

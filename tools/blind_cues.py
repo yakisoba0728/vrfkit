@@ -16,6 +16,7 @@ from blind_populations import COLUMNS as FIELD_COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
 import continuous_values as payload
+from inventory_slots import row_reference
 from location_effects import rotation
 import movement_effects
 import phase_clocks
@@ -82,9 +83,9 @@ def _members(roster, rows, fn):
             or roster.declared.get(group, {}).get(1) != (fn, crc)):
         raise WireError("cue_function")
     obj, actor = first["object_net_guid"], first["actor_net_guid"]
-    opened = roster.actors.at(actor, first)
+    opened = roster.actors.on_channel(first)
     if (not obj or obj & 1 or not actor or actor & 1 or roster.registry.get(obj) != (component, actor)
-            or not opened or opened["channel_index"] != first["channel_index"]):
+            or not opened):
         raise WireError("cue_component")
     ctrl = phase_clocks.JANUS if roster.build in movement_effects.JANUS else phase_clocks.REPLAY
     if fn == AT and opened["class_path"] != ctrl:
@@ -132,7 +133,7 @@ def decode(roster, rows):
         raise WireError("cue_asset")
     start = payload.scalar(members["StartMovementTime"], "<f", "value_f64")
     if (not 0 < start * 128 <= 0xFFFFFFFF or fn == PLAY and start * 128 % 1
-            or fx._ref(members["WaitOnReplicationActor"]) != 0
+            or row_reference(members["WaitOnReplicationActor"]) != 0
             or payload.small(members["AllianceFilter"], 3, "value_i64") != 3):
         raise WireError("cue_values")
     tag = location = xyz = yaw = confirmed = None

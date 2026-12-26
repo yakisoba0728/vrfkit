@@ -6,9 +6,12 @@ the Rust source, including the shapes that must be refused, and against the
 repository's own tables so a rustfmt change that the pattern misses fails here
 instead of silently checking fewer entries.
 """
+import json
 import unittest
 
 from support import REPO
+from check_checksum_types import Resolver, canonical_type
+from entry_catalog import Overlay, Sources, load_catalog
 import overlay_mirror as mirror
 
 OVERLAY = '''
@@ -46,6 +49,13 @@ class UnescapeTests(unittest.TestCase):
         self.assertEqual(mirror.unescape("/Game/X\\\n    /Y.Y_C"), "/Game/X/Y.Y_C")
         self.assertEqual(mirror.unescape("/Game/X\\\r\n\t/Y.Y_C"), "/Game/X/Y.Y_C")
 
+    def test_escaped_ascii_and_unicode_keep_the_rust_literal_value(self):
+        self.assertEqual(mirror.unescape(r"\x41\u{42}\u{1_f642}\r\n\t\0"), "AB\U0001f642\r\n\t\0")
+        self.assertEqual(mirror.unescape(r"\\x41"), r"\x41")
+        for raw in (r"\x80", r"\u{d800}", r"\u{110000}", r"\q"):
+            with self.subTest(literal=raw), self.assertRaises(mirror.ParseError):
+                mirror.unescape(raw)
+
     def test_plain_text_is_unchanged(self):
         self.assertEqual(mirror.unescape("/Game/Plain.Plain_C"), "/Game/Plain.Plain_C")
 
@@ -82,9 +92,9 @@ class CountAndUniquenessTests(unittest.TestCase):
                 mirror.check_count("T", *counts)
 
     def test_a_repeated_key_is_refused(self):
-        mirror._unique("T", [1, 2, 3])
+        mirror.require_unique("T", [1, 2, 3])
         with self.assertRaisesRegex(mirror.ParseError, r"T: 2 is declared twice"):
-            mirror._unique("T", [1, 2, 2])
+            mirror.require_unique("T", [1, 2, 2])
 
 
 class TableParserTests(unittest.TestCase):
@@ -141,6 +151,33 @@ pub static OVERLAY_TABLE: [OverlayEntry; 3] = [
         self.assertEqual(mirror.handle_entries(HANDLES), [
             ("/Game/A.A_C", 7, "Health"), ("/Game/B.B_C", 7, "Armor")])
 
+    def test_binary_search_keys_must_be_strictly_ordered_u32_values(self):
+        for decl, body, parser in (
+            ("pub static CHECKSUM_TYPES: [(u32, FieldType); 2]", "({}, FieldType::Int32)",
+             mirror.checksum_entries),
+            ("static SCOPED_TYPES: [(&str, &str, u32, FieldType); 2]",
+             '("X", "A", {}, FieldType::Bool)', mirror.scoped_entries)):
+            for numbers in ((2, 1), (1, 1 << 32)):
+                src = decl + " = [\n" + "".join(body.format(n) + ",\n" for n in numbers) + "];\n"
+                with self.subTest(array=decl, numbers=numbers), self.assertRaises(mirror.ParseError):
+                    parser(src)
+        with self.assertRaises(mirror.ParseError):
+            mirror.handle_entries(HANDLES.replace("handle: 7", f"handle: {1 << 32}"))
+
+    def test_unparsed_array_items_are_not_hidden_by_matching_length_counts(self):
+        for parser, source in ((mirror.overlay_entries, OVERLAY), (mirror.handle_entries, HANDLES)):
+            with self.subTest(parser=parser), self.assertRaises(mirror.ParseError):
+                parser(source.replace("\n];", "\n    unexpected!(),\n];"))
+
+    def test_comments_cannot_supply_entries_and_double_slashes_inside_strings_survive(self):
+        header = "pub static CHECKSUM_TYPES: [(u32, FieldType); 1] = [\n"
+        with self.assertRaises(mirror.ParseError):
+            mirror.checksum_entries(header + "// (1, FieldType::Bool),\n];")
+        self.assertEqual(mirror.checksum_entries(
+            header + "// (1, FieldType::Bool),\n (2, FieldType::Bool),\n];"), [(2, "FieldType::Bool")])
+        source = HANDLES.replace("Health", "Scope//Key").replace("handle: 7", "handle: 00000000007")
+        self.assertEqual(mirror.handle_entries(source)[0], ("/Game/A.A_C", 7, "Scope//Key"))
+
     def test_the_same_handle_in_one_group_twice_is_refused(self):
         dup = HANDLES.replace('"/Game/B.B_C"', '"/Game/A.A_C"')
         with self.assertRaisesRegex(mirror.ParseError, "OVERLAY_HANDLE_TABLE"):
@@ -186,6 +223,37 @@ const GROUP_ALIASES: &[(&str, &str)] = &[
 
 
 class ResolutionConstantTests(unittest.TestCase):
+    def test_comment_cannot_replace_a_live_declaration(self):
+        scoped = 'pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 0] = [];\n'
+        checksum = 'pub static CHECKSUM_TYPES: [(u32, FieldType); 0] = [];\n'
+        refs = 'const ENGINE_OBJECT_REFS: [&str; 1] = ["Owner"];\n'
+        for parser, src in ((mirror.overlay_entries, OVERLAY), (mirror.handle_entries, HANDLES),
+                            (mirror.scoped_entries, scoped), (mirror.checksum_entries, checksum),
+                            (mirror.group_aliases, ALIASES), (mirror.engine_object_refs, refs)):
+            with self.subTest(table=parser.__name__):
+                with self.assertRaises(mirror.ParseError):
+                    parser(" // " + src.lstrip())
+                self.assertEqual(parser(" // " + src.lstrip() + src), parser(src))
+                with self.assertRaises(mirror.ParseError):
+                    parser(src + src)
+
+    def test_declaration_lengths_are_ascii_and_report_parse_errors(self):
+        for length in ("\u0662", "8" * 5000):
+            with self.subTest(length=length[:8]), self.assertRaises(mirror.ParseError):
+                mirror.overlay_entries(OVERLAY.replace("; 2]", f"; {length}]"))
+        self.assertEqual(mirror.overlay_entries(OVERLAY.replace("; 2]", "; " + "0" * 5000 + "2]")),
+                         mirror.overlay_entries(OVERLAY))
+
+    def test_only_entries_take_a_trailing_comma(self):
+        with self.assertRaises(mirror.ParseError):
+            mirror.checksum_entries("pub static CHECKSUM_TYPES: [(u32, FieldType); 0] = [\n,\n];")
+
+    def test_literal_text_in_a_name_does_not_count_as_an_extra_entry(self):
+        for parser, source, name in ((mirror.overlay_entries, OVERLAY, "OverlayEntry {"),
+                                     (mirror.handle_entries, HANDLES, "OverlayHandleEntry {")):
+            with self.subTest(table=parser.__name__):
+                self.assertIn(name, parser(source.replace("Health", name))[0])
+
     def test_group_aliases_join_continued_paths(self):
         self.assertEqual(mirror.group_aliases(ALIASES), [
             ("/Game/Dev/Eor/State.State_C", "/Game/Bomb/State.State_C"),
@@ -203,6 +271,13 @@ class ResolutionConstantTests(unittest.TestCase):
             mirror.group_aliases("const GROUP_ALIASES: &[(&str, &str)] = &[\n];")
         with self.assertRaisesRegex(mirror.ParseError, "declared twice"):
             mirror.group_aliases(ALIASES.replace("/Game/Other.Other_C", "/Game/Dev/Eor/State.State_C"))
+
+    def test_constant_parsers_reject_stray_tokens_and_duplicate_references(self):
+        with self.assertRaises(mirror.ParseError):
+            mirror.group_aliases(ALIASES.replace("\n];", "\n    NEW_ALIAS,\n];"))
+        for body in ('"Owner", "Owner"', '"Owner", NEW, "Instigator"'):
+            with self.subTest(body=body), self.assertRaises(mirror.ParseError):
+                mirror.engine_object_refs(f"const ENGINE_OBJECT_REFS: [&str; 2] = [{body}];")
 
     def test_engine_object_refs(self):
         src = 'const ENGINE_OBJECT_REFS: [&str; 2] = ["Owner", "Instigator"];'
@@ -225,6 +300,24 @@ class RepositorySourceTests(unittest.TestCase):
 
     def read(self, name):
         return (REPO / "crates" / "vrf-decode" / "src" / name).read_text(encoding="utf-8")
+
+    def test_both_mirrors_match_the_published_rust_resolver_cases(self):
+        fixture = REPO / "tools/fixtures/overlay_resolution.json"
+        rows = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
+        checksums = Resolver.from_repo()
+        survival = Overlay(load_catalog(Sources.from_repo()))
+        self.assertEqual(len(rows), 29)
+        seen = set()
+        for row in rows:
+            group, name, handle, checksum = (row[key] for key in ("group", "name", "handle", "checksum"))
+            key = group, name, handle, checksum
+            with self.subTest(key=key):
+                self.assertNotIn(key, seen)
+                seen.add(key)
+                expected = row["expected_type"]
+                self.assertEqual(checksums.resolve(*key), (expected, row["expected_step"]))
+                hit = survival.resolve(group, name, checksum, handle)
+                self.assertEqual(canonical_type(hit.ftype) if hit is not None else None, expected)
 
     def test_every_table_parses_whole_and_is_not_empty(self):
         table, overlay = self.read("table.rs"), self.read("overlay.rs")

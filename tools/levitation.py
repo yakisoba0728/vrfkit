@@ -15,7 +15,7 @@ from check_paprika_movement import PICKUP, PROXY, ROOT
 from effect_links import REFERENCES
 from inventory_slots import reference
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, check_typed_column, same_coordinates, valid_window
 
 ABILITY = ROOT + "X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C"
 ZONE = ROOT + "X/GameObject_Paprika_X_LevitateZone.GameObject_Paprika_X_LevitateZone_C"
@@ -47,6 +47,9 @@ MEMBERS = {
              "AttachComponent": (9, 924082277)},
     AIR: {"MyEquippable_0": (16, 3821026743)},
 }
+FLAGS = frozenset(("ProjectileThrown", "ProjectileStopped", EXPLICIT_STOP))
+PROJECTIONS = {PLAYERS: None, POOL: None, STOP: None, SET_STOP: None, MOTION: "value_str",
+               **dict.fromkeys(FLAGS, "value_bool")}
 # Only the manager list and its reverse Owner writes were measured in snapshots.
 SNAPSHOT = {(MANAGER, POOL), (PROXY, "Owner")}
 SUPPORT = {AIR, PICKUP}
@@ -63,14 +66,10 @@ def _elements(raw, width, counts, handles):
     if count not in counts:
         raise WireError("array_count")
     seen = set()
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("array_index")
+    for _ in bits.array_indices(count):
         values = []
         for h in handles:
-            if bits.packed() != h + 1:
-                raise WireError("array_member")
-            item = bits.take(bits.packed())
+            item = bits.member(h)
             if h in (15, 16):
                 value = item.packed()
                 if not value or value % 2 or value in seen:
@@ -85,8 +84,6 @@ def _elements(raw, width, counts, handles):
         if bits.packed():
             raise WireError("element_terminator")
         yield values
-    if bits.packed():
-        raise WireError("array_terminator")
     bits.finish()
 
 
@@ -126,8 +123,8 @@ def decode(row, build, declarations):
     if declarations is None:
         raise WireError("missing_or_conflicting_schema")
     expected = MEMBERS.get(group, {}).get(name)
-    if (not expected or row["object_net_guid"] is not None
-            or None in (row["time_ms"], row["packet_id"], row["channel_index"], row["actor_net_guid"])):
+    if (not expected or not same_coordinates(row, row) or row["object_net_guid"] is not None
+            or not row["actor_net_guid"] or row["actor_net_guid"] & 1):
         raise WireError("actor_field")
     h, checksum = expected
     declared = declarations.members.get(group, {})
@@ -141,22 +138,23 @@ def decode(row, build, declarations):
         checksum = None
     if (row["handle"], row["compatible_checksum"]) != (h, checksum):
         raise WireError("field_identity")
+    check_typed_column(row, PROJECTIONS.get(name, "value_i64"), "levitation_projection")
     raw, width = row["raw_bits"], row["bit_count"]
     if name in (PLAYERS, POOL):
         _members(declared, group)
         return positions(raw, width) if name == PLAYERS else proxies(raw, width)
     if name == STOP:
-        if width or raw not in (None, b""):
+        if type(width) is not int or width != 0 or raw not in (None, b""):
             raise WireError("stop_payload")
         return True
     if name == SET_STOP:
         # A clear RepLayout checksum bit and the packed zero terminator.
         # No argument was sent. This does not assign a Boolean default.
-        if width != 9 or raw != b"\0\0":
+        if not valid_window(raw, width, 9) or raw != b"\0\0":
             raise WireError("stop_omission")
         return {"parameter_present": False}
-    if name in ("ProjectileThrown", "ProjectileStopped", EXPLICIT_STOP):
-        if width != 1 or raw not in (b"\0", b"\1"):
+    if name in FLAGS:
+        if not valid_window(raw, width, 1) or raw not in (b"\0", b"\1"):
             raise WireError("projectile_flag")
         value = bool(raw[0])
         if name == EXPLICIT_STOP and not value:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from combat_actors import Roster
 import controlled_pawns as wire
 from movement_evidence import Actors
@@ -58,6 +58,16 @@ def find(**options):
 
 
 class PawnTests(unittest.TestCase):
+    def test_malformed_keys_or_typed_rivals_break_every_link_in_the_chain(self):
+        for index in (9, 10, 30, 31, 32):
+            for change in ({"value_bool": False}, {"value_f64": 0.}, {"value_str": ""},
+                           {"channel_index": float({9: 10, 10: 20}.get(index, 30))}):
+                with self.subTest(index=index, change=change):
+                    self.assertIsNone(find(delta={index: change}))
+        for key in ("handle", "compatible_checksum"):
+            with self.subTest(key=key):
+                self.assertIsNone(find(delta={32: {key: float(row(60, PS, 20, 32)[key])}}))
+
     def test_matching_sources_earlier_than_the_observation(self):
         h = prepare()
         self.assertIsNone(h.resolve(60, clock(32), 32))

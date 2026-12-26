@@ -3,6 +3,7 @@ manifest agreement checks, the checkpoint GUID cross-check, and the refusal to
 pin an unmeasured counter or a machine path. The summary patterns are
 test_summary_counters.py's."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -281,10 +282,10 @@ def encode_guid_entries(rule="zero_based", declarations=DECLARATIONS):
     checkpoint instead of one per checkpoint.
     """
     rows, current, earlier_literals = [], None, 0
+    table, literal_slots = [], []
     for checkpoint, guid, outer, target in declarations:
         if checkpoint != current:
-            if current is not None:
-                earlier_literals += len(literal_slots)
+            earlier_literals += len(literal_slots)
             current, table, literal_slots = checkpoint, [], []
         row = {"checkpoint_index": checkpoint, "checkpoint_id": "cp",
                "ordinal": len(table), "net_guid": guid, "outer_net_guid": outer,
@@ -386,6 +387,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
             "net_guid 9: checkpoint '/Game/A.A_C', main '/Game/Other.Other_C')",
             "checkpoint GUID cross-check: 1 net_guids.parquet rows repeat a net_guid, "
             "so the join is ambiguous",
+            "checkpoint GUID cross-check: 1 row(s) with a null main GUID or path",
         ])
 
     def assert_rejected(self, counts, errors, **expected):
@@ -534,6 +536,50 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                                            column, pa.array(values, type=to_type))
                 pq.write_table(source, out / f"{table}.parquet")
                 self.assert_unreadable(out)
+
+    def test_null_main_identity_cannot_pass_as_an_unjoined_guid(self):
+        for record in ((None, None, None), (123, None, None)):
+            with self.subTest(record=record):
+                out = self.tmp()
+                write_guid_tables(out, encode_guid_entries(), extra=[record])
+                counts, errors = guard.checkpoint_guid_crosscheck(out)
+                self.assertEqual(counts["indexed_joined"], 5)
+                self.assertIn("null main GUID or path", " ".join(errors))
+
+    def test_late_bad_entry_never_exposes_partial_comparisons(self):
+        rows = encode_guid_entries()
+        rows[-1]["outer_net_guid"] = None
+        counts, errors = self.crosscheck(rows)
+        self.assertTrue(errors)
+        self.assertEqual({k: v for k, v in counts.items() if v}, {"malformed_entries": 1})
+
+    def test_guid_entries_are_converted_to_python_once(self):
+        with patch.object(guard, "_entry_rows", wraps=guard._entry_rows) as rows:
+            counts, errors = self.crosscheck(encode_guid_entries())
+        self.assertFalse(errors)
+        self.assertEqual(counts["indexed_joined"], 5)
+        self.assertEqual(rows.call_count, 1)
+
+    def test_unjoined_guids_and_checkpoint_coordinates_must_be_u32(self):
+        out = self.tmp()
+        for table, key in (
+            ("net_guids", "net_guid"), ("net_guids", "outer_net_guid"),
+            ("checkpoint_guid_entries", "checkpoint_index"), ("checkpoint_guid_entries", "net_guid"),
+            ("checkpoint_guid_entries", "outer_net_guid"),
+        ):
+            for bad in (-1, 1 << 32):
+                with self.subTest(table=table, key=key, bad=bad):
+                    write_guid_tables(out, encode_guid_entries())
+                    path = out / f"{table}.parquet"
+                    data = read_parquet(path)
+                    values = data[key].to_pylist()
+                    if key == "checkpoint_index":
+                        values = [bad if v == (1 if bad > 0 else 0) else v for v in values]
+                    else:
+                        values[-1] = bad
+                    column = pa.array(values, pa.int64())
+                    pq.write_table(data.set_column(data.schema.get_field_index(key), key, column), path)
+                    self.assert_unreadable(out)
 
     def test_null_required_entry_fields_are_malformed_not_raised(self):
         for column in ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
@@ -718,6 +764,21 @@ class ManifestCheckTests(TempDirTestCase):
                 self.assertIn(f"manifest {summary_key}=",
                               self.errors(manifest_quality(), changed))
 
+    def test_one_manifest_snapshot_controls_main_and_checkpoint_checks(self):
+        out = self.tmp()
+        quality = manifest_quality()
+        quality["checkpoints"].update(checkpoint_actor_rows_dropped=1)
+        replacement = manifest_quality()
+        counters = dict(AGREEING_COUNTERS, cp_literal_paths=1, cp_indexed_paths=0,
+                        cp_resolved_path_indices=0, cp_guid_entries=1)
+        (out / "manifest.json").write_text("{}", encoding="utf-8")
+        with patch.object(Path, "read_text", side_effect=[json.dumps({"quality": quality}),
+                                                         json.dumps({"quality": replacement})]) as read, \
+                patch.object(guard, "checkpoint_guid_crosscheck", return_value=({}, [])):
+            errors, _ = guard.export_errors(out, counters, True)
+        self.assertIn("checkpoint_actor_rows_dropped=1", " ".join(errors))
+        self.assertEqual(read.call_count, 1)
+
     def test_native_envelopes_are_read_independently_in_both_passes(self):
         text = ("Movement err: Component envelopes: 9 validated / 99 payload bytes / 4 unused bits\n"
                 "Component envelopes: 2 validated / 80 payload bytes / 5 unused bits\n"
@@ -867,6 +928,45 @@ class MainTests(TempDirTestCase):
                                       merged=True, encoding=encoding)
         return code, output, measured
 
+    def test_a_counter_missing_again_cannot_match_a_broken_baseline(self):
+        root = self.tmp()
+        (root / "match.vrf").touch()
+        current = measurement(actor_closes=0, struct_blobs_decoded=None)
+        original = json.dumps(dict(current, replay="match.vrf")).encode()
+        baseline = root / "baseline.json"
+        baseline.write_bytes(original)
+        code, output, _ = self.run_main(root, corpus_dir=str(root), current=current)
+        self.assertEqual(code, 1, output)
+        self.assertIn("struct_blobs_decoded", output)
+        self.assertNotIn("OK:", output)
+        self.assertEqual(baseline.read_bytes(), original)
+
+    def test_unknown_parquet_records_and_columns_cannot_escape_the_diff(self):
+        root = self.tmp()
+        (root / "match.vrf").touch()
+        for table, field in (("obsolete", None), ("fields", "unexpected")):
+            stored = dict(measurement(actor_closes=0), replay="match.vrf")
+            if field:
+                stored["parquet"][table][field] = 0
+            else:
+                stored["parquet"][table] = {}
+            (root / "baseline.json").write_text(json.dumps(stored), encoding="utf-8")
+            with self.subTest(table=table, field=field):
+                code, output, _ = self.run_main(root, corpus_dir=str(root))
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"{table}.parquet", output)
+                if field:
+                    self.assertIn(field, output)
+
+    def test_directory_input_cannot_pin_a_replay_baseline(self):
+        root = self.tmp()
+        (root / "match.vrf").mkdir()
+        code, output, measured = self.run_main(root, "--replay", "match.vrf", "--update", corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn("not a file", output)
+        measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
+
     def test_bool_or_float_pinned_counters_are_drift_through_the_cli(self):
         root = self.tmp()
         (root / "match.vrf").write_bytes(b"replay")
@@ -883,6 +983,16 @@ class MainTests(TempDirTestCase):
                 code, output, measured = self.run_main(root, corpus_dir=str(root))
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"counter {key}: {actual}", output)
+
+    def test_update_cannot_publish_a_label_the_schema_rejects(self):
+        root = self.tmp()
+        (root / "not-a-replay.txt").touch()
+        code, output, measured = self.run_main(root, "--replay", "not-a-replay.txt",
+                                               "--update", corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn(".vrf", output)
+        measured.assert_not_called()
+        self.assertFalse((root / "baseline.json").exists())
 
     def test_an_absolute_replay_is_refused_before_the_export_runs(self):
         root = self.tmp()
@@ -929,6 +1039,34 @@ class MainTests(TempDirTestCase):
         self.assertIn("CROSS-CHECK FAILED: 1", output)
         self.assertIn("Movement rows: summary says 2, Parquet holds 1", output)
         self.assertEqual(baseline.read_bytes(), original)
+
+    def test_a_resolution_loop_is_a_failure_even_when_missing_files_would_skip(self):
+        root = self.tmp()
+        replay = root / "loop.vrf"
+        windows = OSError(errno.EINVAL, "Cannot resolve the filename")
+        windows.winerror = 1921
+        for error in (OSError(errno.ELOOP, "Link cycle"), windows):
+            with self.subTest(error=error), denied_stat(replay, error=error):
+                code, output, measured = self.run_main(root, "--replay", replay)
+                self.assertEqual((code, measured.called), (2, False), output)
+                self.assertIn("FAILED", output)
+                self.assertNotIn("SKIP", output)
+
+    def test_nested_replay_label_round_trips_without_allowing_a_different_parent(self):
+        root = self.tmp()
+        for parent in ("stored", "other"):
+            (root / parent).mkdir()
+            (root / parent / "match.vrf").touch()
+        baseline = root / "baseline.json"
+        for label in ("stored/match.vrf", r"stored\match.vrf"):
+            baseline.write_bytes(json.dumps({"replay": label}).encode())
+            for parent, expected in (("stored", 0), ("other", 2)):
+                path = Path(parent, "match.vrf")
+                with self.subTest(label=label, path=path):
+                    code, output, measured = self.run_main(root, "--replay", path, "--update",
+                                                           corpus_dir=str(root))
+                    self.assertEqual((code, measured.called), (expected, not expected), output)
+                    self.assertEqual(json.loads(baseline.read_bytes())["replay"], label)
 
     def test_another_replay_is_not_pinned_under_the_stored_name(self):
         root = self.tmp()

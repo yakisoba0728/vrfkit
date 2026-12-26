@@ -5,7 +5,7 @@ import contextlib
 import io
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 import connection_children
 from connection_children import verify
 import test_connection_windows as windows
@@ -129,6 +129,13 @@ class VerifyTests(unittest.TestCase):
         stripped = dict(parent)
         del stripped["checkpoint_index"]
         self.assert_reason(ordinal, stripped, children, "child_scope")
+
+    def test_agreement_on_an_invalid_coordinate_is_insufficient(self):
+        for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "checkpoint_index"):
+            for bad in (-1, 2**32):
+                with self.subTest(key=key, bad=bad), self.assertRaises(WireError):
+                    updates = {"checkpoint_index": 1, "checkpoint_id": "x", key: bad}
+                    verify(*case([windows.entry(47, 0, (2,))], parent_updates=updates))
 
     def test_rejects_parent_scope_handle_checksum_and_columns(self):
         ordinal, parent, children = case([windows.entry(47, 0, (2,))])

@@ -8,14 +8,13 @@ import continuous_effects as effects
 from effect_snapshots import ROOT
 from effect_updates import LOCATION, RECORD, UPDATE
 import location_effects as location
-from wire_bits import text_mask
+from wire_bits import FIELDS, text_mask
 
+COLUMNS = FIELDS
 FUNCTIONS = (*effects.ROUTES, *location.ROUTES, UPDATE, RECORD)
 FUNCTION_PATTERN = "^(" + "|".join(FUNCTIONS) + r")(\.|$)"
 COMMAND_SLOTS = {effects.CNC: (0, 2, 3, 4), location.CNC: (0, 2), LOCATION: (8,)}
 _COMMAND_ROUTES = tuple((group, pa.array(slots)) for group, slots in COMMAND_SLOTS.items())
-COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count",
-           "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 
 
 def selected(batch, *, checkpoint):

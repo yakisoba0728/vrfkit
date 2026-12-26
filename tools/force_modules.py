@@ -9,16 +9,17 @@ import math
 import struct
 
 from continuous_values import scalar, small, transform
-from inventory_slots import BUILDS, reference
+from inventory_slots import BUILDS, row_reference
 from levitation_force import APPLY, BASE, CNC, REMOVE, SIGNATURES
-from wire_bits import ExactBits, MAX_ELEMENTS, WireError
+from wire_bits import (COORDINATE_COLUMNS, ExactBits, MAX_ELEMENTS, WireError,
+                       check_typed_column, same_coordinates)
 
 CLEAN = "NetMulticastEnforceEndOfLifeCleanup"
 ACTIVE = "AuthActivePredictedForceModules"
 CLEANED = "ModulesCleanedUpByServer"
 CLEANUP = CLEAN + "." + CLEANED
 PATHS = {BASE, CNC, *(BASE + ":" + fn for fn in (APPLY, REMOVE, CLEAN))}
-IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
+IDENTITY = COORDINATE_COLUMNS
 PREDICTED = {
     2: (ACTIVE, 888626701), 3: ("Source", 2427081626), 4: ("ModuleType", 2309649446),
     5: ("ModuleDuration", 154958707), 6: ("Character", 3957230133),
@@ -88,9 +89,7 @@ def _rope(source, guid, guids):
 
 
 def _leaf(bits, handle):
-    if bits.packed() != handle + 1:
-        raise WireError("force_array_member")
-    part = bits.take(bits.packed())
+    part = bits.member(handle, "force_array_member")
     if handle == 1:
         value = part.read(32)
     elif handle == 2:
@@ -109,8 +108,7 @@ def _leaf(bits, handle):
 
 def _array(row, guids, predicted):
     bits = ExactBits(row["raw_bits"], row["bit_count"])
-    if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
-        raise WireError("force_padding")
+    bits.check_padding("force_padding")
     count = bits.packed()
     if predicted:
         if count > 1:
@@ -118,9 +116,7 @@ def _array(row, guids, predicted):
     elif not 1 <= count <= MAX_ELEMENTS or 83 * count + 8 > bits.remaining():
         raise WireError("force_cleanup_length")
     records, seen = [], set()
-    for i in range(count):
-        if bits.packed() != i + 1:
-            raise WireError("force_array_index")
+    for _ in bits.array_indices(count, index_error="force_array_index", end_error="force_array_extra_element"):
         if predicted:
             src, mod, duration, actor, stamp, life, context = (_leaf(bits, h) for h in range(3, 10))
             if (actor != row["actor_net_guid"] or duration or context or stamp <= 0
@@ -136,14 +132,13 @@ def _array(row, guids, predicted):
             records.append({"handle_number": handle, "module_type": kind})
         if bits.packed():
             raise WireError("force_array_extra_member")
-    if bits.packed():
-        raise WireError("force_array_extra_element")
     bits.finish()
     return records
 
 
 def _records(rows, declared, guids, predicted):
     first = rows[0][1]
+    check_typed_column(first, None, "force_overlay")
     group = BASE if predicted else BASE + ":" + CLEAN
     fields = PREDICTED if predicted else CLEARED
     key, crc = (ACTIVE, PREDICTED[2][1]) if predicted else (CLEANUP, CLEARED[0][1])
@@ -158,8 +153,11 @@ def _records(rows, declared, guids, predicted):
 
 
 def _parameter(name, row):
+    column = ("value_str" if name == "SourceLocation" else
+              "value_f64" if name in ("Duration", "NetTimestamp") else "value_i64")
+    check_typed_column(row, column, "force_overlay")
     if name in ("Character", "Source", "ContextActor", "Module"):
-        return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        return row_reference(row)
     if name == "SourceLocation":
         return transform(row)
     if name == "ModuleType":
@@ -185,7 +183,7 @@ def _rpc(rows, declared, guids):
     for i, (ordinal, row) in enumerate(rows):
         role, _, key = (row["field_name"] or "").partition(".")
         h, check = expected.get(key, (-1, None))
-        if (ordinal != start + i or any(row[k] != first[k] for k in IDENTITY)
+        if (ordinal != start + i or not same_coordinates(row, first)
                 or role != fn or h <= last or params.get(h) != (key, check)
                 or row["compatible_checksum"] != check):
             raise WireError("force_parameter")
@@ -211,10 +209,11 @@ def decode(rows, build, declared, guids, actors):
     if build not in BUILDS or not rows or not declared:
         raise WireError("force_scope")
     first = rows[0][1]
+    if not same_coordinates(first, first):
+        raise WireError("force_component")
     actor, obj = first["actor_net_guid"], first["object_net_guid"]
-    opening = actors.at(actor, first)
+    opening = actors.on_channel(first)
     if (not actor or actor & 1 or not obj or obj & 1 or not opening
-            or opening["channel_index"] != first["channel_index"]
             or guids.get(obj) != ("ForceModuleManager", actor)):
         raise WireError("force_component")
     if first["group_path"] == BASE:

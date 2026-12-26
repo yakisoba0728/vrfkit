@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support
+import support  # noqa: F401  (puts tools/ on sys.path)
 from aim_targets import Decoder, grouped
 from movement_evidence import Actors
 from wire_bits import WireError

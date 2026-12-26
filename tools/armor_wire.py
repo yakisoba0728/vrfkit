@@ -10,10 +10,10 @@ from __future__ import annotations
 
 from continuous_values import scalar, small
 from effect_links import actor_ref
-from inventory_slots import reference
+from inventory_slots import row_reference
 import recovered_rpcs
 import rpc_signatures as sig
-from wire_bits import ExactBits, WireError
+from wire_bits import COORDINATE_COLUMNS, ExactBits, WireError, check_typed_column, field_scope, same_coordinates
 
 BASIC = sig.DAMAGE_CLASSES[sig.ARMOR]
 NATIVE = sig.DAMAGE_CLASSES[sig.PREVENT]
@@ -27,8 +27,7 @@ REGEN = PLASMA + ":ForceRegenPoolUpdate"
 PATHS = ({BASIC, NATIVE, *ITEMS} | {g + CNC for g in (BASIC, NATIVE, *ITEMS)}
          | {sig.DAMAGE[1].path, sig.LIFE.path, REGEN})
 BUILDS = {sig.PREFIX + b for b in sig.BUILDS - {"12.10", "12.11", "13.00"}}
-SAME_CALL = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-             "group_path", "handle", "checkpoint_index", "checkpoint_id")
+SAME_CALL = (*COORDINATE_COLUMNS, "checkpoint_index", "checkpoint_id")
 MEMBERS = {2: ("bAlive", 622178691), 3: ("Life", 962760191), 5: ("LastKnownDamageOwner", 205313645)}
 PLASMA_CALLS = (
     ("force_pool", "ForceRegenPoolUpdate", 755830517),
@@ -66,14 +65,11 @@ def _identity(row, name, checksum=None):
         raise WireError("armor_member_identity")
 
 
+_PROJECTIONS = {bool: "value_bool", int: "value_i64", float: "value_f64", None: None}
+
+
 def typed(row, kind):
-    """Only the named leaf may also carry a matching scalar projection."""
-    if row.get("value_str") is not None:
-        raise WireError("armor_typed_value")
-    for col, dtype in (("value_bool", bool), ("value_i64", int), ("value_f64", float)):
-        value = row.get(col)
-        if value is not None and (kind is not dtype or type(value) is not dtype):
-            raise WireError("armor_typed_value")
+    check_typed_column(row, _PROJECTIONS[kind], "armor_typed_value")
 
 
 def _marker(row, name, *, terminated=False):
@@ -154,7 +150,7 @@ class Decoder:
             typed(row, None if hidden else float)
             return {**result, "kind": "life", "value": scalar(row, "<f", "value_f64")}
         typed(row, None if hidden else int)
-        value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+        value = row_reference(row)
         return {**result, "kind": "last_owner", "value": value,
                 "character_net_guid": self._handler(value) if value else 0}
 
@@ -184,7 +180,7 @@ class Decoder:
             typed(row, int)
             if row["bit_count"] not in (16, 24):
                 raise WireError("armor_owner_width")
-            return h, reference(row["raw_bits"], row["bit_count"], row["value_i64"]), 0
+            return h, row_reference(row), 0
         self.slots(fn.path, 3)
         value = None
         if len(rows) == 2:
@@ -293,17 +289,18 @@ class Decoder:
         if len(rows) not in (1, 2):
             raise WireError("armor_group")
         i, first = rows[0]
-        if not self.checkpoint and (first.get("checkpoint_index") is not None or first.get("checkpoint_id") is not None):
+        if not field_scope(first, first.get("checkpoint_index") if self.checkpoint else None):
             raise WireError("armor_population")
+        if any(type(k) is not int or k < 0 or not same_coordinates(r, first) for k, r in rows):
+            raise WireError("armor_coordinates")
         group, obj, actor = (first[k] for k in ("group_path", "object_net_guid", "actor_net_guid"))
         if len(rows) == 2:
             j, other = rows[1]
             if (group not in SECTION_CACHES or first["handle"] != 2 or j != i + 1
-                    or any(first.get(k) != other.get(k) for k in SAME_CALL)):
+                    or not field_scope(other, None)):
                 raise WireError("armor_pair")
-        opened = self.actors.at(actor, first)
-        if (not opened or opened["class_path"] not in ITEMS
-                or opened["channel_index"] != first["channel_index"]):
+        opened = self.actors.on_channel(first)
+        if not opened or opened["class_path"] not in ITEMS:
             raise WireError("armor_actor")
         item = opened["class_path"]
         if group in (NATIVE, NATIVE + CNC) and self.version in ("11.06", "12.06", "12.07"):

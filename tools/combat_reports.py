@@ -8,21 +8,21 @@ keys 36 and 71. Physical rows must still use the handles of their own build.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from operator import itemgetter
 
 from check_unique_ids import SHAPE
 import continuous_values as payload
+from export_scan import SAMPLED_12_10_TO_13_00
 from extract_kill_observations import MEASURED_BUILDS
 from force_damage import LATE
-from inventory_slots import reference
-from wire_bits import InputError, WireError, parse_array
+from inventory_slots import row_reference
+from wire_bits import (GROUP_COORDINATES, InputError, WireError, check_typed_column, field_scope,
+                       parse_array, same_array_source, valid_window)
 
 GROUP = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C"
+COORDS = GROUP_COORDINATES
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 PARENT = ("Rounds", 3363157907)
-ROUND_ONLY = {f"++Ares-Core+release-{version}" for version in ("12.10", "12.11", "13.00")}
-COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
-_coordinates = itemgetter(*COORDS)
+ROUND_ONLY = set(SAMPLED_12_10_TO_13_00)
 ICONS = (36, 71)
 NAMES = {
     2: PARENT, 3: ("RoundNum", 1435409732), 4: ("Reports", 385022507),
@@ -65,7 +65,6 @@ CHILDREN = {
 }
 FLOATS = {"StateRemainingTime", "GameTime", "Damage", "DamageDealt", "DamageRecieved"}
 INTS = {"RoundNum", "RoundNumber", "CombatReportIndex", "Hits", "HitsDealt", "HitsRecieved"}
-TYPED = {"value_str": str, "value_bool": bool, "value_f64": float, "value_i64": int}
 
 
 @dataclass(frozen=True)
@@ -122,9 +121,32 @@ def _subject(row):
 
 
 def _typed(row, key):
-    if any((type(row[col]) is not kind if col == key else row[col] is not None)
-           for col, kind in TYPED.items()):
+    if key is not None and row[key] is None:
         raise WireError("report_columns")
+    check_typed_column(row, key, "report_columns")
+
+
+def main_children(rows, reason):
+    """Check every physical index and key before resolving a report or cast owner."""
+    last, parent = rows[-1]
+    if not field_scope(parent, None):
+        raise WireError(reason)
+    for offset, (i, row) in enumerate(reversed(rows)):
+        if i != last - offset or not same_array_source(row, parent):
+            raise WireError(reason)
+    _typed(parent, None)
+    return iter(rows[:-1])
+
+
+def physical_child(rows, path, handle, bits, raw, kind):
+    pair = next(rows, None)
+    if pair is None:
+        raise WireError(f"{kind}_missing_child")
+    _, row = pair
+    if (row["field_name"] != path or row["handle"] != handle or row["compatible_checksum"] is not None
+            or not valid_window(row.get("raw_bits"), row["bit_count"], bits) or row["raw_bits"] != raw):
+        raise WireError(f"{kind}_child")
+    return pair
 
 
 def _value(name, row, ordinal, resolve):
@@ -154,7 +176,7 @@ def _value(name, row, ordinal, resolve):
         _typed(row, "value_str")
         return payload.transform(row)
     _typed(row, "value_i64")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    return row_reference(row)
 
 
 class Decoder:
@@ -192,14 +214,7 @@ class Decoder:
             if key in CHILDREN:
                 value = self._array(key, path, data, bits, rows)
             else:
-                pair = next(rows, None)
-                if pair is None:
-                    raise WireError("report_missing_child")
-                i, row = pair
-                if (row["handle"] != h or row["field_name"] != path or row["compatible_checksum"] is not None
-                        or row["bit_count"] != bits or not isinstance(row.get("raw_bits"), bytes)
-                        or row["raw_bits"] != data):
-                    raise WireError("report_child")
+                i, row = physical_child(rows, path, h, bits, data, "report")
                 value = Write(i, _value(name, row, i, self.resolve))
             items.setdefault(index, {})[key] = value
         if len(items) != count:
@@ -209,21 +224,15 @@ class Decoder:
     def decode(self, rows):
         if not rows or (self.build not in MEASURED_BUILDS and self.build not in ROUND_ONLY):
             raise WireError("report_scope")
-        last, parent = rows[-1]
+        _, parent = rows[-1]
         if (parent["group_path"] != GROUP or parent["handle"] != 2 or 2 not in self.slots
                 or (parent["field_name"], parent["compatible_checksum"]) != PARENT):
             raise WireError("report_parent")
+        children = main_children(rows, "report_coordinates")
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
-        who = self.actors.at(actor, parent)
-        if (not who or who["class_path"] != OWNER or who["channel_index"] != parent["channel_index"]
-                or actor & 1 or not obj or obj & 1 or obj == actor):
+        who = self.actors.on_channel(parent)
+        if not who or who["class_path"] != OWNER or actor & 1 or not obj or obj & 1 or obj == actor:
             raise WireError("report_source")
-        _typed(parent, None)
-        coordinates = _coordinates(parent)
-        for j, (index, r) in enumerate(reversed(rows)):
-            if index != last - j or _coordinates(r) != coordinates:
-                raise WireError("report_coordinates")
-        children = iter(rows[:-1])
         tree = self._array(2, PARENT[0], parent["raw_bits"], parent["bit_count"], children)
         if next(children, None) is not None:
             raise WireError("report_extra_child")

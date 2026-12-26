@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 
 from ability_resources import AMOUNT, TARGETING
 from reload_evidence import _prior
-from resource_history import ORDER, TIME
+from resource_history import ORDER, TIME, precedes
 from smoke_fields import CLOCK, CURRENT, EQUIP, PAWNS, POSE, RELEASE, STATE_MACHINE, TOGGLE, WAIT
 from smoke_geometry import height
 from wire_bits import WireError
@@ -18,8 +18,7 @@ AGAIN = "Reactivate_ReactivateTimeState"
 
 
 def _ordered(seq, row):
-    if seq and (ORDER(seq[-1]) >= ORDER(row) or TIME(seq[-1]) > TIME(row)
-                or seq[-1]["packet_id"] > row["packet_id"]):
+    if seq and not precedes(seq[-1], row):
         raise WireError("smoke_order")
     seq.append(row)
 
@@ -112,14 +111,21 @@ class Machines:
                       or equip["owner_row_ordinal"] != row["owner_row_ordinal"]):
             equip = None
         # A later gain in this window must not hide or create a spend.
-        amounts = [v for v in self.amounts[a] if i < ORDER(v) and 0 <= TIME(v) - t <= SPEND_LAG]
-        spend = amounts[0] if amounts and amounts[0]["difference"] == -1 else None
+        amounts, spend = [], None
+        for write in self.amounts[a]:
+            if ORDER(write) <= i:
+                continue
+            if not precedes(row, write) or TIME(write) - t > SPEND_LAG:
+                break
+            if not amounts and write["difference"] == -1:
+                spend = write
+            amounts.append(ORDER(write))
         charge = _prior(self.charges[a], row)
-        if not equip or charge and ORDER(charge) < ORDER(equip):
+        if not equip or charge and not precedes(equip, charge):
             charge = None
         return dict(row, equip_row_ordinal=_ordinal(equip), toggle_row_ordinal=_ordinal(toggle),
                     toggle_clock_row_ordinal=toggle and toggle["clock_row_ordinal"], paired=paired,
-                    amount_rows=[ORDER(v) for v in amounts], spend_row_ordinal=_ordinal(spend),
+                    amount_rows=amounts, spend_row_ordinal=_ordinal(spend),
                     spend_lag_ms=TIME(spend)-t if spend else None, charge_row_ordinal=_ordinal(charge),
                     pose=height(self.poses[who], row) if who else None)
 

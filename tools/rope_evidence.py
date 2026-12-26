@@ -6,23 +6,19 @@ An endpoint coincidence alone never extends a GAS item through a gap.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 from itertools import groupby
-
-import pyarrow as pa
-import pyarrow.compute as pc
 
 from atomic_io import write_line
 import continuous_effects as fx
 from continuous_tracks import KEY
-from effect_links import witness
-from extract_continuous_effects import COLUMNS
+from effect_links import witness, witness_mask
 import extract_gameplay_effects as gas
 import extract_input_actions as actions
 from force_modules import ROPE, ZIPLINE
 import hold_interactions as users
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError
 
 PATHS = {
     ROPE: ("FXC_Ascender_OnRope_C", "Default__Debuff_RopeAscender_C"),
@@ -30,35 +26,25 @@ PATHS = {
 }
 
 
-def _selected(export, queries):
-    keys = pa.array(sorted({(a << 32) | t for a, t in queries}), pa.uint64())
-    groups = pa.array(sorted({fx.CNC, users.USER, *(g for g, _ in gas.ROUTES)}))
+def _mask(queries):
+    return witness_mask(queries, "group_path", {fx.CNC, users.USER, *(g for g, _ in gas.ROUTES)})
 
-    def mask(batch):
-        actor = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
-        key = pc.add(actor, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(key, keys), text_mask(batch, "group_path", pc.is_in, groups))
 
-    probes = ["actor_net_guid", "time_ms", "group_path"]
-    for i, row in iter_selected(export / "fields.parquet", COLUMNS, mask, probe_columns=probes):
+def _selected(rows):
+    for i, row in rows:
         group = row["group_path"]
         if ((group == fx.CNC and row["handle"] in (0, 2)) or group == users.USER
                 or (group, row["field_name"]) in gas.ROUTES):
             yield i, row
 
 
-def _presses(export, manifest, starts, output, counts, reasons):
-    if manifest["replay_build"] not in actions.BUILDS:
-        return
-    errors = Counter()
-    for record in actions.observations(export, manifest, Counter(), errors):
+def _presses(records, starts, output, counts, reasons):
+    for record in records:
         event = record["input"]
         if event is None:
             counts["input_errors"] += 1
             reasons[record["status"]] += 1
             write_line(output, {"kind": "input", "record": record})
-            continue
-        if event["tag"] != 10 or not event["pressed"] or event["code"] != 254:
             continue
         mapping, row = record["association"], record["identity"]
         if mapping["status"] != "mapped" or row["object_net_guid"] is not None:
@@ -73,8 +59,6 @@ def _presses(export, manifest, starts, output, counts, reasons):
                 linked = True
         if linked:
             write_line(output, {"kind": "input", "record": record})
-    counts["input_errors"] += sum(errors.values())
-    reasons.update(errors)
 
 
 def _ticks(point, clock):
@@ -110,14 +94,14 @@ class Evidence:
         event = users.user_values(rows, decoder.declared, decoder.registry, decoder.build)
         i, row = next((i, r) for i, r in rows if r["field_name"] == "ChangeId")
         actor = row["actor_net_guid"]
-        opening = decoder.actors.at(actor, row)
-        if not opening or opening["channel_index"] != row["channel_index"]:
+        if not decoder.actors.on_channel(row):
             raise WireError("rope_user_actor")
         self.changes[actor, row["time_ms"], row["packet_id"]].append(i)
         return event
 
     def _delta(self, i, row, decoder, schema, actors):
         selected = {k: row[k] for k in gas.COLUMNS}
+        selected["projected"] = any(row[k] is not None for k in gas.VALUE_COLUMNS)
         record = gas.observation(selected, i, "fields", decoder.build, schema, decoder.registry, actors)
         delta = record["delta"]
         if delta is None:
@@ -142,7 +126,13 @@ class Evidence:
                     self.inputs[i] = entry["presses"]
         if not starts:
             return
-        _presses(export, manifest, starts, output, counts, reasons)
+        _, errors, selected = actions.following_fields(
+            export, manifest, COLUMNS, _mask(queries),
+            lambda e: e["tag"] == 10 and e["pressed"] and e["code"] == 254,
+            lambda records: _presses(records, starts, output, counts, reasons),
+            probes=["actor_net_guid", "time_ms", "group_path"])
+        counts["input_errors"] += sum(errors.values())
+        reasons.update(errors)
         schema = gas.schemas(export, manifest)[0].get(None)
         classes = {a: v["class_path"] for a, v in decoder.actors.opens.items() if a not in decoder.actors.conflicts}
 
@@ -166,8 +156,8 @@ class Evidence:
         def identity(pair):
             return tuple(pair[1][k] for k in users.ID)
 
-        with closing(_selected(export, queries)) as selected:
-            for coords, section in groupby(selected, identity):
+        with closing(selected):
+            for coords, section in groupby(_selected(selected), identity):
                 if coords[-1] == fx.CNC:
                     for rows in fx.grouped(section, decoder.build):
                         record("effect", rows)

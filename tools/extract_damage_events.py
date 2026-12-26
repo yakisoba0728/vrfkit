@@ -34,14 +34,16 @@ from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
+from damage_calls import CNC, read_value
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
-from export_scan import is_u32
-from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
-from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
-                       dictionary_column_to_pylist, finite_vector_text, iter_selected, load_net_guids,
-                       read_parquet, require_field_clock, string_flags)
+from export_scan import character_asset, is_u32
+from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
+from wire_bits import (FIELD_LABELS, OBJECT_COORDINATES, VALUE_COLUMNS, InputError, actor_class_names, character_deaths,
+                       check_typed_column, finite_vector_text, iter_selected, load_net_guids, require_field_keys,
+                       require_u32_keys, text_mask)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -67,8 +69,9 @@ EXTRA_SCALARS = {
 }
 NORMAL = ("DamageImpactNormal", "impact_normal")
 _VECTOR_PREFIXES = {**VECTORS, NORMAL[0]: NORMAL[1]}
+_SCALAR_COLUMNS = SCALARS | EXTRA_SCALARS
 _PARAMETER_COLUMNS = {
-    **{name: source for name, (_, source) in (SCALARS | EXTRA_SCALARS).items()},
+    **{name: source for name, (_, source) in _SCALAR_COLUMNS.items()},
     **dict.fromkeys(_VECTOR_PREFIXES, "value_str"),
     "DamageCauser": "value_i64",
 }
@@ -78,34 +81,20 @@ GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_s
 #: not list. Chosen from the class names, not the wire: every class here was
 #: seen as `EquippableUsed` or `DamageCauser` in a 13.01-13.11 export.
 ABILITY_NAMES = {
-    "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C":
-        "Guided Salvo",
-    "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion.GameObject_Cashew_E_Explosion_C":
-        "Guided Salvo",
-    "/Game/Characters/Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade."
-    "GameObject_Cashew_Q_ShellShockGrenade_C": "Special Delivery",
-    "/Game/Characters/Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike.Ability_Cashew_X_Airstrike_C":
-        "Armageddon",
-    "/Game/Characters/Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production."
-    "Gun_Sprinter_X_HeavyLightningGun_Production_C": "Overdrive",
-    "/Game/Characters/Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex."
-    "Ability_Grenadier_Q_BasicSemtex_C": "FRAG/ment",
-    "/Game/Characters/Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production."
-    "Ability_Wushu_X_Dagger_Production_C": "Blade Storm",
-    "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C":
-        "Paint Shells",
-    "/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary."
-    "Projectile_Clay_4_Projectile_Secondary_C": "Paint Shells",
-    "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C":
-        "Showstopper",
-    "/Game/Characters/Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti.Ability_Hunter_X_LaserMulti_C":
-        "Hunter's Fury",
-    "/Game/Characters/Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion."
-    "GameObject_Hunter_4_ExplosiveBolt_Explosion_C": "Shock Bolt",
-    "/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
-    "Ability_Phoenix_4_Molotov_Production_C": "Hot Hands",
-    "/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
-    "Ability_Aggrobot_C_ExplodeyPatch_C": "Mosh Pit",
+    character_asset("Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike"): "Guided Salvo",
+    character_asset("Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion"): "Guided Salvo",
+    character_asset("Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade"): "Special Delivery",
+    character_asset("Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike"): "Armageddon",
+    character_asset("Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production"): "Overdrive",
+    character_asset("Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex"): "FRAG/ment",
+    character_asset("Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production"): "Blade Storm",
+    character_asset("Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade"): "Paint Shells",
+    character_asset("Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary"): "Paint Shells",
+    character_asset("Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher"): "Showstopper",
+    character_asset("Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti"): "Hunter's Fury",
+    character_asset("Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion"): "Shock Bolt",
+    character_asset("Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production"): "Hot Hands",
+    character_asset("AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch"): "Mosh Pit",
 }
 #: A `DamageCauser` class standing in for a missing `EquippableUsed` is an
 #: agent ability object; a pawn, controller or kill volume is not a weapon.
@@ -139,18 +128,6 @@ COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
               "deaths without a killing blow", *(f"player_identity {k}" for k in IDENTITY_KEYS))
 
 
-def actor_classes(export: Path, counts: Counter) -> dict:
-    """actor GUID -> class path from actors.parquet; a GUID opened as two classes maps to None."""
-    table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
-    classes = {}
-    for guid, path in zip(dictionary_column_to_pylist(table.column("actor_net_guid")),
-                          dictionary_column_to_pylist(table.column("class_path"))):
-        if path and classes.setdefault(guid, path) not in (path, None):
-            counts["actor GUIDs with two classes"] += 1
-            classes[guid] = None
-    return classes
-
-
 def net_guid_paths(export: Path) -> dict:
     """NetGUID -> path from net_guids.parquet, or {} when the export has none."""
     try:
@@ -179,40 +156,49 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
     return None, None
 
 
-_DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-                   "field_name", *VALUE_COLUMNS]
+_DAMAGE_COLUMNS = [*OBJECT_COORDINATES, "field_name", "group_path", "raw_bits", "bit_count", *VALUE_COLUMNS]
 
 
-def _damage_field(name):
-    if name is None:
-        return False
-    if not isinstance(name, str):
-        raise InputError("fields.parquet has a non-string field_name")
-    return name.startswith("MulticastNotifyDamage_")
-
-
-def invocations(export: Path, counts: Counter):
+def invocations(export: Path, counts: Counter, *, collect=()):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
     def mask(batch):
-        return string_flags(batch.column("field_name"), _damage_field)
+        return text_mask(batch, "field_name", pc.starts_with, "MulticastNotifyDamage_")
 
-    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask)) as rows:
+    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask, collect=collect,
+                               text_columns=FIELD_LABELS)) as rows:
         yield from _group_damage(rows, counts)
+
+
+def _check_parameter(ordinal, row, parameter, source):
+    # A legacy export can omit raw bits and unused projections. The selected
+    # parameter must still have its own typed column, even if its value is null.
+    typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
+    value = row[source]
+    if value is not None and row.get("raw_bits") is not None:
+        read_value(typed, parameter)  # Includes the exclusive typed-column check.
+        return
+    reason = f"fields row {ordinal} has invalid {parameter}"
+    check_typed_column(typed, source, reason)
+    if value is not None and source == "value_i64":
+        if parameter == "RespawnNumber":
+            valid = -(1 << 31) <= value < (1 << 31)
+        elif parameter == "RegionalDamage":
+            valid = 0 <= value < 256
+        else:
+            valid = is_u32(value)
+        if not valid:
+            raise InputError(reason)
 
 
 def _group_damage(rows, counts):
     key, current, first, previous = None, None, None, None
     for ordinal, row in rows:
         function, _, parameter = row["field_name"].partition(".")
-        if function not in FUNCTIONS:
+        if function not in FUNCTIONS or not parameter or row["group_path"] != CNC:
             counts["unrecognised damage function rows"] += 1
             continue
-        require_field_clock(ordinal, row)
-        for name in ("actor_net_guid", "channel_index", "object_net_guid"):
-            if name == "object_net_guid" and row[name] is None:
-                continue
-            if not is_u32(row[name]):
-                raise InputError(f"fields row {ordinal} has invalid {name}")
+        require_field_keys(ordinal, row)
+        require_u32_keys(ordinal, row, "fields", "channel_index")
         row_key = (row["time_ms"], row["packet_id"], row["channel_index"], row["actor_net_guid"],
                    row["object_net_guid"], function)
         if row_key != key or ordinal != previous + 1 or parameter in current:
@@ -222,12 +208,8 @@ def _group_damage(rows, counts):
                 yield first, current
             key, current, first = row_key, {}, row
         previous = ordinal
-        source = _PARAMETER_COLUMNS.get(parameter)
-        if source is not None:
-            # A legacy export may omit unused projections. Reading a required
-            # value in build still raises if its column is absent.
-            typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
-            check_typed_column(typed, source, f"fields row {ordinal} has invalid {parameter}")
+        if source := _PARAMETER_COLUMNS.get(parameter):
+            _check_parameter(ordinal, row, parameter, source)
         current[parameter] = row
     if current is not None:
         yield first, current
@@ -236,25 +218,22 @@ def _group_damage(rows, counts):
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
     manifest = load_manifest(export)
-    identity = load_player_bodies(export, manifest)
-    counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
-    bodies = identity.subjects
-    body_guids = set(bodies) | identity.conflicts
-    body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
+    pending = pending_bodies()
     subject_of_state = manifest_subjects(manifest)
-    classes = actor_classes(export, counts)
+    classes, conflicts = actor_class_names(export)
+    counts["actor GUIDs with two classes"] += len(conflicts)
     net_paths = net_guid_paths(export)
-    rows, blows, deaths = [], defaultdict(list), defaultdict(list)
+    rows = []
     empty_event = dict.fromkeys(SCHEMA.names)
-    for first, parameters in invocations(export, counts):
+    for first, parameters in invocations(export, counts, collect=(pending,)):
         function = first["field_name"].split(".", 1)[0]
         counts[function] += 1
         victim = first["actor_net_guid"]
         out = empty_event.copy()
         out.update(time_ms=first["time_ms"], packet_id=first["packet_id"],
                    function=function.rsplit("_", 1)[1], victim_actor_net_guid=victim,
-                   victim_class_path=classes.get(victim), victim_subject=bodies.get(victim))
-        for parameter, (column, value_column) in SCALARS.items():
+                   victim_class_path=classes.get(victim))
+        for parameter, (column, value_column) in _SCALAR_COLUMNS.items():
             row = parameters.get(parameter)
             if row is None:
                 continue
@@ -268,13 +247,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["non-finite scalar values"] += 1
                 value = None
             out[column] = value
-        for parameter, (column, value_column) in EXTRA_SCALARS.items():
-            row = parameters.get(parameter)
-            if row is None:
-                continue
-            if row[value_column] is None:
-                counts["untyped parameter rows"] += 1
-            out[column] = row[value_column]
         for parameter, prefix in _VECTOR_PREFIXES.items():
             if parameter not in parameters:
                 continue
@@ -301,6 +273,23 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             out["damage_type_name"] = net_paths.get(out["damage_type"])
             counts["damage types without a name"] += out["damage_type_name"] is None
         rows.append(out)
+
+    _pair_feed(export, rows, counts, load_player_bodies(export, manifest, pending=pending))
+    if counts["killing blows without a death"] or counts["deaths without a killing blow"]:
+        problems.append("the kill feed does not pair one to one with characterDeath")
+    return rows, counts, problems
+
+
+def _pair_feed(export, rows, counts, identity):
+    """Resolve bodies after the scan so a later SpawnedCharacter can prove an earlier hit."""
+    counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
+    bodies = identity.subjects
+    body_guids = set(bodies) | identity.conflicts
+    body_guids.update(pawn for writes in identity.history.values() for _, _, pawn in writes if pawn)
+    blows, deaths = defaultdict(list), defaultdict(list)
+    for out in rows:
+        victim = out["victim_actor_net_guid"]
+        out["victim_subject"] = bodies.get(victim)
         if out["killed"]:
             if victim in body_guids:
                 blows[victim].append(out["time_ms"])
@@ -330,9 +319,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         counts["kill feed pairs"] += paired
         counts["killing blows without a death"] += len(blow_all) - paired
         counts["deaths without a killing blow"] += len(death_all) - paired
-    if counts["killing blows without a death"] or counts["deaths without a killing blow"]:
-        problems.append("the kill feed does not pair one to one with characterDeath")
-    return rows, counts, problems
 
 
 def main(argv=None) -> int:

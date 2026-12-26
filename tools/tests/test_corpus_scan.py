@@ -1,5 +1,6 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
+import errno
 import os
 import subprocess
 import unittest
@@ -35,6 +36,13 @@ class DiscoverTests(TempDirTestCase):
                     corpus_scan.find_replays(self.root, recursive=True)
                 if target.name == "old":
                     self.assertEqual(len(corpus_scan.find_replays(self.root, recursive=False)), 2)
+
+    def test_unresolvable_replay_does_not_disappear_from_an_otherwise_complete_scan(self):
+        with (mock.patch.object(corpus_scan, "is_link", return_value=False),
+              denied_stat(self.root / "a.vrf", error=OSError(errno.ELOOP, "Link cycle"))):
+            for find in (corpus_scan.discover, corpus_scan.find_replays):
+                with self.subTest(find=find.__name__), self.assertRaises(OSError):
+                    find(self.root, recursive=True)
 
     def test_missing_root_or_file_is_not_a_corpus(self):
         for root in (self.root / "absent", self.root / "a.vrf"):

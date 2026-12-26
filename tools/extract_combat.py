@@ -20,7 +20,7 @@ from operator import itemgetter
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output
+from atomic_io import ndjson_files, report_tool
 import combat_actors as actors
 from combat_compare import COUNTS as COMPARISON_COUNTS, Reports, SelfBooked
 from combat_history import History
@@ -30,9 +30,9 @@ from combat_scores import Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
 from domain_report import Report, source_files
+from extract_kill_ledger import event_candidate
 from extract_kill_observations import GROUP as KILL_GROUP
-from extract_section_observations import FIELDS
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, event_rows, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 OUTPUTS = ("history", "damage", "reports", "kill_updates", "death_events", "deaths", "comparisons", "scores")
@@ -44,11 +44,9 @@ COUNTS = (
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
     "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
 )
-EVENTS = ["group", "raw_payload", "word0", "word1", "time1", "payload_name", "payload_seconds",
-          "payload_size", "payload_tag"]
 
 
-def _source(export):
+def _source(export, *collect):
     names = pa.array([*actors.FIELDS, "Owner", actors.SPAWN])
     parents = pa.array([reports.GROUP, KILL_GROUP])
 
@@ -62,7 +60,7 @@ def _source(export):
         parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
         return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
 
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
         if stream.selected(row):
             yield "damage", (i, row)
             continue
@@ -144,8 +142,8 @@ class Combat(Report):
             self.counts["complete_elements" if row["members_complete"] else "partial_elements"] += 1
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
-    def read(self, export):
-        with closing(_source(export)) as selected:
+    def read(self, export, *collect, events=None):
+        with closing(_source(export, *collect)) as selected:
             for key, block in groupby(selected, key=itemgetter(0)):
                 source = map(itemgetter(1), block)
                 if key == "history":
@@ -162,11 +160,12 @@ class Combat(Report):
                         self._kill(rows)
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
-        for i, row in iter_selected(export / "events.parquet", EVENTS,
-                                    lambda b: text_mask(b, "group", pc.equal, "characterDeath")):
-            self.emit("death_events", self.events.add(i, row))
+        for i, row in enumerate(event_rows(export) if events is None else events):
+            if event_candidate(row, "characterDeath"):
+                self.emit("death_events", self.events.add(i, row))
 
-    def compare(self):
+    def ledger(self):
+        """Link damage to kill, assist, event and scoreboard witnesses in physical order."""
         count, totals = self.counts, Totals(self.roster.registry)
         for hit in self.hits:
             # Even nonfatal hits can supply evidence for a later assist.
@@ -190,6 +189,10 @@ class Combat(Report):
             count["candidate_agrees"] += bool(row["candidate_agrees"])
             count["raw_agrees"] += bool(row["raw_agrees"])
             count["after_last_score"] += row["score_row_ordinal"] is None
+
+    def compare(self):
+        self.ledger()
+        count = self.counts
         booked = SelfBooked()
         for row in self.changes.groups(self.hits):
             self.emit("comparisons", row)
@@ -210,17 +213,10 @@ def write(export, stage):
         data = Combat(roster, files)
         data.read(export)
         data.compare()
-    return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
-            "rejection_reasons": data.reasons,
-            **report_hashes(stage, source_files(__file__))}
+    return data.receipt(stage, source_files(__file__), roster.build)
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".combat-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "combat", argv)
+extract, main = report_tool(__doc__, "combat", INPUTS, write, prefix=".combat-")
 
 
 if __name__ == "__main__":

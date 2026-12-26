@@ -26,7 +26,7 @@ SMOKE = targeting.SMOKE
 CLICK = (10.125, -3.25, 1.0)
 LOCATION = (10.125, -3.25, 66.0)
 OTHER = (13.25, -16.5, 4.0)
-OWNER = {"physical_row_ordinal": 2, "value": PAWN}
+OWNER = {"physical_row_ordinal": 2, "value": PAWN, "time_ms": 90, "packet_id": 1}
 
 
 def cast(location=LOCATION, **changes):
@@ -60,6 +60,32 @@ def spawned(value=7777):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_aliased_clocks_coordinates_and_actor_ids_never_bless_an_effect(self):
+        index = links.CastIndex([cast()])
+        for change in (dict(time_ms=201), dict(packet_id=11), dict(value=80.0)):
+            index.click(0, click([CLICK]), dict(OWNER, **change))
+            self.assertEqual(index.points[-1]["status"], "owner_unverified")
+        for value in (False, True, "0", 2**1024):
+            with self.subTest(value=value), self.assertRaisesRegex(WireError, "invalid_effect_location"):
+                links.spawn_axis(value)
+        for field in ("word0", "time1"):
+            start = {"group": "roundStarted", "time1": 1, "word0": 1, field: True}
+            with self.subTest(field=field), self.assertRaisesRegex(WireError, "round_boundary"):
+                links.Timeline([], [start])
+        for field in ("actor_net_guid", "packet_id", "time_ms"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                links.Timeline([dict(spawn(), **{field: float(spawn()[field])})], [])
+        self.assertIsNone(links.Timeline([spawn()], []).actor(float(CAUSER)))
+
+    def test_an_absent_channel_column_and_an_invalid_channel_are_distinct(self):
+        row = {"actor_net_guid": CAUSER, "time_ms": 200, "packet_id": 10, "channel_index": 0}
+        self.assertIsNotNone(links.Timeline([spawn()], []).on_channel(row))
+        for invalid in (None, False, -1, 1 << 32, 0.0):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "channel_index"):
+                    links.Timeline([dict(spawn(), channel_index=invalid)], [])
+                self.assertIsNone(links.Timeline([spawn()], []).on_channel(dict(row, channel_index=invalid)))
+
     def test_context_word_checks_count_only_first_observations_in_the_linked_slot(self):
         index = links.CastIndex([
             cast(first_seen_ms=201), cast(first_seen_ms=199), cast(first_seen_ms=200),
@@ -147,10 +173,10 @@ class MatchingTests(unittest.TestCase):
         first = open_actor(CAUSER, "SmokeObject")
         asleep = dict(first, event="dormant", time_ms=50)
         woke = dict(first, time_ms=90, packet_id=9)
-        timeline = links.Timeline([first, asleep, woke, dict(first, event="close", time_ms=120)], [])
+        timeline = links.Timeline([first, asleep, woke, dict(first, event="close", time_ms=120, packet_id=12)], [])
         self.assertEqual(timeline.actor(CAUSER), {"physical_row_ordinal": 0, **first})
-        self.assertTrue(timeline.live(CAUSER, 100))
-        self.assertFalse(timeline.live(CAUSER, 121))
+        self.assertTrue(timeline.at(CAUSER, {"time_ms": 100, "packet_id": 10}))
+        self.assertFalse(timeline.at(CAUSER, {"time_ms": 121, "packet_id": 12}))
         for rows in ([first, woke], [first, asleep, dict(woke, class_path="Other")],
                      [first, asleep, woke, woke]):
             self.assertIsNone(links.Timeline(rows, []).actor(CAUSER))
@@ -164,7 +190,7 @@ class MatchingTests(unittest.TestCase):
         actors = [open_actor(PAWN, "Character"), open_actor(ITEM, SMOKE), spawn()]
         event = {"time1": 1, "word0": 1, "group": "roundStarted"}
         context = {"source_net_guid": PAWN, "causer_net_guid": CAUSER, "associated_net_guid": ITEM,
-                   "extra_word": 0, "updates": [{"physical_row_ordinal": 8, "time_ms": 201}]}
+                   "extra_word": 0, "updates": [{"physical_row_ordinal": 8, "time_ms": 201, "packet_id": 11}]}
         for current, expected in ((actors, "ambiguous_location"), (actors + [spawn()], "unresolved_actor"),
                                   (actors + [dict(spawn(), event="close")], "outside_actor_interval")):
             tl = links.Timeline(current, [event])
@@ -251,6 +277,51 @@ class IntegrationTests(TempDirTestCase):
         self.assertNotIn(ability.PLAYER_1, (out / "casts.ndjson").read_text(encoding="utf-8"))
         self.assertNotIn(ability.PLAYER_1, (out / "map_points.ndjson").read_text(encoding="utf-8"))
 
+    def test_causer_updates_must_fall_inside_both_actor_clocks(self):
+        for boundary, packet, status in (("open", 211, "outside_actor_interval"), ("open", 210, "linked"),
+                                         ("close", 229, "outside_actor_interval"), ("close", 230, "linked")):
+            with self.subTest(boundary=boundary, packet=packet):
+                root = self.tmp()
+                export = synthetic(root)
+                path = export / "actors.parquet"
+                data = read_parquet(path).to_pylist()
+                if boundary == "open":
+                    data[2].update(time_ms=210, packet_id=packet)
+                else:
+                    data.append(dict(data[2], event="close", time_ms=230, packet_id=packet))
+                pq.write_table(pa.Table.from_pylist(data), path)
+                out = root / "report"
+                tool.extract(export, out)
+                context, = effects.records(out, "contexts")
+                self.assertEqual(context["status"], status)
+
+    def test_state_writes_cannot_precede_an_actor_or_use_a_pre_wake_channel(self):
+        for index, name in ((0, "inventory_actor"), (1, "item_owner_class")):
+            for change in ("late", "foreign", "wake", "return"):
+                with self.subTest(index=index, change=change):
+                    root = self.tmp()
+                    export = synthetic(root)
+                    path = export / "actors.parquet"
+                    actors = [dict(a, channel_index=12) for a in read_parquet(path).to_pylist()]
+                    actor = actors[index]
+                    if change == "late":
+                        actor["packet_id"] = 2
+                    elif change == "foreign":
+                        actor["channel_index"] = 17
+                    else:
+                        actor.update(time_ms=0, packet_id=0, channel_index=17 if change == "return" else 12)
+                        actors.extend([dict(actor, event="dormant"), dict(actor, time_ms=1, packet_id=1,
+                                      channel_index=12 if change == "return" else 17)])
+                    pq.write_table(pa.Table.from_pylist(actors), path)
+                    out = root / "report"
+                    receipt = tool.extract(export, out)
+                    expected = change == "return"
+                    self.assertEqual(receipt["counts"]["linked_contexts"], int(expected))
+                    self.assertEqual(name in receipt["state_rejections"], not expected)
+                    context, = effects.records(out, "contexts")
+                    self.assertNotIn("channel_index", context["causer_spawn"])
+                    self.assertEqual(context["causer_spawn"]["physical_row_ordinal"], 2)
+
     def test_owner_and_contents_must_precede_first_update_even_in_the_same_packet(self):
         for kw, reason in (({"first_owner": 0}, "owner_unverified"), ({"contents": 880}, "slot_disagreement"),
                            ({"later_round": True}, "round_disagreement"),
@@ -262,6 +333,28 @@ class IntegrationTests(TempDirTestCase):
             self.assertEqual(receipt["counts"]["linked_contexts"], 0)
             self.assertEqual(receipt["counts"]["rejected"], int("bad_inventory" in kw or "wrong_owner" in kw))
             self.assertIsNone(effects.records(out, "contexts")[0]["cast_index"])
+
+    def test_incompatible_inventory_or_owner_evidence_breaks_the_link(self):
+        for index, key, bad in ((1, "value_bool", False), (2, "value_f64", 0.),
+                                (0, "value_str", ""), (0, "time_ms", 211), (0, "packet_id", 211),
+                                (1, "packet_id", 211), (2, "time_ms", 211)):
+            root = self.tmp()
+            src = synthetic(root)
+            file = src / "fields.parquet"
+            with pq.ParquetFile(file) as reader:
+                table = reader.read()
+            rows = table.to_pylist()
+            rows[index][key] = bad
+            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), file)
+            with self.subTest(index=index, key=key):
+                if key == "value_str":  # The map reader checks Owner before the inventory scan.
+                    with self.assertRaisesRegex(WireError, "Owner"):
+                        tool.extract(src, root / "report")
+                    continue
+                receipt = tool.extract(src, root / "report")
+                self.assertEqual(receipt["counts"]["linked_contexts"], 0)
+                if key.startswith("value_"):
+                    self.assertGreaterEqual(receipt["counts"]["invalid_state_writes"], 1)
 
     def test_declaration_and_build_drift_refuse_publication(self):
         old = "++Ares-Core+release-11.06"

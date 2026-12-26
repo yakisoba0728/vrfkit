@@ -6,30 +6,29 @@ measurements from the stated duration of each module.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
+from domain_report import Report, source_files
 from continuous_effects import Decoder
 from effect_links import witness
-from extract_continuous_effects import COLUMNS
 from extract_gameplay_effects import INPUTS as GAS_INPUTS
 import force_damage as damage
 import force_modules as force
 from force_motion import ForceMotion
 from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
-from replication_schema import main_declarations, read_declarations
+from replication_schema import main_declarations, read_declarations, snapshot_index
 from rope_evidence import Evidence
-from wire_bits import WireError, character_deaths, iter_selected, load_net_guids, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError, character_deaths, iter_selected, load_net_guids, text_mask
 
 INPUTS = (*GAS_INPUTS, "events.parquet", "movement.parquet")
-OUTPUTS = ("observations.ndjson", "handles.ndjson", "ropes.ndjson", "damage.ndjson", "rope_evidence.ndjson")
+STREAMS = ("observations", "handles", "ropes", "damage", "rope_evidence")
+OUTPUTS = tuple(f"{name}.ndjson" for name in STREAMS)
 COUNTS = ("parameter_rows", "snapshot_rows", "observations", "decoded", "rejected",
           "apply", "remove", "cleanup", "predicted", "cleanup_handles", "motion_pairs", "clock_crossings",
           "removed", "cleaned", "open", "ambiguous_handle", "orphan_remove", "orphan_cleanup",
@@ -49,14 +48,15 @@ def _source(export, stream):
     return iter_selected(export / (stream + ".parquet"), columns, mask, probe_columns=["group_path"])
 
 
-def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons):
+def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons, labels):
     for stream in ("fields", "checkpoint_fields"):
         source = _source(export, stream)
         with closing(source):
             checkpoint = stream == "checkpoint_fields"
             if checkpoint:
                 source = list(source)
-                guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
+                scopes = {snapshot_index(row, labels) for _, row in source}
+                guids, actors = checkpoint_registries(export, scopes, labels=labels)
             for rows in force.grouped(source):
                 index, first = rows[0]
                 scope = first.get("checkpoint_index")
@@ -111,40 +111,31 @@ def _handles(export, history, matches, counts):
 def write(export, stage):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history, evidence = History(), Evidence()
-    declared = read_declarations(export, manifest, force.PATHS)
+    labels = {}
+    declared = read_declarations(export, manifest, force.PATHS, labels=labels)
     guids = load_net_guids(export, "path", "outer_net_guid")
     actors = Actors.read(export)
     main = main_declarations(manifest)
 
-    def output(name):
-        return (stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n")
-
-    with output("observations") as file:
+    with ndjson_files(stage, STREAMS) as files:
+        report = Report(files, COUNTS)
+        counts, reasons = report.counts, report.reasons
         _read(export, build, declared, {None: guids}, {None: actors}, history, ForceMotion.read(export),
-              file, counts, reasons)
-    with output("damage") as file:
-        matches = damage.read(export, history.points.values(), build, main, guids, actors, file, counts, reasons)
-    with output("handles") as file:
+              files["observations"], counts, reasons, labels)
+        matches = damage.read(export, history.points.values(), build, main, guids, actors,
+                              files["damage"], counts, reasons)
         for handle in _handles(export, history, matches, counts):
-            write_line(file, handle)
-    with output("rope_evidence") as file:
-        evidence.read(export, manifest, Decoder(build, main, guids, actors), history.points, file, counts, reasons)
-    with output("ropes") as file:
+            write_line(files["handles"], handle)
+        evidence.read(export, manifest, Decoder(build, main, guids, actors), history.points,
+                      files["rope_evidence"], counts, reasons)
         for entry in history.ropes(counts):
-            write_line(file, evidence.link(entry, history.points, counts))
-    return {"schema_version": 1, "replay_build": build, "counts": counts, "rejection_reasons": reasons,
-            "output_sha256": {name: sha(stage / name) for name in OUTPUTS},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            write_line(files["ropes"], evidence.link(entry, history.points, counts))
+    return report.receipt(stage, source_files(__file__), build, rejection_keys=(
+        "rejected", "rejected_damage", "rejected_rope_witnesses", "input_errors"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".force-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "force modules", argv, error_detail=True)
+extract, main = report_tool(__doc__, "force modules", INPUTS, write, prefix=".force-", error_detail=True)
 
 
 if __name__ == "__main__":

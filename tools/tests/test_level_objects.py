@@ -242,6 +242,7 @@ class StaticEvidenceTests(TempDirTestCase):
         self.assertEqual(z["level"]["round_start"]["time1"], 199)
         self.assertEqual(z["level"]["opening_rows"], [0, 1, 2, 3])
         for edit in (lambda x: x.pop(3), lambda x: x[3].update(bit_count=3),
+                     lambda x: x[0].update(value_bool=False),
                      lambda x: x[-1].update(time_ms=205)):
             z, = self.run_case(DOOR_LEAF, edit=edit)
             self.assertIsNone(z["call"])
@@ -252,7 +253,7 @@ class StaticEvidenceTests(TempDirTestCase):
         self.assertEqual([z["level"]["phase"]["value"] for z in (yes, omitted)], [4, 3])
         self.assertEqual([z["level"]["phase"]["delay_ms"] for z in (yes, omitted)], [320, 140])
         self.assertEqual(omitted["call"]["parameters"], [])
-        for change in (dict(raw_bits=b"\x03"), dict(time_ms=200), dict(value_i64=3),
+        for change in (dict(raw_bits=b"\x03"), dict(time_ms=200), dict(value_i64=3), dict(value_str=""),
                        dict(handle=2), dict(packet_id=32), dict(channel_index=None, actor_net_guid=44),
                        dict(group_path=DOOR + CNC), dict(compatible_checksum=0)):
             bad, good = self.run_case(SOUND, edit=lambda x: x[2].update(change))

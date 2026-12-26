@@ -198,6 +198,61 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual((unnamed["compatible_checksum"], unnamed["physical_untyped_rows"], unnamed["declared_bit_sum"]), (None, 2, 6))
         self.assertEqual(report["tables"]["checkpoint_fields"]["untyped_rows"], 1)
 
+    def test_storage_types_cannot_alias_distinct_catalog_keys(self):
+        td = self.tmp()
+        for index, kind, value in ((0, pa.binary(), b"/A"), (1, pa.int32(), 5),
+                                   (2, pa.int64(), -1), (2, pa.uint64(), 1 << 50),
+                                   (2, pa.bool_(), True), (2, pa.float64(), 1.5),
+                                   (2, pa.string(), "42")):
+            name = SCHEMA.names[index]
+            with self.subTest(name=name, kind=kind):
+                root = td / (name + str(index) + str(kind))
+                row = field("/A", "raw", 1, 8, b"\x01")
+                row[name] = value
+                self.write_export(root, [row], schema=SCHEMA.set(index, pa.field(name, kind)))
+                report, catalog = priority.summarize([root])
+                self.assertFalse(report["complete"])
+                self.assertEqual(catalog, [])
+                self.assertIn(name, report["errors"][0]["error"])
+
+    def test_ambiguous_columns_are_a_per_export_error_even_on_an_empty_table(self):
+        for empty in (False, True):
+            for name in ("value_bool", "field_name", "bit_count", "compatible_checksum"):
+                with self.subTest(empty=empty, name=name):
+                    d = self.tmp() / name
+                    rows = [] if empty else [field("/A", "raw", 9, 8, b"\x01")]
+                    self.write_export(d, rows)
+                    table = pa.Table.from_pylist(rows, schema=SCHEMA)
+                    pq.write_table(table.append_column(name, table[name]), d / "fields.parquet")
+                    report, catalog = priority.summarize([d])
+                    self.assertFalse(report["complete"])
+                    self.assertEqual(catalog, [])
+                    self.assertIn(name, report["errors"][0]["error"])
+
+    def test_one_set_query_reads_file_ids_and_reuses_paths(self):
+        td = self.tmp()
+        rows = [field("/A", str(i), i, 8, b"\x01") for i in range(30)]
+        exports = [td / (name + "_\uacb0\uacfc,1") for name in ("z", "a", "b")]
+        for d in exports:
+            self.write_export(d, rows)
+        original = priority._catalog
+        queries = []
+
+        def counted(connection, *args):
+            connection.set_trace_callback(queries.append)
+            return original(connection, *args)
+
+        with mock.patch.object(priority, "_catalog", counted):
+            report, catalog = priority.summarize([*exports, exports[0]], jobs=2)
+        self.assertTrue(report["complete"])
+        self.assertEqual(len(catalog), len(rows))
+        self.assertEqual(sum(q.lstrip().upper().startswith("SELECT") for q in queries), 1)
+        expected = sorted(str(d.resolve()) for d in exports)
+        self.assertEqual(len({id(p) for entry in catalog for p in entry["impacted_export_ids"]}), 3)
+        for entry in catalog:
+            self.assertEqual(entry["impacted_export_ids"], expected)
+            self.assertEqual(entry["physical_untyped_rows"], 4)
+
     def test_transient_checkpoint_exists_false_still_scans_the_snapshot(self):
         root = self.tmp() / "one"
         self.write_export(root, [field("/A", "typed", 7, 8, b"\x01", value_i64=0)],
@@ -511,6 +566,24 @@ class RawPriorityTests(TempDirTestCase):
             self.assertEqual(entry["impacted_file_count"], 2)
             self.assertEqual([Path(item).name for item in entry["impacted_export_ids"]], ["one", "two"])
         self.assertEqual(report["tables"]["fields"]["untyped_rows"], 12)
+
+    def test_group_buffer_retains_dictionary_keys_and_nulls_across_distinct_row_groups(self):
+        root = self.tmp()
+        entries = [field(group, name, checksum, 8, b"X")
+                   for group, name, checksum in (("/B", "b", 8), ("/A", "a", 1),
+                                                 ("/A", "a", 1), ("/B", None, None))] * 4
+        self.write_export(root / "one", entries)
+        table = pa.Table.from_pylist(entries, schema=SCHEMA)
+        for name in ("field_name", "group_path"):
+            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        pq.write_table(table, root / "one" / "fields.parquet", row_group_size=2)
+        with mock.patch.object(priority, "BATCH_SIZE", 2):
+            report, catalog = priority.summarize([root / "one"])
+            with mock.patch.object(priority, "GROUP_BUFFER_BYTES", 1):
+                self.assertEqual(priority.summarize([root / "one"]), (report, catalog))
+        self.assertTrue(report["complete"])
+        self.assertEqual([(x["field_name"], x["physical_untyped_rows"]) for x in catalog],
+                         [("a", 8), (None, 4), ("b", 4)])
 
     def test_dictionary_encoded_and_nullable_columns_match_plain_columns(self):
         dictionary = pa.dictionary(pa.int32(), pa.string())

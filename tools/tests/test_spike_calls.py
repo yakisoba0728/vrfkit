@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import spike_calls as wire
 from movement_evidence import Actors
 from wire_bits import WireError
@@ -98,6 +98,34 @@ def change(rows, j=0, **changes):
 
 
 class SpikeTests(unittest.TestCase):
+    def test_marker_properties_and_arguments_do_not_discard_foreign_values(self):
+        decoder = reader()
+        for entries in ([command(h) for h in DECL[CACHE]], [[(8, row)] for row, _ in properties()]):
+            for rows in entries:
+                for j, (_, row) in enumerate(rows):
+                    key = row["field_name"]
+                    wrong = {"value_i64": 1} if key == FLAG else {"value_bool": False}
+                    with self.subTest(key=key), self.assertRaises(WireError):
+                        decoder.decode(change(rows, j, **wrong))
+        for wrong in (dict(bit_count=False), dict(bit_count=0.), dict(handle=5.)):
+            with self.subTest(wrong=wrong), self.assertRaises(WireError):
+                decoder.decode(change(command(5), **wrong))
+
+    def test_spike_scalar_coordinates_and_typed_numbers_must_keep_wire_types(self):
+        decoder = reader()
+        for row, value in properties():
+            key = row["field_name"]
+            for column in ("handle", "time_ms", "packet_id", "channel_index", "compatible_checksum"):
+                with self.subTest(key=key, column=column), self.assertRaises(WireError):
+                    decoder.decode([(0, row | {column: float(row[column])})])
+            if key in (SITE, STATE, SECTION, FLAG):
+                change = {"value_bool": int(value)} if key == FLAG else {"value_i64": float(value)}
+                with self.subTest(key=key, change=change), self.assertRaises(WireError):
+                    decoder.decode([(0, row | change)])
+        for obj, rows in ((10, command(5)), (20, [(0, field(USER, 2, packed(42), 8))])):
+            with self.subTest(obj=obj), self.assertRaises(WireError):
+                reader(reg=REG | {obj: REG[obj + 2]}).decode([(i, r | {"object_net_guid": obj}) for i, r in rows])
+
     def test_routes_and_bot(self):
         for pawn in (PC, BOT):
             for game in (GAME, FAST):

@@ -10,7 +10,7 @@ import math
 import struct
 
 from firing_motion import _angle, _forward
-from resource_history import ORDER, TIME
+from resource_history import ORDER, TIME, precedes
 from smoke_fields import MAGE, PROJECTILES, WRAITH
 from wire_bits import WireError
 
@@ -34,8 +34,7 @@ def height(rows, at):
     for j in range(stop):
         row = rows[j]
         after = rows[j+1] if j+1 < stop else at
-        if (row["status"] != "decoded" or row["packet_id"] > after["packet_id"]
-                or TIME(row) > TIME(after) or ORDER(row) >= ORDER(after)):
+        if row["status"] != "decoded" or not precedes(row, after):
             return None
         elapsed = round((TIME(after) - TIME(row)) * HZ / 1000)
         ticks = min(BLEND, max(0., ticks + (elapsed if row["value"] else -elapsed)))

@@ -7,14 +7,13 @@ import pyarrow.compute as pc
 import combat_actors
 from combat_reports import COORDS, OWNER
 from continuous_effects import PREFIX, SUFFIX
-from extract_section_observations import FIELDS
 from hold_interactions import SPAWN
 import life_calls as life
 from player_identity import PLAYER_STATE_GROUPS
 from resource_respawns import DIRECT
 from team_state import GAME
 import temporary_deaths as down
-from wire_bits import WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, text_mask
 
 ROUTES = (life.RESET, life.RAISE, down.OLD)
 CACHES = {g + SUFFIX for g in GAME}

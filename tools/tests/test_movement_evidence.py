@@ -29,6 +29,22 @@ class MovementCoordinateTypes(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, message):
                         Movement(pa.table(columns | {name: values}))
 
+    def test_flags_and_strings_cannot_be_movement_measurements(self):
+        columns = {name: [8, 12] for name in Movement.INTS}
+        columns.update({name: [1.5, 0.] for name in Movement.FLOATS})
+        for name in Movement.FLOATS:
+            for bad in ([True, False], ["0", "0"], pa.array([True, None]).dictionary_encode()):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    Movement(pa.table(columns | {name: bad}))
+
+    def test_oversized_packet_and_coercive_clocks_cannot_form_a_bracket(self):
+        columns = {"character_net_guid": [3, 3], "packet_id": [8, 12],
+                   "time_ms": [98, 106], "timestamp": [98, 99]}
+        index = Movement(pa.table(columns | {name: [1.5, 0.] for name in Movement.FLOATS}))
+        for actor, packet, time in ((3, 2**32 + 10, 100), (3, 10, 100.), (3., 10, 100), (3, 10., 100)):
+            with self.subTest(key=(actor, packet, time)):
+                self.assertIsNone(index.bracket(actor, {"packet_id": packet, "time_ms": time}))
+
     def test_alternate_integer_widths_preserve_clocks_and_float_samples(self):
         columns = {"character_net_guid": [20, 20], "packet_id": [8, 12],
                    "time_ms": [98, 106], "timestamp": [98, 99]}
@@ -61,6 +77,35 @@ class PointQueries(TempDirTestCase):
             | dict(zip(Movement.INTS, row, strict=True)) for row in rows])
         pq.write_table(table, root / "movement.parquet", row_group_size=2)
         return root
+
+    def test_native_writer_schema_spanning_batches_preserves_u32_clocks_and_ambiguous_ties(self):
+        root = self.tmp()
+        schema = pa.schema([pa.field(k, pa.uint32(), False) for k in Movement.INTS] +
+                           [pa.field(k, pa.float32(), False) for k in Movement.FLOATS])
+        limit = 2**32 - 1
+        for packet in (8, 7):
+            rows = [(limit, 2, 6, 7), (6, packet, 11, 4), (limit, 8, 12, 8),
+                    (6, 8, 12, 5), (limit, 12, 17, 9), (6, 12, 17, 6)]
+            table = pa.Table.from_pylist([dict.fromkeys(Movement.FLOATS, i + .125)
+                                          | dict(zip(Movement.INTS, row, strict=True))
+                                          for i, row in enumerate(rows)], schema=schema)
+            pq.write_table(table, root / "movement.parquet", row_group_size=2)
+            with self.subTest(last_packet=packet), mock.patch.object(Movement, "BATCH_SIZE", 3):
+                index = Movement.read(root)
+                reference = Movement(table)
+                self.assertEqual([index._sample(i) for i in range(6)],
+                                 [reference._sample(i) for i in range(6)])
+                row = {"packet_id": 10, "time_ms": 15}
+                self.assertEqual([x["yaw"] for x in index.bracket(limit, row)], [2.125, 4.125])
+                self.assertEqual(index.bracket(6, row) is None, packet == 8)
+
+    def test_full_reader_rejects_signed_and_oversized_coordinates_before_cast(self):
+        for bad in (-1, 2**32):
+            for k in Movement.INTS:
+                row = dict.fromkeys(Movement.INTS, 10)
+                row[k] = bad
+                with self.subTest(field=k, bad=bad), self.assertRaisesRegex(ValueError, k):
+                    Movement.read(self.write([row.values()]))
 
     def test_point_brackets_preserve_ordinals_across_batches_and_ignore_other_actors(self):
         root = self.write([(4, 1, 1, 1), (2, 5, 88, 55), (4, 6, 100, 2),
@@ -95,6 +140,17 @@ class PointQueries(TempDirTestCase):
 class DormantActors(unittest.TestCase):
     ASLEEP = [lifecycle("open", 4, 1), lifecycle("dormant", 4, 2)]
 
+    def test_lifetime_joins_refuse_numeric_aliases(self):
+        row = self.ASLEEP[0]
+        for k in ("actor_net_guid", "channel_index", "packet_id", "time_ms"):
+            for bad in (float(row[k]), True, 2**32, -1):
+                with self.subTest(key=k, bad=bad), self.assertRaisesRegex(ValueError, k):
+                    Actors([dict(row, **{k: bad})])
+        actors = Actors([row])
+        for key, at in ((8., moment(2)), (8, moment(2.)), (8, moment(2**32))):
+            with self.subTest(key=key, at=at):
+                self.assertIsNone(actors.at(key, at))
+
     def test_a_wake_continues_the_lifetime_on_its_new_channel(self):
         actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 9, 8)])
         for packet, channel in ((1, 4), (4, 4), (5, 9), (8, 9)):
@@ -105,6 +161,26 @@ class DormantActors(unittest.TestCase):
                                  (channel, 1, 0))
         self.assertIsNone(actors.at(8, moment(9)))
         self.assertEqual((actors.conflicts, actors.wakes), (set(), 1))
+
+    def test_live_dormant_actors_cannot_write_until_they_wake(self):
+        lifecycle_rows = [*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("dormant", 9, 7),
+                          lifecycle("open", 4, 10), lifecycle("close", 4, 11)]
+        for optional in (False, True):
+            rows = [dict(row) for row in lifecycle_rows]
+            if optional:
+                for row in rows:
+                    del row["channel_index"]
+            actors = Actors(rows, optional_channel=optional)
+            for packet, channel, allowed in ((1, 4, True), (2, 4, True), (3, 4, False), (5, 9, True),
+                                             (7, 9, True), (8, 9, False), (10, 4, True), (11, 4, True)):
+                with self.subTest(packet=packet, optional=optional):
+                    write = dict(moment(packet), channel_index=channel, actor_net_guid=8)
+                    self.assertIsNotNone(actors.at(8, write))
+                    self.assertEqual(actors.on_channel(write) is not None, allowed)
+            for packet, time in ((2, 3), (3, 2), (4, 5), (5, 4)):
+                with self.subTest(packet=packet, time=time, optional=optional):
+                    write = dict(actor_net_guid=8, channel_index=4, time_ms=time, packet_id=packet)
+                    self.assertIsNone(actors.on_channel(write))
 
     def test_a_close_must_use_the_last_channel(self):
         actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 4, 8)])
@@ -122,6 +198,39 @@ class DormantActors(unittest.TestCase):
 
 
 class CheckpointActors(TempDirTestCase):
+    def test_snapshot_registry_keys_cannot_alias_an_integer_identity(self):
+        for key in ("checkpoint_index", "net_guid", "outer_net_guid"):
+            for value in (2., -1, 2**32):
+                root = self.tmp()
+                row = dict(checkpoint_index=2, net_guid=2, path="p", outer_net_guid=2)
+                row[key] = value
+                pq.write_table(pa.Table.from_pylist([row]), root / "checkpoint_net_guids.parquet")
+                pq.write_table(pa.Table.from_pylist([dict(lifecycle("open", 4, 1), checkpoint_index=2)]),
+                               root / "checkpoint_actors.parquet")
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    checkpoint_registries(root, {2})
+
+    def test_only_requested_labels_are_checked_even_in_a_shared_row_group(self):
+        for size in (1, 2):
+            root = self.tmp()
+            states = [{"checkpoint_index": 0, "checkpoint_id": None}, {"checkpoint_index": 1, "checkpoint_id": "a"}]
+            pq.write_table(pa.Table.from_pylist([dict(row, net_guid=8, path="p", outer_net_guid=2) for row in states]),
+                           root / "checkpoint_net_guids.parquet", row_group_size=size)
+            pq.write_table(pa.Table.from_pylist([dict(lifecycle("open", 4, 1), **row) for row in states]),
+                           root / "checkpoint_actors.parquet", row_group_size=size)
+            with self.subTest(size=size):
+                labels = {}
+                guids, _ = checkpoint_registries(root, {1}, labels=labels)
+                self.assertEqual(labels, {1: "a"})
+                self.assertEqual(guids, {1: {8: ("p", 2)}})
+                with self.assertRaisesRegex(ValueError, "checkpoint_id"):
+                    checkpoint_registries(root, {1}, labels={1: "b"})
+
+    def test_invalid_requested_scope_is_refused_before_opening_either_table(self):
+        for scope in (-1, False, 2., 2**32):
+            with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "checkpoint_index"):
+                checkpoint_registries(self.tmp(), {scope})
+
     def test_global_ordinals_survive_filtering_and_conflicts(self):
         root = self.tmp()
         pq.write_table(pa.table({

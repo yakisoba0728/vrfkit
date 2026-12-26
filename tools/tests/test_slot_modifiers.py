@@ -1,6 +1,5 @@
 """Synthetic inventory layouts with independently generated nested declarations."""
 import json
-import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -105,6 +104,72 @@ class SlotTests(TempDirTestCase):
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, source(self.tmp(), NEW))
+
+    def test_competing_projections_never_authorize_a_modifier_or_binding(self):
+        for index, column, value in ((16, "value_i64", 2), (16, "value_str", ""),
+                                     (17, "value_i64", 14), (18, "value_bool", False),
+                                     (20, "value_i64", 0), (1, "value_f64", 602.0)):
+            with self.subTest(row=index, column=column):
+                root = self.tmp()
+                rows = fixture(OLD)
+                rows[index][column] = value
+                receipt = tool.extract(source(root, OLD, rows), root / "out")
+                main, first, second = result(root / "out")
+                self.assertEqual(receipt["populations"]["fields"]["rejected"], 1)
+                self.assertIsNone(main["elements"])
+                self.assertNotIn("other_typed", main["identity"])
+                self.assertEqual([r["status"] for r in (first, second)], ["decoded"] * 2)
+
+    def test_snapshot_cannot_borrow_main_declarations_and_keys_must_be_integral(self):
+        for key in ("checkpoint_index", "time_ms", "packet_id", "channel_index", "actor_net_guid",
+                    "object_net_guid", "handle", "compatible_checksum"):
+            for bad in (None, 1.0):
+                with self.subTest(key=key, value=bad):
+                    rows = [dict(row, checkpoint_index=0, checkpoint_id="test") for row in fixture(OLD)]
+                    for row in rows:
+                        row[key] = float(row[key]) if bad else None
+                    with self.assertRaisesRegex(ValueError, key):
+                        list(tool._packet(enumerate(rows), "checkpoint_fields", OLD, {}))
+
+    def test_inventory_decoders_accept_the_same_projections_before_and_after_masking(self):
+        slot, modifier = fixture(OLD)[0], fixture(OLD)[16]
+        for change in (dict(value_bool=False), dict(value_f64=0.), dict(value_str=""),
+                       dict(other_typed=True), dict(other_typed=1), dict(other_typed=0)):
+            for decode, source in ((slots.slot_value, slot), (slots.slot_modifiers, modifier)):
+                with self.subTest(decode=decode, change=change), self.assertRaises(WireError):
+                    decode(source | change, OLD)
+            parts = list(enumerate(fixture(OLD)[17:19]))
+            with self.subTest(component=change), self.assertRaises(WireError):
+                tool._component([(0, parts[0][1] | change), parts[1]], 940, 0)
+        history = slots.InventoryState()
+        history.observe(1, slot, OLD)
+        with self.assertRaises(WireError):
+            history.observe(2, slot | {"object_net_guid": 62}, OLD)
+        self.assertEqual(history.lookup(62, 0, 0)["status"], "unknown_slot")
+
+    def test_negative_and_numeric_aliases_do_not_select_items(self):
+        state = slots.InventoryState()
+        state.observe(5, fixture(OLD)[0], OLD)
+        contents = field_row(time_ms=80, packet_id=5, actor_net_guid=62, object_net_guid=600, group_path=slots.SINGLE,
+                             field_name="Contents", handle=0, compatible_checksum=914122246,
+                             bit_count=16, raw_bits=packed(800))
+        state.observe(6, contents, OLD)
+        self.assertEqual(state.lookup(62, 0, 0)["item_net_guid"], 800)
+        for actor, index, item in ((62., 0, 0), (62, False, 0), (62, 0, -1),
+                                   (62, 0, False), (62, 0, 0.)):
+            with self.subTest(key=(actor, index, item)):
+                self.assertNotIn("item_net_guid", state.lookup(actor, index, item))
+        for key, value in (("compatible_checksum", 914122246.), ("handle", False),
+                           ("actor_net_guid", 62.), ("object_net_guid", 600.)):
+            state.observe(6, contents, OLD)
+            with self.subTest(key=key), self.assertRaises(WireError):
+                state.observe(7, dict(contents, **{key: value}), OLD)
+            self.assertEqual(state.lookup(62, 0, 0)["status"], "unknown_contents")
+        for handle in (None, 2.0):
+            state.observe(8, fixture(OLD)[0], OLD)
+            with self.subTest(handle=handle), self.assertRaises(WireError):
+                state.observe(9, dict(fixture(OLD)[0], handle=handle), OLD)
+            self.assertEqual(state.lookup(62, 0, 0)["status"], "unknown_slot")
 
     def test_component_and_item_declarations_reproduce(self):
         self.assertEqual(layout(OLD)[1][26], ("SlotModifiers", 92768346))

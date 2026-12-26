@@ -28,6 +28,24 @@ class TotalCountTests(TempDirTestCase):
                                       {"stats": {"bunch_count": vrfkit_count}})
         return next(line for line in report.splitlines() if line.startswith("Bunches"))
 
+    def test_distinct_manifest_totals_and_path_directions(self):
+        cs = dict(stats=dict(packet_count=11, bunch_count=12),
+                  counts=dict(actor_spawned=13, actor_closed=14, movement=15, rpc_received=16),
+                  net_field_export_groups=[dict(path=name) for name in ("A", "B")])
+        vk = dict(stats=dict(packet_count=21, bunch_count=22),
+                  counts=dict(actor_opens=23, actor_closes=24, movement_rows=35, rpcs=26),
+                  quality=dict(movement_rows=25),
+                  net_field_export_groups=[dict(path=name) for name in ("B", "C", "D")])
+        totals = guard.compare_totals(cs, vk)
+        for i, label in enumerate(("Packets", "Bunches", "Actor opens", "Actor closes",
+                                   "Movement rows", "RPCs (total)"), 1):
+            line = next(row for row in totals.splitlines() if row.startswith(label))
+            self.assertEqual(line[len(label):].split(), [str(i + 10), str(i + 20), "\u2717"])
+        paths = guard.compare_group_paths(cs, vk, self.tmp() / "absent")
+        self.assertIn("Both: 1\nC# only: 1\nvrfkit only: 2", paths)
+        self.assertIn("### C# only (1):\n  A\n", paths)
+        self.assertIn("### vrfkit only (2):\n  C\n  D", paths)
+
     def test_bunches_use_bunch_count_not_packets_containing_bunches(self):
         # Both names are emitted independently by the reference schema v9.
         row = self.bunch_row({"packets_with_bunches": 8, "bunch_count": 21}, 21)
@@ -211,7 +229,7 @@ class InputLifetimeTests(TempDirTestCase):
             reader = real_reader(*args, **kwargs)
             readers.append(reader)
             self.addCleanup(reader.close)
-            read = patch.object(reader, "read", side_effect=failure)
+            read = patch.object(reader, "iter_batches", side_effect=failure)
             read.start()
             self.addCleanup(read.stop)
             return reader
@@ -237,6 +255,7 @@ class CliTests(TempDirTestCase):
         for directory in (cs, vk):
             directory.mkdir()
             (directory / "manifest.json").write_text("{}", encoding="utf-8")
+        (cs / "events.ndjson").touch()
         return root, cs, vk
 
     def movement_exports(self):
@@ -275,6 +294,14 @@ class CliTests(TempDirTestCase):
         with patch.multiple(guard, **{name: unittest.mock.Mock(return_value=value)
                                       for name, value in self.STUBS.items()}):
             return run_cli(guard.main, *argv, encoding=encoding)
+
+    def test_empty_coverage_writes_the_report_and_returns_one(self):
+        root, cs, vk = self.exports()
+        out = root / "empty.txt"
+        code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("measured nothing", stderr)
+        self.assertIn(out.read_text(encoding="utf-8"), stdout)
 
     def test_without_out_the_report_stays_in_the_vrfkit_export(self):
         _, cs, vk = self.exports()
@@ -363,13 +390,59 @@ class CliTests(TempDirTestCase):
     def test_matching_reference_records_must_be_strict_json_objects(self):
         root, cs, vk = self.exports()
         events = cs / "events.ndjson"
-        for line in (b'{"type":"other","x":"\xff"}', '{"type":"rpc_received"}'.encode("utf-16"),
+        for line in (('{"type":"rpc_received","x":' + DEEP_JSON + '}').encode(),
+                     b'{"type":"other","x":"\xff"}', '{"type":"rpc_received"}'.encode("utf-16"),
                      b'["rpc_received"]', b'{"type":"rpc_received","x":1,"x":2}',
                      b'{"type":"rpc_received","x":NaN}', b'{"type":"rpc_received","x":1e309}'):
             with self.subTest(line=line):
                 events.write_bytes(line)
                 with self.assertRaises(ValueError):
                     list(guard.iter_ndjson(events, "rpc_received"))
+
+    def test_invalid_reference_names_never_replace_a_prior_report(self):
+        root, cs, vk = self.movement_exports()
+        report = root / "report"
+        report.write_bytes(b"prior")
+        example = {"type": "export_group_received", "export_group_path": PAIR_A[0], "payload": {"Health": 1}}
+        for bad in ({"type": "rpc_received", "function_name": 2},
+                    {**example, "export_group_path": True},
+                    {**example, "payload": {"Health": {"TypeName": 1, "BitCount": 4}}}):
+            with self.subTest(event=bad):
+                (cs / "events.ndjson").write_text("\n".join(map(json.dumps, [example, bad])), encoding="utf-8")
+                code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", report)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("FAILED:", stderr)
+                self.assertEqual(report.read_bytes(), b"prior")
+
+    def test_escaped_event_names_survive_the_reference_prefilter(self):
+        root, cs, vk = self.movement_exports()
+        events = cs / "events.ndjson"
+        events.write_bytes(
+            b'{"type":"\\u0072pc_received","function_name":"Alias"}\n'
+            b'{"type":"export_group_receiv\\u0065d","export_group_path":"G","payload":{"P":3}}\n'
+            b'unrelated \\\\u0072pc_received broken\n')
+        self.assertEqual([r["function_name"] for r in guard.iter_ndjson(events, "rpc_received")], ["Alias"])
+        reference = guard._Reference(events)
+        self.assertEqual(reference.records, 1)
+        self.assertEqual(reference.rpcs, {"Alias": 1})
+        self.assertEqual(reference.pairs, {("G", "P")})
+
+    def test_one_pass_keeps_counts_order_and_skips_unrelated_lines(self):
+        root, cs, vk = self.movement_exports()
+        events = cs / "events.ndjson"
+        ref = {"type": "export_group_received", "export_group_path": PAIR_A[0],
+               "payload": {"Health": {"TypeName": "Test", "BitCount": 1}}}
+        events.write_text("unrelated_received broken\n" + "\n".join(map(json.dumps, [
+            ref, {"type": "rpc_received", "function_name": "Z"}, ref,
+            {"type": "rpc_received", "function_name": "A"},
+        ])), encoding="utf-8-sig")
+        with patch.object(guard, "iter_json_objects", wraps=guard.iter_json_objects) as scan:
+            code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", root / "report")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("Scanned 2 export_group_received records", stdout)
+        self.assertIn("Total blob instances: 2", stdout)
+        self.assertIn("    Z: 1\n    A: 1", stdout)
+        self.assertEqual(sum(call.args[0] == events for call in scan.call_args_list), 1)
 
 
 class RpcNameTests(TempDirTestCase):
@@ -474,6 +547,42 @@ class MovementMultiplicityTests(TempDirTestCase):
             "yaw": 0,
             "pitch": 0,
         }
+
+    def test_axis_joins_and_all_four_statistics_are_independent(self):
+        reference = dict(self.csharp_row(2), position=dict(x=2, y=11, z=17),
+                         velocity=dict(x=23, y=37, z=47), yaw=53, pitch=71)
+        base = dict(time_ms=100, character_net_guid=42, pos_x=2, pos_y=11, pos_z=17,
+                    vel_x=23, vel_y=37, vel_z=47, yaw=53, pitch=71)
+        for axis in "xyz":
+            measured = base.copy()
+            for key, delta in (("pos_" + axis, 1), ("vel_" + axis, 2), ("yaw", 3), ("pitch", 4)):
+                measured[key] += delta
+            report = self.compare([reference], [measured])
+            for diff, label in enumerate(("Position (max axis)", "Velocity (max axis)", "Yaw", "Pitch"), 1):
+                self.assertIn(f"{label} (1 rows): max={diff}.0000, mean={diff}.0000, "
+                              f"p99={diff}.0000, median={diff}.0000", report)
+
+    def test_malformed_reference_movement_cannot_alias_numeric_values(self):
+        base = dict(self.csharp_row(1), time_ms=1, shooter_character_net_guid=1, packet_id=1, timestamp=1)
+        rust = dict(time_ms=1, character_net_guid=1, packet_id=1, timestamp=1.0, pos_x=1)
+        for name, value in (("time_ms", True), ("time_ms", 1.0), ("time_ms", -1),
+                            ("shooter_character_net_guid", True), ("shooter_character_net_guid", 1.0),
+                            ("packet_id", 1.0), ("packet_id", -1), ("timestamp", True),
+                            ("yaw", False), ("position", {"x": True, "y": 0, "z": 0})):
+            with self.subTest(key=name, value=value), self.assertRaises(ValueError):
+                self.compare([{**base, name: value}], [rust])
+
+    def test_source_candidate_identity_must_be_numeric(self):
+        root = self.tmp()
+        reference = root / "movement.ndjson"
+        reference.write_text(json.dumps(dict(self.csharp_row(0), time_ms=1, shooter_character_net_guid=1)),
+                             encoding="utf-8")
+        source = root / "movement.parquet"
+        table = pa.table({"time_ms": [1], "character_net_guid": [True],
+                          **{k: [0.0] for *_, cols in guard.MOVEMENT_STATISTICS for k in cols}})
+        pq.write_table(table, source)
+        with self.assertRaises(ValueError):
+            guard.compare_movement(reference, source)
 
     def test_one_vrfkit_row_cannot_satisfy_two_duplicate_references(self):
         report = self.compare(

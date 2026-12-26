@@ -6,12 +6,10 @@ from types import SimpleNamespace
 import pyarrow.compute as pc
 
 from effect_links import witness
-from extract_section_observations import CP_FIELDS
 from inventory_slots import INVENTORY, LEGACY, SHIFTED
-from movement_evidence import checkpoint_registries
-from replication_schema import read_declarations
+from movement_evidence import snapshot_evidence
 from resource_respawns import BodySignals, LIFE
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import CP_FIELDS, WireError, iter_selected, text_mask
 
 
 def _matches(roster, actor, path, t):
@@ -21,7 +19,7 @@ def _matches(roster, actor, path, t):
             and opened["time_ms"] < t and (not closed or t < closed["time_ms"]))
 
 
-def read(export, manifest, main, history):
+def read(export, manifest, main, history, *, labels=None):
     build = manifest["replay_build"]
     handle = 25 if build in SHIFTED else 24
     slots = 34 if build in SHIFTED else 32 if build in LEGACY else 33
@@ -34,13 +32,9 @@ def read(export, manifest, main, history):
 
     rows = list(iter_selected(export / "checkpoint_fields.parquet", CP_FIELDS, mask,
                               probe_columns=["group_path", "field_name", "handle", "compatible_checksum"]))
-    indices = {row["checkpoint_index"] for _, row in rows}
-    if not indices:
+    if not rows:
         return
-    if None in indices:
-        raise WireError("life_snapshot_index")
-    declarations = read_declarations(export, manifest, {INVENTORY})
-    registries, actors = checkpoint_registries(export, indices)
+    declarations, registries, actors = snapshot_evidence(export, manifest, {INVENTORY}, rows, labels=labels)
     readers = {}
     for i, row in rows:
         scope = row["checkpoint_index"]

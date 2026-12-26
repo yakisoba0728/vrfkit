@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from effect_participants import Participants
 import test_controlled_pawns as f
 from test_team_history import modern, put

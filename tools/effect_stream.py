@@ -20,12 +20,11 @@ import continuous_effects as effects
 import controlled_pawns
 import effect_sources as src
 import effect_snapshots as snapshots
-from movement_evidence import checkpoint_registries
+from movement_evidence import snapshot_evidence
 from reload_evidence import CURRENT, EQUIP
-from replication_schema import read_declarations
 import spike_calls as spike
 import team_state as teams
-from wire_bits import iter_selected, text_mask
+from wire_bits import iter_selected, iter_text_matches, text_mask
 
 BODY = ("PlayerState", combat_actors.SPAWN)
 HISTORY = ("Owner", "Instigator", EQUIP, *BODY, *teams.BASE_NAMES, *teams.GAME_NAMES,
@@ -127,21 +126,19 @@ def main(export, reader):
 
 
 def plants(export):
-    for i, row in iter_selected(export / "events.parquet", ["group", "time1"],
-                                lambda b: text_mask(b, "group", pc.equal, "spikePlanted")):
+    for i, row in iter_text_matches(export / "events.parquet", ["time1"], group="spikePlanted"):
         yield i, row["time1"]
 
 
 def checkpoints(export, manifest):
     """Read the component state in each checkpoint using only its own declarations."""
     build = manifest["replay_build"]
-    scopes = read_declarations(export, manifest, {effects.BASE, effects.TAGS})
     cols = [*src.COLUMNS, "checkpoint_index", "checkpoint_id"]
     source = list(iter_selected(export / "checkpoint_fields.parquet", cols, partial(src.selected, checkpoint=True)))
-    keys = {row["checkpoint_index"] for _, row in source}
-    registry, actors = checkpoint_registries(export, keys, include_static=True)
+    scopes, registry, actors = snapshot_evidence(
+        export, manifest, {effects.BASE, effects.TAGS}, source, include_static=True)
     readers = {i: snapshots.Decoder(build, scopes[i].members, registry[i], actors[i], checkpoint_index=i,
                                     declared_slots=scopes[i].slots.get(effects.BASE))
-               for i in keys if i is not None and i in scopes}
+               for i in registry if i in scopes}
     for rows in src.groups(source, build):
         yield readers.get(rows[0][1]["checkpoint_index"]), rows

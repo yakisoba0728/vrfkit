@@ -9,9 +9,10 @@ from functools import lru_cache, partial
 import math
 import struct
 
-from atomic_io import strict_json_loads
-from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, check_effect_pairs, parse_array, require_vector_double, valid_window
+from continuous_values import check_values
+from inventory_slots import BUILDS, reference, row_reference
+from wire_bits import (InputError, WireError, check_typed_column, parse_array,
+                       require_vector_double, valid_window)
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -27,6 +28,7 @@ MEMBERS = {
     22: ("248", 598402184), 23: ("249", 2526428638), 24: ("StartMovementTime", 2613419017),
 }
 PARAMETER_FIELDS = tuple((CALL + "." + MEMBERS[h][0], MEMBERS[h][1]) for h in PARAMETERS)
+PROJECTIONS = ("value_i64", "value_i64", "value_str", "value_str", "value_str", "value_str", "value_f64")
 JANUS = frozenset("++Ares-Core+release-" + v for v in (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02",
     "12.03", "12.04", "12.05", "12.06"))
@@ -42,10 +44,6 @@ CONTAINERS = {
 DECOY = "/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C"
 ALLY_ONLY = "FootstepsStealthTheme_AlllyOnly"
 WRAPPED = ("WrappedNoiseEventData", "Default__FootstepsComponent", "/Script/ShooterGame")
-
-
-def _ref(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
 
 
 def _check_text(row, prefix, exact, fmt):
@@ -88,15 +86,6 @@ def _yaw(row):
     return yaw
 
 
-def _check_array(text, pairs):
-    if text is None:
-        return
-    try:
-        check_effect_pairs(strict_json_loads(text, preserve_negative_zero=True), pairs)
-    except (ValueError, OverflowError, RecursionError, struct.error) as error:
-        raise WireError("effect_array_text") from error
-
-
 def _array(tags, handle, raw, width, text):
     """Each array has a distinct pair of nested handles in this function."""
     if width is None or width > 512:
@@ -135,7 +124,7 @@ def _array(tags, handle, raw, width, text):
             value = reference(b[3], b[2])
         values[name] = value
         pairs.append((tag, value))
-    _check_array(text, pairs)
+    check_values(text, pairs, "effect_array_text")
     return values
 
 
@@ -167,10 +156,10 @@ class Decoder:
                     or row["group_path"] != CNC or row["handle"] != 2
                     or row["field_name"] != name or row["compatible_checksum"] != checksum):
                 raise WireError("effect_member")
+            check_typed_column(row, PROJECTIONS[k], "effect_projection")
         actor = first["actor_net_guid"]
-        opened = self.actors.at(actor, first)
-        if (not opened or opened["channel_index"] != first["channel_index"]
-                or opened["class_path"] != self.controller
+        opened = self.actors.on_channel(first)
+        if (not opened or opened["class_path"] != self.controller
                 or self.registry.get(first["object_net_guid"]) != ("LocationalEffectManager", actor)):
             raise WireError("effect_controller")
         return opened["physical_row_ordinal"]
@@ -223,11 +212,16 @@ class Decoder:
     def decode(self, rows):
         controller = self._identity(rows)
         first, wait, floats, objects, position, rotation, clock = (row for _, row in rows)
-        container = _ref(first)
+        container = row_reference(first)
         name, kind = self._container(container)
-        if (_ref(wait) != 0 or clock["bit_count"] != 32 or clock["raw_bits"] != struct.pack("<f", -1.)
+        if (row_reference(wait) != 0 or not valid_window(clock["raw_bits"], clock["bit_count"], 32)
+                or clock["raw_bits"] != struct.pack("<f", -1.)
                 or clock["value_f64"] not in (None, -1.)):
             raise WireError("effect_sentinels")
+        # A float width can compare equal to the integer in a cached key.
+        for row in (floats, objects):
+            if not valid_window(row["raw_bits"], row["bit_count"]):
+                raise WireError("effect_array_width")
         vals = self._arrays(3, floats["raw_bits"], floats["bit_count"], floats["value_str"])
         expected = ("Intensity", "Flag", "Material", "Count")
         if (tuple(vals) != tuple(k for k in expected if k in vals) or "Material" not in vals

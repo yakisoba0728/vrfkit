@@ -5,7 +5,7 @@ import pyarrow as pa, pyarrow.parquet as pq
 
 from support import TempDirTestCase, read_parquet, run_cli
 import extract_kill_observations as tool
-from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row,
+from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row, rpc_key_aliases,
                            write_checkpoint_declarations, write_empty_tables)
 
 
@@ -260,6 +260,88 @@ class ExtractionTests(TempDirTestCase):
             root, "fields", decl, refs or {None: ({4}, set())}
         )
 
+    def test_parent_and_leaf_reject_numeric_aliases_and_stray_projections(self):
+        rows = fixture()
+        refs = {None: ({4}, set())}
+        for key, changed in rpc_key_aliases(rows):
+            with self.subTest(key=key), self.assertRaises(tool.InputError):
+                tool.extract_rows(enumerate(changed), "fields", DECL, refs)
+        for j in range(len(rows)):
+            for key, value in (("bit_count", float(rows[j]["bit_count"])),
+                               ("raw_bits", bytearray(rows[j]["raw_bits"]))):
+                changed = fixture()
+                changed[j][key] = value
+                with self.subTest(j=j, key=key), self.assertRaises(tool.InputError):
+                    tool.extract_rows(enumerate(changed), "fields", DECL, refs)
+        for column, value in (("value_i64", 0), ("value_bool", False), ("value_str", ""), ("value_f64", 0.)):
+            with self.subTest(column=column), self.assertRaises(tool.InputError):
+                self.run_rows([rows[0], dict(rows[-1], **{column: value})])
+
+    def test_wrong_route_or_name_cannot_hide_a_whole_parent(self):
+        for change in (dict(group_path="Other"), dict(field_name=None), dict(field_name="KillData[x]")):
+            with self.subTest(change=change), self.assertRaises(tool.InputError):
+                self.run_rows([dict(row, **change) for row in fixture()])
+
+    def test_canonical_parent_encoding_padding_and_nonempty_elements(self):
+        child, parent = fixture()
+        raw, bits = parent["raw_bits"], parent["bit_count"]
+        self.assertNotEqual(bits % 8, 0)
+        for data, width in ((b"\x03\0" + raw[1:], bits + 8), (raw[:-1] + b"\x80", bits)):
+            with self.assertRaises(tool.InputError):
+                self.run_rows([child, dict(parent, raw_bits=data, bit_count=width)])
+        raw, bits = array([(0, [])])
+        with self.assertRaises(tool.InputError):
+            self.run_rows([dict(parent, raw_bits=raw, bit_count=bits)])
+
+    def test_canonical_assistant_order_and_nonempty_elements(self):
+        _, parent = fixture()
+        for elements in ([(1, [(7, 8, b"\0")])], [(0, [])]):
+            inner, iw = array(elements)
+            raw, width = array([(0, [(6, iw, inner)])])
+            container = row(handle=6, field_name="KillData[0].AssistingPlayers", bit_count=iw,
+                            raw_bits=inner, value_bool=None)
+            nested = [row(handle=7, field_name="KillData[0].AssistingPlayers[1].AssistingPlayers",
+                          bit_count=8, raw_bits=b"\0", value_i64=0, value_bool=None)] if elements[0][1] else []
+            with self.subTest(elements=elements), self.assertRaises(tool.InputError):
+                self.run_rows([container, *nested, dict(parent, raw_bits=raw, bit_count=width)])
+
+    def test_scope_is_required_even_if_declared_and_all_rows_agree(self):
+        decl = {None: DECL[None], 0: DECL[None]}
+        refs = {None: ({4}, set()), 0: ({4}, set())}
+        for table, index, label in (("fields", 0, "cp"), ("checkpoint_fields", None, None),
+                                    ("checkpoint_fields", False, "cp"), ("checkpoint_fields", 0, None),
+                                    ("checkpoint_fields", 0, ""), ("checkpoint_fields", 0, 2)):
+            records = [dict(r, checkpoint_index=index, checkpoint_id=label) for r in fixture()]
+            with self.subTest(table=table, index=index, label=label), self.assertRaises(tool.InputError):
+                tool.extract_rows(enumerate(records), table, decl, refs)
+
+    def test_a_checkpoint_index_has_one_label_across_parents(self):
+        refs = {0: ({4}, set()), 1: ({4}, set())}
+        decl = dict.fromkeys(refs, DECL[None])
+
+        def extract(*scopes):
+            rows = [dict(row, checkpoint_index=i, checkpoint_id=label)
+                    for i, label in scopes for row in fixture()]
+            return tool.extract_rows(enumerate(rows), "checkpoint_fields", decl, refs)
+
+        self.assertEqual(extract((0, "cp"), (1, "cp"))[1]["parent_rows"], 2)
+        with self.assertRaisesRegex(tool.InputError, "checkpoint"):
+            extract((0, "cp"), (0, "other"))
+
+    def test_reference_guids_and_checkpoint_indices_must_be_integer_columns(self):
+        for prefix in ("", "checkpoint_"):
+            for target in ("actors", "net_guids"):
+                for key in (("checkpoint_index", "guid") if prefix else ("guid",)):
+                    root = self.tmp()
+                    for kind, name in (("actors", "actor_net_guid"), ("net_guids", "net_guid")):
+                        invalid = kind == target
+                        values = {name: [40. if invalid and key == "guid" else 40]}
+                        if prefix:
+                            values["checkpoint_index"] = [0. if invalid and key == "checkpoint_index" else 0]
+                        pq.write_table(pa.table(values), root / f"{prefix}{kind}.parquet")
+                    with self.subTest(table=prefix + target, key=key), self.assertRaises(ValueError):
+                        tool.scoped_refs(root, prefix + "fields")
+
     def test_reference_sets_keep_checkpoint_and_column_scope(self):
         root = self.tmp()
         actors = pa.table({"checkpoint_index": [1, 2, 1], "actor_net_guid": [50, 70, 50]})
@@ -268,6 +350,18 @@ class ExtractionTests(TempDirTestCase):
         pq.write_table(guids, root / "checkpoint_net_guids.parquet", row_group_size=1)
         self.assertEqual(tool.scoped_refs(root, "checkpoint_fields"),
                          {1: ({50}, {0}), 2: ({70}, {50}), 3: (set(), {90})})
+
+    def test_rows_cannot_repeat_or_alias_physical_ordinals(self):
+        for keys in ((False, 1), (0, True), (1.0, 2), (0, 1.0), (-1, 0),
+                     ((1 << 64) - 1, 1 << 64), (0, 1, 0, 1), (2, 3, 1, 2)):
+            rows = zip(keys, fixture(len(keys) == 4), strict=True)
+            with self.subTest(keys=keys), self.assertRaisesRegex(tool.InputError, "ordinal"):
+                tool.extract_rows(rows, "fields", DECL, {None: ({4}, set())})
+
+    def test_component_and_owner_are_distinct_for_all_children(self):
+        rows = [dict(r, object_net_guid=4) for r in fixture()]
+        with self.assertRaisesRegex(tool.InputError, "coordinates"):
+            self.run_rows(rows)
 
     def test_partial_stays_null_and_repeated_parents_keep_ordinals(self):
         got, counts = self.run_rows(fixture(True))

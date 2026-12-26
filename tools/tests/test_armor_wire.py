@@ -3,14 +3,14 @@ import copy
 import struct
 import unittest
 
-import support  # Adds the tools directory to the import path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from check_checksum_types import compatible_checksum
 import armor_wire as wire
 from movement_evidence import Actors
 from recovered_rpcs import Schema
 from test_recovered_rpcs import body, command
 from wire_bits import WireError
-from wire_fixtures import BitWriter, field_row, packed
+from wire_fixtures import BitWriter, field_row, packed, rpc_key_aliases
 
 PREFIX = "++Ares-Core+release-"
 BUILD = PREFIX + "13.05"
@@ -345,6 +345,21 @@ class WireTests(unittest.TestCase):
                         event(decoder(HEAVY), {**row, **bad})
         with self.assertRaises(WireError):
             event(decoder(checkpoint=True, slots={}), pool(1.0))
+
+    def test_numeric_aliases_in_either_life_parameter_are_not_wire_coordinates(self):
+        for rows in (lives(17.25), [pool(30.)]):
+            for key, values in rpc_key_aliases(rows):
+                with self.subTest(key=key), self.assertRaises(WireError):
+                    event(decoder(), *values)
+
+    def test_life_pair_needs_physical_ordinals_and_nonconflicting_snapshot_keys(self):
+        amount, flag = lives(21.)
+        for i, j in ((True, 2), (-1, 0), (1, 2.0)):
+            with self.subTest(i=i, j=j), self.assertRaises(WireError):
+                decoder().decode([(i, amount), (j, flag)])
+        for index, label in ((1., "snap"), (-1, "snap"), (0, ""), (0, None), (None, "snap")):
+            with self.subTest(index=index, label=label), self.assertRaises(WireError):
+                event(decoder(checkpoint=True), dict(pool(11.), checkpoint_index=index, checkpoint_id=label))
 
     def test_cross_population_pairs_and_cross_typed_rows_fail_closed(self):
         amount, flag = lives(10.)

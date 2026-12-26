@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import continuous_effects as effects
 import continuous_values as payload
-from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, parse_array
+from inventory_slots import BUILDS, reference, row_reference
+from wire_bits import InputError, WireError, check_typed_column, parse_array, same_coordinates
 
 ALL, TEAM, HALO = "TriggerVOLineToAll", "TriggerVOLineToTeam", "UpdateHalosEvent"
 VOICE = "/Game/Audio/VOComponent/"
@@ -36,6 +36,12 @@ REQUIRED = {"Event", "Priority", "RandomSeed"}
 SEED_CHECKSUM = 421145256
 TEAM_RANGE, ALL_RANGE = "MustBeInRangeToStart", "Must Be in Range to Start"
 TEAM_SWITCH, ALL_SWITCH = "AKSwitchArray", "AkSwitchArray"
+PROJECTIONS = {
+    **dict.fromkeys(("Event", "Priority", "WaitOnCharacter", "RandomSeed"), "value_i64"),
+    **dict.fromkeys(("ToSelf", "ToAllies", "ToEnemies", "ToSpecificAllies", "WaitsOnAnnouncer"), "value_bool"),
+    **dict.fromkeys(("QueueTimeout", "InitialDelay", TEAM_RANGE, ALL_RANGE), "value_f64"),
+    **dict.fromkeys((TEAM_SWITCH, ALL_SWITCH, "SpecificAllies")),
+}
 
 
 def grouped(fields):
@@ -93,17 +99,9 @@ def _switches(row, slot):
     return [fields[:2], fields[2:]]
 
 
-def _guid(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-
-
 def _random_seed(row):
     # _layout verifies the RandomSeed checksum. The optional Int32
     # projection is signed, but the report preserves the unsigned word.
-    typed = row["value_i64"]
-    if ((typed is not None and type(typed) is not int)
-            or any(row[k] is not None for k in ("value_str", "value_bool", "value_f64"))):
-        raise WireError("effect_scalar_value")
     return payload.scalar(row, "<i", "value_i64") & 0xFFFFFFFF
 
 
@@ -123,12 +121,12 @@ class Decoder:
 
     def _component(self, obj):
         label, actor = self.registry.get(obj, (None, None))
-        if not obj or obj & 1 or not label or not label.endswith("VOComponent") or not actor:
+        if not obj or obj == actor or obj & 1 or not label or not label.endswith("VOComponent") or not actor:
             raise WireError("voice_component")
         return label, actor
 
     def _event(self, row, fn, character):
-        guid = _guid(row)
+        guid = row_reference(row)
         name, pkg = self.registry.get(guid, (None, None))
         path, outer = self.registry.get(pkg, (None, None))
         chat = (self.build in BOUNTY_BUILDS and fn == TEAM and character == BOUNTY_PC
@@ -140,9 +138,10 @@ class Decoder:
 
     def _halo(self, rows, actor):
         _, first = rows[0]
-        if (len(rows) != 1 or first["object_net_guid"] is not None
+        if (len(rows) != 1 or not same_coordinates(first, first) or first["object_net_guid"] is not None
                 or first["group_path"] != actor["class_path"] + effects.SUFFIX):
             raise WireError("halo_actor")
+        check_typed_column(first, None if first["field_name"] == HALO else "value_i64", "halo_projection")
         if first["field_name"] == HALO:
             if first["compatible_checksum"] is not None or payload.small(first, 9, "value_i64"):
                 raise WireError("halo_empty")
@@ -161,7 +160,7 @@ class Decoder:
                 or not group.endswith("." + label + "_C" + effects.SUFFIX)):
             raise WireError("voice_origin")
         need = REQUIRED | {"ToEnemies"} if fn == ALL else REQUIRED
-        args = effects.parameters(rows, self.layouts[fn], need)
+        args = effects.command_parameters(rows, self.layouts[fn], need, PROJECTIONS, reason="effect_scalar_value")
 
         def flag(key):
             if key not in args:
@@ -175,7 +174,7 @@ class Decoder:
 
         wait = other = allies = None
         if "WaitOnCharacter" in args:
-            wait = _guid(args["WaitOnCharacter"])
+            wait = row_reference(args["WaitOnCharacter"])
             _, other = self._component(wait)
             self._actor(other, first)
             if other == actor:

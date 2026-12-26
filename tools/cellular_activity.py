@@ -56,7 +56,7 @@ class Activity:
         patch, target = item["context"]["causer_net_guid"], row["actor_net_guid"]
         source = actors.at(patch, row)
         recipient = actors.at(target, row)
-        before = self._grid(patch, ordinal, row)
+        before = self._grid(patch, ordinal, row) if source else None
         if (source and source["class_path"] == grid.THORNE and recipient
                 and recipient["channel_index"] == row["channel_index"] and item["definition_path"] == DEBUFF):
             self.debuffs[patch, target].append({

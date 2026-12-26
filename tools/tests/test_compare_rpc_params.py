@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import DEEP_JSON, TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
 import compare_rpc_params as guard
 
 
@@ -201,6 +201,50 @@ class MalformedReferenceTests(FileTest):
                 code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
                 self.assertEqual(code, 2)
                 self.assertIn("FAILED:", error)
+
+    def test_bool_aliases_and_conflicting_damage_flags_do_not_match(self):
+        ref = write_reference(self.dir, COMMON)
+        source = ref.read_bytes()
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed()])
+        for original, mutation in (
+                (b'"NewRoundNumber": 1', b'"NewRoundNumber": true'),
+                (b'"MultikillLevel": 1', b'"MultikillLevel": true'),
+                (b'"RegionalDamage": "regional_damage__normal"', b'"RegionalDamage": false'),
+                (b'"DamageKilledTarget": true', b'"DamageKilledTarget": false, "bDamageKilledTarget": true')):
+            with self.subTest(mutation=mutation):
+                self.assertIn(original, source)
+                ref.write_bytes(source.replace(original, mutation))
+                code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
+
+    def test_invalid_shared_keys_or_extra_projections_do_not_match(self):
+        for key, value in (("packet_id", None), ("actor_net_guid", -1),
+                           ("channel_index", 2**32), ("object_net_guid", -1),
+                           ("value_str", "duplicate value")):
+            with self.subTest(key=key, value=value):
+                ref = write_reference(self.dir, COMMON)
+                if key != "value_str":
+                    rows = list(map(json.loads, ref.read_bytes().splitlines()))
+                    rows[0]["channel" if key == "channel_index" else key] = value
+                    ref.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                ours = write_ours(self.dir / "fields.parquet", COMMON + [listed()])
+                table = read_parquet(ours)
+                values = table[key].to_pylist()
+                values[0] = value
+                table = table.set_column(table.schema.get_field_index(key), key, pa.array(values))
+                pq.write_table(table, ours)
+                code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
+
+    def test_a_unicode_enum_difference_is_printable_on_windows(self):
+        ref = write_reference(self.dir, COMMON)
+        ref.write_bytes(ref.read_bytes().replace(b"regional_damage__normal", b"\\uac00"))
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed()])
+        code, out, _ = run_cli(guard.main, "--reference", ref, "--ours", ours, encoding="cp1252")
+        self.assertEqual(code, 1)
+        self.assertIn(r"\uac00", out)
 
     def test_reference_skips_undecoded_calls_but_counts_unrelated_payloads(self):
         ref = write_reference(self.dir, COMMON[-1:])

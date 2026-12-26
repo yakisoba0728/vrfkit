@@ -130,7 +130,9 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(shot["same_time_pulses"], [])
 
     def test_prior_effect_is_by_two_netguids_and_definition_and_cannot_look_ahead(self):
-        rows = [effect(), effect(identities=(10, 11), t=890), *calls(footstep()), effect(identities=(13,))]
+        # Keep every GAS update at or before the footstep timestamp so only
+        # physical order can rule out the later row.
+        rows = [effect(), effect(identities=(10, 11), t=890), *calls(footstep()), effect(identities=(13,), t=890)]
         doc, data = self.run_report(rows)
         self.assertEqual(doc["counts"]["causers"], 4)
         self.assertEqual([v["replication_id"] for v in data["footsteps"][0]["prior_debuffs"]], [10, 11])
@@ -144,6 +146,10 @@ class ReportTests(TempDirTestCase):
         _, data = self.run_report(rows)
         self.assertIsNone(data["causers"][0]["grid_row_ordinal"])
         self.assertIsNone(data["footsteps"][0]["grid_row_ordinal"])
+
+    def test_reversed_effect_clock_fails_the_nested_report(self):
+        with self.assertRaisesRegex(ValueError, "updates out of order"):
+            self.run_report([effect(t=890), *calls(footstep()), effect(t=875)])
 
     def test_only_preceding_in_order_grids_are_compared(self):
         for changed in ({"time_ms": 904}, {"packet_id": 11}):
@@ -226,15 +232,15 @@ class ReportTests(TempDirTestCase):
         self.assertFalse(dest.exists())
         root = self.tmp()
         source, dest = export(root, []), root / "out"
-        original = app.write
+        original = app.report_hashes
 
-        def change(src, stage):
-            data = original(src, stage)
-            with (src / "fields.parquet").open("ab") as output:
+        def change(stage, sources):
+            data = original(stage, sources)
+            with (source / "fields.parquet").open("ab") as output:
                 output.write(b"changed")
             return data
 
-        with patch.object(app, "write", change):
+        with patch.object(app, "report_hashes", change):
             self.assertRaisesRegex(ValueError, "input changed", app.extract, source, dest)
         self.assertFalse(dest.exists())
         self.assertFalse(list(root.glob(".cellular-*")))

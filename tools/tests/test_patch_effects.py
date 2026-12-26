@@ -14,7 +14,7 @@ import patch_effects as patches
 import test_extract_ground_volumes as cells
 import test_gameplay_effects as effects
 from wire_bits import WireError
-from wire_fixtures import field_row, malformed_windows, packed
+from wire_fixtures import field_row, malformed_windows, packed, rpc_key_aliases
 
 CLASS = "/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C"
 PARENT = 100
@@ -43,7 +43,7 @@ def window(row=6, key=1, base=0, size=1):
 def ref(name, guid, **changes):
     h, checksum = (11, 1022089157) if name == "Owner" else (13, 220456479)
     return field_row(dict(field_name=name, actor_net_guid=PARENT, group_path=CLASS, handle=h,
-                          compatible_checksum=checksum, time_ms=100, packet_id=10, value_i64=guid,
+                          compatible_checksum=checksum, time_ms=100, packet_id=10, channel_index=4, value_i64=guid,
                           raw_bits=packed(guid), bit_count=len(packed(guid)) * 8), **changes)
 
 
@@ -70,6 +70,16 @@ class GeometryTests(unittest.TestCase):
             self.assertEqual(hits[0]["height_above_floor"], 115.0)
             self.assertIsNone(patches.covering(view, None))
             self.assertEqual(patches.covering(view, {"x": 14.0, "y": 3.0, "z": 25.0}), [])
+
+    def test_malformed_hull_dimensions_status_or_heights_invalidate_the_cell(self):
+        for item in (cell(points=[[0, 0, 0], [1, 0], [0, 1]]), cell(points=[[0, 0], [True, 0], [0, 1]]),
+                     cell(status=True), cell(status=2.0), cell(complete=1),
+                     cell(hull={"points_xy": HULL, "floor": False, "ceiling": 20.})):
+            patch = patches.Patch(PARENT, CLASS, 60, None)
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(WireError, "patch_cell_shape"):
+                    patch.volume(window(), [item])
+                self.assertIsNone(patch.snapshot())
 
     def test_corrupt_item_or_key_gap_invalidates_the_whole_geometry_without_rewriting_history(self):
         for bad, bad_cells in (
@@ -108,6 +118,26 @@ class SourcesTests(TempDirTestCase):
                          [0, 3, 3, 4, None, None, 0])
         self.assertEqual(data[3]["age_ms"], 50)
 
+    def test_non_numeric_position_cannot_supply_a_covering_cell(self):
+        root = self.tmp()
+        for value in (False, "0"):
+            pq.write_table(pa.table({
+                "character_net_guid": [TARGET], "packet_id": [4], "time_ms": [120],
+                "pos_x": [0.], "pos_y": [0.], "pos_z": [value],
+            }), root / "movement.parquet")
+            with self.subTest(value=value):
+                self.assertEqual(patches.positions(root, [(TARGET, 5, 120)]), [None])
+
+    def test_reference_filters_validate_every_coordinate_and_projection(self):
+        for name in ("Owner", "Instigator"):
+            row = ref(name, 600)
+            for key, (bad,) in rpc_key_aliases([row]):
+                with self.subTest(name=name, key=key), self.assertRaises(WireError):
+                    report.actor_ref(bad, DECL)
+            for wrong in (dict(value_bool=False), dict(value_f64=600.), dict(value_str="")):
+                with self.subTest(name=name, wrong=wrong), self.assertRaises(WireError):
+                    report.actor_ref(row | wrong, DECL)
+
     def test_actor_reference_requires_the_proper_declaration_and_typed_agreement(self):
         for name in ("Owner", "Instigator"):
             r = ref(name, 600)
@@ -120,6 +150,29 @@ class SourcesTests(TempDirTestCase):
                 report.actor_ref(r, {})
         self.assertEqual(report.actor_ref(ref("Owner", 0), DECL), 0)
 
+
+    def test_patch_actor_history_rejects_invalid_keys_and_different_channels(self):
+        start = dict(event="open", class_path=CLASS, actor_net_guid=PARENT, time_ms=100, packet_id=10,
+                     channel_index=2)
+        end = dict(start, event="close", time_ms=105, packet_id=12)
+        for key in ("actor_net_guid", "channel_index", "time_ms", "packet_id"):
+            for value in (float(start[key]), True, -2, 1 << 32):
+                with self.subTest(key=key, value=value), self.assertRaises(WireError):
+                    patches.actors([dict(start, **{key: value})])
+        for rows in ([start, dict(end, channel_index=3)], [end, start],
+                     [start, dict(end, packet_id=9)], [start, dict(end, channel_index=3, event="dormant")],
+                     [start, dict(start, event="dormant", time_ms=110, packet_id=11), end]):
+            with self.subTest(rows=rows), self.assertRaises(WireError):
+                patches.actors(rows)
+
+    def test_damage_coordinates_cannot_alias_identifiers(self):
+        declared = {patches.DAMAGE_CNC: {0: patches.DAMAGE_CALL}, patches.DAMAGE_ARGS: {5: patches.DAMAGE_PARAM}}
+        row = ref("Owner", PARENT, actor_net_guid=TARGET, object_net_guid=202,
+                  group_path=patches.DAMAGE_CNC, field_name=patches.DAMAGE,
+                  handle=0, compatible_checksum=2455349017)
+        for key, (bad,) in rpc_key_aliases([row]):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                patches.damage_causer(bad, declared, {202: ("Damageable", TARGET)})
 
     def test_damage_causer_checks_both_declarations_component_and_outer(self):
         declared = {patches.DAMAGE_CNC: {0: ("MulticastNotifyDamage_Base", 3601293819)},
@@ -142,7 +195,7 @@ class SourcesTests(TempDirTestCase):
 
     def test_prefix_distinguishes_the_component_and_fragment_active_fields(self):
         row = field_row(actor_net_guid=PARENT, object_net_guid=COMPONENT, handle=1, group_path="PatchVolume",
-                        bit_count=1, raw_bits=bytes([1]))
+                        time_ms=10, packet_id=1, channel_index=4, bit_count=1, raw_bits=bytes([1]))
         guids = {COMPONENT: ("PatchVolume", PARENT)}
         self.assertIs(patches.prefix_value(row, patches.COMPONENT_ACTIVE, guids), True)
         for bad in malformed_windows(row):
@@ -204,7 +257,7 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
         write(name, read_parquet(src / f"{name}.parquet").to_pylist() + list(rows))
 
     def prefix(handle, bits, width):
-        return field_row(time_ms=100, packet_id=10, actor_net_guid=patch, object_net_guid=COMPONENT,
+        return field_row(time_ms=100, packet_id=10, channel_index=4, actor_net_guid=patch, object_net_guid=COMPONENT,
                          group_path="PatchVolume", handle=handle, bit_count=width, raw_bits=bits)
 
     def volume(status, keys):
@@ -332,6 +385,31 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(rejected[0]["write"]["raw_bits_hex"], packed(80).hex())
         self.assertEqual(len(effects.records(out / "ground", "windows")), 2)
 
+    def test_stray_typed_values_clear_each_prior_join_and_keep_the_raw_rejections(self):
+        root = self.tmp()
+        src = synthetic_export(root)
+        path = src / "fields.parquet"
+        table = read_parquet(path)
+        rows = table.to_pylist()
+        rows[3]["value_bool"] = False
+        rows[4]["value_i64"] = 2
+        rows[5]["value_str"] = "300"
+        rows[7]["value_f64"] = 80.
+        rows[9]["value_bool"] = False
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        out = root / "report"
+        receipt = report.extract(src, out)
+        self.assertEqual(receipt["counts"]["rejected"], 5)
+        self.assertEqual(receipt["counts"]["damage_references"], 1)
+        effect, last = effects.records(out, "observations")
+        self.assertIsNone(effect["component_active"])
+        self.assertIsNone(effect["final_count"])
+        self.assertIsNone(effect["associated_owner"])
+        self.assertIsNone(last["patch_owner"])
+        errors = effects.records(out, "rejections")
+        self.assertEqual([e["physical_row_ordinal"] for e in errors], [3, 4, 5, 7, 9])
+        self.assertTrue(all(e["write"]["raw_bits_hex"] for e in errors))
+
     def test_wrong_damage_signature_leaves_the_raw_row_without_a_link(self):
         root = self.tmp()
         src = synthetic_export(root, break_damage=True)
@@ -363,7 +441,7 @@ class ReportTests(TempDirTestCase):
     def test_actor_with_only_an_untyped_prefix_binds_its_component_without_implying_state(self):
         p = patches.Patch(PARENT, CLASS, 0, None)
         f = field_row(actor_net_guid=PARENT, object_net_guid=COMPONENT, handle=14, group_path="PatchVolume",
-                      bit_count=1, raw_bits=bytes([1]), time_ms=2)
+                      bit_count=1, raw_bits=bytes([1]), time_ms=2, channel_index=4, packet_id=10)
         links = report.Links({PARENT: p}, {ground.CLASS_GROUP: {14: ("bShouldBeAttached", 78135473)}},
                              {COMPONENT: ("PatchVolume", PARENT)})
         links.field(f, 5)

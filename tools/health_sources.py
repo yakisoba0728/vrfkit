@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from damage_calls import check_column
 from effect_links import actor_ref, witness
+from export_scan import character_asset
 from health_calls import HEAL, DECAY
 from hold_interactions import SPAWN, TIME, transform_time
 from inventory_slots import BUILDS
@@ -20,11 +21,11 @@ BODY = ("PlayerState", SPAWN)
 
 
 def _path(agent, asset):
-    return f"/Game/Characters/{agent}/S0/Ability_{asset}.{asset.rsplit('/', 1)[-1]}_C"
+    return character_asset(f"{agent}/S0/Ability_{asset}")
 
 
 def _hero(agent):
-    return f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C"
+    return character_asset(f"{agent}/{agent}_PC")
 
 
 def _profiles():
@@ -109,9 +110,9 @@ class Sources:
 
     def _value(self, row):
         a, key = row["actor_net_guid"], row["field_name"]
-        opened = self.actors.at(a, row)
+        opened = self.actors.on_channel(row)
         if (self.roster.build not in BUILDS or not opened or a & 1 or not self.relevant(row)
-                or opened["channel_index"] != row["channel_index"] or opened["class_path"] != row["group_path"]):
+                or opened["class_path"] != row["group_path"]):
             raise WireError("health_evidence_actor")
         if key == TIME:
             check_column(row, "value_f64")

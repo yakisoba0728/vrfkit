@@ -11,9 +11,9 @@ from atomic_io import strict_json_loads
 from combat_reports import _typed
 from continuous_values import scalar, small
 from effect_links import REFERENCES, actor_ref, witness
-from inventory_slots import reference
+from inventory_slots import row_reference
 from reload_evidence import CURRENT, MACHINE, STATE_MACHINE
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, empty_payload, same_coordinates
 
 PREFIX = "++Ares-Core+release-"
 EARLY = {PREFIX + "11." + v for v in ("06", "07", "08", "09", "10", "11")}
@@ -110,7 +110,7 @@ def _state(registry, actor, item, component, row):
             raise WireError("smoke_time")
         return seconds, None
     _typed(row, "value_i64")
-    value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    value = row_reference(row)
     if not value:
         return 0, None
     path, outer = registry.get(value, (None, None))
@@ -130,7 +130,7 @@ class Decoder:
         a, obj = row["actor_net_guid"], row["object_net_guid"]
         path = actor and actor["class_path"]
         item = ITEMS.get(path)
-        if (not item or not a or a & 1 or actor["channel_index"] != row["channel_index"]
+        if (not item or not same_coordinates(row, row) or not a or a & 1 or actor["channel_index"] != row["channel_index"]
                 or r.build not in (MAGE_BUILDS if item == MAGE else WRAITH_BUILDS)):
             raise WireError("smoke_actor")
         if path == item:
@@ -155,7 +155,7 @@ class Decoder:
             if n == DISMISS and r.build == PREFIX + "13.10":
                 raise WireError("smoke_call_build")
             _typed(row, None)
-            if row["raw_bits"] is not None or row["bit_count"] != 0:
+            if not empty_payload(row):
                 raise WireError("smoke_marker")
             return True, None
         if n == MOTION:

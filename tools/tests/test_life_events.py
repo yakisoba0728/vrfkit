@@ -5,7 +5,7 @@ import json
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 from life_events import Events
 from wire_bits import WireError
 

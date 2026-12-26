@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied,
-                     refused_symlink, run_cli)
+                     read_parquet, refused_symlink, run_cli)
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
@@ -83,6 +83,14 @@ class SpecificationScopeTests(TempDirTestCase):
         self.assertEqual(report["failure_count"], 0)
         self.assertEqual(sorted(report["fields"]), ["a::x", "b::y"])
         self.assertEqual(report["missing"], [])
+
+    def test_distinct_keys_cannot_collapse_into_the_same_report_label(self):
+        spec = {"group": "a", "field": "b::c", "type": "Int32"}
+        with self.assertRaisesRegex(InputError, "label"):
+            check_specifications([spec, {**spec, "group": "a::b", "field": "c"}])
+        with self.assertRaisesRegex(InputError, "label"):
+            check_specifications([{**spec, "field": "x::checksum=1"},
+                                  {**spec, "field": "x", "checksum": 1}])
 
     def test_the_prefilter_keeps_only_specified_groups_and_fields_in_order(self):
         table = pa.table({
@@ -170,6 +178,41 @@ class BitLevelTypeTests(TempDirTestCase):
         ):
             decoded = decode_exact(bytes.fromhex(hex_bits), bits, type_name)
             self.assertEqual(rep_movement_matches(text, decoded, type_name), (True, "/100"), type_name)
+
+    def test_both_movement_layouts_match_independent_reads_and_every_truncation(self):
+        def both(raw, width):
+            expected = {}
+            for name in ("RepMovementByte", "RepMovementShort"):
+                try:
+                    expected[name] = decode_exact(raw, width, name)
+                except ValueError:
+                    continue
+            actual = validate_type_evidence.movement_layouts(raw, width)
+            self.assertEqual(list(actual), list(expected))
+            self.assertEqual(actual, expected)
+            return actual
+
+        start = [(15, 4), (71, 7), (-23, 7), (34, 7), (0, 7)]
+        end = [(65, 7), (0, 3), (65, 7), (0, 3), (10, 8), (6, 8)]
+        rotations = (
+            [(0, 3)], [(1, 1), (0, 8), (0, 2)], [(0, 2), (1, 1), (0, 16)],
+            [(1, 1), (16, 8), (1, 1), (60, 8), (0, 1)],
+        )
+        for rotation in rotations:
+            raw, width = pack_bits(*start, *rotation, *end)
+            with self.subTest(rotation=rotation):
+                layouts = both(raw, width)
+                self.assertTrue(layouts)
+                self.assertTrue(all(v["server_physics_handle"] == 3 for v in layouts.values()))
+                if rotation is rotations[-1]:
+                    self.assertEqual(len({v["rotation"] for v in layouts.values()}), 2)
+                for k in range(width):
+                    word = int.from_bytes(raw, "little") & ((1 << k) - 1)
+                    both(word.to_bytes((k + 7) // 8, "little"), k)
+                self.assertFalse(both(raw + b"\0", width + 8))
+        self.assertFalse(both(None, 0))
+        self.assertFalse(both(b"\x80", 7))
+        self.assertFalse(both(b"\x00", True))
 
     def test_stationary_movement_checks_presence_bits_before_assigning_zero(self):
         t = "RepMovementStationary"
@@ -443,6 +486,32 @@ class FieldTableInputTests(TempDirTestCase):
                 with self.assertRaisesRegex(InputError, key):
                     validate(root, self.SPEC)
 
+    def test_invalid_handle_and_checksum_never_identify_an_overlay(self):
+        root = self.tmp()
+        write_rows(root, [row("g", "f", *VALID)])
+        columns = dict(group_path=["g"], field_name=["f"], handle=[1], compatible_checksum=[1],
+                       bit_count=[32], raw_bits=[VALID[0]])
+        for name in ("compatible_checksum", "handle"):
+            for value in (True, 1.0, -1, 1 << 32, [1]):
+                with self.subTest(name=name, value=value):
+                    pq.write_table(pa.table({**columns, name: [value]}), root / "fields.parquet")
+                    with self.assertRaisesRegex(InputError, name):
+                        validate(root, [{**self.SPEC[0], "checksum": 1}])
+
+    def test_empty_ambiguous_table_is_rejected_before_row_selection(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        path = root / "fields.parquet"
+        table = read_parquet(path).slice(0, 0)
+        pq.write_table(table.append_column("raw_bits", table["raw_bits"]), path)
+        with self.assertRaisesRegex(InputError, "raw_bits"):
+            validate(root, self.SPEC)
+
+    def test_wrong_primitive_projection_cannot_match_by_numeric_coercion(self):
+        for name, exported, decoded in (("Bool", 1, True), ("Byte", False, 0), ("Int32", 1.0, 1),
+                                        ("Double", 1, 1.0)):
+            with self.subTest(type=name):
+                self.assertFalse(exported_matches(name, exported, decoded))
+
     def test_integer_widths_and_unrelated_nulls_do_not_change_evidence_scope(self):
         root = write_rows(self.tmp(), [row("g", "f", *VALID)])
         table = pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
@@ -474,6 +543,29 @@ class SpecificationFileTests(TempDirTestCase):
                      "public_fixture_type_evidence.json", "scoped_type_evidence.json"):
             with self.subTest(name):
                 self.assertTrue(check_specifications(load_specifications(TOOLS / "fixtures" / name)))
+
+    def test_malformed_scoped_rpc_names_are_input_errors_before_rendering(self):
+        root, spec = self.fixture()
+        good = {"group": "Class:Function", "field": "member", "checksum": 7, "type": "Int32"}
+        for key, value in (("field", None), ("field", 3), ("field", ""), ("group", [":"]),
+                           ("group", "Class:"), ("group", ":Function")):
+            with self.subTest(key=key, value=value):
+                spec.write_text(json.dumps({"entries": [{**good, key: value}]}), encoding="utf-8")
+                with self.assertRaises(InputError):
+                    load_specifications(spec)
+
+    def test_non_json_typed_columns_do_not_leave_an_incomplete_report(self):
+        root, spec = self.fixture()
+        path, out = root / "a" / "fields.parquet", root / "report.json"
+        table = read_parquet(path)
+        index = table.schema.get_field_index("value_i64")
+        for value in (b"opaque", [1, 2]):
+            pq.write_table(table.set_column(index, "value_i64", pa.array([value])), path)
+            with self.subTest(value=value):
+                code, stdout, stderr = run_cli(main, root, spec, "--compare-typed", "--output", out)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("value_i64", stderr)
+                self.assertEqual(json.loads(out.read_bytes())["status"], "error")
 
     def test_the_scoped_fixture_is_read_in_the_exported_spelling(self):
         specs = load_specifications(TOOLS / "fixtures" / "scoped_type_evidence.json")
@@ -592,6 +684,32 @@ class SpecificationFileTests(TempDirTestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(legacy)]), 0)
         self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["status"], "pass")
+
+    def test_output_never_creates_export_files_or_turns_them_into_directories(self):
+        root, spec = self.fixture()
+        for name in ("Manifest.JSON", "checkpoint_fields.parquet/notes", "b/manifest.json/notes"):
+            path = root / "a" / name
+            with self.subTest(name=name):
+                code, out, err = run_cli(self.main_code, root, spec, "--output", path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("export table or manifest", err)
+                self.assertFalse(path.exists())
+                if "/" in name:
+                    self.assertFalse(path.parent.exists())
+
+    def test_explicit_field_input_with_a_nonstandard_name_is_never_used_as_the_report(self):
+        root, spec = self.fixture()
+        replay_input = root / "fields.bin"
+        original = b'{"report":"validate_type_evidence","status":"pass"}'
+        replay_input.write_bytes(original)
+        code, out, err = run_cli(self.main_code, replay_input, spec, "--output", replay_input)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("aliases an input", err)
+        self.assertEqual(replay_input.read_bytes(), original)
+
+    def test_report_ownership_never_opens_non_regular_files_as_text(self):
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("opened a non-file")):
+            self.assertFalse(is_own_report(self.tmp()))
 
     def test_output_cannot_replace_the_specification_or_an_export_file(self):
         root, spec = self.fixture()
@@ -955,6 +1073,19 @@ class DecodeExactTests(TempDirTestCase):
         ):
             with self.subTest(wrong=wrong):
                 self.assertFalse(exported_matches("UniqueNetIdRepl", wrong, decoded))
+
+    def test_typed_json_flags_counters_and_vector_axes_do_not_coerce_booleans(self):
+        raw, width, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(raw), width, "RepMovementByte")
+        for wrong in (text.replace('"roll":0', '"roll":false'),
+                      text.replace('"rep_physics":false', '"rep_physics":0'),
+                      text.replace('"roll":0', '"roll":0,"other":0'),
+                      text.replace('"rep_physics":false', '"other":1,"rep_physics":false')):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(rep_movement_matches(wrong, decoded), (False, None))
+        self.assertFalse(exported_matches("FTextTree", '{"nested":[{"flag":1}]}',
+                                          {"nested": [{"flag": True}]}))
+        self.assertFalse(exported_matches("UniqueNetIdRepl", '{"prefix":true}', {"prefix": 1}))
 
     def test_duplicate_and_nonfinite_typed_json_never_matches(self):
         hex_bits, bits, text = DIVEBOMB_BYTE

@@ -9,22 +9,20 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, report_tool, write_line, write_streams
+from domain_report import artifact_hashes
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
 import extract_ability_stats as stats
 import extract_gameplay_effects as gas
 import extract_map_targeting as maps
-from inventory_slots import BUILDS, INVENTORY, MULTI, SLOT_FIELDS, InventoryState
+from inventory_slots import BUILDS, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text
+from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, iter_selected, text_mask
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -63,26 +61,22 @@ def context_groups(directory, counts):
     """Group by the exact four references/values, retaining each update.
     Exclude contexts that cannot identify three distinct dynamic actors."""
     groups = {}
-    with (directory / "windows.ndjson").open(encoding="utf-8") as windows:
-        for line in windows:
-            w = json.loads(line)
-            if w["population"] != "fields" or w["delta"] is None:
+    with gas.main_changes(directory) as changes:
+        for ordinal, row, item in changes:
+            counts["main_updates"] += 1
+            context = item["context"]
+            refs = tuple(context[k + "_net_guid"] for k in ("source", "causer", "associated"))
+            if len(set(refs)) < 3 or not all(v and not v & 1 for v in refs):
                 continue
-            row = w["identity"]
-            for item in w["delta"]["changed_items"]:
-                counts["main_updates"] += 1
-                context = item["context"]
-                refs = tuple(context[k + "_net_guid"] for k in ("source", "causer", "associated"))
-                if len(set(refs)) < 3 or not all(v and not v & 1 for v in refs):
-                    continue
-                key = (*refs, context["extra_word"])
-                if key not in groups:
-                    groups[key] = {**context, "updates": [], "cast_index": None}
-                groups[key]["updates"].append({
-                    "physical_row_ordinal": w["physical_row_ordinal"], "time_ms": row["time_ms"],
-                    "target_net_guid": row["actor_net_guid"], "component_net_guid": row["object_net_guid"],
-                    "replication_id": item["replication_id"], "definition_net_guid": item["definition_net_guid"]})
-                counts["candidate_updates"] += 1
+            key = (*refs, context["extra_word"])
+            if key not in groups:
+                groups[key] = {**context, "updates": [], "cast_index": None}
+            groups[key]["updates"].append({
+                "physical_row_ordinal": ordinal, "time_ms": row["time_ms"],
+                "packet_id": row["packet_id"],
+                "target_net_guid": row["actor_net_guid"], "component_net_guid": row["object_net_guid"],
+                "replication_id": item["replication_id"], "definition_net_guid": item["definition_net_guid"]})
+            counts["candidate_updates"] += 1
     return list(groups.values())
 
 
@@ -94,13 +88,13 @@ def state_rows(export, groups, clicks):
     names = pa.array(sorted(name for _, name in SLOT_FIELDS))
 
     def mask(batch):
-        name, actor = text(batch, "field_name"), batch.column("actor_net_guid")
-        owner = pc.and_(pc.equal(name, "Owner"), pc.is_in(actor, value_set=owners))
-        inventory = pc.and_(pc.is_in(name, value_set=names), pc.is_in(actor, value_set=sources))
+        actor = batch.column("actor_net_guid")
+        owner = pc.and_(text_mask(batch, "field_name", pc.equal, "Owner"), pc.is_in(actor, owners))
+        inventory = pc.and_(text_mask(batch, "field_name", pc.is_in, names), pc.is_in(actor, sources))
         return pc.or_(owner, inventory)
 
     columns = [*gas.COLUMNS, "value_i64"]
-    for i, row in iter_selected(export / "fields.parquet", columns, mask):
+    for i, row in iter_selected(export / "fields.parquet", columns, mask, presence=OTHER_TYPED):
         if row["field_name"] == "Owner" or (row["group_path"], row["field_name"]) in SLOT_FIELDS:
             yield i, row
 
@@ -110,7 +104,7 @@ class Evidence:
     Inventory state advances only to the current group's first update."""
 
     def __init__(self, rows, declared, build, timeline, out):
-        self.declared, self.build = declared, build
+        self.declared, self.build, self.timeline = declared, build, timeline
         self.inventory = InventoryState()
         self.owners = defaultdict(list)
         self.slots = []
@@ -120,7 +114,7 @@ class Evidence:
                 self.slots.append((i, row))
                 continue
             try:
-                actor = timeline.actor(row["actor_net_guid"])
+                actor = timeline.on_channel(row)
                 if not actor or actor["class_path"] != row["group_path"]:
                     raise WireError("item_owner_class")
                 write = witness(row, i, actor_ref(row, declared))
@@ -149,17 +143,15 @@ class Evidence:
             path, h = row["group_path"], row["handle"]
             declaration = self.declared.get(path, {})
             try:
+                if not self.timeline.on_channel(row):
+                    raise WireError("inventory_actor")
                 if (declaration.get(h) != (row["field_name"], row["compatible_checksum"])
                         or (path == MULTI and declaration.get(2) != ("MultiContents", 31807053))):
                     raise WireError("inventory_declaration")
                 self.inventory.observe(i, row, self.build)
                 write = witness(row, i, row["value_i64"])
             except WireError as error:
-                actor = row["actor_net_guid"]
-                if path == INVENTORY:
-                    self.inventory.slots.pop((actor, h - 2), None)
-                else:
-                    self.inventory.items.pop((actor, row["object_net_guid"]), None)
+                self.inventory.discard(row)
                 write = self.reject(row, i, error)
             write_line(self.out, write)
 
@@ -172,6 +164,9 @@ def resolve(groups, index, timeline, evidence, counts):
         owner = evidence.owner(record["associated_net_guid"], ordinal)
         status = associate(index, timeline, evidence.inventory, owner, record)
         record["status"] = status
+        # The existing public context format stores ordinals and times only.
+        for update in record["updates"]:
+            del update["packet_id"]
         if status != "linked":
             continue
         matched.add(record["cast_index"])
@@ -223,10 +218,7 @@ def write(export, stage):
     index = CastIndex(result["casts"])
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     groups = context_groups(stage / "effects", counts)
-    actors = read_parquet(export / "actors.parquet", columns=[
-        "event", "actor_net_guid", "class_path", "time_ms", "packet_id", "spawn_x", "spawn_y", "spawn_z"])
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    timeline = Timeline(column_records(actors), column_records(events))
+    timeline = Timeline.read(export)
     rows = state_rows(export, groups, clicks["clicks"])
     with closing(rows), (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         evidence = Evidence(rows, declared, build, timeline, out)
@@ -242,36 +234,25 @@ def write(export, stage):
                   invalid_state_writes=sum(evidence.invalid.values()))
     counts["rejected"] = (upstream["counts"]["rejected"] + clicks["recovery"]["rejected"]
                           + counts["invalid_state_writes"])
-    artifacts = ["effects/receipt.json", "state.ndjson"]
-    for name, data in (("contexts", groups), ("casts", index.casts), ("map_points", index.points),
-                       ("map_windows", clicks["recovery"]["windows"])):
-        artifacts.append(name + ".ndjson")
-        with (stage / artifacts[-1]).open("w", encoding="utf-8", newline="\n") as out:
-            for record in data:
-                write_line(out, record)
+    reports = dict(contexts=groups, casts=index.casts, map_points=index.points, map_windows=clicks["recovery"]["windows"])
+    write_streams(stage, **reports)
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
         "word_checks": word_summary(groups),
         "context_statuses": Counter(r["status"] for r in groups),
         "point_statuses": Counter(p["status"] for p in index.points),
         "statistics_counts": result["counts"], "state_rejections": dict(evidence.invalid),
-        "artifacts_sha256": {name: sha(stage / name) for name in artifacts},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
+        **artifact_hashes(stage, __file__, ("state", *reports), "effects"),
         "scope": (f"Same source and round, unique quantized effect location within {SPAWN_MS} ms of spawn, "
                   f"preceding item owner and slot. Map points require exact XY and Z + 65 within {CLICK_MS} ms. "
                   "Order counts observed casts only. The context word never selects the match."),
     }
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".cast-effects-")
-
-
-def main():
-    return run_report_cli(
-        __doc__, extract, "cast-effects",
-        summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
-        error_detail=True, failure=lambda r: r["counts"]["rejected"])
+extract, main = report_tool(
+    __doc__, "cast-effects", INPUTS, write, prefix=".cast-effects-",
+    summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
+    error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

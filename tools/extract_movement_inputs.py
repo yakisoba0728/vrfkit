@@ -14,7 +14,7 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from atomic_io import load_manifest, ndjson_files, report_hashes, staged_output, write_line
 from domain_report import source_files
 from effect_links import witness
 import movement_controls as controls
@@ -94,7 +94,7 @@ def count_event(kind, item, counts, comparisons, cues_by_move, errors):
 
 
 def write(replay, reader, export, stage):
-    manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = main_declarations(manifest)
     route = controls.Route.read(build, declared)
@@ -106,17 +106,15 @@ def write(replay, reader, export, stage):
     hashes = companion(replay, reader, export, manifest, file, route, actors, counts, errors)
     track = timeline.Timeline.read(file, export)
     comparisons, linked = defaultdict(Counter), defaultdict(list)
-    with ((stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes,
-          (stage / "cues.ndjson").open("w", encoding="utf-8", newline="\n") as effects):
+    with ndjson_files(stage, ("writes", "cues", "markers")) as files:
         for kind, rows in cues.selected(export, registry):
             item = record(kind, rows, build, declared, actors, decoder, track)
             count_event(kind, item, counts, comparisons, linked, errors)
-            write_line(writes if kind == "writes" else effects, item)
-    with (stage / "markers.ndjson").open("w", encoding="utf-8", newline="\n") as out:
+            write_line(files["writes" if kind == "writes" else "cues"], item)
         for actor, motion in track.markers():
             row = motion["current"]["movement_row_ordinal"]
             ids = linked.pop(row, [])
-            write_line(out, dict(character_net_guid=actor, cue_field_ordinals=ids, **motion))
+            write_line(files["markers"], dict(character_net_guid=actor, cue_field_ordinals=ids, **motion))
             counts["markers"] += 1
             counts["markers_with_cues"] += bool(ids)
             counts["markers_with_previous"] += motion["displacement_cm"] is not None
@@ -130,8 +128,7 @@ def write(replay, reader, export, stage):
         "comparisons": {k: dict(v) for k, v in comparisons.items()},
         "content_blocks_lost": quality["content_blocks_lost"],
         "movement_counters": {k: quality["sink"][k] for k in wire.COUNTERS},
-        "output_sha256": {k: sha(stage / k) for k in OUTPUTS},
-        "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
+        **report_hashes(stage, SOURCES, outputs=OUTPUTS),
         "scope": ("Main stream. Direction and speed flags do not identify physical keys. "
                   "A matching clock does not prove that a cast succeeded or caused a displacement."),
     }

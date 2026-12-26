@@ -69,13 +69,15 @@ from typing import NamedTuple
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, path_exists, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, path_exists, run_json_cli
 from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
-from wire_bits import (PROPERTY_SUFFIX, InputError, checkpoint_groups, iter_selected, parse_array,
-                       read_parquet, selected_guid_names, text, text_mask)
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
+from wire_bits import (PROPERTY_SUFFIX, PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
+                       checkpoint_groups, event_table, indexed_member, iter_selected, optional_scalar,
+                       owner_reference, parse_array, remember_component, require_field_keys, selected_guid_names,
+                       text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -88,12 +90,10 @@ ROUND_INFO_MEMBERS = ("RoundNumber", "StartOfRoundMoney", "StartOfRoundLoadoutVa
 START_MEMBERS = {"StartOfRoundMoney": "round_infos_start_money",
                  "StartOfRoundLoadoutValue": "round_infos_start_loadout_value"}
 MONEY_FIELDS = ("Money", "StartOfRoundMoney", "TotalMoneyGranted")
-PURCHASE_FIELDS = ("Purchaseable", "PurchasingPlayerState", "PurchasableTransactionSource",
-                   "bIsCurrentSessionPurchase")
+PURCHASE_FIELDS = {"Purchaseable": "ref", "PurchasingPlayerState": "ref",
+                   "PurchasableTransactionSource": "enum", "bIsCurrentSessionPurchase": "bool"}
 #: Every RoundInfos member is an int32.
 MEMBER_WIDTH = 32
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "handle", "bit_count", "raw_bits", "value_i64", "value_bool"]
 
 COUNT_KEYS = (
     "RoundInfos child rows", "RoundInfos child rows without a value", "RoundInfos raw windows",
@@ -171,20 +171,24 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
 def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:
     """{(index, member): int} of one RoundInfos window; any bit not accounted
     for, an undeclared handle or a width other than 32 raises InputError."""
-    _, _, leaves = parse_array(raw, bit_count, allowed=set(members))
+    _, _, leaves = parse_array(raw, bit_count, allowed=set(members), canonical=True)
     writes = {}
     for index, handle, width, payload in leaves:
         if width != MEMBER_WIDTH:
             raise InputError(f"RoundInfos member {members[handle]} is {width} bits wide")
-        writes[(index, members[handle])] = int.from_bytes(payload, "little", signed=True)
+        key = index, members[handle]
+        if key in writes:
+            raise InputError(f"duplicate RoundInfos member {key}")
+        writes[key] = int.from_bytes(payload, "little", signed=True)
     return writes
 
 
+_FIELDS = pa.array([ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS, *PURCHASE_FIELDS])
+
+
 def _mask(batch):
-    names = text(batch, "field_name")
-    exact = pc.is_in(names, value_set=pa.array([ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS,
-                                                *PURCHASE_FIELDS]))
-    return pc.or_(exact, pc.starts_with(names, ROUND_INFOS + "["))
+    return text_mask(batch, "field_name", lambda names: pc.or_(
+        pc.is_in(names, _FIELDS), pc.starts_with(names, ROUND_INFOS + "[")))
 
 
 def _position(time_ms, packet_id):
@@ -211,51 +215,67 @@ class _Reads(NamedTuple):
     windows: defaultdict  # (info actor, time, packet) -> {"child": {}, "raw": []}, in wire order
     money: defaultdict  # money actor -> [(time_ms, packet_id, field, value)]
     before_rewards: defaultdict  # info actor -> [(time_ms, packet_id, value)]
-    purchase: dict  # equippable actor -> {field: value, "time_ms"}
+    purchase: dict  # equippable actor -> {field: value, "time_ms", "component"}
 
 
-def _read(export: Path, counts: Counter) -> _Reads:
+def _read(export: Path, counts: Counter, pending) -> _Reads:
+    owners = {}
     reads = _Reads(defaultdict(dict), defaultdict(dict), {},
                    defaultdict(lambda: {"child": {}, "raw": []}), defaultdict(list),
                    defaultdict(list), {})
-    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
+                                      require_columns=True, collect=(pending,)):
         name, actor, group = row["field_name"], row["actor_net_guid"], row["group_path"]
-        if name == "Owner":
-            _add_owner(reads, row, counts)
-        elif name == BEFORE_REWARDS:
-            if group == OEPI_GROUP:
-                if type(row["time_ms"]) is not int:
+        require_field_keys(ordinal, row, optional_clocks=True)
+        # Require the projection to agree with any raw evidence. Missing typed
+        # values remain missing, including writes that interrupt a money history.
+        if name == "Owner" or group == OEPI_GROUP:
+            if row["object_net_guid"] is not None:
+                raise InputError(f"{name} must be an actor property")
+            if name == "Owner":
+                _add_owner(reads, row, counts)
+            elif name == BEFORE_REWARDS:
+                optional_scalar(row, "int")
+                if row["time_ms"] is None:
                     counts["before rewards rows without a time"] += 1
                 else:
                     reads.before_rewards[actor].append(
                         (row["time_ms"], row["packet_id"], row["value_i64"]))
-        elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
-            if group == OEPI_GROUP:
+            elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
                 _add_round_infos(reads.windows[(actor, *_coordinate(row))], row, counts)
-        elif group == MONEY_GROUP:
+        elif group == MONEY_GROUP and name in MONEY_FIELDS:
+            remember_component(owners, row)
+            optional_scalar(row, "int")
             counts["money component rows"] += 1
             if row["value_i64"] is None:
                 counts["money component rows without a value"] += 1
-            if type(row["time_ms"]) is not int:
+            if row["time_ms"] is None:
                 counts["money rows without a time"] += 1
                 continue
             reads.money[actor].append((row["time_ms"], row["packet_id"], name, row["value_i64"]))
-        elif group == PURCHASED_GROUP:
-            record = reads.purchase.setdefault(actor, {})
-            record.setdefault("time_ms", row["time_ms"])
-            record[name] = row["value_bool" if name == "bIsCurrentSessionPurchase" else "value_i64"]
+        elif group == PURCHASED_GROUP and name in PURCHASE_FIELDS:
+            remember_component(owners, row)
+            kind = PURCHASE_FIELDS[name]
+            optional_scalar(row, kind)
+            record = reads.purchase.setdefault(actor, {"time_ms": row["time_ms"],
+                                                      "component": row["object_net_guid"]})
+            if record["component"] != row["object_net_guid"]:
+                raise InputError("conflicting purchase components on one actor")
+            value = row["value_bool" if kind == "bool" else "value_i64"]
+            if record.setdefault(name, value) != value:
+                raise InputError(f"conflicting {name} writes on one purchase")
     return reads
 
 
 def _coordinate(row):
     point = row["time_ms"], row["packet_id"]
-    if not all(map(is_u32, point)):
+    if None in point:
         raise InputError("Owner or RoundInfos update lacks a valid time and packet")
     return point
 
 
 def _add_owner(reads: _Reads, row: dict, counts: Counter) -> None:
-    group, actor, controller = row["group_path"], row["actor_net_guid"], row["value_i64"]
+    group, actor, controller = row["group_path"], row["actor_net_guid"], owner_reference(row)
     if group == OEPI_GROUP:
         owners = reads.info_owners
     elif group in PLAYER_STATE_GROUPS:
@@ -263,8 +283,6 @@ def _add_owner(reads: _Reads, row: dict, counts: Counter) -> None:
     else:  # the first Owner an equippable names, kept for the purchases
         reads.first_owner.setdefault(actor, controller)
         return
-    if controller is not None and not is_u32(controller):
-        raise InputError("invalid Owner controller")
     counts["untyped Owner updates"] += controller is None
     owners[actor].setdefault(_coordinate(row), set()).add(controller)
 
@@ -272,14 +290,18 @@ def _add_owner(reads: _Reads, row: dict, counts: Counter) -> None:
 def _add_round_infos(window: dict, row: dict, counts: Counter) -> None:
     name = row["field_name"]
     if name == ROUND_INFOS:
+        check_typed_column(row, None, "unexpected RoundInfos projection")
         counts["RoundInfos raw windows"] += 1
         window["raw"].append((row["raw_bits"], row["bit_count"]))
         return
+    optional_scalar(row, "int")
     counts["RoundInfos child rows"] += 1
     if row["value_i64"] is None:
         counts["RoundInfos child rows without a value"] += 1
-    index, _, member = name[len(ROUND_INFOS) + 1:].partition("].")
-    window["child"][(int(index), member)] = row["value_i64"]
+    key = indexed_member(name, ROUND_INFOS)
+    if key[1] not in ROUND_INFO_MEMBERS or key in window["child"]:
+        raise InputError(f"unexpected or duplicate RoundInfos child {name}")
+    window["child"][key] = row["value_i64"]
 
 
 def _round_state(windows: dict, members: dict, counts: Counter) -> tuple[dict, dict]:
@@ -291,12 +313,15 @@ def _round_state(windows: dict, members: dict, counts: Counter) -> tuple[dict, d
             try:
                 decoded = {}
                 for raw, bit_count in window["raw"]:
-                    decoded.update(decode_round_infos(raw, bit_count, members))
-            except (InputError, KeyError):
+                    part = decode_round_infos(raw, bit_count, members)
+                    if not decoded.keys().isdisjoint(part):
+                        raise InputError("duplicate RoundInfos updates in one packet")
+                    decoded.update(part)
+            except InputError:
                 counts["RoundInfos windows that did not decode"] += 1
                 decoded = None
         child = window["child"]
-        if child and decoded is not None:
+        if child and window["raw"]:
             counts["RoundInfos windows with both (agreeing)" if child == decoded
                    else "RoundInfos windows with both (disagreeing)"] += 1
         if child:
@@ -359,12 +384,14 @@ def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counte
     counts["RoundInfos actors sharing a player with another info actor"] += len(shared)
     players = {key: next(iter(states)) for key, states in candidates.items()
                if len(states) == 1 and None not in states}
-    counts["RoundInfos elements without a current player"] += len(positions) - len(players)
+    unassigned = positions.keys() - players.keys()
+    counts["RoundInfos elements without a current player"] += len(unassigned)
+    counts["RoundInfos actors without a player"] += len({actor for actor, _ in unassigned})
     return players
 
 
 def _switch_times(export: Path) -> list:
-    events = read_parquet(export / "events.parquet", columns=["group", "time1"])
+    events = event_table(export / "events.parquet")
     times = events.filter(text_mask(events, "group", pc.equal, "switchTeams"))["time1"].to_pylist()
     for time in times:
         if not is_u32(time):
@@ -399,7 +426,7 @@ def _overtime_resets(per_round, switches, starts):
     for (player, window), fields in per_round.items():
         if window < 0 or window + 1 >= len(starts):
             continue
-        zeroes = {(t, p) for t, p, v in fields.get("StartOfRoundMoney", ()) if v == 0}
+        zeroes = {(t, p) for t, p, v in fields.get("StartOfRoundMoney", ()) if p is not None and v == 0}
         if not zeroes:
             continue
         grants = {(t, p) for t, p, v in fields.get("TotalMoneyGranted", ()) if v == 5000}
@@ -485,12 +512,9 @@ def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds
         for fields in per_round.values() for t, _, _ in fields.get("Money", ()))
     filled = {member for member in START_MEMBERS
               if any(values.get(member) for values in state.values())}
-    snapshots, seen_actors = [], set()
+    snapshots = []
     for (actor, index), values in sorted(state.items()):
         player = players.get((actor, index))
-        if player is None and actor not in seen_actors:
-            counts["RoundInfos actors without a player"] += 1
-        seen_actors.add(actor)
         number = values.get("RoundNumber")
         if number is None:
             counts["RoundInfos elements without a RoundNumber"] += 1
@@ -529,11 +553,13 @@ def build(export: Path) -> dict:
     rounds = read_round_starts(export)
     counts["roundStarted events without a round number"] = rounds[1].count(None)
 
-    reads = _read(export, counts)
+    pending = pending_bodies()
+    reads = _read(export, counts, pending)
     state, positions = _round_state(reads.windows, members, counts)
     players = _info_players(reads, positions, subjects, counts)
     snapshots = _snapshots(state, players, subjects, reads, rounds, _switch_times(export), counts)
-    purchases = _purchases(export, manifest, subjects, reads, rounds, counts)
+    bodies = load_player_bodies(export, manifest, pending=pending).subjects
+    purchases = _purchases(export, bodies, subjects, reads, rounds, counts)
     summary = {"round_snapshots": len(snapshots), "purchases": len(purchases),
                "players": len({r["subject"] for r in snapshots if r["subject"]}),
                "purchases_by_transaction_source": dict(sorted(Counter(
@@ -553,17 +579,17 @@ def window_of_round(starts, numbers, number):
     return matches[0] if len(matches) == 1 else None
 
 
-def _purchases(export, manifest, subjects, reads: _Reads, rounds: tuple, counts) -> list:
+def _purchases(export, bodies, subjects, reads: _Reads, rounds: tuple, counts) -> list:
     purchase, first_owner = reads.purchase, reads.first_owner
     starts, round_numbers = rounds
     counts["purchase actors"] = len(purchase)
-    bodies = load_player_bodies(export, manifest).subjects
-    classes = {}
-    for guid, path in selected_guid_names(export, purchase, actors=True):
-        classes.setdefault(guid, path)
-    items = {item: None for item in {p.get("Purchaseable") for p in purchase.values()} if item}
-    if items:
-        items.update(selected_guid_names(export, items))
+    classes, conflicts = unique_names(selected_guid_names(export, purchase, actors=True))
+    if conflicts:
+        raise InputError("conflicting purchase actor classes")
+    wanted = {p["Purchaseable"] for p in purchase.values() if p.get("Purchaseable")}
+    items, conflicts = unique_names(selected_guid_names(export, wanted) if wanted else ())
+    if conflicts:
+        raise InputError("conflicting purchaseable paths")
     rows = []
     for actor, record in sorted(purchase.items(),
                                 key=lambda kv: _position(kv[1].get("time_ms"), kv[0])):
@@ -610,20 +636,16 @@ def _purchases(export, manifest, subjects, reads: _Reads, rounds: tuple, counts)
 def summarize(document: dict, out: Path):
     yield (f"{document['summary']['round_snapshots']} round snapshot(s) for "
            f"{document['summary']['players']} player(s), {document['summary']['purchases']} purchase(s)")
-    for key, value in document["counts"].items():
-        yield f"  {key}: {value}"
+    yield from count_lines(document["counts"])
     yield f"  purchases by transaction source: {document['summary']['purchases_by_transaction_source']}"
-    snapshots = document["round_snapshots"]
-    yield "  non-null: " + ", ".join(
-        f"{column} {sum(r[column] is not None for r in snapshots)}"
-        for column in ("subject", "round_number", "start_money", "end_money", "end_loadout_value",
-                       "end_money_before_rewards", "total_money_granted", "money_low"))
+    yield non_null_line(document["round_snapshots"],
+                        ("subject", "round_number", "start_money", "end_money", "end_loadout_value",
+                         "end_money_before_rewards", "total_money_granted", "money_low"))
     yield f"wrote {out}"
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
-                        indent=None, sort_keys=False)
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
 
 
 if __name__ == "__main__":

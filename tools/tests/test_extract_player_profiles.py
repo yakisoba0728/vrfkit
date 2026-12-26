@@ -95,6 +95,57 @@ class PlayerStateTests(ProfileFixture):
         with self.assertRaisesRegex(KeyError, "group_path"):
             profiles._mask(pa.table({"time_ms": [1]}))
 
+    def test_player_body_resolution_uses_the_profile_scan(self):
+        rows = [*self.base_rows(), row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", value_i64=7),
+                row(9, 3, B["pawn"], CALLOUT, "CurrentRegion"), row(9, 4, 500, CALLOUT, "CurrentRegion")]
+        result = profiles.build(self.write(rows))
+        self.assertEqual(result["counts"]["rows with no usable value"], 1)
+        self.assertEqual(result["counts"]["callout rows of actors that are not a player body"], 1)
+        self.assert_shared_bodies(profiles.build, self.export)
+
+    def test_game_specific_data_must_be_a_sequence_of_entries(self):
+        for value in ("text", {}, False, 5):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "game_specific_data"):
+                self.build([], game_specific=value)
+
+    def test_a_callout_component_cannot_be_the_pawn_itself(self):
+        with self.assertRaisesRegex(ValueError, "object_net_guid"):
+            self.build([row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", object_net_guid=A["pawn"], value_i64=7)])
+
+    def test_float_profile_join_keys_are_not_coerced(self):
+        self.write([row(9, 3, A["pawn"], CALLOUT, "CurrentRegion", value_i64=7)])
+        self.assert_rejects_float_keys(profiles, ("actors", "actor_net_guid"),
+                                      ("fields", "time_ms"), ("fields", "packet_id"),
+                                      ("fields", "actor_net_guid"))
+
+    def test_unrelated_paths_ending_with_a_known_class_name_are_ignored(self):
+        rows = [row(10, 2, A["pawn"], "/Other" + CALLOUT, "CurrentRegion", value_i64=7),
+                row(20, 3, 5, "/Other" + GAME_STATE, profiles.FRAME_TIME, value_f64=9.0),
+                row(30, 4, A["pawn"], "/Other" + FORCE, profiles.APPLY + "Character", value_i64=100)]
+        document = self.build(rows)
+        self.assertIsNone(document["summary"]["server_frame_time_ms"])
+        self.assertEqual(document["force_modules"], [])
+        self.assertEqual(document["counts"]["callout rows"], 0)
+
+    def test_profile_references_and_integers_outside_the_wire_range_are_counted(self):
+        rows = [row(10, 2, A["ps"], PS, "Ping", value_i64=1 << 16),
+                row(10, 3, A["ps"], PS, "SpectatedPlayer", value_i64=-1),
+                row(10, 4, A["pawn"], CALLOUT, "CurrentRegion", value_i64=1 << 32),
+                row(10, 5, A["ps"], PS, "NumUltimatePoints", value_i64=1 << 31),
+                row(10, 6, A["pawn"], FORCE, profiles.APPLY + "HandleNumber", value_i64=-1),
+                row(10, 7, A["pawn"], FORCE, profiles.APPLY + "Source",
+                    raw_bits=b"\\x03\\x00", bit_count=16)]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["rows with no usable value"], len(rows))
+        player = self.player(document, A["subject"])
+        self.assertIsNone(player["ping_ms"])
+        self.assertIsNone(player["ultimate"]["points_last"])
+        self.assertEqual(player["spectating"]["subjects"], {})
+        self.assertEqual(player["callout_regions"]["visits"], {})
+        handle, source = document["force_modules"]
+        self.assertIsNone(handle["handle_number"])
+        self.assertIsNone(source["source_net_guid"])
+
     def test_a_loadout_is_joined_by_subject_with_opaque_ids_only(self):
         document = self.build([])
         loadout = self.player(document, "subject-a")["loadout"]
@@ -449,6 +500,17 @@ class ServerAndWorldTests(ProfileFixture):
         if kw.get("duration") is not None:
             rows.append(row(t, packet, 6, FORCE, profiles.APPLY + "Duration", value_f64=kw["duration"]))
         return rows
+
+    def test_force_members_may_not_bracket_a_gap_or_cross_a_component(self):
+        character, module = self.apply(10, 2)[:2]
+        split = [character, row(10, 2, 9, "Other", "Unknown"), module]
+        for rows in (split, [character, dict(module, object_net_guid=12)],
+                     [character, dict(module, channel_index=10)]):
+            with self.subTest(rows=rows):
+                document = self.build(rows)
+                self.assertEqual([(m["subject"], m["module"]) for m in document["force_modules"]],
+                                 [(A["subject"], None), (None, "ForceModule_Tag_Heavy_C")])
+                self.assertEqual(document["counts"]["force module applies sharing a packet"], 1)
 
     def test_a_force_module_apply_names_module_source_and_player(self):
         rows = [*self.apply(10, 2, source=8001, duration=1.5), *self.apply(20, 3, module=7002)]

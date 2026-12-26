@@ -10,21 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 import extract_kill_observations as kills
-from inventory_slots import reference
-from wire_bits import InputError, WireError, parse_array
-
-
-def _canonical(parent):
-    _, _, leaves = parse_array(parent["raw_bits"], parent["bit_count"], canonical=True)
-    for _, h, w, data in leaves:
-        if h in (3, 4, 9):
-            reference(data, w)
-        elif h == 6:
-            n, _, refs = parse_array(data, w, {7}, canonical=True)
-            if [j for j, _, _, _ in refs] != list(range(n)):
-                raise WireError("kill_assistant_order")
-            for _, _, width, raw in refs:
-                reference(raw, width)
+from wire_bits import VALUE_COLUMNS, InputError, WireError, same_coordinates
 
 
 def decode(rows, roster):
@@ -32,17 +18,16 @@ def decode(rows, roster):
         raise WireError("kill_scope")
     parent = rows[-1][1]
     actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
-    opening = roster.actors.at(actor, parent)
-    if (not opening or actor not in roster.states or opening["channel_index"] != parent["channel_index"]
+    opening = roster.actors.on_channel(parent)
+    if (not same_coordinates(parent, parent) or not opening or actor not in roster.states
             or not obj or obj & 1 or roster.registry.get(obj) != ("PlayerMatchStatsComponent", actor)
             or parent["group_path"] != kills.GROUP or parent["handle"] != 2
             or (parent["field_name"], parent["compatible_checksum"]) != kills.PARENT
-            or any(parent[col] is not None for col in kills.PRIMITIVE)):
+            or any(parent[col] is not None for col in VALUE_COLUMNS)):
         raise WireError("kill_source")
     declared = {None: roster.declared.get(kills.GROUP, {})}
     refs = {None: (roster.actors.opens, roster.registry)}
     try:
-        _canonical(parent)
         updates, counts = kills.extract_rows(rows, "fields", declared, refs)
     except InputError as error:
         raise WireError("kill_array") from error

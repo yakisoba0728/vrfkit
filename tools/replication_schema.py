@@ -10,9 +10,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import repeat
 
+import pyarrow.parquet as pq
+
 from export_scan import declaration_groups, declaration_members
-from wire_bits import (checkpoint_groups, column_rows, column_values, read_parquet,
-                       require_checkpoint_keys)
+from wire_bits import (InputError, checkpoint_groups, checkpoint_labels, column_rows, column_values,
+                       remember_checkpoint, require_projection, require_text_columns,
+                       uint32_column)
 
 
 @dataclass
@@ -39,11 +42,11 @@ def main_declarations(manifest, *, paths=None):
     return groups
 
 
-def read_declarations(export, manifest, paths):
+def read_declarations(export, manifest, paths, *, labels=None):
     """Return declarations by checkpoint index, using None for the main stream."""
     paths = frozenset(paths)
     scopes = {None: Declarations()}
-    checkpoints, conflicts = checkpoint_groups(export, paths.__contains__, slots=True)
+    checkpoints, conflicts = checkpoint_groups(export, paths.__contains__, slots=True, labels=labels)
 
     def group(scope, path, slots):
         target = scopes.setdefault(scope, Declarations())
@@ -65,21 +68,47 @@ def read_declarations(export, manifest, paths):
                 add(None, path, handle, name, checksum)
 
     for entry in checkpoints:
+        if entry.slots is None:
+            conflicts.add(entry.scope)
         group(entry.scope, entry.path, entry.slots)
         for handle, name, checksum in entry.fields:
             add(entry.scope, entry.path, handle, name, checksum)
     return {scope: declarations for scope, declarations in scopes.items() if scope not in conflicts}
 
 
-def registries(export, checkpoint):
+def snapshot_index(row, labels):
+    """Return a checked field key, sharing labels with declarations and registries."""
+    if not remember_checkpoint(labels, row):
+        raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
+    return row["checkpoint_index"]
+
+
+def population_table(export, name, columns, checkpoint, labels):
+    """Read a registry table with an optional snapshot ID in reduced exports."""
+    keys = ["checkpoint_index", *columns] if checkpoint else list(columns)
+    name = f"checkpoint_{name}" if checkpoint else name
+    with pq.ParquetFile(export / f"{name}.parquet", pre_buffer=False) as source:
+        require_projection(source, keys)
+        table = source.read(columns=[*keys, "checkpoint_id"] if checkpoint else keys, use_threads=False)
+    if checkpoint:
+        checkpoint_labels(table, labels)
+        table = table.select(keys)
+    for column in columns:
+        if column in ("path", "class_path", "event"):
+            require_text_columns(table.schema, column)
+        elif column in ("actor_net_guid", "net_guid", "outer_net_guid", "time_ms", "packet_id", "channel_index"):
+            if uint32_column(table[column], column, name).null_count and column != "outer_net_guid":
+                raise InputError(f"null {column} in {name}")
+    return table
+
+
+def registries(export, checkpoint, *, labels=None):
     """Final NetGUID paths and unique open classes per stream or snapshot.
     A missing or ambiguous class never manufactures an actor association."""
-    prefix = "checkpoint_" if checkpoint else ""
-    keys = ["checkpoint_index"] if checkpoint else []
+    labels = {} if labels is None else labels
 
     def rows(name, *columns):
-        table = read_parquet(export / f"{prefix}{name}.parquet", columns=[*keys, *columns])
-        require_checkpoint_keys(table, *keys)
+        table = population_table(export, name, columns, checkpoint, labels)
         if checkpoint:
             return column_rows(table)
         return zip(repeat(None, len(table)), *(column_values(c) for c in table.columns), strict=True)

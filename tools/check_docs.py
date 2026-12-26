@@ -58,13 +58,22 @@ import threading
 import unicodedata
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
-from atomic_io import console, path_exists, strict_json_loads, walk_directories
+from atomic_io import console, is_file, strict_json_loads, walk_directories
 from package_release import workspace_version
+import overlay_mirror
 import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
+from doc_claims import (BUILD_METHOD as BUILD_METHOD, INTEGER_CLAIM as INTEGER_CLAIM, MEASURED_CLAIM,
+                        TEST_COUNT_RE as TEST_COUNT_RE, check_build_verification, check_transform_evidence,
+                        contradicting_test_counts, count_digits as count_digits, measured_digits,
+                        number as number, quotes_number, registry_versions as registry_versions,
+                        stale_table_size_claims, stale_test_counts, suite_platform,
+                        test_count_claims as test_count_claims, unquoted_test_counts,
+                        vector_cases as vector_cases)
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -76,16 +85,12 @@ GENERATED_INVENTORY = {
     "crates/vrf-decode/src/scoped_types.rs": "tools/generate_scoped_types.py",
     "crates/vrf-transform/tests/data/native_vectors.rs": "tools/capture_native_transforms.py",
 }
-GENERATED_INVENTORY_DOCS = (
-    "CONTRIBUTING.md",
-    ".github/PULL_REQUEST_TEMPLATE.md",
-)
+GENERATED_INVENTORY_DOCS = ("CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md")
 
 #: Named in the docs but not shipped here.
 EXTERNAL_SCRIPTS = {"compute_metrics.py", "python_interop.py"}
 
 BUILD_AUDIT = REPO / "tools/fixtures/build_verification.json"
-BUILD_METHOD = "Validation + checkpoints + typed/raw"
 TRANSFORM_VECTORS = REPO / "crates/vrf-transform/tests/data"
 
 LINK_RE = re.compile(
@@ -111,220 +116,29 @@ def read_object(path: Path) -> dict:
     return value
 
 
-def registry_versions(registry: str) -> list[str]:
-    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
-    if not match:
-        return []
-    return re.findall(
-        r'\bV(?:China)?\d\d\d\d\s+\S+\s+"((?:china-)?\d\d\.\d\d)"', match[1]
-    )
-
-
-def check_build_verification(readme: str, usage: str, registry: str, report: dict) -> list[str]:
-    """README's build table must cover exactly the registered transforms with the
-    audit's clean/checked counts and one acceptance rule; USAGE's layer table
-    must count the same builds."""
-    problems = []
-    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
-    if not match:
-        return ["cannot read supported transform registry"]
-    versions = set(registry_versions(registry))
-    if not versions:
-        return ["supported transform registry is empty"]
-    if not isinstance(report, dict):
-        return ["build audit report is malformed"]
-    builds = report.get("builds", {})
-    if not isinstance(builds, dict):
-        problems.append("build audit expected an object for builds")
-        builds = {}
-    measured = {branch.removeprefix("++Ares-Core+release-"): row
-                for branch, row in builds.items()}
-    if set(measured) != versions:
-        problems.append("build audit does not cover exactly the supported registry")
-    if report.get("executable_changed") is not False:
-        problems.append("build audit executable changed or its integrity result is absent")
-    for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
-        failures = report.get(key)
-        if not isinstance(failures, list):
-            problems.append(f"build audit {key} must be a list")
-        elif failures:
-            problems.append(f"build audit has unresolved {reason}")
-    for version, row in measured.items():
-        if not isinstance(row, dict):
-            problems.append(f"build audit {version}: malformed build row")
-            continue
-        counts = [row.get(key) for key in ("replays", "passed", "failed")]
-        if (any(type(value) is not int or value < 0 for value in counts)
-                or counts[0] == 0 or counts[1] + counts[2] != counts[0]):
-            problems.append(f"build audit {version}: invalid replay accounting")
-            continue
-        hashes = row.get("input_sha256", [])
-        if (not isinstance(hashes, list)
-                or not all(isinstance(value, str) for value in hashes)
-                or len(hashes) != counts[0] or len(set(hashes)) != counts[0]):
-            problems.append(f"build audit {version}: input hashes do not match replay count")
-        work = row.get("counts", {})
-        checkpoint_counts = [
-            work.get(key) if isinstance(work, dict) else None
-            for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
-        if (row.get("checkpoint_evidence") != "observed"
-                or any(type(value) is not int or value <= 0 for value in checkpoint_counts)):
-            problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
-    layers = re.findall(r"Payload transform \((\d+) builds\)", readme + usage)
-    if not layers:
-        problems.append("transform layer: no `Payload transform (N builds)` count to check")
-    for quoted in layers:
-        if int(quoted) != len(versions):
-            problems.append(f"transform layer lists {quoted} builds, registry has {len(versions)}")
-    rows = {}
-    for line in readme.splitlines():
-        cells = [cell.strip().replace("**", "") for cell in line.strip().strip("|").split("|")]
-        if not cells or not re.fullmatch(r"(?:china-)?\d{2}\.\d{2}", cells[0]):
-            continue
-        version = cells[0]
-        if version in rows:
-            problems.append(f"README: duplicate build row {version}")
-        rows[version] = cells
-    if set(rows) != versions:
-        problems.append("README: support table differs from supported registry")
-    for version in sorted(versions & set(rows) & set(measured)):
-        cells, actual = rows[version], measured[version]
-        if not isinstance(actual, dict) or any(
-                type(actual.get(key)) is not int for key in ("passed", "replays")):
-            continue
-        expected = f"{actual['passed']}/{actual['replays']}"
-        if len(cells) != 4 or cells[2] != expected:
-            problems.append(f"README: {version} clean/checked must be {expected}")
-        if cells[-1] != BUILD_METHOD:
-            problems.append(f"README: {version} uses a different verification method")
-        if len(cells) < 2 or cells[1] != f"`release-{version}`":
-            problems.append(f"README: {version} branch label differs")
-    return problems
-
-
-NUMBER_WORDS = {word: i for i, word in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-    "fifteen sixteen seventeen eighteen nineteen".split())}
-NUMBER_WORDS.update({word: 10 * i for i, word in enumerate(
-    "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)})
-VERSION_RE = re.compile(r"\d\d\.\d\d")
-#: One vector tuple per line, `("++Ares-Core+release-11.06", ...` or `(287, "...`.
-BRANCH_TUPLE_RE = re.compile(r'^\s*\("\+\+Ares-Core\+release-(\d\d\.\d\d)",', re.M)
-BIT_TUPLE_RE = re.compile(r'^\s*\(\d+,\s*"', re.M)
-RECOVERED_RE = re.compile(r"recovered_(?:(china)_)?(\d\d)(\d\d)_vectors\.rs")
-
-
-def number(text: str) -> int | None:
-    """`79`, `eleven` or `twenty-seven` as an int; None for anything else."""
-    text = text.lower()
-    if text.isdigit():
-        return int(text)
-    tens, _, unit = text.partition("-")
-    if unit:
-        return (NUMBER_WORDS[tens] + NUMBER_WORDS[unit]
-                if tens in NUMBER_WORDS and NUMBER_WORDS.get(unit, 10) < 10 else None)
-    return NUMBER_WORDS.get(text)
-
-
-def vector_cases(vectors: dict[str, str]) -> dict[str, dict[str, int]]:
-    """`{source: {build: cases}}` read off the transform test data files:
-    `native` and `golden` by branch, `recovered` by file name."""
-    out = {"native": {}, "golden": {}, "recovered": {}}
-    for name, text in vectors.items():
-        if name in ("native_vectors.rs", "golden_vectors.rs"):
-            source = out[name.removesuffix("_vectors.rs")]
-            for version in BRANCH_TUPLE_RE.findall(text):
-                source[version] = source.get(version, 0) + 1
-        elif match := RECOVERED_RE.fullmatch(name):
-            prefix = f"{match[1]}-" if match[1] else ""
-            out["recovered"][f"{prefix}{match[2]}.{match[3]}"] = len(BIT_TUPLE_RE.findall(text))
-    return out
-
-
-def check_transform_evidence(build_doc: str, registry: str,
-                             vectors: dict[str, str]) -> list[str]:
-    """BUILD_VERIFICATION.md's arithmetic-evidence paragraph against the
-    registry and the vector files: the total, each group's build count and
-    range, and its per-build case count. Every claim must parse; a group
-    nobody claims, or a build no group covers, fails."""
-    order = sorted(set(registry_versions(registry)))
-    if not order:
-        return ["BUILD_VERIFICATION.md: cannot read the transform registry"]
-    section = re.search(r"^## Arithmetic evidence$(.*?)(?=^## |\Z)", build_doc, re.S | re.M)
-    if not section:
-        return ["BUILD_VERIFICATION.md: no '## Arithmetic evidence' section"]
-    text = " ".join(section[1].split())
-    problems = []
-
-    total = re.findall(r"cover all (\S+) registered builds", text)
-    if len(total) != 1 or number(total[0]) != len(order):
-        problems.append(f"BUILD_VERIFICATION.md: transform tests must claim all "
-                        f"{len(order)} registered builds, found {total}")
-
-    def expand(listed: str) -> list[str]:
-        builds = []
-        for first, last in re.findall(
-            r"((?:china-)?\d\d\.\d\d)(?:--((?:china-)?\d\d\.\d\d))?", listed
-        ):
-            last = last or first
-            if first not in order or last not in order:
-                problems.append(f"BUILD_VERIFICATION.md: {first}--{last} is not registered")
-                continue
-            builds += order[order.index(first):order.index(last) + 1]
-        return builds
-
-    claims = [("native" if "native" in kind else "golden", count, listed, cases)
-              for count, listed, cases, kind in re.findall(
-                  r"[Tt]he (\S+) builds ((?:\d\d\.\d\d|--|, | and )+?) have (\S+) "
-                  r"([\w -]*?) cases each", text)]
-    claims += [("recovered", "one", version, cases) for version, cases in re.findall(
-        r"((?:china-)?\d\d\.\d\d) has (\S+) fixed boundary vectors", text)]
-    data = vector_cases(vectors)
-    covered: list[str] = []
-    for source, count, listed, cases in claims:
-        builds = expand(listed)
-        covered += builds
-        where = f"BUILD_VERIFICATION.md: {source} group {listed}"
-        if number(count) != len(builds):
-            problems.append(f"{where} says {count} builds, lists {len(builds)}")
-        # A listed build its source lacks has no count, so it fails here; with
-        # every registered build listed exactly once, no vector goes unclaimed.
-        wrong = sorted(b for b in builds if data[source].get(b) != number(cases))
-        if wrong:
-            problems.append(f"{where} says {cases} cases each; {wrong} have "
-                            f"{[data[source].get(b) for b in wrong]}")
-    if sorted(covered) != order:
-        problems.append(f"BUILD_VERIFICATION.md: no group lists "
-                        f"{sorted(set(order) - set(covered))}; listed twice: "
-                        f"{sorted({b for b in covered if covered.count(b) > 1})}")
-    return problems
+def _scripts(directory, pattern):
+    return {p.name for p in directory.iterdir() if p.match(pattern) and is_file(p)}
 
 
 def _tools() -> set[str]:
-    return {p.name for p in (REPO / "tools").iterdir() if p.match("*.py")}
+    return _scripts(REPO / "tools", "*.py")
 
 
 def _crates() -> set[str]:
-    return {p.name for p in (REPO / "crates").iterdir() if path_exists(p / "Cargo.toml")}
+    return {p.name for p in (REPO / "crates").iterdir() if is_file(p / "Cargo.toml")}
 
 
 def check_tools(usage: str, shipped=None) -> list[str]:
     """Every shipped tool is documented, and every documented tool ships."""
-    problems = []
-    if shipped is None:
-        shipped = _tools()
+    shipped = _tools() if shipped is None else shipped
     named = {n for n in SCRIPT_RE.findall(usage) if not n.startswith("test_")}
-
-    for name in sorted(shipped - named):
-        problems.append(f"tools/{name} exists but docs/USAGE.md never mentions it")
-    for name in sorted(named - shipped - EXTERNAL_SCRIPTS):
-        problems.append(f"docs/USAGE.md names tools/{name}, which does not exist")
-    return problems
+    missing = [f"tools/{name} exists but docs/USAGE.md never mentions it" for name in sorted(shipped - named)]
+    return missing + [f"docs/USAGE.md names tools/{name}, which does not exist"
+                      for name in sorted(named - shipped - EXTERNAL_SCRIPTS)]
 
 
 def check_crates(usage: str, crates=None) -> list[str]:
-    if crates is None:
-        crates = _crates()
+    crates = _crates() if crates is None else crates
     rows = "\n".join(line for line in usage.splitlines() if line.lstrip().startswith("|"))
     return [f"crate {c} has no row in the docs/USAGE.md layer table"
             for c in sorted(crates) if f"`{c}`" not in rows]
@@ -342,7 +156,7 @@ def check_route_count(docs: dict[str, str]) -> list[str]:
         if not quoted:
             problems.append(f"{name}: states no measured route count (\"{live} measured routes\")")
         problems += [f"{name}: says {n} measured routes; there are {live}"
-                     for n in quoted if int(n) != live]
+                     for n in quoted if measured_digits(n) != str(live)]
     return problems
 
 
@@ -356,18 +170,18 @@ def local_links(text: str) -> list[tuple[int, str]]:
         joined = "\n".join(block)
         for match in LINK_RE.finditer(joined):
             target = match[2] or match[3]
-            if not target.startswith(("http://", "https://", "mailto:")):
+            if target and not target.startswith(("http://", "https://", "mailto:")):
                 links.append((first + joined.count("\n", 0, match.start()), target))
 
     block: list[str] = []
     start = 0
-    for number, line in unfenced_lines(text):
+    for line_number, line in unfenced_lines(text):
         line = CODE_SPAN_RE.sub(" ", line)
-        if block and (not line.strip() or number != start + len(block)):
+        if block and (not line.strip() or line_number != start + len(block)):
             scan(start, block)
             block = []
         if not block:
-            start = number
+            start = line_number
         block.append(line)
         # Link text may wrap: keep collecting while a "[" is still open.
         if sum(part.count("[") - part.count("]") for part in block) <= 0:
@@ -412,9 +226,10 @@ def unresolved_links(path: Path, links: list[tuple[int, str]]) -> list[str]:
 
 def table_lengths() -> tuple[str, str] | None:
     table = read(REPO / "crates" / "vrf-decode" / "src" / "table.rs")
-    entries = re.search(r"OVERLAY_TABLE: \[OverlayEntry; (\d+)\]", table)
-    handles = re.search(r"OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\]", table)
-    return (entries.group(1), handles.group(1)) if entries and handles else None
+    try:
+        return str(len(overlay_mirror.overlay_entries(table))), str(len(overlay_mirror.handle_entries(table)))
+    except overlay_mirror.ParseError:
+        return None
 
 
 def check_table_sizes(docs: dict[str, str]) -> list[str]:
@@ -433,139 +248,10 @@ def check_table_sizes(docs: dict[str, str]) -> list[str]:
     return problems
 
 
-def quotes_number(text: str, number: str) -> bool:
-    """Whether `number` appears as a whole number: `1133` is not in `11330`,
-    `21133` or `1,1330`, and `1,133` is not in `11,133` or `1,133,000`."""
-    return re.search(rf"(?<!\d)(?<!\d,){re.escape(number)}(?!\d)(?!,\d)", text) is not None
-
-
-# Match the whole candidate before checking comma placement. A build range
-# such as "12.01--12.05 handles ..." makes no claim about a table size.
-# Allow Markdown emphasis around the claim while excluding identifier suffixes.
-INTEGER_CLAIM = r"(?<![\w.,/+-])_*([+-]?\d[\d,]*)"
-MEASURED_CLAIM = r"(?<![\w.,+-])_*([+-]?\d(?:[\d,.]*\d)?)"
-
-
-def count_digits(raw: str) -> str | None:
-    """Compare as strings so even a very long malformed claim can be reported."""
-    if re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", raw):
-        return raw.replace(",", "")
-    return None
-
-
-def measured_digits(raw: str) -> str | None:
-    """Measured figures compare numerically, including zero-padded counters."""
-    digits = count_digits(raw)
-    return None if digits is None else digits.lstrip("0") or "0"
-
-
-#: How prose states the two table sizes, narrow enough that a match is always
-#: that claim; every match must be live, so a stale figure cannot hide beside a
-#: correct one.
-TABLE_CLAIM_RE = (
-    ("overlay table", 0, "entries", re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
-    ("overlay table", 0, "handles", re.compile(INTEGER_CLAIM + r"\s+\+\s+[\d,]+\s+handles_*\b")),
-    ("handle table", 1, "handles", re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
-)
-
-
-def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
-    """Every quoted table size, in any doc, that is not the live one."""
-    if lengths is None:
-        return ["table.rs: could not read the declared slice lengths"]
-    return [
-        f"{name}:{i}: says {quoted} {what.split()[0]} entries/handles, but the "
-        f"{what} holds {int(lengths[index]):,}"
-        for name, text in docs.items()
-        for i, line in enumerate(text.splitlines(), 1)
-        for what, index, literal, pattern in TABLE_CLAIM_RE if literal in line
-        for quoted in pattern.findall(line)
-        if count_digits(quoted) != lengths[index]
-    ]
-
-
-#: How the docs state a suite size, narrow enough that a match is always a
-#: claim about one of the two suites; the suite may sit between the number and
-#: the noun ("807 Rust tests").
-TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)_*\b")
-
-
-def suite_platform(name: str) -> str:
-    """Two CLI tests use Linux's /dev/full in addition to the Unix tests."""
-    if name == "win32":
-        return "Windows"
-    return "Linux" if name.startswith("linux") else "other Unix"
-
-
-def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
-    """Suite counts, optionally scoped by a following platform qualifier.
-    Unqualified claims apply on every platform."""
-    claims = []
-    for i, line in enumerate(text.splitlines(), 1):
-        if "tests" not in line and "passing" not in line:
-            continue
-        for match in TEST_COUNT_RE.finditer(line):
-            scope = re.match(r"\s+\((Windows|Linux|other Unix|non-Windows)\)", line[match.end():])
-            if (platform is None or scope is None or scope.group(1) == platform
-                    or scope.group(1) == "non-Windows" and platform != "Windows"):
-                claims.append((i, match.group(1), match.group(2) or ""))
-    return claims
-
-
-def stale_test_counts(text: str, live: set[str],
-                      by_suite: dict[str, set[str]] | None = None, *,
-                      platform: str | None = None) -> list[tuple[int, str]]:
-    """`(line number, quoted count)` for every suite-size claim not in `live`
-    (both suites' counts in both spellings): presence is not agreement. A claim
-    that names its suite must be that suite's, when `by_suite` gives it."""
-    return [(i, quoted)
-            for i, quoted, suite in test_count_claims(text, platform)
-            if quoted not in ((by_suite or {}).get(suite) or live)]
-
-
-def unquoted_test_counts(docs: dict[str, str], counts: dict[str, int], *,
-                         platform: str | None = None) -> list[str]:
-    """Each doc must quote each live suite size in a `TEST_COUNT_RE` claim, in
-    either spelling; a longer number that contains it quotes nothing."""
-    return [f"{name}: {label} test count is {count}, not quoted"
-            for label, count in counts.items()
-            for name, text in docs.items()
-            if not any(count_digits(q) == str(count)
-                       for _i, q, _suite in test_count_claims(text, platform))]
-
-
-def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
-    """Suite-size claims that cannot all be true at once.
-
-    `stale_test_counts` needs the real numbers, so it runs only in full mode;
-    this survives `--fast`. It cannot know which number is right and need not:
-    there are exactly two suites, so a third distinct value is a
-    contradiction. Blind to a count wrong the same way everywhere.
-    """
-    for platform in ("Windows", "Linux", "other Unix"):
-        seen = [
-            (name, i, quoted)
-            for name, text in docs.items()
-            for i, quoted, _suite in test_count_claims(text, platform)
-        ]
-        distinct = {count_digits(quoted) for _, _, quoted in seen}
-        if None in distinct:
-            return [f"{name}:{i}: malformed test count {quoted}"
-                    for name, i, quoted in seen if count_digits(quoted) is None]
-        if len(distinct) > 2:
-            sites = ", ".join(f"{name}:{i} says {quoted}" for name, i, quoted in seen)
-            return [
-                f"{len(distinct)} different test counts claimed for {platform} "
-                f"but there are two suites, so at least one is stale -- {sites}"
-            ]
-    return []
-
-
 #: Every doc this guard reads. README and USAGE must *quote* the live numbers;
 #: the rest only must not contradict them (CLAUDE.md quotes no counts by
 #: design, so this tier adds no obligation there).
-ALL_DOCS = ("README.md", "docs/USAGE.md", "docs/DATA.md", "CONTRIBUTING.md",
-            "CLAUDE.md")
+ALL_DOCS = ("README.md", "docs/USAGE.md", "docs/DATA.md", "CONTRIBUTING.md", "CLAUDE.md")
 
 #: Docs whose relative links are checked beyond `ALL_DOCS` and docs/*.md. They
 #: carry links only: no count obligation, so they are not in `ALL_DOCS`.
@@ -726,8 +412,12 @@ def heading_anchors(text: str) -> set[str]:
             continue
         slug = github_slug((heading.group(1) or "").strip())
         count = seen.get(slug, 0)
-        anchors.add(f"{slug}-{count}" if count else slug)
-        seen[slug] = count + 1
+        anchor = slug
+        while anchor in anchors:
+            count += 1
+            anchor = f"{slug}-{count}"
+        anchors.add(anchor)
+        seen[slug] = count
     return anchors
 
 
@@ -838,15 +528,11 @@ def check_generated_inventory(docs: dict[str, str]) -> list[str]:
     """Every live generated target is named wherever contributors check it."""
     problems = []
     for name, text in docs.items():
+        template = name.endswith("PULL_REQUEST_TEMPLATE.md")
         for target, generator in GENERATED_INVENTORY.items():
-            target_claim = Path(target).name if name.endswith("PULL_REQUEST_TEMPLATE.md") else target
-            if f"`{target_claim}`" not in text:
-                problems.append(f"{name}: generated inventory is missing `{target_claim}`")
-            if (
-                not name.endswith("PULL_REQUEST_TEMPLATE.md")
-                and f"`{generator}`" not in text
-            ):
-                problems.append(f"{name}: generated inventory is missing `{generator}`")
+            claims = (Path(target).name,) if template else (target, generator)
+            problems.extend(f"{name}: generated inventory is missing `{claim}`"
+                            for claim in claims if f"`{claim}`" not in text)
     return problems
 
 
@@ -870,9 +556,7 @@ def baseline_table_figures(export: dict | None = None) -> dict[str, tuple[int, i
     return figures
 
 
-def check_baseline_figures(
-    docs: dict[str, str], figures: dict[str, tuple[int, int]]
-) -> list[str]:
+def check_baseline_figures(docs: dict[str, str], figures: dict[str, tuple[int, int]]) -> list[str]:
     """Every measured export row in active docs must match the live baseline."""
     problems = []
     for doc_name, text in docs.items():
@@ -884,18 +568,13 @@ def check_baseline_figures(
             )
             matches = list(pattern.finditer(text))
             if not matches:
-                problems.append(
-                    f"{doc_name}: measured export table is missing {table_name}"
-                )
+                problems.append(f"{doc_name}: measured export table is missing {table_name}")
                 continue
             for match in matches:
                 if tuple(map(measured_digits, match.groups())) != tuple(map(str, expected)):
                     line = text.count("\n", 0, match.start()) + 1
-                    problems.append(
-                        f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
-                        f"{match[2]} bytes, baseline says {expected[0]:,} / "
-                        f"{expected[1]:,}"
-                    )
+                    problems.append(f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
+                                    f"{match[2]} bytes, baseline says {expected[0]:,} / {expected[1]:,}")
     return problems
 
 
@@ -917,29 +596,27 @@ OVERLAY_COUNTER_KEYS = {
 #: `overlay_decode_errors` belongs here although `OVERLAY_COUNTER_KEYS` excludes
 #: it: that exclusion is about doc prose, not arithmetic, and without it the
 #: check would pass only while the pinned decode-error count is 0.
-OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors",
-                     "overlay_raw_skip", "overlay_not_in_table",
-                     "overlay_no_field_name")
+OVERLAY_PARTITION = summary_counters.OVERLAY_PARTITION
 
 #: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
 #: derived rather than pinned so it cannot drift from the two counters.
-TYPED_RE = re.compile(r"Typed:\s*([+-]?[\d,.]+)%")
+TYPED_RE = re.compile(r"Typed:[ \t]*([^\s%]+)[ \t]*%")
+OVERLAY_PATTERNS = {
+    label: re.compile(rf"{re.escape(label)}:[ \t]*(_*[+-]?\d[\w,.+-]*)")
+    for label in OVERLAY_COUNTER_KEYS
+}
 
 
 def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
     """The buckets must still add up, and the keys must still be there: a
     missing key would leave every line quoting it unchecked while
     `stale_overlay_counters` skipped it and this printed OK."""
-    problems = []
-    needed = set(OVERLAY_PARTITION) | {"overlay_rows_offered"} | set(
-        OVERLAY_COUNTER_KEYS.values())
-    for key in sorted(needed - counters.keys()):
-        problems.append(
-            f"export_02d4d478.json: counters.{key} is missing, so every doc "
-            f"line quoting it went unchecked")
-    if needed - counters.keys():
-        return problems
+    needed = {*OVERLAY_PARTITION, "overlay_rows_offered", *OVERLAY_COUNTER_KEYS.values()}
+    if missing := needed - counters.keys():
+        return [f"export_02d4d478.json: counters.{key} is missing, so every doc line quoting it went unchecked"
+                for key in sorted(missing)]
 
+    problems = []
     total = sum(counters[k] for k in OVERLAY_PARTITION)
     offered = counters["overlay_rows_offered"]
     if not offered:
@@ -953,59 +630,47 @@ def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
     return problems
 
 
-def stale_overlay_counters(docs: dict[str, str],
-                           counters: dict[str, int]) -> list[str]:
+def stale_overlay_counters(docs: dict[str, str], counters: dict[str, int]) -> list[str]:
     """Every quoted overlay counter, in any doc, that is not the live one.
 
     Scoped to the printed `Label: N` form, so prose that merely names a bucket
     (README's "most of `Not in table` is RPC parameters") is not a quote.
     """
     problems = []
-    label_patterns = [
-        (label, key, re.compile(rf"{re.escape(label)}:\s*{MEASURED_CLAIM}"))
-        for label, key in OVERLAY_COUNTER_KEYS.items()
-        if key in counters
-    ]
-    check_typed = "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered", 0) > 0
+    offered, decoded = counters.get("overlay_rows_offered", 0), counters.get("overlay_decoded_ok")
     for name, text in docs.items():
         for i, line in enumerate(text.splitlines(), 1):
-            for label, key, pattern in label_patterns:
-                if f"{label}:" not in line:
+            for label, key in OVERLAY_COUNTER_KEYS.items():
+                if key not in counters or f"{label}:" not in line:
                     continue
-                for quoted in pattern.findall(line):
+                for token in OVERLAY_PATTERNS[label].findall(line):
+                    match = re.fullmatch(r"(_*)([\d,.]*\d)\1[,.]?", token)
+                    quoted = match[2] if match else token
                     if measured_digits(quoted) != str(counters[key]):
-                        problems.append(
-                            f"{name}:{i}: says {label} {quoted}, but "
-                            f"counters.{key} is {counters[key]:,}")
-            if not check_typed or "Typed:" not in line:
+                        problems.append(f"{name}:{i}: says {label} {quoted}, but counters.{key} is {counters[key]:,}")
+            if not offered or decoded is None or "Typed:" not in line:
                 continue
             for quoted in TYPED_RE.findall(line):
                 if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?|\.[0-9]+", quoted):
                     problems.append(f"{name}:{i}: malformed Typed percentage {quoted}%")
                     continue
-                # Compared at the precision the doc chose, so 75.1 and 75.10
-                # are the same claim and 75.2 is not.
+                # Match typed_share's f64 division *before* multiplying and
+                # compare the decimal at exactly the printed precision.
                 places = len(quoted.partition(".")[2])
-                live = round(
-                    100 * counters["overlay_decoded_ok"]
-                    / counters["overlay_rows_offered"], places)
-                if float(quoted) != live:
-                    problems.append(
-                        f"{name}:{i}: says Typed {quoted}%, but "
-                        f"overlay_decoded_ok / overlay_rows_offered is "
-                        f"{live}% ({counters['overlay_decoded_ok']:,} / "
-                        f"{counters['overlay_rows_offered']:,})")
+                live = f"{float(decoded) / float(offered) * 100:.{places}f}"
+                if Decimal(quoted) != Decimal(live):
+                    problems.append(f"{name}:{i}: says Typed {quoted}%, but overlay_decoded_ok / "
+                                    f"overlay_rows_offered is {live}% ({decoded:,} / {offered:,})")
     return problems
 
 
-def check_overlay_counters_present(readme: str,
-                                   counters: dict[str, int]) -> list[str]:
-    """README must still carry the block, not merely not contradict it:
-    deleting it would satisfy `stale_overlay_counters` with nothing quoted."""
+def check_overlay_counters_present(readme: str, counters: dict[str, int]) -> list[str]:
+    """Use the same line-local patterns as the value check, including the ratio."""
+    patterns = {label: OVERLAY_PATTERNS[label] for label, key in OVERLAY_COUNTER_KEYS.items() if key in counters}
+    if "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered"):
+        patterns["Typed"] = TYPED_RE
     return [f"README.md: overlay summary block is missing `{label}:`"
-            for label, key in OVERLAY_COUNTER_KEYS.items()
-            if key in counters
-            and not re.search(rf"{re.escape(label)}:\s*[\d,]+", readme)]
+            for label, pattern in patterns.items() if not pattern.search(readme)]
 
 
 def measured_counts(problems: list[str] | None = None) -> dict[str, int]:
@@ -1139,12 +804,16 @@ def _measure_rust(*, children):
     rc, out = _run(["cargo", *cargo_toolchain(), "test", "--workspace", "--locked", "--quiet"],
                    3600, children=children)
     problems = []
-    passed = re.findall(r"^test result: ok\. (\d+) passed;", out, re.M)
-    rust = sum(int(n) for n in passed)
+    results = re.findall(r"^test result: (.*)$", out, re.M)
+    passed = re.findall(r"^test result: ok\. ([0-9]{1,20}) passed; 0 failed; 0 ignored; "
+                        r"0 measured; 0 filtered out(?:;|$)", out, re.M)
+    rust = sum(map(int, passed))
     if rc != 0:
         problems.append("cargo test did not pass; doc counts not checked against it\n" + out[-4000:])
     elif re.search(r"^test result: ok\. \d+ passed; \d+ failed; [1-9]\d* ignored;", out, re.M):
         problems.append("cargo test ignored tests despite the README's zero-ignored claim")
+    elif len(passed) != len(results):
+        problems.append("cargo test printed a failed, filtered or incomplete test summary")
     elif rust == 0:
         # No "N passed" line after exit 0 means the output format changed, not
         # that nothing ran; a defaulted 0 would fail every quoted count wrongly.
@@ -1159,17 +828,14 @@ def _measure_module(module, *, children):
                     "-s", "tools/tests", "-p", module], 1800, children=children)
     problems = []
     count = 0
-    ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+    ran = re.findall(r"^Ran ([1-9][0-9]{0,19}) tests? in ", out, re.M)
     if rc != 0:
         problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
-    elif ran is None or ran.group(1) == "0":
-        problems.append(f"tools test module {module} exited 0 but ran no test; "
-                        f"the tools test count was not measured")
+    elif len(ran) != 1 or not out.rstrip().endswith("\nOK"):
+        problems.append(f"tools test module {module} did not report one complete, "
+                        "unskipped passing suite")
     else:
-        count = int(ran.group(1))
-    if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
-        problems.append(f"tools test module {module} skipped tests; not every "
-                        f"reported test passed")
+        count = int(ran[0])
     return count, problems
 
 
@@ -1180,7 +846,7 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     counts and any problems, including ignored Rust or skipped Python tests.
     """
     if modules is None:
-        modules = sorted(p.name for p in (REPO / "tools" / "tests").iterdir() if p.match("test_*.py"))
+        modules = sorted(_scripts(REPO / "tools/tests", "test_*.py"))
     children = _Children()
     pool = ThreadPoolExecutor(max_workers=pool_workers())
     try:
@@ -1217,6 +883,60 @@ def main() -> int:
         return 2
 
 
+def _suite_problems(docs, every):
+    """Check both measured suites and all platform-specific claims."""
+    rust, tools_n, run_problems = measure_tests()
+    platform = suite_platform(sys.platform)
+    run_problems += unquoted_test_counts(docs, {"rust": rust, "tools": tools_n}, platform=platform)
+    by_suite = {suite: {str(c), f"{c:,}"} for suite, c in (("Rust", rust), ("Python", tools_n))}
+    live = by_suite["Rust"] | by_suite["Python"]
+    for name, text in every.items():
+        run_problems += [
+            f"{name}:{i}: says {quoted}; the suites are {rust} (Rust) "
+            f"and {tools_n} (Python)"
+            for i, quoted in stale_test_counts(text, live, by_suite, platform=platform)]
+    print(f"tests: rust {rust} ({platform}), tools {tools_n}")
+    return run_problems
+
+
+def _repository_checks(doc, docs, every, tools, crates):
+    """Check prose against the registered builds, tables and committed measurements."""
+    readme, usage = docs["README.md"], docs["USAGE.md"]
+    measurement_problems = []
+    live_counts = measured_counts(measurement_problems)
+    export_baseline = read_object(EXPORT_BASELINE)
+    overlay_counters = export_baseline.get("counters")
+    if not isinstance(overlay_counters, dict) or not all(map(is_u64_count, overlay_counters.values())):
+        raise ValueError(f"{EXPORT_BASELINE.name}: invalid or missing counters")
+    try:
+        version = workspace_version()
+    except ValueError as error:
+        raise ValueError(f"Cargo.toml: {error}") from error
+    registry = read(REPO / "crates/vrf-transform/src/lib.rs")
+    # One entry per check: the summary prints len(checks), never a literal.
+    return [
+        check_tools(usage, tools),
+        check_crates(usage, crates),
+        check_route_count({**docs, "DATA.md": doc(REPO / "docs/DATA.md")}),
+        check_table_sizes(docs),
+        stale_table_size_claims(every, table_lengths()),
+        contradicting_test_counts(every),
+        measurement_problems,
+        stale_measured_counts(every, live_counts),
+        check_generated_inventory({name: doc(REPO / name) for name in GENERATED_INVENTORY_DOCS}),
+        check_baseline_figures({"USAGE.md": usage}, baseline_table_figures(export_baseline)),
+        overlay_partition_problems(overlay_counters),
+        stale_overlay_counters(every, overlay_counters),
+        check_overlay_counters_present(readme, overlay_counters),
+        check_release_version({name: doc(REPO / name) for name in RELEASE_DOCS}, version),
+        check_build_verification(readme, usage, registry, read_object(BUILD_AUDIT)),
+        check_transform_evidence(
+            doc(REPO / "docs/BUILD_VERIFICATION.md"),
+            registry,
+            {path.name: read(path) for path in TRANSFORM_VECTORS.iterdir() if path.match("*.rs")}),
+    ]
+
+
 def check_docs(fast: bool) -> int:
     if not USAGE.is_file():
         console(f"missing: {USAGE}", file=sys.stderr)
@@ -1228,68 +948,19 @@ def check_docs(fast: bool) -> int:
     #: Every doc, for the checks that only ask a number not to be wrong; `docs`
     #: (README+USAGE) for the ones that require a number to be *present*.
     every = {name: doc(REPO / name) for name in ALL_DOCS}
-    generated_docs = {
-        name: doc(REPO / name) for name in GENERATED_INVENTORY_DOCS
-    }
-
-    measurement_problems: list[str] = []
-    live_counts = measured_counts(measurement_problems)
-    export_baseline = read_object(EXPORT_BASELINE)
-    overlay_counters = export_baseline.get("counters")
-    if not isinstance(overlay_counters, dict) or not all(map(is_u64_count, overlay_counters.values())):
-        raise ValueError(f"{EXPORT_BASELINE.name}: invalid or missing counters")
-    try:
-        version = workspace_version()
-    except ValueError as error:
-        raise ValueError(f"Cargo.toml: {error}") from error
-    registry = read(REPO / "crates/vrf-transform/src/lib.rs")
     links = {path: local_links(doc(path)) for path in link_checked_docs()}
     anchors_checked: dict[str, list] = {}
     tools, crates = _tools(), _crates()
 
-    # One entry per check: the summary prints len(checks), never a literal.
-    checks = [
-        check_tools(usage, tools),
-        check_crates(usage, crates),
-        check_route_count({**docs, "DATA.md": doc(REPO / "docs/DATA.md")}),
-        check_table_sizes(docs),
-        stale_table_size_claims(every, table_lengths()),
-        contradicting_test_counts(every),
-        measurement_problems,
-        stale_measured_counts(every, live_counts),
-        check_generated_inventory(generated_docs),
-        check_baseline_figures({"USAGE.md": usage}, baseline_table_figures(export_baseline)),
-        overlay_partition_problems(overlay_counters),
-        stale_overlay_counters(every, overlay_counters),
-        check_overlay_counters_present(readme, overlay_counters),
+    checks = _repository_checks(doc, docs, every, tools, crates)
+    checks += [
         [p for path, targets in links.items() for p in unresolved_links(path, targets)],
-        check_release_version({name: doc(REPO / name) for name in RELEASE_DOCS}, version),
-        check_build_verification(
-            readme, usage, registry,
-            read_object(BUILD_AUDIT)),
-        check_transform_evidence(
-            doc(REPO / "docs/BUILD_VERIFICATION.md"),
-            registry,
-            {path.name: read(path) for path in TRANSFORM_VECTORS.iterdir() if path.match("*.rs")}),
         anchor_problems(anchors_checked, links=links),
         check_mojibake({path.relative_to(REPO).as_posix(): doc(path) for path in links}),
     ]
 
     if not fast:
-        rust, tools_n, run_problems = measure_tests()
-        platform = suite_platform(sys.platform)
-        run_problems += unquoted_test_counts(
-            docs, {"rust": rust, "tools": tools_n}, platform=platform)
-        by_suite = {suite: {str(c), f"{c:,}"}
-                    for suite, c in (("Rust", rust), ("Python", tools_n))}
-        live = by_suite["Rust"] | by_suite["Python"]
-        for name, text in every.items():
-            run_problems += [
-                f"{name}:{i}: says {quoted}; the suites are {rust} (Rust) "
-                f"and {tools_n} (Python)"
-                for i, quoted in stale_test_counts(text, live, by_suite, platform=platform)]
-        print(f"tests: rust {rust} ({platform}), tools {tools_n}")
-        checks.append(run_problems)
+        checks.append(_suite_problems(docs, every))
     problems = [p for found in checks for p in found]
 
     print(f"docs: {len(ALL_DOCS)} files ({len(links)} link-checked)   "
@@ -1299,8 +970,7 @@ def check_docs(fast: bool) -> int:
           f"{len(checks)} checks")
 
     if problems:
-        print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)",
-              file=sys.stderr)
+        print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)", file=sys.stderr)
         for p in problems:
             console(f"    {p}", file=sys.stderr)
         return 1

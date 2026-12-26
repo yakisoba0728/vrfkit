@@ -234,6 +234,13 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   `extract_player_profiles.py`, and upgrades `extract_rounds.py` (plant site and
   position, planter, defuser) and `extract_damage_events.py` (weapon source,
   damage type, kill credit).
+- **Tactical analysis on main**. [Run `match_report.py`](docs/USAGE.md#tactical-engagements-and-match-reports)
+  for played rounds, player and team totals, opening kills, trades, assists,
+  retakes and [ultimate activity](docs/DATA.md#ultimate-activity).
+  It includes the `extract_engagements.py` evidence files.
+  `extract_round_participants.py` checks penalty lists and
+  [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
+  compares character and inventory counters against reset calls.
 - **Typed identities and events** -- `manifest.players` (account UUID -> actor
   -> character) and event `word0`/`word1` (killer/killed NetGUID, round index);
   the server-written Event chunk independently confirms the kill log (132/132
@@ -281,7 +288,7 @@ then is under [Unreleased](CHANGELOG.md#unreleased).
 **Test suites.** A local `cargo +1.86.0 test --workspace --locked` run passed
 **1332 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
 select **1321 Rust tests (Windows)** and **1330 Rust tests (other Unix)**.
-The full Python suite has **4368 Python tests**. The documentation guard
+The full Python suite has **5168 Python tests**. The documentation guard
 measures the executing platform's suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)

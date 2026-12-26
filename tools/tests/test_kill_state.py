@@ -3,7 +3,7 @@ import math
 import struct
 import unittest
 
-import support  # puts tools/ on sys.path
+import support  # noqa: F401  (puts tools/ on sys.path)
 import kill_state
 
 
@@ -166,6 +166,36 @@ class KillStateTests(unittest.TestCase):
                 self.assertEqual(match["resolution_difference_revision_indices"], [0])
                 self.assertEqual(match["matched_revision_indices"], [0])
 
+    def test_absent_raw_member_never_accepts_a_typed_value(self):
+        for field, value in (("round_number", 0), ("game_time_elapsed", 0.), ("damage_taken", 1.),
+                             ("weapon_theme", ""), ("assisting_players", [])):
+            data = members(raw_overrides={"bDidKillTriggerFinisher": raw(15, "00", 1)})
+            data[field] = value
+            update = observation(ordinal=2, complete=False, member_values=data)
+            with self.subTest(field=field), self.assertRaisesRegex(kill_state.KillStateError, field):
+                kill_state.project_kill_state(document(observation(ordinal=1), update))
+
+    def test_assistant_container_requires_its_marker_and_canonical_packing(self):
+        for encoded, marker in (("0000", False), ("010000", True), ("0200", True)):
+            data = members()
+            data["raw_members"]["AssistingPlayers"] = raw(6, encoded, len(encoded) * 4)
+            data["assisting_players"] = []
+            if marker:
+                data["assisting_players_raw"] = None
+            with self.subTest(encoded=encoded), self.assertRaises(kill_state.KillStateError):
+                kill_state.project_kill_state(document(observation(ordinal=1, member_values=data)))
+
+    def test_physical_keys_and_hex_have_the_producer_widths(self):
+        for field, value in (("actor_net_guid", 1 << 32), ("packet_id", 1 << 32), ("channel_index", 1 << 32),
+                             ("time_ms", 1 << 32), ("element_index", 4096), ("object_net_guid", 1 << 32),
+                             ("parent_raw_sha256", " " * 64), ("parent_raw_sha256", "ab" * 31 + "  ")):
+            with self.subTest(field=field), self.assertRaisesRegex(kill_state.KillStateError, field):
+                kill_state.project_kill_state(document(observation(ordinal=1) | {field: value}))
+        item = observation(ordinal=1)
+        item["members"]["raw_members"]["Victim"]["raw_bits_hex"] = " 00"
+        with self.assertRaises(kill_state.KillStateError):
+            kill_state.project_kill_state(document(item))
+
     def test_finisher_partials_distinguish_changed_and_unchanged(self):
         finisher_raw = {"bDidKillTriggerFinisher": raw(15, "01", 1)}
         changed = observation(
@@ -192,6 +222,39 @@ class KillStateTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(kill_state.KillStateError, "no prior exact-key base"):
             kill_state.project_kill_state(document(observation(ordinal=10), partial))
+
+    def test_elements_of_one_parent_must_agree_on_its_physical_evidence(self):
+        for table in ("fields", "checkpoint_fields"):
+            a = observation(ordinal=10, table=table, checkpoint_index=3)
+            b = dict(a, element_index=1)
+            valid = kill_state.project_kill_state(document(a, b))
+            self.assertEqual(valid["counts"]["input_observations"], 2)
+            for key, value in (("parent_raw_sha256", "0" * 64), ("time_ms", 999), ("packet_id", 11),
+                               ("channel_index", 3), ("object_net_guid", 51)):
+                with self.subTest(table=table, key=key), self.assertRaisesRegex(kill_state.KillStateError, "parent"):
+                    kill_state.project_kill_state(document(a, b | {key: value}))
+
+    def test_a_label_can_repeat_but_one_checkpoint_cannot_change_labels(self):
+        a = observation(ordinal=1, table="checkpoint_fields", checkpoint_index=0)
+        b = dict(a, physical_parent_row_ordinal=3, checkpoint_index=1)
+        counts = kill_state.project_kill_state(document(observation(ordinal=1), a, b))["counts"]
+        self.assertEqual(counts["checkpoint_matches"], 2)
+        b.update(checkpoint_id="other", checkpoint_index=0)
+        with self.assertRaisesRegex(kill_state.KillStateError, "checkpoint"):
+            kill_state.project_kill_state(document(a, b))
+
+    def test_a_physical_checkpoint_row_cannot_belong_to_multiple_snapshots(self):
+        first = observation(ordinal=8, table="checkpoint_fields", checkpoint_index=0)
+        for index in (0, 1):
+            other = dict(first, checkpoint_index=1, element_index=index)
+            with self.subTest(index=index), self.assertRaisesRegex(kill_state.KillStateError, "parent"):
+                kill_state.project_kill_state(document(first, other))
+
+    def test_component_cannot_be_its_own_owner(self):
+        for table in ("fields", "checkpoint_fields"):
+            item = observation(ordinal=8, actor=7, obj=7, table=table, checkpoint_index=0)
+            with self.subTest(table=table), self.assertRaisesRegex(kill_state.KillStateError, "object_net_guid"):
+                kill_state.project_kill_state(document(item))
 
     def test_actor_owner_conflict_is_rejected(self):
         with self.assertRaisesRegex(kill_state.KillStateError, "actor ownership conflicts"):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+from pathlib import Path
 import sys
 from unittest import mock
 
@@ -113,39 +114,29 @@ class ExportJsonlTests(TempDirTestCase):
 
     def test_batches_are_written_before_requesting_more_and_readers_close(self):
         _, export, output = self.fixture(row_group_size=2)
-        real_reader = pq.ParquetFile
-        readers, steps, batch_sizes = [], [], []
+        readers, steps, batch_sizes, options = [], [], [], []
         buffer = io.BytesIO()
 
-        class Reader:
+        class Reader(pq.ParquetFile):
             def __init__(self, *args, **kwargs):
-                self.reader = real_reader(*args, **kwargs)
-                readers.append(self.reader)
-                self.schema_arrow = self.reader.schema_arrow
-                self.metadata = self.reader.metadata
+                super().__init__(*args, **kwargs)
+                readers.append(self)
                 self.pre_buffer = kwargs["pre_buffer"]
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.reader.close()
 
             def read(self, *args, **kwargs):
                 raise AssertionError("whole-table read is forbidden")
 
             def iter_batches(self, **kwargs):
-                self_kwargs = kwargs
-                for batch in self.reader.iter_batches(**kwargs):
+                options.append((self.pre_buffer, kwargs))
+                for batch in super().iter_batches(**kwargs):
                     steps.append(len(buffer.getvalue().splitlines()))
                     batch_sizes.append(batch.num_rows)
                     yield batch
-                assert self_kwargs == {"batch_size": 2, "columns": ["ordinal"], "use_threads": False}
-                assert self.pre_buffer is False
 
         with mock.patch.object(pq, "ParquetFile", Reader), mock.patch.object(
                 atomic_io, "atomic_write_file", side_effect=lambda path, write: write(buffer)):
             export_jsonl.export_jsonl(export, output, batch_size=2)
+        self.assertEqual(options, [(False, {"batch_size": 2, "columns": ["ordinal"], "use_threads": False})])
         self.assertEqual(steps, [1, 3, 5])
         self.assertEqual(batch_sizes, [2, 2, 1])
         self.assertTrue(all(reader.closed for reader in readers))
@@ -219,7 +210,10 @@ class ExportJsonlTests(TempDirTestCase):
         # Every row of the table, so only the column check stands in the way.
         ordinal = pa.array(range(5), type=pa.uint64())
         for batch in (pa.record_batch([ordinal], names=["renamed"]),
-                      pa.record_batch([ordinal, ordinal], names=["ordinal", "extra"])):
+                      pa.record_batch([ordinal, ordinal], names=["ordinal", "extra"]),
+                      pa.record_batch([pa.array(["raw"] * 5)], names=["ordinal"]),
+                      pa.record_batch([ordinal], schema=pa.schema([
+                          pa.field("ordinal", pa.uint64(), nullable=False)]))):
             with self.subTest(names=batch.schema.names):
                 def other_batches(reader, batch=batch, **kwargs):
                     yield batch
@@ -228,6 +222,64 @@ class ExportJsonlTests(TempDirTestCase):
                     with self.assertRaisesRegex(ValueError, "differ from the selected schema"):
                         export_jsonl.export_jsonl(export, output, batch_size=1)
                 self.assertEqual(output.read_bytes(), b"old")
+
+    def test_changed_inputs_or_new_replay_destination_do_not_publish(self):
+        real_batches = pq.ParquetFile.iter_batches
+        stamp = atomic_io.file_stamp
+        for change in ("source", "manifest", "header"):
+            with self.subTest(change=change):
+                _, export, output = self.fixture()
+                original = b"previous"
+                output.write_bytes(original)
+                changed = False
+
+                def batches(reader, **kwargs):
+                    nonlocal changed
+                    yield from real_batches(reader, **kwargs)
+                    changed = True
+                    if change == "manifest":
+                        (export / "manifest.json").write_text(
+                            json.dumps({"source_file": str(output)}), encoding="utf-8")
+                    elif change == "header":
+                        output.write_bytes(export_jsonl.REPLAY_MAGIC)
+
+                def file_stamp(path):
+                    info = stamp(path)
+                    if changed and change == "source" and path.name == "fields.parquet":
+                        return (*info[:-1], info[-1] + 1)
+                    return info
+
+                with mock.patch.object(pq.ParquetFile, "iter_batches", batches), mock.patch.object(
+                        atomic_io, "file_stamp", file_stamp):
+                    code, out, err = run_cli(export_jsonl.main, "--export", export, "--out", output)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED:", err)
+                self.assertEqual(output.read_bytes(), export_jsonl.REPLAY_MAGIC if change == "header" else original)
+
+    def test_denied_replay_path_is_not_disclosed_on_stderr(self):
+        root, export, output = self.fixture()
+        replay = root / "private-original.data"
+        (export / "manifest.json").write_text(
+            json.dumps({"source_file": str(replay)}), encoding="utf-8")
+        resolve = Path.resolve
+
+        def denied(path, *args, **kwargs):
+            if path == replay:
+                raise PermissionError(str(path))
+            return resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", denied):
+            code, out, err = run_cli(export_jsonl.main, "--export", export, "--out", output)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn(replay.name, err)
+        self.assertFalse(output.exists())
+
+    def test_table_name_cannot_select_an_alternate_data_stream(self):
+        _, export, _ = self.fixture()
+        for table in ("F:fields", "innocent:fields", "fields.parquet:alt"):
+            with self.subTest(table=table), mock.patch.object(Path, "is_file", return_value=True):
+                with self.assertRaisesRegex(ValueError, "within the export"):
+                    export_jsonl.table_path(export, table)
 
     def test_replace_failure_keeps_old_output_and_cleans_temporary_file(self):
         _, export, output = self.fixture()
@@ -272,6 +324,15 @@ class ExportJsonlTests(TempDirTestCase):
                         "--batch-size", value)
             self.assertEqual(error.exception.code, 2)
         self.assertFalse(output.exists())
+
+    def test_absent_export_tables_cannot_be_created_as_jsonl_or_directories(self):
+        for nested in (True, False):
+            with self.subTest(nested=nested):
+                _, export, _ = self.fixture()
+                reserved = export / "checkpoint_fields.parquet"
+                with self.assertRaisesRegex(ValueError, "protected input"):
+                    export_jsonl.export_jsonl(export, reserved / "data" if nested else reserved)
+                self.assertFalse(reserved.exists())
 
     def test_export_tables_manifest_and_original_replay_paths_are_protected(self):
         root, export, output = self.fixture()
@@ -509,6 +570,25 @@ class FastPathTests(TempDirTestCase):
         widths = [len(call.args[0]) for call in encode.call_args_list]
         self.assertEqual(max(widths), 8 * export_jsonl.WRITE_BLOCK_ROWS)
         self.assertEqual(sum(widths), rows * 17)
+        expected = "".join(json.dumps({"type": "row", "values": row},
+                                      separators=(",", ":"), allow_nan=False) + "\n"
+                           for row in table.select(names).to_pylist())
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
+    def test_projected_movement_keeps_angle_position_velocity_and_null_bytes(self):
+        rows = export_jsonl.WRITE_BLOCK_ROWS * 2
+        values = list(range(rows))
+        table = pa.table({
+            "yaw": pa.array([i * 360 / 65536 for i in values], pa.float32()),
+            "pos_x": pa.array([i / 100 for i in values], pa.float32()),
+            "vel_x": pa.array([None if i == rows - 1 else -i / 10 for i in values], pa.float32()),
+            "vel_y": pa.array([i / 10 for i in values], pa.float32()),
+            "pitch": pa.array([-0. if i == rows - 2 else 0. for i in values], pa.float32()),
+        })
+        export, output = self.export(table)
+        (export / "fields.parquet").rename(export / "movement.parquet")
+        names = ["vel_y", "pitch", "pos_x", "vel_x", "yaw"]
+        export_jsonl.export_jsonl(export, output, table="movement", columns=names)
         expected = "".join(json.dumps({"type": "row", "values": row},
                                       separators=(",", ":"), allow_nan=False) + "\n"
                            for row in table.select(names).to_pylist())

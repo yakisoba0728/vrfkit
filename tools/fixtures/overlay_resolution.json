@@ -1,0 +1,238 @@
+{
+  "source": "vrf-decode at dae52f52, resolve_field_type_with_checksum and resolve_field_type_with_checksum_hashed",
+  "description": "Public table keys and synthetic collisions. Rust supplies expected_type. expected_step describes the Python diagnostic.",
+  "cases": [
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "DamageTaken",
+      "handle": 2,
+      "checksum": 1959830,
+      "expected_type": "Float",
+      "expected_step": "name"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "bDamageKilledTarget",
+      "handle": 0,
+      "checksum": 5646457,
+      "expected_type": "Bool",
+      "expected_step": "name"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "DamageKilledTarget",
+      "handle": 0,
+      "checksum": 5646457,
+      "expected_type": "Bool",
+      "expected_step": "b-prefix"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "DamageOrigin",
+      "handle": 2,
+      "checksum": 1959830,
+      "expected_type": "VectorNetQuantize { scale: 100 }",
+      "expected_step": "name"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": null,
+      "handle": 2,
+      "checksum": 5646457,
+      "expected_type": "Bool",
+      "expected_step": "handle"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "0",
+      "handle": 0,
+      "checksum": 1959830,
+      "expected_type": "Float",
+      "expected_step": "handle"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "248",
+      "handle": 2,
+      "checksum": 5646457,
+      "expected_type": "Bool",
+      "expected_step": "handle"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "248",
+      "handle": 6,
+      "checksum": 5646457,
+      "expected_type": "VectorNetQuantize { scale: 100 }",
+      "expected_step": "handle"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "",
+      "handle": 2,
+      "checksum": null,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "\u0660",
+      "handle": 2,
+      "checksum": 5646457,
+      "expected_type": "Float",
+      "expected_step": "checksum table"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "Unknown",
+      "handle": 2,
+      "checksum": null,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "Other",
+      "handle": 2,
+      "checksum": 1959830,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "checksum table"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": "Owner",
+      "handle": 2,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "engine reference"
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "name": null,
+      "handle": 999,
+      "checksum": 1959830,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
+      "name": "BombState",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "SerializedInt { max: 16 }",
+      "expected_step": "name"
+    },
+    {
+      "group": "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C",
+      "name": "BombState",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "SerializedInt { max: 16 }",
+      "expected_step": "alias name"
+    },
+    {
+      "group": "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C",
+      "name": "ChosenCeremonyForRound",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "alias name"
+    },
+    {
+      "group": "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C",
+      "name": "ReplicatedHasBegunPlay",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "Bool",
+      "expected_step": "alias b-prefix"
+    },
+    {
+      "group": "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
+      "name": "BombState",
+      "handle": null,
+      "checksum": null,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/Game/CloserCeremony.CloserCeremony_C",
+      "name": "CloserPlayer",
+      "handle": null,
+      "checksum": 951985780,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "scoped"
+    },
+    {
+      "group": "/Game/CloserCeremony.CloserCeremony_C",
+      "name": "CloserPlayer",
+      "handle": null,
+      "checksum": null,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/test",
+      "name": "CloserPlayer",
+      "handle": null,
+      "checksum": 951985780,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/test",
+      "name": "Owner",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "engine reference"
+    },
+    {
+      "group": "/test",
+      "name": "Instigator",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "engine reference"
+    },
+    {
+      "group": "/test",
+      "name": "AttachParent",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "engine reference"
+    },
+    {
+      "group": "/test",
+      "name": "Controller",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "ObjectNetGuid",
+      "expected_step": "engine reference"
+    },
+    {
+      "group": "/test",
+      "name": "owner",
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": "Float",
+      "expected_step": "checksum table"
+    },
+    {
+      "group": "/test",
+      "name": "Unknown",
+      "handle": null,
+      "checksum": 0,
+      "expected_type": null,
+      "expected_step": null
+    },
+    {
+      "group": "/test",
+      "name": null,
+      "handle": null,
+      "checksum": 5646457,
+      "expected_type": null,
+      "expected_step": null
+    }
+  ]
+}

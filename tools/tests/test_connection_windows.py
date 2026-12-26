@@ -6,7 +6,7 @@ import io
 import struct
 import unittest
 
-import support  # Puts tools/ on sys.path.
+import support  # noqa: F401  (puts tools/ on sys.path)
 import connection_windows
 from connection_windows import decode
 from wire_bits import WireError

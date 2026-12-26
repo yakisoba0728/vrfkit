@@ -231,6 +231,34 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(raised.exception.code, 2)
                 timed.assert_not_called()
 
+    def test_empty_and_directory_replays_fail_even_without_a_matching_baseline(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.cli("", [])
+        self.assertEqual(stopped.exception.code, 2)
+        directory = self.root / "directory.vrf"
+        directory.mkdir()
+        for args in ([], ["--update"]):
+            with self.subTest(args=args), mock.patch.object(bench, "time_export") as timed:
+                self.assertEqual(self.cli(directory, args)[0], 2)
+                timed.assert_not_called()
+                self.assertFalse(self.baseline.exists())
+
+    def test_update_cannot_create_an_unreadable_replay_label(self):
+        code, _ = self.run_bench(self.replay("m.txt"), ["--update"])
+        self.assertEqual(code, 2)
+        self.assertFalse(self.baseline.exists())
+
+    def test_valid_integer_sample_is_recorded_as_a_measured_float(self):
+        code, output = self.run_bench(self.replay("m.VRF"), ["--update"], seconds=1)
+        self.assertEqual(code, 0, output)
+        data = json.loads(self.baseline.read_bytes())
+        self.assertEqual(schemas.validate_bench_baseline(self.baseline, data), [])
+
+    def test_finite_samples_cannot_overflow_into_an_infinite_median(self):
+        with mock.patch.object(bench, "time_export", return_value=[1e308, 1e308]):
+            self.assertEqual(self.cli(self.replay("m.vrf"), ["--repeats", "2", "--update"])[0], 2)
+        self.assertFalse(self.baseline.exists())
+
     def test_invalid_samples_cannot_poison_a_baseline(self):
         for seconds in (float("nan"), float("inf"), 0.0, -1.0):
             with self.subTest(seconds=seconds):

@@ -6,25 +6,23 @@ Checkpoint snapshots do not contribute to these main-stream lifetimes.
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import closing
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, ndjson_files, report_tool, write_line
+from domain_report import Report, source_files
 import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text
+from wire_bits import (FIELDS as COLUMNS, WireError, column_records, event_table, iter_selected, load_net_guids,
+                       raw_hex, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
-COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
-           "value_i64", "value_f64", "value_bool", "value_str"]
-OUTPUTS = ("commands.ndjson", "links.ndjson", "writes.ndjson", "reloads.ndjson", "beam.ndjson")
+STREAMS = ("commands", "links", "writes", "reloads", "beam")
+OUTPUTS = tuple(f"{name}.ndjson" for name in STREAMS)
 COUNTS = ("parameter_rows", "calls", "decoded", "rejected", "plays", "client_plays", "stops", "explicit_stop_type",
           "single_stop", "unmatched_play", "ambiguous_plays", "repeated_stops", "matched_stops", "matched_explicit_type",
           "unmatched_stops", "writes", "rejected_writes", "state_matches", "reported_ammo", "prior_ammo_matches",
@@ -33,15 +31,20 @@ COUNTS = ("parameter_rows", "calls", "decoded", "rejected", "plays", "client_pla
 
 
 def _fields(export, evidence, output, counts, reasons):
+    direct = pa.array([EQUIP, "Owner"])
+
+    def named(names):
+        rpc = pc.or_kleene(pc.starts_with(names, wire.PLAY), pc.starts_with(names, wire.STOP))
+        return pc.or_kleene(rpc, pc.is_in(names, direct))
+
     def mask(batch):
-        names, group = text(batch, "field_name"), text(batch, "group_path")
         slot = batch.column("handle")
-        routed = pc.and_(pc.equal(group, wire.CNC), pc.or_(pc.equal(slot, 0), pc.equal(slot, 2)))
-        valid = pc.or_kleene(routed, pc.starts_with(names, wire.PLAY))
-        valid = pc.or_kleene(valid, pc.starts_with(names, wire.STOP))
-        valid = pc.or_kleene(valid, pc.is_in(names, pa.array([EQUIP, "Owner"])))
+        routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
+                         pc.or_(pc.equal(slot, 0), pc.equal(slot, 2)))
+        valid = pc.or_kleene(routed, text_mask(batch, "field_name", named))
         for g, n in ((MACHINE, CURRENT), (AMMO, AMOUNT)):
-            valid = pc.or_kleene(valid, pc.and_(pc.equal(group, g), pc.equal(names, n)))
+            valid = pc.or_kleene(valid, pc.and_(text_mask(batch, "group_path", pc.equal, g),
+                                                text_mask(batch, "field_name", pc.equal, n)))
         return valid
 
     for i, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
@@ -93,34 +96,26 @@ def write(export, stage):
     decoder = wire.Decoder(manifest["replay_build"], main_declarations(manifest),
                            load_net_guids(export, "path", "outer_net_guid"),
                            wire.Actors.read(export, include_static=True))
-    counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     evidence, commands = Equipment(decoder), Commands()
-    with ((stage / "commands.ndjson").open("w", encoding="utf-8", newline="\n") as calls,
-          (stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes,
-          closing(_fields(export, evidence, writes, counts, reasons)) as source):
-        for record in _commands(source, decoder, commands, counts, reasons):
-            write_line(calls, record)
-    with (stage / "links.ndjson").open("w", encoding="utf-8", newline="\n") as links:
+    with ndjson_files(stage, STREAMS) as files:
+        report = Report(files, COUNTS)
+        counts, reasons = report.counts, report.reasons
+        with closing(_fields(export, evidence, files["writes"], counts, reasons)) as source:
+            for record in _commands(source, decoder, commands, counts, reasons):
+                write_line(files["commands"], record)
         for link in commands.links(evidence, counts):
-            write_line(links, link)
-    with (stage / "reloads.ndjson").open("w", encoding="utf-8", newline="\n") as reloads:
+            write_line(files["links"], link)
         for reload in evidence.reloads(counts):
-            write_line(reloads, reload)
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0", "word1"])
-    with (stage / "beam.ndjson").open("w", encoding="utf-8", newline="\n") as beam:
+            write_line(files["reloads"], reload)
+        events = event_table(export / "events.parquet", ["group", "time1", "word0", "word1"])
         for update in evidence.beam(column_records(events), counts):
-            write_line(beam, update)
-    return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "rejection_reasons": reasons,
-            "output_sha256": {name: sha(stage / name) for name in OUTPUTS},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            write_line(files["beam"], update)
+    return report.receipt(stage, source_files(__file__), decoder.build,
+                          rejection_keys=("rejected", "rejected_writes"))
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".continuous-")
-
-
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "continuous effects", argv, error_detail=True)
+extract, main = report_tool(
+    __doc__, "continuous effects", INPUTS, write, prefix=".continuous-", error_detail=True)
 
 
 if __name__ == "__main__":

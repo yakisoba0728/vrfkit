@@ -7,19 +7,19 @@ does not establish who could hear it or that a player controlled its source.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
-from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, report_tool, write_line
+from domain_report import stream_hashes
 import extract_input_actions as actions
-from inventory_slots import INVENTORY, SHIFTED, reference
+from inventory_slots import INVENTORY, SHIFTED, row_reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text_mask
+from wire_bits import WireError, check_typed_column, load_net_guids, raw_hex, text_mask
 
 EQUIP = "NewCurrentEquippable"
 INPUTS = ("manifest.json", "actors.parquet", "net_guids.parquet", "fields.parquet", "movement.parquet")
@@ -29,23 +29,19 @@ COUNTS = ("parameter_rows", "calls", "decoded", "rejected", "with_movement", "ya
           "input_errors", "unresolved_presses")
 
 
-def _presses(export, manifest, counts):
+def _presses(records, counts):
     presses = defaultdict(list)
-    if manifest["replay_build"] not in actions.BUILDS:
-        return presses
-    reasons = Counter()
-    for record in actions.observations(export, manifest, Counter(), reasons):
+    for record in records:
         event = record["input"]
         if not event:
             counts["input_errors"] += 1
-        elif event["tag"] == 3 and event["pressed"]:
+        else:
             mapped, source = record["association"], record["identity"]
             if mapped["status"] != "mapped" or source["object_net_guid"] is not None:
                 counts["unresolved_presses"] += 1
                 continue
             key = (mapped["character_net_guid"], source["time_ms"], source["actor_net_guid"], source["channel_index"])
             presses[key].append(record)
-    counts["input_errors"] += sum(reasons.values())
     return presses
 
 
@@ -57,22 +53,22 @@ def _equipment(row, index, build, declared, registry):
             or declared.get(INVENTORY, {}).get(handle) != (EQUIP, 3387035138)
             or registry.get(row["object_net_guid"]) != ("InventoryComponent", actor)):
         raise WireError("inventory_identity")
-    item = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+    check_typed_column(row, "value_i64", "inventory_projection")
+    item = row_reference(row)
     return {"physical_row_ordinal": index, "actor_net_guid": actor, "component_net_guid": row["object_net_guid"],
             "item_net_guid": item, "packet_id": row["packet_id"], "time_ms": row["time_ms"],
             "raw_bits_hex": row["raw_bits"].hex(), "bit_count": row["bit_count"]}
 
 
-def _fields(export):
-    def mask(batch):
-        calls = text_mask(batch, "field_name", pc.starts_with, wire.CALL)
-        routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
-                         pc.equal(batch.column("handle"), 2))
-        return pc.or_kleene(pc.or_kleene(routed, calls),
-                            text_mask(batch, "field_name", pc.equal, EQUIP))
+_COLUMNS = actions.TYPED_COLUMNS
 
-    columns = [*actions.COLUMNS, "value_f64", "value_str"]
-    return iter_selected(export / "fields.parquet", columns, mask)
+
+def _mask(batch):
+    calls = text_mask(batch, "field_name", pc.starts_with, wire.CALL)
+    routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
+                     pc.equal(batch.column("handle"), 2))
+    return pc.or_kleene(pc.or_kleene(routed, calls),
+                        text_mask(batch, "field_name", pc.equal, EQUIP))
 
 
 def _calls(fields, decoder, declared, equipment, counts):
@@ -136,9 +132,9 @@ def _report(rows, decoder, movement, equipment, presses, counts):
     return result
 
 
-def _reports(export, decoder, declared, motion, presses, counts):
+def _reports(selected, decoder, declared, motion, presses, counts):
     equipment = {}
-    for time, fields in groupby(_fields(export), key=lambda entry: entry[1]["time_ms"]):
+    for time, fields in groupby(selected, key=lambda entry: entry[1]["time_ms"]):
         # Serialize the preceding observation before applying the next
         # update. Keep only this tick to also expose its last later write.
         tick = [_report(rows, decoder, motion, equipment, presses, counts)
@@ -162,11 +158,14 @@ def write(export, stage):
     decoder = wire.Decoder(manifest["replay_build"], declared, registry, Actors.read(export))
     counts = Counter(dict.fromkeys(COUNTS, 0))
     kinds, emitters, reasons = Counter(), Counter(), Counter()
-    presses = _presses(export, manifest, counts)
+    presses, errors, selected = actions.following_fields(
+        export, manifest, _COLUMNS, _mask, lambda e: e["tag"] == 3 and e["pressed"],
+        lambda records: _presses(records, counts))
+    counts["input_errors"] += sum(errors.values())
     motion = Movement.read(export)
     out = stage / "effects.ndjson"
-    with out.open("w", encoding="utf-8", newline="\n") as file:
-        for obs in _reports(export, decoder, declared, motion, presses, counts):
+    with closing(selected), out.open("w", encoding="utf-8", newline="\n") as file:
+        for obs in _reports(selected, decoder, declared, motion, presses, counts):
             write_line(file, obs)
             counts["calls"] += 1
             if obs["event"] is None:
@@ -177,19 +176,14 @@ def write(export, stage):
                 kinds[obs["event"]["kind"]] += 1
                 emitters[obs["event"]["emitter_kind"]] += 1
     return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "kinds": kinds,
-            "emitters": emitters, "rejection_reasons": reasons, "effects_sha256": sha(out),
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "emitters": emitters, "rejection_reasons": reasons, **stream_hashes(stage, __file__, "effects")}
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".movement-effects-")
-
-
-def main(argv=None):
-    return run_report_cli(
-        __doc__, extract, "movement effects", argv,
-        summaries=("counts", "kinds", "emitters", "rejection_reasons"),
-        error_detail=True, failure=lambda r: r["counts"]["rejected"])
+extract, main = report_tool(
+    __doc__, "movement effects", INPUTS, write, prefix=".movement-effects-",
+    summaries=("counts", "kinds", "emitters", "rejection_reasons"), error_detail=True,
+    failure=lambda r: any(
+        r["counts"][key] for key in ("rejected", "input_errors", "invalid_equipment")))
 
 
 if __name__ == "__main__":

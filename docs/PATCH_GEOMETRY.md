@@ -186,6 +186,10 @@ and the original coordinates.
 ## Direct causers and player position
 
 `patches.ndjson` keeps the patch owner, instigator and count evidence.
+A wake can change channels after dormancy. The original spawn remains
+in force. Conflicting lifetimes or clocks stop the report. Every selected
+reference and prefix must have valid call coordinates. A conflicting typed
+value rejects the write and clears its previous value before the next join.
 `observations.ndjson` records 84,582 changed gameplay effect items naming a
 patch as causer and 93,770 `MulticastNotifyDamage_Base.DamageCauser` writes.
 Repeat observations count. On every effect the source equals both the

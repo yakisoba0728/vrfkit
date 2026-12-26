@@ -56,7 +56,8 @@ def fixture(root, fields=None, event=None, *, extra=(), declarations=None, regis
     table("net_guids", [dict(net_guid=i, path=n, outer_net_guid=o) for i, (n, o) in references.items()])
     table("actors", [*a.ACTORS, r.actor(50, 12), r.actor(52, 13), *extra])
     table("fields", records() if fields is None else fields, FIELD_SCHEMA)
-    table("events", [dict(death(), group="other"), event if event is not None else death(seconds=.09375)])
+    other = dict.fromkeys(death()) | {"group": "other"}
+    table("events", [other, event if event is not None else death(seconds=.09375)])
     return src
 
 
@@ -156,6 +157,16 @@ class ExportTests(TempDirTestCase):
         self.assertEqual(scores[202]["other_row_ordinals"], [len(source())])
         self.assertIsNone(scores[202]["candidate_agrees"])
         self.assertEqual([x["redacted"] for x in load(out, "history")[:2]], [True, True])
+
+    def test_conflicting_death_labels_are_rejected_without_a_join(self):
+        for override in ({"group": "other", "payload_name": None}, {"group": None, "payload_tag": None}):
+            with self.subTest(override=override):
+                out, counts = self.export(event=dict(death(seconds=.09375), **override), code=1)
+                self.assertEqual((counts["death_events"], counts["rejected"], counts["with_death_event"]),
+                                 (1, 1, 0))
+                record, = load(out, "death_events")
+                self.assertEqual((record["event_row_ordinal"], record["status"]), (1, "group"))
+                self.assertEqual(load(out, "deaths")[0]["death_events"], [])
 
     def test_one_rejection_per_bad_source_and_no_partial_joins(self):
         fields = records()

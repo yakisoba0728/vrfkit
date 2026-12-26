@@ -71,6 +71,27 @@ def duration():
 
 
 class FrameTraceTests(TempDirTestCase):
+    def test_manifest_quality_counters_cannot_be_false_null_or_float_aliases(self):
+        for key in ("unknown_chunks", "replay_data_trailing_bytes", "frame_non_finite_times",
+                    "export_groups", "net"):
+            for value in ((None, False, 0., "") if key not in {"export_groups", "net"} else (3.,)):
+                source = manifest()
+                source["quality"][key] = {"packets": 13.} if key == "net" else value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    read(source=source)
+
+    def test_frame_checks_require_integer_coordinates_even_if_values_compare_equal(self):
+        for part, field in (("identity", "packet_id"), ("identity", "time_ms"),
+                            ("call", "slots"), ("call", "function_handle"), ("call", "function_checksum")):
+            row = stop()
+            row[part][field] = float(row[part][field])
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_calls(read(), [row])
+        record = duration()
+        record["call"]["parameters"][0]["handle"] = False
+        with self.assertRaises(ValueError):
+            check_calls(read(), [record])
+
     def test_packetless_frame_and_equal_times(self):
         trace = read()
         self.assertEqual((trace.frames, trace.packets, trace.commands, len(trace.fields)), (5, 13, 6, 5))

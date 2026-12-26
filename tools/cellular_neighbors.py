@@ -9,6 +9,7 @@ import math
 import struct
 
 from cellular_grid import MAX_FLOAT, THORNE, UP
+from wire_bits import finite_measurements
 
 SPACING = 200
 TURN = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -25,7 +26,7 @@ def _frame(opened):
     if opened["class_path"] != THORNE:
         return None
     x, y, yaw = (opened.get(k) for k in ("spawn_x", "spawn_y", "spawn_yaw"))
-    if any(v is None or not math.isfinite(v) for v in (x, y, yaw)) or yaw % 90 == 45:
+    if not finite_measurements((x, y, yaw)) or yaw % 90 == 45:
         return None
     return {"origin_xy": (x, y), "spacing": SPACING, "quarter_turns": math.floor(yaw % 360 / 90 + .5) % 4}
 

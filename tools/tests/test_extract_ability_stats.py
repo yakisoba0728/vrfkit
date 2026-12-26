@@ -8,7 +8,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, run_cli
+from support import ExportTestCase, read_parquet, run_cli
+from wire_bits import MAX_ELEMENTS
 from wire_fixtures import FIELD_SCHEMA, array, field_row
 import extract_ability_stats as ability
 
@@ -282,6 +283,59 @@ class CastTests(AbilityFixture):
         cast, = document["casts"]
         self.assertEqual((cast["destroyed_count"], cast["last_seen_ms"]), (0, 100))
         self.assertEqual(document["counts"]["elements without an identity"], 1)
+
+    def test_malformed_indices_cannot_allocate_or_modify_any_array(self):
+        for index in ("00", "\u0660", str(MAX_ELEMENTS)):
+            for name in (child(index, "Round"), child(0, "Statistic", index),
+                         child(0, "Value", 0, index), child(0, "EffectLocations") + f"[{index}]"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "index"):
+                    self.build([row(100, 1, COMP_1, name)])
+        with self.assertRaisesRegex(ValueError, "index"):
+            self.build([row(100, 1, COMP_1, child("9" * 5000, "Round"))])
+
+    def test_unreadable_location_shape_cuts_prior_points_and_preserves_other_casts(self):
+        for raw in (b"", b"\2", b"\2\0\1", b"\3\0\0\0"):
+            invalid = row(300, 3, COMP_1, child(0, "EffectLocations"), handle=LOCATIONS_ARRAY,
+                          bit_count=len(raw) * 8, raw_bits=raw)
+            rows = [*self.full_cast(), *self.full_cast(actor=COMP_2), invalid]
+            result = self.build(rows)
+            a, b = result["casts"]
+            self.assertEqual(result["counts"]["EffectLocations windows that did not decode"], 1)
+            self.assertEqual(a["effect_locations"], [])
+            self.assertEqual(len(b["effect_locations"]), 2)
+            self.assertEqual(a["effects"], b["effects"])
+
+    def test_selected_coordinates_and_component_must_remain_consistent(self):
+        for change in (dict(actor_net_guid=None), dict(actor_net_guid=0), dict(time_ms=None),
+                       dict(packet_id=None), dict(object_net_guid=COMP_1), dict(object_net_guid=310)):
+            rows = self.full_cast()
+            selected = rows if "time_ms" in change or "packet_id" in change else rows[:1]
+            for record in selected:
+                record.update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "fields|component"):
+                self.build(rows)
+        rows = [*self.full_cast(t=100, packet=3), row(200, 2, COMP_1, child(0, "Slot"), value_i64=2)]
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.build(rows)
+
+    def test_legacy_projection_without_optional_component_or_boolean(self):
+        expected = self.build(self.full_cast())
+        path = self.export / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["object_net_guid", "value_bool"]), path)
+        self.assertEqual(ability.build(self.export), expected)
+
+    def test_only_the_full_member_path_can_update_the_cast(self):
+        rows = [*self.full_cast(), row(200, 2, COMP_1, child(0, "Slot") + "\n", value_i64=7)]
+        result = self.build(rows)
+        self.assertEqual([c["slot"] for c in result["casts"]], [3])
+        self.assertEqual(result["counts"]["unrecognised member rows"], 1)
+
+    def test_a_conflicting_projection_does_not_supply_any_member_or_array(self):
+        for i in range(len(self.full_cast())):
+            rows = self.full_cast()
+            rows[i]["value_bool"] = False
+            with self.subTest(index=i), self.assertRaisesRegex(ValueError, "projection"):
+                self.build(rows)
 
     def test_an_effect_location_that_is_not_a_vector_is_counted_not_decoded(self):
         rows = [*cast_rows(100, 1, COMP_1, 0),

@@ -75,6 +75,20 @@ class SelectionTests(TempDirTestCase):
                  dict(pulse(), handle=3, group_path="Other")]
         self.assertEqual(self.collect(wrong, {}), [("grids", [0]), ("pulses", [1])])
 
+    def test_footstep_scopes_require_a_real_checkpoint_index_and_net_guid(self):
+        root = self.tmp()
+        for name in ("checkpoint_index", "net_guid"):
+            for alias in (None, 1.0, True, -1, 2**32):
+                record = {"checkpoint_index": 1, "net_guid": 141, "path": FOOT, name: alias}
+                pq.write_table(pa.Table.from_pylist([record]), root / "checkpoint_net_guids.parquet")
+                with self.subTest(name=name, alias=alias), self.assertRaisesRegex(ValueError, name):
+                    stream.checkpoints(root)
+
+    def test_missing_checkpoint_scope_cannot_skip_a_known_footstep(self):
+        rows = [dict(r, checkpoint_index=None, checkpoint_id="same") for r in shot()]
+        with self.assertRaisesRegex(ValueError, "checkpoint_index"):
+            self.collect(rows, {2: {141}}, cp=True)
+
     def test_checkpoint_asset_numbers_do_not_leak_into_a_sibling(self):
         root = self.tmp()
         guids = [{"checkpoint_index": i, "net_guid": g, "path": p}

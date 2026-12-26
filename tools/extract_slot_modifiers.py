@@ -10,18 +10,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.compute as pc
-
-from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from domain_report import source_files
+from atomic_io import load_manifest, report_tool, write_line
+from domain_report import stream_hashes
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
-from replication_schema import read_declarations
-from wire_bits import Bits, WireError, iter_selected, raw_hex, text
+from replication_schema import read_declarations, snapshot_index
+from wire_bits import OTHER_TYPED, Bits, WireError, field_pairs, has_other_typed, iter_selected, raw_hex, require_u32_keys
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -62,6 +58,8 @@ def _component(rows, inventory, index):
         if name in values or COMPONENTS.get(h) != (name, row["compatible_checksum"]):
             raise WireError("component_member")
         raw, width = row["raw_bits"], row["bit_count"]
+        if has_other_typed(row) or name != "Inventory" and row["value_i64"] is not None:
+            raise WireError("component_overlay")
         if name == "Inventory":
             values[name] = reference(raw, width, row["value_i64"])
         elif width == 8:
@@ -96,6 +94,10 @@ def _packet(rows, stream, build, declarations):
     bindings, components = defaultdict(list), defaultdict(list)
     parents = []
     for ordinal, row in rows:
+        if stream == "checkpoint_fields":
+            require_u32_keys(ordinal, row, stream, "checkpoint_index")
+        require_u32_keys(ordinal, row, stream, "time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                         "channel_index", "handle", "compatible_checksum")
         key = row["actor_net_guid"], row["channel_index"], row["object_net_guid"]
         if row["group_path"] == MODIFIER:
             components[key].append((ordinal, row))
@@ -104,13 +106,13 @@ def _packet(rows, stream, build, declarations):
         else:
             parents.append((ordinal, row, key))
     for ordinal, row, key in parents:
-        identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64")}
+        identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64", "other_typed")}
         record = {"population": stream, "physical_row_ordinal": ordinal, "identity": identity,
                   "raw_bits_hex": raw_hex(row["raw_bits"]), "elements": None}
         try:
             declared = declarations.get(row.get("checkpoint_index"))
             _validate_layout(declared, build)
-            if not row["object_net_guid"]:
+            if not row["actor_net_guid"] or not row["object_net_guid"]:
                 raise WireError("missing_inventory")
             elements = slot_modifiers(row, build)
             for index, element in enumerate(elements):
@@ -127,22 +129,19 @@ def _packet(rows, stream, build, declarations):
         yield record
 
 
-def observations(export, stream, build, declarations):
-    selected = MODIFIER_FIELDS | {(INVENTORY, "ItemSlots")}
-    inventory_names = pa.array(sorted(n for g, n in selected if g == INVENTORY))
-    component_names = pa.array(sorted(n for g, n in selected if g == MODIFIER))
+_mask = field_pairs(MODIFIER_FIELDS | {(INVENTORY, "ItemSlots")})
 
-    def mask(batch):
-        groups, names = text(batch, "group_path"), text(batch, "field_name")
-        return pc.or_(pc.and_(pc.equal(groups, INVENTORY), pc.is_in(names, inventory_names)),
-                      pc.and_(pc.equal(groups, MODIFIER), pc.is_in(names, component_names)))
+
+def observations(export, stream, build, declarations, *, labels=None):
+    labels = {} if labels is None else labels
 
     def packet(pair):
         row = pair[1]
-        return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
+        scope = snapshot_index(row, labels) if stream == "checkpoint_fields" else None
+        return scope, row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    with closing(iter_selected(export / f"{stream}.parquet", columns, mask)) as rows:
+    with closing(iter_selected(export / f"{stream}.parquet", columns, _mask, presence=OTHER_TYPED)) as rows:
         for _, entries in groupby(rows, packet):
             yield from _packet(entries, stream, build, declarations)
 
@@ -150,14 +149,15 @@ def observations(export, stream, build, declarations):
 def write(export, stage):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    declared = read_declarations(export, manifest, {INVENTORY, MODIFIER})
+    labels = {}
+    declared = read_declarations(export, manifest, {INVENTORY, MODIFIER}, labels=labels)
     totals = {}
     reasons = Counter()
     out = stage / "modifiers.ndjson"
     with out.open("w", encoding="utf-8", newline="\n") as handle:
         for stream in ("fields", "checkpoint_fields"):
             counts = totals[stream] = Counter(dict.fromkeys(COUNTERS, 0))
-            for record in observations(export, stream, build, declared):
+            for record in observations(export, stream, build, declared, labels=labels):
                 counts["windows"] += 1
                 write_line(handle, record)
                 if record["elements"] is None:
@@ -173,17 +173,12 @@ def write(export, stage):
                     counts["observed_compatibilities"] += item["added_compatibility"] is not None
                     counts["unreported_compatibilities"] += item["added_compatibility"] is None
     return {"schema_version": 1, "replay_build": build, "populations": totals,
-            "rejection_reasons": reasons, "modifiers_sha256": sha(out),
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
+            "rejection_reasons": reasons, **stream_hashes(stage, __file__, "modifiers")}
 
 
-def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".slot-modifiers-")
-
-
-def main():
-    return run_report_cli(__doc__, extract, "slot-modifiers",
-                          summaries=("populations", "rejection_reasons"), error_detail=True)
+extract, main = report_tool(
+    __doc__, "slot-modifiers", INPUTS, write, prefix=".slot-modifiers-",
+    summaries=("populations", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

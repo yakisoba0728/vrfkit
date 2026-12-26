@@ -12,19 +12,14 @@ import re
 from types import MappingProxyType
 
 import state_rpc_signatures as state
+from export_scan import RELEASE_PREFIX as PREFIX, SAMPLED_29
 from wire_bits import WireError
 
 UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
 SHOOTER = "/Script/ShooterGame."
 STATES = "/Game/Characters/States/"
 CNC = "_ClassNetCache"
-PREFIX = "++Ares-Core+release-"
-BUILDS = frozenset((
-    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
-    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09",
-    "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06",
-    "13.08", "13.09", "13.10", "13.11", "china-13.11",
-))
+BUILDS = frozenset(build.removeprefix(PREFIX) for build in SAMPLED_29)
 
 
 def _state(name):
@@ -115,81 +110,49 @@ PANEL_PLAYS = {"13.01", "13.02", "13.04", "13.05", "13.06"}
 GYM = "/Game/Environment/Plummet/Blueprints/GymControlPanel.GymControlPanel_C"
 USABLE = SHOOTER + "UsableComponent"
 PANEL_SLOTS = {GYM: 15, GYM + CNC: 2, USABLE: 9}
+
+def _names(prefix, *leaves):
+    return tuple(prefix + leaf for leaf in leaves)
+
+
 # Static names select a declaration to check, never an inferred actor class.
+BONSAI = {"11.08", "11.10", "12.01", "12.05", "12.08", "13.01", "13.02"}
+ROOK = {"11.08", "12.02", "12.04", "13.01", "13.02"}
 AUDIO_GROUPS = {
-    "Bonsai_Audio": (
-        {"11.08", "11.10", "12.01", "12.05", "12.08", "13.01", "13.02"},
-        (
-            "AmbAud_Bonsai_ASewer_Drips", "AmbAud_Bonsai_BSite_RadGenerator",
-            "AmbAud_Bonsai_BSite_RadGenerator_Rnd1", "AmbAud_Bonsai_DefBPath_Gusts",
-            "AmbAud_Bonsai_MidVent_Vent", "AmbAud_Bonsai_defBPath_Birds", "AmbAud_MP_Bonsai_ASewer_Pipes",
-            "AmbAud_MP_Bonsai_ASewer_Pipes_LNG", "AmbAud_MP_Bonsai_ASewer_Pipes_Rnd1",
-        ),
-    ),
-    "Bonsai_Audio_Spatial": (
-        {"11.08", "11.10", "12.01", "12.05", "12.08", "13.01", "13.02"},
-        (
-            "TrainAnnouncer_AmbientAudio_1",
-        ),
-    ),
-    "Canyon_Audio": (
-        {"12.05", "12.08", "12.09", "13.00", "13.01", "13.02"},
-        (
-            "AmbAud_Canyon_AHall_BrokenTeleport", "AmbAud_Canyon_ASite_Industrial",
-            "AmbAud_Canyon_AtkSpawn_SecurityBooth", "AmbAud_Canyon_BSite_HydroTank",
-            "AmbAud_Canyon_BSite_HydroTank_Rnd1", "AmbAud_Canyon_DefSideSpawn_RadPump",
-            "AmbAud_Canyon_DefSpawn_RadReactor", "AmbAud_Canyon_DefSpawn_RadReactor_Rnd1",
-            "AmbAud_Canyon_OS_Birds", "AmbAud_Canyon_OS_Birds_02",
-            "AmbAud_MultiP_Canyon_AtkSideBridge_SplitWorld_Gust",
-            "AmbAud_MultiP_Canyon_AtkSpawn_SplitWorld_Gusts", "AmbAud_canyon_ARope_RadPipe",
-        ),
-    ),
+    "Bonsai_Audio": (BONSAI, (
+        *_names("AmbAud_Bonsai_", "ASewer_Drips", "BSite_RadGenerator", "BSite_RadGenerator_Rnd1",
+                "DefBPath_Gusts", "MidVent_Vent", "defBPath_Birds"),
+        *_names("AmbAud_MP_Bonsai_ASewer_", "Pipes", "Pipes_LNG", "Pipes_Rnd1"),
+    )),
+    "Bonsai_Audio_Spatial": (BONSAI, ("TrainAnnouncer_AmbientAudio_1",)),
+    "Canyon_Audio": ({"12.05", "12.08", "12.09", "13.00", "13.01", "13.02"}, (
+        *_names("AmbAud_Canyon_", "AHall_BrokenTeleport", "ASite_Industrial", "AtkSpawn_SecurityBooth",
+                "BSite_HydroTank", "BSite_HydroTank_Rnd1", "DefSideSpawn_RadPump", "DefSpawn_RadReactor",
+                "DefSpawn_RadReactor_Rnd1", "OS_Birds", "OS_Birds_02"),
+        "AmbAud_MultiP_Canyon_AtkSideBridge_SplitWorld_Gust",
+        "AmbAud_MultiP_Canyon_AtkSpawn_SplitWorld_Gusts", "AmbAud_canyon_ARope_RadPipe",
+    )),
     "Foxtrot_Audio": (
         {"11.06", "12.00", "12.06", "12.07", "13.01", "13.02", "13.04", "13.05", "13.10"},
-        (
-            "AmbientAudio_Breeze_Def_Pipe2_5",
-        ),
+        ("AmbientAudio_Breeze_Def_Pipe2_5",),
     ),
     "Infinity_Audio": (
         {"11.09", "11.11", "12.01", "12.03", "13.01", "13.02"},
-        (
-            "AmbAud_Infinity_DHall_OldTech", "AmbAud_Infinity_OS_Birds_Single_12",
-            "AmbAud_Infinity_OS_Cave_Air", "AmbAud_Infinity_OS_Cave_Air2_7",
-            "AmbAud_Infinity_OS_Cave_Rolling2", "AmbAud_Infinity_OS_Cave_Steam",
-            "AmbAud_Infinity_OS_Cave_Steam2", "AmbAud_Infinity_OS_Cave_rolling",
-            "AmbAud_Infinity_OS_Cave_wind", "AmbAud_Infinity_OS_Cave_wind_Rnd1",
-        ),
+        _names("AmbAud_Infinity_", "DHall_OldTech", "OS_Birds_Single_12", "OS_Cave_Air",
+               "OS_Cave_Air2_7", "OS_Cave_Rolling2", "OS_Cave_Steam", "OS_Cave_Steam2",
+               "OS_Cave_rolling", "OS_Cave_wind", "OS_Cave_wind_Rnd1"),
     ),
     "Pitt_Audio": (
         {"11.10", "12.00", "12.04", "12.09", "13.01", "13.02"},
-        (
-            "Pitt_AmbientAudio_Amphitheatre_VO_1", "Pitt_AmbientAudio_Bells_Distant_A1_1",
-            "Pitt_AmbientAudio_Bells_Distant_A2_1", "Pitt_AmbientAudio_Bells_Distant_B1_1",
-            "Pitt_AmbientAudio_Bells_Distant_B2_1", "Pitt_AmbientAudio_Bells_Local_1",
-            "Pitt_AmbientAudio_Cathedral_VO_1", "Pitt_AmbientAudio_Garden_VO_1",
-            "Pitt_AmbientAudio_HiTide_1", "Pitt_AmbientAudio_Museum_VO_1",
-            "Pitt_AmbientAudio_Portal_Break_1", "Pitt_AmbientAudio_Shop_Music_1",
-            "Pitt_AmbientAudio_TrainVO_1", "Pitt_AmbientAudio_WhalesA_1", "Pitt_AmbientAudio_WhalesB_1",
-        ),
+        _names("Pitt_AmbientAudio_", "Amphitheatre_VO_1", "Bells_Distant_A1_1", "Bells_Distant_A2_1",
+               "Bells_Distant_B1_1", "Bells_Distant_B2_1", "Bells_Local_1", "Cathedral_VO_1", "Garden_VO_1",
+               "HiTide_1", "Museum_VO_1", "Portal_Break_1", "Shop_Music_1", "TrainVO_1", "WhalesA_1", "WhalesB_1"),
     ),
-    "Rook_Art_VFX": (
-        {"11.08", "12.02", "12.04", "13.01", "13.02"},
-        (
-            "ChildActor_GEN_VARIABLE_AmbientAudio_C_CAT_2",
-            "ChildActor_GEN_VARIABLE_AmbientAudio_C_CAT_3",
-        ),
-    ),
-    "Rook_Audio": (
-        {"11.08", "12.02", "12.04", "13.01", "13.02"},
-        (
-            "AmbientAudio2-_Rook_Server",
-        ),
-    ),
+    "Rook_Art_VFX": (ROOK, _names("ChildActor_GEN_VARIABLE_AmbientAudio_C_CAT_", "2", "3")),
+    "Rook_Audio": (ROOK, ("AmbientAudio2-_Rook_Server",)),
     "Triad_Audio": (
         {"11.07", "11.09", "11.10", "12.00", "12.02", "12.04", "12.05", "13.01", "13.02"},
-        (
-            "AmbientAudioTriad_C_Horn_Gusts_1",
-        ),
+        ("AmbientAudioTriad_C_Horn_Gusts_1",),
     ),
 }
 AUDIO_LEVELS = {name: (path, builds) for path, (builds, names) in AUDIO_GROUPS.items() for name in names}

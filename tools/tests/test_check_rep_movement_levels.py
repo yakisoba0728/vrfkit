@@ -5,7 +5,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, replace_column_value, run_cli
 from wire_fixtures import FIELD_SCHEMA, BitWriter, field_row
 import check_rep_movement_levels as levels
 
@@ -73,6 +73,49 @@ class LevelTests(TempDirTestCase):
         self.assertEqual(code, 2, out + err)
         self.assertIn("FAILED:", err)
         self.assertNotIn("Traceback", out + err)
+
+    def test_broken_clock_or_field_identity_cannot_create_a_level_witness(self):
+        for source, key, wrong in (
+                ("actors", "actor_net_guid", 10.), ("actors", "channel_index", True),
+                ("fields", "channel_index", 1.), ("fields", "actor_net_guid", 10.),
+                ("fields", "time_ms", 100.), ("fields", "group_path", None),
+                ("fields", "group_path", ""), ("fields", "compatible_checksum", 2749104612.),
+                ("fields", "value_str", False), ("fields", "value_i64", 1),
+                ("fields", "object_net_guid", 10), ("fields", "handle", 10.)):
+            with self.subTest(source=source, key=key):
+                root = write_tiny(self.tmp() / "e")
+                replace_column_value(root / (source + ".parquet"), key, wrong)
+                self.assert_invalid(root)
+
+    def test_a_join_requires_its_own_class_unique_open_and_matching_packet_if_present(self):
+        spawn = (100, 1, 10, UNTYPED, (1000, 0, 0))
+        motion = (100, 1, 10, UNTYPED, movement((1000, 0, 0)))
+        for actors in ([spawn, spawn], [(*spawn[:3], PAWN, spawn[-1])]):
+            with self.subTest(actors=actors):
+                root = write_export(self.tmp() / "e", actors, [motion])
+                self.assert_invalid(root)
+        root = write_export(self.tmp() / "e", [spawn], [motion])
+        actors = root / "actors.parquet"
+        pq.write_table(read_parquet(actors).append_column("packet_id", pa.array([22])), actors)
+        replace_column_value(root / "fields.parquet", "packet_id", 23)
+        self.assert_invalid(root)
+        replace_column_value(root / "fields.parquet", "packet_id", 22)
+        self.assertEqual(run_cli(levels.main, root)[0], 0)
+
+    def test_a_failed_first_read_cannot_be_replaced_with_a_later_row_or_bridge_a_speed_pair(self):
+        first = movement((1000, 0, 0), (1000, 0, 0))
+        rows = [(50, 1, 10, UNTYPED, first), (100, 1, 10, UNTYPED, (b"\0", 3)),
+                (100, 1, 10, UNTYPED, first), (200, 1, 10, UNTYPED, movement((1100, 0, 0)))]
+        code, table, out = self.run_tool([(100, 1, 10, UNTYPED, (1000, 0, 0)),
+                                          (200, 1, 10, UNTYPED, (1100, 0, 0))], rows)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((table[UNTYPED][3], table[UNTYPED][8]), ("1 (1)", "1.00 (1)"))
+
+    def test_class_names_print_on_redirected_windows_consoles(self):
+        root = write_export(self.tmp() / "e", [], [(100, 1, 10, "/Test/결과_C", movement((0, 0, 0)))])
+        code, out, err = run_cli(levels.main, root, encoding="cp1252")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(r"\uacb0\uacfc_C", out)
 
     def test_the_join_measures_each_class_level_and_rotator(self):
         code, table, out = self.run_tool(

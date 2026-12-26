@@ -210,6 +210,16 @@ class TransitionTests(TempDirTestCase):
                      dict(change=lambda r: r[2].update(object_net_guid=0))):
             self.assertIsNone(records(**opts)["call"], opts)
 
+    def test_machine_state_allows_only_a_single_reference_projection(self):
+        for edit in (dict(value_bool=False), dict(value_str=""), dict(value_f64=40.)):
+            with self.subTest(edit=edit):
+                evidence = self.teleport(edit=lambda rows: rows[0].update(edit))
+                self.assertIsNone(evidence["call"])
+
+    def test_a_bad_channel_type_in_an_open_cannot_supply_state_evidence(self):
+        result = self.teleport(events=[actor(SHORT, channel=26.)])
+        self.assertIsNone(result["call"])
+
     def test_lifetime_boundaries_apply_to_evidence_as_well_as_the_call(self):
         end = actor(SHORT, event="close", time_ms=954, packet_id=233)
         self.assertIsNotNone(self.teleport(events=[actor(SHORT), end])["call"])

@@ -8,9 +8,9 @@ from __future__ import annotations
 from functools import lru_cache, partial
 
 import continuous_values as payload
-from inventory_slots import BUILDS, LEGACY, reference
+from inventory_slots import BUILDS, LEGACY, row_reference
 from movement_evidence import Actors
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column, same_coordinates, valid_window
 
 BASE = "/Script/ShooterGame.EffectManagerComponent"
 SUFFIX = "_ClassNetCache"
@@ -46,6 +46,13 @@ REQUIRED = frozenset(key for key, _ in ID)
 PLAY_REQUIRED = REQUIRED | {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "Scale3D"}
 NEEDED = {PLAY: PLAY_REQUIRED, CLIENT: PLAY_REQUIRED | {"EffectManagerComponent", "ObjectValues", "AllianceFilter"},
           STOP: REQUIRED}
+PROJECTIONS = {
+    **dict.fromkeys(("EffectContainer", "EffectManagerComponent", "ClientControllerThatTriggered",
+                     "WaitOnReplicationActor", "EffectID", "AllianceFilter", "StopEffectType"), "value_i64"),
+    **dict.fromkeys(("bLocalEffect", "bTransient", "bLocalOnly"), "value_bool"),
+    **dict.fromkeys(("StartMovementTime", "StopMovementTime", "TimeStamp"), "value_f64"),
+    **dict.fromkeys(("AttachSocket", "SourceID", "248", "249", "Translation", "Scale3D", *INNER), "value_str"),
+}
 
 
 def _signature(build, fn, declared):
@@ -70,10 +77,6 @@ def signature(fn, slots, params):
             and all(params.get(i + j) == entry for j, entry in enumerate(INNER.get(key, ()), 1))}
 
 
-def _ref(row):
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
-
-
 def grouped(fields, build):
     """Split consecutive RPCs even when identical commands share one packet."""
     heads = {PLAY + ".EffectContainer", CLIENT + ".EffectManagerComponent",
@@ -96,13 +99,6 @@ def split_calls(fields, heads):
         yield call
 
 
-def same_coordinates(row, first):
-    for key in COORDINATES:
-        if row[key] != first[key]:
-            return False
-    return True
-
-
 def parameters(rows, sig, needed):
     start, first = rows[0]
     last, members = -1, {}
@@ -118,8 +114,18 @@ def parameters(rows, sig, needed):
     return members
 
 
+def command_parameters(rows, sig, needed, columns=PROJECTIONS, *, reason="effect_projection"):
+    """Validate the projection of every argument, including optional members."""
+    members = parameters(rows, sig, needed)
+    for key, row in members.items():
+        check_typed_column(row, columns[key], reason)
+        if key in INNER and not valid_window(row["raw_bits"], row["bit_count"]):
+            raise WireError("invalid_window")
+    return members
+
+
 def container(registry, row):
-    guid = _ref(row)
+    guid = row_reference(row)
     name, package = class_package(registry, guid)
     return {"container_net_guid": guid, "container_path": name, "container_package": package}
 
@@ -152,20 +158,20 @@ class Decoder:
         if (slot not in handles or (fn != CLIENT and group != CNC)
                 or self.declared.get(group, {}).get(slot) != (fn, crc)):
             raise WireError("effect_function")
-        return fn, parameters(rows, self.signatures[fn], NEEDED[fn])
+        return fn, command_parameters(rows, self.signatures[fn], NEEDED[fn])
 
     def _target(self, first, members, client):
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
-        opened = self.actors.at(actor, first)
-        if not opened or opened["channel_index"] != first["channel_index"]:
+        opened = self.actors.on_channel(first)
+        if not opened:
             raise WireError("effect_actor")
         if client:
             if obj is not None or actor & 1 or opened["class_path"] + SUFFIX != first["group_path"]:
                 raise WireError("effect_gun")
-            obj = _ref(members["EffectManagerComponent"])
+            obj = row_reference(members["EffectManagerComponent"])
         label, target = self.registry.get(obj, (None, None))
-        if (not obj or not target or label != "EffectManager" or obj % 2 != target % 2
-                or (not client and target != actor)):
+        if (not obj or not target or obj in (actor, target) or label != "EffectManager"
+                or obj % 2 != target % 2 or (not client and target != actor)):
             raise WireError("effect_manager")
         owner = self.actors.at(target, first)
         if not owner or (client and (target & 1 or actor == target)):
@@ -188,8 +194,9 @@ class Decoder:
             raise WireError("effect_gun_context")
         return {**container(self.registry, members["EffectContainer"]), "context_net_guid": context, "context_path": path,
                 "context_outer_net_guid": outer, "objects": objects, "floats": array("FloatValues"),
-                "vectors": array("VectorValues"), "wait_on_actor_net_guid": _ref(members["WaitOnReplicationActor"]),
-                "controller_net_guid": _ref(members["ClientControllerThatTriggered"])
+                "vectors": array("VectorValues"),
+                "wait_on_actor_net_guid": row_reference(members["WaitOnReplicationActor"]),
+                "controller_net_guid": row_reference(members["ClientControllerThatTriggered"])
                 if "ClientControllerThatTriggered" in members else None,
                 "alliance_filter": payload.small(members["AllianceFilter"], 3, "value_i64")
                 if "AllianceFilter" in members else None,

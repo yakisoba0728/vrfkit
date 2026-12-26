@@ -15,7 +15,7 @@ from effect_links import actor_ref, witness
 from extract_kill_ledger import MAX_REPLICATION_LAG_MS
 from reload_evidence import _prior
 from resource_history import ORDER, TIME
-from wire_bits import WireError
+from wire_bits import WireError, same_coordinates
 
 KILLS = "AggregateKills"
 
@@ -31,10 +31,10 @@ class Context:
     def owner(self, i, row):
         a = row["actor_net_guid"]
         roster = self.stream.roster
-        opened = roster.actors.at(a, row)
+        opened = roster.actors.on_channel(row)
         try:
-            if (not opened or a & 1 or opened["class_path"] != row["group_path"]
-                    or row["field_name"] != "Owner" or row["channel_index"] != opened["channel_index"]):
+            if (not same_coordinates(row, row) or not opened or a & 1 or opened["class_path"] != row["group_path"]
+                    or row["field_name"] != "Owner"):
                 raise WireError("resource_owner")
             _typed(row, "value_i64")
             value, status = actor_ref(row, roster.declared), "decoded"

@@ -3,26 +3,24 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from contextlib import closing
-import math
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from extract_section_observations import FIELDS
+from domain_lifetimes import LIFETIME_COLUMNS
 from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import PendingTuples, WireError, iter_selected, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, finite_measurements, iter_selected, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
 
 
 def spawns(export, actors):
-    columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event",
-               "spawn_x", "spawn_y", "spawn_z"]
+    columns = [*LIFETIME_COLUMNS, "spawn_x", "spawn_y", "spawn_z"]
     mobile = pa.array(sorted(MOBILE))
     coords = {}
     for i, row in iter_selected(
@@ -33,10 +31,10 @@ def spawns(export, actors):
             continue
         a = row["actor_net_guid"]
         point = tuple(row["spawn_"+k] for k in "xyz")
-        valid = actors.at(a, row)
+        valid = actors.on_channel(row)
         if (not valid or a & 1 or valid["physical_row_ordinal"] != i or valid["class_path"] != row["class_path"]
-                or valid["channel_index"] != row["channel_index"] or valid["packet_id"] != row["packet_id"]
-                or valid["time_ms"] != row["time_ms"] or not all(v is not None and math.isfinite(v) for v in point)):
+                or valid["packet_id"] != row["packet_id"]
+                or valid["time_ms"] != row["time_ms"] or not finite_measurements(point)):
             raise WireError("smoke_spawn")
         coords[a] = point
     return coords
