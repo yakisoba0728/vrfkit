@@ -20,7 +20,7 @@ from operator import itemgetter
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output
+from atomic_io import ndjson_files, run_report_cli, staged_output
 import combat_actors as actors
 from combat_compare import COUNTS as COMPARISON_COUNTS, Reports, SelfBooked
 from combat_history import History
@@ -215,9 +215,7 @@ def write(export, stage):
         data = Combat(roster, files)
         data.read(export)
         data.compare()
-    return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
-            "rejection_reasons": data.reasons,
-            **report_hashes(stage, source_files(__file__))}
+    return data.receipt(stage, source_files(__file__), roster.build)
 
 
 def extract(export, out):

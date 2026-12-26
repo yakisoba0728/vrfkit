@@ -66,6 +66,38 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stray"):
             closed_counts(Counter(a=1, stray=0), ("a",))
 
+    def test_receipts_verify_rejection_totals_and_zero_included_names(self):
+        with TemporaryDirectory() as folder:
+            stage = Path(folder)
+            source = source_files(domain_report.__file__)
+            report = Report({}, ("nested", "rejected", "idle"))
+            report.reject("unknown", 2)
+            report.counts["nested"] = 2
+            receipt = report.receipt(stage, source, "example", with_checkpoints=True)
+            self.assertEqual(receipt["counts"], {"nested": 2, "rejected": 2, "idle": 0})
+            self.assertEqual(receipt["rejection_reasons"], {"unknown": 2})
+            self.assertEqual(receipt["replay_build"], "example")
+            self.assertTrue(receipt["with_checkpoints"])
+            self.assertEqual(receipt["output_sha256"], {})
+            self.assertEqual(set(receipt["source_sha256"]), set(source))
+            report.counts["typo"] = 0
+            with self.assertRaisesRegex(ValueError, "typo"):
+                report.receipt(stage, source, "example")
+            del report.counts["typo"]
+            report.counts["rejected"] -= 1
+            with self.assertRaisesRegex(ValueError, "rejection"):
+                report.receipt(stage, source, "example")
+            report.counts["nested"] = 1
+            combined = report.receipt(stage, source, "example", rejection_keys=("rejected", "nested"))
+            self.assertEqual(combined["counts"], {"nested": 1, "rejected": 1, "idle": 0})
+
+    def test_receipt_cannot_override_its_sources_or_counts(self):
+        with TemporaryDirectory() as folder:
+            report = Report({}, ("rejected",))
+            for key in ("source_sha256", "output_sha256", "counts", "rejection_reasons", "replay_build"):
+                with self.subTest(key=key), self.assertRaises(TypeError):
+                    report.receipt(Path(folder), (), "example", **{key: None})
+
     def test_a_rejected_row_is_counted_twice_and_still_written(self):
         out = io.StringIO()
         report = Report({"rows": out}, ("rows", "rejected", "idle"))

@@ -13,7 +13,7 @@ from itertools import groupby
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output
+from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report, source_files
 import combat_actors as actors
 import combat_stream as stream
@@ -224,9 +224,8 @@ def write(export, stage):
         data = Firing(roster, files)
         data.read(export, manifest)
         data.compare(Motion.for_events(export, data.shots, data.points))
-    return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
-            "rejection_reasons": data.reasons,
-            **report_hashes(stage, SOURCES)}
+    # Input history errors have a separate tally, even if the same row also failed here.
+    return data.receipt(stage, SOURCES, roster.build, rejection_keys=("rejected", "input_state_errors"))
 
 
 def extract(export, out):

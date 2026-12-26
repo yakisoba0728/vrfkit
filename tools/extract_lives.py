@@ -6,13 +6,11 @@ Rejected evidence is reported and makes this command exit nonzero.
 """
 from __future__ import annotations
 
-from collections import Counter
 import sys
 
 from ability_bindings import event_rows
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from domain_report import CHECKPOINTS, Report as StreamReport, source_files
 import combat_stream
 from inventory_slots import BUILDS
 from life_calls import RAISE, RESET
@@ -29,8 +27,6 @@ from temporary_deaths import OLD
 from wire_bits import PendingRows
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
-CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
-               "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 SOURCES = source_files(__file__)
 OUTPUTS = ("events", "references", "inventory", "reports", "calls", "damage", "episodes", "snapshots")
 COUNTS = (*OUTPUTS, "rejected", "call_rows", "damage_rows", "resets", "reset_writes", "following_movement",
@@ -41,18 +37,9 @@ COUNTS = (*OUTPUTS, "rejected", "call_rows", "damage_rows", "resets", "reset_wri
 YAW_TOLERANCE = .01
 
 
-class Report:
+class Report(StreamReport):
     def __init__(self, files):
-        self.files = files
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons = Counter()
-
-    def emit(self, name, row):
-        if row.get("status", "decoded") != "decoded":
-            self.counts["rejected"] += 1
-            self.reasons[row["status"]] += 1
-        self.counts[name] += 1
-        write_line(self.files[name], row)
+        super().__init__(files, COUNTS)
 
     def _calls(self, calls, motion):
         counts = self.counts
@@ -151,14 +138,12 @@ def write(export, stage, saved):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved)
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
-            "counts": report.counts, "rejection_reasons": report.reasons,
-            "movement_before_ms": life_motion.BEFORE, "movement_after_ms": life_motion.AFTER,
-            "yaw_tolerance_degrees": YAW_TOLERANCE, "control_shift_ms": life_events.SHIFT_MS,
-            "revival_ultimate_window_ms": life_events.ULTIMATE_LAG_MS,
-            "temporary_ultimate_window_ms": life_events.TEMP_ULTIMATE_WINDOW_MS,
-            "temporary_death_window_ms": life_events.TEMP_DEATH_WINDOW_MS,
-            **report_hashes(stage, SOURCES)}
+    return report.receipt(stage, SOURCES, build, with_checkpoints=saved,
+                          movement_before_ms=life_motion.BEFORE, movement_after_ms=life_motion.AFTER,
+                          yaw_tolerance_degrees=YAW_TOLERANCE, control_shift_ms=life_events.SHIFT_MS,
+                          revival_ultimate_window_ms=life_events.ULTIMATE_LAG_MS,
+                          temporary_ultimate_window_ms=life_events.TEMP_ULTIMATE_WINDOW_MS,
+                          temporary_death_window_ms=life_events.TEMP_DEATH_WINDOW_MS)
 
 
 def extract(export, out, *, with_checkpoints=False):

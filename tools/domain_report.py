@@ -6,7 +6,7 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-from atomic_io import is_file, write_line
+from atomic_io import is_file, report_hashes, write_line
 
 TOOLS = Path(__file__).parent
 _IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\w+)[ \t]+import\b|import[ \t]+([^\n#]+))", re.MULTILINE)
@@ -55,7 +55,8 @@ class Report:
 
     def __init__(self, files, names):
         self.files = files
-        self.counts = Counter(dict.fromkeys(names, 0))
+        self.names = tuple(names)
+        self.counts = Counter(dict.fromkeys(self.names, 0))
         self.reasons = Counter()
 
     def reject(self, reason, number=1):
@@ -68,3 +69,10 @@ class Report:
             self.reject(status)
         self.counts[name] += 1
         write_line(self.files[name], row)
+
+    def receipt(self, stage, sources, build, *, rejection_keys=("rejected",), **details):
+        """Check the counter vocabulary and rejection tally after closing the streams."""
+        if sum(self.counts[key] for key in rejection_keys) != self.reasons.total():
+            raise ValueError("inconsistent rejection tally")
+        return dict(schema_version=1, replay_build=build, counts=closed_counts(self.counts, self.names),
+                    rejection_reasons=self.reasons, **details, **report_hashes(stage, sources))

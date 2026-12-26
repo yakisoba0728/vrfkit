@@ -14,10 +14,10 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output
+from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 import combat_stream
 from continuous_values import scalar
-from domain_report import CHECKPOINTS, Report, closed_counts, source_files
+from domain_report import CHECKPOINTS, Report, source_files
 from extract_section_observations import CP_FIELDS
 from inventory_slots import BUILDS, LEGACY
 from life_calls import RESET
@@ -187,8 +187,7 @@ def write(export, stage):
         report = Report(files, COUNTS)
         index = _history(export, roster, report)
         _snapshots(export, manifest, roster, index, report)
-    return {"schema_version": 1, "replay_build": roster.build, "counts": closed_counts(report.counts, COUNTS),
-            "rejection_reasons": report.reasons, **report_hashes(stage, source_files(__file__))}
+    return report.receipt(stage, source_files(__file__), roster.build)
 
 
 def extract(export, out):

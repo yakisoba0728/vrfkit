@@ -6,16 +6,14 @@ nonzero. The measured mixed round boundary retains both comparison results.
 """
 from __future__ import annotations
 
-from collections import Counter
 import sys
 
 from ability_bindings import Rounds, event_rows
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
 from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
@@ -72,21 +70,9 @@ def placements(previous, update, frames):
                    cast_location=values["cast_location"], effect_locations=locations)
 
 
-class Report:
+class Report(StreamReport):
     def __init__(self, files):
-        self.files = files
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons = Counter()
-
-    def reject(self, reason):
-        self.counts["rejected"] += 1
-        self.reasons[reason] += 1
-
-    def emit(self, name, row):
-        if row.get("status", "decoded") != "decoded":
-            self.reject(row["status"])
-        self.counts[name] += 1
-        write_line(self.files[name], row)
+        super().__init__(files, COUNTS)
 
     def _casts(self, context):
         stream = context.stream
@@ -200,10 +186,8 @@ def write(export, stage, saved, *, collect=()):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved, collect=collect)
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
-            "counts": report.counts, "rejection_reasons": report.reasons,
-            "timing_window_ms": WINDOW_MS, "death_window_ms": MAX_REPLICATION_LAG_MS,
-            **report_hashes(stage, SOURCES)}
+    return report.receipt(stage, SOURCES, build, with_checkpoints=saved,
+                          timing_window_ms=WINDOW_MS, death_window_ms=MAX_REPLICATION_LAG_MS)
 
 
 def extract(export, out, *, with_checkpoints=False, collect=()):

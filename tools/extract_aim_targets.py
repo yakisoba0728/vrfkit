@@ -6,7 +6,7 @@ A different prediction is counted separately from a rejected decode.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 import sys
 
@@ -15,9 +15,8 @@ import pyarrow.compute as pc
 
 from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
-                       strict_json_loads, write_line)
-from domain_report import source_files
+from atomic_io import ndjson_files, run_report_cli, staged_output, strict_json_loads
+from domain_report import CHECKPOINTS, Report, source_files
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from movement_evidence import Actors, checkpoint_registries
@@ -25,8 +24,6 @@ from replication_schema import main_declarations, read_declarations
 from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
-CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
-               "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 OUTPUTS = ("registrations", "snapshots", "allocations", "ticks")
 SOURCES = source_files(__file__)
 COUNTS = (*OUTPUTS, "main_rows", "checkpoint_rows", "rejected", "missing", "skeletal", "points",
@@ -89,24 +86,14 @@ def write(export, stage, with_checkpoints):
         actual = sum(w["handle"] == 5 for r in main for w in r["windows"])
         if type(total) is not int or total != actual:
             raise ValueError("aim_child_count")
-    counts = Counter(dict.fromkeys(COUNTS, 0))
-    reasons = Counter()
     with ndjson_files(stage, OUTPUTS) as files:
-
-        def emit(name, row):
-            status = row.get("status", "decoded")
-            if status != "decoded":
-                counts["rejected"] += 1
-                counts["missing"] += status == "aim_missing"
-                reasons[status] += 1
-            counts[name] += 1
-            write_line(files[name], row)
-
+        report = Report(files, COUNTS)
+        counts = report.counts
         for row in main:
             counts["main_rows"] += len(row["windows"])
             if row["registration"]:
                 counts["skeletal" if row["group_path"] == SKELETAL else "points"] += 1
-            emit("registrations", row)
+            report.emit("registrations", row)
         for row in allocations(main, actors):
             counts["matches"] += row["agrees"]
             counts["reordered"] += row["arrival_index"] != row["comparison_index"]
@@ -116,7 +103,7 @@ def write(export, stage, with_checkpoints):
             if prior := row["previous_use"]:
                 counts["reuses"] += 1
                 counts["closed_before_reuse"] += prior["closed_before"]
-            emit("allocations", row)
+            report.emit("allocations", row)
         for tick in allocation_ticks(main, actors):
             size = len(tick["target_ids"])
             counts["multi_ticks"] += size > 1
@@ -127,7 +114,7 @@ def write(export, stage, with_checkpoints):
                 counts["permuted_ticks"] += not tick["order_agrees"]
             else:
                 counts["unresolved_ticks" if tick["agrees"] is None else "different_ticks"] += 1
-            emit("ticks", tick)
+            report.emit("ticks", tick)
         if with_checkpoints:
             join = Snapshots(main, actors)
             for row in _saved(export, manifest):
@@ -137,9 +124,9 @@ def write(export, stage, with_checkpoints):
                     counts["linked_snapshots"] += 1
                     counts["matching_snapshots"] += (comparison["target_id_agrees"] and comparison["component_agrees"]
                                                      and comparison["in_lifetime"])
-                emit("snapshots", dict(row, main=comparison))
-    return {"schema_version": 1, "replay_build": build, "with_checkpoints": with_checkpoints, "counts": counts,
-            "rejection_reasons": reasons, **report_hashes(stage, SOURCES)}
+                report.emit("snapshots", dict(row, main=comparison))
+    counts["missing"] = report.reasons["aim_missing"]
+    return report.receipt(stage, SOURCES, build, with_checkpoints=with_checkpoints)
 
 
 def extract(export, out, *, with_checkpoints=False):

@@ -13,9 +13,8 @@ from ability_bindings import Rounds, event_rows
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import Casts, first_heal
-from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
-                       write_line)
-from domain_report import source_files
+from atomic_io import ndjson_files, ndjson_reader, run_report_cli, sha256_file as sha, staged_output
+from domain_report import Report, source_files
 import combat_stream
 import extract_health as health
 import health_calls
@@ -43,22 +42,11 @@ def _read_heals(root, reader):
                 yield call["first_row_ordinal"], (reader.heals[-1], link["transform_time"])
 
 
-class Outcomes:
+class Outcomes(Report):
     def __init__(self, files, roster):
-        self.files = files
+        super().__init__(files, COUNTS)
         self.stream = Stream(roster)
-        self.counts = Counter(dict.fromkeys(COUNTS, 0))
-        self.reasons, self.bindings, self.results = Counter(), Counter(), Counter()
-
-    def reject(self, reason, n=1):
-        self.reasons[reason] += n
-        self.counts["rejected"] += n
-
-    def emit(self, name, record):
-        self.counts[name] += 1
-        if record.get("status", "decoded") != "decoded":
-            self.reject(record["status"])
-        write_line(self.files[name], record)
+        self.bindings, self.results = Counter(), Counter()
 
     def _phase(self, rounds):
         if any(r["status"] != "decoded" for r in self.stream.phase_rows):
@@ -138,10 +126,8 @@ def write(export, stage):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Outcomes(files, roster)
         report.run(export, stage)
-    return {"schema_version": 1, "replay_build": roster.build, "counts": report.counts,
-            "rejection_reasons": report.reasons, "heal_bindings": report.bindings, "heal_results": report.results,
-            **report_hashes(stage, SOURCES),
-            "health_receipt_sha256": sha(stage / "health" / "receipt.json")}
+    return report.receipt(stage, SOURCES, roster.build, heal_bindings=report.bindings,
+                          heal_results=report.results, health_receipt_sha256=sha(stage / "health" / "receipt.json"))
 
 
 def extract(export, out):
