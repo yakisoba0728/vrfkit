@@ -5,16 +5,22 @@
 //! does not request gameplay interpretation pays no projection cost. Raw rows
 //! and Event chunks stay untouched and available even when projection fails.
 //!
-//! A native declaration is not a reconstructed match result. Derived phase
-//! observations are not deduplicated transitions or an assembled round table.
-//! [`MainIdentityTimeline`] optionally records proven body references and actor
-//! lifecycles without a final-GUID-map or timestamp join. Complete round
-//! analysis remains separate. All observations are provisional until the read
-//! ends successfully; file order need not be timestamp order.
+//! Use [`read_path`] or [`MatchBuilder`] to collect a main-stream roster,
+//! round table, spike observations and a corroborated death ledger. For
+//! earlier packet boundaries, [`MainIdentityTimeline`] keeps its own actor
+//! lifecycle evidence. All observations remain provisional until the read
+//! ends successfully. File order need not be timestamp order.
 
 mod identity;
 mod records;
 mod roster;
+mod summary;
+
+pub use summary::{
+    AresRoundOutcome, AresTeamRole, Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus,
+    KillMatch, KillObservation, MatchBuilder, MatchError, MatchSummary, PlantSite, PlayedRound,
+    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, Team, read_path,
+};
 
 pub use roster::{BodyClaim, BodyWrite, Player, Roster, RosterBuilder, RosterError, Subject};
 
@@ -232,16 +238,7 @@ pub fn native_event<'a>(
         "roundStarted" | "characterDeath" | "spikePlanted" | "spikeDefused" | "spikeExploded" => {}
         _ => return Ok(None),
     }
-    let payload = validate_known_event(event, EventValidation::Strict).map_err(|error| {
-        match error {
-            EventValidationError::PayloadSize => GameplayError::PayloadSize,
-            EventValidationError::TrailingBytes => GameplayError::TrailingBytes,
-            EventValidationError::Time => GameplayError::PayloadTime,
-            // An unknown group cannot reach here (the five above are known);
-            // refusing it as a layout keeps the match total.
-            _ => GameplayError::PayloadLayout,
-        }
-    })?;
+    let payload = checked_payload(event)?;
     let kind = match event.group.as_str() {
         "roundStarted" => GameplayKind::RoundStarted {
             round_number: payload.words[0],
@@ -271,6 +268,15 @@ pub fn native_event<'a>(
             raw_payload: event.payload,
         }),
     }))
+}
+
+fn checked_payload(event: &EventChunk<'_>) -> Result<vrf_container::EventPayload, GameplayError> {
+    validate_known_event(event, EventValidation::Strict).map_err(|error| match error {
+        EventValidationError::PayloadSize => GameplayError::PayloadSize,
+        EventValidationError::TrailingBytes => GameplayError::TrailingBytes,
+        EventValidationError::Time => GameplayError::PayloadTime,
+        _ => GameplayError::PayloadLayout,
+    })
 }
 
 /// Project one main-stream phase field using the measured schema identity.

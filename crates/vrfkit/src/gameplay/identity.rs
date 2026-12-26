@@ -48,6 +48,16 @@ pub fn spawned_character_observation(
     {
         return Err(IdentityError::FieldIdentity);
     }
+    Ok(Some(SpawnedCharacterObservation {
+        player_state_net_guid: field.actor_net_guid,
+        character: ActorReference {
+            net_guid: checked_guid(field)?,
+        },
+        source: field,
+    }))
+}
+
+pub(super) fn checked_guid(field: &FieldRecord) -> Result<u32, IdentityError> {
     let value = field
         .value_i64()
         .and_then(|value| u32::try_from(value).ok())
@@ -66,11 +76,7 @@ pub fn spawned_character_observation(
     {
         return Err(IdentityError::FieldRawValue);
     }
-    Ok(Some(SpawnedCharacterObservation {
-        player_state_net_guid: field.actor_net_guid,
-        character: ActorReference { net_guid: value },
-        source: field,
-    }))
+    Ok(value)
 }
 
 /// Why a main-stream identity observation could not safely update the timeline.

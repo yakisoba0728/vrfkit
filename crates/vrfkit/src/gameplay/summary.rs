@@ -1,0 +1,265 @@
+//! Whole-main-stream projections. All source ordinals are zero-based physical
+//! rows in the corresponding export table. No export files are needed.
+
+mod ledger;
+mod rounds;
+mod spike;
+
+use thiserror::Error;
+
+use super::{
+    GameplayError, GameplayKind, Roster, RosterBuilder, RosterError, checked_payload, native_event,
+    records::same_source,
+};
+use crate::sink::ArrayRoutePlan;
+use crate::{EventChunk, FieldRecord, ReplayEvent, ReplaySummary};
+
+pub use ledger::{
+    Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation,
+};
+pub use rounds::{
+    AresRoundOutcome, AresTeamRole, PlayedRound, RoundCounts, RoundStart, RoundTable, RoundWin,
+    Team,
+};
+pub use spike::{PlantSite, SiteSource, Spike};
+
+/// Contradictory, incomplete or malformed evidence. No account identifiers,
+/// field payloads or file names are retained in these errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum MatchError {
+    #[error(transparent)]
+    Roster(#[from] RosterError),
+    #[error(transparent)]
+    Event(#[from] GameplayError),
+    #[error("main-stream notifications do not match the completed replay")]
+    Incomplete,
+    #[error("unsupported source or inconsistent value for {0}")]
+    Field(&'static str),
+    #[error("round openings are not strictly increasing")]
+    OpeningOrder,
+    #[error("round phase disagrees with {0}")]
+    Phase(&'static str),
+    #[error("incomplete, conflicting or unplaced round result")]
+    Result,
+    #[error("the two replicated plant sites disagree")]
+    Site,
+    #[error("the two plant locations disagree")]
+    Location,
+    #[error("KillData has an incomplete base, duplicate key, changed owner or orphan revision")]
+    KillData,
+}
+
+/// One completed main-stream analysis. These are observations of the input.
+/// Inspect the accompanying [`ReplaySummary`] for transport or decoding losses.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MatchSummary {
+    pub roster: Roster,
+    pub rounds: RoundTable,
+    pub ledger: DeathLedger,
+    /// Native Event groups outside the seven measured layouts.
+    pub unknown_events: u64,
+}
+
+/// Collect one replay's main-stream player, round, spike and death evidence.
+/// Storage grows with the selected observations and actor histories. Movement,
+/// unrelated fields and checkpoint snapshots are never copied.
+///
+/// ```no_run
+/// use vrfkit::{ReplayReader, gameplay::MatchBuilder};
+/// let mut builder = MatchBuilder::default();
+/// let replay = ReplayReader.read_path("match.vrf", |event| builder.observe(&event))?;
+/// let game = builder.finish(&replay)?;
+/// println!("{} played rounds", game.rounds.played.len());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct MatchBuilder {
+    roster: RosterBuilder,
+    rounds: rounds::Builder,
+    ledger: ledger::Builder,
+    branch: Option<String>,
+    actors: u64,
+    fields: u64,
+    events: u64,
+    unknown_events: u64,
+    error: Option<MatchError>,
+}
+
+impl MatchBuilder {
+    /// Observe every Reader callback in file order, including metadata.
+    ///
+    /// # Errors
+    ///
+    /// A refusal makes the result unusable even if the caller keeps reading.
+    pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let result = self.record(event);
+        self.error = result.err();
+        result
+    }
+
+    fn record(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
+        if let ReplayEvent::Metadata(metadata) = event {
+            if self.branch.is_some() {
+                return Err(MatchError::Incomplete);
+            }
+            self.branch = Some(metadata.header.replay_version.branch.clone());
+            return Ok(());
+        }
+        if self.branch.is_none() {
+            return Err(MatchError::Incomplete);
+        }
+        match event {
+            ReplayEvent::ContainerEvent(chunk) => {
+                self.event(chunk)?;
+                self.events += 1;
+            }
+            ReplayEvent::Records(records) => {
+                self.roster.observe(event)?;
+                for actor in records.actors {
+                    self.rounds.actor(actor);
+                    self.ledger.actor(actor, self.actors)?;
+                    self.actors += 1;
+                }
+                for (index, field) in records.fields.iter().enumerate() {
+                    let Some(name) = field.field_name.as_deref() else {
+                        continue;
+                    };
+                    let ordinal = self.fields + index as u64;
+                    match name {
+                        "PlayerState" => self.ledger.mapping(field, ordinal)?,
+                        "KillData" => self
+                            .ledger
+                            .kills(parent(records.fields, index, name), ordinal)?,
+                        "RoundResults" => {
+                            self.rounds.results(parent(records.fields, index, name))?
+                        }
+                        _ => self
+                            .rounds
+                            .field(field, name, records.fields[..index].last())?,
+                    }
+                }
+                self.fields += records.fields.len() as u64;
+            }
+            ReplayEvent::Metadata(_) | ReplayEvent::Checkpoint(_) => {}
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, chunk: &EventChunk<'_>) -> Result<(), MatchError> {
+        let time = chunk.time1;
+        match native_event(chunk)?.map(|e| e.kind) {
+            Some(GameplayKind::CharacterDeath { killer, victim }) => {
+                self.ledger.death(self.events, time, killer, victim);
+            }
+            Some(GameplayKind::RoundStarted { round_number }) => {
+                self.rounds.starts.push(RoundStart {
+                    event_row_ordinal: self.events,
+                    time_ms: time,
+                    round_number,
+                });
+            }
+            Some(GameplayKind::SpikePlanted) => self.rounds.spike.planted(time),
+            Some(GameplayKind::SpikeDefused) => self.rounds.spike.defused(time),
+            Some(GameplayKind::SpikeExploded) => self.rounds.spike.exploded(time),
+            None if matches!(
+                chunk.group.as_str(),
+                "characterUltimateUsed" | "switchTeams"
+            ) =>
+            {
+                // Only their timestamps have a role in the summary.
+                checked_payload(chunk)?;
+                self.rounds.activity(time, chunk.group == "switchTeams");
+            }
+            _ => self.unknown_events += 1,
+        }
+        Ok(())
+    }
+
+    /// Complete the joins after a successful read. Use the summary from the
+    /// same read. Branch and row totals catch missing batches, but cannot
+    /// authenticate two inputs that happen to have identical counts.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an earlier refusal, missing input or inconsistent joins.
+    pub fn finish(self, replay: &ReplaySummary) -> Result<MatchSummary, MatchError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let branch = &replay.metadata.header.replay_version.branch;
+        if self.branch.as_ref() != Some(branch)
+            || self.events != replay.event_chunks
+            || self.actors != replay.actor_rows
+            || self.fields != replay.field_rows
+        {
+            return Err(MatchError::Incomplete);
+        }
+        let rounds = self.rounds.finish()?;
+        let supported = ArrayRoutePlan::for_branch(branch).supports_kill_data();
+        let ledger = self.ledger.finish(&rounds.starts, supported)?;
+        Ok(MatchSummary {
+            roster: self.roster.finish()?,
+            rounds,
+            ledger,
+            unknown_events: self.unknown_events,
+        })
+    }
+}
+
+// Child rows precede their exact parent in the Reader. Keep each invocation
+// separate even when the next change touches different indices in one packet.
+fn parent<'a>(fields: &'a [FieldRecord], index: usize, name: &str) -> &'a [FieldRecord] {
+    let parent = &fields[index];
+    let count = fields[..index]
+        .iter()
+        .rev()
+        .take_while(|field| {
+            same_source(parent, field)
+                && field.group_path == parent.group_path
+                && field.time_ms == parent.time_ms
+                && field
+                    .field_name
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(name))
+                    .is_some_and(|suffix| suffix.starts_with('['))
+        })
+        .count();
+    &fields[index - count..=index]
+}
+
+/// Read a complete match and its main-stream decode summary without an export.
+/// For bounded input, custom options or additional observations, feed a
+/// [`MatchBuilder`] to [`crate::ReplayReader`] directly.
+///
+/// ```no_run
+/// let (game, replay) = vrfkit::gameplay::read_path("match.vrf")?;
+/// println!("{} played, {} deaths corroborated, blocks {:?}",
+///          game.rounds.played.len(), game.ledger.matched(), replay.block_verdict());
+/// for update in game.ledger.unmatched() {
+///     let alternatives = game.ledger.different_killers(update).count();
+///     println!("row {} has {alternatives} other killer(s)", update.parent_row_ordinal);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns the reader error or a [`MatchError`] as [`crate::ReadError::Consumer`].
+pub fn read_path(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(MatchSummary, ReplaySummary), crate::ReadError<MatchError>> {
+    let mut builder = MatchBuilder::default();
+    let replay = crate::ReplayReader.read_path(path, |event| builder.observe(&event))?;
+    let game = builder
+        .finish(&replay)
+        .map_err(crate::ReadError::Consumer)?;
+    Ok((game, replay))
+}
+
+#[cfg(test)]
+mod tests;

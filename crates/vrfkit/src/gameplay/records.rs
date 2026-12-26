@@ -2,8 +2,8 @@
 //! round results, team economy, kill data and per-round economy.
 //!
 //! Every function is a pure pass over a slice the caller already holds
-//! (`ReplayEvent::Records`' fields); nothing runs unless it is called, and the
-//! reader, the writers and the CLI never call it. Rows are never changed.
+//! (`ReplayEvent::Records`' fields). [`super::MatchBuilder`] uses the round and
+//! kill projections. Reader and export keep the original rows unchanged.
 //!
 //! # Grouping
 //!
@@ -42,7 +42,7 @@ use super::ActorReference;
 use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 const DAMAGE_GROUP: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
-const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
+pub(super) const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
 
 /// What a projection found: the records read and the frames or elements it
 /// refused. Both count only rows that matched: rows whose names or groups no
@@ -120,7 +120,7 @@ struct Frame<'a> {
 }
 
 /// Whether two rows came from one packet, channel, actor and subobject.
-fn same_source(a: &FieldRecord, b: &FieldRecord) -> bool {
+pub(super) fn same_source(a: &FieldRecord, b: &FieldRecord) -> bool {
     a.packet_id == b.packet_id
         && a.channel_index == b.channel_index
         && a.actor_net_guid == b.actor_net_guid

@@ -30,6 +30,15 @@ macro_rules! wire_enum {
                 }
             }
 
+            /// Recover a typed enum from the exact exported spelling.
+            #[must_use]
+            pub fn from_label(label: &str) -> Option<Self> {
+                match label {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
             fn read(sub: &mut BitReader<'_>, name: &str) -> Result<Self> {
                 match read_narrow_byte(sub, name, CONTEXT)? {
                     $($value => Ok(Self::$variant),)+

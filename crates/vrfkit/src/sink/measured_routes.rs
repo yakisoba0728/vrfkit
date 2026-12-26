@@ -255,6 +255,10 @@ impl ArrayRoutePlan {
         Some(Self { layout, routes })
     }
 
+    pub(crate) fn supports_kill_data(self) -> bool {
+        self.routes.admits(MeasuredArrayRoute::KillData)
+    }
+
     pub(super) const fn routes(self) -> MeasuredArrayRoutes {
         self.routes
     }
