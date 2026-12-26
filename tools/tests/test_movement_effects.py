@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
-from wire_bits import WireError
+from wire_bits import WireError, iter_selected
 from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, malformed_windows, packed
 import test_input_actions as inputs
 import movement_effects as wire
@@ -340,6 +340,19 @@ def records(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_following_jump_press_shares_the_scan_and_preserves_fallback_order(self):
+        source = fixture(self.tmp(), rows() + [dict(equip(), packet_id=12)])
+        receipt, output = self.assert_fields_passes_and_fallback(tool.extract, source, 1, 2)
+        self.assertEqual(receipt["counts"]["jump_with_press"], 1)
+        event, = records(output)
+        self.assertEqual(event["jump_presses"][0]["data_parameter"]["physical_row_ordinal"], 12)
+        self.assertTrue(event["later_equipment"]["matches"])
+
+    def test_failed_sound_write_closes_the_input_reader(self):
+        source = fixture(self.tmp(), rows() + rows(47))
+        with self.assert_failed_write_closes_readers(tool, "effects.ndjson") as out:
+            tool.extract(source, out)
+
     def test_selected_window_requires_binary_data(self):
         self.assert_rejects_nonbinary_window(tool.extract, fixture(self.tmp(), rows(), before=[], press=None))
 
@@ -438,7 +451,7 @@ class ExtractionTests(TempDirTestCase):
             ("Other", "other", 2), (None, wire.CNC, 2), ("Other", "other", None))]
         table = pa.Table.from_pylist(selected, schema=FIELD_SCHEMA)
         pq.write_table(dictionary_columns(table, "field_name", "group_path"), path)
-        self.assertEqual([i for i, _ in tool._fields(src)], [0, 1, 3])
+        self.assertEqual([i for i, _ in iter_selected(path, tool._COLUMNS, tool._mask)], [0, 1, 3])
 
     def test_identity_error_precedence_and_missing_keys(self):
         with self.assertRaisesRegex(WireError, "effect_declaration"):

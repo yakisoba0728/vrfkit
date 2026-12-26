@@ -563,6 +563,54 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaises(KeyError):
             list(wire.iter_selected(path, columns, mask, as_tuple=True, presence=check))
 
+    def test_tuple_presence_and_deferred_wider_projection_share_a_full_scan(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [True, False, True, True, False],
+                                 "value": [None, 2, 0, None, None],
+                                 "extra": [1, 2, 3, 4, 5]}), path, row_group_size=2)
+        primary = lambda b: b["keep"]
+        secondary = lambda b: wire.pc.greater(b["extra"], 2)
+        for cap in (1, 4096):
+            pending = wire.PendingTuples(secondary, ["extra", "value"], limit_bytes=cap)
+            with retained_parquet_readers() as readers:
+                rows = wire.iter_selected(path, ["keep"], primary, as_tuple=True, collect=(pending,),
+                                          presence=("other", ("missing", "value")), batch_size=2)
+                self.assertEqual(list(rows), [(0, (True, False)), (2, (True, True)), (3, (True, False))])
+                self.assertEqual(list(pending.dict_rows(path)), [
+                    (2, dict(extra=3, value=0)), (3, dict(extra=4, value=None)), (4, dict(extra=5, value=None))])
+                self.assertEqual(len(readers), 2 if cap == 1 else 1)
+                self.assertTrue(all(reader.closed for reader in readers))
+
+    def test_empty_primary_uses_no_tuple_values_and_keeps_the_secondary_projection(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [False], "value": [3]}), path)
+
+        def select(collector, **opts):
+            return list(wire.iter_selected(path, ["keep", "absent"], lambda b: b["keep"],
+                                            collect=(collector,), **opts))
+
+        for opts in ({"as_tuple": True}, {"presence": ("flag", ("value",))},
+                     {"as_tuple": True, "presence": ("flag", ("value",))}):
+            with self.subTest(opts=opts):
+                pending = wire.PendingTuples(lambda b: wire.pc.is_valid(b["value"]),
+                                             ["value"], limit_bytes=128)
+                self.assertEqual(select(pending, **opts), [])
+                self.assertEqual(list(pending), [(0, (3,))])
+                with self.assertRaisesRegex(ValueError, "PendingTuples"):
+                    select(wire.PendingRows(lambda b: b["keep"]), **opts)
+
+    def test_partial_primary_read_closes_the_file_and_retains_only_inspected_batches(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"n": range(5)}), path)
+        keep = lambda b: wire.pc.is_valid(b["n"])
+        pending = wire.PendingTuples(keep, ["n"], limit_bytes=256)
+        with retained_parquet_readers() as readers:
+            rows = wire.iter_selected(path, ["n"], keep, as_tuple=True, collect=(pending,), batch_size=2)
+            self.assertEqual(next(rows), (0, (0,)))
+            rows.close()
+            self.assertTrue(readers[0].closed)
+        self.assertEqual(list(pending), [(0, (0,)), (1, (1,))])
+
     def test_pending_dicts_replay_only_incomplete_selections(self):
         path = self.tmp() / "rows.parquet"
         pq.write_table(pa.table({"keep": [False, True], "value": ["x", "y"]}), path)

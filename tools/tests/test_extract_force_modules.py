@@ -117,6 +117,20 @@ def load(out, file):
 
 
 class IntegrationTests(TempDirTestCase):
+    def test_rope_witnesses_share_the_input_scan_without_changing_order(self):
+        receipt, out = self.assert_fields_passes_and_fallback(
+            tool.extract, fixture(self.tmp(), rope()), (2, 1), (3, 1))
+        self.assertEqual(receipt["counts"]["rope_linked_presses"], 1)
+        records = load(out, "rope_evidence")
+        self.assertEqual(records[0]["kind"], "input")
+        self.assertEqual(records[1]["kind"], "effect")
+
+    def test_failed_input_witness_write_releases_the_reader(self):
+        src = fixture(self.tmp(), rope())
+        with self.assert_failed_write_closes_readers(
+                rope_evidence, "rope_evidence.ndjson", when=lambda record: record["kind"] == "input") as out:
+            tool.extract(src, out)
+
     def report(self, fields, **options):
         root = self.tmp()
         src = fixture(root, fields, **options)

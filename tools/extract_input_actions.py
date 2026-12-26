@@ -137,11 +137,9 @@ def _window(pair):
             "raw_bits_hex": raw_hex(row.raw_bits)}
 
 
-def _record(player, data, build, declared, characters, inventory, classes):
+def _record(player, data, build, declared, characters, inventory, classes, want):
     first = (player or data)[1]
-    event = {"identity": dict(zip(COORDINATES, first)),
-             "player_parameter": _window(player), "data_parameter": _window(data),
-             "player_id": None, "association": None, "input": None, "slot_observation": None}
+    slot = None
     try:
         if player is None or data is None:
             raise WireError("missing_player_id" if player is None else "missing_data")
@@ -162,6 +160,9 @@ def _record(player, data, build, declared, characters, inventory, classes):
         if d.value_i64 is not None or d.other_typed:
             raise WireError("input_data_overlay")
         value = decode(d.raw_bits, d.bit_count, build)
+        # Consumers joining one button still see every rejected call.
+        if want is not None and not want(value):
+            return None
         association = characters.lookup(pid)
         if value["tag"] in (4, 8):
             ref = value["item_net_guid"]
@@ -169,11 +170,13 @@ def _record(player, data, build, declared, characters, inventory, classes):
         if value["tag"] == 1 and association["status"] == "mapped":
             slot = inventory.lookup(association["character_net_guid"], value["slot"], value["item_index"])
             slot["item_class"] = classes.get(slot.get("item_net_guid")) if slot.get("item_net_guid") else None
-            event["slot_observation"] = slot
-        event.update(status="decoded", player_id=pid, association=association, input=value)
+        status = "decoded"
     except WireError as error:
-        event["status"] = str(error)
-    return event
+        status, pid, association, value = str(error), None, None, None
+    return {"identity": dict(zip(COORDINATES, first)),
+            "player_parameter": _window(player), "data_parameter": _window(data),
+            "player_id": pid, "association": association, "input": value,
+            "slot_observation": slot, "status": status}
 
 
 def _mask(batch):
@@ -187,24 +190,31 @@ def pending_rows(*, limit_bytes=None):
     return PendingTuples(_mask, COLUMNS, limit_bytes=limit, presence=OTHER_TYPED)
 
 
-def _observations(export, build, declared, counts, reasons, collected):
-    if collected is None or collected.overflow:
-        rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True,
-                             presence=OTHER_TYPED)
-    else:
-        rows = iter(collected)
-    with closing(rows):
-        yield from _records(export, build, declared, counts, reasons, rows)
+def _rows(path, collect=()):
+    return iter_selected(path, COLUMNS, _mask, as_tuple=True, presence=OTHER_TYPED, collect=collect)
 
 
-def _records(export, build, declared, counts, reasons, rows):
+def following_fields(export, manifest, columns, mask, want, consume, *, probes=None):
+    """Consume matching inputs and all rejections, then read deferred same-frame evidence."""
+    path = export / "fields.parquet"
+    reasons = Counter()
+    if manifest["replay_build"] not in BUILDS:
+        return consume(()), reasons, iter_selected(path, columns, mask, probe_columns=probes)
+    pending = PendingTuples(mask, columns, limit_bytes=PENDING_LIMIT)
+    with closing(_rows(path, (pending,))) as rows:
+        stream = _records(export, manifest["replay_build"], _declared(manifest), Counter(), reasons, rows, want)
+        result = consume(stream)
+    return result, reasons, pending.dict_rows(path)
+
+
+def _records(export, build, declared, counts, reasons, rows, want=None):
     characters = Characters()
     inventory = InventoryState()
     classes = _classes(export)
     valid_build = build in BUILDS
 
     def record(player, data):
-        return _record(player, data, build, declared, characters, inventory, classes)
+        return _record(player, data, build, declared, characters, inventory, classes, want)
 
     pending = None
     for ordinal, values in rows:
@@ -215,7 +225,8 @@ def _records(export, build, declared, counts, reasons, rows):
             if (name == EVENT_DATA and number + 1 == ordinal
                     and previous[:COORDINATE_COUNT] == row[:COORDINATE_COUNT]):
                 counts["parameter_rows"] += 1
-                yield record(pending, (ordinal, row))
+                if (event := record(pending, (ordinal, row))) is not None:
+                    yield event
                 pending = None
                 continue
             yield record(pending, None)
@@ -248,7 +259,9 @@ def _records(export, build, declared, counts, reasons, rows):
 
 def observations(export, manifest, counts, reasons, *, collected=None):
     """The same ordered observations used by the full action report."""
-    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons, collected)
+    rows = (_rows(export / "fields.parquet") if collected is None or collected.overflow else iter(collected))
+    with closing(rows):
+        yield from _records(export, manifest["replay_build"], _declared(manifest), counts, reasons, rows)
 
 
 def write(export, stage):

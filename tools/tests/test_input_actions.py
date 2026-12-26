@@ -538,6 +538,23 @@ class ExtractionTests(TempDirTestCase):
                 records = tool.observations(export, manifest, Counter(), Counter(), collected=pending)
                 self.assertEqual([r["status"] for r in records], ["decoded", "player_id_disagreement"])
 
+    def test_input_join_selects_accepted_calls_only_after_validating_every_window(self):
+        raw = window(3, BitWriter().write(1, 2))
+        p, d = call(select(0))
+        rows = [*state(), *call(raw), p, d, dict(p, value_i64=25), d,
+                p, dict(d, bit_count=1), p, field_row(field_name="gap"), d, *call(raw)]
+        src = generate(self.tmp(), rows)
+        manifest = json.loads((src / "manifest.json").read_bytes())
+        all_records = list(tool.observations(src, manifest, Counter(), Counter()))
+        want = lambda value: value["tag"] == 3 and value["pressed"]
+        records, errors, fields = tool.following_fields(
+            src, manifest, ["field_name"], tool._mask, want, list)
+        self.assertEqual(errors, {})
+        self.assertEqual([r["status"] for r in records], [
+            "decoded", "player_id_disagreement", "input_width", "missing_data", "missing_player_id", "decoded"])
+        self.assertEqual(records, [r for r in all_records if not r["input"] or want(r["input"])])
+        self.assertEqual([i for i, _ in fields], [i for i, r in enumerate(rows) if r["field_name"] != "gap"])
+
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, generate(self.tmp(), []))
 

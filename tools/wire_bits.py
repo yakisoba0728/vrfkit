@@ -1123,7 +1123,7 @@ class PendingTuples(_PendingSelection):
             raise self._error
 
 
-def _collect_rows(batch, ordinal, primary, collect, primary_columns):
+def _collect_rows(batch, ordinal, primary, collect, primary_columns, order, presence):
     def checked(mask):
         if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
                 or len(mask) != batch.num_rows):
@@ -1138,11 +1138,15 @@ def _collect_rows(batch, ordinal, primary, collect, primary_columns):
         else:
             sparse.append(pending)
             masks.append(checked(pending._select(batch)))
-    if primary_columns is not None:
+    if not sparse:
+        positions = pc.indices_nonzero(primary)
+        if presence is not None and len(positions):
+            batch = _with_presence(batch, primary_columns, presence, allow_missing=order is None)
+    if presence is None and primary_columns is not None:
         # A legacy export may omit optional columns from either projection.
         batch = batch.select([i for i, name in enumerate(batch.schema.names) if name in primary_columns])
     if not sparse:
-        yield from rows_at(batch, pc.indices_nonzero(primary), ordinal)
+        yield from rows_at(batch, positions, ordinal, tuple_columns=order)
         return
     union = primary
     for mask in masks[1:]:
@@ -1221,24 +1225,20 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     columns and the result retains only this flag alongside the projection.
     For a full scan, pass PendingRows or PendingTuples filters in collect.
     PendingTuples columns widen the scan without adding keys to primary
-    row dicts. Drain the pending selections after consuming this iterator.
+    row dicts. They can share a tuple or presence projection because their
+    filters run on the original columns. Drain them after the iterator.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
-    if presence is not None and (columns is None or collect):
-        raise ValueError("presence requires explicit columns and no primary collection")
-    if collect and (window is not None or probe_columns is not None or as_tuple):
-        raise ValueError("collect requires a full scan yielding dicts")
+    if presence is not None and columns is None:
+        raise ValueError("presence requires explicit columns")
+    if collect and (window is not None or probe_columns is not None):
+        raise ValueError("collect requires a full scan")
+    if (as_tuple or presence) and any(not isinstance(p, PendingTuples) for p in collect):
+        raise ValueError("tuple and presence projections require PendingTuples collectors")
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
             require_projection(source, columns)
-        primary_columns = None
-        if collect and columns is not None:
-            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
-                                  for name in pending.read_columns if name not in columns)
-            if extra:
-                primary_columns = set(columns)
-                columns = [*columns, *extra]
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
@@ -1247,10 +1247,17 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
             read_columns = [*columns, *presence[1]]
             if as_tuple:
                 order.append(presence[0])
+        primary_columns = columns if presence is not None else None
+        if collect and read_columns is not None:
+            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
+                                  for name in pending.read_columns if name not in read_columns)
+            if extra:
+                primary_columns = columns
+                read_columns = [*read_columns, *extra]
         for ordinal, batch, selected in selected_batches(
                 source, read_columns, mask, window, probe_columns, batch_size=batch_size):
             if collect:
-                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns)
+                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns, order, presence)
             else:
                 # indices_nonzero ignores nulls, like filter's default drop.
                 positions = pc.indices_nonzero(selected)
