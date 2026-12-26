@@ -21,11 +21,14 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
   states, including streams at the very end of an archive.
 - Mermaid reads near and far offsets with checked iterators, shares one
   length decoder across the three long commands, and checks extended
-  distance and count words before use. Both segments must consume their
-  declared tables exactly. Literal addition reads eight bytes at a time
-  and writes precisely the span specified by the command. Short runs use
-  fixed-size slice copies when disjoint. Overlapping matches keep the
-  original eight-byte history semantics. Out-of-range copies return errors.
+  distance and count words before use. Each segment borrows its command
+  range and advances the shared literal and length slices. The output
+  prefix ends at the current command, so a short match cannot reach the
+  next segment. The last distance survives the segment boundary. Both
+  segments together must consume the shared tables exactly. Disjoint
+  short runs use fixed-size slice copies. Overlapping matches and literal
+  addition sample one word before writing up to eight bytes at a time.
+  Out-of-range copies return errors.
 - Kraken and Leviathan share bounded offset, length and literal tables.
   A fresh match must supply a backward distance. Each Leviathan command
   and literal lane consumes exactly its own declared bytes, including

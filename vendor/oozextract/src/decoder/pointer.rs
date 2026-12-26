@@ -190,7 +190,7 @@ impl<const DEST: u8> std::ops::Sub<i32> for Pointer<DEST> {
 // their length. Overlap between the two stores writes the same bytes.
 // Inlining exposes the common 3-bit and 4-bit lengths to the optimizer.
 #[inline(always)]
-fn copy_run(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn copy_run(dst: &mut [u8], src: &[u8]) {
     let n = dst.len();
     match n {
         0 => {}
@@ -209,6 +209,49 @@ fn copy_run(dst: &mut [u8], src: &[u8]) {
         }
         _ => dst.copy_from_slice(src),
     }
+}
+
+// The caller bounds the destination through the end of the match.
+// For a backward reference this also bounds the full source range.
+#[inline(always)]
+pub(crate) fn copy_match(buf: &mut [u8], dst: usize, distance: usize) -> Res<()> {
+    let (history, tail) = buf.split_at_mut_checked(dst).msg_of(&"match position")?;
+    let bytes = tail.len();
+    let src = dst.checked_sub(distance).msg_of(&"match history")?;
+    if distance >= bytes {
+        copy_run(tail, &history[src..][..bytes]);
+    } else {
+        copy_overlapping(buf, src, dst, bytes);
+    }
+    Ok(())
+}
+
+// Each step samples one word before writing it, even for distances below eight.
+#[inline(never)]
+fn copy_overlapping(buf: &mut [u8], src: usize, dst: usize, bytes: usize) {
+    for i in (0..bytes).step_by(8) {
+        buf.copy_within(src + i..src + bytes.min(i + 8), dst + i);
+    }
+}
+
+// Each history word is sampled before writing it. Never store padding
+// after the final word: that may be another stream's history.
+pub(crate) fn copy_added(out: &mut [u8], pos: usize, source: &[u8], prior: usize) -> Res<()> {
+    let end = pos
+        .max(prior)
+        .checked_add(source.len())
+        .msg_of(&"literal end")?;
+    let out = out.get_mut(..end).msg_of(&"literal history")?;
+    for (i, src) in source.chunks(8).enumerate() {
+        let before = prior + i * 8;
+        let dst = pos + i * 8;
+        let mut sum = [0u8; 8];
+        for (j, &value) in src.iter().enumerate() {
+            sum[j] = value.wrapping_add(out[before + j]);
+        }
+        copy_run(&mut out[dst..dst + src.len()], &sum[..src.len()]);
+    }
+    Ok(())
 }
 
 impl Core<'_> {
@@ -258,17 +301,6 @@ impl Core<'_> {
         bytes[index..].copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_be_bytes(bytes))
     }
-    // The final word may straddle the end of a backing buffer.
-    // Reads pad it with zeros. Writes always require their full range.
-    pub fn get_arr<const DEST: u8, const LEN: usize>(&self, p: Pointer<DEST>) -> Res<[u8; LEN]> {
-        let bytes = self.readable(p)?;
-        if let Some(word) = bytes.first_chunk() {
-            return Ok(*word);
-        }
-        let mut result = [0; LEN];
-        result[..bytes.len()].copy_from_slice(bytes);
-        Ok(result)
-    }
 
     pub fn set<const DEST: u8>(&mut self, p: Pointer<DEST>, v: u8) -> Res<()> {
         *self.writable(p)?.first_mut().msg_of(&p)? = v;
@@ -306,46 +338,32 @@ impl Core<'_> {
         let (src, dst) = (src.index, dest.index);
         let end = dst.checked_add(bytes).msg_of(&"copy length")?;
         let buf = buf.get_mut(..end).msg_of(&(src, dst, bytes))?;
-        if src + bytes <= dst {
-            let (history, tail) = buf.split_at_mut(dst);
-            copy_run(tail, &history[src..src + bytes]);
-        } else if bytes <= 8 {
-            buf.copy_within(src..src + bytes, dst);
-        } else {
-            // This match grows its own history, eight bytes at a time.
-            let mut n = 0;
-            while n < bytes {
-                buf.copy_within(src + n..src + bytes.min(n + 8), dst + n);
-                n += 8;
-            }
-        }
-        Ok(())
+        copy_match(buf, dst, dst - src)
     }
 
-    pub fn copy_64_add<const DEST: u8, const LHS: u8>(
+    pub fn copy_64_add<const LHS: u8>(
         &mut self,
-        dest: Pointer<DEST>,
+        dest: Pointer<{ PointerDest::OUTPUT }>,
         lhs: Pointer<LHS>,
-        rhs: Pointer<DEST>,
+        rhs: Pointer<{ PointerDest::OUTPUT }>,
         n: usize,
     ) -> Res<()> {
         if n == 0 {
             return Ok(());
         }
-        self.get_slice(lhs, n)?;
-        self.get_slice(rhs, n)?;
-        self.get_slice(dest, n)?;
-        // Each history word is sampled before writing it. The final
-        // addition may read padding, but only the requested bytes belong
-        // to this run. Bytes after it can be another stream's history.
-        for i in (0..n).step_by(8) {
-            let left: [u8; 8] = self.get_arr(lhs + i)?;
-            let right: [u8; 8] = self.get_arr(rhs + i)?;
-            let bytes: [u8; 8] = std::array::from_fn(|j| left[j].wrapping_add(right[j]));
-            let len = (n - i).min(8);
-            copy_run(&mut self.writable(dest + i)?[..len], &bytes[..len]);
-        }
-        Ok(())
+
+        // Literal streams are separate from the output history.
+        let data: &[u8] = match lhs.dest() {
+            PointerDest::Input => self.input,
+            PointerDest::Temp => self.tmp,
+            PointerDest::Scratch => self.scratch,
+            _ => return Err(ErrorBuilder::default().into()),
+        };
+        let src = data
+            .get(lhs.index..)
+            .and_then(|s| s.get(..n))
+            .msg_of(&(lhs, n))?;
+        copy_added(self.output, dest.index, src, rhs.index)
     }
 
     #[inline(always)]
@@ -495,21 +513,20 @@ mod tests {
         for (src, dst, len) in [(0, 2, 3), (2, 0, 3), (usize::MAX, 2, 1), (0, 1, usize::MAX)] {
             assert!(core.repeat_copy_64(output(dst), output(src), len).is_err());
         }
+        assert!(copy_match(&mut buf, 5, 1).is_err());
+        assert!(copy_match(&mut buf, 1, 2).is_err());
         assert_eq!(buf, [1, 2, 3, 4]);
     }
 
     #[test]
-    fn bounded_word_loads_keep_edge_padding_but_reject_invalid_starts() {
+    fn reads_and_writes_respect_the_full_word_range() {
         let mut buf = [1, 2, 3, 4];
         let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
-        assert_eq!(core.get_arr(output(3)).unwrap(), [4, 0, 0, 0]);
-        assert_eq!(core.get_arr(output(4)).unwrap(), [0; 8]);
+        assert_eq!(core.get_slice(output(3), 1).unwrap(), [4]);
+        assert!(core.get_slice(output(4), 0).unwrap().is_empty());
         assert!(core.set_bytes(output(3), &[5, 6]).is_err());
         core.set_bytes(output(3), &[5]).unwrap();
-        assert!(
-            core.get_arr::<{ PointerDest::OUTPUT }, 8>(output(5))
-                .is_err()
-        );
+        assert!(core.get_slice(output(5), 0).is_err());
         assert!(core.set_bytes(output(usize::MAX), &[1, 2]).is_err());
         assert_eq!(buf, [1, 2, 3, 5]);
     }

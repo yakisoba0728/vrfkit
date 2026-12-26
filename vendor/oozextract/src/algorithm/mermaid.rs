@@ -1,8 +1,8 @@
 use super::lz::{Input, Output, Tables};
 use crate::algorithm::Algorithm;
 use crate::decoder::Core;
-use crate::decoder::pointer::{Pointer, PointerDest};
-use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
+use crate::decoder::pointer::{Pointer, PointerDest, copy_added, copy_match, copy_run};
+use crate::ooz::error::{ErrorContext, Res, ResultBuilder};
 
 type Streams = Tables<{ PointerDest::TEMP }>;
 type Temp = Pointer<{ PointerDest::TEMP }>;
@@ -50,7 +50,7 @@ impl Algorithm for Mermaid {
         };
 
         // Segment-relative distances count the optional eight-byte seed.
-        let mut distance = -8;
+        let mut distance = 8;
         dst = base;
         let end = src + src_used;
         let first = dst_size.min(0x10000);
@@ -183,115 +183,127 @@ impl MermaidLzTable {
     fn process<const ADD_MODE: bool>(
         &mut self,
         core: &mut Core,
-        mut dst: Output,
+        dst: Output,
         dst_size: usize,
         src_end: Input,
-        saved_dist: &mut i32,
+        saved_dist: &mut usize,
         segment: usize,
     ) -> Res<()> {
-        let dst_end = dst + dst_size;
-        let mut cmd_stream = self.cmd_stream;
-        let cmd_stream_end = self.cmd_stream_end;
-        let mut length_stream = self.length_stream;
-        let mut lit = self.lit_stream;
-        let lit_end = self.lit_stream_end;
-        let mut far_offsets = self.off32_stream[segment].iter();
-        let mut recent_offs = *saved_dist;
-        let dst_begin = dst;
-        if dst.index == 0 {
-            dst += 8;
-        }
+        let end = dst.index.checked_add(dst_size).msg_of(&"segment length")?;
+        let out = core.output.get_mut(..end).msg_of(&"segment end")?;
+        let commands = core
+            .tmp
+            .get(self.cmd_stream.index..self.cmd_stream_end.index)
+            .msg_of(&"commands")?;
+        let mut lit = core
+            .tmp
+            .get(self.lit_stream.index..self.lit_stream_end.index)
+            .msg_of(&"literals")?;
+        let mut lengths = core
+            .input
+            .get(self.length_stream.index..src_end.index)
+            .msg_of(&"lengths")?;
+        let mut far = self.off32_stream[segment].iter();
+        let mut distance = *saved_dist;
+        let base = dst.index;
+        let mut pos = if base == 0 { 8 } else { base };
+        self.assert_le(pos, end)?;
 
-        while cmd_stream < cmd_stream_end {
-            let cmd = core.get_byte(cmd_stream).at(self)? as usize;
-            cmd_stream += 1;
+        // The start of each command is already within a slice. Even the
+        // extended form adds at most 4 * 65535 + 255 + 91 bytes.
+        // Limit both writes to this command before copying any literals.
+        for &cmd in commands {
+            let cmd = usize::from(cmd);
             if cmd >= 24 {
-                let litlen = cmd & 7;
+                let before = cmd & 7;
                 let matched = (cmd >> 3) & 15;
-                self.assert_le(dst + litlen + matched, dst_end)?;
-                if litlen != 0 {
-                    write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, litlen)?;
-                    dst += litlen;
+                let chunk = out
+                    .get_mut(..pos + before + matched)
+                    .msg_of(&"short command")?;
+                if before != 0 {
+                    write_literals::<ADD_MODE>(chunk, pos, distance, &mut lit, before)?;
+                    pos += before;
                 }
-                if (cmd >> 7) == 0 {
-                    recent_offs = -i32::from(
-                        self.off16_stream
-                            .next()
-                            .filter(|&d| d != 0)
-                            .msg_of(&"invalid near offset")?,
-                    );
+                if cmd < 128 {
+                    distance = near_distance(&mut self.off16_stream)?;
                 }
-                let offs_ptr = dst + recent_offs;
-                core.repeat_copy_64(dst, offs_ptr, matched).at(self)?;
-                dst += matched;
+                copy_match(chunk, pos, distance)?;
+                pos += matched;
                 continue;
             }
-
-            let length = read_length(core, cmd, &mut length_stream, src_end)?;
-            self.assert_le(dst + length, dst_end)?;
+            let len = read_length(cmd, &mut lengths)?;
+            let chunk = out.get_mut(..pos + len).msg_of(&"long command")?;
             if cmd == 0 {
-                write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, length)?;
+                write_literals::<ADD_MODE>(chunk, pos, distance, &mut lit, len)?;
             } else {
-                let source = if cmd == 1 {
-                    dst - self.off16_stream.next().msg_of(&"offset_stream_empty")? as usize
+                distance = if cmd == 1 {
+                    near_distance(&mut self.off16_stream)?
                 } else {
-                    dst_begin - *far_offsets.next().msg_of(&"far offset stream empty")?
+                    let back = *far.next().msg_of(&"far offset stream empty")?;
+                    let src = base.checked_sub(back as usize).msg_of(&"far history")?;
+                    self.assert_lt(src, pos)?;
+                    self.assert_le(pos - src, i32::MAX as usize)?;
+                    pos - src
                 };
-                core.assert_lt(source, dst)?;
-                recent_offs = -i32::try_from(dst - source).at(core)?;
-                core.repeat_copy_64(dst, source, length).at(self)?;
+                copy_match(chunk, pos, distance)?;
             }
-            dst += length;
+            pos += len;
         }
-
         // The implicit literal run ends exactly at the segment boundary.
-        self.assert_le(dst, dst_end)?;
-        let length = dst_end - dst;
-        write_literals::<ADD_MODE>(core, dst, &mut lit, lit_end, recent_offs, length)?;
-        self.assert_eq(far_offsets.len(), 0)?;
-        *saved_dist = recent_offs;
-        self.length_stream = length_stream;
-        self.lit_stream = lit;
+        write_literals::<ADD_MODE>(out, pos, distance, &mut lit, end - pos)?;
+        self.assert_eq(far.len(), 0)?;
+        *saved_dist = distance;
+        self.length_stream = src_end - lengths.len();
+        self.lit_stream = self.lit_stream_end - lit.len();
         Ok(())
     }
 }
 
+fn near_distance(offsets: &mut impl Iterator<Item = u16>) -> Res<usize> {
+    Ok(usize::from(
+        offsets
+            .next()
+            .filter(|&v| v != 0)
+            .msg_of(&"invalid near offset")?,
+    ))
+}
+
 #[inline(always)]
 fn write_literals<const ADD: bool>(
-    core: &mut Core,
-    dst: Output,
-    src: &mut Temp,
-    end: Temp,
-    recent: i32,
+    out: &mut [u8],
+    pos: usize,
+    distance: usize,
+    literals: &mut &[u8],
     len: usize,
 ) -> Res<()> {
-    core.assert_le(*src + len, end)?;
-    if ADD {
-        core.copy_64_add(dst, *src, dst + recent, len)?;
+    let (source, tail) = literals.split_at_checked(len).msg_of(&"literal range")?;
+    if ADD && len != 0 {
+        let prior = pos.checked_sub(distance).msg_of(&"literal history")?;
+        copy_added(out, pos, source, prior)?;
     } else {
-        core.copy_bytes(dst, *src, len)?;
+        copy_run(&mut out[pos..pos + len], source);
     }
-    *src += len;
+    *literals = tail;
     Ok(())
 }
 
 // Commands 0..=2 share one length stream and extension rule.
-fn read_length(core: &mut Core, cmd: usize, cursor: &mut Input, end: Input) -> Res<usize> {
+fn read_length(cmd: usize, cursor: &mut &[u8]) -> Res<usize> {
     let base = match cmd {
         0 => 64,
         1 => 91,
         2 => 29,
         _ => return Ok(cmd + 5),
     };
-    core.assert_lt(*cursor, end)?;
-    let mut size = usize::from(core.get_byte(*cursor)?);
-    *cursor += 1;
-    if size > 251 {
-        core.assert_le(*cursor + 2, end)?;
-        size += core.get_le_bytes(*cursor, 2)? * 4;
-        *cursor += 2;
+    let (&size, rest) = cursor.split_first().msg_of(&"missing length")?;
+    let mut n = usize::from(size);
+    *cursor = rest;
+    if n > 251 {
+        let (extra, rest) = cursor.split_first_chunk().msg_of(&"missing extension")?;
+        n += usize::from(u16::from_le_bytes(*extra)) * 4;
+        *cursor = rest;
     }
-    Ok(size + base)
+    Ok(n + base)
 }
 
 #[cfg(test)]
@@ -317,7 +329,7 @@ mod tests {
             pointer::output(8),
             size,
             pointer::input(0),
-            &mut -8,
+            &mut 8,
             0,
         )
     }
@@ -327,6 +339,7 @@ mod tests {
         assert!(short_run(24, 3, None).is_err());
         assert!(short_run(24, 3, Some(0)).is_err());
         assert!(short_run(24, 3, Some(8)).is_ok());
+        assert!(short_run(24, 3, Some(9)).is_err());
         assert!(short_run(0x80 | 24, 3, None).is_ok());
     }
 
@@ -360,10 +373,80 @@ mod tests {
             pointer::output(8),
             size,
             pointer::input(0),
-            &mut -8,
+            &mut 8,
             0,
         );
         (result.is_ok(), out)
+    }
+
+    // Independent eight-byte snapshots. In particular, a distance below
+    // eight must not pick up writes within the same word.
+    fn paired_commands<const ADD: bool>(near: u16) {
+        let mut out: [u8; 80] = std::array::from_fn(|i| (i as u8).wrapping_mul(17));
+        let mut want = out;
+        let mut tmp = [0xf6; 25];
+        tmp[23] = 127; // seven literals, new distance, fifteen matches
+        tmp[24] = 255; // seven literals and fifteen matches at that distance
+        let mut table = MermaidLzTable {
+            cmd_stream: pointer::tmp(23),
+            cmd_stream_end: pointer::tmp(24),
+            off16_stream: vec![near].into_iter(),
+            length_stream: pointer::input(0),
+            lit_stream: pointer::tmp(0),
+            lit_stream_end: pointer::tmp(23),
+            ..Default::default()
+        };
+        let mut saved = 8;
+        let mut core = Core::new(&[], &mut out, &mut [], &mut tmp, 16, 53);
+        for (segment, (start, len)) in [(16, 22), (38, 31)].into_iter().enumerate() {
+            table
+                .process::<ADD>(
+                    &mut core,
+                    pointer::output(start),
+                    len,
+                    pointer::input(0),
+                    &mut saved,
+                    segment,
+                )
+                .unwrap();
+            assert_eq!(saved, usize::from(near));
+            table.cmd_stream = table.cmd_stream_end;
+            table.cmd_stream_end += 1;
+        }
+        assert_eq!(table.lit_stream, table.lit_stream_end);
+        let mut pos = 16;
+        for (length, distance, lit) in [
+            (7, 8, true),
+            (15, saved, false),
+            (7, saved, true),
+            (15, saved, false),
+            (9, saved, true),
+        ] {
+            let end = pos + length;
+            while pos < end {
+                let before = want;
+                for _ in 0..8.min(end - pos) {
+                    let history = before[pos - distance];
+                    want[pos] = if !lit {
+                        history
+                    } else if ADD {
+                        history.wrapping_add(0xf6)
+                    } else {
+                        0xf6
+                    };
+                    pos += 1;
+                }
+            }
+        }
+        assert_eq!(out, want, "distance {near}, add {ADD}");
+    }
+
+    #[test]
+    fn the_next_segment_reuses_the_last_short_distance_and_literal_cursor() {
+        for distance in 1..=23 {
+            paired_commands::<true>(distance);
+            paired_commands::<false>(distance);
+        }
     }
 
     #[test]
@@ -454,7 +537,7 @@ mod tests {
                         pointer::output(8),
                         size,
                         pointer::input(end),
-                        &mut -8,
+                        &mut 8,
                         0,
                     )
                 };

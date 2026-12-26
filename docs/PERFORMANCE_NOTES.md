@@ -88,6 +88,32 @@ payload (8 bytes, worth less) and costs either `alloc` in `vrf-bitio`'s
 `no_std` build or the diagnostic fields that decide which blocks are recorded
 as malformed.
 
+## Mermaid decompression (vrf-container)
+
+One replay from each of 29 builds contained 324,758,354 short commands
+across 56,852 segments. Only 43,536 of those commands copied a match
+longer than its distance. The decoder borrows bounded command, literal
+and length streams once per segment. It caps the output prefix at the
+end of each command before writing. A disjoint match then splits that
+prefix at the current position. An overlapping match samples up to
+eight bytes at a time so that the next step sees the previous writes.
+Tests cover both literal modes, including distances below eight and
+reuse of a distance across a segment boundary.
+
+The isolated benchmark extracted ReplayData and checkpoint chunks in
+source order with Rust 1.86, fat LTO and one codegen unit. It alternated
+the two binaries on one CPU after warmup, timing six passes per process
+on the reference replay. Across eleven pairs, median paired changes
+were -25.29% for user instructions, -14.39% for CPU time and 0.00% for
+peak RSS. The instruction count and CPU time fell in all eleven pairs.
+
+One additional pair per build reproduced the same plaintext, chunk sizes
+and counts of unread bytes. Instructions fell on every build, by 25.13%
+at the median. CPU time fell on 22 builds, tied on one and rose on six.
+Clearing output storage one quantum at a time in a separate experiment
+increased median CPU time by 5.79% on the reference and 7.55% across the
+29 builds. The container still prepares zeroed storage for a whole chunk.
+
 ## Frame walking (vrf-frame)
 
 ### Measured shape on real replays
