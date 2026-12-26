@@ -289,6 +289,25 @@ class ExtractRoundRewardsTests(TempDirTestCase):
                                  {"round ends": 1, f"round ends: {key}": 1})
                 self.assertEqual(counts["Money rows without a value"], label == "Money")
 
+    def test_reconnecting_controllers_need_consistent_links_in_both_directions(self):
+        changed = row(300, OEPI, "Owner", handle=H["Owner"], i64=208)
+        reconnect = row(350, STATE, "Owner", actor=STATE_GUID, i64=208)
+        rows, counts, problems = self.build([changed, reconnect, *won_round()])
+        self.assertEqual((problems, counts["round ends: equal"], rows[0]["subject"]), ([], 1, SUBJECT))
+        for updates in ([changed], [dict(changed, actor_net_guid=902, value_i64=CONTROLLER)],
+                        [dict(changed, actor_net_guid=902), reconnect], [dict(changed, value_i64=None)]):
+            with self.subTest(updates=updates):
+                rows, counts, problems = self.build([*updates, *won_round()])
+                self.assertTrue(problems)
+                self.assertEqual(counts["round ends: info not joined to a PlayerState"], 1)
+                self.assertIsNone(rows[0]["subject"])
+                self.assertIsNone(rows[0]["player_state_net_guid"])
+
+    def test_a_clear_after_the_award_preserves_the_unambiguous_identity(self):
+        clears = [dict(r, time_ms=7000, packet_id=7000, value_i64=0) for r in owners()]
+        rows, counts, problems = self.build([*won_round(), *clears])
+        self.assertEqual((problems, counts["round ends: equal"], rows[0]["subject"]), ([], 1, SUBJECT))
+
     def test_a_run_whose_round_ends_join_no_player_and_check_nothing_fails(self):
         _, counts, problems = self.build(won_round(), joined=False)
         self.assertEqual(counts["round ends: info not joined to a PlayerState"], 1)

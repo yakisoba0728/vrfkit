@@ -1495,6 +1495,12 @@ Truncating an unseen slot emits no reward life. Connection state expires when
 its viewer slot changes or disappears. A malformed account window increments
 `SubjectUniqueId leaves not read` and cannot establish a disconnect.
 
+A reward life uses one identity across the replay. Every nonzero controller
+on its info actor must identify the same PlayerState, and another info actor
+cannot claim that PlayerState. An untyped info owner leaves the join unknown.
+An explicit zero clears the controller without changing the identity of
+rewards already earned. This permits a disconnect before payment.
+
 The reader checks actor scope, clocks, declaration handles, member widths
 and canonical array framing. Each consulted child must agree with one leaf
 on the same actor and channel in that packet. Duplicate children and a typed

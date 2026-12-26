@@ -216,7 +216,7 @@ def _read_info(rows, position, row, declared, counts):
         if root == EORB:
             rows.eorb[actor].append((position, row["value_i64"]))
         elif root == "Owner":
-            if row["value_i64"]:
+            if row["value_i64"] != 0:  # A clear is known. An untyped owner blocks the join.
                 rows.owners[actor].add(row["value_i64"])
         else:
             check_typed_column(row, None, f"unexpected {root} projection")
@@ -413,16 +413,20 @@ def _row(element: dict, how: str, actor: int, state, subject, counts: Counter) -
             "credits": element["rewards"][CREDITS_INDEX], "rewards": list(element["rewards"])}
 
 
-def _joined_player(actor: int, rows: _Rows, subjects: dict, counts: Counter) -> tuple:
-    """`(PlayerState, subject)` of an info actor; None where the Owner values name none or several."""
-    owners = rows.owners.get(actor, ())
-    joined = set().union(*(rows.state_owners.get(o, ()) for o in owners))
-    state = joined.pop() if len(joined) == 1 else None
-    counts["info actors joined to a PlayerState"] += state is not None
-    subject = subjects.get(state)
-    if state is not None and subject is None:
-        counts["players without a manifest subject"] += 1
-    return state, subject
+def _joined_players(rows):
+    """A reconnect can change the controller while retaining one info actor.
+
+    Every nonzero Owner needs a witness. No other info actor can also claim
+    that PlayerState, even when one of its own controllers is unresolved.
+    """
+    candidates, claims = {}, defaultdict(set)
+    for actor, controllers in rows.owners.items():
+        states = set().union(*(rows.state_owners.get(owner, (None,)) for owner in controllers))
+        for state in states:
+            claims[state].add(actor)
+        if len(states) == 1:
+            candidates[actor] = states.pop()
+    return {actor: state for actor, state in candidates.items() if state and len(claims[state]) == 1}
 
 
 def _check_coverage(counts: Counter, problems: list) -> None:
@@ -459,8 +463,12 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     for actor in read.eorb:
         read.windows.setdefault(actor, [])
     counts["info actors"] = len(read.windows)
+    players = _joined_players(read)
     for actor, windows in read.windows.items():
-        state, subject = _joined_player(actor, read, subjects, counts)
+        state = players.get(actor)
+        subject = subjects.get(state)
+        counts["info actors joined to a PlayerState"] += state is not None
+        counts["players without a manifest subject"] += state is not None and subject is None
         replayed = _replay_actor(replay, actor, windows)
         if replayed is None:
             return [], counts, problems
