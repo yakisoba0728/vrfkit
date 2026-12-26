@@ -46,12 +46,13 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
-from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_file, is_link,  # noqa: E402
+from atomic_io import (best_effort_stderr, console, display_text, file_stamp, is_dir, is_file, is_link,  # noqa: E402
                        load_manifest, path_exists, path_lexists, remove_tree, require_descendant,
                        strict_json_loads)
 from export_scan import declaration_groups, is_u32  # noqa: E402
-from wire_bits import (Bits, WireError, column_rows, column_values, finite_vector_text,  # noqa: E402
-                       read_net_guids, read_parquet, require_projection, uint32_column, valid_window)
+from wire_bits import (MAX_ELEMENTS, Bits, WireError, column_rows, column_values, finite_vector_text,  # noqa: E402
+                       read_net_guids, read_parquet, require_projection, require_text_columns,
+                       uint32_column, valid_window)
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +93,7 @@ RAW_BLOB_PREFERRED = {
     "RoundInfos": "TArray<FAresPlayerRoundInfo>",
 }
 
-# The two damage RPCs, by the function name `_split_rpc_field` returns.
+# The two damage RPCs by function name.
 DAMAGE_RPC_NAMES = frozenset({
     "MulticastNotifyDamage_Point",
     "MulticastNotifyDamage_Base",
@@ -377,8 +378,9 @@ def _vec3(x, y, z) -> dict:
     }
 
 
-def _finite_coordinates(value):
-    return all(not isinstance(v, float) or math.isfinite(v) for v in value.values())
+def _finite_coordinates(value, axes):
+    return (value.keys() == axes
+            and all(type(v) in (int, float) and abs(v) <= sys.float_info.max for v in value.values()))
 
 
 def _parse_vector_or_none(val):
@@ -386,7 +388,7 @@ def _parse_vector_or_none(val):
     is 0.055482650227362894), integral components as ints; None, never a zero
     vector, if unparseable. A finite dict passes through."""
     if isinstance(val, dict):
-        return val if _finite_coordinates(val) else None
+        return val if _finite_coordinates(val, {"x", "y", "z"}) else None
     point = finite_vector_text(val)
     return _vec3(*point) if point is not None else None
 
@@ -406,7 +408,7 @@ def _parse_vector_or_zero(val, tally=None) -> dict:
 def _parse_rotation(val, tally=None) -> dict:
     """A Rotation as {pitch, yaw, roll}; the (0,0,0) fallback is counted as
     `fabricated_shot_rotations`: spray_control reads it as the real aim."""
-    if isinstance(val, dict) and _finite_coordinates(val):
+    if isinstance(val, dict) and _finite_coordinates(val, {"pitch", "yaw", "roll"}):
         return val
     if isinstance(val, str):
         # Both rot(pitch,yaw,roll) and a parenthesized triple are supported.
@@ -496,8 +498,10 @@ def _load_net_guids(export_dir):
     the count is the table's height, since both dicts drop rows, and a repeated
     GUID keeps its last row instead of failing the conversion."""
     guids, (paths, outers) = read_net_guids(export_dir, "path", "outer_net_guid")
-    guid_outer = {g: o for g, o in zip(guids, outers) if o is not None}
-    guid_path = {g: p for g, p in zip(guids, paths) if p}
+    # Filter after selecting the last row, so a cleared outer can never
+    # attach the current subobject to its old weapon.
+    guid_outer = {g: o for g, o in dict(zip(guids, outers)).items() if o is not None}
+    guid_path = {g: p for g, p in dict(zip(guids, paths)).items() if p}
     return guid_outer, guid_path, len(guids)
 
 
@@ -1035,6 +1039,8 @@ def _parse_field_path_cached(path: str):
         if m:
             name = m.group(1)
             idx = int(m.group(2)) if m.group(2) is not None else None
+            if idx is not None and idx >= MAX_ELEMENTS:
+                raise ValueError("fields.parquet array index exceeds the wire limit")
             parts.append((name, idx))
         else:
             # Bare handle numbers ("248") and Blueprint names with spaces are
@@ -1057,6 +1063,10 @@ def _parse_field_path(path: str, tally=None):
     if unparsable:
         _bump(tally, "unparsable_path_segments", unparsable)
     return list(parts)
+
+
+class _InjectedIndex(int):
+    """A synthetic array label, distinct from a real Index of the same value."""
 
 
 class _Node(dict):
@@ -1093,7 +1103,6 @@ def _set_nested(root: dict, parts: list, value, tally=None):
     or a real `Index` row replacing the injected one, loses nothing.
     """
     obj = root
-    element = None  # the subscript `obj` sits at, when it is an array element
     last = len(parts) - 1
     for i, (name, idx) in enumerate(parts):
         is_last = i == last
@@ -1113,12 +1122,11 @@ def _set_nested(root: dict, parts: list, value, tally=None):
                     if arr[idx] is not None:
                         _bump(tally, "payload_shape_conflicts")
                     arr[idx] = _Node()
-                arr[idx].setdefault("Index", idx)
+                if "Index" not in arr[idx]:
+                    arr[idx]["Index"] = _InjectedIndex(idx)
                 obj = arr[idx]
-                element = idx
         elif is_last:
-            # An Index equal to the element's subscript is the injected one.
-            if name in obj and not (name == "Index" and obj[name] == element):
+            if name in obj and not isinstance(obj[name], _InjectedIndex):
                 _count_overwrite(tally, obj[name])
             obj[name] = value
         else:
@@ -1127,7 +1135,6 @@ def _set_nested(root: dict, parts: list, value, tally=None):
                 _bump(tally, "payload_shape_conflicts")
                 nxt = obj[name] = _Node()
             obj = nxt
-            element = None
 
 
 def _drop_padding_elements(node):
@@ -1140,7 +1147,7 @@ def _drop_padding_elements(node):
         for value in node.values():
             _drop_padding_elements(value)
     elif isinstance(node, list):
-        node[:] = [e for e in node if e != {}]
+        node[:] = [e for e in node if e or not isinstance(e, _Node)]
         for value in node:
             _drop_padding_elements(value)
     return node
@@ -1181,14 +1188,6 @@ def _count_unbuilt_blobs(blob_state, tally) -> None:
     unbuilt = sum(1 for built in blob_state.values() if not built)
     if unbuilt:
         tally.bump("raw_blobs_unavailable", unbuilt)
-
-
-@lru_cache(maxsize=4096)
-def _split_rpc_field(field_name: str):
-    """Split "Rpc.Param" into (rpc_name, param_name); param_name is None when
-    the field_name is the function itself (no dot)."""
-    name, dot, param = field_name.partition('.')
-    return name, (param if dot else None)
 
 
 def _to_package_path(class_path: str) -> str:
@@ -1289,7 +1288,7 @@ def _upstream_row_check(declared, observed) -> dict:
     return {
         "declared": declared,
         "observed": observed,
-        "agrees": None if declared is None else declared == observed,
+        "agrees": None if declared is None else type(declared) is int and declared == observed,
     }
 
 
@@ -1396,7 +1395,7 @@ def _field_name_flags(column, rpc_keys):
     property cannot hide a container, request a blob or need path parsing.
     Both brackets matter even if the path is malformed."""
     def classify(name):
-        if name is None:
+        if not name:
             return False, False, False, False
         blob = name in RAW_BLOB_PREFERRED
         function, dot, param = name.partition(".")
@@ -1797,6 +1796,17 @@ _SERVER_TIMELINE_PAYLOAD_NAMES = {
 EVENT_PAYLOAD_TIME_TOLERANCE_MS = 1.001
 
 
+def _packet_batches(source, columns, batch_size):
+    """Both the ordering and data passes must read every declared row."""
+    rows = 0
+    for batch in source.iter_batches(batch_size=batch_size, columns=list(columns), use_threads=False):
+        rows += batch.num_rows
+        yield batch
+    if rows != source.metadata.num_rows:
+        table = "movement" if "character_net_guid" in source.schema_arrow.names else "fields"
+        raise ValueError(f"{table}.parquet row count differs from the metadata")
+
+
 def _packet_windows(source, columns, batch_size, ordered):
     """Yield batches covering whole packets, preserving the input order.
 
@@ -1804,8 +1814,7 @@ def _packet_windows(source, columns, batch_size, ordered):
     see a different one. For shuffled inputs a later row can still join any
     earlier group, so use a single window and the same grouping algorithm.
     """
-    batches = source.iter_batches(batch_size=batch_size, columns=list(columns),
-                                  use_threads=False)
+    batches = _packet_batches(source, columns, batch_size)
     if not ordered:
         yield batches, None
         return
@@ -1831,7 +1840,7 @@ def _packet_windows(source, columns, batch_size, ordered):
 def _required_column(table, name, source):
     # A null would widen integers to float64 or drop a whole joined line.
     column = table.column(name)
-    if source == "fields" or name in ("time_ms", "packet_id", "character_net_guid"):
+    if source != "movement" or name in ("time_ms", "packet_id", "character_net_guid"):
         column = uint32_column(column, name, source)
     if column.null_count:
         raise ValueError(f"{source}.parquet column {name!r} carries "
@@ -1857,7 +1866,7 @@ def _packet_order(source, *, batch_size, times=None):
     best = numpy.full(len(ordered) + 1, none, dtype=numpy.int64)
     previous = None
     monotone = True
-    for batch in source.iter_batches(batch_size=batch_size, columns=columns, use_threads=False):
+    for batch in _packet_batches(source, columns, batch_size):
         if not batch.num_rows:
             continue
         table = "movement" if movement else "fields"
@@ -1877,7 +1886,7 @@ def _packet_order(source, *, batch_size, times=None):
 
 
 def _event_word(name, value):
-    if type(value) is not int or not 0 <= value < 1 << 32:
+    if not is_u32(value):
         raise ValueError(f"events.parquet column {name!r} must contain uint32 values")
     return value
 
@@ -1960,14 +1969,17 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     guid_class = {}
     entries = []
     counts = Counter(dict.fromkeys(_ACTOR_EVENT_TYPES.values(), 0))
-    rows = column_rows(read_parquet(
+    table = read_parquet(
         export_dir / "actors.parquet",
         columns=["time_ms", "packet_id", "channel_index", "actor_net_guid", "event",
                  "class_path", "archetype_path", "spawn_x", "spawn_y", "spawn_z",
                  "spawn_pitch", "spawn_yaw", "spawn_roll"],
-    ))
+    )
+    for key in ("time_ms", "packet_id", "channel_index", "actor_net_guid"):
+        _required_column(table, key, "actors")
+    require_text_columns(table.schema, "event", "class_path", "archetype_path")
     for (time_ms, packet, channel, actor, raw_event, class_path, archetype,
-         x, y, z, pitch, yaw, roll) in rows:
+         x, y, z, pitch, yaw, roll) in column_rows(table):
         event_type = ("actor_spawned" if raw_event == "open"
                       else _ACTOR_EVENT_TYPES.get(raw_event))
         if event_type is None:
@@ -2069,7 +2081,7 @@ def _property_payload(cols, row_indices, tally, gp, combat_report_names):
     blob_state = {}  # {RAW_BLOB_PREFERRED name: blob built?}
     for ri in row_indices:
         fn = col_fn[ri]
-        if fn is None:
+        if not fn:
             tally.bump("unnamed_property_rows")
             continue
         value, is_raw = _get_value(
@@ -2203,7 +2215,7 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     blob_state = _expected_blobs(col_fn, row_indices)  # {raw-sourced parameter: blob built?}
     for ri in row_indices:
         fn = col_fn[ri]
-        if fn is None:
+        if not fn:
             tally.bump("unnamed_rpc_rows")
             continue
         name, dot, param = fn.partition(".")
@@ -2514,6 +2526,17 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
 # ---------------------------------------------------------------------------
 # Main conversion
 # ---------------------------------------------------------------------------
+def _field_types(schema):
+    require_text_columns(schema, "group_path", "field_name", "value_str")
+    for name, predicate in (("value_i64", pa.types.is_integer),
+                            ("value_f64", pa.types.is_floating), ("value_bool", pa.types.is_boolean)):
+        kind = schema.field(name).type
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        if not pa.types.is_null(kind) and not predicate(kind):
+            raise ValueError(f"fields.parquet column {name!r} has an incompatible type")
+
+
 def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
                        tally: _Tally, verbose: bool) -> _EventCounts:
     """Write events.ndjson; the lookup tables end with this call, before the
@@ -2537,6 +2560,7 @@ def _write_events_file(export_dir: Path, output_dir: Path, manifest: dict,
         if "compatible_checksum" in source.schema_arrow.names:
             projection += ("compatible_checksum",)
         require_projection(source, projection)
+        _field_types(source.schema_arrow)
         first_parameters = _rpc_first_parameters(manifest)
         ordered, timeline = _build_server_timeline_events(export_dir, source, verbose)
         counts.timeline_rows_read = len(timeline)
@@ -2787,8 +2811,7 @@ def _input_generation(export_dir: Path) -> dict:
         path = export_dir / name
         if not is_file(path):
             raise FileNotFoundError(f"{name} not found in {export_dir}")
-        info = path.stat()
-        files[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        files[name] = file_stamp(path)
     return files
 
 
@@ -2834,10 +2857,6 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
 # Entry point
 # ---------------------------------------------------------------------------
 def main():
-    # ~680k acyclic event dicts live until the sort; the cyclic collector's
-    # rescans cost ~17% of a run. Here, not at import: the tests import this.
-    gc.disable()
-
     parser = argparse.ArgumentParser(
         description="Convert vrfkit Parquet export to valplay NDJSON bundle"
     )
@@ -2848,7 +2867,9 @@ def main():
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Print progress messages")
     args = parser.parse_args()
-
+    # The conversion creates many short-lived acyclic values per packet.
+    collecting = gc.isenabled()
+    gc.disable()
     try:
         export_dir = args.export_dir.resolve()
         output_dir = args.output
@@ -2856,8 +2877,12 @@ def main():
             manifest = load_manifest(export_dir)
             output_dir = _default_output(export_dir, manifest)
         convert(export_dir, output_dir, verbose=args.verbose)
-    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+    except (OSError, ValueError, LookupError, TypeError, OverflowError, RecursionError,
+            pa.ArrowException) as exc:
         sys.exit(display_text(f"FAILED: {exc}", sys.stderr))
+    finally:
+        if collecting:
+            gc.enable()
 
 
 if __name__ == "__main__":

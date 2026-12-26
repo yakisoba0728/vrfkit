@@ -1314,11 +1314,17 @@ The `losses` counters distinguish several kinds of information loss.
   to zero and increments `fabricated_shot_locations` or
   `fabricated_shot_rotations`. An untyped blob stays in the RPC payload.
 
-Field clocks, channel indices, handles and GUIDs must be unsigned 32-bit
-integers, as must movement clocks and character GUIDs. Each NetGUID
+Field and actor clocks, channel indices, handles and GUIDs must be unsigned
+32-bit integers, as must movement clocks and character GUIDs. The adapter
+checks every ordering and data pass against the Parquet row count.
+A boolean or floating-point count in the manifest cannot certify a table.
+Empty field names count as unnamed. Array indices must be below 4,096.
+Only synthetic array padding is removed, so an empty object in an exported
+JSON value survives. Each NetGUID
 registry row needs an unsigned 32-bit `net_guid`. Its `outer_net_guid`
-and a field's `object_net_guid` may be null. A raw blob requires a bit
-count and binary data.
+and a field's `object_net_guid` may be null. For a repeated registry GUID,
+the last row supplies both the path and the outer, including nulls. A raw
+blob requires a bit count and binary data.
 `events.parquet` contributes `server_timeline_event` rows with a string
 group, unsigned 32-bit times and only the unsigned 32-bit words defined
 for that group.

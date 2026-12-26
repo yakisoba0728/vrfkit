@@ -203,6 +203,38 @@ class RequiredInputTests(TempDirTestCase):
     """`vrfkit export` writes every table and the manifest in one transaction;
     an export missing one is refused, naming it, before anything is written."""
 
+    def test_short_sort_key_or_data_pass_cannot_publish_a_partial_generation(self):
+        original = pq.ParquetFile.iter_batches
+        for table, key in (("fields", "handle"), ("movement", "pos_x")):
+            for sort_pass in (True, False):
+                with self.subTest(table=table, sort_pass=sort_pass):
+                    root = self.tmp()
+                    source = write_export(root / "src", movement=[{"char": 3}])
+                    target = root / "bundle"
+
+                    def truncated(reader, **kwargs):
+                        columns = kwargs["columns"]
+                        selected = key in reader.schema_arrow.names
+                        if selected and (key not in columns) == sort_pass:
+                            return
+                        yield from original(reader, **kwargs)
+
+                    with mock.patch.object(pq.ParquetFile, "iter_batches", truncated):
+                        with self.assertRaisesRegex(ValueError, table + ".*row count"):
+                            bundle.convert(source, target)
+                    self.assertFalse(target.exists())
+
+    def test_cli_does_not_disable_cyclic_collection_in_the_calling_application(self):
+        enabled = bundle.gc.isenabled()
+        self.addCleanup(bundle.gc.enable if enabled else bundle.gc.disable)
+        root = self.tmp()
+        export = write_export(root / "src")
+        for state in (True, False):
+            with self.subTest(enabled=state):
+                (bundle.gc.enable if state else bundle.gc.disable)()
+                run_cli(bundle.main, export, "-o", root / "bundle", prog="to_valplay_bundle.py")
+                self.assertIs(bundle.gc.isenabled(), state)
+
     def test_each_missing_input_is_named_and_nothing_is_written(self):
         template = write_export(self.tmp() / "template")
         for name in ("manifest.json", "fields.parquet", "actors.parquet",
@@ -1862,6 +1894,15 @@ class UnnamedRowTallyTests(unittest.TestCase):
     """A row the parser could not name is dropped and counted, as is an RPC
     whose rows are all unnamed (no row names its function)."""
 
+    def test_blank_labels_do_not_create_an_empty_key_or_function(self):
+        common = dict(packet_id=2, time_ms=20, actor=202, bit_count=8, value_i64=1)
+        result = run([dict(common, group_path="G", field_name=""),
+                      dict(common, group_path=RPC_GROUP, field_name="")])
+        self.assertEqual(result.events("export_group_received")[0]["payload"], {})
+        self.assertEqual(result.events("rpc_received"), [])
+        for counter in ("unnamed_property_rows", "unnamed_rpc_rows", "unnamed_rpc_invocations"):
+            self.assertEqual(result.tally[counter], 1)
+
     def test_empty_names_with_no_values_are_counted_on_both_rpc_paths(self):
         common = dict(packet_id=2, time_ms=20, actor=202, bit_count=0)
         rows = [
@@ -2203,6 +2244,25 @@ class PropertyKeyCollisionTallyTests(unittest.TestCase):
         (event,) = result.events("export_group_received")
         return event["payload"], result.tally
 
+    def test_only_injected_padding_is_removed_from_arrays(self):
+        movement = '{"location":[{},{"samples":[{},{}]}]}'
+        payload, _ = self.convert([self.row("ReplicatedMovement", 1, movement, "value_str"),
+                                   self.row("Arr[1].X", 2, 5.0)])
+        self.assertEqual(payload, {"ReplicatedMovement": json.loads(movement),
+                                   "Arr": [{"Index": 1, "X": 5.0}]})
+
+    def test_array_subscript_cannot_request_more_than_the_wire_limit(self):
+        with self.assertRaisesRegex(ValueError, "array index"):
+            self.convert([self.row("Arr[4096].X", 1, 2.0)])
+        payload, _ = self.convert([self.row("Arr[4095].X", 1, 3.0)])
+        self.assertEqual(payload, {"Arr": [{"Index": 4095, "X": 3.0}]})
+
+    def test_real_index_equal_to_the_label_is_a_collision_on_repeat(self):
+        payload, tally = self.convert([self.row("Arr[0].Index", 1, 0, "value_i64"),
+                                       self.row("Arr[0].Index", 2, 0, "value_i64")])
+        self.assertEqual(payload, {"Arr": [{"Index": 0}]})
+        self.assertEqual(tally["property_key_collisions"], 1)
+
     def test_a_repeated_name_in_one_event_is_counted(self):
         payload, tally = self.convert(
             [self.row("LineLength", 63, 10.0), self.row("LineLength", 75, 2.0)])
@@ -2538,6 +2598,11 @@ class FabricatedShotGeometryTests(unittest.TestCase):
         zero = {"pitch": 0, "yaw": 0, "roll": 0}
         pitch_yaw = {"pitch": 356.1932373046875, "yaw": 141.4324951171875, "roll": 0.0}
         for key, value, published, fabricated in (
+            ("248", {}, origin, 1),
+            ("248", {"x": 1, "z": 2}, origin, 1),
+            ("248", {"x": "x", "y": 1, "z": 2}, origin, 1),
+            ("249", {"pitch": False, "yaw": 0, "roll": 1}, zero, 1),
+            ("249", {"x": 1, "y": 2, "z": 3}, zero, 1),
             ("248", None, origin, 1),
             ("248", "(1,2)", origin, 1),
             ("248", "(1,2,3", origin, 1),
@@ -3307,6 +3372,14 @@ class AdapterAccountingTests(unittest.TestCase):
         self.assertEqual(result.tally["upstream_row_count_disagreement"], 1)
         self.assertGreater(result.tally.total, 0)
 
+    def test_noninteger_counts_do_not_certify_the_table(self):
+        quality = dict(movement_rows=True, net_guid_rows=0.0, event_rows=False)
+        result = run(movement=[{"char": 1}], manifest=full_manifest(quality=quality))
+        for name, row in result.manifest["adapter"]["upstream_row_counts"].items():
+            self.assertIs(row["agrees"], False, name)
+            self.assertEqual(row["declared"], quality[name])
+        self.assertEqual(result.tally["upstream_row_count_disagreement"], 3)
+
     def test_nothing_declared_reads_as_unknown_not_as_agreement(self):
         result = run(manifest={"replay_version": "5.3.2"})
         for name in ("movement_rows", "net_guid_rows", "event_rows"):
@@ -3545,6 +3618,7 @@ class ServerTimelineEventTests(unittest.TestCase):
         # Packet 3 arrives at 30 ms after packet 5 at 20 ms: the key stays 5.
         table = pa.table({"time_ms": [20, 10, 30, 20], "packet_id": [5, 1, 3, 2]})
         source = mock.Mock()
+        source.metadata.num_rows = table.num_rows
         source.iter_batches.return_value = iter(table.to_batches(max_chunksize=1))
         self.assertEqual(bundle._packet_order(source, batch_size=1, times=[5, 10, 15, 20, 30, 99]),
                          (False, [0, 1, 1, 5, 5, 5]))
@@ -3749,6 +3823,33 @@ class WireInputContractTests(unittest.TestCase):
     def timeline(self, rows, **overrides):
         return run(timeline=make_table(rows, SPECS["events"], **overrides)).events(
             "server_timeline_event")
+
+    def test_actor_join_keys_are_unsigned_integers_even_on_close(self):
+        for column in ("time_ms", "packet_id", "channel_index", "actor_net_guid"):
+            for bad in (None, True, 1.25, -1, 2**32, "8"):
+                with self.subTest(column=column, bad=bad):
+                    actors = make_table([{"event": "close"}], SPECS["actors"],
+                                        **{column: pa.array([bad])})
+                    with self.assertRaisesRegex(ValueError, column):
+                        run(actors=actors)
+
+    def test_field_labels_and_typed_columns_cannot_silently_change_type(self):
+        for column, bad in (("value_bool", 1), ("value_i64", True), ("value_i64", 3.5),
+                            ("value_f64", "1"), ("value_str", b"word"),
+                            ("group_path", b"word"), ("field_name", 7)):
+            with self.subTest(column=column):
+                data = make_table(MINIMAL_FIELD_ROWS, SPECS["fields"], **{column: pa.array([bad])})
+                with self.assertRaisesRegex(ValueError, column):
+                    run(data)
+
+    def test_repeated_guid_does_not_take_its_path_and_outer_from_different_rows(self):
+        rows = [{"net_guid": 1, "outer": 2, "path": "First"},
+                {"net_guid": 1, "outer": None, "path": "Last"},
+                {"net_guid": 3, "outer": 4, "path": "Earlier"},
+                {"net_guid": 3, "outer": 5, "path": None}]
+        with tempfile.TemporaryDirectory() as tmp:
+            export = write_export(Path(tmp) / "src", net_guids=rows)
+            self.assertEqual(bundle._load_net_guids(export), ({3: 5}, {1: "Last"}, 4))
 
     def test_invalid_event_columns_and_used_words_are_named(self):
         row = {"group": "roundStarted", "time1": 100, "time2": 100}
