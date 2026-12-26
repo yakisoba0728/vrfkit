@@ -59,52 +59,43 @@ SINK_TALLY_KEYS = tuple(dict.fromkeys((
 
 def cross_check_identities(counters: dict, parquet: dict) -> list:
     """`(label, printed value, Parquet rows)` for each counter that is a row count."""
+    def total(left, right):
+        return None if left is None or right is None else left + right
+
+    partials = total(counters.get("partial_rows"), counters.get("cp_partial_rows", 0))
+    actors = total(counters.get("actor_opens"), counters.get("actor_closes"))
     identities = [
         ("NetGUID rows", counters.get("net_guid_rows"), parquet["net_guids"]["rows"]),
         ("Movement rows", counters.get("movement_rows"), parquet["movement"]["rows"]),
         ("Event rows", counters.get("event_rows"), parquet["events"]["rows"]),
         ("Sink tally fields", counters.get("fields_emitted"), parquet["fields"]["rows"]),
-        (
-            "Partial raw rows (main + checkpoint)",
-            None if counters.get("partial_rows") is None or counters.get("cp_partial_rows", 0) is None
-            else counters["partial_rows"] + counters.get("cp_partial_rows", 0),
-            parquet["partials"]["rows"],
-        ),
-        (
-            "Actor opens + Actor closes",
-            None
-            if counters.get("actor_opens") is None or counters.get("actor_closes") is None
-            else counters["actor_opens"] + counters["actor_closes"],
-            parquet["actors"]["rows"],
-        ),
+        ("Partial raw rows (main + checkpoint)", partials, parquet["partials"]["rows"]),
+        ("Actor opens + Actor closes", actors, parquet["actors"]["rows"]),
     ]
-    if "cp_fields_emitted" in counters or "checkpoint_fields" in parquet:
-        identities.append(("Checkpoint sink fields", counters.get("cp_fields_emitted"),
-                           parquet.get("checkpoint_fields", {}).get("rows")))
-    if "cp_actor_rows_written" in counters or "checkpoint_actors" in parquet:
-        identities.append(("Checkpoint actors", counters.get("cp_actor_rows_written"),
-                           parquet.get("checkpoint_actors", {}).get("rows")))
-    if "cp_net_guid_rows_written" in counters or "checkpoint_net_guids" in parquet:
-        identities.append(("Checkpoint GUID rows", counters.get("cp_net_guid_rows_written"),
-                           parquet.get("checkpoint_net_guids", {}).get("rows")))
-    if "cp_block_rows_written" in counters or "checkpoint_blocks" in parquet:
-        identities.append(("Checkpoint blocks", counters.get("cp_block_rows_written"),
-                           parquet.get("checkpoint_blocks", {}).get("rows")))
-    for label, written, parsed, table in (
-        ("Checkpoint GUID entries", "cp_guid_entry_rows_written", "cp_guid_entries",
-         "checkpoint_guid_entries"),
-        ("Checkpoint export groups", "cp_export_group_rows_written", "cp_group_records",
-         "checkpoint_export_groups"),
-        ("Checkpoint export fields", "cp_export_field_rows_written", "cp_exported_fields",
-         "checkpoint_export_fields"),
+    # Check optional tables when either side reports them. Include the
+    # reader's independent count where a writer could drop a parsed record.
+    for label, table, written, parsed in (
+        ("Checkpoint sink fields", "checkpoint_fields", "cp_fields_emitted", None),
+        ("Checkpoint actors", "checkpoint_actors", "cp_actor_rows_written", None),
+        ("Checkpoint GUID rows", "checkpoint_net_guids", "cp_net_guid_rows_written", None),
+        ("Checkpoint blocks", "checkpoint_blocks", "cp_block_rows_written", None),
+        ("Checkpoint GUID entries", "checkpoint_guid_entries", "cp_guid_entry_rows_written", "cp_guid_entries"),
+        ("Checkpoint export groups", "checkpoint_export_groups", "cp_export_group_rows_written", "cp_group_records"),
+        ("Checkpoint export fields", "checkpoint_export_fields", "cp_export_field_rows_written", "cp_exported_fields"),
     ):
-        if written in counters or parsed in counters or table in parquet:
+        if table in parquet or written in counters or (parsed and parsed in counters):
             actual = parquet.get(table, {}).get("rows")
             identities.append((label, counters.get(written), actual))
-            # Compare the schema reader's independent count too: a writer that
-            # drops a record must fail even if its own printed count agrees.
-            identities.append((label + " parsed", counters.get(parsed), actual))
+            if parsed:
+                identities.append((label + " parsed", counters.get(parsed), actual))
     return identities
+
+
+def _guid_path_errors(counts, source):
+    if counts["cp_literal_paths"] + counts["cp_indexed_paths"] != counts["cp_guid_entries"]:
+        yield f"{source} GUID paths: literals + indices do not equal GUID entries"
+    if counts["cp_resolved_path_indices"] != counts["cp_indexed_paths"]:
+        yield f"{source} GUID paths: resolved indices do not equal indexed paths"
 
 
 def cross_checks(counters: dict, parquet: dict) -> list[str]:
@@ -121,10 +112,7 @@ def cross_checks(counters: dict, parquet: dict) -> list[str]:
         missing = [key for key in required if counters.get(key) is None]
         out.extend(f"{key}: the export summary did not print it" for key in missing)
         if not missing:
-            if counters["cp_literal_paths"] + counters["cp_indexed_paths"] != counters["cp_guid_entries"]:
-                out.append("Checkpoint GUID paths: literals + indices do not equal GUID entries")
-            if counters["cp_resolved_path_indices"] != counters["cp_indexed_paths"]:
-                out.append("Checkpoint GUID paths: resolved indices do not equal indexed paths")
+            out.extend(_guid_path_errors(counters, "Checkpoint"))
     return out
 
 
@@ -159,10 +147,7 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None, *, m
         return ["checkpoint manifest GUID path counts must be nonnegative integers within u64"]
     if mode != "preceding_literal_zero_based":
         errors.append(f"checkpoint manifest path resolution mode is {mode!r}")
-    if literals + indices != guid_entries:
-        errors.append("checkpoint manifest GUID paths: literals + indices do not equal GUID entries")
-    if resolved != indices:
-        errors.append("checkpoint manifest GUID paths: resolved indices do not equal indexed paths")
+    errors.extend(_guid_path_errors(values, "checkpoint manifest"))
     if counters is not None:
         for key, value in values.items():
             if counters.get(key) != value:
