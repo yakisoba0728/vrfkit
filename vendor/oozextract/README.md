@@ -23,7 +23,8 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 - Kraken and Leviathan share bounded offset, length and literal tables.
   A fresh match must supply a backward distance. Each Leviathan command
   and literal lane consumes exactly its own declared bytes, including
-  the implicit trailing literal run.
+  the implicit trailing literal run. Both directions use one checked
+  reader for distances and extended lengths.
 - Small-block whole-match distances use checked arithmetic. Missing digits
   and out-of-range distances return a decode error on both 32- and 64-bit
   targets.

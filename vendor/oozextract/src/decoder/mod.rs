@@ -4,7 +4,6 @@ pub(crate) mod pointer;
 pub(crate) mod tans;
 
 use crate::algorithm::Algorithm;
-use crate::ooz::error::End::Idx;
 use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 use bit_reader::{BitReader, BitReader2};
 use huffman::{BASE_PREFIX, HuffRange, HuffReader};
@@ -116,118 +115,49 @@ impl Core<'_> {
         &mut self,
         src: Pointer<{ PointerDest::INPUT }>,
         src_end: Pointer<{ PointerDest::INPUT }>,
-        mut packed_offs_stream: Pointer<BUF>,
+        packed_offs_stream: Pointer<BUF>,
         packed_offs_stream_extra: Option<Pointer<BUF>>,
         multi_dist_scale: i32,
-        mut packed_litlen_stream: Pointer<BUF>,
+        packed_litlen_stream: Pointer<BUF>,
         offs_stream: &mut [i32],
         len_stream: &mut [i32],
     ) -> Res<()> {
-        let mut n;
-        let u32_len_stream_size;
-
-        let mut bits_a = BitReader {
-            bitpos: 24,
-            bits: 0,
-            p: src,
-            p_end: src_end,
-        };
-        bits_a.refill(self).at(self)?;
-
-        let mut bits_b = BitReader {
-            bitpos: 24,
-            bits: 0,
-            p: src_end,
-            p_end: src,
-        };
-        bits_b.refill_backwards(self).at(self)?;
-
-        {
-            self.assert_le(0x2000, bits_b.bits)?;
-            n = bits_b.leading_zeros();
-            bits_b.bitpos += n;
-            bits_b.bits <<= n;
-            bits_b.refill_backwards(self).at(self)?;
-            n += 1;
-            u32_len_stream_size = ((bits_b.bits >> (32 - n)) - 1) as usize;
-            bits_b.bitpos += n;
-            bits_b.bits <<= n;
-            bits_b.refill_backwards(self).at(self)?;
-        }
-
-        if multi_dist_scale == 0 {
-            // Traditional way of coding offsets
-            for c in offs_stream.chunks_mut(2) {
-                c[0] = -bits_a
-                    .read_distance(self, self.get_byte(packed_offs_stream)?.into())
-                    .at(self)?;
-                packed_offs_stream += 1;
-                if c.len() == 2 {
-                    c[1] = -bits_b
-                        .read_distance_b(self, self.get_byte(packed_offs_stream)?.into())
-                        .at(self)?;
-                    packed_offs_stream += 1;
-                }
-            }
-        } else {
-            // New way of coding offsets
-            let mut cmd;
-            let mut offs;
-            for c in offs_stream.chunks_mut(2) {
-                cmd = self.get_byte(packed_offs_stream)? as i32;
-                packed_offs_stream += 1;
-                self.assert_le(cmd >> 3, 26)?;
-                offs = ((8 + (cmd & 7)) << (cmd >> 3))
-                    | bits_a.read_more_than24bits(self, cmd >> 3).at(self)?;
-                c[0] = 8 - offs;
-                if c.len() > 1 {
-                    cmd = i32::from(self.get_byte(packed_offs_stream)?);
-                    packed_offs_stream += 1;
-                    self.assert_le(cmd >> 3, 26)?;
-                    offs = ((8 + (cmd & 7)) << (cmd >> 3))
-                        | bits_b.read_more_than_24_bits_b(self, cmd >> 3).at(self)?;
-                    c[1] = 8 - offs;
-                }
-            }
-            if let Some(extra) = packed_offs_stream_extra {
-                self.combine_scaled_offset_arrays(offs_stream, multi_dist_scale, extra)
-                    .at(self)?;
-            }
-        }
-        let mut u32_len_stream_buf = [0u32; 512]; // max count is 128kb / 256 = 512
-        self.assert_le(u32_len_stream_size, 512)?;
-
-        let mut u32_len_stream = 0;
-        for (i, dst) in self
-            .slice_mut(&mut u32_len_stream_buf, 0, Idx(u32_len_stream_size))?
-            .iter_mut()
-            .enumerate()
-        {
-            if i % 2 == 0 {
-                *dst = bits_a.read_length(self).at(self)? as u32
+        let mut front = BitReader::<{ PointerDest::INPUT }>::new(self, src, src_end)?;
+        let mut back = BitReader::<{ PointerDest::INPUT }, true>::new(self, src, src_end)?;
+        let extended = back.read_excess::<0>(self)?;
+        // A 128 KiB sub-block has room for at most 512 extended runs.
+        self.assert_le(extended, 512)?;
+        let scaled = multi_dist_scale != 0;
+        for (i, offset) in offs_stream.iter_mut().enumerate() {
+            let command = self.get_byte(packed_offs_stream + i)?;
+            *offset = if i % 2 == 0 {
+                front.read_offset(self, command, scaled)?
             } else {
-                *dst = bits_b.read_length_b(self).at(self)? as u32
-            }
+                back.read_offset(self, command, scaled)?
+            };
+        }
+        if let Some(extra) = packed_offs_stream_extra {
+            self.combine_scaled_offset_arrays(offs_stream, multi_dist_scale, extra)?;
         }
 
-        bits_a.p -= (24 - bits_a.bitpos) >> 3;
-        bits_b.p += (24 - bits_b.bitpos) >> 3;
-
-        self.assert_eq(bits_a.p, bits_b.p)?;
-
-        for val in len_stream.iter_mut() {
-            let mut v = u32::from(self.get_byte(packed_litlen_stream)?);
-            packed_litlen_stream += 1;
-            if v == 255 {
-                v = u32_len_stream_buf[..u32_len_stream_size]
-                    .get(u32_len_stream)
-                    .msg_of(&"missing extended length")?
-                    + 255;
-                u32_len_stream += 1;
+        let mut used = 0;
+        for (i, length) in len_stream.iter_mut().enumerate() {
+            let byte = self.get_byte(packed_litlen_stream + i)?;
+            *length = i32::from(byte) + 3;
+            if byte == 255 {
+                self.assert_lt(used, extended)?;
+                *length += if used % 2 == 0 {
+                    front.read_excess::<6>(self)?
+                } else {
+                    back.read_excess::<6>(self)?
+                };
+                used += 1;
             }
-            *val = (v + 3) as i32;
         }
-        self.assert_eq(u32_len_stream, u32_len_stream_size)?;
+        self.assert_eq(used, extended)?;
+        front.p -= (24 - front.bitpos) >> 3;
+        back.p += (24 - back.bitpos) >> 3;
+        self.assert_eq(front.p, back.p)?;
         Ok(())
     }
 
@@ -372,13 +302,7 @@ impl Core<'_> {
         let src_mid;
         let src_end = src + src_size;
 
-        let mut bits = BitReader {
-            bitpos: 24,
-            bits: 0,
-            p: src,
-            p_end: src_end,
-        };
-        bits.refill(self).at(self)?;
+        let mut bits = BitReader::<SRC>::new(self, src, src_end)?;
 
         let mut code_prefix = BASE_PREFIX;
         let mut syms = [0; 1280];
@@ -1252,13 +1176,7 @@ impl Core<'_> {
 
         let mut src_end = src + src_size;
 
-        let mut br = BitReader {
-            bitpos: 24,
-            bits: 0,
-            p: src,
-            p_end: src_end,
-        };
-        br.refill(self).at(self)?;
+        let mut br = BitReader::<SRC>::new(self, src, src_end)?;
 
         self.assert(!br.read_bit_no_refill(), "reserved bit")?;
 
@@ -1562,6 +1480,119 @@ mod entropy_tests {
                 )
                 .is_err()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    use pointer::{input, scratch};
+
+    // Match distances alternate between the two ends of the window.
+    // The backward reader first consumes the extended-length count.
+    fn unpack(bits: &[u8], commands: &[u8], scaled: bool, lengths: &mut [i32]) -> Res<Vec<i32>> {
+        let mut input_bytes = vec![0; 8];
+        input_bytes.extend(bits);
+        let mut tables = commands.to_vec();
+        tables.resize(commands.len() + lengths.len(), 255);
+        let mut core = Core::new(&input_bytes, &mut [], &mut tables, &mut [], 0, 0);
+        let mut offsets = vec![0; commands.len()];
+        core.unpack_offsets(
+            input(8),
+            input(input_bytes.len()),
+            scratch(0),
+            None,
+            i32::from(scaled),
+            scratch(commands.len()),
+            &mut offsets,
+            lengths,
+        )?;
+        Ok(offsets)
+    }
+
+    // Construct each end as a bit string in transmission order and pad
+    // just the last byte. The reverse reader reverses bytes, not bits.
+    fn window(front: (u64, u32), back: (u64, u32)) -> Vec<u8> {
+        fn pack((value, width): (u64, u32)) -> Vec<u8> {
+            let padded = (value << ((8 - width % 8) % 8)).to_be_bytes();
+            padded[8 - width.div_ceil(8) as usize..].to_vec()
+        }
+        let mut bytes = pack(front);
+        bytes.extend(pack(back).into_iter().rev());
+        bytes
+    }
+
+    #[test]
+    fn every_distance_command_and_both_reader_directions() {
+        for scaled in [false, true] {
+            for command in 0..=255u8 {
+                let (base, width, step) = if scaled {
+                    let n = u32::from(command / 8);
+                    ((8 + i64::from(command % 8)) * (1 << n) - 8, n, 1)
+                } else if command < 240 {
+                    let n = u32::from(command / 16) + 4;
+                    ((16 << n) + i64::from(command % 16) - 248, n, 16)
+                } else {
+                    let n = u32::from(command - 240) + 16;
+                    (8_322_816 + (1 << n), n, 1)
+                };
+                let mask = (1u64 << width) - 1;
+                for payload in [0, mask, 0x9e37_79b9 & mask] {
+                    let expected = i32::try_from(base + step * payload as i64)
+                        .ok()
+                        .filter(|_| !scaled || width <= 26)
+                        .map(|d| -d);
+                    let a = window((payload, width), (1, 1));
+                    let b = window(
+                        (0, if scaled { 1 } else { 4 }),
+                        ((1 << width) | payload, width + 1),
+                    );
+                    let f = unpack(&a, &[command], scaled, &mut []);
+                    let r = unpack(&b, &[if scaled { 8 } else { 0 }, command], scaled, &mut []);
+                    assert_eq!(f.ok(), expected.map(|d| vec![d]));
+                    assert_eq!(r.ok(), expected.map(|d| vec![-8, d]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_extended_length_prefix_in_both_lanes() {
+        for n in 0..=12 {
+            let first = 1u64 << (6 + n);
+            let last = (first << 1) - 1;
+            let width = 2 * n + 7;
+            let bits = window((first, width), ((3 << width) | last, width + 3));
+            let mut lengths = [0; 2];
+            unpack(&bits, &[], false, &mut lengths).expect("two extensions");
+            assert_eq!(lengths, [first, last].map(|v| 258 + v as i32 - 64));
+            assert!(unpack(&bits, &[], false, &mut [0]).is_err());
+            assert!(unpack(&bits, &[], false, &mut [0; 3]).is_err());
+        }
+    }
+
+    #[test]
+    fn excessive_leading_zeros_are_invalid_lengths_in_the_forward_lane() {
+        assert!(unpack(&[0, 0, 0x40], &[], false, &mut [0]).is_err());
+    }
+
+    #[test]
+    fn excessive_leading_zeros_are_invalid_lengths_in_the_reverse_lane() {
+        assert!(unpack(&[0x80, 0, 0, 0x60], &[], false, &mut [0; 2]).is_err());
+    }
+
+    #[test]
+    fn forward_long_distances_must_fit_before_conversion_to_offsets() {
+        for bits in [[255, 255, 255, 255, 128], [0, 0, 0, 0, 128]] {
+            assert!(unpack(&bits, &[255], false, &mut []).is_err());
+        }
+    }
+
+    #[test]
+    fn reverse_long_distances_must_fit_before_conversion_to_offsets() {
+        for bits in [[0, 255, 255, 255, 255], [0, 0, 0, 0, 128]] {
+            assert!(unpack(&bits, &[0, 255], false, &mut []).is_err());
         }
     }
 }
