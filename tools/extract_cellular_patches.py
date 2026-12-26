@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
@@ -24,13 +25,7 @@ from replication_schema import main_declarations
 from wire_bits import WireError, column_records, load_net_guids, read_parquet
 
 INPUTS = (*gas.INPUTS, "movement.parquet")
-SOURCES = (
-    "extract_cellular_patches.py", "cellular_grid.py", "cellular_neighbors.py", "cellular_footsteps.py",
-    "cellular_stream.py", "cellular_activity.py", "continuous_effects.py", "continuous_values.py",
-    "movement_evidence.py", "inventory_slots.py", "effect_links.py", "extract_patch_effects.py",
-    "extract_gameplay_effects.py", "gameplay_effects.py", "check_checksum_types.py",
-    "replication_schema.py", "wire_bits.py", "atomic_io.py",
-)
+SOURCES = source_files(__file__)
 CALLS = ("grids", "pulses", "footsteps")
 OUTPUTS = (*CALLS, "causers")
 COUNTS = (

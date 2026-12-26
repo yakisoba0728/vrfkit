@@ -15,6 +15,7 @@ from ability_stream import Stream
 from ability_views import Casts, first_heal
 from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
                        write_line)
+from domain_report import source_files
 import combat_stream
 import extract_health as health
 import health_calls
@@ -22,10 +23,7 @@ from phase_clocks import Timeline
 from wire_bits import WireError
 
 INPUTS = (*health.INPUTS, "events.parquet")
-SOURCES = (*health.SOURCES, "extract_ability_outcomes.py", "ability_bindings.py", "ability_healing.py",
-           "ability_history.py", "ability_stream.py", "ability_totals.py", "ability_updates.py", "ability_views.py",
-           "controlled_pawns.py", "extract_ability_stats.py", "extract_economy.py", "equippable_table.py",
-           "extract_kill_ledger.py", "kill_state.py", "phase_clocks.py", "phase_samples.py", "team_state.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("rounds", "phases", "transitions", "repeats", "clocks", "references", "inventory",
            "updates", "frames", "casts", "changes", "heals")
 COUNTS = (*OUTPUTS, "cast_rows", "verified_frames", "controlled_updates", "extra_zero_arrays", "rejected",

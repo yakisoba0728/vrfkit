@@ -8,7 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 import test_combat_actors as a
 import test_continuous_effects as e
 import test_damage_calls as d
@@ -89,7 +89,8 @@ class ExportTests(TempDirTestCase):
         self.assertEqual(meta["input_sha256_before"], meta["input_sha256_after"])
         for key in tool.INPUTS:
             self.assertEqual(meta["input_sha256_after"][key], hashlib.sha256((src / key).read_bytes()).hexdigest())
-        self.assertEqual(set(meta["source_sha256"]), set(tool.SOURCES))
+        self.assertIn("export_scan.py", meta["source_sha256"])
+        self.assertEqual(meta["source_sha256"], expected_source_hashes(tool.__file__))
         for name in tool.OUTPUTS:
             file = out / (name + ".ndjson")
             raw = file.read_bytes()

@@ -21,6 +21,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from domain_report import source_files
 from wire_bits import Bits as _Bits, WireError, fastarray_header, raw_hex, rows_at, text, text_mask
 
 SCHEMA_VERSION = 2
@@ -223,6 +224,7 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
                            for route, (group, name) in ROUTES.items()},
                 "counts": dict(counts), "rejection_reasons": dict(reasons),
+                "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
                 "extractor_sha256": sha(Path(__file__)), "observations_sha256": sha(output),
                 "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
                 "scope": "Numeric FastArray boundaries; no field names, gameplay meanings, casts, or player attribution."}

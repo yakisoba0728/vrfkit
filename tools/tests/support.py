@@ -1,7 +1,9 @@
 """Shared test scaffolding. Imports nothing from tools/; importing it puts tools/ on sys.path."""
 
+import ast
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -9,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from functools import cache
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +28,27 @@ CONSOLE_CASES = (
 # CPython 3.14 can parse 10,000 levels on a typical stack. Exercise the
 # JSON decoder recursion error without changing the process recursion limit.
 DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+
+@cache
+def expected_source_hashes(script):
+    """Compute receipt inputs independently from the import syntax tree."""
+    pending, found = [Path(script).name], {}
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        raw = (TOOLS / name).read_bytes()
+        found[name] = hashlib.sha256(raw).hexdigest()
+        for node in ast.walk(ast.parse(raw)):
+            if isinstance(node, ast.ImportFrom):
+                names = [node.module]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            pending.extend(f"{n}.py" for n in names if (TOOLS / f"{n}.py").is_file())
+    return found
 
 
 def malformed_manifests(valid):

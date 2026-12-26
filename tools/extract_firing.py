@@ -15,6 +15,7 @@ import pyarrow.compute as pc
 
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import combat_actors as actors
 import combat_stream as stream
 import damage_calls as damage
@@ -29,9 +30,7 @@ import reload_evidence as gear
 from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "movement.parquet")
-SOURCES = (*stream.SOURCES, "extract_firing.py", "location_effects.py", "firing_geometry.py", "firing_motion.py",
-           "firing_context.py", "reload_evidence.py", "extract_input_events.py", "extract_input_actions.py",
-           "input_releases.py", "input_event.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("history", "commands", "buttons", "damage", "points", "shots")
 COUNTS = (
     *OUTPUTS, "rejected", "command_rows", "damage_rows", "location_plays", "location_stops", "other_plays",

@@ -15,6 +15,7 @@ from ability_stream import Stream
 from ability_views import Casts
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
 from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
@@ -33,10 +34,7 @@ from wire_bits import PendingRows, WireError
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
-SOURCES = (*outcomes.SOURCES, "charge_fields.py", "combat_scores.py", "ability_resources.py",
-           "resource_history.py", "resource_intervals.py", "resource_links.py", "resource_stream.py",
-           "resource_timing.py", "resource_forms.py", "resource_respawns.py", "resource_boundaries.py",
-           "extract_ability_resources.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("resources", "snapshots", "missing", "owners", "scores", "deaths", "rounds", "references",
            "inventory", "phases", "clocks", "updates", "casts", "placements", "comparisons", "spending", "cooldowns",
            "respawns", "ultimates", "smoke_limits", "post_death")

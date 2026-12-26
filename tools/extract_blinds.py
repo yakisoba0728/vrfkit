@@ -14,6 +14,7 @@ from ability_stream import Stream
 from ability_views import Casts
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 from blind_assets import CONFIGS
 import blind_bursts
 import blind_casts
@@ -36,13 +37,7 @@ from wire_bits import PendingRows, WireError
 INPUTS = (*outcomes.INPUTS, "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
-SOURCES = (*outcomes.SOURCES, "extract_blinds.py", "blind_assets.py", "blind_manager.py",
-           "blind_history.py", "blind_populations.py", "blind_effects.py", "blind_cues.py", "blind_bursts.py",
-           "blind_sources.py", "blind_targets.py", "blind_casts.py", "blind_geometry.py", "blind_motion.py",
-           "team_history.py", "effect_participants.py", "resource_history.py", "resource_respawns.py",
-           "location_effects.py", "movement_effects.py", "movement_timeline.py", "movement_controls.py", "movement_wire.py",
-           "ability_resources.py", "charge_fields.py", "smoke_geometry.py", "smoke_fields.py", "firing_motion.py",
-           "extract_input_actions.py", "extract_input_events.py", "input_event.py", "input_releases.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("rounds", "phases", "clocks", "inventory", "teams", "references", "updates", "statistics", "amounts",
            "respawns", "ultimates", "source_references", "tracks", "cues", "bursts", "effects", "holds",
            "writes", "entries", "snapshot_writes", "snapshots")

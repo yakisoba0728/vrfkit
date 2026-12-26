@@ -11,7 +11,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 from form_fixtures import Scene
 import test_ability_resources as fields
 import test_combat_actors as people
@@ -140,7 +140,7 @@ class Extract(TempDirTestCase):
             expected.extend("checkpoint_" + v + ".parquet" for v in
                             ("actors", "net_guids", "fields", "export_groups", "export_fields"))
         self.assertEqual(set(doc["input_sha256_before"]), set(expected))
-        self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"extract_ability_resources.py", "resource_history.py", "resource_intervals.py",
                          "resource_timing.py", "resource_links.py", "resource_stream.py", "ability_resources.py",
                          "resource_forms.py", "resource_boundaries.py", "resource_respawns.py",

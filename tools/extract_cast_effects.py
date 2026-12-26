@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
 import extract_ability_stats as stats
@@ -255,10 +256,7 @@ def write(export, stage):
         "point_statuses": Counter(p["status"] for p in index.points),
         "statistics_counts": result["counts"], "state_rejections": dict(evidence.invalid),
         "artifacts_sha256": {name: sha(stage / name) for name in artifacts},
-        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in (
-            "extract_cast_effects.py", "effect_casts.py", "effect_links.py", "inventory_slots.py",
-            "extract_ability_stats.py", "extract_economy.py", "extract_map_targeting.py", "player_identity.py",
-            "extract_recovered_rpcs.py", "recovered_rpcs.py", "rpc_signatures.py")},
+        "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "scope": (f"Same source and round, unique quantized effect location within {SPAWN_MS} ms of spawn, "
                   f"preceding item owner and slot. Map points require exact XY and Z + 65 within {CLICK_MS} ms. "
                   "Order counts observed casts only. The context word never selects the match."),

@@ -1,12 +1,11 @@
 """End-to-end patch, movement, one-shot and gameplay-effect comparisons."""
 import json
-from pathlib import Path
 from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 from atomic_io import sha256_file
 from cellular_fixtures import BUILD, FOOT, OPEN, OPEN_PC, P, PAWN, REG, SCHEMA, footstep, grid, pulse, sample
 import extract_cellular_patches as app
@@ -70,7 +69,7 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(doc["replay_build"], BUILD + "13.01")
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(doc["input_sha256_before"], {k: sha256_file(src / k) for k in app.INPUTS})
-        self.assertEqual(doc["source_sha256"], {k: sha256_file(Path(app.__file__).with_name(k)) for k in app.SOURCES})
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(app.__file__))
         self.assertEqual(doc["effect_receipt_sha256"], sha256_file(dest / "effects" / "receipt.json"))
         self.assertEqual(doc["output_sha256"], {k + ".ndjson": sha256_file(dest / (k + ".ndjson")) for k in data})
         expected = dict(grids=1, pulses=2, footsteps=2, causers=2, selected_rows=28, rejected=0,

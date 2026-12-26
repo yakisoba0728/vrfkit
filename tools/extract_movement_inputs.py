@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from domain_report import source_files
 from effect_links import witness
 import movement_controls as controls
 import movement_cues as cues
@@ -27,12 +28,7 @@ from wire_bits import WireError, load_net_guids
 INPUTS = ("manifest.json", "movement.parquet", "actors.parquet", "net_guids.parquet", "fields.parquet")
 COMPANION = "movement_inputs.parquet"
 OUTPUTS = (COMPANION, "writes.ndjson", "cues.ndjson", "markers.ndjson")
-SOURCES = (
-    "extract_movement_inputs.py", "movement_wire.py", "movement_controls.py", "movement_timeline.py",
-    "movement_cues.py", "movement_cue_routes.py", "movement_evidence.py", "continuous_effects.py",
-    "continuous_values.py", "inventory_slots.py", "replication_schema.py", "effect_links.py",
-    "wire_bits.py", "atomic_io.py",
-)
+SOURCES = source_files(__file__)
 COUNTS = (
     "moves", "rejected_moves", "body_moves", "partial_moves", "optional_bytes", "variant_flags",
     "neutral_inputs", "vertical_inputs", "writes", "cues", "markers", "selected_fields",

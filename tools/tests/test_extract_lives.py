@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli
 import extract_lives as tool
 from life_fixtures import BASE, CNC, PS, RESET, reset, revive
 from temporary_fixtures import DIRECT, POINT, fixture as temporary, make
@@ -185,7 +185,7 @@ class LifeReport(TempDirTestCase):
         self.assertEqual(bool(reasons), bool(bad))
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         self.assertEqual(set(receipt["input_sha256_before"]), {p.name for p in src.iterdir()})
-        self.assertEqual(set(receipt["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(receipt["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertEqual(len(tool.SOURCES), len(set(tool.SOURCES)))
         self.assertTrue({"extract_lives.py", "life_damage.py", "life_reports.py", "life_events.py", "life_links.py",
                          "life_calls.py", "life_stream.py", "life_history.py", "life_snapshots.py", "life_motion.py",

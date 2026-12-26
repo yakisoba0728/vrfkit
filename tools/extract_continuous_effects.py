@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
@@ -111,10 +112,7 @@ def write(export, stage):
             write_line(beam, update)
     return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "rejection_reasons": reasons,
             "output_sha256": {name: sha(stage / name) for name in OUTPUTS},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in (
-                "extract_continuous_effects.py", "continuous_tracks.py", "continuous_effects.py", "continuous_values.py",
-                "reload_evidence.py", "effect_links.py", "inventory_slots.py", "movement_evidence.py",
-                "wire_bits.py", "replication_schema.py", "atomic_io.py")}}
+            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)}}
 
 
 def extract(export, out):

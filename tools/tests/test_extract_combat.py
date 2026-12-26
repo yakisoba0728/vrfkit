@@ -7,7 +7,7 @@ import unittest
 
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, rewrite_parquet, run_cli, write_rows
+from support import TempDirTestCase, expected_source_hashes, rewrite_parquet, run_cli, write_rows
 import test_combat_actors as a
 from test_combat_kills import DECL, GROUP, REGISTRY, killdata
 import test_combat_reports as r
@@ -15,7 +15,6 @@ from test_combat_scores import death
 import test_damage_calls as d
 from wire_fixtures import FIELD_SCHEMA, field_row
 import domain_report
-from domain_report import source_files
 import extract_combat as tool
 
 
@@ -75,7 +74,7 @@ class ExportTests(TempDirTestCase):
         self.assertEqual([doc["counts"], doc["rejection_reasons"]], list(map(json.loads, stdout.splitlines())))
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_after"]), set(tool.INPUTS))
-        self.assertEqual(set(doc["source_sha256"]), set(source_files(tool.__file__)))
+        self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertEqual(set(doc["output_sha256"]), {k + ".ndjson" for k in tool.OUTPUTS})
         for path in out.iterdir():
             raw = path.read_bytes()

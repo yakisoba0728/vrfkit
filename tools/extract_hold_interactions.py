@@ -19,6 +19,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from effect_links import witness
 import extract_gameplay_effects as effects
 import extract_input_actions as actions
@@ -359,10 +360,7 @@ def write(export, stage, *, with_effects=False):
         "effect_counts": effect_counts,
         "rejection_reasons": dict(reasons), "input_association_errors": dict(association_errors),
         "artifacts_sha256": hashes,
-        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
-            "extract_hold_interactions.py", "hold_interactions.py", "effect_links.py", "extract_input_actions.py",
-            "extract_input_events.py", "input_event.py", "inventory_slots.py", "wire_bits.py",
-            "replication_schema.py")},
+        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in source_files(__file__)},
         "scope": "Main-stream holds. Same-time inputs and point writes do not establish credit.",
     }
 

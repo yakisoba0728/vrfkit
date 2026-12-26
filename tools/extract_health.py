@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
+from domain_report import source_files
 import combat_stream as stream
 from continuous_effects import split_calls
 from damage_arrays import LIFE
@@ -23,8 +24,7 @@ from health_sources import BODY, TIME, Sources
 from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
-SOURCES = (*stream.SOURCES, "extract_health.py", "health_calls.py", "health_history.py", "health_sources.py",
-           "reload_evidence.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("calls", "history", "links", "balances", "sweeps", "intervals")
 COUNTS = (*OUTPUTS, "selected_rows", "rejected", "call_rows", "placed_heals",
           "compared_amounts", "different_amounts", "recipients", "senders", "controllers", "origins",

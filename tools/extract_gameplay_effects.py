@@ -14,6 +14,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
@@ -311,6 +312,7 @@ def _write(export, stage, pending):
         "schema_version": 1, "replay_build": build, "counts": dict(counts), "routes": routes,
         "attribute_bindings": bindings,
         "rejection_reasons": dict(reasons),
+        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "extractor_sha256": sha(Path(__file__)),
         "decoder_sha256": sha(Path(__file__).with_name("gameplay_effects.py")),
         "schema_reader_sha256": sha(Path(__file__).with_name("replication_schema.py")),

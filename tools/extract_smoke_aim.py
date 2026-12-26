@@ -11,6 +11,7 @@ from collections import Counter
 from ability_resources import AMOUNT, TARGETING
 from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import combat_stream
 import extract_ability_resources as resources
 from smoke_aim import Aim, ZONE_WINDOW
@@ -22,10 +23,7 @@ import smoke_steps
 import smoke_stream
 
 INPUTS = (*resources.INPUTS, "movement.parquet")
-SOURCES = (*resources.SOURCES, "effect_casts.py", "extract_input_actions.py", "extract_input_events.py",
-           "input_event.py", "input_releases.py", "firing_motion.py", "smoke_fields.py", "smoke_geometry.py",
-           "smoke_steps.py", "smoke_links.py", "smoke_flights.py", "smoke_stream.py", "smoke_inputs.py",
-           "smoke_aim.py", "extract_smoke_aim.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("observations", "steps", "inputs", "states", "controls", "releases", "aim",
            "projectiles", "zones", "paths", "shields")
 COUNTS = (*OUTPUTS, "rejected", "resource_rejected", "controller_calls", "input_rejected", "snapshot_steps",

@@ -36,6 +36,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
+from domain_report import source_files
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
                        iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
@@ -504,6 +505,7 @@ def _write(export_dir: Path, stage: Path, collect) -> dict:
             "cnc_group": {str(h): list(i) for h, i in sorted(schema.cnc.items())},
             "cnc_declared_slots": schema.cnc_slots, "schema_error": schema.error,
             "resolved_names": resolved_names(schema)},
+        "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in source_files(__file__)},
         "extractor_sha256": sha(Path(__file__)),
         "wire_bits_sha256": sha(Path(__file__).with_name("wire_bits.py")),
         "windows_sha256": sha(stage / "windows.ndjson"),

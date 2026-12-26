@@ -13,11 +13,6 @@ from wire_bits import WireError, load_net_guids, text_mask
 
 COORDS = ("time_ms", "packet_id", "actor_net_guid", "channel_index", "object_net_guid")
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet")
-SOURCES = ("combat_stream.py", "combat_actors.py", "combat_reports.py", "damage_calls.py", "damage_arrays.py",
-           "force_damage.py", "continuous_effects.py", "continuous_values.py", "check_unique_ids.py",
-           "effect_links.py", "extract_section_observations.py", "extract_kill_observations.py",
-           "hold_interactions.py", "inventory_slots.py", "movement_evidence.py", "player_identity.py",
-           "replication_schema.py", "wire_bits.py", "atomic_io.py")
 
 
 def roster(export):

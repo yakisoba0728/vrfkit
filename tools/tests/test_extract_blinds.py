@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 from blind_report_fixtures import actors, checkpoint, fixture
 import test_phase_samples as clocks
 from test_resource_respawns import respawn
@@ -44,7 +44,7 @@ class BlindReport(TempDirTestCase):
             inputs.update("checkpoint_"+x+".parquet" for x in ("actors", "net_guids", "fields",
                                                                 "export_groups", "export_fields"))
         self.assertEqual(set(receipt["input_sha256_before"]), inputs)
-        self.assertEqual(set(receipt["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(receipt["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"blind_assets.py", "blind_bursts.py", "blind_history.py", "blind_manager.py",
                          "blind_cues.py", "blind_motion.py", "blind_geometry.py", "blind_casts.py",
                          "ability_views.py", "ability_stream.py", "blind_targets.py", "blind_effects.py",

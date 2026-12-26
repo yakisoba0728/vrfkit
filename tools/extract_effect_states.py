@@ -11,6 +11,7 @@ from collections import Counter
 
 from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
                        strict_json_loads, write_line)
+from domain_report import source_files
 import charge_fields as charge
 import combat_stream
 import communication_calls as voice
@@ -33,11 +34,7 @@ import team_state as team
 from wire_bits import WireError
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet")
-SOURCES = (*combat_stream.SOURCES, "extract_effect_states.py", "charge_fields.py", "communication_calls.py",
-           "communication_links.py", "controlled_pawns.py", "effect_charge.py", "effect_custody.py",
-           "effect_participants.py", "effect_projectiles.py", "effect_records.py", "effect_snapshots.py",
-           "effect_sources.py", "effect_stream.py", "effect_timeline.py", "effect_updates.py",
-           "location_effects.py", "reload_evidence.py", "spike_calls.py", "team_history.py", "team_state.py")
+SOURCES = source_files(__file__)
 OUTPUTS = ("commands", "snapshots", "communications", "spike", "history", "links", "custody", "unmatched_haloes",
            "releases", "charges", "plants", "attempts", "registrations", "signals", "pings", "unmatched_pulses")
 COUNTS = (*OUTPUTS, "rejected", "selected_rows", "command_rows", "snapshot_rows", "communication_rows",

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 import test_ability_resources as gear
 import test_combat_actors as people
 import test_extract_ability_outcomes as views
@@ -138,7 +138,7 @@ class SmokeReport(TempDirTestCase):
         self.assertEqual(r["resource_receipt_sha256"], views.sha((out / "resources" / "receipt.json").read_bytes()))
         self.assertEqual(r["windows_ms"], dict(shift=2000, control=64, spend=80, cast=750,
                                                 zone=5000, open_delay=1000, open_tolerance=50))
-        self.assertEqual(set(r["source_sha256"]), set(tool.SOURCES))
+        self.assertEqual(r["source_sha256"], expected_source_hashes(tool.__file__))
         self.assertTrue({"smoke_stream.py", "smoke_links.py", "smoke_steps.py", "smoke_inputs.py",
                          "smoke_flights.py", "smoke_aim.py", "extract_smoke_aim.py", "smoke_geometry.py",
                          "smoke_fields.py", "extract_input_actions.py", "input_event.py", "firing_motion.py",
