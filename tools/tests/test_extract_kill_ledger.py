@@ -95,6 +95,30 @@ class IdentityTests(unittest.TestCase):
         index=ActorIdentityIndex([actor(),actor(5,2)],[(0,prop())])
         self.assertEqual(index.resolve(100,30)['status'],'lifecycle_time_regression')
 
+    def test_both_clocks_must_advance_across_lifetime_and_mapping_history(self):
+        rows = [actor(10, 4), actor(20, 2, "dormant")]
+        index = ActorIdentityIndex(rows, [(0, prop(11, 5))])
+        self.assertEqual(index.resolve(100, 30)["status"], "lifecycle_time_regression")
+        for newer in (prop(15, 1), prop(None, 4), prop(20, None), prop(5, 3)):
+            with self.subTest(newer=newer):
+                index = ActorIdentityIndex([actor()], [(0, prop(12, 2)), (1, newer)])
+                self.assertEqual(index.resolve(100, 30)["status"], "ambiguous_player_state")
+        index = ActorIdentityIndex([actor(10, 3)], [(0, prop(11, 2))])
+        self.assertNotEqual(index.resolve(100, 30)["status"], "resolved")
+
+    def test_mapping_rejects_equal_numeric_foreign_types_and_different_channels(self):
+        for rows, write in (([actor(guid=100.)], prop()), ([actor()], prop(actor_net_guid=100.)),
+                            ([actor()], prop(packet=1.)), ([actor()], prop(time=10.))):
+            with self.subTest(rows=rows, write=write), self.assertRaises(InputError):
+                ActorIdentityIndex(rows, [(0, write)]).resolve(100, 20)
+        lifecycle = [actor() | {"channel_index": 3}, actor(20, 2, "dormant") | {"channel_index": 3},
+                     actor(30, 3) | {"channel_index": 4}]
+        valid = prop(12, 1, channel_index=3)
+        for channel, status in ((3, "ambiguous_player_state"), (4, "resolved")):
+            index = ActorIdentityIndex(lifecycle, [(0, valid), (1, prop(31, 4, 22, channel_index=channel))])
+            self.assertEqual(index.resolve(100, 40)["status"], status)
+            self.assertEqual(index.resolve(100, 25)["player_state_ref"], 20)
+
     def test_nullable_and_missing_raw_evidence_is_structured(self):
         for row in (prop(bit_count=None), prop(bit_count='8'),
                     prop(raw_bits=None), prop(raw_bits='ab')):
@@ -320,6 +344,22 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(run.returncode,1,run.stderr)
         self.assertIn('outside the measured KillData set',run.stderr)
         self.assertFalse(out.exists())
+
+    def test_payload_labels_preserve_damaged_event_group_rows(self):
+        for i, stream in enumerate(("round_start_events", "death_events")):
+            export = make_export(self.tmp() / "replay")
+            path = export / "events.parquet"
+            table = read_parquet(path)
+            rows = table.to_pylist()
+            rows[i]["group"] = "unrelated"
+            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+            result = tool.extract(export)
+            with self.subTest(stream=stream):
+                self.assertEqual(result["counts"]["matched_pairs"], 0)
+                self.assertEqual(len(result[stream]), 1)
+                self.assertEqual(result[stream][0]["event_row_ordinal"], i)
+                self.assertEqual(result[stream][0]["payload_issue"], "payload_group")
+                self.assertEqual(result[stream][0]["raw_payload_hex"], rows[i]["raw_payload"].hex())
 
     def test_missing_raw_event_is_retained_unjoined(self):
         t = self.tmp()

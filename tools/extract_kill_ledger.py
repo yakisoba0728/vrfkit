@@ -16,13 +16,16 @@ import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
 from domain_lifetimes import Dormancy
 from domain_report import source_files
-from wire_bits import InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
+from export_scan import is_u32
+from wire_bits import (InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet,
+                       require_u32_keys, text_mask, valid_window)
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
 #: This file and the modules it runs, hashed as provenance and refused as --out.
 SOURCE_NAMES = source_files(__file__)
 DEATH_NAME = 'EReplayEventGroup::CharacterDeath'
+ROUND_NAME = 'EReplayEventGroup::RoundStart'
 IDENTITY_STATUSES = (
     'resolved', 'absent_reference', 'null_reference', 'lifecycle_time_regression',
     'event_time_lifecycle_boundary', 'no_prior_actor_open', 'ambiguous_actor_lifecycle',
@@ -43,13 +46,18 @@ class ActorIdentityIndex:
         dormancy, last = Dormancy(), {}
         for ordinal, row in enumerate(actors):
             guid = row['actor_net_guid']
+            if guid is None:
+                continue
+            require_u32_keys(ordinal, row, "actors", "actor_net_guid")
+            if "channel_index" in row:
+                require_u32_keys(ordinal, row, "actors", "channel_index")
             if row['event'] not in ('open', 'close', 'dormant'):
                 raise InputError('unknown actor lifecycle event')
             coordinate = (row['time_ms'], row['packet_id'])
-            if type(coordinate[0]) is not int or type(coordinate[1]) is not int:
+            if not all(map(is_u32, coordinate)):
                 self.invalid_order.add(guid)
                 continue
-            if guid in last and coordinate < last[guid]:
+            if guid in last and (coordinate[0] < last[guid][0] or coordinate[1] < last[guid][1]):
                 self.invalid_order.add(guid)
             last[guid] = coordinate
             event = row["event"]
@@ -57,19 +65,25 @@ class ActorIdentityIndex:
             if event == "dormant":
                 continue
             previous = self.lifecycle[guid]
+            channel = (*coordinate, row.get("channel_index"))
             if woke:
                 if previous[-1]["event"] == "open" and previous[-1]["class_path"] == row["class_path"]:
+                    previous[-1]["channels"].append(channel)
                     self.wakes += 1
                     continue
                 event = "conflict"
             previous.append({'coordinate': coordinate,
                              'event': event, 'class_path': row['class_path'],
-                             'source_row': ordinal})
+                             'source_row': ordinal, 'channels': [channel]})
         for ordinal, row in player_states:
             if row['field_name'] != 'PlayerState' or row['object_net_guid'] is not None:
                 continue
+            require_u32_keys(ordinal, row, "fields", "actor_net_guid")
+            for key in ("time_ms", "packet_id", "channel_index"):
+                if row.get(key) is not None:
+                    require_u32_keys(ordinal, row, "fields", key)
             value = row['value_i64']
-            if value is not None and (type(value) is not int or not 0 <= value <= 0xffffffff):
+            if value is not None and not is_u32(value):
                 raise InputError('PlayerState column is not a u32 reference')
             self.properties[row['actor_net_guid']].append(dict(row, source_row=ordinal))
 
@@ -81,6 +95,8 @@ class ActorIdentityIndex:
 
         if guid is None:
             return unresolved('absent_reference')
+        if not is_u32(guid) or not is_u32(timestamp):
+            raise InputError('invalid event identity coordinates')
         if guid == 0:
             return unresolved('null_reference')
         if guid in self.invalid_order:
@@ -101,15 +117,13 @@ class ActorIdentityIndex:
         result.update(actor_class=opened['class_path'], actor_open_row=opened['source_row'])
         if not (opened['class_path'] or '').startswith('/Game/Characters/'):
             return unresolved('non_character_actor')
-        samples = [x for x in self.properties.get(guid, [])
-                   if x['group_path'] == opened['class_path']
-                   and type(x['time_ms']) is int and type(x['packet_id']) is int
-                   and (x['time_ms'], x['packet_id']) >= opened['coordinate']
-                   and x['time_ms'] <= timestamp]
+        samples, uncertain = self._mappings(guid, opened, timestamp)
         if any(x['time_ms'] == timestamp for x in samples):
             return unresolved('event_time_mapping_boundary')
         if not samples:
             return unresolved('no_prior_player_state')
+        if uncertain:
+            return unresolved('ambiguous_player_state')
         latest = max((x['time_ms'], x['packet_id']) for x in samples)
         latest_rows = [x for x in samples if (x['time_ms'], x['packet_id']) == latest]
         values = {x['value_i64'] for x in latest_rows}
@@ -120,18 +134,36 @@ class ActorIdentityIndex:
                       mapping_time_ms=latest[0], mapping_packet_id=latest[1])
         if value is None:
             return unresolved('untyped_player_state')
-        if type(value) is not int or not 0 <= value <= 0xffffffff:
-            raise InputError('PlayerState is not a u32 reference')
         for row in latest_rows:
             if any(row[k] is not None for k in ('value_f64', 'value_bool', 'value_str')):
                 raise InputError('PlayerState has conflicting typed columns')
             raw, bits = row.get('raw_bits'), row.get('bit_count')
-            if (type(bits) is not int or bits < 0 or not isinstance(raw, bytes)
-                    or len(raw) != (bits+7)//8 or exact_ref(raw, bits) != value):
+            if not valid_window(raw, bits) or exact_ref(raw, bits) != value:
                 raise InputError('PlayerState typed value disagrees with raw reference')
         if value == 0:
             return unresolved('null_player_state')
         return dict(result, player_state_ref=value, status='resolved')
+
+    def _mappings(self, guid, opened, timestamp):
+        """Do not resolve through a malformed mapping or a wake on a different channel."""
+        start, first = opened["coordinate"]
+        rows, uncertain = [], False
+        for row in self.properties.get(guid, ()):
+            time, packet = row["time_ms"], row["packet_id"]
+            if row["group_path"] != opened["class_path"] or time is not None and time > timestamp:
+                continue
+            if time is None or packet is None:
+                uncertain = True
+                continue
+            if time < start or packet < first:
+                uncertain |= time > start or packet > first
+                continue
+            channel = next(c for t, p, c in reversed(opened["channels"]) if t <= time and p <= packet)
+            if (channel is not None and row.get("channel_index") != channel
+                    or rows and (time < rows[-1]["time_ms"] or packet < rows[-1]["packet_id"])):
+                uncertain = True
+            rows.append(row)
+        return rows, uncertain
 
 
 def validate_event_payload(row, word_count, expected_tag, expected_name):
@@ -185,9 +217,9 @@ def validate_death_payload(row):
 
 def resolve_round(rounds, timestamp):
     """Use one strictly prior validated round start; never infer event order."""
-    if type(timestamp) is not int:
+    if not is_u32(timestamp):
         return {'status':'invalid_event_time', 'round_number':None}
-    if any(type(row['time1']) is not int for row in rounds):
+    if any(not is_u32(row['time1']) for row in rounds):
         return {'status':'unorderable_round', 'round_number':None}
     if any(row['time1'] == timestamp for row in rounds):
         return {'status':'event_time_round_boundary', 'round_number':None}
@@ -236,10 +268,46 @@ def match_deaths(deaths, complete_main):
 
 def player_state_rows(path):
     """Preserve physical field ordinals while selecting top-level properties."""
-    columns = ['actor_net_guid','object_net_guid','group_path','field_name','time_ms','packet_id',
+    columns = ['actor_net_guid','object_net_guid','group_path','field_name','time_ms','packet_id','channel_index',
                'value_i64','value_f64','value_bool','value_str','raw_bits','bit_count']
     return list(iter_selected(path, columns, lambda b: pc.and_(
         text_mask(b, 'field_name', pc.equal, 'PlayerState'), pc.is_null(b['object_net_guid']))))
+
+
+def _event(row, **metadata):
+    record = dict(row, **metadata)
+    record["raw_payload_hex"] = raw_hex(record.pop("raw_payload"))
+    if type(record.get("payload_seconds")) is float and not math.isfinite(record["payload_seconds"]):
+        record["payload_seconds"] = None
+    return record
+
+
+def _events(events, identity, counts):
+    rounds, deaths = [], []
+    for i, row in enumerate(events):
+        if row["group"] == "roundStarted" or row["payload_name"] == ROUND_NAME:
+            issue = validate_event_payload(row, 1, 2, ROUND_NAME) if row["group"] == "roundStarted" else "payload_group"
+            rounds.append(_event(row, event_row_ordinal=i, payload_issue=issue))
+    for i, row in enumerate(events):
+        if row["group"] != "characterDeath" and row["payload_name"] != DEATH_NAME:
+            continue
+        issue = validate_death_payload(row) if row["group"] == "characterDeath" else "payload_group"
+        sides = []
+        for side, guid in (("killer", row["word0"]), ("victim", row["word1"])):
+            result = (identity.resolve(guid, row["time1"]) if issue is None else
+                      {"status": "unvalidated_payload", "pawn_ref": guid, "player_state_ref": None})
+            counts[side + ":" + result["status"]] += 1
+            sides.append(result)
+        killer, victim = sides
+        relation = "unresolved"
+        if killer["status"] == victim["status"] == "resolved":
+            same = killer["player_state_ref"] == victim["player_state_ref"]
+            relation = "same_player_state" if same else "distinct_player_states"
+        record = _event(row)
+        record.update(event_row_ordinal=i, payload_issue=issue, killer_identity=killer, victim_identity=victim,
+                      identity_relation=relation, round_identity=resolve_round(rounds, row["time1"]))
+        deaths.append(record)
+    return rounds, deaths
 
 
 def extract(export):
@@ -255,37 +323,10 @@ def extract(export):
     actor_rows = list(column_records(read_parquet(export / 'actors.parquet', use_threads=False)))
     identity = ActorIdentityIndex(actor_rows, player_state_rows(export / 'fields.parquet'))
     del actor_rows
-    deaths = []
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
     event_rows = list(column_records(read_parquet(export / 'events.parquet', use_threads=False)))
-    rounds = []
-    for ordinal, row in enumerate(event_rows):
-        if row['group'] == 'roundStarted':
-            record = dict(row, event_row_ordinal=ordinal,
-                          payload_issue=validate_event_payload(row, 1, 2, 'EReplayEventGroup::RoundStart'))
-            record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
-            if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
-                record['payload_seconds'] = None
-            rounds.append(record)
-    for ordinal,row in enumerate(event_rows):
-        if row['group'] != 'characterDeath':
-            continue
-        issue = validate_death_payload(row)
-        killer = identity.resolve(row['word0'],row['time1']) if issue is None else {'status':'unvalidated_payload','pawn_ref':row['word0'],'player_state_ref':None}
-        victim = identity.resolve(row['word1'],row['time1']) if issue is None else {'status':'unvalidated_payload','pawn_ref':row['word1'],'player_state_ref':None}
-        identity_counts['killer:'+killer['status']] += 1
-        identity_counts['victim:'+victim['status']] += 1
-        same = killer['player_state_ref'] == victim['player_state_ref']
-        relation = ('same_player_state' if same else 'distinct_player_states') if killer['status'] == victim['status'] == 'resolved' else 'unresolved'
-        record = dict(row)
-        record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
-        if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
-            record['payload_seconds'] = None
-        record.update(event_row_ordinal=ordinal,payload_issue=issue,killer_identity=killer,
-                      victim_identity=victim,identity_relation=relation,
-                      round_identity=resolve_round(rounds,row['time1']))
-        deaths.append(record)
+    rounds, deaths = _events(event_rows, identity, identity_counts)
     del event_rows
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]

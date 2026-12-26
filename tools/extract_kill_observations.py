@@ -5,16 +5,21 @@ members remain null and all three serialized clocks remain independent.
 """
 
 from __future__ import annotations
-import hashlib, math, struct
+from collections import defaultdict
 from contextlib import closing
+import hashlib
+import math
 from pathlib import Path
+import struct
+
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from domain_report import TOOLS, source_files
-from export_scan import declaration_members, grouped_declarations
-from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
-                       parse_array, read_parquet, text_mask, weapon_theme)
+from export_scan import declaration_members, grouped_declarations, is_u32
+from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, field_scope, iter_selected,
+                       parse_array, read_parquet, remember_checkpoint, text_mask, uint32_column, valid_window,
+                       weapon_theme)
 
 SCHEMA_VERSION = 1
 SOURCES = [TOOLS / name for name in source_files(__file__)]
@@ -23,35 +28,11 @@ PARENT = ("KillData", 1493759848)
 #: Builds whose KillData identities and values were measured (not the parser's
 #: supported builds): any other build fails in declarations() before a row is
 #: read, even when its names and checksums agree.
-MEASURED_BUILDS = {
-    # 12.10, 12.11 and 13.00 export no KillData children.
-    "++Ares-Core+release-11.06",
-    "++Ares-Core+release-11.07",
-    "++Ares-Core+release-11.08",
-    "++Ares-Core+release-11.09",
-    "++Ares-Core+release-11.10",
-    "++Ares-Core+release-11.11",
-    "++Ares-Core+release-12.00",
-    "++Ares-Core+release-12.01",
-    "++Ares-Core+release-12.02",
-    "++Ares-Core+release-12.03",
-    "++Ares-Core+release-12.04",
-    "++Ares-Core+release-12.05",
-    "++Ares-Core+release-12.06",
-    "++Ares-Core+release-12.07",
-    "++Ares-Core+release-12.08",
-    "++Ares-Core+release-12.09",
-    "++Ares-Core+release-13.01",
-    "++Ares-Core+release-13.02",
-    "++Ares-Core+release-13.04",
-    "++Ares-Core+release-13.05",
-    "++Ares-Core+release-13.06",
-    "++Ares-Core+release-13.08",
-    "++Ares-Core+release-13.09",
-    "++Ares-Core+release-13.10",
-    "++Ares-Core+release-13.11",
-    "++Ares-Core+release-china-13.11",
-}
+MEASURED_BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
+    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02", "12.03",
+    "12.04", "12.05", "12.06", "12.07", "12.08", "12.09", "13.01", "13.02", "13.04", "13.05",
+    "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11",
+))
 DECL = {
     3: ("Victim", 3990035472),
     4: ("KillingEquippableClass", 2071131011),
@@ -120,36 +101,32 @@ def declarations(export):
 
 
 def scoped_refs(export, table):
-    if table == "fields":
-        actors = set(
-            read_parquet(
-                export / "actors.parquet", columns=["actor_net_guid"], use_threads=False
-            )["actor_net_guid"].to_pylist()
-        )
-        guids = set(
-            read_parquet(
-                export / "net_guids.parquet", columns=["net_guid"], use_threads=False
-            )["net_guid"].to_pylist()
-        )
-        return {None: (actors, guids)}
-    from collections import defaultdict
-
+    """Resolve only exact integer references in the field's own population."""
+    prefix = "checkpoint_" if table == "checkpoint_fields" else ""
     out = defaultdict(lambda: (set(), set()))
-    sources = (("checkpoint_actors", "actor_net_guid"), ("checkpoint_net_guids", "net_guid"))
-    for i, (file, name) in enumerate(sources):
-        data = read_parquet(export / f"{file}.parquet", columns=["checkpoint_index", name])
-        for scope, value in zip(column_values(data["checkpoint_index"]), column_values(data[name]),
-                                strict=True):
+    for i, (source, name) in enumerate((("actors", "actor_net_guid"), ("net_guids", "net_guid"))):
+        stem = prefix + source
+        columns = ["checkpoint_index", name] if prefix else [name]
+        data = read_parquet(export / f"{stem}.parquet", columns=columns)
+        ids = column_values(uint32_column(data[name], name, stem))
+        if not prefix:
+            out[None][i].update(ids)
+            continue
+        scopes = uint32_column(data["checkpoint_index"], "checkpoint_index", stem)
+        if scopes.null_count:
+            raise InputError(f"{stem}: null checkpoint_index")
+        for scope, value in zip(column_values(scopes), ids, strict=True):
             out[scope][i].add(value)
     return out
 
 
 def selected(path):
     def mask(batch):
-        group = text_mask(batch, "group_path", pc.equal, GROUP)
-        field = text_mask(batch, "field_name", pc.match_substring_regex, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$")
-        return pc.and_(group, field)
-    return iter_selected(path, None, mask, probe_columns=["group_path", "field_name"],
+        # A corrupted label must not remove an entire serialized update.
+        named = text_mask(batch, "field_name", pc.starts_with, "KillData")
+        return pc.or_kleene(named, pc.equal(batch["compatible_checksum"], PARENT[1]))
+
+    return iter_selected(path, None, mask, probe_columns=["field_name", "compatible_checksum"],
                          batch_size=16384)
 
 
@@ -215,182 +192,123 @@ def extract_table(export, table, declared, refs):
         return extract_rows(rows, table, declared, refs)
 
 
+def assistant_leaves(raw, width):
+    """An observed assistant list is complete and ordered, even when empty."""
+    size, _, leaves = parse_array(raw, width, {7}, canonical=True)
+    if len(leaves) != size or any(i != j for j, (i, _, _, _) in enumerate(leaves)):
+        raise InputError("KillData assistant order differs from raw array")
+    return leaves
+
+
+def _leaves(parent, declaration, table):
+    _, count, parts = parse_array(parent["raw_bits"], parent["bit_count"], canonical=True)
+    if len({index for index, *_ in parts}) != count:
+        raise InputError(f"{table}: empty KillData element")
+    for index, handle, width, raw in parts:
+        if handle == 7 or handle not in DECL:
+            raise InputError(f"{table}: unexpected KillData handle {handle}")
+        if declaration.get(handle) != DECL[handle]:
+            raise InputError(f"{table}: declaration mismatch for observed handle {handle}")
+        name = f"KillData[{index}].{DECL[handle][0]}"
+        yield index, handle, width, raw, name, None
+        if handle == 6:
+            if declaration.get(7) != DECL[7]:
+                raise InputError(f"{table}: nested declaration mismatch")
+            for j, h, w, data in assistant_leaves(raw, width):
+                yield index, h, w, data, f"{name}[{j}].AssistingPlayers", j
+
+
+# The ledger retains untimed observations as unmatched. Validate every present
+# coordinate before comparing it, including optional clocks and channel numbers.
+_COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+           "checkpoint_index", "checkpoint_id")
+
+
+def _coordinates(row, table):
+    scope = row.get("checkpoint_index")
+    if ((scope is None) != (table == "fields") or not field_scope(row, scope) or row["group_path"] != GROUP
+            or not is_u32(row["handle"]) or not is_u32(row["actor_net_guid"]) or not is_u32(row["object_net_guid"])
+            or any(row[k] is not None and not is_u32(row[k]) for k in ("time_ms", "packet_id", "channel_index"))):
+        raise InputError(f"{table}: invalid KillData scope/coordinates")
+    return tuple(row.get(k) for k in _COORDS)
+
+
+def _members(pending, ordinal, parent, declaration, table, refs, counts):
+    expected = list(_leaves(parent, declaration, table))
+    if len(pending) != len(expected):
+        raise InputError(f"{table}: child count before parent differs from raw array")
+    first = ordinal - len(expected)
+    coordinates = _coordinates(parent, table)
+    elements = {}
+    for offset, ((j, actual), (index, handle, width, raw, name, nested)) in enumerate(
+            zip(pending, expected, strict=True)):
+        if j != first + offset:
+            raise InputError(f"{table}: child is not physically adjacent to parent")
+        if (actual["field_name"] != name or actual["handle"] != handle or actual["compatible_checksum"] is not None
+                or not valid_window(actual["raw_bits"], actual["bit_count"], width) or actual["raw_bits"] != raw):
+            raise InputError(f"{table}: emitted child differs from parent raw window")
+        if _coordinates(actual, table) != coordinates:
+            raise InputError(f"{table}: child scope/coordinates differ from parent")
+        if index not in elements:
+            elements[index] = (dict.fromkeys(MEMBERS.values()), {}, [])
+        item, windows, assistants = elements[index]
+        if nested is None:
+            validate_direct(actual, handle, raw, width)
+            item[MEMBERS.get(handle, "assisting_players_raw")] = value(actual, handle)
+            windows[DECL[handle][0]] = {"handle": handle, "bit_count": width, "raw_bits_hex": raw.hex()}
+        else:
+            ref = exact_ref(raw, width)
+            if (type(actual["value_i64"]) is not int or actual["value_i64"] != ref
+                    or any(actual[x] is not None for x in ("value_f64", "value_bool", "value_str"))):
+                raise InputError(f"{table}: assistant ObjectNetGuid typing mismatch")
+            assistants.append({"element_index": nested, "ref": ref, "actor_resolution": resolve(ref, refs[0], "actor"),
+                               "raw_bits_hex": raw.hex(), "bit_count": width})
+            counts["assistant_refs"] += 1
+            counts["unresolved_actor_refs"] += ref != 0 and ref not in refs[0]
+    for index, (item, windows, assistants) in elements.items():
+        for key, known, kind, counter in (
+                ("victim_ref", refs[0], "actor", "unresolved_actor_refs"),
+                ("killing_equippable_class_ref", refs[1], "net_guid", "unresolved_guid_refs"),
+                ("damage_type_ref", refs[1], "net_guid", "unresolved_guid_refs")):
+            ref = item[key]
+            item[key + "_resolution"] = resolve(ref, known, kind)
+            counts[counter] += ref not in (None, 0) and ref not in known
+        item["assisting_players"] = assistants if "assisting_players_raw" in item else None
+        item["raw_members"] = windows
+        yield index, item, windows.keys() >= REQUIRED
+
+
 def extract_rows(rows, table, declared, refs):
     """Validate ordered physical rows, including the children before each parent."""
-    observations = []
-    pending = []
-    counts = {
-        "parent_rows": 0,
-        "element_updates": 0,
-        "partial_updates": 0,
-        "assistant_refs": 0,
-        "unresolved_actor_refs": 0,
-        "unresolved_guid_refs": 0,
-    }
+    observations, pending, labels = [], [], {}
+    counts = dict.fromkeys(("parent_rows", "element_updates", "partial_updates", "assistant_refs",
+                            "unresolved_actor_refs", "unresolved_guid_refs"), 0)
     for ordinal, row in rows:
-        if row["field_name"] == "KillData" and row["compatible_checksum"] == PARENT[1]:
-            scope = row.get("checkpoint_index")
-            scope_decl = declared.get(scope)
-            if scope_decl is None or scope_decl.get(row["handle"]) != PARENT:
-                raise InputError(
-                    f"{table}: parent declaration mismatch in scope {scope}"
-                )
-            _, _, parts = parse_array(row["raw_bits"], row["bit_count"])
-            expected = []
-            for index, handle, width, raw in parts:
-                # Handle 7 is legal only inside the handle-6 assistant array.
-                if handle == 7 or handle not in DECL:
-                    raise InputError(f"{table}: unexpected KillData handle {handle}")
-                if scope_decl.get(handle) != DECL[handle]:
-                    raise InputError(
-                        f"{table}: declaration mismatch for observed handle {handle} in scope {scope}"
-                    )
-                direct = f"KillData[{index}].{DECL[handle][0]}"
-                expected.append(("direct", index, handle, width, raw, direct))
-                if handle == 6:
-                    if scope_decl.get(7) != DECL[7]:
-                        raise InputError(
-                            f"{table}: nested declaration mismatch in scope {scope}"
-                        )
-                    _, _, inner = parse_array(raw, width, {7})
-                    for inner_index, inner_handle, inner_width, inner_raw in inner:
-                        expected.append(
-                            (
-                                "assistant",
-                                index,
-                                inner_handle,
-                                inner_width,
-                                inner_raw,
-                                f"{direct}[{inner_index}].AssistingPlayers",
-                            )
-                        )
-            if len(pending) != len(expected):
-                raise InputError(
-                    f"{table}: child count before parent differs from raw array"
-                )
-            first = ordinal - len(expected)
-            members = {}
-            raw_members = {}
-            assistants = {}
-            for position, (
-                (actual_ordinal, actual),
-                (kind, index, handle, width, raw, name),
-            ) in enumerate(zip(pending, expected)):
-                if actual_ordinal != first + position:
-                    raise InputError(
-                        f"{table}: child is not physically adjacent to parent"
-                    )
-                if (
-                    actual["field_name"],
-                    actual["handle"],
-                    actual["compatible_checksum"],
-                    actual["bit_count"],
-                    actual["raw_bits"],
-                ) != (name, handle, None, width, raw):
-                    raise InputError(
-                        f"{table}: emitted child differs from parent raw window"
-                    )
-                if any(
-                    actual.get(k) != row.get(k)
-                    for k in (
-                        "checkpoint_index",
-                        "checkpoint_id",
-                        "time_ms",
-                        "packet_id",
-                        "channel_index",
-                        "actor_net_guid",
-                        "object_net_guid",
-                        "group_path",
-                    )
-                    if k in row
-                ):
-                    raise InputError(
-                        f"{table}: child scope/coordinates differ from parent"
-                    )
-                if kind == "assistant":
-                    ref = exact_ref(raw, width)
-                    if (
-                        type(actual["value_i64"]) is not int
-                        or actual["value_i64"] != ref
-                        or any(
-                            actual[x] is not None
-                            for x in ("value_f64", "value_bool", "value_str")
-                        )
-                    ):
-                        raise InputError(
-                            f"{table}: assistant ObjectNetGuid typing mismatch"
-                        )
-                    resolution = resolve(ref, refs[scope][0], "actor")
-                    assistants.setdefault(index, []).append(
-                        {
-                            "element_index": int(name.split("[")[2].split("]")[0]),
-                            "ref": ref,
-                            "actor_resolution": resolution,
-                            "raw_bits_hex": raw.hex(),
-                            "bit_count": width,
-                        }
-                    )
-                    counts["assistant_refs"] += 1
-                    if ref != 0:
-                        counts["unresolved_actor_refs"] += ref not in refs[scope][0]
-                else:
-                    validate_direct(actual, handle, raw, width)
-                    if handle == 6:
-                        assistants.setdefault(index, [])
-                    members.setdefault(index, {})[
-                        MEMBERS.get(handle, "assisting_players_raw")
-                    ] = value(actual, handle)
-                    raw_members.setdefault(index, {})[DECL[handle][0]] = {
-                        "handle": handle,
-                        "bit_count": width,
-                        "raw_bits_hex": raw.hex(),
-                    }
-            for index in dict.fromkeys(x[1] for x in expected):
-                item = {name: None for name in MEMBERS.values()}
-                item.update(members.get(index, {}))
-                actor_refs = refs[scope][0]
-                guid_refs = refs[scope][1]
-                victim = item.get("victim_ref")
-                item["victim_ref_resolution"] = resolve(victim, actor_refs, "actor")
-                if victim not in (None, 0):
-                    counts["unresolved_actor_refs"] += victim not in actor_refs
-                for key in ("killing_equippable_class_ref", "damage_type_ref"):
-                    ref = item.get(key)
-                    item[key + "_resolution"] = resolve(ref, guid_refs, "net_guid")
-                    if ref not in (None, 0):
-                        counts["unresolved_guid_refs"] += ref not in guid_refs
-                item["assisting_players"] = (
-                    assistants.get(index) if "assisting_players_raw" in item else None
-                )
-                item["raw_members"] = raw_members.get(index, {})
-                complete = set(raw_members.get(index, {})) >= REQUIRED
-                counts["partial_updates"] += not complete
-                counts["element_updates"] += 1
-                observations.append(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "kind": "killdata_serialized_update",
-                        "source_table": table,
-                        "checkpoint_index": scope,
-                        "checkpoint_id": row.get("checkpoint_id"),
-                        "physical_parent_row_ordinal": ordinal,
-                        "element_index": index,
-                        "time_ms": row["time_ms"],
-                        "packet_id": row["packet_id"],
-                        "channel_index": row["channel_index"],
-                        "actor_net_guid": row["actor_net_guid"],
-                        "object_net_guid": row["object_net_guid"],
-                        "parent_raw_sha256": hashlib.sha256(
-                            row["raw_bits"]
-                        ).hexdigest(),
-                        "members_complete": complete,
-                        "members": item,
-                    }
-                )
-            counts["parent_rows"] += 1
-            pending = []
-        else:
+        if row["field_name"] != "KillData":
             pending.append((ordinal, row))
+            continue
+        _coordinates(row, table)
+        scope = row.get("checkpoint_index")
+        if scope is not None and not remember_checkpoint(labels, row):
+            raise InputError(f"{table}: conflicting checkpoint IDs at index {scope}")
+        declaration = declared.get(scope)
+        if (not declaration or declaration.get(row["handle"]) != PARENT or not is_u32(row["compatible_checksum"])
+                or row["compatible_checksum"] != PARENT[1] or any(row[key] is not None for key in PRIMITIVE)):
+            raise InputError(f"{table}: parent declaration or projection mismatch in scope {scope}")
+        for index, item, complete in _members(pending, ordinal, row, declaration, table, refs[scope], counts):
+            counts["partial_updates"] += not complete
+            counts["element_updates"] += 1
+            observations.append({
+                "schema_version": SCHEMA_VERSION, "kind": "killdata_serialized_update", "source_table": table,
+                "checkpoint_index": scope, "checkpoint_id": row.get("checkpoint_id"),
+                "physical_parent_row_ordinal": ordinal, "element_index": index,
+                "time_ms": row["time_ms"], "packet_id": row["packet_id"], "channel_index": row["channel_index"],
+                "actor_net_guid": row["actor_net_guid"], "object_net_guid": row["object_net_guid"],
+                "parent_raw_sha256": hashlib.sha256(row["raw_bits"]).hexdigest(),
+                "members_complete": complete, "members": item,
+            })
+        counts["parent_rows"] += 1
+        pending.clear()
     if pending:
         raise InputError(f"{table}: unlinked KillData child rows")
     return observations, counts

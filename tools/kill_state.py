@@ -6,49 +6,19 @@ from __future__ import annotations
 
 import copy
 import math
-import struct
 from collections import Counter
 from typing import Any
 
-from extract_kill_observations import decode_direct
-from wire_bits import InputError, exact_ref, parse_array
+from extract_kill_observations import DECL, MEMBERS, REQUIRED, assistant_leaves, decode_direct
+from wire_bits import MAX_ELEMENTS, InputError, exact_ref, remember_checkpoint, same_number
 
 SCHEMA_VERSION = 1
 DOCUMENT_KIND = "vrfkit_killdata_observation_export"
 OBSERVATION_KIND = "killdata_serialized_update"
 
-_RAW_TO_MEMBER = {
-    "Victim": "victim_ref",
-    "KillingEquippableClass": "killing_equippable_class_ref",
-    "WeaponTheme": "weapon_theme",
-    "DamageType": "damage_type_ref",
-    "DamageTaken": "damage_taken",
-    "DamageRegion": "damage_region",
-    "GameTimeElapsed": "game_time_elapsed",
-    "RoundTimestamp": "round_timestamp",
-    "RoundNumber": "round_number",
-    "bDidKillTriggerFinisher": "did_kill_trigger_finisher",
-    "AssistingPlayers": "assisting_players",
-}
-_EXPECTED_HANDLES = {
-    "Victim": 3,
-    "KillingEquippableClass": 4,
-    "WeaponTheme": 5,
-    "AssistingPlayers": 6,
-    "DamageType": 9,
-    "DamageTaken": 10,
-    "DamageRegion": 11,
-    "GameTimeElapsed": 12,
-    "RoundTimestamp": 13,
-    "RoundNumber": 14,
-    "bDidKillTriggerFinisher": 15,
-}
-_REQUIRED_RAW = frozenset(_EXPECTED_HANDLES) - {"AssistingPlayers"}
-_REFERENCE_RESOLUTION = {
-    "Victim": "victim_ref_resolution",
-    "KillingEquippableClass": "killing_equippable_class_ref_resolution",
-    "DamageType": "damage_type_ref_resolution",
-}
+_RAW_TO_MEMBER = {DECL[h][0]: name for h, name in MEMBERS.items()} | {"AssistingPlayers": "assisting_players"}
+_EXPECTED_HANDLES = {DECL[h][0]: h for h in (*MEMBERS, 6)}
+_REFERENCE_RESOLUTION = {DECL[h][0]: MEMBERS[h] + "_resolution" for h in (3, 4, 9)}
 _MEMBER_FIELDS = frozenset(_RAW_TO_MEMBER.values()) | frozenset(_REFERENCE_RESOLUTION.values())
 _COUNT_KEYS = (
     "input_observations",
@@ -78,15 +48,20 @@ def _require(condition: bool, message: str) -> None:
         raise KillStateError(message)
 
 
-def _is_int(value: Any) -> bool:
-    return type(value) is int
-
-
-def _require_int(value: Any, path: str, *, minimum: int | None = None) -> int:
-    _require(_is_int(value), f"{path} must be an integer")
-    if minimum is not None:
-        _require(value >= minimum, f"{path} must be at least {minimum}")
+def _require_int(value: Any, path: str, *, minimum=0, maximum=0xFFFFFFFF) -> int:
+    _require(type(value) is int, f"{path} must be an integer")
+    _require(minimum <= value <= maximum, f"{path} is out of range")
     return value
+
+
+def _unhex(value, path):
+    _require(type(value) is str, f"{path} must be a hexadecimal string")
+    try:
+        decoded = bytes.fromhex(value)
+    except ValueError as exc:
+        raise KillStateError(f"{path} is not hexadecimal") from exc
+    _require(len(decoded) * 2 == len(value), f"{path} contains whitespace")
+    return decoded
 
 
 def _validate_typed(value: Any, path: str) -> None:
@@ -107,43 +82,16 @@ def _validate_typed(value: Any, path: str) -> None:
     raise KillStateError(f"{path} has unsupported value type {type(value).__name__}")
 
 
-def _typed_token(value: Any) -> Any:
-    """Return a hashable, type-exact token, retaining the sign bit of zero."""
-    if value is None:
-        return ("null",)
-    if type(value) is bool:
-        return ("bool", value)
-    if type(value) is int:
-        return ("int", value)
-    if type(value) is float:
-        return ("f64", struct.pack(">d", value).hex())
-    if type(value) is str:
-        return ("str", value)
-    if type(value) is list:
-        return ("list", tuple(_typed_token(item) for item in value))
-    if type(value) is dict:
-        return (
-            "dict",
-            tuple((key, _typed_token(value[key])) for key in sorted(value)),
-        )
-    raise AssertionError("values are validated before tokenization")
-
-
 def _validate_raw_members(raw_members: Any, path: str) -> dict[str, Any]:
     _require(type(raw_members) is dict, f"{path} must be an object")
     for raw_name, raw in raw_members.items():
         _require(type(raw_name) is str and raw_name, f"{path} keys must be names")
         _require(raw_name in _RAW_TO_MEMBER, f"{path}.{raw_name} is unknown")
         _require(type(raw) is dict, f"{path}.{raw_name} must be an object")
-        bit_count = _require_int(raw.get("bit_count"), f"{path}.{raw_name}.bit_count", minimum=0)
-        handle = _require_int(raw.get("handle"), f"{path}.{raw_name}.handle", minimum=0)
+        bit_count = _require_int(raw.get("bit_count"), f"{path}.{raw_name}.bit_count")
+        handle = _require_int(raw.get("handle"), f"{path}.{raw_name}.handle")
         _require(handle == _EXPECTED_HANDLES[raw_name], f"{path}.{raw_name}.handle is not producer-compatible")
-        raw_hex = raw.get("raw_bits_hex")
-        _require(type(raw_hex) is str, f"{path}.{raw_name}.raw_bits_hex must be a string")
-        try:
-            decoded = bytes.fromhex(raw_hex)
-        except ValueError as exc:
-            raise KillStateError(f"{path}.{raw_name}.raw_bits_hex is not hexadecimal") from exc
+        decoded = _unhex(raw.get("raw_bits_hex"), f"{path}.{raw_name}.raw_bits_hex")
         _require(len(decoded) == (bit_count + 7) // 8, f"{path}.{raw_name} byte length disagrees with bit_count")
         if bit_count % 8 and decoded:
             _require(decoded[-1] >> (bit_count % 8) == 0, f"{path}.{raw_name} has non-zero padding bits")
@@ -165,35 +113,41 @@ def _validate_member_consistency(members: dict[str, Any], raw_members: dict[str,
             allowed = ("resolved_actor", "unresolved_actor") if raw_name == "Victim" else ("resolved_net_guid", "unresolved_net_guid")
             _require(resolution in allowed, f"{path}.{resolution_name} is unsupported for a present reference")
     if "AssistingPlayers" in raw_members:
-        _require(members.get("assisting_players_raw") is None, f"{path}.assisting_players_raw must retain the producer container marker")
+        _require("assisting_players_raw" in members and members["assisting_players_raw"] is None,
+                 f"{path}.assisting_players_raw must retain the producer container marker")
     else:
-        _require("assisting_players_raw" not in members, f"{path}.assisting_players_raw cannot exist without its raw container")
+        _require("assisting_players_raw" not in members, f"{path}.assisting_players_raw has no raw container")
 
-    for raw_name, record in raw_members.items():
-        member_name = _RAW_TO_MEMBER[raw_name]
-        if raw_name == "AssistingPlayers":
-            _require(type(members[member_name]) is list, f"{path}.{member_name} must be an array when present")
-            container_raw = bytes.fromhex(record["raw_bits_hex"])
-            leaves = [(i, w, p) for i, _, w, p in parse_array(container_raw, record["bit_count"], {7})[2]]
-            _require(len(members[member_name]) == len(leaves), f"{path}.{member_name} length differs from raw")
-            for index, assistant in enumerate(members[member_name]):
-                _require(type(assistant) is dict, f"{path}.{member_name}[{index}] must be an object")
-                element_index = _require_int(assistant.get("element_index"), f"{path}.{member_name}[{index}].element_index", minimum=0)
-                ref = _require_int(assistant.get("ref"), f"{path}.{member_name}[{index}].ref", minimum=0)
-                resolution = assistant.get("actor_resolution")
-                _require(resolution in ("null", "resolved_actor", "unresolved_actor"), f"{path}.{member_name}[{index}].actor_resolution is unsupported")
-                _require((ref == 0) == (resolution == "null"), f"{path}.{member_name}[{index}].actor_resolution disagrees with reference")
-                assistant_hex = assistant.get("raw_bits_hex")
-                _require(type(assistant_hex) is str, f"{path}.{member_name}[{index}].raw_bits_hex must be a string")
-                assistant_width = _require_int(assistant.get("bit_count"), f"{path}.{member_name}[{index}].bit_count", minimum=1)
-                leaf_index, leaf_width, leaf_raw = leaves[index]
-                _require((element_index, assistant_width, assistant_hex) == (leaf_index, leaf_width, leaf_raw.hex()), f"{path}.{member_name}[{index}] differs from nested raw")
-                _require(ref == exact_ref(leaf_raw, leaf_width), f"{path}.{member_name}[{index}].ref differs from nested raw")
-            continue
-        raw = bytes.fromhex(record["raw_bits_hex"])
-        expected = decode_direct(_EXPECTED_HANDLES[raw_name], raw, record["bit_count"])
+    for raw_name, member_name in _RAW_TO_MEMBER.items():
         actual = members[member_name]
-        _require(_typed_token(actual) == _typed_token(expected), f"{path}.{member_name} differs from raw")
+        key = f"{path}.{member_name}"
+        if raw_name not in raw_members:
+            _require(actual is None, f"{key} is present without a raw member")
+            continue
+        record = raw_members[raw_name]
+        raw = bytes.fromhex(record["raw_bits_hex"])
+        if raw_name == "AssistingPlayers":
+            _validate_assistants(actual, assistant_leaves(raw, record["bit_count"]), key)
+            continue
+        expected = decode_direct(_EXPECTED_HANDLES[raw_name], raw, record["bit_count"])
+        _require(type(actual) is type(expected)
+                 and (same_number(actual, expected) if type(actual) is float else actual == expected),
+                 f"{key} differs from raw")
+
+
+def _validate_assistants(values, leaves, path):
+    _require(type(values) is list, f"{path} must be an array when present")
+    _require(len(values) == len(leaves), f"{path} length differs from raw")
+    for index, (assistant, (j, _, width, raw)) in enumerate(zip(values, leaves, strict=True)):
+        key = f"{path}[{index}]"
+        _require(type(assistant) is dict, f"{key} must be an object")
+        element = _require_int(assistant.get("element_index"), f"{key}.element_index")
+        bits = _require_int(assistant.get("bit_count"), f"{key}.bit_count", minimum=1)
+        ref = _require_int(assistant.get("ref"), f"{key}.ref")
+        allowed = ("resolved_actor", "unresolved_actor") if ref else ("null",)
+        _require(assistant.get("actor_resolution") in allowed, f"{key}.actor_resolution disagrees with reference")
+        _require((element, bits, assistant.get("raw_bits_hex")) == (j, width, raw.hex()), f"{key} differs from nested raw")
+        _require(ref == exact_ref(raw, width), f"{key}.ref differs from nested raw")
 
 
 def _validate_observation(observation: Any, index: int) -> dict[str, Any]:
@@ -204,47 +158,35 @@ def _validate_observation(observation: Any, index: int) -> dict[str, Any]:
     source_table = observation.get("source_table")
     _require(source_table in ("fields", "checkpoint_fields"), f"{path}.source_table is unsupported")
 
-    for name in (
-        "physical_parent_row_ordinal",
-        "element_index",
-        "actor_net_guid",
-        "object_net_guid",
-    ):
-        _require_int(observation.get(name), f"{path}.{name}", minimum=0)
-    for name in ("time_ms", "packet_id", "channel_index"):
-        if observation.get(name) is not None:
-            _require_int(observation[name], f"{path}.{name}", minimum=0)
+    _require_int(observation.get("physical_parent_row_ordinal"), f"{path}.physical_parent_row_ordinal",
+                 maximum=0xFFFFFFFFFFFFFFFF)
+    _require_int(observation.get("element_index"), f"{path}.element_index", maximum=MAX_ELEMENTS - 1)
+    for name in ("actor_net_guid", "object_net_guid", "time_ms", "packet_id", "channel_index"):
+        if name in ("actor_net_guid", "object_net_guid") or observation.get(name) is not None:
+            _require_int(observation.get(name), f"{path}.{name}")
 
     if source_table == "fields":
         _require(observation.get("checkpoint_index") is None, f"{path}.checkpoint_index must be null for fields")
         _require(observation.get("checkpoint_id") is None, f"{path}.checkpoint_id must be null for fields")
     else:
-        _require_int(observation.get("checkpoint_index"), f"{path}.checkpoint_index", minimum=0)
+        _require_int(observation.get("checkpoint_index"), f"{path}.checkpoint_index")
         _require(type(observation.get("checkpoint_id")) is str and observation["checkpoint_id"], f"{path}.checkpoint_id must be non-empty")
 
-    digest = observation.get("parent_raw_sha256")
-    _require(type(digest) is str and len(digest) == 64, f"{path}.parent_raw_sha256 must be a SHA-256 hex digest")
-    try:
-        bytes.fromhex(digest)
-    except ValueError as exc:
-        raise KillStateError(f"{path}.parent_raw_sha256 is not hexadecimal") from exc
-
+    digest = _unhex(observation.get("parent_raw_sha256"), f"{path}.parent_raw_sha256")
+    _require(len(digest) == 32, f"{path}.parent_raw_sha256 must be a SHA-256 hex digest")
     _require(type(observation.get("members_complete")) is bool, f"{path}.members_complete must be boolean")
     members = observation.get("members")
     _require(type(members) is dict, f"{path}.members must be an object")
     _validate_typed(members, f"{path}.members")
     raw_members = _validate_raw_members(members.get("raw_members"), f"{path}.members.raw_members")
-    for raw_name in raw_members:
-        member_name = _RAW_TO_MEMBER[raw_name]
-        _require(member_name in members, f"{path}.members lacks {member_name} for {raw_name}")
-    computed_complete = set(raw_members) >= _REQUIRED_RAW
+    computed_complete = raw_members.keys() >= REQUIRED
     _require(observation["members_complete"] == computed_complete, f"{path}.members_complete disagrees with required raw handles")
     try:
         _validate_member_consistency(members, raw_members, f"{path}.members")
     except InputError as exc:
         raise KillStateError(f"{path}.members: {exc}") from exc
     if not computed_complete:
-        _require(set(raw_members) == {"bDidKillTriggerFinisher"}, f"{path} has unsupported partial member set")
+        _require(raw_members.keys() == {"bDidKillTriggerFinisher"}, f"{path} has unsupported partial member set")
     return observation
 
 
@@ -285,7 +227,7 @@ def _clone(value: Any) -> Any:
 def _state(members: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     copied = _clone(members)
     raw_members = copied.pop("raw_members")
-    return {"members": copied, "raw_members": raw_members, "source": _clone(source)}
+    return {"members": copied, "raw_members": raw_members, "source": source}
 
 
 def _state_token(state: dict[str, Any]) -> Any:
@@ -323,8 +265,8 @@ def project_kill_state(document: Any) -> dict[str, Any]:
     checkpoints.sort(key=lambda pair: (pair[0]["checkpoint_index"], pair[0]["physical_parent_row_ordinal"], pair[0]["element_index"], pair[1]))
 
     entities: dict[tuple[str, int, int], dict[str, Any]] = {}
-    entity_order: list[tuple[str, int, int]] = []
     owners: dict[tuple[str, int], int] = {}
+    parents = {}
     main_coordinates: set[tuple[int, int]] = set()
     counts = Counter({key: 0 for key in _COUNT_KEYS})
     counts["input_observations"] = len(indexed)
@@ -339,6 +281,11 @@ def project_kill_state(document: Any) -> dict[str, Any]:
         return token
 
     def check_owner(item: dict[str, Any], index: int) -> None:
+        parent = item.get("checkpoint_index"), item["physical_parent_row_ordinal"]
+        evidence = tuple(item.get(k) for k in ("actor_net_guid", "object_net_guid", "time_ms", "packet_id",
+                                               "channel_index", "checkpoint_id", "parent_raw_sha256"))
+        if parents.setdefault(parent, evidence) != evidence:
+            raise KillStateError(f"observations[{index}] disagrees with its physical parent")
         component = (export_id, item["object_net_guid"])
         actor = item["actor_net_guid"]
         if component in owners and owners[component] != actor:
@@ -367,45 +314,37 @@ def project_kill_state(document: Any) -> dict[str, Any]:
                 "latest": _clone(base),
                 "revisions": [],
             }
-            entity_order.append(key)
             counts["main_complete"] += 1
             continue
 
         counts["main_partial"] += 1
-        _require(raw_members, f"observations[{index}] partial update has no present raw members")
         if key not in entities:
             raise KillStateError(f"observations[{index}] partial update has no prior exact-key base")
         entity = entities[key]
-        latest = entity["latest"]
-        next_state = _clone(latest)
-        next_state["source"] = _clone(source)
-        changed_fields: list[str] = []
-        for raw_name, raw_value in raw_members.items():
-            member_name = _RAW_TO_MEMBER[raw_name]
-            new_value = item["members"][member_name]
-            if _typed_token(latest["members"].get(member_name)) != _typed_token(new_value) or _typed_token(latest["raw_members"].get(raw_name)) != _typed_token(raw_value):
-                changed_fields.append(member_name)
-            next_state["members"][member_name] = _clone(new_value)
-            next_state["raw_members"][raw_name] = _clone(raw_value)
+        # Only a one-bit finisher is a measured partial update. Both the
+        # boolean and its padded raw byte have already been verified.
+        name = _RAW_TO_MEMBER["bDidKillTriggerFinisher"]
+        next_state = _clone(entity["latest"])
+        next_state["source"] = source
+        value = item["members"][name]
+        changed = next_state["members"][name] != value
+        next_state["members"][name] = value
+        next_state["raw_members"].update(_clone(raw_members))
         revision = _clone(next_state)
-        revision.update(
-            {
-                "revision_index": len(entity["revisions"]) + 1,
-                "changed": bool(changed_fields),
-                "changed_fields": changed_fields,
-                "present_raw_members": sorted(raw_members),
-            }
-        )
+        revision.update(revision_index=len(entity["revisions"]) + 1, changed=changed,
+                        changed_fields=[name] if changed else [], present_raw_members=list(raw_members))
         entity["revisions"].append(revision)
         entity["latest"] = next_state
         counts["main_revisions"] += 1
-        counts["main_revisions_changed" if changed_fields else "main_revisions_unchanged"] += 1
+        counts["main_revisions_changed" if changed else "main_revisions_unchanged"] += 1
 
     snapshot_matches: list[dict[str, Any]] = []
     snapshot_unresolved: list[dict[str, Any]] = []
     unresolved_reasons = Counter({reason: 0 for reason in _UNRESOLVED_REASONS})
     checkpoint_coordinates: set[tuple[int, int, int]] = set()
+    checkpoint_ids = {}
     for item, index in checkpoints:
+        _require(remember_checkpoint(checkpoint_ids, item), f"observations[{index}] has a conflicting checkpoint ID")
         coordinate = (item["checkpoint_index"], item["physical_parent_row_ordinal"], item["element_index"])
         if coordinate in checkpoint_coordinates:
             raise KillStateError(f"observations[{index}] repeats checkpoint physical parent/element coordinate {coordinate!r}")
@@ -449,7 +388,7 @@ def project_kill_state(document: Any) -> dict[str, Any]:
         "kind": "vrfkit_killdata_state_projection",
         "provenance": _clone(provenance),
         "counts": dict(sorted(counts.items())),
-        "entities": [entities[key] for key in entity_order],
+        "entities": list(entities.values()),
         "checkpoint_snapshots": {
             "matches": snapshot_matches,
             "unresolved": snapshot_unresolved,

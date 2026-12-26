@@ -9,6 +9,7 @@ import blind_fixtures as blind
 import test_ability_resources as resource
 import test_ability_updates as cast
 import test_aim_targets as aim
+import test_combat_kills as kills
 import test_combat_reports as combat
 import test_effect_snapshots as state
 from wire_bits import WireError
@@ -18,6 +19,7 @@ from wire_fixtures import rpc_key_aliases
 def _arrays():
     yield "cast", cast.fixture(), cast.decode
     yield "combat", combat.fixture(), combat.decode
+    yield "kill", kills.killdata(), lambda rows: kills.join.decode(list(enumerate(rows)), kills.index())
     for name, pairs, decode in (
         ("blind", blind.delta(), blind.decoder().array),
         ("aim", aim.expanded(), aim.decode),

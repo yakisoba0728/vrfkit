@@ -101,6 +101,13 @@ def field_scope(row, scope):
             and isinstance(label, str) and bool(label))
 
 
+def remember_checkpoint(labels, row):
+    """Validate and remember the one text ID belonging to this checkpoint index."""
+    index, label = row.get("checkpoint_index"), row.get("checkpoint_id")
+    return (index is not None and field_scope(row, index)
+            and labels.setdefault(index, label) == label)
+
+
 def same_array_source(row, parent):
     """Match physical fields within a single array or registration."""
     return (same_coordinates(row, parent, same_handle=False)
