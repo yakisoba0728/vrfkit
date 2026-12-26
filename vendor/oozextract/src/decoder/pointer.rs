@@ -246,8 +246,8 @@ impl Core<'_> {
         bytes[index..].copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_be_bytes(bytes))
     }
-    // The final SIMD word can straddle the end of a backing buffer.
-    // Reads pad that word with zeros and writes clip it at the edge.
+    // The final word may straddle the end of a backing buffer.
+    // Reads pad it with zeros. Writes always require their full range.
     pub fn get_arr<const DEST: u8, const LEN: usize>(&self, p: Pointer<DEST>) -> Res<[u8; LEN]> {
         let bytes = self.readable(p)?;
         if let Some(word) = bytes.first_chunk() {
@@ -256,17 +256,6 @@ impl Core<'_> {
         let mut result = [0; LEN];
         result[..bytes.len()].copy_from_slice(bytes);
         Ok(result)
-    }
-
-    pub fn set_arr<const DEST: u8, const LEN: usize>(
-        &mut self,
-        p: Pointer<DEST>,
-        v: [u8; LEN],
-    ) -> Res<()> {
-        let bytes = self.writable(p)?;
-        let n = LEN.min(bytes.len());
-        bytes[..n].copy_from_slice(&v[..n]);
-        Ok(())
     }
 
     pub fn set<const DEST: u8>(&mut self, p: Pointer<DEST>, v: u8) -> Res<()> {
@@ -501,12 +490,13 @@ mod tests {
         let mut core = Core::new(&[], &mut buf, &mut [], &mut [], 0, 4);
         assert_eq!(core.get_arr(output(3)).unwrap(), [4, 0, 0, 0]);
         assert_eq!(core.get_arr(output(4)).unwrap(), [0; 8]);
-        core.set_arr(output(3), [5, 6]).unwrap();
+        assert!(core.set_bytes(output(3), &[5, 6]).is_err());
+        core.set_bytes(output(3), &[5]).unwrap();
         assert!(
             core.get_arr::<{ PointerDest::OUTPUT }, 8>(output(5))
                 .is_err()
         );
-        assert!(core.set_arr(output(usize::MAX), [1, 2]).is_err());
+        assert!(core.set_bytes(output(usize::MAX), &[1, 2]).is_err());
         assert_eq!(buf, [1, 2, 3, 5]);
     }
 

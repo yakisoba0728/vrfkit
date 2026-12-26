@@ -6,7 +6,7 @@ pub(crate) mod tans;
 use crate::algorithm::Algorithm;
 use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 use bit_reader::{BitReader, BitReader2};
-use huffman::{BASE_PREFIX, HuffRange, HuffReader};
+use huffman::{BASE_PREFIX, HuffRange};
 use pointer::{Pointer, PointerDest};
 
 // Charge every compressed entropy block before dispatch. Recursive arrays,
@@ -294,30 +294,18 @@ impl Core<'_> {
         output_size: usize,
         chunk_type: usize,
     ) -> Res<usize> {
-        let half_output_size;
-        let split_left;
-        let split_mid;
-        let split_right;
-        let src_mid;
         let src_end = src + src_size;
 
         let mut bits = BitReader::<SRC>::new(self, src, src_end)?;
 
         let mut code_prefix = BASE_PREFIX;
         let mut syms = [0; 1280];
-        let num_syms;
-        if !bits.read_bit_no_refill() {
-            num_syms = self
-                .huff_read_code_lengths_old(&mut bits, &mut syms, &mut code_prefix)
-                .at(self)?;
-        } else if !bits.read_bit_no_refill() {
-            num_syms = self
-                .huff_read_code_lengths_new(&mut bits, &mut syms, &mut code_prefix)
-                .at(self)?;
+        let num_syms = if !bits.read_bit_no_refill() {
+            self.huff_read_code_lengths_old(&mut bits, &mut syms, &mut code_prefix)?
         } else {
-            self.raise("Bad data".into())?;
-            unreachable!()
-        }
+            self.assert(!bits.read_bit_no_refill(), "reserved Huffman header")?;
+            self.huff_read_code_lengths_new(&mut bits, &mut syms, &mut code_prefix)?
+        };
         src = bits.p - ((24 - bits.bitpos) / 8);
 
         if num_syms == 1 {
@@ -327,58 +315,19 @@ impl Core<'_> {
             return Ok(src_size);
         }
 
-        let rev_lut = self.make_lut(&code_prefix, &syms).at(self)?;
-
+        self.assert_le(src, src_end)?;
+        let lut = self.make_lut(&code_prefix, &syms)?;
         if chunk_type == 1 {
-            self.assert_le(3, src_end - src)?;
-            split_mid = self.get_le_bytes(src, 2).at(self)?;
-            src += 2;
-            let mut hr = HuffReader {
-                output,
-                output_end: output + output_size,
-                src,
-                src_end,
-                src_mid_org: src + split_mid,
-                src_mid: src + split_mid,
-                ..Default::default()
-            };
-            hr.decode_bytes(self, &rev_lut).at(self)?;
+            self.huff_segment(src, src_end, output, output_size, &lut)?;
         } else {
             self.assert_le(6, src_end - src)?;
-
-            half_output_size = (output_size + 1) >> 1;
-            split_mid = self.get_le_bytes(src, 3).at(self)?;
+            let split = self.get_le_bytes(src, 3)?;
             src += 3;
-            self.assert_le(split_mid, src_end - src)?;
-            src_mid = src + split_mid;
-            split_left = self.get_le_bytes(src, 2).at(self)?;
-            src += 2;
-            self.assert_le(split_left + 2, src_end - src)?;
-            self.assert_le(3, src_end - src_mid)?;
-            split_right = self.get_le_bytes(src_mid, 2).at(self)?;
-            self.assert_le(split_right + 2, src_end - (src_mid + 2))?;
-
-            let mut hr = HuffReader {
-                output,
-                output_end: output + half_output_size,
-                src,
-                src_end: src_mid,
-                src_mid_org: src + split_left,
-                src_mid: src + split_left,
-                ..Default::default()
-            };
-            hr.decode_bytes(self, &rev_lut).at(self)?;
-
-            let mut hr = HuffReader {
-                output: output + half_output_size,
-                output_end: output + output_size,
-                src: src_mid + 2,
-                src_end,
-                src_mid_org: src_mid + 2 + split_right,
-                src_mid: src_mid + 2 + split_right,
-                ..Default::default()
-            };
-            hr.decode_bytes(self, &rev_lut).at(self)?;
+            self.assert_le(split, src_end - src)?;
+            let mid = src + split;
+            let half = output_size.div_ceil(2);
+            self.huff_segment(src, mid, output, half, &lut)?;
+            self.huff_segment(mid, src_end, output + half, output_size - half, &lut)?;
         }
         Ok(src_size)
     }
@@ -428,8 +377,9 @@ impl Core<'_> {
                     self.assert_le(codelen, 11)?;
                     avg_bits_x4 = codelen + ((3 * avg_bits_x4 + 2) >> 2);
                     bits.refill(self).at(self)?;
-                    syms[code_prefix[usize::try_from(codelen).unwrap()]] = sym as _;
-                    code_prefix[usize::try_from(codelen).unwrap()] += 1;
+                    let slot = &mut code_prefix[codelen as usize];
+                    syms[*slot] = sym as _;
+                    *slot += 1;
                     sym += 1;
                     n -= 1;
                     if n == 0 {
@@ -449,13 +399,17 @@ impl Core<'_> {
             } else {
                 let codelen_bits = bits.read_bits_no_refill(3);
                 self.assert_le(codelen_bits, 4)?;
+                let mut seen = [false; 256];
                 for _ in 0..num_symbols {
                     bits.refill(self).at(self)?;
                     let sym = bits.read_bits_no_refill(8) as u8;
                     let codelen = bits.read_bits_no_refill_zero(codelen_bits) + 1;
                     self.assert_le(codelen, 11)?;
-                    syms[code_prefix[usize::try_from(codelen).unwrap()]] = sym;
-                    code_prefix[usize::try_from(codelen).unwrap()] += 1;
+                    self.assert(!seen[usize::from(sym)], "duplicate Huffman symbol")?;
+                    seen[usize::from(sym)] = true;
+                    let slot = &mut code_prefix[codelen as usize];
+                    syms[*slot] = sym;
+                    *slot += 1;
                 }
             }
             Ok(num_symbols)
@@ -496,6 +450,12 @@ impl Core<'_> {
             .convert_to_ranges(num_symbols, fluff, &code_len, bits)
             .at(self)?;
 
+        // A singleton has no payload. Its declared range gives the
+        // symbol directly, even when its code starts in a later bucket.
+        if num_symbols == 1 {
+            syms[0] = ranges.first().msg_of(&"singleton symbol")?.symbol as u8;
+            return Ok(1);
+        }
         let mut cp = 0;
         for range in ranges {
             let mut sym = range.symbol;
@@ -602,6 +562,7 @@ impl Core<'_> {
                 count += 8;
             } else {
                 let x = K_RICE_CODE_BITS2VALUE[v] as i32;
+                self.assert_le(count + (x & 15), 255)?;
                 let len = dst.len().min(4);
                 dst[..len].copy_from_slice(&(count + (x & 0x0f0f0f0f)).to_le_bytes()[..len]);
                 if dst.len() > 4 {
@@ -638,67 +599,25 @@ impl Core<'_> {
 
     fn decode_golomb_rice_bits<const SRC: u8>(
         &mut self,
-        mut dst: &mut [u8],
+        dst: &mut [u8],
         bitcount: usize,
         br: &mut BitReader2<SRC>,
     ) -> Res<()> {
         if bitcount == 0 {
             return Ok(());
         }
-        let mut p = br.p;
-        let bitpos = br.bitpos;
-
-        let bits_required = bitpos as usize + bitcount * dst.len();
-        let bytes_required = (bits_required + 7) >> 3;
-        self.assert_lt(bytes_required, br.p_end - p)?;
-
-        br.p = p + (bits_required >> 3);
-        br.bitpos = (bits_required & 7) as u32;
-
-        while !dst.is_empty() {
-            let bits = match bitcount {
-                1 => {
-                    // Read the next byte
-                    let mut bits =
-                        ((self.get_be_bytes(p, 4).at(self)? >> (24 - bitpos)) & 0xFF) as u64;
-                    p += 1;
-                    // Expand each bit into each byte of the uint64.
-                    bits = (bits | (bits << 28)) & 0xF0000000F;
-                    bits = (bits | (bits << 14)) & 0x3000300030003;
-                    bits = (bits | (bits << 7)) & 0x0101010101010101;
-                    bits
-                }
-                2 => {
-                    // Read the next 2 bytes
-                    let mut bits =
-                        ((self.get_be_bytes(p, 4).at(self)? >> (16 - bitpos)) & 0xFFFF) as u64;
-                    p += 2;
-                    // Expand each bit into each byte of the uint64.
-                    bits = (bits | (bits << 24)) & 0xFF000000FF;
-                    bits = (bits | (bits << 12)) & 0xF000F000F000F;
-                    bits = (bits | (bits << 6)) & 0x0303030303030303;
-                    bits
-                }
-                3 => {
-                    // Read the next 3 bytes
-                    let mut bits =
-                        ((self.get_be_bytes(p, 4).at(self)? >> (8 - bitpos)) & 0xffffff) as u64;
-                    p += 3;
-                    // Expand each bit into each byte of the uint64.
-                    bits = (bits | (bits << 20)) & 0xFFF00000FFF;
-                    bits = (bits | (bits << 10)) & 0x3F003F003F003F;
-                    bits = (bits | (bits << 5)) & 0x0707070707070707;
-                    bits
-                }
-                _ => self.raise(format!("Unexpected bitcount {}", bitcount))?,
-            };
-            let mut bytes = [0; 8];
-            let len = dst.len().min(8);
-            bytes[..len].copy_from_slice(&dst[..len]);
-            let v = (u64::from_le_bytes(bytes) << bitcount) + bits.swap_bytes();
-            dst[..len].copy_from_slice(&v.to_le_bytes()[..len]);
-            dst = &mut dst[len..];
+        self.assert_le(bitcount, 3)?;
+        let needed = br.bitpos as usize + bitcount * dst.len();
+        self.assert_le(needed.div_ceil(8), br.p_end - br.p)?;
+        let mut bits = BitReader::<SRC>::new(self, br.p, br.p_end)?;
+        bits.read_bits_no_refill_zero(br.bitpos as i32);
+        for value in dst {
+            self.assert_le(*value, u8::MAX >> bitcount)?;
+            bits.refill(self)?;
+            *value = (*value << bitcount) | bits.read_bits_no_refill(bitcount as i32) as u8;
         }
+        br.p += needed >> 3;
+        br.bitpos = (needed & 7) as u32;
         Ok(())
     }
 

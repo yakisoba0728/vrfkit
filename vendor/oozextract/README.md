@@ -11,10 +11,11 @@ and the packaged CLI in [NOTICE.md](../../NOTICE.md).
 ## Local changes
 
 - Entropy size probes and dispatch use one bounded header parser with
-  32-bit loads. A single-symbol Huffman block consumes its whole table.
-  RLE command widths, interval counts, scaled offsets and byte windows
-  are checked before use. Final SIMD words still pad reads and clip
-  writes at the edge of a buffer.
+  32-bit loads. Single-symbol Huffman blocks consume the entire table
+  and use the declared symbol even for a nonzero code bucket. Stream
+  splits, Rice codes and symbol counts are checked before use. The
+  six-symbol loop writes only six bytes. Final word reads can use zero
+  padding, and writes require the full destination range.
 - The tANS reader validates weights before building its transition
   table. Its two lanes consume only the bytes needed by the five
   states, including streams at the very end of an archive.

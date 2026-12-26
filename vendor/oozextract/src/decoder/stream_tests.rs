@@ -157,3 +157,185 @@ fn excessive_rice_exponents_cannot_shift_a_weight_off_the_end() {
     bytes.resize(16, 0);
     assert!(tans(&bytes, 8, 15).is_err());
 }
+
+fn sparse_huff(symbols: &[(u8, u8)]) -> Vec<u8> {
+    let mut codes = vec![(0, 2), (symbols.len() as u32, 8), (4, 3)];
+    for &(symbol, width) in symbols {
+        codes.extend([(u32::from(symbol), 8), (u32::from(width - 1), 4)]);
+    }
+    table(&codes)
+}
+
+fn huff(bytes: &[u8], size: usize, streams: usize) -> Res<Vec<u8>> {
+    let mut output_bytes = vec![222; size + 2];
+    let mut core = Core::new(bytes, &mut output_bytes, &mut [], &mut [], 0, size);
+    let used = core.decode_bytes_type12(input(0), bytes.len(), output(0), size, streams)?;
+    assert_eq!(used, bytes.len());
+    Ok(output_bytes)
+}
+
+#[test]
+fn both_huffman_layouts_interleave_three_streams_in_wire_order() {
+    for streams in [1, 2] {
+        let mut bytes = sparse_huff(&[(65, 1), (66, 1)]);
+        if streams == 2 {
+            bytes.extend([5, 0, 0]);
+        }
+        for _ in 0..streams {
+            bytes.extend([1, 0, 0x55, 0xaa, 255]);
+        }
+        let mut expected = b"BBAABB".repeat(4 * streams);
+        expected.extend([222, 222]);
+        assert_eq!(huff(&bytes, 24 * streams, streams).unwrap(), expected);
+    }
+}
+
+#[test]
+fn six_symbol_huffman_writes_leave_the_neighboring_table_intact() {
+    // One symbol of each width through ten and two eleven-bit codes.
+    let codes: Vec<_> = (1..=12u8).map(|v| (v, v.min(11))).collect();
+    let mut bytes = sparse_huff(&codes);
+    bytes.extend([3, 0]);
+    bytes.extend([255; 9]); // each lane emits two eleven-bit symbols
+    assert_eq!(
+        huff(&bytes, 6, 1).unwrap(),
+        [12, 12, 12, 12, 12, 12, 222, 222]
+    );
+}
+
+#[test]
+fn a_sparse_huffman_table_cannot_redeclare_a_symbol() {
+    let mut bytes = sparse_huff(&[(65, 1), (65, 1)]);
+    bytes.extend([1, 0, 0x55, 0xaa, 255]);
+    assert!(huff(&bytes, 24, 1).is_err());
+}
+
+#[test]
+fn oversubscribed_huffman_codes_are_rejected() {
+    let mut bytes = sparse_huff(&[(65, 1), (66, 1), (67, 1)]);
+    bytes.extend([1, 0, 0x55, 0xaa, 255]);
+    assert!(huff(&bytes, 24, 1).is_err());
+}
+
+#[test]
+fn huffman_splits_and_exact_stream_lengths_are_checked() {
+    for split in [0, 1, 2, 3, 4, 255] {
+        let mut bytes = sparse_huff(&[(65, 1), (66, 1)]);
+        bytes.extend([split, 0, 0x55, 0xaa, 255]);
+        for size in [24, 25] {
+            assert_eq!(huff(&bytes, size, 1).is_ok(), split == 1 && size == 24);
+        }
+    }
+}
+
+#[test]
+fn rice_quotients_cannot_carry_into_the_next_symbol() {
+    for width in [255, 256, 257, 2047] {
+        let mut data = vec![0; width / 8];
+        data.push(0x80 >> (width % 8));
+        data.push(0x80);
+        let mut reader = BitReader2 {
+            p: input(0),
+            p_end: input(data.len()),
+            bitpos: 0,
+        };
+        let mut core = Core::new(&data, &mut [], &mut [], &mut [], 0, 0);
+        let mut values = [0; 2];
+        let result = core.decode_golomb_rice_lengths(&mut values, &mut reader);
+        if width == 255 {
+            result.unwrap();
+            assert_eq!(values, [255, 0]);
+        } else {
+            assert!(result.is_err(), "width {width}");
+        }
+    }
+}
+
+#[test]
+fn expanded_rice_codes_must_fit_in_one_byte() {
+    for count in 1..=3 {
+        let mut reader = BitReader2 {
+            p: input(0),
+            p_end: input(4),
+            bitpos: 0,
+        };
+        let mut core = Core::new(&[255; 4], &mut [], &mut [], &mut [], 0, 0);
+        let mut values = [1 << (8 - count), 0];
+        assert!(
+            core.decode_golomb_rice_bits(&mut values, count, &mut reader)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_dense_singleton_uses_the_declared_symbol_regardless_of_its_code_width() {
+    // One symbol, a leading gap of one, and the predicted code length
+    // of eight. No symbol payload follows the two Rice codes.
+    let bytes = table(&[(2, 2), (0, 2), (0, 8), (1, 1), (3, 2), (0, 1)]);
+    assert_eq!(huff(&bytes, 5, 1).unwrap(), [1, 1, 1, 1, 1, 222, 222]);
+}
+
+#[test]
+fn interleaved_variable_width_huffman_codes_end_on_every_bit_boundary() {
+    let codes: Vec<_> = (1..=12u8).map(|v| (v, v.min(11))).collect();
+    for size in 1..=120 {
+        let mut bytes = sparse_huff(&codes);
+        let mut expected = Vec::new();
+        let mut lanes = [vec![], vec![], vec![]];
+        let mut used = [0; 3];
+        for i in 0..size {
+            let slot = i % 3;
+            let symbol = 1 + ((i * 5 + size) % 12) as u8;
+            expected.push(symbol);
+            // Each width has a prefix of ones followed by a zero,
+            // except for the last code, which is eleven ones.
+            for j in 1..=symbol.min(11) {
+                let bit = used[slot] % 8;
+                if bit == 0 {
+                    lanes[slot].push(0);
+                }
+                if j < symbol {
+                    lanes[slot][used[slot] / 8] |= 1 << bit;
+                }
+                used[slot] += 1;
+            }
+        }
+        bytes.extend((lanes[0].len() as u16).to_le_bytes());
+        bytes.extend(&lanes[0]);
+        bytes.extend(&lanes[2]);
+        bytes.extend(lanes[1].iter().rev());
+        expected.extend([222; 2]);
+        assert_eq!(huff(&bytes, size, 1).unwrap(), expected, "size {size}");
+    }
+}
+
+#[test]
+fn every_rice_suffix_width_and_initial_alignment() {
+    for width in 1..=3 {
+        for start in 0..=7 {
+            for count in 1..=24 {
+                let mut fields = vec![(127, start)];
+                let mut codes = Vec::new();
+                let mut expected = Vec::new();
+                for i in 0..count {
+                    let value = (i as u8).wrapping_mul(47);
+                    expected.push(value);
+                    fields.push((u32::from(value) & ((1 << width) - 1), width));
+                    codes.push(value >> width);
+                }
+                let data = table(&fields);
+                let mut core = Core::new(&data, &mut [], &mut [], &mut [], 0, 0);
+                let mut br = BitReader2 {
+                    p: input(0),
+                    p_end: input(data.len()),
+                    bitpos: start as u32,
+                };
+                core.decode_golomb_rice_bits(&mut codes, width, &mut br)
+                    .unwrap();
+                assert_eq!(codes, expected);
+                assert_eq!(br.p.index * 8 + br.bitpos as usize, start + count * width);
+            }
+        }
+    }
+}
