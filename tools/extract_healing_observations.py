@@ -58,13 +58,7 @@ SOURCE_STATUSES = (
     "no_manifest_character_reference",
 )
 #: The export files read.
-INPUT_NAMES = (
-    "manifest.json",
-    "fields.parquet",
-    "checkpoint_fields.parquet",
-    "actors.parquet",
-    "net_guids.parquet",
-)
+INPUT_NAMES = (*sections.INPUT_NAMES, "actors.parquet")
 SOURCES = [TOOLS / name for name in source_files(__file__)]
 
 
@@ -384,22 +378,9 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     }
 
 
-def extract(export, *, array=list):
-    before = sections.input_hashes(export, INPUT_NAMES, sha)
-    manifest = load_manifest(export)
-    declared, outer_handle = declarations(manifest)
-    bodies = load_player_bodies(export, manifest)
-    players = bodies.subjects
-    paths = load_net_guids(export, "path")
-    actors = collections.defaultdict(_Lifecycle)
-    with closing(actor_rows(export / "actors.parquet", batch_size=16384)) as lifecycle_rows:
-        for _, r in lifecycle_rows:
-            actors[r["actor_net_guid"]].append(r)
-    refs = collections.defaultdict(list)
-    groups = collections.defaultdict(list)
-    selected = 0
-    segments = collections.Counter()
-    for o, r in iter_selected_fields(export / "fields.parquet", True):
+def _main_rows(rows, declared, outer_handle):
+    refs, groups, segments = collections.defaultdict(list), collections.defaultdict(list), collections.Counter()
+    for o, r in rows:
         n = r["field_name"] or ""
         if n in ("Owner", "Instigator"):
             require_u32_keys(o, r, "fields", "actor_net_guid", "channel_index", "time_ms", "packet_id")
@@ -410,12 +391,11 @@ def extract(export, *, array=list):
             if (n in OPTIONAL and r["group_path"] == OUTER_GROUP and r["handle"] == outer_handle
                     and OPTIONAL[n] not in declared):
                 raise IntegrityError("observed optional heal row lacks its declaration")
-            selected += 1
-            k = sections.coordinate_key(r)
-            group = groups[k]
-            if not group or o != group[-1][0] + 1:
-                segments[k] += 1
-            group.append((o, r))
+            sections.append_segment(groups, segments, sections.coordinate_key(r), (o, r))
+    return refs, groups, segments
+
+
+def _snapshots(export, manifest, declared, outer_handle, array):
     cp = array()
     with sections.checkpoint_rows(export, manifest, iter_selected_fields, False, CHECKPOINT_FIELD_COLS) as rows:
         for o, r in rows:
@@ -429,6 +409,22 @@ def extract(export, *, array=list):
                 record["schema_status"] = "foreign_or_invalid"
                 record["schema_error"] = str(e)
             cp.append(record)
+    return cp
+
+
+def extract(export, *, array=list):
+    before = sections.input_hashes(export, INPUT_NAMES, sha)
+    manifest = load_manifest(export)
+    declared, outer_handle = declarations(manifest)
+    bodies = load_player_bodies(export, manifest)
+    paths = load_net_guids(export, "path")
+    actors = collections.defaultdict(_Lifecycle)
+    with closing(actor_rows(export / "actors.parquet", batch_size=16384)) as lifecycle_rows:
+        for _, r in lifecycle_rows:
+            actors[r["actor_net_guid"]].append(r)
+    with closing(iter_selected_fields(export / "fields.parquet", True)) as rows:
+        refs, groups, segments = _main_rows(rows, declared, outer_handle)
+    cp = _snapshots(export, manifest, declared, outer_handle, array)
     section_declarations = sections.declarations(manifest, (ROUTE,)) if groups else None
     # Each ordinal identifies one main-stream row. Many heals repeat
     # the same evidence in their histories and current reference edges.
@@ -440,19 +436,18 @@ def extract(export, *, array=list):
         return reference_cache[ordinal]
 
     observations = array()
-    valid_count = amount_validated = ambiguous_groups = 0
+    selected = valid_count = amount_validated = ambiguous_groups = 0
     # Zeros included: an "invalid" edge leaves the amount validated, so only
     # this tally brings it to the summary.
-    edge_status = {
-        k: dict.fromkeys(EDGE_STATUSES, 0)
-        for k in ("causer", "event_instigator", "event_instigator_pawn")
-    }
+    edge_status = {k: dict.fromkeys(EDGE_STATUSES, 0) for k in ("causer", "event_instigator", "event_instigator_pawn")}
     source_status = dict.fromkeys(SOURCE_STATUSES, 0)
     recipient_status = dict.fromkeys(LIFECYCLE_STATUSES, 0)
     by_section = collections.Counter()
     by_recipient = collections.Counter()
     for key in sorted(groups, key=_coordinate_sort_key):
-        x = parse_observation(key, groups.pop(key), paths, actors, refs, players, segments[key],
+        items = groups.pop(key)
+        selected += len(items)
+        x = parse_observation(key, items, paths, actors, refs, bodies.subjects, segments[key],
                               section_declarations, evidence=evidence)
         observations.append(x)
         for k, tally in edge_status.items():
@@ -468,42 +463,23 @@ def extract(export, *, array=list):
         for s in x["amount"]["sections"]:
             by_section[s["changed_component_path"] or "<unresolved>"] += s["delta_life"]
             by_recipient[str(x["identity"]["actor_net_guid"])] += s["delta_life"]
-    after = sections.input_hashes(export, INPUT_NAMES, sha)
-    if before != after:
-        raise IntegrityError("input changed during extraction")
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "vrfkit_healing_observations",
-        "export_id": export.name,
-        "source": str(export.resolve()),
-        "source_hashes": before,
-        "player_identity": bodies.counts,
-        "provenance": {
-            "replay_build": manifest.get("replay_build"),
-            "input_sha256_before": before,
-            "input_sha256_after": after,
-            "implementation_sha256": {p.name: sha(p) for p in SOURCES},
-        },
-        "observations": observations,
-        "checkpoint_observations": cp,
-        "summaries": {
-            "population": "main validated unambiguous serialized HealTaken/DeltaLife observations; no effective-HP or player-credit semantics",
-            "validated_observations": valid_count,
-            "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(by_recipient),
-            "serialized_heal_amount_sum_by_section_path": dict(by_section),
-        },
-        "counts": {
-            "main_coordinate_groups": len(observations),
-            "main_selected_rows": selected,
-            "checkpoint_selected_rows": len(cp),
-            "amount_validated": amount_validated,
-            "amount_invalid": len(observations) - amount_validated,
-            "ambiguous_groups": ambiguous_groups,
-            "source_edge_status": edge_status,
-            "source_status": source_status,
-            "recipient_lifecycle_status": recipient_status,
-        },
+    counts = {"main_coordinate_groups": len(observations), "main_selected_rows": selected,
+              "checkpoint_selected_rows": len(cp), "amount_validated": amount_validated,
+              "amount_invalid": len(observations) - amount_validated, "ambiguous_groups": ambiguous_groups,
+              "source_edge_status": edge_status, "source_status": source_status,
+              "recipient_lifecycle_status": recipient_status}
+    summaries = {
+        "population": ("main validated unambiguous serialized HealTaken/DeltaLife observations; "
+                       "no effective-HP or player-credit semantics"),
+        "validated_observations": valid_count,
+        "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(by_recipient),
+        "serialized_heal_amount_sum_by_section_path": dict(by_section),
     }
+    return {"schema_version": SCHEMA_VERSION, "kind": "vrfkit_healing_observations",
+            "export_id": export.name, "source": str(export.resolve()), "source_hashes": before,
+            "player_identity": bodies.counts,
+            "provenance": sections.provenance(export, manifest.get("replay_build"), before, INPUT_NAMES, SOURCES, sha),
+            "observations": observations, "checkpoint_observations": cp, "summaries": summaries, "counts": counts}
 
 
 def summary(d, out):

@@ -138,6 +138,17 @@ def input_hashes(export, names, digest):
     return hashes
 
 
+def provenance(export, build, before, inputs, sources, digest):
+    """Recheck even optional table arrivals. Omit implementation hashes only for an internal view."""
+    after = input_hashes(export, inputs, digest) if before is not None else None
+    if before != after:
+        raise IntegrityError("input changed during extraction")
+    if sources is None:
+        return {"replay_build": build}
+    return {"replay_build": build, "input_sha256_before": before, "input_sha256_after": after,
+            "implementation_sha256": {path.name: digest(path) for path in sources}}
+
+
 def checkpoint_rows(export, manifest, select, *args):
     """Default Rust exports explicitly disable checkpoint tables."""
     path = export / "checkpoint_fields.parquet"
@@ -473,6 +484,15 @@ def _packets_in_order(path):
     return True
 
 
+def append_segment(groups, segments, identity, item):
+    """Any gap in physical ordinals starts another segment of the observation."""
+    rows = groups[identity]
+    if (not rows or type(item[0]) is not int or type(rows[-1][0]) is not int
+            or rows[-1][0] + 1 != item[0]):
+        segments[identity] += 1
+    rows.append(item)
+
+
 def _grouped_rows(rows, ordered):
     """Group even physically disjoint rows of a coordinate, in first-seen order."""
     if ordered:
@@ -480,19 +500,10 @@ def _grouped_rows(rows, ordered):
     else:
         windows = [rows]
     for window in windows:
-        groups = {}
-        segments = {}
+        groups, segments = collections.defaultdict(list), collections.Counter()
         for item in window:
-            ordinal, row = item
-            identity = route_name(row[_NAME]), row[:_NAME]
-            group = groups.get(identity)
-            if group is None:
-                group = groups[identity] = []
-                segments[identity] = 1
-            elif (type(ordinal) is not int or type(group[-1][0]) is not int
-                  or group[-1][0] + 1 != ordinal):
-                segments[identity] += 1
-            group.append(item)
+            row = item[1]
+            append_segment(groups, segments, (route_name(row[_NAME]), row[:_NAME]), item)
         for identity in list(groups):
             route, key = identity
             yield route, key, groups.pop(identity), segments.pop(identity)
@@ -566,18 +577,19 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
                 row = raw(record, ordinal, "checkpoint")
                 row["state_interpretation"] = "checkpoint state-only row; not a main event"
                 checkpoint.append(row)
-    after = input_hashes(export, INPUT_NAMES, sha) if hash_inputs else None
-    if before != after: raise IntegrityError("input changed during extraction")
-
+    evidence = provenance(export, manifest.get("replay_build"), before, INPUT_NAMES,
+                          None if timeline_only else SOURCES, sha)
     counts = {"main_coordinate_groups": len(observations),
               "main_selected_rows": sum(route["selected_rows"] for route in by_route.values()),
               "checkpoint_selected_rows": checkpoint_count, **totals, "by_route": by_route,
               "iterative_only_matches": iterative_only_matches, "invalid_reasons": dict(invalid_reasons)}
     if timeline_only:
-        return {"observations": observations, "counts": counts,
-                "provenance": {"replay_build": manifest.get("replay_build")}}
-    public_decl={k:{n:v for n,v in x.items() if not n.startswith("_")} for k,x in decl.items()}
-    return {"schema_version":SCHEMA_VERSION,"kind":"vrfkit_section_observations","export_id":export.name,"source":str(export.resolve()),"route_declarations":public_decl,"provenance":{"replay_build":manifest.get("replay_build"),"input_sha256_before":before,"input_sha256_after":after,"implementation_sha256":{p.name:sha(p) for p in SOURCES}},"observations":observations,"checkpoint_observations":checkpoint,"counts":counts}
+        return {"observations": observations, "counts": counts, "provenance": evidence}
+    public = {name: {k: v for k, v in route.items() if not k.startswith("_")} for name, route in decl.items()}
+    return {"schema_version": SCHEMA_VERSION, "kind": "vrfkit_section_observations",
+            "export_id": export.name, "source": str(export.resolve()), "route_declarations": public,
+            "provenance": evidence, "observations": observations, "checkpoint_observations": checkpoint,
+            "counts": counts}
 
 
 def diagnostics(counts):

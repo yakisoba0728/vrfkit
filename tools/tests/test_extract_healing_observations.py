@@ -145,6 +145,35 @@ class Tests(TempDirTestCase):
         data["quality"] = {"checkpoints_enabled": enabled, "checkpoints": None}
         (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
 
+    def test_section_reports_refuse_a_snapshot_table_that_appears_before_publication(self):
+        from unittest.mock import patch
+        import section_timeline
+
+        for reader in (tool, tool.sections, section_timeline):
+            with self.subTest(reader=reader.__name__):
+                folder = self.make()
+                self.set_quality(folder, False)
+                snapshots = folder / "checkpoint_fields.parquet"
+                data = snapshots.read_bytes()
+                snapshots.unlink()
+                output = folder / "previous.json"
+                output.write_bytes(b"previous")
+                calls = collections.Counter()
+                digest = reader.sha
+
+                def replace(path):
+                    calls[path.name] += 1
+                    if path.name == "manifest.json" and calls[path.name] == 2:
+                        snapshots.write_bytes(data)
+                    return digest(path)
+
+                with patch.object(reader, "sha", replace):
+                    code, _, error = run_cli(reader.main, "--export", folder, "--out", output)
+                self.assertEqual(code, 1, error)
+                self.assertIn("input changed", error)
+                self.assertEqual(output.read_bytes(), b"previous")
+
+
     def test_default_export_without_checkpoint_table_matches_empty_table(self):
         p = self.make()
         self.set_quality(p, False)

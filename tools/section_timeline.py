@@ -420,17 +420,11 @@ def extract(export, *, array=list):
     raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
     traces = _traces(actor_rows(export / "actors.parquet"))
     timeline = _build(traces, raw.pop("observations"), array)
-    after = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
-    if before != after:
-        raise ValueError("input changed during extraction")
-    return {"schema_version": 2, "kind": "vrfkit_section_packet_timeline",
-            "export_id": export.name, "source": str(export.resolve()),
-            "provenance": {"input_sha256_before": before, "input_sha256_after": after,
-                           "implementation_sha256": {p.name: sha(p) for p in SOURCES},
-                           "raw_observation_counts": raw["counts"],
-                           "replay_build": raw["provenance"]["replay_build"],
-                           "population": "main_only"},
-            **timeline}
+    evidence = extract_section_observations.provenance(
+        export, raw["provenance"]["replay_build"], before, INPUT_NAMES, SOURCES, sha)
+    evidence.update(raw_observation_counts=raw["counts"], population="main_only")
+    return {"schema_version": 2, "kind": "vrfkit_section_packet_timeline", "export_id": export.name,
+            "source": str(export.resolve()), "provenance": evidence, **timeline}
 
 
 def main(argv=None):
