@@ -31,7 +31,6 @@ import argparse
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -233,19 +232,17 @@ def run_one(build: str, replay: Path, exe: Path) -> tuple[str, dict | None, str]
     if not replay.is_file():
         return build, None, f"replay not found: {replay}"
     try:
-        out = Path(tempfile.mkdtemp(prefix="vrfkit-metrics-"))
+        with tempfile.TemporaryDirectory(prefix="vrfkit-metrics-", ignore_cleanup_errors=True) as root:
+            out = Path(root)
+            metrics, stage, why = run_pipeline(exe, replay, out / "export", out / "bundle",
+                                               out / "metrics.json")
+            if metrics is None:
+                return build, None, f"{stage} failed: {why}"
+            return build, extract(metrics), ""
     except OSError as exc:
         return build, None, f"scratch directory: {exc}"
-    try:
-        metrics, stage, why = run_pipeline(exe, replay, out / "export", out / "bundle",
-                                           out / "metrics.json")
-        if metrics is None:
-            return build, None, f"{stage} failed: {why}"
-        return build, extract(metrics), ""
     except ValueError as exc:
         return build, None, f"metrics.json: {exc}"
-    finally:
-        shutil.rmtree(out, ignore_errors=True)
 
 
 def merged_metrics(stored: dict, fresh: dict, only) -> dict:
@@ -256,19 +253,21 @@ def merged_metrics(stored: dict, fresh: dict, only) -> dict:
 
 
 def compare(build: str, got: dict, want: dict) -> list[str]:
-    drift = []
-    for key in sorted(set(got) | set(want)):
-        if sc.field_changed(want, got, key):
-            a = repr(got[key]) if key in got else "<absent>"
-            b = repr(want[key]) if key in want else "<absent>"
-            drift.append(f"{build} {key}: got {a}, baseline {b}")
-    return drift
+    def show(values, key):
+        return repr(values[key]) if key in values else "<absent>"
+
+    return [f"{build} {key}: got {show(got, key)}, baseline {show(want, key)}"
+            for key in sorted(got.keys() | want.keys()) if sc.field_changed(want, got, key)]
 
 
 def _preflight(args) -> tuple[dict, dict, dict] | None:
     """`(replays, stored document, selected builds)`, or None after saying why not."""
     try:
         replays, document = _inputs(args.baseline)
+        if args.update:
+            for build, replay in replays.items():
+                if not sc.replay_name(replay):
+                    raise ValueError(f"replays.{build} must name a .vrf file")
     except ValueError as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return None
@@ -367,6 +366,15 @@ def _drift(want: dict, results: dict, only) -> list[str]:
     return drift
 
 
+def _failure(messages, reason, advice=None):
+    console(f"\nFAILED: {len(messages)} {reason}", file=sys.stderr)
+    for msg in messages:
+        console(f"    {msg}", file=sys.stderr)
+    if advice:
+        console(f"  {advice}", file=sys.stderr)
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
@@ -394,28 +402,15 @@ def main() -> int:
         broken.extend(sc.metric_problems(build, values))
 
     if broken:
-        print(f"\nFAILED: {len(broken)} invariant violation(s)", file=sys.stderr)
-        for msg in broken:
-            console(f"    {msg}", file=sys.stderr)
-        if args.update:
-            console("  baseline NOT updated -- refusing to pin a broken run.", file=sys.stderr)
-        return 1
+        return _failure(broken, "invariant violation(s)",
+                        "baseline NOT updated -- refusing to pin a broken run." if args.update else None)
     if failures:
-        print(f"\nFAILED: {len(failures)} build(s) did not complete the pipeline", file=sys.stderr)
-        for msg in failures:
-            console(f"    {msg}", file=sys.stderr)
-        return 1
+        return _failure(failures, "build(s) did not complete the pipeline")
     if args.update:
         return _update(args, replays, stored, results)
-
-    drift = _drift(stored, results, args.only)
-    if drift:
-        console(f"\nFAILED: {len(drift)} metric(s) drifted from "
-                f"{args.baseline.name}", file=sys.stderr)
-        for msg in drift:
-            console(f"    {msg}", file=sys.stderr)
-        print("  If the change is intended, re-pin with --update.", file=sys.stderr)
-        return 1
+    if drift := _drift(stored, results, args.only):
+        return _failure(drift, f"metric(s) drifted from {args.baseline.name}",
+                        "If the change is intended, re-pin with --update.")
 
     n_inv = len(results) * invariant_count()
     print(f"\nOK: {len(results)} build(s) pass {n_inv} invariant checks and match "

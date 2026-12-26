@@ -624,6 +624,25 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(written["replays"], replays)
                 self.assertEqual(set(written["metrics"]), {"custom"})
 
+    def test_update_cannot_pin_invalid_replay_names_even_outside_the_selection(self):
+        baseline = self.root / "replays.json"
+        # The exporter is allowed to read files without an extension, but a
+        # replay label saved in a metrics baseline must pass its schema check.
+        bad = self.root / "wrong.bin"
+        bad.write_bytes(self.replay.read_bytes())
+        for name, label in (("test", str(bad)), ("other", "bad.zip"),
+                            ("other", ""), ("other", "directory.vrf\\")):
+            replays = {"test": str(self.replay), name: label}
+            original = json.dumps({"replays": replays, "metrics": {name: HEALTHY}}).encode()
+            baseline.write_bytes(original)
+            with self.subTest(name=name, label=label), mock.patch.object(
+                    guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as run:
+                code, output = self.run_main(["--baseline", baseline, "--update"])
+                self.assertEqual(code, 2, output)
+                self.assertIn(f"replays.{name} must name a .vrf file", output)
+                run.assert_not_called()
+                self.assertEqual(baseline.read_bytes(), original)
+
     def test_scoped_update_refuses_invalid_unselected_stored_records(self):
         replays = {"test": str(self.replay), "other": str(self.replay)}
         baseline = self.root / "bad.json"
