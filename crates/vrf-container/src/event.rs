@@ -17,7 +17,7 @@
 use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
-use crate::io::{declared_body, read_fstring, read_i32, read_u32};
+use crate::io::{declared_range, read_fstring, read_i32, read_u32};
 
 /// A parsed Event chunk: the six header fields plus its raw payload, borrowed
 /// from the chunk bytes. The payload is
@@ -326,8 +326,8 @@ pub fn parse_event_chunk(payload: &[u8]) -> Result<EventChunk<'_>, ContainerErro
     let time2 = read_u32(&mut reader, "event time2")?;
     let size_in_bytes = read_i32(&mut reader, "event payload size")?;
 
-    let (body, trailing_bytes) = declared_body(
-        payload,
+    let body = declared_range(
+        payload.len(),
         &reader,
         size_in_bytes,
         |size| ContainerError::InvalidEventPayloadSize { size },
@@ -341,7 +341,7 @@ pub fn parse_event_chunk(payload: &[u8]) -> Result<EventChunk<'_>, ContainerErro
         time1,
         time2,
         size_in_bytes,
-        payload: body,
-        trailing_bytes,
+        trailing_bytes: payload.len() - body.end,
+        payload: &payload[body],
     })
 }
