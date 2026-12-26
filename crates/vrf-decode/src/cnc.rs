@@ -58,11 +58,15 @@ pub fn decode_cnc_reader(
 ) -> Option<SmallVec<[CncRpc; 2]>> {
     let reader = reader.sub_reader(reader.bits_remaining()).ok()?;
     let mut rpcs = SmallVec::new();
-    walk(reader, function_count.max(2), |rpc| rpcs.push(rpc))?;
+    walk(reader, function_count, |rpc| rpcs.push(rpc))?;
     Some(rpcs)
 }
 
-fn walk(mut reader: BitReader<'_>, handle_max: u32, mut on_rpc: impl FnMut(CncRpc)) -> Option<()> {
+fn walk(
+    mut reader: BitReader<'_>,
+    function_count: u32,
+    mut on_rpc: impl FnMut(CncRpc),
+) -> Option<()> {
     if reader.at_end() {
         return None;
     }
@@ -70,7 +74,11 @@ fn walk(mut reader: BitReader<'_>, handle_max: u32, mut on_rpc: impl FnMut(CncRp
     // only with the window consumed exactly (a sub-byte tail fails the next
     // read): what separates a decode from another format that merely parses.
     while !reader.at_end() {
-        let handle = reader.read_serialized_int(handle_max).ok()?;
+        let handle = reader.read_serialized_int(function_count.max(2)).ok()?;
+        // A single declared function still spends one wire bit.
+        if handle >= function_count {
+            return None;
+        }
         let payload_bits = reader.read_int_packed().ok()?;
         let payload_offset = reader.position();
         reader.skip_bits(u64::from(payload_bits)).ok()?;
@@ -112,6 +120,15 @@ mod tests {
             assert_eq!(decode_cnc_payload(&data, bit_count, fc), Some(want.clone()));
         }
         assert_ne!(decode_cnc_payload(&data, bit_count, 33), Some(want));
+    }
+
+    #[test]
+    fn a_single_function_accepts_only_handle_zero() {
+        let (data, bits) = build_one_rpc_stream(1, 8);
+        assert_eq!(decode_cnc_payload(&data, bits, 1), None);
+        let (zero, bits) = BitWriter::new().serialized_int(0, 2).int_packed(0).finish();
+        assert_eq!(decode_cnc_payload(&zero, bits, 1).unwrap()[0].handle, 0);
+        assert_eq!(decode_cnc_payload(&zero, bits, 0), None);
     }
 
     /// Multiple RPCs in one stream should all be recovered.
