@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
 from movement_evidence import sorted_index
-from wire_bits import WireError, check_typed_column, read_parquet, uint32_column, valid_window
+from wire_bits import WireError, check_typed_column, read_parquet, same_coordinates, uint32_column, valid_window
 
 MODE = "ReplicatedMovementMode"
 HELD = "bCrouchHeld"
@@ -35,7 +35,7 @@ def field(row, build, declared, actors):
     owner = actors.on_channel(row)
     if not owner or actor & 1 or row["object_net_guid"] is not None or group != owner["class_path"]:
         raise WireError("movement_write_actor")
-    if (row["handle"] != slot or row["compatible_checksum"] != CHECKSUM[key]
+    if (not same_coordinates(row, row) or row["handle"] != slot or row["compatible_checksum"] != CHECKSUM[key]
             or declared.get(group, {}).get(slot) != (key, CHECKSUM[key])):
         raise WireError("movement_write_declaration")
     raw = row["raw_bits"]

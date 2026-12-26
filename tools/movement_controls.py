@@ -91,9 +91,15 @@ def _woken_channels(rows, actors, key, channel):
         if not actors.woken(actor):
             continue
         for i in np.flatnonzero(values == actor).tolist():
-            found = actors.at(actor, {"packet_id": int(rows["packet_id"][i]), "time_ms": int(rows["time_ms"][i])})
-            if found:
-                channel[i] = found["channel_index"]
+            packet, time = int(rows["packet_id"][i]), int(rows["time_ms"][i])
+            found = actors.at(actor, {"packet_id": packet, "time_ms": time})
+            # A fragmented RPC must have started on the same channel as it
+            # finished. The character sample itself is scoped to completion.
+            if found and key == "actor_net_guid" and rows["initial_packet_id"][i] != packet:
+                start = actors.at(actor, {"packet_id": int(rows["initial_packet_id"][i]), "time_ms": time})
+                if not start or start["channel_index"] != found["channel_index"]:
+                    found = None
+            channel[i] = found["channel_index"] if found else -1
     return channel
 
 

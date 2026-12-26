@@ -73,8 +73,9 @@ The RPC's controller is `BaseJanusController_C` through 12.06 and
 `BaseReplayController_C` from 12.07. Its ClassNetCache slot is 2 on
 11.06 through 11.10 and 3 thereafter. The receiver verifies the function,
 the three declared parameters and the optional fast-forward parameter.
-The controller must cover the initial and completion packets on that
-channel. Look up `character_net_guid` separately. `character_body` matches
+The controller must cover both the initial and completion packets on
+that channel. A change of channel after dormancy can invalidate a split
+update even when its last packet matches. Look up `character_net_guid` separately. `character_body` matches
 the primary `/Game/Characters/X/X_PC.X_PC_C` class shape. It makes no
 player-identity claim. For example, Smonk's post-death form has its own
 track. Use the [separate ownership evidence](INPUT_EVENTS.md) for identity.
