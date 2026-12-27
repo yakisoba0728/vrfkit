@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import signal
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
@@ -161,7 +162,10 @@ class MeasurementTests(TempDirTestCase):
                             result = bench.measure(["measured"], log, 30)
                             self.assertEqual((result["status"], result["exit_code"]), ("timeout", 9))
                             self.assertEqual(timer.call_args.args[0], 30)
-                            process.wait.assert_called_once_with()
+                            if nt:
+                                process.wait.assert_called_once_with(timeout=0.05)
+                            else:
+                                process.wait.assert_called_once_with()
                         else:
                             with self.assertRaises(KeyboardInterrupt):
                                 bench.measure(["measured"], log, 30)
@@ -225,6 +229,21 @@ class MeasurementTests(TempDirTestCase):
         self.assertEqual(result["measurements"]["peak_rss_bytes"], 2048)
         self.assertEqual(result["measurements"]["cpu_total_seconds"], 2.0)
         self.assertFalse(taskkill.called or killpg.called or process.kill.called)
+
+    def test_windows_discarded_exit_peak_retains_live_bound_and_final_cpu_only(self):
+        def usage(peak, cpu):
+            return SimpleNamespace(ru_utime=cpu, ru_stime=0., ru_maxrss=peak, ru_inblock=None, ru_oublock=None)
+
+        for final, expected, cpu in ((usage(0, 3.), 4096, 3.), (usage(8192, 3.), 8192, 3.), (None, 4096, None)):
+            wait = mock.Mock(side_effect=[subprocess.TimeoutExpired("child", .05)] * 3 + [0])
+            with self.subTest(final=final), self.mock_measurement(wait, nt=True) as mocks:
+                mocks[-1].side_effect = [OSError("unavailable"), usage(4096, 1.), usage(4096, 2.), final]
+                result = bench.measure(["child"], self.tmp() / "m.log", 30)
+                values = result["measurements"]
+                self.assertEqual(values["peak_rss_bytes"], expected)
+                self.assertEqual(values["cpu_total_seconds"], cpu)
+                self.assertEqual(result["status"], "completed")
+                bench.validate_measurements(values)
 
     def test_run_worker_parent_interruption_stops_only_worker_with_bounded_grace(self):
         for nt in (False, True):
