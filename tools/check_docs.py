@@ -871,19 +871,35 @@ def main() -> int:
         return 2
 
 
+def _test_platform():
+    # A dependency-free workspace crate lets Cargo apply build.target and
+    # CARGO_BUILD_TARGET without inferring either from the Python interpreter.
+    rc, cfg = _run(["cargo", *cargo_toolchain(), "rustc", "--locked", "--quiet", "-p", "vrf-bitio",
+                    "--lib", "--", "--print", "cfg"], 120, stdout_only=True)
+    if rc:
+        raise ValueError("could not determine the Cargo test target")
+    return suite_platform(cfg)
+
+
 def _suite_problems(docs, every):
-    """Check both measured suites and all platform-specific claims."""
+    """Always check both suites' results. Only compare documented totals."""
     rust, tools_n, run_problems = measure_tests()
-    platform = suite_platform(sys.platform)
-    run_problems += unquoted_test_counts(docs, {"rust": rust, "tools": tools_n}, platform=platform)
+    try:
+        platform = _test_platform()
+    except ValueError as exc:
+        run_problems.append(str(exc))
+        platform = None
+    counts = {"tools": tools_n} if platform is None else {"rust": rust, "tools": tools_n}
+    run_problems += unquoted_test_counts(docs, counts, platform=platform)
     by_suite = {suite: {str(c), f"{c:,}"} for suite, c in (("Rust", rust), ("Python", tools_n))}
     live = by_suite["Rust"] | by_suite["Python"]
     for name, text in every.items():
         run_problems += [
             f"{name}:{i}: says {quoted}; the suites are {rust} (Rust) "
             f"and {tools_n} (Python)"
-            for i, quoted in stale_test_counts(text, live, by_suite, platform=platform)]
-    print(f"tests: rust {rust} ({platform}), tools {tools_n}")
+            for i, quoted in stale_test_counts(text, live, by_suite, platform=platform,
+                                               python_only=platform is None)]
+    print(f"tests: rust {rust} ({platform or 'no applicable count'}), tools {tools_n}")
     return run_problems
 
 

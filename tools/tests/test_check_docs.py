@@ -845,18 +845,53 @@ class PlatformTestCountTests(unittest.TestCase):
         "USAGE.md": "387 passing (Windows)\n386 passing (non-Windows)\n120 passing",
     }
 
+    @staticmethod
+    def cfg(name, width):
+        family = "windows" if name == "windows" else "unix"
+        return f'target_os="{name}"\ntarget_family="{family}"\ntarget_pointer_width="{width}"\n'
+
     def test_linux_devices_add_cases_beyond_other_unix_suites(self):
         text = ("387 Rust tests (Windows)\n398 Rust tests (Linux)\n"
                 "396 Rust tests (other Unix)\n120 Python tests")
         self.assertEqual(guard.contradicting_test_counts({"a": text}), [])
-        for name, platform, rust in (("win32", "Windows", 387), ("linux", "Linux", 398),
-                                     ("darwin", "other Unix", 396), ("freebsd14", "other Unix", 396)):
+        for name, platform, rust in (("windows", "Windows", 387), ("linux", "Linux", 398),
+                                     ("macos", "other Unix", 396), ("freebsd", "other Unix", 396)):
             with self.subTest(name=name):
-                self.assertEqual(guard.suite_platform(name), platform)
+                self.assertEqual(guard.suite_platform(self.cfg(name, 64)), platform)
                 self.assertEqual(guard.stale_test_counts(
                     text, {str(rust), "120"}, platform=platform), [])
                 self.assertEqual(guard.unquoted_test_counts(
                     {"a": text}, {"rust": rust, "tools": 120}, platform=platform), [])
+
+    def test_32_bit_targets_still_check_both_results_and_the_python_total(self):
+        for name, rust in (("windows", 1659), ("freebsd", 1672), ("linux", 1677)):
+            with (self.subTest(name=name), patch.object(guard, "_run", return_value=(0, self.cfg(name, 32))),
+                  patch.object(guard, "measure_tests", return_value=(rust, 120, ["suite failed"])) as measure):
+                self.assertEqual(guard._suite_problems(self.DOCS, self.DOCS), ["suite failed"])
+                measure.assert_called_once_with()
+                measure.return_value = (rust, 120, [])
+                stale = {"a": "119 Python tests"}
+                self.assertEqual(len(guard._suite_problems(stale, stale)), 2)
+
+    def test_configured_target_controls_the_count_even_on_a_different_python_host(self):
+        with (patch.dict(os.environ, {"CARGO_BUILD_TARGET": "x86_64-pc-windows-msvc",
+                                      "VRFKIT_CARGO_TOOLCHAIN": "+stable"}),
+              patch.object(sys, "platform", "linux"), patch.object(sys, "maxsize", 2**31 - 1),
+              patch.object(guard, "_run", return_value=(0, self.cfg("windows", 64))) as run,
+              patch.object(guard, "measure_tests", return_value=(387, 120, []))):
+            self.assertEqual(guard._suite_problems(self.DOCS, self.DOCS), [])
+            command = run.call_args.args[0]
+            self.assertEqual(command[:3], ["cargo", "+stable", "rustc"])
+            self.assertEqual(command[-3:], ["--", "--print", "cfg"])
+            self.assertNotIn("--target", command)
+
+    def test_missing_target_is_an_error_and_multiple_targets_have_no_single_total(self):
+        for result in ((1, ""), (0, ""), (0, 'target_os="linux"\n')):
+            with (patch.object(guard, "_run", return_value=result),
+                  patch.object(guard, "measure_tests", return_value=(386, 120, []))):
+                [problem] = guard._suite_problems(self.DOCS, self.DOCS)
+                self.assertIn("Cargo test target", problem)
+        self.assertIsNone(guard.suite_platform(self.cfg("linux", 64) + self.cfg("windows", 64)))
 
     def test_non_windows_claim_still_applies_to_each_unix_suite(self):
         text = "386 Rust tests (non-Windows)\n388 Rust tests (Linux)\n120 Python tests"
@@ -1370,6 +1405,7 @@ class CheckCountTests(unittest.TestCase):
                         stack.enter_context(patch.object(guard, name, return_value=[f"missing/{name}"]))
                 suite = stack.enter_context(patch.object(
                     guard, "measure_tests", return_value=(1, 1, ["missing/measure_tests"])))
+                stack.enter_context(patch.object(guard, "_test_platform", return_value="Linux"))
                 code, out, err = run_cli(guard.main, *args, prog="check_docs.py")
                 self.assertEqual(code, 1, out + err)
                 self.assertIn(f"{19 if args else 20} checks\n", out)
@@ -1384,6 +1420,7 @@ class CheckCountTests(unittest.TestCase):
 
     def test_full_mode_rejects_successful_suites_with_stale_quoted_counts(self):
         with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
+                patch.object(guard, "_test_platform", return_value="Linux"), \
                 patch.object(guard, "anchor_problems", return_value=[]):
             code, out, err = run_cli(guard.main, prog="check_docs.py")
         self.assertEqual(code, 1, out + err)

@@ -279,11 +279,20 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
 TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)_*\b")
 
 
-def suite_platform(name: str) -> str:
-    """Map a Python platform name to a documented Rust test-scope label."""
-    if name == "win32":
+def suite_platform(cfg: str) -> str | None:
+    """Map Cargo's target cfg to a documented 64-bit Rust test count."""
+    widths = re.findall(r'^target_pointer_width="([0-9]+)"$', cfg, re.M)
+    systems = re.findall(r'^target_os="([^"]+)"$', cfg, re.M)
+    if not widths or len(widths) != len(systems):
+        raise ValueError("incomplete Cargo test target cfg")
+    if widths != ["64"]:  # Other widths and multi-target totals have no quoted count.
+        return None
+    families = re.findall(r'^target_family="([^"]+)"$', cfg, re.M)
+    if "windows" in families:
         return "Windows"
-    return "Linux" if name.startswith("linux") else "other Unix"
+    if "unix" in families:
+        return "Linux" if systems == ["linux"] else "other Unix"
+    return None
 
 
 def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
@@ -303,13 +312,13 @@ def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int,
 
 def stale_test_counts(text: str, live: set[str],
                       by_suite: dict[str, set[str]] | None = None, *,
-                      platform: str | None = None) -> list[tuple[int, str]]:
+                      platform: str | None = None, python_only: bool = False) -> list[tuple[int, str]]:
     """`(line number, quoted count)` for every suite-size claim not in `live`
     (both suites' counts in both spellings): presence is not agreement. A claim
     that names its suite must be that suite's, when `by_suite` gives it."""
     return [(i, quoted)
             for i, quoted, suite in test_count_claims(text, platform)
-            if quoted not in ((by_suite or {}).get(suite) or live)]
+            if (not python_only or suite == "Python") and quoted not in ((by_suite or {}).get(suite) or live)]
 
 
 def unquoted_test_counts(docs: dict[str, str], counts: dict[str, int], *,
