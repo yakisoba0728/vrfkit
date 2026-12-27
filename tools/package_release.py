@@ -29,7 +29,7 @@ TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
                  r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
                  r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII)
 CONTENTS = {"vrfkit.exe", "LICENSE", "NOTICE.md", "build-info.json"}
-COMMANDS = {"inspect", "validate", "gameplay", "diag", "export"}
+COMMANDS = ("inspect", "validate", "gameplay", "vrfview", "diag", "export")
 
 
 def validate_identity(tag: str, commit: str) -> bool:
@@ -93,6 +93,23 @@ def archive_name(tag: str) -> str:
     return f"vrfkit-{tag}-windows-x64.zip"
 
 
+def smoke_executable(executable: Path) -> None:
+    """Help can advertise commands compiled without the required feature."""
+    def run(argument):
+        return subprocess.run([str(executable), argument], cwd=executable.parent, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=30)
+
+    help_text = run("--help")
+    usage = {tuple(line.split(maxsplit=3)[:3]) for line in help_text.stdout.splitlines()}
+    if help_text.returncode or any(("vrfkit", command, "<file.vrf>") not in usage for command in COMMANDS):
+        raise ValueError("extracted executable failed its --help smoke test")
+    for command in COMMANDS:
+        result = run(command)
+        if (result.returncode != 1 or result.stdout
+                or result.stderr.splitlines() != [f"error: {command} requires <file.vrf>"]):
+            raise ValueError(f"extracted executable failed its {command} smoke test")
+
+
 def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = False,
                    repository: Path = REPO, expected_sha256: str | None = None) -> Path:
     validate_identity(tag, commit)
@@ -123,13 +140,7 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
         with tempfile.TemporaryDirectory(prefix="vrfkit-release-") as temporary:
             executable = Path(temporary) / "vrfkit.exe"
             executable.write_bytes(data["vrfkit.exe"])
-            run = subprocess.run([str(executable), "--help"], cwd=temporary,
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=30)
-            advertised = {words[1] for line in run.stdout.splitlines()
-                          if len(words := line.split(maxsplit=2)) >= 2 and words[0] == "vrfkit"}
-            if run.returncode != 0 or not COMMANDS <= advertised:
-                raise ValueError("extracted executable failed its --help smoke test")
+            smoke_executable(executable)
     return archive
 
 
@@ -144,8 +155,7 @@ def create_package(executable: Path, directory: Path, tag: str, commit: str,
     data = {"vrfkit.exe": binary, "LICENSE": (repository / "LICENSE").read_bytes(),
             "NOTICE.md": (repository / "NOTICE.md").read_bytes(),
             "build-info.json": (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
-    # `exist_ok=False` is what refuses an existing directory, so past this line the
-    # directory is ours: a failure below removes it, or the rerun would be refused.
+    # Only remove a directory created by this invocation.
     directory.mkdir(parents=True, exist_ok=False)
     try:
         archive = directory / archive_name(tag)

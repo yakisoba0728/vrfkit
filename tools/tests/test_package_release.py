@@ -118,8 +118,8 @@ class ReleaseIdentityTests(unittest.TestCase):
 class ReleasePackageTests(TempDirTestCase):
     TAG = "v1.2.3-rc.1"
     COMMIT = "a" * 40
-    HELP = "\r\n".join("    vrfkit\t" + command + "  <file.vrf>"
-                       for command in ("inspect", "validate", "gameplay", "diag", "export"))
+    VERBS = ("inspect", "validate", "gameplay", "vrfview", "diag", "export")
+    HELP = "\r\n".join("    vrfkit\t" + command + "  <file.vrf>" for command in VERBS)
 
     def setUp(self):
         self.root = self.tmp()
@@ -133,18 +133,22 @@ class ReleasePackageTests(TempDirTestCase):
     def verify(self, tag, commit, **kwargs):
         return release.verify_package(self.output, tag, commit, repository=self.root, **kwargs)
 
-    def create(self, directory=None):
-        def execute(args, **kwargs):
-            # This is the extracted file, not the build-tree executable.
-            self.assertNotEqual(Path(args[0]), self.exe)
-            self.assertEqual(Path(args[0]).read_bytes(), self.exe.read_bytes())
-            self.assertEqual(args[1:], ["--help"])
-            self.assertEqual(kwargs["timeout"], 30)
+    def execute(self, args, **kwargs):
+        extracted = Path(args[0])
+        self.assertNotEqual(extracted, self.exe)
+        self.assertEqual(extracted.read_bytes(), self.exe.read_bytes())
+        self.assertEqual((extracted.parent, kwargs["timeout"]), (Path(kwargs["cwd"]), 30))
+        if args[1:] == ["--help"]:
             return subprocess.CompletedProcess(args, 0, self.HELP, "")
-        with patch.object(release.subprocess, "run", side_effect=execute) as run:
+        command, = args[1:]
+        self.assertIn(command, self.VERBS)
+        return subprocess.CompletedProcess(args, 1, "", f"error: {command} requires <file.vrf>\r\n")
+
+    def create(self, directory=None):
+        with patch.object(release.subprocess, "run", side_effect=self.execute) as run:
             archive = release.create_package(self.exe, directory or self.output,
                                              self.TAG, self.COMMIT, repository=self.root)
-        self.assertEqual(run.call_count, 1)
+        self.assertCountEqual((call.args[0][1] for call in run.call_args_list), ("--help", *self.VERBS))
         return archive
 
     def rewrite(self, edit):
@@ -314,13 +318,28 @@ class ReleasePackageTests(TempDirTestCase):
 
     def test_smoke_requires_every_usage_pair_as_complete_leading_tokens(self):
         self.create()
-        for command in ("inspect", "validate", "gameplay", "diag", "export"):
-            for replacement in ("", f"vrfkit {command}er", f"See vrfkit {command}", f"altvrfkit {command}"):
+        for command in self.VERBS:
+            for replacement in ("", f"vrfkit {command}er <file.vrf>", f"See vrfkit {command} <file.vrf>",
+                                f"altvrfkit {command} <file.vrf>", f"vrfkit {command} <file.vrf>extra"):
                 lines = [replacement if line.split()[1] == command else line for line in self.HELP.splitlines()]
                 run = subprocess.CompletedProcess([], 0, "\n".join(lines), self.HELP)
                 with self.subTest(command=command, replacement=replacement), \
                         patch.object(release.subprocess, "run", return_value=run), \
-                        self.assertRaisesRegex(ValueError, "smoke"):
+                        self.assertRaisesRegex(ValueError, "--help smoke"):
+                    self.verify(self.TAG, self.COMMIT, smoke=True)
+
+    def test_advertised_but_disabled_commands_fail_the_extracted_binary_check(self):
+        self.create()
+        for verb in self.VERBS:
+            expected = f"error: {verb} requires <file.vrf>"
+            for case in [(1, "", f"error: {verb} is not available"), (1, "", "error: other requires <file.vrf>"),
+                         (0, "", expected), (1, expected, ""), (1, "", expected + "\nunexpected")]:
+                def execute(args, **kwargs):
+                    if args[1] == verb:
+                        return subprocess.CompletedProcess(args, *case)
+                    return self.execute(args, **kwargs)
+                with self.subTest(verb=verb, case=case), patch.object(release.subprocess, "run", side_effect=execute), \
+                        self.assertRaisesRegex(ValueError, verb + " smoke"):
                     self.verify(self.TAG, self.COMMIT, smoke=True)
 
     def test_smoke_timeout_is_not_success(self):
