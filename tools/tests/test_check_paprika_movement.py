@@ -293,6 +293,53 @@ class AnchorTests(TempDirTestCase):
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(out)["checkpoint_proxy"]["anchor_1"], 0)
 
+    def test_saved_frame_uses_last_main_window_through_time_and_reports_the_later_control(self):
+        root = snapshot(self.tmp(), dictionary=True, row_group_size=1)
+        path = root / "fields.parquet"
+        rows = read_parquet(path).to_pylist()
+        changes = [movement(PROXY, 40, t, (x, 0, 0), (0, 0, 0)) for t, x in ((90, 1), (100, 0), (110, 602))]
+        _write(path, pa.Table.from_pylist([*changes, *rows], schema=FIELD_SCHEMA),
+               ("group_path", "field_name", "value_str"), dictionary=True, row_group_size=1)
+        code, result, err = run_cli(check.main, root, "--compare-main", "--compare-typed")
+        self.assertEqual((code, err), (1, ""))
+        counts = json.loads(result)["checkpoint_history"]
+        self.assertEqual([counts[k] for k in ("saved", "origin", "same_ms", "prior_equal", "prior_different",
+                                              "next_available", "next_equal")], [2, 1, 2, 1, 1, 2, 1])
+        for table in ("actors", "fields"):
+            target = root / f"checkpoint_{table}.parquet"
+            data = read_parquet(target)
+            times = pa.array([100, 111], pa.uint32())
+            pq.write_table(data.set_column(data.column_names.index("time_ms"), "time_ms", times), target)
+        code, result, err = run_cli(check.main, root, "--compare-main", "--compare-typed", "--require-all")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(result)["checkpoint_history"]["prior_equal"], 2)
+
+    def test_later_movement_and_another_export_cannot_replace_a_missing_predecessor(self):
+        roots = [snapshot(self.tmp()) for _ in range(2)]
+        path = roots[0] / "fields.parquet"
+        first = movement(PROXY, 40, 85, (602, 0, 0), (0, 0, 0))
+        rows = read_parquet(path).to_pylist()
+        pq.write_table(pa.Table.from_pylist([first, *rows], schema=FIELD_SCHEMA), path)
+        code, out, err = run_cli(check.main, *roots, "--compare-main")
+        self.assertEqual((code, err), (1, ""))
+        c = json.loads(out)["checkpoint_history"]
+        self.assertEqual([c[k] for k in ("prior_equal", "prior_missing", "prior_different", "next_available")],
+                         [1, 2, 1, 4])
+        pq.write_table(pa.Table.from_pylist([*rows, first], schema=FIELD_SCHEMA), path)
+        code, _, err = run_cli(check.main, roots[0], "--compare-main")
+        self.assertEqual(code, 2)
+        self.assertIn("disordered", err)
+
+    def test_checkpoint_history_keeps_actor_identity_and_exact_width(self):
+        stats = check.Counter()
+        history = check.ProxyHistory(stats)
+        prior = movement(PROXY, 40, 10, (0, 0, 0), (0, 0, 0))
+        history.observe(prior)
+        point, velocity = (0, 0, 0), (0, 0, 1)
+        history.compare(dict(prior, actor_net_guid=42), point, velocity)
+        history.compare(dict(prior, bit_count=prior["bit_count"]-1), point, velocity)
+        self.assertEqual((stats["prior_missing"], stats["prior_different"], stats["moving"]), (1, 1, 2))
+
     def test_proxy_needs_the_open_at_the_time_of_the_parent_write(self):
         for kw in (dict(time_ms=501), dict(channel_index=81), dict(raw_bits=packed(42))):
             rows = pickup()
