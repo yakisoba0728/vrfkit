@@ -37,7 +37,7 @@ def _path(asset: str) -> str:
 
 class _Roster(NamedTuple):
     Grenade: str
-    Ability1: str | None
+    Ability1: str
     Ability2: str
     Ultimate: str
     Passive: str | None = None
@@ -73,7 +73,7 @@ _REFERENCE = {
     "Thorne": _Roster("Barrier Orb", "Slow Orb", "Healing Orb", "Resurrection"),
     "Vampire": _Roster("Leer", "Devour", "Dismiss", "Empress", "Vitality"),
     "Wraith": _Roster("Shrouded Step", "Paranoia", "Dark Cover", "From the Shadows"),
-    "Wushu": _Roster("Cloudburst", None, "Tailwind", "Blade Storm", "Drift"),
+    "Wushu": _Roster("Cloudburst", "Updraft", "Tailwind", "Blade Storm", "Drift"),
 }
 
 
@@ -488,7 +488,7 @@ _ASSETS = (
     ("Wushu/S0/Ability_4/Projectile_Wushu_4_Smoke", "Grenade", "projectile", "smoke"),
     ("Wushu/S0/Ability_E/Ability_Wushu_E_Dash", "Ability2", "ability"),
     ("Wushu/S0/Ability_E/Ability_Wushu_E_Dash_Production", "Ability2", "ability"),
-    ("Wushu/S0/Ability_Q/Ability_Wushu_Q_CycloneBoost", "Ability2", "ability"),
+    ("Wushu/S0/Ability_Q/Ability_Wushu_Q_CycloneBoost", "Ability1", "ability"),
     ("Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production", "Ultimate", "ability"),
     ("Wushu/S0/Glide/Ability_Wushu_Passive_Glide", "Passive", "ability"),
 )

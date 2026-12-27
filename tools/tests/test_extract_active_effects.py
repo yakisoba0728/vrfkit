@@ -249,6 +249,19 @@ class MissedClassTests(unittest.TestCase):
                     self.assertIn(label.effect_type, effects.EFFECT_TYPES)
                     self.assertNotIn(label.actor_category, {"ability", "ability_weapon", "proxy", "warning"})
 
+    def test_all_four_roster_slots_have_distinct_ability_actors(self):
+        classes = ability_classes.ABILITY_CLASSES
+        for agent in ability_classes._REFERENCE:
+            slots = {label.ability_slot for path, label in classes.items()
+                     if path.split("/")[3] == agent and label.actor_category == "ability"}
+            with self.subTest(agent=agent):
+                self.assertEqual(slots - {"Passive"}, {"Grenade", "Ability1", "Ability2", "Ultimate"})
+        for asset, expected in (("Q_CycloneBoost", "Updraft"), ("E_Dash", "Tailwind"),
+                                ("E_Dash_Production", "Tailwind")):
+            leaf = "Ability_Wushu_" + asset
+            path = f"/Game/Characters/Wushu/S0/Ability_{asset[0]}/{leaf}.{leaf}_C"
+            self.assertEqual(classes[path].ability_name, expected)
+
     def test_exact_roles_override_keywords_and_folder_letters(self):
         for folder, name, slot, role, family in (
                 ("Ability_Q", "GameObject_Nox_WallTrap", "Ability1", "trap", "trap"),
