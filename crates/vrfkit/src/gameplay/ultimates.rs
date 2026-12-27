@@ -213,27 +213,25 @@ pub struct Builder {
 
 impl Builder {
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = match (&self.stream.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                let branch = &m.header.replay_version.branch;
-                if let Some(version) = vrf_decode::measured_version(branch) {
-                    self.spawn = super::identity::spawn_slot(version);
-                    self.stream.branch = Some(branch.clone());
-                    Ok(())
-                } else {
-                    Err(Error::Unsupported)
+        checked_observation!(
+            self,
+            match (&self.stream.branch, event) {
+                (None, ReplayEvent::Metadata(m)) => {
+                    let branch = &m.header.replay_version.branch;
+                    if let Some(version) = vrf_decode::measured_version(branch) {
+                        self.spawn = super::identity::spawn_slot(version);
+                        self.stream.branch = Some(branch.clone());
+                        Ok(())
+                    } else {
+                        Err(Error::Unsupported)
+                    }
                 }
+                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
+                (Some(_), ReplayEvent::ContainerEvent(chunk)) => self.event(chunk),
+                (Some(_), ReplayEvent::Checkpoint(_)) => Ok(()),
+                _ => Err(Error::Incomplete),
             }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(chunk)) => self.event(chunk),
-            (Some(_), ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        };
-        self.error = result.err();
-        result
+        )
     }
 
     /// Resolve native events only after both timelines are complete.

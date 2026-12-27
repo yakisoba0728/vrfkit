@@ -217,12 +217,7 @@ impl Builder {
     ///
     /// The first evidence failure invalidates the history.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.add(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.add(event))
     }
 
     fn add(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {

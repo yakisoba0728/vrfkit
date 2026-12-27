@@ -325,27 +325,25 @@ impl Builder {
 
     /// Record metadata and main-stream evidence. Checkpoints are independent.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = match (&self.stream.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                let branch = &m.header.replay_version.branch;
-                if let Some(version) = vrf_decode::measured_version(branch) {
-                    self.layout = source::Layout::new(version);
-                    self.stream.branch = Some(branch.clone());
-                    self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
-                    Ok(())
-                } else {
-                    Err(Error::Unsupported)
+        checked_observation!(
+            self,
+            match (&self.stream.branch, event) {
+                (None, ReplayEvent::Metadata(m)) => {
+                    let branch = &m.header.replay_version.branch;
+                    if let Some(version) = vrf_decode::measured_version(branch) {
+                        self.layout = source::Layout::new(version);
+                        self.stream.branch = Some(branch.clone());
+                        self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
+                        Ok(())
+                    } else {
+                        Err(Error::Unsupported)
+                    }
                 }
+                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
+                (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
+                _ => Err(Error::Incomplete),
             }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        };
-        self.error = result.err();
-        result
+        )
     }
 
     /// Compare against the counters in this read's own main stream. The

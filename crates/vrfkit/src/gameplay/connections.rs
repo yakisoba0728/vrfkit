@@ -278,12 +278,7 @@ impl Builder {
     ///
     /// A malformed or unsupported source poisons this builder.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.source.observe(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.source.observe(event))
     }
 
     /// Finish with the summary from this read, after the read succeeds.
@@ -293,10 +288,7 @@ impl Builder {
     ///
     /// Rejects an earlier failure, incomplete input or inconsistent evidence.
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        self.source.finish(replay)
+        self.error.map_or_else(|| self.source.finish(replay), Err)
     }
 }
 

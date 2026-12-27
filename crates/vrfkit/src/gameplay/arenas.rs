@@ -124,12 +124,7 @@ pub struct Builder {
 impl Builder {
     /// The first error invalidates all observations.
     pub fn observe(&mut self, packet: ReplayRecords<'_>) -> Result<(), Error> {
-        if let Some(err) = self.error {
-            return Err(err);
-        }
-        let result = self.record(packet);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.record(packet))
     }
 
     fn record(&mut self, packet: ReplayRecords<'_>) -> Result<(), Error> {

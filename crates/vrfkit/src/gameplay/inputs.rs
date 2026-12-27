@@ -231,14 +231,10 @@ impl InputTimeline {
     ///
     /// An invalid recognized write or refused call invalidates the timeline.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<&[RecordedInput], Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        self.batch.clear();
-        if let Err(error) = self.record(event) {
-            self.error = Some(error);
-            return Err(error);
-        }
+        checked_observation!(self, {
+            self.batch.clear();
+            self.record(event)
+        })?;
         Ok(&self.batch)
     }
 

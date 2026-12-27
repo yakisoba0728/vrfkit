@@ -166,20 +166,18 @@ impl Builder {
     ///
     /// An invalid callback poisons the builder.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = match (&self.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                self.branch = Some(m.header.replay_version.branch.clone());
-                Ok(())
+        checked_observation!(
+            self,
+            match (&self.branch, event) {
+                (None, ReplayEvent::Metadata(m)) => {
+                    self.branch = Some(m.header.replay_version.branch.clone());
+                    Ok(())
+                }
+                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
+                (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
+                _ => Err(Error::Incomplete),
             }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        };
-        self.error = result.err();
-        result
+        )
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {

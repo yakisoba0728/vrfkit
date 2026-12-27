@@ -393,12 +393,7 @@ impl Builder {
     ///
     /// A refused callback or effect window invalidates this builder.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.add(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.add(event))
     }
 
     fn add(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {

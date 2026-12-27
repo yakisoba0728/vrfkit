@@ -125,18 +125,16 @@ impl SnapshotBuilder {
         checkpoint: &CheckpointMetadata,
         batch: ReplayRecords<'_>,
     ) -> Result<()> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = if self.matches(checkpoint) {
-            self.id
-                .get_or_insert_with(|| checkpoint.identity.checkpoint_id.clone());
-            self.records(batch)
-        } else {
-            Err(Error::Incomplete)
-        };
-        self.error = result.err();
-        result
+        checked_observation!(
+            self,
+            if self.matches(checkpoint) {
+                self.id
+                    .get_or_insert_with(|| checkpoint.identity.checkpoint_id.clone());
+                self.records(batch)
+            } else {
+                Err(Error::Incomplete)
+            }
+        )
     }
 
     fn matches(&self, checkpoint: &CheckpointMetadata) -> bool {

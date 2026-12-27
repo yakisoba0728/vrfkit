@@ -23,6 +23,16 @@
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order.
 
+// A builder mutates its own evidence. Run the callback only while healthy,
+// including when a consumer keeps sending events after a failure.
+macro_rules! checked_observation {
+    ($builder:ident, $operation:expr) => {{
+        let result = $builder.error.map_or_else(|| $operation, Err);
+        $builder.error = result.err();
+        result
+    }};
+}
+
 pub mod abilities;
 mod actors;
 pub mod arenas;

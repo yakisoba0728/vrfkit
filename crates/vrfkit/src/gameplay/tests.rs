@@ -120,3 +120,37 @@ pub(super) fn empty_snapshot(index: u32) -> crate::CheckpointSummary {
     summary.metadata.identity.checkpoint_index = index;
     summary
 }
+
+#[test]
+fn failed_observations_survive_later_callbacks_and_completion() {
+    use super::{
+        InputTimeline, MatchBuilder, abilities, connections, economy, effects, health, scores,
+        targets, ultimates,
+    };
+    use crate::{ReplayEvent, ReplayReader};
+
+    let replay = ReplayReader
+        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
+        .unwrap();
+    let premature = ReplayEvent::Records(batch(&[], &[]));
+    let valid = ReplayEvent::Metadata(&replay.metadata);
+    macro_rules! check {
+        ($builder:ty $(, $arg:expr)?) => {{
+            let mut builder = <$builder>::default();
+            let first = builder.observe(&premature).unwrap_err();
+            assert_eq!(builder.observe(&valid).unwrap_err(), first);
+            assert_eq!(builder.finish(&replay $(, $arg)?).err(), Some(first));
+        }};
+    }
+    check!(connections::Builder);
+    check!(economy::Builder);
+    check!(abilities::Builder);
+    check!(abilities::contexts::Builder);
+    check!(health::Builder);
+    check!(targets::Builder);
+    check!(effects::Builder);
+    check!(scores::Builder, scores::Origin::FirstWrite);
+    check!(ultimates::Builder, ultimates::Origin::FirstWrite);
+    check!(InputTimeline);
+    check!(MatchBuilder);
+}

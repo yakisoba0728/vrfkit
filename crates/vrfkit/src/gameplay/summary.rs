@@ -122,12 +122,7 @@ impl MatchBuilder {
     ///
     /// A refusal makes the result unusable even if the caller keeps reading.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.record(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.record(event))
     }
 
     fn record(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
