@@ -135,6 +135,12 @@ pub(super) struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ammo: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weapon: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
@@ -269,11 +275,14 @@ impl Timeline {
                 "blind" if self.diagnostics.contains_key("missingBlindUpdates") => "unavailable",
                 "blind"
                     if self.diagnostics.contains_key("openBlind")
+                        || self.diagnostics.contains_key("unassignedBlind")
                         || self.diagnostics.contains_key("unknownBlindClass") =>
                 {
                     "partial"
                 }
-                "shot" | "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => "unavailable",
+                "shot" if self.diagnostics.contains_key("missingLocationPlays") => "unavailable",
+                "shot" if self.diagnostics.contains_key("unresolvedShooter") => "partial",
+                "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => "unavailable",
                 "teams" | "loadouts" if n == 0 => "unavailable",
                 "ability" if self.diagnostics.contains_key("missingCastClock") => "unavailable",
                 _ if n == 0 => "empty",

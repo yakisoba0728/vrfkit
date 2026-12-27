@@ -10,7 +10,7 @@ use crate::{
     FieldRecord, PacketSchema,
     gameplay::{
         AresRoundOutcome, DeathLedger, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team,
-        abilities, blinds, economy, scores, ultimates,
+        abilities, blinds, economy, firing, scores, ultimates,
     },
     groups::{BOMB_STATE_CNC, SWIFT_STATE_CNC},
     wire::health::field_guid,
@@ -356,6 +356,41 @@ impl Timeline {
                 target: Some(target),
                 end: e.end.map(|p| p.source.time_ms),
                 effect_agent: agent,
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn firing(&mut self, players: &Players, history: &firing::History) {
+        if history.plays.decoded == 0 {
+            count(&mut self.diagnostics, "missingLocationPlays", 1);
+        }
+        for shot in history.shots() {
+            let params = shot.parameters;
+            let Some(p) = players
+                .state(params.player_state_net_guid)
+                .filter(|&p| Some(p) == players.body(params.character_net_guid))
+            else {
+                count(&mut self.diagnostics, "unresolvedShooter", 1);
+                continue;
+            };
+            let at = shot.location.to_array();
+            count(
+                &mut self.diagnostics,
+                "projectiles",
+                shot.vectors.len() as u64,
+            );
+            self.events.push(Event {
+                ordinal: shot.position.field_row_ordinal,
+                t: shot.position.source.time_ms,
+                kind: "shot",
+                p: Some(p),
+                at: at.into_iter().all(spatial).then_some(at),
+                weapon: Some(shot.weapon),
+                // v1 displays a single direction even for multi-projectile shots.
+                vector: shot.vectors.first().copied(),
+                ammo: params.ammo_remaining,
+                burst: params.burst_shot_number,
                 ..Default::default()
             });
         }

@@ -344,3 +344,34 @@ fn blind_uses_the_affected_body_and_class_without_inferring_a_caster_or_end() {
     assert_eq!(bundle.counts()["blind"], 1);
     assert_eq!(bundle.layers()["blind"], "partial");
 }
+
+#[test]
+fn shots_publish_one_direction_and_only_observed_labels_and_tags() {
+    let h = firing::tests::history();
+    let mut players = Players {
+        bodies: BTreeMap::from([(16, 1)]),
+        states: BTreeMap::from([(14, 2)]),
+        ..Default::default()
+    };
+    let mut out = Timeline::default();
+    out.firing(&players, &h);
+    assert!(out.events.is_empty());
+    assert_eq!(out.diagnostics["unresolvedShooter"], 1);
+    assert_eq!(
+        out.finish(vec![], vec![], &summary(), 12).layers()["shot"],
+        "partial"
+    );
+    players.states.insert(14, 1);
+    let mut out = Timeline::default();
+    out.firing(&players, &h);
+    assert_eq!(out.diagnostics["projectiles"], 1);
+    assert_eq!(
+        to_value(&out.events).unwrap(),
+        json!([
+            {"kind":"shot","t":1,"p":1,"weapon":"Vandal","ammo":2,"at":[0.,0.,0.],"vector":[1.,0.,0.]}
+        ])
+    );
+    let bundle = out.finish(vec![], vec![], &summary(), 12);
+    assert_eq!(bundle.counts()["shot"], 1);
+    assert_eq!(bundle.layers()["shot"], "present");
+}
