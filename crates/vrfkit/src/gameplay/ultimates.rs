@@ -152,11 +152,14 @@ impl Player {
     }
 }
 
-/// Last unambiguous pawn-to-PlayerState write through an event's clock.
+/// Reciprocal writes strictly before a use. Same-time resends must agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
+    /// The character's PlayerState property.
     pub position: Position,
+    /// The PlayerState's SpawnedCharacter property.
+    pub spawned_character: Position,
     pub player_state_net_guid: u32,
 }
 
@@ -208,7 +211,7 @@ pub struct Builder {
     stream: Stream,
     events: u64,
     spawn: u32,
-    links: BTreeMap<u32, Vec<Link>>,
+    links: source::Links,
     history: History,
     error: Option<Error>,
 }
@@ -251,10 +254,7 @@ impl Builder {
         }
         for event in &mut self.history.uses {
             let pawn = event.character.net_guid;
-            event.link = self
-                .links
-                .get(&pawn)
-                .and_then(|links| source::resolve(&self.stream.actors, links, event.time_ms));
+            event.link = self.links.resolve(&self.stream.actors, pawn, event.time_ms);
         }
         Ok(self.history)
     }

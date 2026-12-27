@@ -4,12 +4,13 @@ use super::{Balance, Builder, Error, Flag, Link, Player, Position, Step, Use, Wr
 use crate::gameplay::{
     GameplayKind,
     actors::Actors,
-    counters::{declared, player},
-    health::{Evidence, EvidenceKind, EvidenceValue},
+    counters::{Reference, declared, player},
+    health::{Evidence, EvidenceKind},
     native_event_with_activity,
 };
 use crate::wire::health::{field_bool, field_int};
 use crate::{EventChunk, ReplayRecords};
+use std::collections::BTreeMap;
 
 const COLUMNS: [(&str, u32); 3] = [
     ("bUltimateActive", 451_234_599),
@@ -43,31 +44,23 @@ impl Builder {
         let first = self.spawn + 2;
         for (i, f) in batch.fields.iter().enumerate() {
             let row = start + i as u64;
-            if let Some(link) = Evidence::capture(
-                &self.stream.actors,
-                self.spawn,
-                f,
-                batch.schema,
-                row,
-                |k, class| k == EvidenceKind::PlayerState && k.relevant(class),
-            ) {
-                let Some(EvidenceValue::Reference(state)) = link.value else {
-                    return Err(Error::Field { row });
+            if let Some(e) =
+                Evidence::binding(&self.stream.actors, self.spawn, f, batch.schema, row)
+            {
+                let link = Reference::from_binding(e).ok_or(Error::Field { row })?;
+                let links = if e.kind == EvidenceKind::PlayerState {
+                    &mut self.links.states
+                } else {
+                    &mut self.links.spawns
                 };
-                if state & 1 != 0 {
-                    return Err(Error::Field { row });
-                }
-                let links = self.links.entry(f.actor_net_guid).or_default();
-                if links
+                let writes = links.entry(f.actor_net_guid).or_default();
+                if writes
                     .last()
                     .is_some_and(|l| l.position.source.time_ms > f.time_ms)
                 {
                     return Err(Error::Order { row });
                 }
-                links.push(Link {
-                    position: Position::new(f, row),
-                    player_state_net_guid: state,
-                });
+                writes.push(link);
                 continue;
             }
             if !player(&f.group_path) {
@@ -146,27 +139,54 @@ impl Player {
     }
 }
 
-pub(super) fn resolve(actors: &Actors, links: &[Link], time_ms: u32) -> Option<Link> {
-    let end = links.partition_point(|l| l.position.source.time_ms <= time_ms);
-    let link = *links[..end].last()?;
-    let active = |id| {
-        actors
-            .get(id)
-            .filter(|a| a.opened.time <= time_ms && a.closed.is_none_or(|c| time_ms < c.time))
-    };
-    active(link.position.source.actor_net_guid)?;
-    let state = active(link.player_state_net_guid)?;
-    if !player(&state.class) || !actors.consistent(link.position.source) {
-        return None;
-    }
-    // No cross-stream order is known within the same millisecond.
-    if link.position.source.time_ms == time_ms
-        && links[..end - 1].last().is_none_or(|before| {
-            before.position.source.time_ms == time_ms
-                || before.player_state_net_guid != link.player_state_net_guid
+#[derive(Default)]
+pub(super) struct Links {
+    pub states: BTreeMap<u32, Vec<Reference>>,
+    pub spawns: BTreeMap<u32, Vec<Reference>>,
+}
+
+fn around(writes: &[Reference], time_ms: u32) -> (Option<Reference>, &[Reference]) {
+    let i = writes.partition_point(|w| w.position.source.time_ms < time_ms);
+    let after = &writes[i..];
+    let ties = after.partition_point(|w| w.position.source.time_ms == time_ms);
+    (writes[..i].last().copied(), &after[..ties])
+}
+
+impl Links {
+    pub fn resolve(&self, actors: &Actors, pawn: u32, time_ms: u32) -> Option<Link> {
+        let stable = |writes: &[Reference]| {
+            let (prior, ties) = around(writes, time_ms);
+            let prior = prior?;
+            let actor = actors.get(prior.position.source.actor_net_guid)?;
+            (actors.consistent(prior.position.source)
+                && actor.closed.is_none_or(|c| c.time > time_ms)
+                && ties.iter().all(|w| w.target == prior.target))
+            .then_some(prior)
+        };
+        let forward = stable(self.states.get(&pawn)?)?;
+        let state = forward.target;
+        let reverse = stable(self.spawns.get(&state)?)?;
+        if reverse.target != pawn || !player(&actors.get(state)?.class) {
+            return None;
+        }
+        // An event has no packet ordinal to disambiguate a competing claim.
+        for (&other, writes) in &self.spawns {
+            if other == state
+                || actors
+                    .get(other)
+                    .is_some_and(|actor| actor.closed.is_some_and(|c| c.time < time_ms))
+            {
+                continue;
+            }
+            let (prior, ties) = around(writes, time_ms);
+            if prior.is_some_and(|w| w.target == pawn) || ties.iter().any(|w| w.target == pawn) {
+                return None;
+            }
+        }
+        Some(Link {
+            position: forward.position,
+            spawned_character: reverse.position,
+            player_state_net_guid: state,
         })
-    {
-        return None;
     }
-    Some(link)
 }

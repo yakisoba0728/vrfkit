@@ -2,6 +2,7 @@ use super::*;
 use crate::gameplay::{
     RecordProvenance,
     actors::Actors,
+    counters::Reference,
     tests::{batch, declaration, group},
 };
 use crate::groups::{BOMB_PLAYER_STATE, GRENADIER};
@@ -126,6 +127,18 @@ fn open(actor: u32, class: &str) -> ActorRecord {
     }
 }
 
+fn links(actor: u32, pairs: &[(u32, u32)]) -> Vec<Reference> {
+    pairs
+        .iter()
+        .map(|&(ms, target)| {
+            let mut position = write(ms, ms.into(), 0).position;
+            position.source.actor_net_guid = actor;
+            position.source.channel_index = actor;
+            Reference { position, target }
+        })
+        .collect()
+}
+
 #[test]
 fn native_clock_requires_a_live_pawn_and_stable_preceding_link() {
     let mut actors = Actors::default();
@@ -141,10 +154,10 @@ fn native_clock_requires_a_live_pawn_and_stable_preceding_link() {
     closed.time_ms = 40;
     closed.packet_id = 40;
     actors.observe(&closed, |_| true);
-    let links = [(5, 4), (45, 6), (60, 0)].map(|(ms, player_state_net_guid)| Link {
-        position: write(ms, ms.into(), 0).position,
-        player_state_net_guid,
-    });
+    let links = source::Links {
+        states: BTreeMap::from([(2, links(2, &[(5, 4), (45, 6), (60, 0)]))]),
+        spawns: BTreeMap::from([(4, links(4, &[(5, 2)])), (6, links(6, &[(45, 2)]))]),
+    };
     for (ms, expected) in [
         (4, None),
         (5, None),
@@ -156,12 +169,96 @@ fn native_clock_requires_a_live_pawn_and_stable_preceding_link() {
         (61, None),
     ] {
         assert_eq!(
-            source::resolve(&actors, &links, ms).map(|l| l.player_state_net_guid),
+            links
+                .resolve(&actors, 2, ms)
+                .map(|l| l.player_state_net_guid),
             expected
         );
     }
     actors.observe(&open(2, GRENADIER), |_| true);
-    assert!(source::resolve(&actors, &links, 12).is_none());
+    assert!(links.resolve(&actors, 2, 12).is_none());
+}
+
+#[test]
+fn use_requires_unique_prior_reciprocity_and_agreement_through_the_event_time() {
+    let mut actors = Actors::default();
+    for (actor, class) in [
+        (2, GRENADIER),
+        (4, BOMB_PLAYER_STATE),
+        (6, BOMB_PLAYER_STATE),
+    ] {
+        actors.observe(&open(actor, class), |_| true);
+    }
+    for (forward, reverse, other, resolved) in [
+        (&[(2, 4)][..], &[(3, 2)][..], &[][..], true),
+        (&[(2, 4)], &[], &[], false),
+        (&[(2, 4)], &[(10, 2)], &[], false),
+        (&[(2, 4)], &[(3, 2), (9, 0)], &[], false),
+        (&[(2, 4)], &[(3, 2), (10, 8), (10, 2)], &[], false),
+        (&[(2, 4), (10, 0), (10, 4)], &[(3, 2)], &[], false),
+        (&[(2, 4)], &[(3, 2)], &[(10, 2), (10, 0)], false),
+        (&[(2, 4)], &[(3, 2)], &[(4, 2)], false),
+        (&[(2, 4)], &[(3, 2)], &[(4, 2), (9, 0)], true),
+        (
+            &[(2, 4), (10, 4), (10, 4)],
+            &[(3, 2), (10, 2)],
+            &[(11, 2)],
+            true,
+        ),
+    ] {
+        let claims = source::Links {
+            states: BTreeMap::from([(2, links(2, forward))]),
+            spawns: BTreeMap::from([(4, links(4, reverse)), (6, links(6, other))]),
+        };
+        let found = claims.resolve(&actors, 2, 10);
+        assert_eq!(
+            found.is_some(),
+            resolved,
+            "{forward:?} {reverse:?} {other:?}"
+        );
+        if let Some(link) = found {
+            assert_eq!(link.position.source.time_ms, 2);
+            assert_eq!(link.spawned_character.source.time_ms, 3);
+        }
+    }
+}
+
+#[test]
+fn use_keeps_the_exact_positions_of_each_declared_binding() {
+    let mut cache = NetGuidCache::new();
+    group(&mut cache, 1, GRENADIER, &[(14, "PlayerState", 3964024390)]);
+    group(
+        &mut cache,
+        2,
+        BOMB_PLAYER_STATE,
+        &[(198, "SpawnedCharacter", 1413303948)],
+    );
+    let state = FieldRecord {
+        group_path: GRENADIER.into(),
+        field_name: Some("PlayerState".into()),
+        compatible_checksum: Some(3964024390),
+        ..declaration(1, 2, 4)
+    };
+    let spawn = FieldRecord {
+        handle: 198,
+        ..declaration(1, 4, 2)
+    };
+    let mut b = Builder {
+        spawn: 198,
+        ..Default::default()
+    };
+    b.records(ReplayRecords {
+        fields: &[state, spawn],
+        actors: &[open(2, GRENADIER), open(4, BOMB_PLAYER_STATE)],
+        schema: PacketSchema(&cache),
+        ..batch(&[], &[])
+    })
+    .unwrap();
+    assert_eq!(b.links.resolve(&b.stream.actors, 2, 999), None);
+    let link = b.links.resolve(&b.stream.actors, 2, 1000).unwrap();
+    assert_eq!(link.player_state_net_guid, 4);
+    assert_eq!(link.position.field_row_ordinal, 0);
+    assert_eq!(link.spawned_character.field_row_ordinal, 1);
 }
 
 #[test]

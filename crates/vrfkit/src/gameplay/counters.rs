@@ -1,6 +1,10 @@
 //! Shared field ordering and main-stream counter baselines.
 
-use super::{RecordProvenance, actors::Actors};
+use super::{
+    RecordProvenance,
+    actors::Actors,
+    health::{Evidence, EvidenceValue},
+};
 use crate::{FieldRecord, PacketSchema, ReplayRecords, ReplaySummary};
 
 /// How to compare the first observation of each counter.
@@ -38,6 +42,27 @@ impl Position {
             field_row_ordinal,
             source: RecordProvenance::of(f),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reference {
+    pub position: Position,
+    pub target: u32,
+}
+
+impl Reference {
+    pub fn from_binding(e: Evidence) -> Option<Self> {
+        let EvidenceValue::Reference(target) = e.value? else {
+            return None;
+        };
+        (target & 1 == 0).then_some(Self {
+            position: Position {
+                field_row_ordinal: e.row_ordinal,
+                source: e.source,
+            },
+            target,
+        })
     }
 }
 
