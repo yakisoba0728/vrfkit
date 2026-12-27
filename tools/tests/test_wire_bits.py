@@ -1,8 +1,5 @@
-"""wire_bits.py: the bit reader and array parsers every research extractor shares.
-
-Windows are built by wire_fixtures.py from the format, never by the module under
-test, so a reader that is wrong in the same way as its writer would still fail.
-"""
+"""Exercise wire readers against independently encoded bit windows and ordered tables."""
+from contextlib import contextmanager
 import struct
 import unittest
 import unittest.mock
@@ -562,9 +559,13 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def parquet(self, name, columns, *, row_group_size=None):
+        path = self.tmp() / f"{name}.parquet"
+        pq.write_table(pa.table(columns), path, row_group_size=row_group_size)
+        return path
+
     def test_missing_optional_projection_is_null_for_the_mask_and_the_tuple(self):
-        path = self.tmp() / "legacy.parquet"
-        pq.write_table(pa.table({"x": [3, 1, 4], "present": [2, 0, None]}), path)
+        path = self.parquet("legacy", {"x": [3, 1, 4], "present": [2, 0, None]})
         columns = ["x", "absent", "present"]
         mask = lambda batch: wire.pc.and_(batch["absent"].is_null(), wire.pc.greater(batch["x"], 1))
         kwargs = dict(fill_missing=("absent", "present"), require_columns=["x"], batch_size=1)
@@ -615,14 +616,13 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(second), [])
 
     def test_pending_tuples_projects_ordered_rows_across_batches_nulls_and_unlinked_file(self):
-        path = self.tmp() / "tuples.parquet"
-        pq.write_table(pa.table({
+        path = self.parquet("tuples", {
             "i": [0, 1, 2, 3, 4, 5, 6],
             # A large unselected dictionary entry must not force a rescan.
             "v": pa.array(["a", "b" * 8192, None, "c", None, "d", "e"]).dictionary_encode(),
             "flag": [True, None, False, True, True, None, True],
             "extra": list("ABCDEFG"),
-        }), path, row_group_size=4)
+        }, row_group_size=4)
         pending = wire.PendingTuples(lambda batch: batch.column("flag"), ["v", "i"],
                                      limit_bytes=512)
         with retained_parquet_readers() as readers:
@@ -640,12 +640,11 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(pending), [])
 
     def test_presence_keeps_false_zero_and_empty_strings_across_pending_and_fallback(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"keep": [True, False, True, True, True],
-                                 "n": [None, None, 0., None, None],
-                                 "b": [False, True, None, None, None],
-                                 "s": pa.array([None, None, None, "", None]).dictionary_encode()}),
-                       path, row_group_size=3)
+        path = self.parquet("rows", {"keep": [True, False, True, True, True],
+                                     "n": [None, None, 0., None, None],
+                                     "b": [False, True, None, None, None],
+                                     "s": pa.array([None, None, None, "", None]).dictionary_encode()},
+                            row_group_size=3)
         mask = lambda batch: batch["keep"]
         check = ("extra", ("missing", "s", "n", "b"))
         expected = [(0, True), (2, True), (3, True), (4, False)]
@@ -661,8 +660,7 @@ class ParquetHelperTests(TempDirTestCase):
                                  [(i, {"keep": True, "extra": flag}) for i, flag in expected])
 
     def test_presence_omits_missing_dict_keys_and_needs_no_schema_prescan(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"keep": [True]}), path)
+        path = self.parquet("rows", {"keep": [True]})
         mask = lambda batch: batch["keep"]
         check = ("extra", ("absent",))
         columns = ["keep", "legacy"]
@@ -679,10 +677,9 @@ class ParquetHelperTests(TempDirTestCase):
             list(wire.iter_selected(path, columns, mask, as_tuple=True, presence=check))
 
     def test_tuple_presence_and_deferred_wider_projection_share_a_full_scan(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"keep": [True, False, True, True, False],
-                                 "value": [None, 2, 0, None, None],
-                                 "extra": [1, 2, 3, 4, 5]}), path, row_group_size=2)
+        path = self.parquet("rows", {"keep": [True, False, True, True, False],
+                                     "value": [None, 2, 0, None, None],
+                                     "extra": [1, 2, 3, 4, 5]}, row_group_size=2)
         primary = lambda b: b["keep"]
         secondary = lambda b: wire.pc.greater(b["extra"], 2)
         for cap in (1, 4096):
@@ -697,8 +694,7 @@ class ParquetHelperTests(TempDirTestCase):
                 self.assertTrue(all(reader.closed for reader in readers))
 
     def test_empty_primary_uses_no_tuple_values_and_keeps_the_secondary_projection(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"keep": [False], "value": [3]}), path)
+        path = self.parquet("rows", {"keep": [False], "value": [3]})
 
         def select(collector, **opts):
             return list(wire.iter_selected(path, ["keep", "absent"], lambda b: b["keep"],
@@ -715,8 +711,7 @@ class ParquetHelperTests(TempDirTestCase):
                     select(wire.PendingRows(lambda b: b["keep"]), **opts)
 
     def test_partial_primary_read_closes_the_file_and_retains_only_inspected_batches(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"n": range(5)}), path)
+        path = self.parquet("rows", {"n": range(5)})
         keep = lambda b: wire.pc.is_valid(b["n"])
         pending = wire.PendingTuples(keep, ["n"], limit_bytes=256)
         with retained_parquet_readers() as readers:
@@ -727,8 +722,7 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(pending), [(0, (0,)), (1, (1,))])
 
     def test_pending_dicts_replay_only_incomplete_selections(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"keep": [False, True], "value": ["x", "y"]}), path)
+        path = self.parquet("rows", {"keep": [False, True], "value": ["x", "y"]})
         mask = lambda batch: batch["keep"]
         columns = ["value", "keep"]
         good, full, legacy = (wire.PendingTuples(mask, names, limit_bytes=limit) for names, limit in (
@@ -743,8 +737,7 @@ class ParquetHelperTests(TempDirTestCase):
                 self.assertTrue(all(reader.closed for reader in readers))
 
     def test_pending_tuples_defers_secondary_errors_and_keeps_primary_first(self):
-        path = self.tmp() / "errors.parquet"
-        pq.write_table(pa.table({"a": [True, False, True], "v": ["x", "y", "z"]}), path)
+        path = self.parquet("errors", {"a": [True, False, True], "v": ["x", "y", "z"]})
         primary = lambda batch: batch.column("a")
         missing_mask = wire.PendingTuples(lambda batch: batch.column("absent"), ["v"],
                                           limit_bytes=1 << 20)
@@ -790,8 +783,7 @@ class ParquetHelperTests(TempDirTestCase):
                     self.assertEqual(list(pending), expected)
 
     def test_secondary_filter_errors_are_raised_when_drained(self):
-        path = self.tmp() / "rows.parquet"
-        pq.write_table(pa.table({"a": [True, False, True]}), path)
+        path = self.parquet("rows", {"a": [True, False, True]})
         primary = lambda batch: batch.column("a")
         missing = wire.PendingRows(lambda batch: batch.column("absent"))
         rows = list(wire.iter_selected(path, ["a"], primary, batch_size=1, collect=(missing,)))
@@ -920,10 +912,9 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(none, [])
 
     def test_tuple_projection_keeps_order_and_nulls_across_skipped_groups(self):
-        path = self.tmp() / "ordered.parquet"
-        pq.write_table(pa.table({"i": [0, 1, 2, 3, 4],
-                                "v": pa.array(["a", "b", "c", None, "a"]).dictionary_encode()}),
-                       path, row_group_size=2)
+        path = self.parquet("ordered", {"i": [0, 1, 2, 3, 4],
+                                       "v": pa.array(["a", "b", "c", None, "a"]).dictionary_encode()},
+                            row_group_size=2)
         mask = lambda b: wire.pc.greater(b["i"], 1)
         options = dict(probe_columns=["i"], batch_size=1, as_tuple=True)
         rows = list(wire.iter_selected(path, ["v", "i"], mask, **options))
@@ -932,8 +923,8 @@ class ParquetHelperTests(TempDirTestCase):
             list(wire.iter_selected(path, ["v", "missing", "i"], mask, **options))
 
     def test_iter_selected_probe_columns_keeps_ordinals_and_skips_unmatched_groups(self):
-        path = self.window_file(self.tmp())
-        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
+        path = self.window_file()
+        mask = self.in_window
         expected = list(wire.iter_selected(path, ["t", "v"], mask))
         calls = []
         original = pq.ParquetFile.iter_batches
@@ -955,8 +946,14 @@ class ParquetHelperTests(TempDirTestCase):
         full_groups = {g for cols, groups in calls if cols == ("t", "v") for g in groups}
         self.assertEqual(full_groups, {2, 3})
 
-    def window_file(self, root, *, statistics=True):
-        # Ten rows per row group, time ascending: groups cover [0,9], [10,19], ...
+    @staticmethod
+    def in_window(batch):
+        times = batch["t"]
+        return wire.pc.and_(wire.pc.greater_equal(times, 22), wire.pc.less(times, 31))
+
+    def window_file(self, root=None, *, statistics=True):
+        if root is None:
+            root = self.tmp()
         pq.write_table(pa.table({"t": pa.array(range(50), pa.int64()), "v": pa.array(range(50), pa.int64())}),
                        root / "w.parquet", row_group_size=10, write_statistics=statistics)
         return root / "w.parquet"
@@ -977,39 +974,36 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(wire.iter_selected(path, ["t", "absent"], mask)),
                          [(0, {"t": 0})])
 
-    def test_iter_selected_window_skips_row_groups_but_keeps_ordinals(self):
-        path = self.window_file(self.tmp())
-        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
-        expected = list(wire.iter_selected(path, ["t", "v"], mask))
-        self.assertEqual([o for o, _ in expected], list(range(22, 31)))
-        read = []
+    @contextmanager
+    def observed_groups(self):
+        groups = []
         original = pq.ParquetFile.iter_batches
 
-        def spy(self_, *args, **kwargs):
-            read.append(tuple(kwargs.get("row_groups") or ()))
-            return original(self_, *args, **kwargs)
+        def spy(reader, *args, **kwargs):
+            groups.append(tuple(kwargs.get("row_groups") or ()))
+            return original(reader, *args, **kwargs)
 
         with unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
+            yield groups
+
+    def test_iter_selected_window_skips_row_groups_but_keeps_ordinals(self):
+        path = self.window_file()
+        mask = self.in_window
+        expected = list(wire.iter_selected(path, ["t", "v"], mask))
+        self.assertEqual([o for o, _ in expected], list(range(22, 31)))
+        with self.observed_groups() as read:
             pruned = list(wire.iter_selected(path, ["t", "v"], mask, window=("t", 22, 31)))
         self.assertEqual(pruned, expected)
-        # Only the groups that can hold [22, 31) were opened: [20,29] and [30,39].
         self.assertEqual(read, [(2,), (3,)])
 
     def test_iter_selected_window_bounds_are_half_open_and_optional(self):
-        path = self.window_file(self.tmp())
+        path = self.window_file()
         every = lambda b: wire.pc.greater_equal(b["t"], 0)
         for window, groups in ((("t", 10, 20), [(1,)]), (("t", 20, None), [(2,), (3,), (4,)]),
                                (("t", None, 10), [(0,)]), (("t", 50, None), []), (("t", None, 0), [])):
-            read = []
-            original = pq.ParquetFile.iter_batches
-
-            def spy(self_, *args, _read=read, **kwargs):
-                _read.append(tuple(kwargs.get("row_groups") or ()))
-                return original(self_, *args, **kwargs)
-
-            with self.subTest(window=window), unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
+            with self.subTest(window=window), self.observed_groups() as read:
                 list(wire.iter_selected(path, ["t"], every, window=window))
-            self.assertEqual(read, groups)
+                self.assertEqual(read, groups)
 
     def test_window_uses_the_parquet_leaf_not_the_arrow_field_position(self):
         path = self.tmp() / "nested.parquet"
@@ -1028,13 +1022,13 @@ class ParquetHelperTests(TempDirTestCase):
             list(wire.iter_selected(path, ["v"], mask, window=("t", 3, 4)))
 
     def test_iter_selected_window_never_prunes_without_statistics(self):
-        path = self.window_file(self.tmp(), statistics=False)
-        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
+        path = self.window_file(statistics=False)
+        mask = self.in_window
         rows = list(wire.iter_selected(path, ["t"], mask, window=("t", 22, 31)))
         self.assertEqual([o for o, _ in rows], list(range(22, 31)))
 
     def test_read_selected_returns_columns_of_selected_rows_in_order(self):
-        path = self.window_file(self.tmp())
+        path = self.window_file()
         mask = lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3)
         for columns in (["t", "v"], ["t", "v", "t"]):
             with self.subTest(columns=columns):
@@ -1093,7 +1087,7 @@ class ParquetHelperTests(TempDirTestCase):
 
 
     def test_empty_selection_still_requires_projected_columns(self):
-        path = self.window_file(self.tmp())
+        path = self.window_file()
         mask = lambda batch: wire.pc.less(batch["t"], 0)
         self.assertEqual(wire.read_selected(path, ["t", "v"], mask), {"t": [], "v": []})
         with self.assertRaisesRegex(KeyError, "missing"):
@@ -1138,9 +1132,8 @@ class ParquetHelperTests(TempDirTestCase):
                         wire.require_selected_keys(batch, selected, *args)
 
     def test_selected_keys_are_checked_only_on_hits_and_keep_nullable_values(self):
-        path = self.tmp() / "fields.parquet"
-        pq.write_table(pa.table({"id": [2**32 - 1, -1, None, 0],
-                                 "outer": [None, 0, 1, 2**32]}), path, row_group_size=2)
+        path = self.parquet("fields", {"id": [2**32 - 1, -1, None, 0],
+                                       "outer": [None, 0, 1, 2**32]}, row_group_size=2)
 
         def select(mask):
             return wire.read_selected(path, ["id", "outer"], mask,
@@ -1212,8 +1205,7 @@ class ParquetHelperTests(TempDirTestCase):
             self.assertEqual(list(wire.iter_selected(path, ["v", "missing"], mask)), [(0, {"v": 1})][:count])
 
     def test_primary_and_probe_filters_cannot_drop_the_end_of_a_batch(self):
-        path = self.tmp() / "filter.parquet"
-        pq.write_table(pa.table({"i": [1, 2, 3]}), path)
+        path = self.parquet("filter", {"i": [1, 2, 3]})
         for malformed in (pa.array([False]), pa.array([False] * 4), pa.array([1, 2, 3])):
             for probe in (None, ["i"]):
                 with self.subTest(probe=probe, result=malformed), \
@@ -1255,8 +1247,7 @@ class ParquetHelperTests(TempDirTestCase):
                     list(wire.rows_at(empty, pa.array([3]), 0))
 
     def test_no_optional_columns_available_still_yields_physical_ordinals(self):
-        path = self.tmp() / "empty.parquet"
-        pq.write_table(pa.table({"x": [2, 4, 6]}), path, row_group_size=2)
+        path = self.parquet("empty", {"x": [2, 4, 6]}, row_group_size=2)
         for keys, tuples in ((["missing"], False), ([], False), ([], True)):
             with self.subTest(keys=keys, tuples=tuples):
                 rows = wire.iter_selected(path, keys, lambda b: pa.repeat(True, b.num_rows),
@@ -1277,7 +1268,7 @@ class ParquetHelperTests(TempDirTestCase):
                              [{"first": 1, "second": 2}][:count])
 
     def test_read_parquet_does_not_use_threads_unless_asked(self):
-        path = self.window_file(self.tmp())
+        path = self.window_file()
         seen = []
 
         def spy(original):
@@ -1294,7 +1285,7 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(seen, [False, True, False, True])
 
     def test_single_file_projection_preserves_order_missing_names_and_filter_semantics(self):
-        path = self.window_file(self.tmp())
+        path = self.window_file()
         self.assertEqual(wire.read_parquet(path, columns=["v", "t"]).column_names, ["v", "t"])
         with self.assertRaises(pa.ArrowInvalid):
             wire.read_parquet(path, columns=["t", "missing"])
@@ -1302,9 +1293,7 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(len(rows), 3)
 
     def test_null_predicate_rows_drop_from_probes_and_selected_batches(self):
-        path = self.tmp() / "nulls.parquet"
-        pq.write_table(pa.table({"flag": [None, None, True, None, False, True]}), path,
-                       row_group_size=2)
+        path = self.parquet("nulls", {"flag": [None, None, True, None, False, True]}, row_group_size=2)
         mask = lambda b: b.column("flag")
         self.assertEqual(wire.read_selected(path, ["flag"], mask), {"flag": [True, True]})
         self.assertEqual(list(wire.iter_selected(path, ["flag"], mask, probe_columns=["flag"])),
