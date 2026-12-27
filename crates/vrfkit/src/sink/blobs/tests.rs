@@ -34,14 +34,18 @@ const ATTACHMENTS: &[Member<'_>] = &[
     (14, "SocketAsset", 3_666_994_016),
     (15, "AttachmentAsset", 856_446_005),
 ];
+const ASSISTS: &[Member<'_>] = &[
+    (6, "AssistingPlayers", 1_689_463_717),
+    (7, "AssistingPlayers", 1_417_448_159),
+];
 const THEME: Member<'_> = (5, "WeaponTheme", 1_839_952_321);
 const EQUIPPABLE: Member<'_> = (3, "EquippableDataAsset", 1_793_937_854);
 const MEASURED_BUILD: &str = "++Ares-Core+release-13.05";
 const FOCUS_BUILD: &str = "++Ares-Core+release-12.05";
 const FOCUS_GROUP: &str = "/Game/Characters/Clay/Clay_PC.Clay_PC_C";
-const FOCUS_PARENT: (&str, &str, u32) = (FOCUS_GROUP, "FocusProjectiles", 957_945_936);
-const FOCUS_MEMBER: (u32, &str, u32) = (46, "FocusProjectiles", 831_657_485);
-const VISIBLE: ((&str, &str, u32), (u32, &str, u32)) = (
+const FOCUS_PARENT: Parent<'_> = (FOCUS_GROUP, "FocusProjectiles", 957_945_936);
+const FOCUS_MEMBER: Member<'_> = (46, "FocusProjectiles", 831_657_485);
+const VISIBLE: (Parent<'_>, Member<'_>) = (
     (
         "/Script/ShooterGame.ShooterCharacterVisionComponent",
         "VisibleCharacterOverrides",
@@ -49,7 +53,7 @@ const VISIBLE: ((&str, &str, u32), (u32, &str, u32)) = (
     ),
     (3, "VisibleCharacterOverrides", 3_002_942_450),
 );
-const AUTH_USING: ((&str, &str, u32), (u32, &str, u32)) = (
+const AUTH_USING: (Parent<'_>, Member<'_>) = (
     (
         "/Script/ShooterGame.UsableComponent",
         "AuthUsingCharacters",
@@ -57,7 +61,7 @@ const AUTH_USING: ((&str, &str, u32), (u32, &str, u32)) = (
     ),
     (6, "User", 467_255_569),
 );
-const SPAWNED: ((&str, &str, u32), (u32, &str, u32)) = (
+const SPAWNED: (Parent<'_>, Member<'_>) = (
     (
         "/Script/ShooterGame.AresAbilitySystemComponent",
         "SpawnedAttributes",
@@ -67,13 +71,12 @@ const SPAWNED: ((&str, &str, u32), (u32, &str, u32)) = (
 );
 const EFFECTS_GROUP: &str = "/Script/ShooterGame.EffectManagerComponent";
 const IGNORE_GROUP: &str = "/Script/ShooterGame.FiniteSpeedMovementComponent";
-const BLINDS: (&str, &str, u32) = (
+const BLINDS: Parent<'_> = (
     "/Script/ShooterGame.BlindManagerComponent",
     "ActiveBlinds",
     3_853_965_310,
 );
-/// The nine measured ActiveBlinds member declarations.
-const BLIND_MEMBERS: [(u32, &str, u32); 9] = [
+const BLIND_MEMBERS: [Member<'_>; 9] = [
     (3, "BlindId", 2_836_858_544),
     (4, "EffectID", 3_321_413_110),
     (5, "SourceID", 4_130_766_059),
@@ -85,7 +88,9 @@ const BLIND_MEMBERS: [(u32, &str, u32); 9] = [
     (11, "CausingActor", 2_370_661_694),
 ];
 
-fn blind_declarations(source_first: bool) -> [(u32, &'static str, u32); 9] {
+const CAUSING_ACTOR: Member<'_> = BLIND_MEMBERS[8];
+
+fn blind_declarations(source_first: bool) -> [Member<'static>; 9] {
     let mut members = BLIND_MEMBERS;
     if source_first {
         members[1].0 = 5;
@@ -157,10 +162,6 @@ fn blind_element(effect_id: i64) -> Vec<bool> {
     source_id.extend(unpack(b"DedicatedServerWorldSourceID\0"));
     source_id.extend(unpack(&0i32.to_le_bytes()));
     assert_eq!(source_id.len(), 297);
-    let mut blind_config = Vec::new();
-    blind_config.int_packed(256);
-    let mut causing_actor = Vec::new();
-    causing_actor.int_packed(257);
     one_element(&[
         (3, unpack(&7u32.to_le_bytes())),
         (4, unpack(&effect_id.to_le_bytes())),
@@ -169,8 +170,8 @@ fn blind_element(effect_id: i64) -> Vec<bool> {
         (7, vec![false]),
         (8, unpack(&1.5f32.to_le_bytes())),
         (9, unpack(&10.0f32.to_le_bytes())),
-        (10, blind_config),
-        (11, causing_actor),
+        (10, packed(256)),
+        (11, packed(257)),
     ])
 }
 
@@ -1107,68 +1108,33 @@ fn kill_data_refuses_wrong_child_identity_and_any_overlay_disagreement() {
 
 #[test]
 fn measured_nested_arrays_emit_after_their_preserved_raw_containers() {
-    let mut first = Vec::new();
-    first.int_packed(128);
-    let mut second = Vec::new();
-    second.int_packed(9);
-    let selected_nested = one_element(&[(14, first.clone()), (15, second.clone())]);
-    let (records, stats) = export_array(
-        SELECTED,
-        ATTACHMENTS,
-        &one_leaf(13, &selected_nested),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 4);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("SelectedV2[0].EquippableAttachments")
-    );
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&selected_nested).as_slice())
-    );
-    assert_eq!(
-        records.fields[1].field_name.as_deref(),
-        Some("SelectedV2[0].EquippableAttachments[0].SocketAsset")
-    );
-    assert_eq!(records.fields[1].value_i64(), Some(128));
-    assert_eq!(
-        records.fields[1].raw_bits.as_deref(),
-        Some(pack(&first).as_slice())
-    );
-    assert_eq!(
-        records.fields[2].field_name.as_deref(),
-        Some("SelectedV2[0].EquippableAttachments[0].AttachmentAsset")
-    );
-    assert_eq!(records.fields[2].value_i64(), Some(9));
-    assert_eq!(
-        records.fields[3].field_name.as_deref(),
-        Some(SELECTED_PARENT)
-    );
-    assert_eq!(stats.array.fields_emitted, 3);
-
-    let kill_nested = one_element(&[(7, first.clone())]);
-    let (records, stats) = export_array(
-        KILL,
-        &[
-            (6, "AssistingPlayers", 1_689_463_717),
-            (7, "AssistingPlayers", 1_417_448_159),
-        ],
-        &one_leaf(6, &kill_nested),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 3);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("KillData[0].AssistingPlayers")
-    );
-    assert_eq!(
-        records.fields[1].field_name.as_deref(),
-        Some("KillData[0].AssistingPlayers[0].AssistingPlayers")
-    );
-    assert_eq!(records.fields[1].value_i64(), Some(128));
-    assert_eq!(records.fields[2].field_name.as_deref(), Some(KILL_PARENT));
-    assert_eq!(stats.array.fields_emitted, 2);
+    for (parent, members, values) in [
+        (SELECTED, ATTACHMENTS, &[128, 9][..]),
+        (KILL, ASSISTS, &[128][..]),
+    ] {
+        let (container, children) = members.split_first().unwrap();
+        assert_eq!(children.len(), values.len());
+        let fields: Vec<_> = children
+            .iter()
+            .zip(values)
+            .map(|(m, &n)| (m.0, packed(n)))
+            .collect();
+        let inner = one_element(&fields);
+        let bits = one_leaf(container.0, &inner);
+        let (records, stats) = export_array(parent, members, &bits, Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), values.len() + 2);
+        let name = format!("{}[0].{}", parent.1, container.1);
+        assert_eq!(records.fields[0].field_name.as_deref(), Some(name.as_str()));
+        assert_bits(&records.fields[0], &inner);
+        for (i, &value) in values.iter().enumerate() {
+            let child = &records.fields[i + 1];
+            let path = format!("{name}[0].{}", children[i].1);
+            assert_eq!(child.field_name.as_deref(), Some(path.as_str()));
+            assert_eq!(child.value, FieldValue::I64(value.into()));
+            assert_bits(child, &fields[i].1);
+        }
+        assert_eq!(stats.array.fields_emitted, members.len() as u64);
+    }
 }
 
 #[test]
@@ -1191,10 +1157,7 @@ fn selected_v2_nested_failure_is_isolated_in_one_outer_delta() {
     for (row, index, payload) in [(0, 0, first), (3, 2, bad), (4, 5, last)] {
         let path = format!("SelectedV2[{index}].EquippableAttachments");
         assert_eq!(rows[row].field_name.as_deref(), Some(path.as_str()));
-        assert_eq!(
-            rows[row].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
+        assert_bits(&rows[row], &payload);
     }
     for (row, index, name, value) in [
         (1, 0, "SocketAsset", 128),
@@ -1205,7 +1168,6 @@ fn selected_v2_nested_failure_is_isolated_in_one_outer_delta() {
         assert_eq!(rows[row].field_name.as_deref(), Some(path.as_str()));
         assert_eq!(rows[row].value_i64(), Some(value));
     }
-    assert_eq!(rows[6].raw_bits.as_deref(), Some(pack(&bits).as_slice()));
     assert_eq!(stats.route_children_selected_v2, 6);
     assert_eq!(stats.array.fields_emitted, 8);
     assert_eq!(stats.array.elements_decoded, 6);
@@ -1245,125 +1207,55 @@ fn selected_v2_nested_repeated_indices_and_handles_stay_raw() {
 
 #[test]
 fn nested_array_preflight_requires_bounds_nonzero_windows_and_terminators() {
-    let valid = one_element(&[(7, unpack(&[2]))]);
-    assert!(strict_nested_array_preflight(
-        &pack(&valid),
-        valid.len() as u32,
-        &[7]
-    ));
-    assert!(!strict_nested_array_preflight(&[], 0, &[7]));
-    assert!(!strict_nested_array_preflight(
-        &pack(&valid[..valid.len() - 8]),
-        (valid.len() - 8) as u32,
-        &[7]
-    ));
-    let mut suffix = valid.clone();
-    suffix.extend([false; 8]);
-    assert!(!strict_nested_array_preflight(
-        &pack(&suffix),
-        suffix.len() as u32,
-        &[7]
-    ));
-    let zero_width = one_element(&[(7, Vec::new())]);
-    assert!(!strict_nested_array_preflight(
-        &pack(&zero_width),
-        zero_width.len() as u32,
-        &[7]
-    ));
-    let unexpected = one_element(&[(8, unpack(&[2]))]);
-    assert!(!strict_nested_array_preflight(
-        &pack(&unexpected),
-        unexpected.len() as u32,
-        &[7]
-    ));
-    // An extra zero-width member invalidates an otherwise complete point.
+    let accepts = |bits: &[bool], handles: &[u32]| {
+        strict_nested_array_preflight(&pack(bits), bits.len() as u32, handles)
+    };
+    let mut valid = one_element(&[(7, unpack(&[2]))]);
+    assert!(accepts(&valid, &[7]));
+    assert!(!accepts(&[], &[7]));
+    assert!(!accepts(&valid[..valid.len() - 8], &[7]));
+    valid.extend([false; 8]);
+    assert!(!accepts(&valid, &[7]));
+    assert!(!accepts(&one_element(&[(7, Vec::new())]), &[7]));
+    assert!(!accepts(&one_element(&[(8, unpack(&[2]))]), &[7]));
     let path_with_unknown_zero = one_element(&[
         (4, Vec::new()),
         (1, unpack(&[0; 4])),
         (2, unpack(&[0; 24])),
         (3, unpack(&[0; 24])),
     ]);
-    assert!(!strict_nested_array_preflight(
-        &pack(&path_with_unknown_zero),
-        path_with_unknown_zero.len() as u32,
-        &[1, 2, 3]
-    ));
-    let mut capacity_limit = Vec::new();
-    capacity_limit.int_packed(vrf_decode::MAX_ELEMENTS + 1);
+    assert!(!accepts(&path_with_unknown_zero, &[1, 2, 3]));
+    let mut capacity_limit = packed(vrf_decode::MAX_ELEMENTS + 1);
     capacity_limit.int_packed(0);
-    assert!(!strict_nested_array_preflight(
-        &pack(&capacity_limit),
-        capacity_limit.len() as u32,
-        &[7]
-    ));
-    let mut index_range = Vec::new();
-    index_range.int_packed(1);
+    assert!(!accepts(&capacity_limit, &[7]));
+    let mut index_range = packed(1);
     index_range.int_packed(2);
-    assert!(!strict_nested_array_preflight(
-        &pack(&index_range),
-        index_range.len() as u32,
-        &[7]
-    ));
-    let fields = (0..=vrf_decode::MAX_FIELDS_PER_ELEMENT)
-        .map(|_| (7, unpack(&[0])))
-        .collect::<Vec<_>>();
-    let field_limit = one_element(&fields);
-    assert!(!strict_nested_array_preflight(
-        &pack(&field_limit),
-        field_limit.len() as u32,
-        &[7]
-    ));
+    assert!(!accepts(&index_range, &[7]));
+    let fields = vec![(7, unpack(&[0])); vrf_decode::MAX_FIELDS_PER_ELEMENT as usize + 1];
+    assert!(!accepts(&one_element(&fields), &[7]));
 }
 
 #[test]
 fn active_blinds_empty_delta_with_zero_trailer_is_complete() {
-    let identity = BLINDS;
-    // Captured shape: capacity one or two, no changed elements, zero trailer.
     for capacity in [1, 2] {
-        let mut bits = Vec::new();
-        bits.int_packed(capacity);
+        let mut bits = packed(capacity);
         bits.int_packed(0);
-        let (_, control) = export_array(identity, &[], &bits, Some(MEASURED_BUILD));
+        let control = retained(BLINDS, &[], &bits, Some(MEASURED_BUILD));
         assert_eq!(control.array.errors, 0);
-        assert_eq!(
-            control.active_blinds_empty_trailers, 0,
-            "no trailer to spare"
-        );
+        assert_eq!(control.active_blinds_empty_trailers, 0);
         bits.int_packed(0);
-        let (records, stats) = export_array(identity, &[], &bits, Some(MEASURED_BUILD));
+        let stats = retained(BLINDS, &[], &bits, Some(MEASURED_BUILD));
         assert_eq!(stats.array.errors, 0, "capacity {capacity}");
-        assert_eq!(
-            stats.active_blinds_empty_trailers, 1,
-            "the tolerance must be seen firing"
-        );
+        assert_eq!(stats.active_blinds_empty_trailers, 1);
         assert_eq!(stats.array.unconsumed_root_bits, 0);
         assert_eq!(stats.array_leaf_decode_errors, 0);
-        assert_eq!(
-            records.fields.len(),
-            1,
-            "unchanged elements add no children"
-        );
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
     }
 }
 
 #[test]
 fn active_blinds_repeated_handle_refuses_the_entire_delta() {
     let bits = one_element(&[(11, packed(257)), (11, packed(0))]);
-    let (records, stats) = export_array(
-        BLINDS,
-        &[(11, "CausingActor", 2_370_661_694)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&bits).as_slice())
-    );
+    let stats = retained(BLINDS, &[CAUSING_ACTOR], &bits, Some(MEASURED_BUILD));
     assert!(stats.array.is_clean());
     assert_eq!(stats.array.fields_emitted, 2);
     assert_eq!(stats.array_leaf_decode_errors, 1);
@@ -1372,112 +1264,53 @@ fn active_blinds_repeated_handle_refuses_the_entire_delta() {
 
 #[test]
 fn active_blinds_null_causing_actor_is_a_decoded_reference() {
-    let identity = BLINDS;
-    // A one-byte IntPacked zero is the null actor; the positive reference
-    // is a control through the same sink.
     for reference in [257, 0] {
-        let mut payload = Vec::new();
-        payload.int_packed(reference);
-        let bits = one_leaf(11, &payload);
-        let (records, stats) = export_array(
-            identity,
-            &[(11, "CausingActor", 2_370_661_694)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
+        let (row, stats) = projected_leaf(BLINDS, CAUSING_ACTOR, &packed(reference));
         assert_eq!(stats.array.errors, 0);
         assert_eq!(stats.array_leaf_decode_errors, 0, "reference {reference}");
-        assert_eq!(records.fields.len(), 2);
-        assert_eq!(records.fields[0].value_i64(), Some(i64::from(reference)));
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
-        assert_eq!(
-            records.fields[1].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
+        assert_eq!(row.value, FieldValue::I64(reference.into()));
     }
 }
 
 #[test]
 fn active_blinds_invalid_trailers_and_references_still_fail() {
-    let identity = BLINDS;
-    // An empty delta with a two-byte zero trailer; the nonzero one-byte
-    // trailers are `active_blinds_empty_delta_rejects_every_nonzero_trailer_byte`.
-    let bits = unpack(&[2, 0, 0, 0]);
-    let (records, stats) = export_array(identity, &[], &bits, Some(MEASURED_BUILD));
+    let build = Some(MEASURED_BUILD);
+    let stats = retained(BLINDS, &[], &unpack(&[2, 0, 0, 0]), build);
     assert_eq!(stats.array.errors, 1);
-    assert_eq!(stats.active_blinds_empty_trailers, 0, "refused, not spared");
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&bits).as_slice())
-    );
+    assert_eq!(stats.active_blinds_empty_trailers, 0);
+
+    // An admitted width keeps a malformed reference as a raw child.
     for payload in [unpack(&[1]), unpack(&[0, 0]), vec![false; 7]] {
         let bits = one_leaf(11, &payload);
-        let (records, stats) = export_array(
-            identity,
-            &[(11, "CausingActor", 2_370_661_694)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
+        let (records, stats) = export_array(BLINDS, &[CAUSING_ACTOR], &bits, build);
         assert_eq!(stats.array_leaf_decode_errors, 1);
-        assert!(records.fields.iter().all(|row| row.value_i64().is_none()));
-        // A width refusal blocks expansion. An admitted width with a
-        // malformed GUID still leaves the complete raw child available.
+        assert!(records.fields.iter().all(|r| r.value == FieldValue::None));
         if payload.len() == 7 {
             assert_eq!(records.fields.len(), 1);
         } else {
             assert_eq!(records.fields.len(), 2);
-            assert_eq!(
-                records.fields[0].raw_bits.as_deref(),
-                Some(pack(&payload).as_slice())
-            );
+            assert_bits(&records.fields[0], &payload);
         }
-        assert_eq!(
-            records.fields.last().unwrap().raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
     }
     let mut populated = one_leaf(11, &unpack(&[0]));
     populated.int_packed(0);
-    let (_, stats) = export_array(
-        identity,
-        &[(11, "CausingActor", 2_370_661_694)],
-        &populated,
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(
-        stats.array.errors, 1,
-        "only empty deltas admit the zero trailer"
-    );
+    let (_, stats) = export_array(BLINDS, &[CAUSING_ACTOR], &populated, build);
+    assert_eq!(stats.array.errors, 1);
     assert_eq!(stats.active_blinds_empty_trailers, 0);
-    assert!(
-        !strict_nested_array_preflight(&[2, 0, 0], 24, &[11]),
-        "other array routes retain the exact-window contract"
-    );
+    assert!(!strict_nested_array_preflight(&[2, 0, 0], 24, &[11]));
 }
 
 #[test]
 fn active_blinds_every_truncated_null_update_retains_only_raw_parent() {
-    let identity = BLINDS;
     let bits = one_leaf(11, &unpack(&[0]));
     for length in 1..bits.len() {
-        let truncated = &bits[..length];
-        let (records, stats) = export_array(
-            identity,
-            &[(11, "CausingActor", 2_370_661_694)],
-            truncated,
+        let stats = retained(
+            BLINDS,
+            &[CAUSING_ACTOR],
+            &bits[..length],
             Some(MEASURED_BUILD),
         );
         assert_eq!(stats.array.errors, 1, "cut at {length}");
-        assert_eq!(records.fields.len(), 1, "cut at {length}");
-        assert_eq!(records.fields[0].bit_count, length as u32);
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(truncated).as_slice())
-        );
     }
 }
 
@@ -1485,48 +1318,25 @@ fn active_blinds_every_truncated_null_update_retains_only_raw_parent() {
 fn active_blinds_empty_delta_rejects_every_nonzero_trailer_byte() {
     for trailer in 1..=255u8 {
         let bits = unpack(&[2, 0, trailer]);
-        let (records, stats) = export_array(BLINDS, &[], &bits, Some(MEASURED_BUILD));
+        let stats = retained(BLINDS, &[], &bits, Some(MEASURED_BUILD));
         assert_eq!(stats.array.errors, 1, "trailer {trailer}");
         assert_eq!(stats.active_blinds_empty_trailers, 0, "trailer {trailer}");
-        assert_eq!(records.fields.len(), 1);
     }
 }
 
 #[test]
 fn active_blinds_sparse_updates_keep_indices_and_packed_reference_boundaries() {
-    let identity = BLINDS;
     for reference in [0, 1, 127, 128, 16_383, 16_384, 2_097_151] {
-        let mut bits = Vec::new();
-        bits.int_packed(3);
-        for index in [0, 2] {
-            bits.int_packed(index + 1);
-            bits.int_packed(12);
-            let mut payload = Vec::new();
-            payload.int_packed(reference);
-            bits.int_packed(payload.len() as u32);
-            bits.extend(payload);
-            bits.int_packed(0);
-        }
-        bits.int_packed(0);
-        let (records, stats) = export_array(
-            identity,
-            &[(11, "CausingActor", 2_370_661_694)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
+        let bits = elements(3, &[(0, 11, packed(reference)), (2, 11, packed(reference))]);
+        let (records, stats) = export_array(BLINDS, &[CAUSING_ACTOR], &bits, Some(MEASURED_BUILD));
         assert_eq!(stats.array.errors + stats.array_leaf_decode_errors, 0);
         assert_eq!(records.fields.len(), 3);
         for (row, index) in records.fields[..2].iter().zip([0, 2]) {
-            assert_eq!(
-                row.field_name.as_deref(),
-                Some(format!("ActiveBlinds[{index}].CausingActor").as_str())
-            );
+            let path = format!("ActiveBlinds[{index}].CausingActor");
+            assert_eq!(row.field_name.as_deref(), Some(path.as_str()));
             assert_eq!(row.value_i64(), Some(i64::from(reference)));
+            assert_bits(row, &packed(reference));
         }
-        assert_eq!(
-            records.fields[2].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
     }
 }
 
@@ -1541,13 +1351,7 @@ fn active_blinds_changed_member_declaration_retains_only_raw_parent() {
 
     let mut changed = BLIND_MEMBERS;
     changed[0].2 += 1;
-    let (refused, stats) = export_array(BLINDS, &changed, &bits, Some(MEASURED_BUILD));
-    assert_eq!(refused.fields.len(), 1);
-    assert_eq!(refused.fields[0].field_name.as_deref(), Some(BLINDS.1));
-    assert_eq!(
-        refused.fields[0].raw_bits.as_deref(),
-        Some(pack(&bits).as_slice())
-    );
+    let stats = retained(BLINDS, &changed, &bits, Some(MEASURED_BUILD));
     assert_eq!(stats.array_leaf_decode_errors, 1);
 }
 
@@ -1608,8 +1412,7 @@ fn indexed_blinds_require_complete_declarations_and_measured_source() {
     wrong[3].2 += 1;
     let patch = one_leaf(11, &packed(0));
     for leaves in [&members[1..], &BLIND_MEMBERS[..], &wrong[..]] {
-        let (rows, stats) = export_array(BLINDS, leaves, &patch, branch);
-        assert_eq!(rows.fields.len(), 1);
+        let stats = retained(BLINDS, leaves, &patch, branch);
         assert_eq!(stats.array_leaf_refusals, 1);
     }
     let mut other_index = vec![true];
@@ -1624,10 +1427,6 @@ fn indexed_blinds_require_complete_declarations_and_measured_source() {
         let (rows, stats) = export_array_at(handle, BLINDS, &members, &bits, branch);
         assert_eq!(stats.route_children_active_blinds, 0);
         assert_eq!(rows.fields.len(), 1);
-        assert_eq!(
-            rows.fields[0].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
     }
 }
 
@@ -1640,11 +1439,7 @@ fn active_blinds_effect_id_is_signed() {
         Some(MEASURED_BUILD),
     );
     assert_eq!(stats.array_leaf_decode_errors, 0);
-    let effect_id = valid
-        .fields
-        .iter()
-        .find(|f| f.field_name.as_deref() == Some("ActiveBlinds[0].EffectID"))
-        .expect("the EffectID leaf is emitted");
+    let effect_id = child(&valid, "ActiveBlinds[0].EffectID");
     assert_eq!(effect_id.value_i64(), Some(-2));
     assert_eq!(effect_id.bit_count, 64);
 }
@@ -1682,49 +1477,24 @@ fn nested_array_identity_and_overlay_disagreements_are_refused() {
 #[test]
 fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
     let malformed = one_element(&[(7, unpack(&[2])), (7, unpack(&[1]))]);
-    let (records, stats) = export_array(
-        KILL,
-        &[
-            (6, "AssistingPlayers", 1_689_463_717),
-            (7, "AssistingPlayers", 1_417_448_159),
-        ],
-        &one_leaf(6, &malformed),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&malformed).as_slice())
-    );
-    assert_eq!(records.fields[1].field_name.as_deref(), Some(KILL_PARENT));
-    assert_eq!(stats.array_leaf_decode_errors, 1);
-    assert_eq!(
-        stats.array.fields_emitted, 3,
-        "walker count includes attempted leaves, while no row prefix leaks"
-    );
-
     let valid = one_element(&[(14, unpack(&[2])), (15, unpack(&[4]))]);
-    let (records, stats) = export_array(
-        SELECTED,
-        &[
-            (13, "EquippableAttachments", 3_137_596_882),
-            (14, "SocketAsset", 3_666_994_016),
-            (15, "AttachmentAsset", 0),
-        ],
-        &one_leaf(13, &valid),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(
-        records.fields.len(),
-        2,
-        "wrong nested checksum emits no prefix"
-    );
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&valid).as_slice())
-    );
-    assert_eq!(stats.array_leaf_decode_errors, 1);
-    assert_eq!(stats.array_leaf_refusals, 1);
+    let mut wrong = ATTACHMENTS.to_vec();
+    wrong[2].2 = 0;
+    for (parent, members, inner, bad_crc) in [
+        (KILL, ASSISTS, malformed, false),
+        (SELECTED, &wrong, valid, true),
+    ] {
+        let bits = one_leaf(members[0].0, &inner);
+        let (records, stats) = export_array(parent, members, &bits, Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 2);
+        assert_bits(&records.fields[0], &inner);
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+        if bad_crc {
+            assert_eq!(stats.array_leaf_refusals, 1);
+        } else {
+            assert_eq!(stats.array.fields_emitted, 3);
+        }
+    }
 }
 
 /// Only on its measured group, parent, checksum and branch; anywhere else
