@@ -48,6 +48,14 @@ impl<'a> PacketSchema<'a> {
         Some((&field.name, field.compatible_checksum))
     }
 
+    /// Declared slot count for an exact group path, including holes. A
+    /// ClassNetCache encodes its function index against this bound even
+    /// when only a few functions have been declared.
+    #[must_use]
+    pub fn slot_count(self, path: &str) -> Option<u32> {
+        self.group(path).map(NetFieldExportGroup::len)
+    }
+
     /// Look up a field using the cache's case-sensitive replay keys,
     /// including `Default__` and character `_Core` path variants.
     #[must_use]
@@ -160,6 +168,9 @@ mod tests {
         ] {
             declare(&mut cache, 1, path, &[(3, "Count", 99)]);
             let schema = PacketSchema(&cache);
+            assert_eq!(schema.slot_count(path), Some(8));
+            assert_eq!(schema.slot_count(alias), None);
+            assert_eq!(schema.field(path, 7), None);
             assert_eq!(schema.field(path, 3), Some(("Count", 99)));
             assert_eq!(schema.field(alias, 3), None);
             assert_eq!(schema.field_by_key(alias, 3), Some(("Count", 99)));
