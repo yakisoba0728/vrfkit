@@ -135,14 +135,36 @@ pub(crate) fn example_spawn(
     assert_eq!(obs.route, route);
     assert_eq!(obs.fields, 0..rows.len());
     let counts = capture.counts.get(route);
+    assert_eq!(counts.observed, 1);
     if obs.value.is_ok() {
+        assert_eq!(counts.elements, 1);
         assert_eq!((counts.decoded, counts.leaves), (1, handles.len() as u64));
         assert_eq!(
             counts.consumed_bits,
             rows.iter().map(|r| u64::from(r.bit_count)).sum::<u64>()
         );
     } else {
-        assert_eq!(counts.decoded, 0);
+        assert_eq!(
+            (
+                counts.decoded,
+                counts.consumed_bits,
+                counts.elements,
+                counts.leaves
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            (
+                counts.unmeasured,
+                counts.declaration_refusals,
+                counts.wire_errors
+            ),
+            match obs.value {
+                Err(Error::Unmeasured) => (1, 0, 0),
+                Err(Error::Declaration) => (0, 1, 0),
+                _ => (0, 0, 1),
+            }
+        );
     }
     (rows, obs)
 }
@@ -158,10 +180,13 @@ fn reset_keeps_translation_and_rotation_in_measured_order() {
         assert_eq!(pose.translation, [1.125, 2., 3.]);
         assert!((pose.yaw_degrees - 300.).abs() < 1e-10);
     }
-    for bad in ["vector", "scale"] {
-        assert!(call("13.11", Route::ResetForRespawn, &[0, 1, 2, 3], bad).is_err());
-    }
-    assert!(call("13.11", Route::ResetForRespawn, &[0, 1, 2], "").is_err());
+    let reset = |args: &[u32], bad| call("13.11", Route::ResetForRespawn, args, bad);
+    assert_eq!(reset(&[0, 1, 2, 3], "vector"), Err(Error::Code));
+    assert_eq!(
+        reset(&[0, 1, 2, 3], "scale"),
+        Err(Error::ResetPose(reset_pose::Error::Value))
+    );
+    assert_eq!(reset(&[0, 1, 2], ""), Err(Error::Code));
 }
 
 #[test]
@@ -177,10 +202,17 @@ fn optional_counters_stay_on_their_own_resurrection_participant() {
             assert_eq!(r.target_kills, h.contains(&3).then_some(3));
         }
     }
-    for h in [&[0][..], &[1, 0], &[0, 1, 1], &[0, 1, 3, 2]] {
-        assert!(call("13.08", Route::Resurrect, h, "").is_err());
+    assert_eq!(call("13.08", Route::Resurrect, &[0], ""), Err(Error::Code));
+    for h in [&[1, 0][..], &[0, 1, 1], &[0, 1, 3, 2]] {
+        assert_eq!(
+            call("13.08", Route::Resurrect, h, ""),
+            Err(Error::Declaration)
+        );
     }
-    assert!(call("13.08", Route::Resurrect, &[0, 1, 3], "kills").is_err());
+    assert_eq!(
+        call("13.08", Route::Resurrect, &[0, 1, 3], "kills"),
+        Err(Error::Code)
+    );
     assert_eq!(
         call("12.10", Route::Resurrect, &[0, 1], ""),
         Err(Error::Unmeasured)
@@ -194,36 +226,41 @@ fn swift_and_bomb_enable_only_observed_branch_and_function_pairs() {
         assert!(call("13.09", r, args, "swift").is_ok());
         assert_eq!(call("13.09", r, args, ""), Err(Error::Unmeasured));
         assert_eq!(call("13.11", r, args, "swift"), Err(Error::Unmeasured));
-        assert_eq!(
-            call("11.06", r, args, "swift").is_ok(),
-            r == Route::ResetForRespawn
-        );
+        let swift = call("11.06", r, args, "swift");
+        if r == Route::ResetForRespawn {
+            assert!(matches!(swift, Ok(Value::ResetForRespawn(_))));
+        } else {
+            assert_eq!(swift, Err(Error::Unmeasured));
+        }
     }
 }
 
 #[test]
 fn reject_incomplete_disagreeing_or_misattributed_calls() {
     for route in [Route::ResetForRespawn, Route::Resurrect] {
+        let read = |bad| call("13.11", route, &[0, 1, 2, 3], bad);
+        assert!(read("").is_ok());
         for bad in [
             "function",
             "declaration",
             "class",
-            "game",
-            "zero",
-            "odd",
-            "tail",
-            "value",
-            "handle",
             "channel",
             "slot",
             "component",
-            "raw",
-            "saved",
         ] {
-            assert!(
-                call("13.11", route, &[0, 1, 2, 3], bad).is_err(),
-                "{route:?} {bad}"
-            );
+            assert_eq!(read(bad), Err(Error::Declaration), "{route:?} {bad}");
         }
+        for bad in ["game", "tail", "value", "handle", "raw"] {
+            assert_eq!(read(bad), Err(Error::Code), "{route:?} {bad}");
+        }
+        for bad in ["zero", "odd"] {
+            let expected = if route == Route::ResetForRespawn {
+                Error::ResetPose(reset_pose::Error::Value)
+            } else {
+                Error::Code
+            };
+            assert_eq!(read(bad), Err(expected), "{route:?} {bad}");
+        }
+        assert_eq!(read("saved"), Err(Error::Unmeasured));
     }
 }

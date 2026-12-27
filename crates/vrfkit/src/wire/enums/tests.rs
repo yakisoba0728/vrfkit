@@ -44,6 +44,17 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
         }
     }
     assert_eq!((ids.len(), nested), (77, 27));
+    for (crc, expected) in [
+        (965928656, &[0, 1][..]),
+        (1266963872, &[1, 2, 3, 4]),
+        (2237993796, &[0, 1, 2, 5]),
+        (3589631714, &[0, 1]),
+        (1118571008, &[0, 1, 2, 3]),
+    ] {
+        let spec = signature(crc).unwrap();
+        let observed = (0..=u8::MAX).filter(|&v| spec.observed(v));
+        assert!(observed.eq(expected.iter().copied()), "crc {crc}");
+    }
     assert!(signature(0).is_none());
     assert!(Decoder::for_branch("13.11").is_none());
     assert!(Decoder::for_branch("++Ares-Core+release-13.03").is_none());
@@ -74,6 +85,8 @@ fn hardcoded_names_and_unseen_values_require_exact_raw_and_typed_agreement() {
         legacy.decode(schema, &row, Scope::Main),
         Some(Err(Error::Scope))
     );
+    row.value = FieldValue::I64(253);
+    assert_eq!(project(&row), Err(Error::Value));
     row.value = FieldValue::Bool(true);
     assert_eq!(project(&row), Err(Error::Value));
     row.value = FieldValue::None;
@@ -132,7 +145,12 @@ fn inherited_function_needs_both_its_declarations_and_a_clean_narrow_byte() {
             assert_eq!(code.value, 1);
             assert!(code.observed());
         } else {
-            assert!(result.is_err(), "mutation {mutation}");
+            let expected = match mutation {
+                1 | 2 | 7 => Error::Scope,
+                6 => Error::Declaration,
+                _ => Error::Value,
+            };
+            assert_eq!(result, Err(expected), "mutation {mutation}");
         }
     }
 }
@@ -198,7 +216,12 @@ fn combat_report_keeps_all_five_indices_and_rejects_bad_parent_edges() {
             .decode(PacketSchema(&cache), &row, Scope::Main)
             .unwrap();
         if mutation != 0 {
-            assert!(result.is_err(), "mutation {mutation}");
+            let expected = match mutation {
+                1 | 2 => Error::Declaration,
+                3 => Error::Value,
+                _ => Error::Framing,
+            };
+            assert_eq!(result, Err(expected), "mutation {mutation}");
             continue;
         }
         let Update::Array(items) = result.unwrap() else {
@@ -269,7 +292,7 @@ fn sparse_rewards_keep_zero_and_unseen_codes_without_synthesizing_missing_slots(
     assert_eq!(read(&clear, Scope::Checkpoint), empty);
     let mut no_edits = BitWriter::new();
     no_edits.int_packed(5).int_packed(0);
-    assert!(read(&no_edits, Scope::Main).is_err());
+    assert_eq!(read(&no_edits, Scope::Main), Err(Error::Framing));
     no_edits.int_packed(0);
     assert_eq!(read(&no_edits, Scope::Main), empty);
     assert_eq!(read(&no_edits, Scope::Checkpoint), Err(Error::Framing));
@@ -291,8 +314,74 @@ fn sparse_rewards_keep_zero_and_unseen_codes_without_synthesizing_missing_slots(
             bad.int_packed(index).int_packed(0);
         }
         bad.int_packed(0);
-        assert!(read(&bad, Scope::Main).is_err());
+        let expected = if next == 34 {
+            Error::Declaration
+        } else {
+            Error::Framing
+        };
+        assert_eq!(read(&bad, Scope::Main), Err(expected));
     }
+}
+
+#[test]
+fn packet_offsets_and_valid_updates_survive_row_and_late_array_errors() {
+    use crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO as REWARDS;
+    const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, TEAM, 2, &[("241", 965928656)]);
+    declare(
+        &mut cache,
+        2,
+        REWARDS,
+        18,
+        super::super::declarations::REWARDS,
+    );
+    let team = field(TEAM, 2, "241", 965928656, &[1]);
+    let mut disputed = team.clone();
+    disputed.value = FieldValue::I64(0);
+    let rewards = |width| {
+        let mut bits = BitWriter::new();
+        bits.int_packed(1)
+            .int_packed(1)
+            .int_packed(32)
+            .int_packed(2)
+            .bits(0, 2)
+            .int_packed(33)
+            .int_packed(width)
+            .bits(3, width)
+            .int_packed(0)
+            .int_packed(0);
+        child(REWARDS, 18, "TrackedRewards", 976048801, &bits)
+    };
+    let rows = [
+        team,
+        field("Other", 1, "Unrelated", 1, &[0]),
+        disputed,
+        rewards(2),
+        rewards(3),
+    ];
+    let packet = ReplayRecords {
+        fields: &rows,
+        schema: PacketSchema(&cache),
+        ..crate::gameplay::tests::batch(&[], &[])
+    };
+    let mut iter = decoder().observations(packet, Scope::Main);
+    assert!(matches!(
+        iter.next(),
+        Some((0, Ok(Update::Direct(Code { value: 1, .. }))))
+    ));
+    assert_eq!(iter.next(), Some((2, Err(Error::Value))));
+    assert_eq!(iter.next(), Some((3, Err(Error::Value))));
+    let Some((4, Ok(Update::Array(items)))) = iter.next() else {
+        panic!()
+    };
+    assert!(
+        items
+            .iter()
+            .map(|m| (m.handle, m.code.value))
+            .eq([(31, 0), (32, 3)])
+    );
+    assert!(iter.next().is_none());
 }
 
 #[test]
