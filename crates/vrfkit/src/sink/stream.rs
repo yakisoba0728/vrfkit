@@ -891,9 +891,6 @@ mod tests {
         }
     }
 
-    /// The subobject GUID a block records for its fields: `None` for an actor
-    /// block whatever the header says, `Some(0)` for a subobject whose GUID is
-    /// the invalid 0 (see `on_content_block` and `FieldRecord::object_net_guid`).
     #[test]
     fn only_subobject_blocks_record_an_object_guid_zero_included() {
         for (is_actor, guid, want) in [
@@ -946,8 +943,6 @@ mod tests {
         rig.records.partials.remove(0)
     }
 
-    /// A rejected partial keeps the bits it declares and no more: bits past
-    /// `bit_count` in the last byte are staging residue, not payload.
     #[test]
     fn a_rejected_partial_row_masks_its_last_byte_and_keeps_its_header() {
         let row = rejected_partial_row(PartialPayloadReason::ChannelClosed, 13, &[0xFF, 0xFF]);
@@ -983,9 +978,6 @@ mod tests {
         );
     }
 
-    /// Every rejection cause reaches the table under its own name, the
-    /// variant's in snake case. A relabelled cause is a plausible wrong value:
-    /// the row still looks well-formed.
     #[test]
     fn every_rejected_partial_reason_has_a_distinct_name() {
         use PartialPayloadReason::*;
@@ -1039,8 +1031,6 @@ mod tests {
         assert_eq!(sink.stats.overlay.decoded_err, 1);
     }
 
-    /// The failure framing reports for an unresolved ClassNetCache block of
-    /// `bit_count` bits: nothing consumed, the whole payload preserved.
     pub(super) fn unresolved_failure(actor: u32, bit_count: u32) -> StreamFailure {
         StreamFailure {
             kind: vrf_net::pipeline::StreamKind::Rpc,
@@ -1056,8 +1046,6 @@ mod tests {
         }
     }
 
-    /// A 200-bit RepLayout stream on actor 7 abandoned at `consumed`, in
-    /// handle 3's record.
     fn abandoned_tail(consumed: u64) -> StreamFailure {
         StreamFailure {
             kind: vrf_net::pipeline::StreamKind::RepLayout,
@@ -1079,8 +1067,6 @@ mod tests {
         assert!(row.value_bool().is_none() && row.value_str().is_none());
     }
 
-    /// A sink inside an `AbilitiesAndBuffsComponent` block (object 144,
-    /// actor 89, channel 3).
     fn abilities_block(rig: &mut Rig, has_rep_layout: bool) -> ExportSink<'_> {
         rig.cache
             .set_net_guid_path(144, ABILITIES_AND_BUFFS_COMPONENT, None)
@@ -1090,8 +1076,6 @@ mod tests {
         sink
     }
 
-    /// A whole unresolved block is one preservation row, not an RPC or a set
-    /// of invented fields. The reserved field name is its sole discriminator.
     #[test]
     fn unresolved_class_net_cache_payload_emits_one_distinguished_row() {
         let mut rig = Rig::default();
@@ -1171,8 +1155,7 @@ mod tests {
     fn verified_abilities_tail_emits_one_raw_structural_h1_row() {
         let body = [true, false, true, false, true, false, true, false, true];
         let tail = one_h1_cnc_tail(&body);
-        // The tail starts at the current cursor and may have unrelated
-        // bits after it. Neither side belongs to the body.
+        // Exercise both unaligned starts and unrelated trailing bits.
         for offset in 0..8 {
             let mut bits = vec![true; offset];
             bits.extend_from_slice(&tail);
@@ -1297,17 +1280,12 @@ mod tests {
         assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 2);
     }
 
-    /// A first parameter declaring more bits than remain bumps `truncated_rpcs`:
-    /// no row lands, so the counter alone tells this from a payload with no
-    /// parameters. `rpc_param_walks` counts the walks that could set it, and
-    /// not a payload with no function name, which never starts one.
     #[test]
     fn a_truncated_rpc_payload_increments_truncated_rpcs() {
         let mut bits = Vec::new();
         bits.push(false); // property checksum
         bits.int_packed(1); // encodedHandle = 1 -> handle 0
         bits.int_packed(100); // payload_bits = 100 (exceeds remaining)
-        // No payload data follows: the walker breaks here.
         let data = pack(&bits);
         let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
 
@@ -1353,7 +1331,6 @@ mod tests {
     const TARGETING_GROUP: &str =
         "/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick";
 
-    /// `targeting_rpc` with the measured parent and child declarations.
     fn valid_targeting(array_bits: &[bool]) -> (RecordBuffers, ExportStats) {
         let run = |retain_rows| {
             targeting_rpc(
@@ -1550,7 +1527,6 @@ mod tests {
         assert!(stats.array_leaf_decode_errors > 0);
     }
 
-    /// The last element repeats index zero without changing the member count.
     #[test]
     fn targeting_array_rejects_overlong_packed_controls() {
         let mut raw = pack(&one_world_location([1.0, -2.0, 0.0]));
@@ -1600,17 +1576,33 @@ mod tests {
         }
     }
 
-    /// Build an RPC payload of one parameter, the zero-handle terminator, and
-    /// `suffix_bits` bits of whatever follows it.
     fn rpc_payload_with_suffix(suffix_bits: usize) -> Vec<bool> {
-        let mut bits = Vec::new();
-        bits.push(false); // property checksum
-        bits.int_packed(1); // encodedHandle = 1 -> handle 0
-        bits.int_packed(8); // payload_bits = 8
-        bits.extend(std::iter::repeat_n(false, 8)); // payload
-        bits.int_packed(0); // terminator handle
-        bits.extend(std::iter::repeat_n(true, suffix_bits));
+        let mut bits = vec![false];
+        bits.int_packed(1)
+            .int_packed(8)
+            .u8(0)
+            .int_packed(0)
+            .repeat(true, suffix_bits);
         bits
+    }
+
+    fn check_rpc_fallback(bits: &[bool], truncated: u64, dropped: u64) {
+        let raw = pack(bits);
+        let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        assert!(sink.try_parse_rpc_params(7, reader, Some("SomeFunction")));
+        assert_eq!(sink.stats.truncated_rpcs, truncated);
+        assert_eq!(sink.stats.rpc_suffix_bits_dropped, dropped);
+        let rows = &sink.records.fields;
+        assert_eq!(rows[0].raw_bits.as_deref(), Some([0].as_slice()));
+        if truncated != 0 || dropped != 0 {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].bit_count, bits.len() as u32);
+            assert_eq!(rows[1].raw_bits.as_deref(), Some(raw.as_slice()));
+        } else {
+            assert_eq!(rows.len(), 1);
+        }
     }
 
     #[test]
@@ -1640,60 +1632,17 @@ mod tests {
         assert!(sink.records.fields.is_empty());
     }
 
-    /// Bits after the zero-handle terminator are counted, not rejected, and the
-    /// rows already parsed stay (see `ExportStats::rpc_suffix_bits_dropped`).
     #[test]
     fn bits_after_the_rpc_terminator_are_counted_not_discarded() {
-        let bits = rpc_payload_with_suffix(16);
-        let data = pack(&bits);
-        let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-
-        let mut rig = Rig::default();
-        let mut sink = rig.sink();
-
-        let emitted = sink.try_parse_rpc_params(7, reader, Some("SomeFunction"));
-        assert!(emitted, "the parameter that did parse is still emitted");
-        assert_eq!(
-            sink.stats.rpc_suffix_bits_dropped, 16,
-            "the bits after the terminator must reach a counter"
-        );
-        // Not a truncation: the walk ended where the wire told it to.
-        assert_eq!(sink.stats.truncated_rpcs, 0);
-        assert_eq!(
-            rig.records.fields.len(),
-            2,
-            "parameter plus whole raw fallback"
-        );
-        let fallback = rig.records.fields.last().unwrap();
-        assert_eq!(fallback.bit_count, bits.len() as u32);
-        assert_eq!(fallback.raw_bits.as_deref(), Some(data.as_slice()));
+        check_rpc_fallback(&rpc_payload_with_suffix(16), 0, 16);
     }
 
     #[test]
     fn a_partially_parsed_truncated_rpc_retains_the_whole_payload() {
-        let mut bits = Vec::new();
-        bits.push(false); // property checksum
-        bits.int_packed(1);
-        bits.int_packed(8);
-        bits.extend(std::iter::repeat_n(false, 8)); // one complete parameter
-        bits.int_packed(2);
-        bits.int_packed(100); // second parameter overruns
-        bits.extend(std::iter::repeat_n(true, 8));
-        let data = pack(&bits);
-        let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-        let mut rig = Rig::default();
-        let mut sink = rig.sink();
-
-        assert!(sink.try_parse_rpc_params(7, reader, Some("SomeFunction")));
-        assert_eq!(sink.stats.truncated_rpcs, 1);
-        assert_eq!(
-            rig.records.fields.len(),
-            2,
-            "parameter plus whole raw fallback"
-        );
-        let fallback = rig.records.fields.last().unwrap();
-        assert_eq!(fallback.bit_count, bits.len() as u32);
-        assert_eq!(fallback.raw_bits.as_deref(), Some(data.as_slice()));
+        let mut bits = vec![false];
+        bits.int_packed(1).int_packed(8).u8(0);
+        bits.int_packed(2).int_packed(100).u8(255);
+        check_rpc_fallback(&bits, 1, 0);
     }
 
     fn movement_test_rig() -> Rig {
@@ -2196,8 +2145,6 @@ mod tests {
         "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath";
     const PROJECTILE_PARENT: &str = "MulticastSetPath.NetworkedProjectilePath";
 
-    /// One path point: ElapsedSeconds, Location and Velocity at handles 1-3,
-    /// optionally without the velocity or with an unknown zero-width member.
     fn path_point_array(elapsed: f32, omit_velocity: bool, extra_zero_width: bool) -> Vec<bool> {
         let mut array = Vec::new();
         array.int_packed(1); // one path point
@@ -2223,8 +2170,6 @@ mod tests {
         array
     }
 
-    /// Send `array` as `MulticastSetPath`'s only parameter through `on_rpc`,
-    /// with the measured routes of `branch` admitted.
     fn array_rpc(
         array: &[bool],
         branch: &str,
@@ -2299,9 +2244,6 @@ mod tests {
         }
     }
 
-    /// The projectile path is admitted per branch like the flattened arrays:
-    /// a valid path point expands on the builds whose samples held one, and
-    /// stays a single raw parameter row where the route was never observed.
     #[test]
     fn projectile_path_rpc_expands_only_on_admitting_branches() {
         let array = path_point_array(2.5, false, false);
@@ -2336,9 +2278,6 @@ mod tests {
     const ALARM_PARAMS: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm";
     const ALARM_PARENT: &str = "SoundTheAlarm.SpottedCharactersOnDeath";
 
-    /// One spotted character per `(reference, position bytes)`: a packed
-    /// reference at handle 1 and an f64 vector at handle 2, optionally with the
-    /// position missing from the first element.
     fn alarm_array(spotted: &[(u32, [f64; 3])], omit_first_position: bool) -> Vec<bool> {
         let mut array = Vec::new();
         array.int_packed(spotted.len() as u32);
@@ -2361,8 +2300,6 @@ mod tests {
         array
     }
 
-    /// Send `array` as `SoundTheAlarm`'s only parameter through `on_rpc` on
-    /// `block_group`, declaring the members under `member_names`.
     fn alarm_rpc(
         array: &[bool],
         branch: &str,
@@ -2452,8 +2389,6 @@ mod tests {
         }
     }
 
-    /// A parent that is not exactly the measured shape keeps only its raw
-    /// row: a missing member, a different member declaration or another block.
     #[test]
     fn spotted_characters_rpc_refuses_changed_shapes() {
         let branch = "++Ares-Core+release-13.05";
@@ -2482,20 +2417,17 @@ mod tests {
             assert_eq!(stats.route_children_spotted_characters, 0, "{block}");
             assert_eq!(records.fields.len(), 1, "{block} {members:?}");
         }
-        // The control: the same bits on the measured Bomb identity expand.
         let (records, stats) = alarm_rpc(&valid, branch, ALARM_CNC, ALARM_MEMBERS);
         assert_eq!(stats.route_children_spotted_characters, 2);
         assert_eq!(records.fields.len(), 3);
 
-        // Swiftplay's game state inherits the same function under its own
-        // ClassNetCache group and the same Bomb parameter group.
+        // Swiftplay inherits the Bomb parameter group.
         let swift_block = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
 /Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
         let (records, stats) = alarm_rpc(&valid, branch, swift_block, ALARM_MEMBERS);
         assert_eq!(stats.route_children_spotted_characters, 2);
         assert_eq!(stats.array_leaf_decode_errors, 0);
         assert_eq!(records.fields.len(), 3);
-        // The build gate still applies to the Swiftplay group.
         let (records, stats) = alarm_rpc(
             &valid,
             "++Ares-Core+release-12.10",
@@ -2506,79 +2438,43 @@ mod tests {
         assert_eq!(records.fields.len(), 1);
     }
 
-    /// A completed walk, with or without the one trailing alignment bit the
-    /// grammar allows, is neither a truncation nor a dropped suffix: either
-    /// counter firing on it would fire on every well-formed payload.
     #[test]
     fn a_completed_rpc_payload_is_neither_truncated_nor_a_drop() {
         for suffix in [0, 1] {
-            let bits = rpc_payload_with_suffix(suffix);
-            let data = pack(&bits);
-            let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-            let mut rig = Rig::default();
-            let mut sink = rig.sink();
-            assert!(sink.try_parse_rpc_params(7, reader, Some("SomeFunction")));
-            assert_eq!(sink.stats.truncated_rpcs, 0, "{suffix}");
-            assert_eq!(sink.stats.rpc_suffix_bits_dropped, 0, "{suffix}");
+            check_rpc_fallback(&rpc_payload_with_suffix(suffix), 0, 0);
         }
     }
-    /// An unresolved `AbilitiesAndBuffsComponent` payload that walks cleanly
-    /// under fc=34 must emit one additive `_cnc_h1` row alongside the
-    /// preservation row. The RPC handle and payload bits must be correct.
+
     #[test]
     fn unresolved_abilities_and_buffs_emits_cnc_rpc_row() {
-        // fc=34, handle 1, a 32-bit payload of 1s (no walk at lower fc values).
         let bits = one_h1_cnc_tail(&[true; 32]);
-
-        let data = pack(&bits);
-        let bit_count = bits.len() as u32;
-
         let mut rig = Rig::default();
         let mut sink = abilities_block(&mut rig, false);
-        let failure = unresolved_failure(89, bit_count);
-        sink.on_unresolved_class_net_cache_payload(failure, &data);
-
-        // Two rows: the preservation row + one additive CNC RPC row.
-        assert_eq!(
-            sink.records.fields.len(),
-            2,
-            "preservation row + one CNC RPC row"
+        sink.on_unresolved_class_net_cache_payload(
+            unresolved_failure(89, bits.bit_len()),
+            &pack(&bits),
         );
-
-        // Row 0: preservation.
-        let pres = &sink.records.fields[0];
+        let [preserved, rpc] = &sink.records.fields[..] else {
+            panic!()
+        };
         assert_eq!(
-            pres.field_name.as_deref(),
+            preserved.field_name.as_deref(),
             Some(UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME)
         );
-
-        // Row 1: the CNC RPC.
-        let rpc = &sink.records.fields[1];
-        assert_eq!(rpc.handle, 1, "handle should be 1");
-        assert_eq!(rpc.bit_count, 32, "payload_bits should be 32");
-        assert_eq!(
-            rpc.field_name.as_deref(),
-            Some("_cnc_h1"),
-            "field name should identify the RPC handle"
-        );
-        assert!(rpc.raw_bits.is_some(), "raw bits should be extracted");
+        assert_eq!(preserved.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
+        assert_eq!((rpc.handle, rpc.bit_count), (1, 32));
+        assert_eq!(rpc.field_name.as_deref(), Some("_cnc_h1"));
+        assert_eq!(rpc.raw_bits.as_deref(), Some([255; 4].as_slice()));
         assert_eq!(sink.stats.cnc_rpcs_emitted, 1);
         assert_eq!(sink.stats.cnc_bruteforce_payloads_attempted, 1);
         assert_eq!(sink.stats.cnc_bruteforce_payloads_unwalked, 0);
     }
 
-    /// An `AbilitiesAndBuffsComponent` payload the fc=34 walk cannot fit is
-    /// counted in `cnc_bruteforce_payloads_unwalked`. It declares 64 payload bits
-    /// and carries 32, the shape a misread handle width leaves; the preservation
-    /// row still carries every bit.
     #[test]
     fn unresolved_abilities_and_buffs_that_does_not_walk_is_counted() {
         let mut bits = Vec::new();
-        bits.serialized_int(1, 34); // handle=1, 6 bits
-        bits.int_packed(64); // declares 64 payload bits ...
-        bits.extend(std::iter::repeat_n(true, 32)); // ... but carries 32
-        let data = pack(&bits);
-        let bit_count = bits.len() as u32;
+        bits.serialized_int(1, 34).int_packed(64).repeat(true, 32);
+        let (data, bit_count) = bits.finish();
         assert!(
             vrf_decode::cnc::decode_cnc_payload(&data, bit_count, ABILITIES_AND_BUFFS_FC).is_none(),
             "the fixture must not walk under fc=34, or this tests nothing"
@@ -2668,8 +2564,6 @@ mod tests {
         }
     }
 
-    /// A dormancy close is exported as `dormant`, not as a despawn; both still
-    /// emit a row and count as closes.
     #[test]
     fn a_dormancy_close_is_not_recorded_as_a_despawn() {
         let mut rig = Rig::default();
@@ -2687,14 +2581,9 @@ mod tests {
             sink.records.actors[1].event, "dormant",
             "a dormancy close must be distinguishable from a despawn"
         );
-        // Both still count as closes: the actor channel did close.
         assert_eq!(sink.stats.actor_closes, 2);
     }
 
-    /// Deleted and live blocks are both content blocks, as in vrf-net's
-    /// `NetStats::content_blocks`, which `tools/verify_build_corpus.py` checks
-    /// `sink_content_blocks` against: a replay without deleted blocks cannot
-    /// notice `on_deleted_block` forgetting its count.
     #[test]
     fn deleted_and_live_blocks_both_advance_the_sink_block_tally() {
         let mut rig = Rig::default();
@@ -2707,10 +2596,6 @@ mod tests {
         assert_eq!(sink.stats.content_blocks, 2);
     }
 
-    /// Every RPC callback advances `rpcs_emitted` exactly once, whatever row
-    /// shape it produces, because vrf-net counts `NetStats::rpcs` once per
-    /// callback. The zero-bit marker row is the branch a misplaced increment
-    /// would most easily skip.
     #[test]
     fn every_rpc_shape_advances_the_sink_rpc_tally_once() {
         let mut rig = Rig::default();
@@ -2723,8 +2608,6 @@ mod tests {
         assert_eq!(sink.records.fields.len(), 2);
     }
 
-    /// A dynamic open carries its spawn location, rotation and velocity, each
-    /// in its own columns; a static open and every close carry none.
     #[test]
     fn spawn_vectors_reach_their_own_columns_on_opens_only() {
         use vrf_net::types::FRotator;
@@ -2794,29 +2677,19 @@ mod tests {
         );
     }
 
-    /// A static actor's close row, like its open row, gets no class_path from
-    /// its own GUID path (the level's instance name, not a class).
     #[test]
     fn a_static_actors_close_row_does_not_fabricate_a_class_path_from_its_own_guid() {
         let mut rig = Rig::default();
-        // The actor's own GUID path -- an instance name, e.g. what a level
-        // placement looks like on the wire -- must not read back as a class.
         rig.cache
             .set_net_guid_path(42, "WindowShieldA1", None)
             .unwrap();
         let mut sink = rig.sink();
 
-        // No archetype: `NetworkGuid(0)` is invalid, so `on_actor_open` never
-        // registers a channel archetype for it.
         sink.on_actor_open(&channel_open(3, 42, 0));
         sink.on_actor_close(3, NetworkGuid(42), false);
 
         assert_eq!(sink.records.actors[0].class_path, None, "open row");
-        assert_eq!(
-            sink.records.actors[1].class_path, None,
-            "close row must agree with the open row, not fabricate a class \
-             from the actor's own instance-name path"
-        );
+        assert_eq!(sink.records.actors[1].class_path, None, "close row");
     }
 
     #[test]
@@ -2842,11 +2715,6 @@ mod tests {
         }
     }
 
-    /// `Subject` and `SpawnedCharacter` are captured on the bomb PlayerState and
-    /// on Swiftplay's (through `canonical_group`). A 0 is a disconnect, never a
-    /// body; a reconnect's pawn is appended and a repeat moves to the end, so
-    /// the last is the current body; `PossessedCharacter` (a camera, drone or
-    /// ability pawn) never enters the history.
     #[test]
     fn player_identity_keeps_the_spawned_body() {
         const SWIFT: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C";
@@ -2897,8 +2765,6 @@ mod tests {
         }
     }
 
-    /// The aggregate does not inherit the 32-line window's cap: 100 failed
-    /// blocks stay 100 in the aggregate while the line list stops at 32.
     #[test]
     fn failures_past_the_line_cap_are_all_aggregated() {
         let mut rig = Rig::default();
@@ -2917,9 +2783,6 @@ mod tests {
         let agg = sink.channel_state.failures.as_ref().unwrap();
         assert_eq!(agg.total_failures(), 100, "the aggregate never caps");
         assert_eq!(agg.real_loss(), 100);
-        // Two cells: consumed_bits is a key dimension, so the 50 failures that
-        // stopped at 0 and the 50 that stopped at 1 stay apart, and each cell
-        // still counts its whole population.
         let cells = agg.cells_sorted();
         assert_eq!(cells.len(), 2, "two distinct consumed values, two cells");
         let counted: u64 = cells.iter().map(|(_, cell)| cell.count).sum();
@@ -2934,9 +2797,6 @@ mod tests {
         assert_eq!(cells[0].0.record_handle, Some(3));
     }
 
-    /// A preserved unresolved RPC failure and a genuinely lost RepLayout
-    /// failure must land in separate aggregate buckets, so real loss is never
-    /// inflated by payloads that are on disk as preservation rows.
     #[test]
     fn preserved_unresolved_failures_are_separated_from_real_loss() {
         let mut rig = Rig::default();
@@ -2944,15 +2804,12 @@ mod tests {
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from("AbilitiesAndBuffsComponent"));
 
-        // The framing layer's exact sequence for an unresolved block:
-        // on_stream_failure, then on_unresolved_class_net_cache_payload.
         let unresolved = unresolved_failure(9, 64);
         for _ in 0..40 {
             sink.on_stream_failure(unresolved);
             sink.on_unresolved_class_net_cache_payload(unresolved, &[0xDE, 0xAD]);
         }
 
-        // ...plus a real RepLayout loss.
         sink.set_current_group_path(Arc::from("/Script/ShooterGame.AresAbilitySystemComponent"));
         sink.on_stream_failure(abandoned_tail(185));
 
@@ -2962,8 +2819,6 @@ mod tests {
         assert_eq!(agg.real_loss(), 1, "only the RepLayout block is loss");
         let cells = agg.cells_sorted();
         assert_eq!(cells.len(), 2);
-        // Sorted by count: the preserved cell first, its samples carrying the
-        // real payload bytes recorded by on_unresolved.
         assert_eq!(
             cells[0].0.cause,
             vrf_net::pipeline::StreamFailureCause::UnresolvedFunctionCount
@@ -3028,9 +2883,6 @@ mod tests {
         assert!(samples[2].payload_truncated);
     }
 
-    /// Taking the aggregate drains it, so a checkpoint pass that creates one
-    /// channel state per chunk cannot double-count a chunk's failures into
-    /// the caller's totals.
     #[test]
     fn taking_the_aggregate_drains_it() {
         let mut rig = Rig::default();
