@@ -52,6 +52,18 @@ def _opposes(team, victim):
     return team["code"] != victim["code"] if team and victim else None
 
 
+def _opposition(fatal, victim, source, victim_team, damager_team):
+    if not fatal:
+        return None
+    if not victim:
+        return "unconfirmed_body"
+    if not source:
+        return "no_damager"
+    if not victim_team or not damager_team:
+        return "unknown_team"
+    return "opposed" if _opposes(damager_team, victim_team) else "same_team"
+
+
 class Links:
     def __init__(self, roster, reports):
         self.roster, self.reports = roster, reports
@@ -111,6 +123,7 @@ class Links:
                 "damager_player_state_net_guid": source,
                 "credit_matches_damager": credit == source if "KillCreditPlayerState" in data else None,
                 "damager_team": damager_team, "victim_team": victim_team, "credit_team": credit_team,
+                "opposition_evidence": _opposition(fatal, victim, source, victim_team, damager_team),
                 "damager_opposes_victim": _opposes(damager_team, victim_team),
                 "credit_opposes_victim": _opposes(credit_team, victim_team),
                 "kill_data": matches(time), "plus_2s_kill_data": matches(time + 2000),

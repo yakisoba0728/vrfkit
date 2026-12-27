@@ -158,10 +158,10 @@ class ExportTests(TempDirTestCase):
         self.assertIsNone(scores[202]["candidate_agrees"])
         self.assertEqual([x["redacted"] for x in load(out, "history")[:2]], [True, True])
 
-    def test_standalone_ledger_uses_the_assisters_team_even_without_a_report(self):
+    @staticmethod
+    def team_fixture(sides):
         team = "/Script/ShooterGame.BombTeamComponent"
         profiles = a.declarations() | d.decl() | r.declaration(False) | {GROUP: DECL, team: {2: ("241", 965928656)}}
-        sides = {30: 0, 90: 1, 200: 1, 202: 0}
         components, calls = {}, []
         for i, (actor, code) in enumerate(sides.items()):
             obj = 400 + 2 * i
@@ -169,14 +169,36 @@ class ExportTests(TempDirTestCase):
             calls.append(dict(a.row(actor, "PlayerId", code), object_net_guid=obj, group_path=team,
                               handle=2, field_name="241", compatible_checksum=965928656,
                               raw_bits=bytes([code]), bit_count=8))
-        out, c = self.export([*calls, *records()], declarations=profiles, registry=components)
+        return calls, dict(declarations=profiles, registry=components)
+
+    def test_standalone_ledger_uses_the_assisters_team_even_without_a_report(self):
+        calls, kwargs = self.team_fixture({30: 0, 90: 1, 200: 1, 202: 0})
+        out, c = self.export([*calls, *records()], **kwargs)
         self.assertEqual((c["side_agrees"], c["side_disagrees"], c["side_unknown"], c["side_after_last_score"]),
                          (2, 1, 0, 1))
         row, = load(out, "deaths")
         self.assertEqual(row["damager_team"], {"code": 0, "row_ordinal": 0})
         self.assertEqual(row["victim_team"], {"code": 1, "row_ordinal": 1})
         self.assertTrue(row["damager_opposes_victim"])
+        self.assertEqual(row["opposition_evidence"], "opposed")
         self.assertEqual([a["opposes_victim"] for a in row["assists"]], [False, True])
+
+    def test_side_at_hit_requires_earlier_team_and_current_reciprocal_body(self):
+        for same in (False, True):
+            (damager, victim), kwargs = self.team_fixture({30: int(same), 90: 1})
+            damager.update(time_ms=100, packet_id=11)
+            moved = a.row(90, "SpawnedCharacter", 100, 100, 11)
+            damage = call(players=())
+            for before, after, status, verdict in (
+                    ([damager], [], "same_team" if same else "opposed", not same),
+                    ([], [damager], "unknown_team", None), ([], [], "unknown_team", None),
+                    ([damager, moved], [], "unconfirmed_body", None)):
+                with self.subTest(same=same, status=status, later=bool(after)):
+                    fields = [*source(), victim, *before, *damage, *after]
+                    out, _ = self.export(fields, **kwargs)
+                    row, = load(out, "deaths")
+                    self.assertEqual(row["opposition_evidence"], status)
+                    self.assertIs(row["damager_opposes_victim"], verdict)
 
     def test_conflicting_death_labels_are_rejected_without_a_join(self):
         for override in ({"group": "other", "payload_name": None}, {"group": None, "payload_tag": None}):

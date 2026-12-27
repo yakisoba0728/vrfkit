@@ -148,7 +148,7 @@ class Totals:
     @staticmethod
     def _prefixes(key, writes, marks):
         head = raw = candidate = side = unknown = 0
-        prior = None
+        prior = previous = None
         for record in [*writes, None]:
             if record is None and head == len(marks):
                 break
@@ -176,6 +176,9 @@ class Totals:
                 elif mark.side is None:
                     unresolved.append(mark.first)
                     unknown += 1
+            # A partial recording has no proven zero origin. Compare adjacent writes independently.
+            delta = value - previous if record and previous is not None else None
+            expected = len(credited) if delta is not None and not unresolved else None
             yield {"player_state_net_guid": key[0], "counter": key[1],
                    "score_row_ordinal": ordinal, "previous_score_row_ordinal": prior,
                    "time_ms": time, "score": value, "raw_total": raw, "candidate_total": candidate,
@@ -184,6 +187,8 @@ class Totals:
                    "candidate_row_ordinals": included, "other_row_ordinals": other, "delay_ms": delays,
                    "side_total": None if unknown else side, "side_unknown_total": unknown,
                    "side_agrees": value == side if record and not unknown else None,
+                   "score_delta": delta, "side_delta": expected,
+                   "side_delta_agrees": delta == expected if expected is not None else None,
                    "side_row_ordinals": credited, "side_unknown_row_ordinals": unresolved,
                    "side_delay_ms": side_delays}
-            prior = ordinal
+            prior, previous = ordinal, value

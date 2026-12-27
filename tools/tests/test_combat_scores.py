@@ -81,6 +81,19 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(rows[2]["side_unknown_row_ordinals"], [110])
         self.assertEqual(rows[3]["side_unknown_total"], 1)
         self.assertEqual(rows[3]["side_delay_ms"], [800])
+        self.assertEqual([r["score_delta"] for r in rows], [None, 1, 0, 1])
+        self.assertEqual([r["side_delta"] for r in rows], [None, 1, None, 1])
+        self.assertEqual([r["side_delta_agrees"] for r in rows], [None, True, None, True])
+
+    def test_successive_writes_are_independent_of_the_initial_balance(self):
+        totals = scores.Totals(REGISTRY)
+        totals.mark(damage(), {"credit_player_state_net_guid": 30, "assists": [],
+                               "damager_opposes_victim": True})
+        writes = {(30, "AggregateKills", 100): [score(100, 35, 8), score(100, 96, 9), score(100, 106, 10)]}
+        rows = [r for r in totals.compare(writes) if r["counter"] == "AggregateKills"]
+        self.assertEqual([r["side_agrees"] for r in rows], [False] * 3)
+        self.assertEqual([r["side_delta_agrees"] for r in rows], [None, True, False])
+        self.assertEqual([r["side_delta"] for r in rows], [None, 1, 0])
 
     def test_all_body_deaths_and_distinct_killer_hypothesis(self):
         s = scores.Totals(REGISTRY)

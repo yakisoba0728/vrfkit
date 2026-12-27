@@ -50,6 +50,7 @@ COUNTS = (
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
     "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
     "side_agrees", "side_disagrees", "side_unknown", "side_after_last_score",
+    "side_first_writes", "side_delta_agrees", "side_delta_disagrees", "side_delta_unknown",
     "null_type_lethals", "credit_conflicts", *EVENT_COUNTS,
 )
 
@@ -214,6 +215,12 @@ class Combat(Report):
                 count["side_agrees"] += row["side_agrees"] is True
                 count["side_disagrees"] += row["side_agrees"] is False
                 count["side_unknown"] += row["side_agrees"] is None
+                if row["score_delta"] is None:
+                    count["side_first_writes"] += 1
+                else:
+                    count["side_delta_agrees"] += row["side_delta_agrees"] is True
+                    count["side_delta_disagrees"] += row["side_delta_agrees"] is False
+                    count["side_delta_unknown"] += row["side_delta_agrees"] is None
 
     def compare(self):
         self.ledger()
