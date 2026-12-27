@@ -150,8 +150,7 @@ pub enum Error {
 #[derive(Default)]
 pub struct Builder {
     branch: Option<String>,
-    fields: u64,
-    packet: Option<u32>,
+    order: crate::reader::RecordOrder,
     components: BTreeMap<(u32, u32), Component>,
     history: History,
     error: Option<Error>,
@@ -185,16 +184,7 @@ impl Builder {
             return Err(Error::MissingWire);
         }
         let observations = batch.wire_values.ok_or(Error::MissingWire)?;
-        if let Some(row) = batch.fields.first() {
-            if self.packet.is_some_and(|p| p >= row.packet_id) {
-                return Err(Error::Incomplete);
-            }
-            self.packet = Some(row.packet_id);
-        }
-        let next = self
-            .fields
-            .checked_add(batch.fields.len() as u64)
-            .ok_or(Error::Incomplete)?;
+        let ordinal = self.order.record(batch).ok_or(Error::Incomplete)?;
         let mut end = 0;
         for obs in observations
             .iter()
@@ -205,10 +195,9 @@ impl Builder {
             }
             let rows = obs.source(batch.fields).ok_or(Error::Incomplete)?;
             end = obs.fields.end;
-            let start = self.fields + obs.fields.start as u64;
+            let start = ordinal + obs.fields.start as u64;
             self.window(batch.schema, rows, start, &obs.value)?;
         }
-        self.fields = next;
         Ok(())
     }
 
@@ -278,7 +267,9 @@ impl Builder {
             .filter(|c| c.routes.contains(Route::GameplayEffects))
             .ok_or(Error::MissingWire)?;
         if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
-            || self.fields != replay.field_rows
+            || !self
+                .order
+                .covers(replay.field_rows, replay.actor_rows, replay.packets)
             || &self.history.coverage.wire != counts.get(Route::GameplayEffects)
         {
             return Err(Error::Incomplete);

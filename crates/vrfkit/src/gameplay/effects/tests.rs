@@ -301,7 +301,7 @@ fn checkpoint_batches_do_not_vote_and_empty_streams_have_explicit_zeroes() {
 
 #[test]
 fn missing_observations_incomplete_summaries_and_definition_rebindings_are_refused() {
-    for mutation in 0..6 {
+    for mutation in 0..8 {
         let mut f = Fixture::new();
         f.write((2, 4), Chained, Ok(delta(0, 3, &[(8, 301, 1.0)], &[])));
         let expected = match mutation {
@@ -328,6 +328,14 @@ fn missing_observations_incomplete_summaries_and_definition_rebindings_are_refus
                     .unwrap()
                     .get_mut(Route::GameplayEffects)
                     .leaves += 1;
+                Error::Incomplete
+            }
+            5 => {
+                f.replay.actor_rows += 1;
+                Error::Incomplete
+            }
+            6 => {
+                f.replay.packets = 0;
                 Error::Incomplete
             }
             _ => {
@@ -395,4 +403,20 @@ fn callback_errors_are_sticky_including_missing_routes_and_malformed_ranges() {
         );
         assert_eq!(f.finish(), Err(expected));
     }
+}
+
+#[test]
+fn a_mixed_packet_batch_is_refused_even_without_wire_matches() {
+    let mut f = Fixture::new();
+    let records = ReplayRecords {
+        fields: &[declaration(0, 2, 4), declaration(1, 2, 6)],
+        wire_routes: Routes::ALL,
+        wire_values: Some(&[]),
+        ..batch(&[], &[])
+    };
+    assert_eq!(
+        f.builder.observe(&ReplayEvent::Records(records)),
+        Err(Error::Incomplete)
+    );
+    assert_eq!(f.finish(), Err(Error::Incomplete));
 }
