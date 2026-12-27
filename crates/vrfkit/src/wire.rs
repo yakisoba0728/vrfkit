@@ -314,8 +314,9 @@ pub enum Value {
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
-    /// One sparse BlindManager update. The source range covers the original
-    /// array on both the indexed and literal SourceID layouts.
+    /// Sparse BlindManager update with the complete 15-slot declaration,
+    /// owner, named configs and measured framing. Flattened children alone
+    /// do not establish this profile. A refusal preserves the parent row.
     ActiveBlinds(ActiveBlinds),
     /// The complete selection table, in zero-based wire order.
     SelectedV2(Vec<Selection>),

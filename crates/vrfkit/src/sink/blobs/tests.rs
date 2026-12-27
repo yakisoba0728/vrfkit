@@ -1261,6 +1261,51 @@ fn active_blinds_empty_delta_with_zero_trailer_is_complete() {
 }
 
 #[test]
+fn active_blinds_syntax_and_measured_profile_have_distinct_limits() {
+    use vrf_decode::continuous_effects::Layout;
+    let profile = Layout::for_branch(MEASURED_BUILD).unwrap();
+    for capacity in [0, 1, 3, 4] {
+        for edit in [false, true] {
+            if edit && capacity == 0 {
+                continue;
+            }
+            let writes = if edit {
+                vec![(capacity - 1, 11, packed(0))]
+            } else {
+                vec![]
+            };
+            for trailer in [None, Some(0), Some(1)] {
+                let mut bits = elements(capacity, &writes);
+                if let Some(byte) = trailer {
+                    bits.u8(byte);
+                }
+                let (rows, stats) =
+                    export_array(BLINDS, &[CAUSING_ACTOR], &bits, Some(MEASURED_BUILD));
+                let syntax = trailer.is_none() || (!edit && trailer == Some(0));
+                let measured = capacity <= 3 && trailer == (!edit && capacity > 0).then_some(0);
+                let strict = profile.decode_blinds(&pack(&bits), bits.len() as u32);
+                assert_eq!(
+                    stats.array.is_clean(),
+                    syntax,
+                    "{capacity} {edit} {trailer:?}"
+                );
+                assert_eq!(stats.array.errors, u64::from(!syntax));
+                assert_eq!(rows.fields.len(), 1 + usize::from(syntax && edit));
+                assert_eq!(strict.is_ok(), measured, "{capacity} {edit} {trailer:?}");
+                if let Ok(delta) = strict {
+                    assert_eq!(u32::from(delta.capacity), capacity);
+                    assert_eq!(delta.writes.len(), usize::from(edit));
+                    assert_eq!(delta.trailing_zero, trailer.is_some());
+                    if edit {
+                        assert_eq!(delta.writes[0].causing_actor_net_guid, Some(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn active_blinds_repeated_handle_refuses_the_entire_delta() {
     let bits = one_element(&[(11, packed(257)), (11, packed(0))]);
     let stats = retained(BLINDS, &[CAUSING_ACTOR], &bits, Some(MEASURED_BUILD));

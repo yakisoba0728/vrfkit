@@ -45,8 +45,10 @@ impl BlindWrite {
 }
 
 impl Layout {
-    /// Check one full ActiveBlinds window. The caller verifies the owning
-    /// component, declarations and config references in the current pass.
+    /// Measured ActiveBlinds profile. Capacity is at most three. A trailer is
+    /// required exactly for positive capacity with no edits. Generic array
+    /// syntax can accept other sizes and empty updates without a trailer.
+    /// Check owner, declarations and config references in the current pass.
     pub fn decode_blinds(self, raw: &[u8], bits: u32) -> Result<ActiveBlinds> {
         let mut r = wire::window(raw, bits, Error::Framing)?;
         let number = |r: &mut BitReader<'_>| {

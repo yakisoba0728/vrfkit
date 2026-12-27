@@ -1,7 +1,7 @@
 use super::*;
 use crate::FieldValue;
 use smallvec::SmallVec;
-use vrf_schema::{NetFieldExport, NetFieldExportGroup};
+use vrf_schema::NetFieldExport;
 use vrf_testkit::{BitWrite, BitWriter};
 
 mod life;
@@ -38,27 +38,11 @@ pub(super) fn declare(
     first: u32,
     members: &[(&str, u32)],
 ) {
-    cache
-        .add_export_group(NetFieldExportGroup::new(
-            path.into(),
-            index,
-            first + members.len() as u32,
-        ))
-        .unwrap();
-    for (i, &(name, compatible_checksum)) in members.iter().enumerate() {
-        assert!(
-            cache
-                .set_field_on_group(
-                    index,
-                    NetFieldExport {
-                        handle: first + i as u32,
-                        name: name.into(),
-                        compatible_checksum,
-                    }
-                )
-                .unwrap()
-        );
-    }
+    let fields = members
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, crc))| (first + i as u32, name, crc));
+    crate::gameplay::tests::group_sized(cache, index, path, first + members.len() as u32, fields);
 }
 
 fn words(cache: &mut NetGuidCache, path: &str, start: u32) -> Vec<FieldRecord> {
@@ -672,10 +656,87 @@ mod tunings {
     }
 }
 
+#[track_caller]
+fn one_property(
+    cache: &NetGuidCache,
+    build: &str,
+    route: Route,
+    row: &FieldRecord,
+) -> Result<Value, Error> {
+    let mut capture = Capture::new(build, Routes::only(&[route]));
+    let fields = std::slice::from_ref(row);
+    capture.block(cache, fields);
+    assert_eq!(capture.rows.len(), 1);
+    let obs = capture.rows.pop().unwrap();
+    assert_eq!(obs.route, route);
+    assert_eq!(obs.fields, 0..1);
+    assert!(std::ptr::eq(obs.source(fields).unwrap(), fields));
+    let counts = capture.counts.get(route);
+    assert_eq!(counts.observed, 1);
+    assert_eq!(counts.decoded, u64::from(obs.value.is_ok()));
+    assert_eq!(
+        counts.consumed_bits,
+        counts.decoded * u64::from(row.bit_count)
+    );
+    assert_eq!(
+        counts.unmeasured,
+        u64::from(matches!(obs.value, Err(Error::Unmeasured)))
+    );
+    assert_eq!(
+        counts.declaration_refusals,
+        u64::from(matches!(obs.value, Err(Error::Declaration)))
+    );
+    assert_eq!(
+        counts.wire_errors + counts.unmeasured + counts.declaration_refusals + counts.decoded,
+        1
+    );
+    obs.value
+}
+
+const BLIND_MANAGER: &str = "/Script/ShooterGame.BlindManagerComponent";
+
+fn blind_cache(
+    swap: bool,
+    owner: u32,
+    config: bool,
+    missing: Option<u32>,
+    size: u32,
+) -> NetGuidCache {
+    use vrf_net::types::NetworkGuid;
+    let mut cache = NetGuidCache::new();
+    let mut members = [
+        ("ActiveBlinds", 3853965310),
+        ("BlindId", 2836858544),
+        ("SourceID", 4130766059),
+        ("EffectID", 3321413110),
+        ("bLocalEffect", 2802682995),
+        ("bTransient", 815378154),
+        ("InitialDuration", 1370668337),
+        ("StartNetMovementTime", 2358118895),
+        ("BlindConfig", 4121438116),
+        ("CausingActor", 2370661694),
+    ];
+    if swap {
+        members.swap(2, 3);
+    }
+    let fields = members
+        .into_iter()
+        .enumerate()
+        .map(|(i, (n, c))| (i as u32 + 2, n, c))
+        .chain([(13, "LongestActiveBlindDuration", 3_668_710_569)])
+        .filter(|(h, _, _)| Some(*h) != missing);
+    crate::gameplay::tests::group_sized(&mut cache, 1, BLIND_MANAGER, size, fields);
+    cache
+        .set_net_guid_path(6, "BlindManagerComponent", Some(NetworkGuid(owner)))
+        .unwrap();
+    if config {
+        cache.set_net_guid_path(129, "BlindConfig", None).unwrap();
+    }
+    cache
+}
+
 #[test]
 fn blind_capture_checks_the_live_source_order_owner_and_config() {
-    use vrf_net::types::NetworkGuid;
-    const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
     let mut w = BitWriter::new();
     let (raw, bits) = w
         .int_packed(1)
@@ -690,36 +751,11 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
         .int_packed(0)
         .int_packed(0)
         .finish();
-    let mut row = field(PATH, 2, "ActiveBlinds", 3853965310, &raw);
+    let mut row = field(BLIND_MANAGER, 2, "ActiveBlinds", 3853965310, &raw);
     row.bit_count = bits;
     let run = |build: &str, swap, owner, config| {
-        let mut cache = NetGuidCache::new();
-        let mut members = [
-            ("ActiveBlinds", 3853965310),
-            ("BlindId", 2836858544),
-            ("SourceID", 4130766059),
-            ("EffectID", 3321413110),
-            ("bLocalEffect", 2802682995),
-            ("bTransient", 815378154),
-            ("InitialDuration", 1370668337),
-            ("StartNetMovementTime", 2358118895),
-            ("BlindConfig", 4121438116),
-            ("CausingActor", 2370661694),
-        ];
-        if swap {
-            members.swap(2, 3);
-        }
-        declare(&mut cache, 1, PATH, 2, &members);
-        cache
-            .set_net_guid_path(6, "BlindManagerComponent", Some(NetworkGuid(owner)))
-            .unwrap();
-        if config {
-            cache.set_net_guid_path(129, "BlindConfig", None).unwrap();
-        }
-        let mut capture = Capture::new(build, Routes::only(&[Route::ActiveBlinds]));
-        capture.block(&cache, std::slice::from_ref(&row));
-        assert_eq!(capture.rows.len(), 1);
-        capture.rows.pop().unwrap().value
+        let cache = blind_cache(swap, owner, config, None, 15);
+        one_property(&cache, build, Route::ActiveBlinds, &row)
     };
     let old = "++Ares-Core+release-12.04";
     let Ok(Value::ActiveBlinds(update)) = run(old, false, 4, true) else {
@@ -734,7 +770,49 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
         run("++Ares-Core+release-12.11", true, 4, true),
         Err(Error::Unmeasured)
     );
-    assert!(run(BUILD, true, 4, true).is_err());
+    assert_eq!(
+        run(BUILD, true, 4, true),
+        Err(Error::ContinuousEffect(EffectError::Framing))
+    );
+}
+
+#[test]
+fn blind_profile_requires_complete_declarations_even_on_a_clear() {
+    let row = field(BLIND_MANAGER, 2, "ActiveBlinds", 3853965310, &[0, 0]);
+    let run = |missing, size| {
+        one_property(
+            &blind_cache(true, 4, false, missing, size),
+            BUILD,
+            Route::ActiveBlinds,
+            &row,
+        )
+    };
+    assert!(matches!(run(None, 15), Ok(Value::ActiveBlinds(_))));
+    for h in (3..=11).chain([13]) {
+        assert_eq!(run(Some(h), 15), Err(Error::Declaration), "missing {h}");
+    }
+    for n in [14, 16] {
+        assert_eq!(run(None, n), Err(Error::Declaration));
+    }
+    for handle in [0, 1, 12, 13, 14] {
+        let mut cache = blind_cache(true, 4, false, None, 15);
+        assert!(
+            cache
+                .set_field_on_group(
+                    1,
+                    NetFieldExport {
+                        handle,
+                        name: "Extra".into(),
+                        compatible_checksum: 1
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            one_property(&cache, BUILD, Route::ActiveBlinds, &row),
+            Err(Error::Declaration)
+        );
+    }
 }
 
 #[test]

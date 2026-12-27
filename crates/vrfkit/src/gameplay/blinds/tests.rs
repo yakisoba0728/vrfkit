@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ActorRecord, FieldValue, ReplayReader,
-    gameplay::tests::{batch, empty_snapshot, group},
+    gameplay::tests::{batch, empty_snapshot, group_sized},
     wire::{ActiveBlinds, Capture},
 };
 use vrf_decode::continuous_effects::Layout;
@@ -200,7 +200,7 @@ fn consume(
             .enumerate()
             .map(|(i, (s, c))| (i as u32 + 3, s, c)),
     );
-    group(&mut cache, 1, PATH, &declarations);
+    group_sized(&mut cache, 1, PATH, 15, declarations);
     cache
         .set_net_guid_path(6, "BlindManagerComponent", Some(NetworkGuid(4)))
         .unwrap();

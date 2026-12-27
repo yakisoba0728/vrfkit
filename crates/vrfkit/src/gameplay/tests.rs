@@ -10,10 +10,20 @@ pub(crate) fn group(
     path: &str,
     handles: &[(u32, &str, u32)],
 ) {
+    group_sized(cache, index, path, 256, handles.iter().copied());
+}
+
+pub(crate) fn group_sized<'a>(
+    cache: &mut NetGuidCache,
+    index: u32,
+    path: &str,
+    count: u32,
+    handles: impl IntoIterator<Item = (u32, &'a str, u32)>,
+) {
     cache
-        .add_export_group(NetFieldExportGroup::new(path.into(), index, 256))
+        .add_export_group(NetFieldExportGroup::new(path.into(), index, count))
         .unwrap();
-    for &(handle, name, compatible_checksum) in handles {
+    for (handle, name, compatible_checksum) in handles {
         assert!(
             cache
                 .set_field_on_group(
