@@ -1129,6 +1129,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     reduced pair of tables with one coordinate omitted on *both* sides. A
     one-sided omission or a null key can never establish a declaration.
     Each reader decides how to handle conflicting scopes and repeated handles.
+    checksum=None also reads available checksums in older, name-only projections.
     """
     with (pq.ParquetFile(export / "checkpoint_export_groups.parquet", pre_buffer=False) as g,
           pq.ParquetFile(export / "checkpoint_export_fields.parquet", pre_buffer=False) as f):
@@ -1141,7 +1142,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
                 raise InputError(f"missing checkpoint declaration key {left} or {right}")
         group_columns = [*group_keys, "group_path"]
         field_columns = [*field_keys, "handle", "rendered_name"]
-        if checksum:
+        if checksum or (checksum is None and "compatible_checksum" in f.schema_arrow.names):
             field_columns.append("compatible_checksum")
         slots = slots or "declared_slots" in g.schema_arrow.names
         if slots:
@@ -1161,7 +1162,8 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         by_index = list(selected.values())
         for batch in f.iter_batches(columns=[*field_columns, "checkpoint_id"], use_threads=False):
             checkpoint_labels(batch, labels)
-            require_checkpoint_keys(batch, *field_columns)
+            require_checkpoint_keys(batch, *(name for name in field_columns
+                                             if checksum is not None or name != "compatible_checksum"))
             for name in ("handle", "compatible_checksum", "slot"):
                 if name in field_columns:
                     checkpoint_coordinate(batch, name)

@@ -515,7 +515,39 @@ class RoundSnapshotTests(EconomyFixture):
         document = economy.build(export)
         self.assertEqual(document["counts"]["RoundInfos windows decoded from bits"], 2)
         self.assertEqual(len(document["round_snapshots"]), 2)
+        self.assertEqual(document["summary"]["checkpoint_only_member_handles"], [40, 41, 42, 43, 44])
 
+    def test_a_checkpoint_cannot_rename_a_main_field_to_money_or_change_its_checksum(self):
+        for label, checksum in (("Unrelated", 1), ("StartOfRoundMoney", 2)):
+            with self.subTest(label=label):
+                export = self.write(self.rows(children=False))
+                path = export / "manifest.json"
+                manifest = json.loads(path.read_bytes())
+                main = manifest["net_field_export_groups"][0]["fields"]
+                next(f for f in main if f["handle"] == 41)["name"] = label
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                field = dict(self.FIELD, handle=41, rendered_name="StartOfRoundMoney", compatible_checksum=checksum)
+                write_checkpoint_declarations(export, [self.GROUP], [field])
+                with self.assertRaisesRegex(ValueError, "handle 41"):
+                    economy.build(export)
+
+    def test_checkpoint_fallback_requires_unanimous_exact_group_declarations(self):
+        groups = [self.GROUP, dict(self.GROUP, checkpoint_index=1)]
+        for labels in (("RoundNumber", "Other"), ("Other", "RoundNumber")):
+            fields = [dict(self.FIELD, checkpoint_index=i, rendered_name=name) for i, name in enumerate(labels)]
+            with self.assertRaisesRegex(ValueError, "handle 40"):
+                self.declarations(groups, fields)
+        groups[1] = dict(groups[1], group_path="/Script/Other.OwnerExclusivePlayerInfo")
+        self.assertEqual(self.declarations(groups, fields), {})
+        self.assertEqual(self.declarations(groups, [self.FIELD, dict(fields[1], rendered_name="Other")]),
+                         {40: "RoundNumber"})
+
+    def test_a_partial_main_declaration_cannot_be_extended_by_a_checkpoint(self):
+        export = self.tmp()
+        write_checkpoint_declarations(export, [self.GROUP], [self.FIELD])
+        fields = [{"name": "RoundInfos", "handle": 39}]
+        manifest = {"net_field_export_groups": [{"path": economy.OEPI_GROUP, "fields": fields}]}
+        self.assertEqual(economy.declared_members(export, manifest, economy.OEPI_GROUP), {39: "RoundInfos"})
 
     def test_a_round_start_without_a_round_number_keeps_its_time_boundary(self):
         rows = [*self.base_rows(),

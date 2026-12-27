@@ -495,6 +495,15 @@ class CastTests(AbilityFixture):
         with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
             self.build(self.full_cast(), declared=False)
 
+    def test_a_same_leaf_in_another_package_cannot_declare_cast_children(self):
+        export = self.write(self.full_cast())
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["net_field_export_groups"][0]["path"] = "/Game/Other.Comp_AbilityStatisticsReplicator_C"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
+            ability.build(export)
+
     def test_a_partial_declaration_fails_the_run(self):
         export = self.write(self.full_cast())
         manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))

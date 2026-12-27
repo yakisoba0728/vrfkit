@@ -85,48 +85,54 @@ COUNT_KEYS = (
 )
 
 
-def declared_members(export: Path, manifest: dict, group_suffix: str, names=None) -> dict:
-    """{handle: member name} the export declares for the group whose path ends
-    with `group_suffix`, from the manifest's export groups and, when the export
-    has checkpoint tables, from checkpoint_export_fields.parquet. A handle
-    named two ways fails the run. `names` limits the result to those names; a
-    suffix of `_<number>_<32 hex>` (the game's property GUID suffix) is
-    removed first."""
-    found: dict = {}
+def declared_members(export: Path, manifest: dict, group_suffix: str, names=None, *, fallback=None) -> dict:
+    """Use one exact group. A checkpoint can supply a missing declaration, never rename a handle."""
+    path = OEPI_GROUP if group_suffix == "OwnerExclusivePlayerInfo" else group_suffix
+    scopes = {}
 
-    def add(handle, name):
-        if not isinstance(name, str):
-            raise ValueError(f"{group_suffix} declaration has no name")
-        name = PROPERTY_SUFFIX.sub("", name)
-        if names is not None and name not in names:
-            return
-        if not is_u32(handle):
-            raise ValueError(f"{group_suffix} declaration has an invalid handle")
-        if found.setdefault(handle, name) != name:
-            raise ValueError(f"{group_suffix} handle {handle} is declared as {found[handle]} "
-                             f"and {name}")
+    def add(scope, fields):
+        if scope in scopes:
+            raise InputError(f"{path} occurs twice in one declaration scope")
+        local = scopes[scope] = {}
+        for handle, name, *rest in fields:
+            checksum = rest[0] if rest else None
+            if not is_u32(handle) or (checksum is not None and not is_u32(checksum)):
+                raise InputError(f"{path} declaration has an invalid handle or checksum")
+            if not isinstance(name, str) or not name or handle in local:
+                raise InputError(f"{path} declaration has no name or repeats a handle")
+            local[handle] = PROPERTY_SUFFIX.sub("", name), checksum
 
     if "net_field_export_groups" in manifest:
-        for path, fields in declaration_groups(manifest):
-            if path.endswith(group_suffix):
-                for field in fields:
-                    add(field.get("handle"), field.get("name"))
-    groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
-                                export / "checkpoint_export_fields.parquet")
-    has_groups = path_exists(groups_path)
-    if has_groups != path_exists(fields_path):
-        raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
-                         "checkpoint_export_groups.parquet and "
-                         "checkpoint_export_fields.parquet must exist together")
+        for group, fields in declaration_groups(manifest):
+            if group == path:
+                add(None, ((f.get("handle"), f.get("name"), f.get("compatible_checksum")) for f in fields))
+    has_groups = path_exists(export / "checkpoint_export_groups.parquet")
+    if has_groups != path_exists(export / "checkpoint_export_fields.parquet"):
+        raise ValueError(f"{path} checkpoint declaration tables are incomplete: "
+                         "checkpoint_export_groups.parquet and checkpoint_export_fields.parquet must exist together")
     if has_groups:
-        groups, conflicts = checkpoint_groups(export, lambda path: path.endswith(group_suffix),
-                                               checksum=False, optional_key="path_name_index")
+        groups, conflicts = checkpoint_groups(export, lambda group: group == path,
+                                              checksum=None, optional_key="path_name_index")
         if conflicts:
-            raise InputError(f"{group_suffix} checkpoint declarations conflict")
+            raise InputError(f"{path} checkpoint declarations conflict")
         for group in groups:
-            for handle, name in group.fields:
-                add(handle, name)
-    return found
+            add(group.scope, group.fields)
+
+    selected = {h for fields in scopes.values() for h, (n, _) in fields.items() if names is None or n in names}
+    main = scopes.get(None)
+    result = {}
+    for h in sorted(selected):
+        spellings = {fields[h] for fields in scopes.values() if h in fields}
+        labels = {name for name, _ in spellings}
+        checksums = {crc for _, crc in spellings if crc is not None}
+        if len(labels) != 1 or len(checksums) > 1:
+            raise InputError(f"{path} handle {h} is declared as conflicting names or checksums")
+        if main and h not in main:
+            continue
+        result[h], = labels
+        if not main and fallback is not None:
+            fallback.append(h)
+    return result
 
 
 def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:
@@ -533,8 +539,8 @@ def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
-                               names=set(ROUND_INFO_MEMBERS))
+    fallback = []
+    members = declared_members(export, manifest, OEPI_GROUP, names=ROUND_INFO_MEMBERS, fallback=fallback)
     subjects = manifest_subjects(manifest)
     rounds = read_round_starts(export)
     counts["roundStarted events without a round number"] = rounds[1].count(None)
@@ -547,7 +553,7 @@ def build(export: Path) -> dict:
     snapshots = _snapshots(state, players, subjects, reads, rounds, _switch_times(export), counts)
     bodies = load_player_bodies(export, manifest, pending=pending).subjects
     purchases = _purchases(export, bodies, subjects, reads, rounds, counts)
-    summary = {"round_snapshots": len(snapshots), "purchases": len(purchases),
+    summary = {"checkpoint_only_member_handles": fallback, "round_snapshots": len(snapshots), "purchases": len(purchases),
                "players": len({r["subject"] for r in snapshots if r["subject"]}),
                "components_by_evidence": dict(sorted(Counter(p["evidence"] for p in purchases).items())),
                "purchases_by_transaction_source": dict(sorted(Counter(

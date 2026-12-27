@@ -125,7 +125,7 @@ def _short_declaration(manifest, members):
 
 
 def _handles(export: Path, manifest: dict) -> dict:
-    members = declared_members(export, manifest, "Comp_AbilityStatisticsReplicator_C")
+    members = declared_members(export, manifest, GROUP)
     if not members:
         return None  # the build has no such component: no casts, counted
     wanted = {"Effects", "AffectedTargetsArray", "EffectLocations"}
