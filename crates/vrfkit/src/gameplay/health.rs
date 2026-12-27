@@ -67,13 +67,7 @@ impl Call {
     /// distinguish an omitted list from a refusal.
     #[must_use]
     pub fn changes(&self) -> &[Change] {
-        match self.update() {
-            Some(Update::Damage(d)) => d.life_changes.as_deref().unwrap_or_default(),
-            Some(Update::Heal(h)) => std::slice::from_ref(&h.change),
-            Some(Update::OverhealDecay(d)) => std::slice::from_ref(&d.change),
-            Some(Update::SectionLifeChange(s)) => &s.changes,
-            None => &[],
-        }
+        self.update().map_or(&[], Update::changes)
     }
 
     /// The victim's respawn number on damage or the section broadcast's own.

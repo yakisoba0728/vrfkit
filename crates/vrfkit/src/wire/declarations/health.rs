@@ -68,6 +68,19 @@ pub enum Update {
     SectionLifeChange(SectionLifeChange),
 }
 
+impl Update {
+    /// Observed sections in wire order. An omitted damage array gives an empty slice.
+    #[must_use]
+    pub fn changes(&self) -> &[Change] {
+        match self {
+            Self::Damage(d) => d.life_changes.as_deref().unwrap_or_default(),
+            Self::Heal(h) => std::slice::from_ref(&h.change),
+            Self::OverhealDecay(d) => std::slice::from_ref(&d.change),
+            Self::SectionLifeChange(s) => &s.changes,
+        }
+    }
+}
+
 /// A Point or Base notification. A present reference with value zero
 /// represents an explicit null. An absent parameter stays absent.
 #[derive(Debug, Clone, PartialEq)]
