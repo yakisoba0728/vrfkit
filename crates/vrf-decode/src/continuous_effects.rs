@@ -8,7 +8,9 @@ use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 mod active;
+mod blinds;
 pub use active::{ActiveEffect, EffectSocket, SnapshotScope, Tagged};
+pub use blinds::{ActiveBlinds, BlindWrite};
 
 #[cfg(test)]
 mod tests;

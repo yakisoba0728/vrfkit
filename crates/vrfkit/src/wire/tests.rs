@@ -663,3 +663,67 @@ mod tunings {
         assert_eq!(capture.counts.get(Route::AbilityTunings).wire_errors, 1);
     }
 }
+
+#[test]
+fn blind_capture_checks_the_live_source_order_owner_and_config() {
+    use vrf_net::types::NetworkGuid;
+    const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
+    let mut w = BitWriter::new();
+    let (raw, bits) = w
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(5)
+        .int_packed(9)
+        .bit(true)
+        .int_packed(0)
+        .int_packed(11)
+        .int_packed(16)
+        .int_packed(129)
+        .int_packed(0)
+        .int_packed(0)
+        .finish();
+    let mut row = field(PATH, 2, "ActiveBlinds", 3853965310, &raw);
+    row.bit_count = bits;
+    let run = |build: &str, swap, owner, config| {
+        let mut cache = NetGuidCache::new();
+        let mut members = [
+            ("ActiveBlinds", 3853965310),
+            ("BlindId", 2836858544),
+            ("SourceID", 4130766059),
+            ("EffectID", 3321413110),
+            ("bLocalEffect", 2802682995),
+            ("bTransient", 815378154),
+            ("InitialDuration", 1370668337),
+            ("StartNetMovementTime", 2358118895),
+            ("BlindConfig", 4121438116),
+        ];
+        if swap {
+            members.swap(2, 3);
+        }
+        declare(&mut cache, 1, PATH, 2, &members);
+        cache
+            .set_net_guid_path(6, "BlindManagerComponent", Some(NetworkGuid(owner)))
+            .unwrap();
+        if config {
+            cache.set_net_guid_path(129, "BlindConfig", None).unwrap();
+        }
+        let mut capture = Capture::new(build, Routes::only(&[Route::ActiveBlinds]));
+        capture.block(&cache, std::slice::from_ref(&row));
+        assert_eq!(capture.rows.len(), 1);
+        capture.rows.pop().unwrap().value
+    };
+    let old = "++Ares-Core+release-12.04";
+    let Ok(Value::ActiveBlinds(update)) = run(old, false, 4, true) else {
+        panic!()
+    };
+    assert_eq!(update.writes[0].source_id, Some(EffectSource::IndexedZero));
+    assert_eq!(update.writes[0].blind_config_net_guid, Some(129));
+    assert_eq!(run(old, true, 4, true), Err(Error::Declaration));
+    assert_eq!(run(old, false, 8, true), Err(Error::Declaration));
+    assert_eq!(run(old, false, 4, false), Err(Error::Declaration));
+    assert_eq!(
+        run("++Ares-Core+release-12.11", true, 4, true),
+        Err(Error::Unmeasured)
+    );
+    assert!(run(BUILD, true, 4, true).is_err());
+}

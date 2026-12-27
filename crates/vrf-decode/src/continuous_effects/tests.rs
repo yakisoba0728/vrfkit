@@ -118,3 +118,122 @@ fn a_redundant_group_in_any_header_is_not_a_second_spelling() {
         }
     }
 }
+
+fn blind(first: bool, indexed: bool) -> BitWriter {
+    let mut w = BitWriter::new();
+    w.int_packed(3).int_packed(2);
+    w.int_packed(4).int_packed(32).u32(u32::MAX);
+    for h in [4, 5] {
+        w.int_packed(h + 1);
+        if (h == 4) != first {
+            w.int_packed(64).bits(9, 64);
+        } else if indexed {
+            w.int_packed(9).bit(true).int_packed(0);
+        } else {
+            w.int_packed(297)
+                .bit(false)
+                .fstring("DedicatedServerWorldSourceID")
+                .i32(0);
+        }
+    }
+    for slot in [7, 8] {
+        w.int_packed(slot).int_packed(1).bit(false);
+    }
+    w.int_packed(9).int_packed(32).f32(2.);
+    w.int_packed(10).int_packed(32).f32(3.125);
+    w.int_packed(11).int_packed(16).int_packed(129);
+    w.int_packed(12).int_packed(8).int_packed(0);
+    w.int_packed(0).int_packed(0);
+    w
+}
+
+#[test]
+fn blind_layout_preserves_sparse_slots_and_explicit_nulls() {
+    for (version, first, indexed) in [
+        ("11.06", true, true),
+        ("12.04", true, true),
+        ("12.05", false, true),
+        ("12.09", false, true),
+        ("13.01", false, false),
+        ("china-13.11", false, false),
+    ] {
+        let decoder = layout(version);
+        let read = |w: &BitWriter| {
+            let (bytes, n) = w.finish();
+            decoder.decode_blinds(&bytes, n)
+        };
+        let w = blind(first, indexed);
+        let update = read(&w).unwrap();
+        assert_eq!(update.capacity, 3);
+        assert!(!update.trailing_zero);
+        let [write] = &update.writes[..] else {
+            panic!()
+        };
+        assert!(write.handles().eq(3..=11));
+        assert_eq!(write.leaf_count(), 9);
+        assert_eq!(write.index, 1);
+        assert_eq!(write.blind_id, Some(u32::MAX));
+        assert_eq!(write.effect_id, Some(9));
+        assert_eq!(write.source_id, Some(decoder.source));
+        assert_eq!(write.initial_duration, Some(2.));
+        assert_eq!(write.start_net_movement_time, Some(3.125));
+        assert_eq!(write.blind_config_net_guid, Some(129));
+        assert_eq!(write.causing_actor_net_guid, Some(0));
+        assert!(read(&blind(!first, indexed)).is_err());
+        assert!(read(&blind(first, !indexed)).is_err());
+        for end in 0..w.len() {
+            assert!(read(&w[..end].to_vec()).is_err(), "{version} {end}");
+        }
+        let (mut bad, bits) = w.finish();
+        *bad.last_mut().unwrap() |= 0x80;
+        assert!(decoder.decode_blinds(&bad, bits).is_err());
+        assert!(read(w.clone().bit(false)).is_err());
+    }
+}
+
+#[test]
+fn blind_delta_distinguishes_omitted_members_clears_and_empty_updates() {
+    let read = |raw: &[u8]| layout("11.09").decode_blinds(raw, raw.len() as u32 * 8);
+    let clear = read(&[0, 0]).unwrap();
+    assert_eq!(clear.capacity, 0);
+    assert!(!clear.trailing_zero);
+    let sparse = read(&[4, 0, 0]).unwrap();
+    assert_eq!(sparse.capacity, 2);
+    assert!(sparse.writes.is_empty() && sparse.trailing_zero);
+    for raw in [
+        &[0, 0, 0][..],
+        &[2, 0],
+        &[2, 0, 0, 0],
+        &[2, 0, 1],
+        &[8, 0, 0],
+        &[2, 2, 0, 0],
+        &[4, 6, 0, 0],
+    ] {
+        assert!(read(raw).is_err());
+    }
+    let delta = |ids: &[u32], source, clock| {
+        let mut w = BitWriter::new();
+        w.int_packed(3);
+        for id in ids {
+            w.int_packed(*id);
+            w.int_packed(4).int_packed(32).u32(42);
+            w.int_packed(5).int_packed(9).bits(source, 9);
+            w.int_packed(10).int_packed(32).f32(clock);
+            w.int_packed(0);
+        }
+        let (raw, n) = w.int_packed(0).finish();
+        layout("11.09").decode_blinds(&raw, n)
+    };
+    let result = delta(&[1, 3], 1, 0.25).unwrap();
+    assert_eq!(result.writes.len(), 2);
+    assert_eq!(result.writes[1].index, 2);
+    assert!(result.writes[1].handles().eq([3, 4, 9]));
+    assert_eq!(result.writes[1].causing_actor_net_guid, None);
+    for indices in [[1, 1], [2, 1], [1, 4]] {
+        assert!(delta(&indices, 1, 0.25).is_err());
+    }
+    assert!(delta(&[1], 3, 0.25).is_err());
+    for clock in [-1., f32::NAN, f32::INFINITY, 0.1] {
+        assert!(delta(&[1], 1, clock).is_err());
+    }
+}

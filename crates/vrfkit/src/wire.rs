@@ -28,7 +28,8 @@ use declarations::{Plan, asset, gameplay, parameter, property};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
-    ActiveEffect, EffectSocket, EffectSource, EffectStop, Error as EffectError, Tagged,
+    ActiveBlinds, ActiveEffect, BlindWrite, EffectSocket, EffectSource, EffectStop,
+    Error as EffectError, Tagged,
 };
 pub use vrf_decode::gameplay_effects::{
     ActiveGameplayEffect, Delta as GameplayEffectDelta, EffectContext,
@@ -96,6 +97,7 @@ routes! {
     Heal,
     OverhealDecay,
     SectionLifeChange,
+    ActiveBlinds,
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -217,6 +219,9 @@ pub enum Value {
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
+    /// One sparse BlindManager update. The source range covers the original
+    /// array on both the indexed and literal SourceID layouts.
+    ActiveBlinds(ActiveBlinds),
     /// One ActiveGameplayEffects delta on the source component. Each
     /// replication ID belongs to that component, including on deletions.
     GameplayEffects {
@@ -273,6 +278,10 @@ impl Value {
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
                 return (items.len() as u64, leaves);
+            }
+            Self::ActiveBlinds(delta) => {
+                let leaves = delta.writes.iter().map(|w| u64::from(w.leaf_count())).sum();
+                return (delta.writes.len() as u64, leaves);
             }
             Self::TrackedRewards(delta) => {
                 let leaves = delta.writes.iter().map(|w| w.leaf_count() as u64).sum();

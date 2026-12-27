@@ -173,6 +173,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "TrackedRewards" => Some(Route::TrackedRewards),
         "ReplicatedAbilityTunings" => Some(Route::AbilityTunings),
         "ServerActiveEffects" => Some(Route::ActiveEffects),
+        "ActiveBlinds" => Some(Route::ActiveBlinds),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -317,6 +318,10 @@ impl Plan {
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
+            }
+            Route::ActiveBlinds if self.characters => {
+                require(check(2, ("ActiveBlinds", 3_853_965_310)))?;
+                active::blinds(self, cache, group, row, raw)
             }
             Route::TrackedRewards => {
                 require(
