@@ -520,6 +520,32 @@ class DefuseTests(SpikeFixture):
                          ("completed", 500, 0.5, 54, 1, [2]))
         self.assertEqual(doc["counts"]["defuse restarts recovered from paired RPCs"], 1)
         self.assertEqual(doc["counts"]["defuse start RPCs without an attempt"], 0)
+        self.assertEqual([first["start_source"], second["start_source"]], ["state", "restart"])
+
+    def test_stop_start_stop_with_one_reset_reveals_a_second_zero_duration_hold(self):
+        first = defuse_state(6000, 50, 1, defuser=A["pawn"])
+        stop = rpc(6400, 53, "BombDefuseStopRPC", bit_count=0)
+        start = ref(6400, 54, "BombDefuseStartRPC.Defuser", A["pawn"])
+        final = dict(stop, packet_id=55)
+        clock = bomb(6400, 56, BOMB_1, "TimeRemainingToExplode", value_f64=38.0)
+        reset = defuse_state(6400, 56, 0, defuser=0)
+        progress = bomb(6400, 56, BOMB_1, "DefuseProgress", value_f64=0.)
+        doc = self.build(first, stop, start, final, clock, reset, progress)
+        a, b = doc["defuse_attempts"]
+        self.assertEqual((a["end_packet_id"], a["duration_ms"], a["outcome"]), (53, 400, "cancelled"))
+        self.assertEqual((b["start_packet_id"], b["duration_ms"], b["outcome"]), (54, 0, "cancelled"))
+        self.assertEqual((b["start_source"], b["subject"], b["progress_writes"]), ("instant", "subject-a", 0))
+        self.assertEqual(doc["counts"]["same-millisecond defuses recovered from paired RPCs"], 1)
+        self.assertEqual(doc["counts"]["defuse stop RPCs without an attempt end"], 0)
+        for parts in ([dict(final, object_net_guid=12), clock, reset, progress],
+                      [dict(final, bit_count=9), clock, reset, progress],
+                      [final, clock, reset[:1], progress], [final, reset, progress],
+                      [final, clock, reset, dict(progress, value_f64=0.2)],
+                      [final, clock, reset, progress, progress], [final, clock, defuse_state(6400, 56, 2), progress]):
+            with self.subTest(parts=parts):
+                doc = self.build(first, stop, start, parts)
+                self.assertEqual(len(doc["defuse_attempts"]), 1)
+                self.assertEqual(doc["counts"]["same-millisecond defuses recovered from paired RPCs"], 0)
 
     def test_a_previous_bomb_pending_actor_close_does_not_obscure_progress_on_the_current_one(self):
         doc = self.build(
@@ -724,6 +750,64 @@ class BombCloseTests(SpikeFixture):
             "actor_net_guid": pa.array(columns[0], pa.uint32()), "event": list(columns[1]),
             "time_ms": pa.array(columns[2], pa.uint32()), "packet_id": pa.array(columns[3], pa.uint32()),
             "class_path": list(columns[4])}), self.export / "actors.parquet")
+
+    @staticmethod
+    def reading(time, packet, value):
+        return bomb(time, packet, BOMB_1, "TimeRemainingToExplode",
+                    raw_bits=struct.pack("<d", value), bit_count=64)
+
+    def timed(self, *rows, site=None):
+        self.write([*self.base_rows(), *flat(planted(6000, 39, A["pawn"], site=site), *rows)])
+        self.actor_rows((BOMB_1, "open", 6000, 40, TIMED_CLASS), (BOMB_1, "close", 51000, 60, TIMED_CLASS))
+        doc = spike.build(self.export)
+        return doc["plant_attempts"][0]["clock"], doc["counts"]
+
+    def test_countdown_retains_each_anomaly_and_breaks_adjacency_on_a_bad_sample(self):
+        clock, counts = self.timed(
+            self.reading(6000, 40, 45), self.reading(6050, 41, 44), self.reading(6060, 42, 44),
+            self.reading(6090, 43, 44.5), self.reading(6110, 44, float("nan")), self.reading(6180, 45, 45.5),
+            self.reading(50970, 59, .03))
+        self.assertEqual((clock["samples"], clock["first_s"], clock["minimum_s"], clock["last_s"]),
+                         (7, 45, .03, .03))
+        self.assertEqual((clock["ties"], clock["increases"], clock["unreadable"]), (1, 1, 1))
+        self.assertIsNone(clock["terminal"])
+        self.assertEqual(counts["plants with no confirmed terminal call"], 1)
+        self.assertEqual(counts["plants without an initialization write"], 1)
+        unreadable = bomb(51000, 60, BOMB_1, "TimeRemainingToExplode", raw_bits=b"x", bit_count=8)
+        clock, _ = self.timed(self.reading(6000, 40, 45), unreadable)
+        self.assertIsNone(clock["last_s"])
+        self.assertIsNone(clock["last_ms"])
+
+    def test_explosion_requires_a_matching_call_and_actor_close(self):
+        end = rpc(51000, 60, "BombExplodedRPC", raw_bits=bytes(2), bit_count=9)
+        init = bomb(6000, 40, BOMB_1, "BombInitializeComplete", raw_bits=bytes([1]), bit_count=1)
+        last = self.reading(50970, 59, .028)
+        clock, counts = self.timed(init, last, end)
+        self.assertEqual((clock["terminal"], clock["initialized"]), ("exploded", True))
+        self.assertEqual((clock["terminal_ms"], clock["delay_after_last_sample_ms"]), (51000, 30))
+        self.assertAlmostEqual(clock["explosion_clock_error_ms"], 2)
+        self.assertEqual(counts["explosion calls without a matching plant"], 0)
+        for calls in ([end, end], [dict(end, packet_id=61)], [dict(end, object_net_guid=12)],
+                      [dict(end, time_ms=50999)], [dict(end, bit_count=8)], [dict(end, value_i64=0)]):
+            with self.subTest(calls=calls):
+                clock, counts = self.timed(init, last, calls)
+                self.assertIsNone(clock["terminal"])
+                self.assertEqual(counts["explosion calls without a matching plant"], len(calls))
+        site = rpc(51000, 60, "BombExplodedRPC.PlantSite", raw_bits=bytes([2]), bit_count=2)
+        self.assertIsNone(self.timed(last, site, site=1)[0]["terminal"])
+        self.assertEqual(self.timed(self.reading(50970, 59, .2), site, site=2)[1]["explosion clock errors above 16 ms"], 1)
+
+    def test_terminal_defuse_needs_the_same_defuser_flag_and_state(self):
+        start = defuse_state(7000, 42, 1, defuser=B["pawn"])
+        end = defuse_state(14000, 45, 2)
+        call = ref(14000, 44, "BombDefusedRPC.DefusingCharacter", B["pawn"])
+        flag = bomb(14000, 45, BOMB_1, "BombHasBeenDefused", value_bool=True, bit_count=1)
+        clock, _ = self.timed(start, call, self.reading(14000, 45, 37.), end, flag)
+        self.assertEqual((clock["terminal"], clock["delay_after_last_sample_ms"]), ("defused", 0))
+        for parts in ([start, call, end], [start, end, flag], [start, call, call, end, flag],
+                      [start, ref(14000, 44, "BombDefusedRPC.DefusingCharacter", A["pawn"]), end, flag]):
+            with self.subTest(parts=parts):
+                self.assertIsNone(self.timed(parts)[0]["terminal"])
 
     def test_an_initial_open_does_not_inherit_an_earlier_unscoped_write(self):
         doc = self.build(bomb(5900, 49, BOMB_1, "TimeRemainingToExplode", value_f64=40.0),

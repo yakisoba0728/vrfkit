@@ -71,6 +71,12 @@ def grouped(rows):
     return effects.split_calls(rows, HEADS)
 
 
+def omitted_site(row):
+    """A bare site RPC retains the nine-bit parameter envelope."""
+    return (valid_window(row["raw_bits"], row["bit_count"], 9) and row["raw_bits"] == bytes(2)
+            and all(row[key] is None for key in ("value_i64", "value_f64", "value_str", "value_bool")))
+
+
 def _site(row):
     code = payload.small(row, 2, "value_i64")
     if code not in (1, 2):
@@ -107,13 +113,9 @@ class Decoder:
             check_typed_column(first, None, "spike_stop")
             return {"function": STOP}
         if fn in SITE_ONLY and first["field_name"] == fn:
-            # A parameter stream with no site still has a nine-bit empty
-            # envelope. The zero-width defuse stop is a different encoding.
             if (len(rows) != 1 or first["compatible_checksum"] is not None
-                    or not valid_window(first["raw_bits"], first["bit_count"], 9)
-                    or first["raw_bits"] != bytes(2)):
+                    or not omitted_site(first)):
                 raise WireError("spike_empty_site")
-            check_typed_column(first, None, "spike_empty_site")
             return {"function": fn, "site": None}
         needed = {k for k, _ in ARGS[fn]} - {"PlantSite"}
         args = effects.command_parameters(rows, self.layouts[fn], needed, PROJECTIONS, reason="spike_projection")

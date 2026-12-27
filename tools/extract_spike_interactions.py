@@ -33,11 +33,12 @@ from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import bomb_destinations, read_round_starts
 from player_identity import load_player_bodies, pending_bodies
+import spike_clock
 from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFUSER_KILLED,
-                         DONE as DEFUSED, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
+                         DONE as DEFUSED, EXPLODE, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
                          START as DEFUSE_START, STOP as DEFUSE_STOP)
-from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
-                       optional_scalar, require_field_keys, string_codes)
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector,
+                       empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -46,7 +47,7 @@ TIMED_BOMB_SUFFIX = "TimedBomb.TimedBomb_C"
 SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
 UNRESOLVED = "__vrfkit_unresolved"
 SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
-RPC_PREFIXES = ("BombPlant", "BombDefuse")
+RPC_PREFIXES = ("BombPlant", "BombDefuse", EXPLODE)
 RPC_MEMBERS = {
     PLANT_START: {"Planter": "ref", "PlantSite": "enum"},
     PLANT_CANCEL: {"PlantSite": "enum"},
@@ -57,13 +58,15 @@ RPC_MEMBERS = {
     DEFUSED: {"DefusingCharacter": "ref"},
     PLANTER_KILLED: {"Planter": "ref"},
     DEFUSER_KILLED: {"ShooterCharacter": "ref"},
+    EXPLODE: {"PlantSite": "enum"},
 }
-NOTIFICATIONS = {PLANTER_KILLED: "planter killed notifications", DEFUSER_KILLED: "defuser killed notifications"}
+NOTIFICATIONS = {PLANTER_KILLED: "planter killed notifications", DEFUSER_KILLED: "defuser killed notifications",
+                 EXPLODE: "explosion RPC calls"}
 RPC_COUNTERS = {fn: "plant RPC calls" if fn.startswith("BombPlant") else "defuse RPC calls" for fn in RPC_MEMBERS}
 RPC_COUNTERS.update(NOTIFICATIONS)
 BOMB_FIELDS = {"BombDefuseState": "enum", "CurrentDefuser": "ref", "CurrentDefuseSection": "int",
                "DefuseProgress": "float", "TimeRemainingToExplode": "float",
-               "BombHasBeenDefused": "bool", "PlantedAtSite": "enum"}
+               "BombHasBeenDefused": "bool", "PlantedAtSite": "enum", "BombInitializeComplete": "bool"}
 _BOMB_FIELD_SET = frozenset(BOMB_FIELDS)
 COUNT_KEYS = (
     "plant RPC calls", "defuse RPC calls", "bomb RPC calls sharing a packet",
@@ -85,6 +88,7 @@ COUNT_KEYS = (
     "truncated BombPlantedRPC calls",
     "TimedBomb rows without a usable value", "TimedBomb rows with a non-finite value",
     "defuse starts that superseded an open attempt", "defuse restarts recovered from paired RPCs",
+    "same-millisecond defuses recovered from paired RPCs",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
     "defuse states of another value", "defusers written after the start",
     "defusers that changed within an attempt", "defuse attempts without a defuser",
@@ -98,7 +102,7 @@ COUNT_KEYS = (
     "plant attempts without a player body", "defuse attempts without a player body",
     "attempts before the first round", "rows out of packet order",
     "plant attempts credited through a proxy Instigator", "defuse attempts credited through a proxy Instigator",
-    *NOTIFICATIONS.values(),
+    *NOTIFICATIONS.values(), *spike_clock.COUNTS,
     "Instigator object references read from raw bits", "Instigator rows without a usable value",
     "defuse attempts ended by the bomb actor closing",
 )
@@ -167,8 +171,9 @@ def _site_letters(export: Path, counts) -> dict:
     return out
 
 
-def _new_defuse(time_ms, packet, bomb, defuser):
+def _new_defuse(time_ms, packet, bomb, defuser, source="state"):
     return {"bomb_net_guid": bomb["guid"], "start_time_ms": time_ms, "start_packet_id": packet,
+            "start_source": source if time_ms is not None else None,
             "end_time_ms": None, "end_packet_id": None, "duration_ms": None, "outcome": None,
             "defuser_net_guid": defuser, "section_at_start": bomb["section"], "sections_written": [],
             "section_at_end": None, "checkpoint_numbers": [], "time_remaining_at_start": bomb["remaining"],
@@ -213,7 +218,7 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
                 row["value"] = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
                 writes.append((ordinal, row))
         if first_call < len(calls):
-            _restart(calls[first_call:], writes, bombs, defuses, counts)
+            _restart(calls[first_call:], writes, events, bombs, defuses, counts)
         for _, row in writes:
             _bomb_row(row, bombs, defuses, planted_at_site, counts)
     return calls, effects, bombs, defuses, planted_at_site, instigators
@@ -312,6 +317,7 @@ def build(export: Path) -> dict:
             streams[bisect.bisect_right(starts, call["time_ms"]), *call["key"][:2]].append(call)
     plants = [plant for stream in streams.values() for plant in _pair_plants(stream, counts)]
     _join_sites(plants, effects, sites, spawns, planted_at_site, counts)
+    spike_clock.attach(plants, calls, bombs, events, counts)
     _match_defuse_rpcs(calls, defuses, counts)
 
     _attribute(plants, events, instigators, bodies, counts, "plant")
@@ -377,16 +383,39 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
                               else _scalar(row, kind, counts, "bomb RPC"))
 
 
-def _restart(calls, writes, bombs, defuses, counts):
-    """Recover 1 -> 1 transitions only with unambiguous same-frame evidence."""
+def _valid_stop(call):
+    row = call["params"][""]
+    return empty_payload(row) and all(row[k] is None for k in ("value_bool", "value_i64", "value_f64", "value_str"))
+
+
+def _instant_reset(calls, fields, history, index):
+    """A second stop needs an active actor and a complete cancellation reset."""
+    stop, start, final = calls
+    at = stop["time_ms"], stop["packet_id"], stop["order"]
+    if not index or lifetime_index(history, at) != index:
+        return False
+    _, event, path = history[index - 1]
+    if event != "open" or not (path or "").endswith(TIMED_BOMB_SUFFIX):
+        return False
+    return (final["key"][:2] == start["key"][:2] and final["packet_id"] >= start["packet_id"]
+            and _valid_stop(final)
+            and set(fields) == {"TimeRemainingToExplode", "BombDefuseState", "CurrentDefuser", "DefuseProgress"}
+            and fields["BombDefuseState"] == fields["CurrentDefuser"] == 0
+            and fields["DefuseProgress"] in (0, 3.5) and (fields["TimeRemainingToExplode"] or 0) > 0)
+
+
+def _restart(calls, writes, events, bombs, defuses, counts):
+    """Handle a restart hidden between replicated bomb states."""
     calls = [c for c in calls if c["rpc"] not in NOTIFICATIONS]
-    if [c["rpc"] for c in calls] != [DEFUSE_STOP, DEFUSE_START] or not writes:
+    names = [c["rpc"] for c in calls]
+    if names not in ([DEFUSE_STOP, DEFUSE_START], [DEFUSE_STOP, DEFUSE_START, DEFUSE_STOP]) or not writes:
         return
-    stop, start = calls
+    stop, start = calls[:2]
     who = start["params"].get("Defuser")
     if (not who or not all(start["key"][:2]) or stop["key"][:2] != start["key"][:2]
-            or stop["packet_id"] > start["packet_id"] or start["order"] >= writes[0][0]
-            or start["packet_id"] > writes[0][1]["packet_id"]):
+            or stop["packet_id"] > start["packet_id"] or calls[-1]["last_order"] >= writes[0][0]
+            or calls[-1]["packet_id"] > writes[0][1]["packet_id"]
+            or set(start["params"]) != {"Defuser"} or not _valid_stop(stop)):
         return
     # Actor closes are joined after this scan. An earlier bomb may still
     # have a pending attempt, so require a unique bomb in this frame.
@@ -395,15 +424,25 @@ def _restart(calls, writes, bombs, defuses, counts):
     if not bomb or not bomb["open"] or bomb["open"]["defuser_net_guid"] != who:
         return
     time = start["time_ms"]
-    if (bomb["open"]["start_time_ms"] >= time
-            or any(row["lifetime"] != key for _, row in writes)
-            or {row["field_name"] for _, row in writes} - {"TimeRemainingToExplode", "DefuseProgress"}
-            or not any(row["field_name"] == "DefuseProgress" and row["value"] is not None for _, row in writes)):
+    if bomb["open"]["start_time_ms"] >= time or any(row["lifetime"] != key for _, row in writes):
         return
+    fields = {row["field_name"]: row["value"] for _, row in writes}
+    if fields.get("DefuseProgress") is None or len(fields) != len(writes):
+        return
+    source = "restart"
+    if len(calls) == 3:
+        # Only the final reset is replicated. It ends the second hold.
+        if not _instant_reset(calls, fields, events.get(key[0], ()), key[1]):
+            return
+        source = "instant"
+        counts["same-millisecond defuses recovered from paired RPCs"] += 1
+    elif set(fields) - {"TimeRemainingToExplode", "DefuseProgress"}:
+        return
+    else:
+        counts["defuse restarts recovered from paired RPCs"] += 1
     _close_defuse(bomb["open"], bomb, time, stop["packet_id"], "cancelled")
-    bomb["open"] = _new_defuse(time, start["packet_id"], bomb, who)
+    bomb["open"] = _new_defuse(time, start["packet_id"], bomb, who, source)
     defuses.append(bomb["open"])
-    counts["defuse restarts recovered from paired RPCs"] += 1
 
 
 def _in_packet(observation, packet):
@@ -415,15 +454,17 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
     actor, name, packet = row["lifetime"], row["field_name"], row["packet_id"]
     bomb = bombs.get(actor)
     if bomb is None:
-        bomb = {"guid": actor[0], "open": None, "section": None, "remaining": None,
+        bomb = {"guid": actor[0], "open": None, "section": None, "remaining": None, "clock": spike_clock.Clock(),
                 "last_defuser": None, "completed": None}
         bombs[actor] = bomb
     value = row["value"]
     attempt = bomb["open"] or _in_packet(bomb["completed"], packet)
     if name == "PlantedAtSite":
         planted_at_site.setdefault(actor, []).append(value)
-    elif name == "TimeRemainingToExplode":
-        bomb["remaining"] = value
+    elif name in ("TimeRemainingToExplode", "BombInitializeComplete"):
+        bomb["clock"].observe(row)
+        if name == "TimeRemainingToExplode":
+            bomb["remaining"] = value
     elif name == "CurrentDefuser":
         _defuser(bomb, attempt, value, packet, counts)
     elif name == "BombDefuseState":
@@ -615,6 +656,7 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
         if len(spawned) == 1 and times[plant["end_time_ms"]] == 1:
             prop_values = planted_at_site.get(spawned[0], [])
             plant["bomb_net_guid"] = spawned[0][0]
+            plant["_lifetime"] = spawned[0]
         else:
             counts["plants without a bomb actor"] += 1
             # An explicit write on an unassignable candidate is not an omitted enum.
