@@ -86,17 +86,20 @@ impl Verdict {
 /// `package_map_exports` (a superset of `rep_layout_export_bunches`) fails the
 /// run: the bunch content after the exports is never read. 0 in the corpus.
 pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u64) -> Verdict {
-    let total_with_content = stats.rep_layout_blocks + stats.class_net_cache_blocks;
-    let failures = stats.malformed_packets
-        + stats.unfinished_partials
-        + stats.channel_state_limit_failures
-        + stats.partial_resource_limit_failures
-        + stats.bunch_header_failures
-        + stats.bunches_on_unopened_channel
-        + stats.package_map_exports
-        + stats.lost_content_blocks()
-        + u64::from(replay_data_trailing_bytes != 0);
-    Verdict::decide(total_with_content, failures)
+    let failed = [
+        stats.malformed_packets,
+        stats.unfinished_partials,
+        stats.channel_state_limit_failures,
+        stats.partial_resource_limit_failures,
+        stats.bunch_header_failures,
+        stats.bunches_on_unopened_channel,
+        stats.package_map_exports,
+        stats.lost_content_blocks(),
+        replay_data_trailing_bytes,
+    ]
+    .into_iter()
+    .any(|count| count != 0);
+    Verdict::decide(stats.classified_content_blocks(), u64::from(failed))
 }
 
 /// Run the validate oracle; `diagnostics` prints every retained event in full.
@@ -288,7 +291,7 @@ fn print_stream_counts(out: &mut dyn Write, walk: &Walk<'_>, stats: &NetStats) -
 
 /// The rate over classified blocks (RepLayout + ClassNetCache).
 fn print_pass_rate(out: &mut dyn Write, stats: &NetStats) -> io::Result<()> {
-    let total_with_content = stats.rep_layout_blocks + stats.class_net_cache_blocks;
+    let total_with_content = stats.classified_content_blocks();
     if total_with_content == 0 {
         writeln!(out, "  No content blocks found - cannot validate.")?;
     } else {
@@ -416,11 +419,11 @@ fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
 /// `#[non_exhaustive]`: a reason this match has no case for is tallied as
 /// `Unclassified`, never dropped from the breakdown.
 fn print_skip_breakdown(out: &mut dyn Write, events: &[DiagnosticEvent]) -> io::Result<()> {
-    let mut tally = [(0u32, 0u64); 5];
+    let mut tally = [(0usize, 0u128); 5];
     for ev in events {
         let row = &mut tally[skip_reason_row(&ev.reason)];
         row.0 += 1;
-        row.1 += ev.bits_skipped;
+        row.1 += u128::from(ev.bits_skipped);
     }
     writeln!(out, "  Skip breakdown:")?;
     let labels = [
@@ -643,6 +646,16 @@ mod tests {
             Verdict::ValidationFailed,
             "unconsumed decompressed ReplayData bytes must fail validation"
         );
+    }
+
+    #[test]
+    fn full_counters_cannot_clear_a_verdict_or_hide_the_classified_stream() {
+        let mut stats = NetStats::default();
+        stats.rep_layout_blocks = u64::MAX;
+        stats.class_net_cache_blocks = 1;
+        assert_eq!(verdict_from_stats(&stats, 0), Verdict::Passed);
+        stats.malformed_packets = u64::MAX;
+        assert_eq!(verdict_from_stats(&stats, 1), Verdict::ValidationFailed);
     }
 
     #[test]
