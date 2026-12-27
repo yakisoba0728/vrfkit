@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import struct
+from collections import Counter
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -10,6 +11,7 @@ import pyarrow.parquet as pq
 from support import ExportTestCase, read_parquet, replace_column_value
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_interactions as spike
+import extract_rounds
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache"
@@ -125,6 +127,13 @@ class SpikeFixture(ExportTestCase):
 
     def build(self, *parts, **kw):
         return spike.build(self.write([*self.base_rows(), *flat(*parts)], **kw))
+
+    def assert_round_starts(self, expected, restarts=0, instant=0):
+        counts = Counter()
+        fields = extract_rounds._read_fields(self.export, {}, counts)
+        self.assertEqual(sorted(fields.taps), expected)
+        self.assertEqual(counts["defuse restarts recovered from paired RPCs"], restarts)
+        self.assertEqual(counts["same-millisecond defuse taps recovered from paired RPCs"], instant)
 
 
 class PlantTests(SpikeFixture):
@@ -532,6 +541,7 @@ class DefuseTests(SpikeFixture):
         self.assertEqual(doc["counts"]["defuse restarts recovered from paired RPCs"], 1)
         self.assertEqual(doc["counts"]["defuse start RPCs without an attempt"], 0)
         self.assertEqual([first["start_source"], second["start_source"]], ["state", "restart"])
+        self.assert_round_starts([6000, 6400], restarts=1)
 
     def test_stop_start_stop_with_one_reset_reveals_a_second_zero_duration_hold(self):
         first = defuse_state(6000, 50, 1, defuser=A["pawn"])
@@ -790,11 +800,13 @@ class BombCloseTests(SpikeFixture):
         self.assertEqual((attempt["progress_writes"], attempt["time_remaining_at_end"]), (0, 44.99))
         self.assertEqual(result["counts"]["defuse start RPCs without an attempt"], 0)
         self.assertEqual(result["counts"]["defuse stop RPCs without an attempt end"], 0)
+        self.assert_round_starts([6020], instant=1)
         for actors in ((bomb_actor,), (player,), (bomb_actor, player, (A["pawn"], "close", 6015, 41, None)),
                        (bomb_actor, player, (BOMB_1, "close", 6015, 41, None)),
                        (bomb_actor, (*player[:4], "/Game/Objects/Other.Other_C"))):
             with self.subTest(actors=actors):
                 self.assertFalse(report(rows, actors)["defuse_attempts"])
+        active = [init, before, defuse_state(6015, 41, 1, defuser=B["pawn"]), *rows[2:]]
         for changes in (rows[1:], rows[:1] + rows[2:], rows[:-1], [*rows, after],
                         [*rows[:3], dict(stop, bit_count=9), after],
                         [*rows[:3], dict(stop, packet_id=42), after],
@@ -803,9 +815,10 @@ class BombCloseTests(SpikeFixture):
                         [*rows[:-1], self.reading(6020, 44, float("nan"))],
                         [*rows[:-1], dict(after, raw_bits=None, value_f64=42.)],
                         [*rows[:-1], dict(after, object_net_guid=88)],
-                        [init, before, defuse_state(6015, 41, 1, defuser=B["pawn"]), *rows[2:]]):
+                        active):
             with self.subTest(changes=changes):
                 self.assertEqual(report(changes)["counts"]["same-millisecond defuses recovered from paired RPCs"], 0)
+                self.assert_round_starts([6015] if changes is active else [])
 
     def test_countdown_retains_each_anomaly_and_breaks_adjacency_on_a_bad_sample(self):
         clock, counts = self.timed(

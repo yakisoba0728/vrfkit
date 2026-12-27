@@ -10,10 +10,8 @@ Use the two transmitted site fields for observed_site_index. Only a complete
 plant invocation can omit the site and default to A. Keep destination names
 separate from the transmitted values.
 
-Leave absent phases and unobserved bomb counters null. Count each defuse
-start write, including the successful one, plus otherwise unrepresented
-same-frame start/stop pairs on the same component. Track lone RPCs separately.
-Read the chosen ceremony after the round ends.
+Leave unobserved phases and bomb counters null. Count defuse state starts
+and corroborated restarts or taps. Track unmatched RPCs separately.
 """
 
 from __future__ import annotations
@@ -107,7 +105,8 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "TimedBomb rows outside the actor scope",
               "BombPlantStartRPC invocations", "BombDefuseStartRPC invocations",
               "defuse start RPCs without a defusing write", "defusing writes without a start RPC",
-              "defuse taps recovered from paired RPCs",
+              "defuse taps recovered from paired RPCs", "defuse restarts recovered from paired RPCs",
+              "same-millisecond defuse taps recovered from paired RPCs", "uncorroborated defuse RPC pairs",
               "BombDefuseState defusing writes", "CurrentDefuseSection rows",
               "ceremony GUIDs without a class", "ceremony GUIDs named two classes",
               "characterUltimateUsed events", "switchTeams events",
@@ -142,7 +141,7 @@ class _Fields:
     def __init__(self):
         self.rounds, self.results = [], {}
         self.observed = []  # (what, time, value) of every value filed into a round by time
-        self.attempts, self.plant_calls, self.fields_seen = [], {}, set()
+        self.attempts, self.plant_call, self.fields_seen = [], None, set()
         self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
         self.location = None
         self.rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
@@ -210,7 +209,7 @@ def _add_plant_source(seen: _Fields, ordinal: int, row: dict, value, site_of: di
     return True
 
 
-def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
+def _add_activity(seen: _Fields, ordinal: int, row: dict, value, counts: Counter) -> None:
     """File a defuse, plant start, phase RPC or RoundResults row."""
     name, t = row["field_name"], row["time_ms"]
     if name == DEFUSE_STATE:
@@ -228,12 +227,15 @@ def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
         counts["CurrentDefuseSection rows"] += 1
         seen.sections.append((t, value))
     elif name.startswith(PLANT_START):
-        key = t, row.get("packet_id"), row.get("actor_net_guid"), row.get("object_net_guid")
-        members = seen.plant_calls.get(key)
-        if members is None or name in members:
-            members = seen.plant_calls[key] = set()
+        key = call_key(row)
+        previous = seen.plant_call
+        if not previous or previous[:2] != (ordinal - 1, key) or name in previous[2]:
+            members = set()
             seen.attempts.append(t)
+        else:
+            members = previous[2]
         members.add(name)
+        seen.plant_call = ordinal, key, members
     elif name in seen.rpc_times:
         seen.rpc_times[name].append(t)
     else:
@@ -262,21 +264,27 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
         elif name == SET_PHASE:
             _add_phase(seen.rounds, t, value, counts)
         elif not _add_plant_source(seen, ordinal, row, value, site_of, counts):
-            _add_activity(seen, row, value, counts)
+            _add_activity(seen, ordinal, row, value, counts)
     counts["BombPlantStartRPC invocations"] = len(seen.attempts)
-    # A start has exactly one Defuser parameter. Its presence identifies
-    # the call even when the parameter has only a raw value. Never pair
-    # calls from different actors or components or count a matched start twice.
     starts = Counter(t for t, _, _ in seen.starts.elements())
     writes = Counter(seen.taps)
     counts["BombDefuseStartRPC invocations"] = sum(starts.values())
     counts["defuse start RPCs without a defusing write"] = sum((starts - writes).values())
     counts["defusing writes without a start RPC"] = sum((writes - starts).values())
-    for t, actor, _ in (seen.starts & seen.stops).elements():
-        if actor and starts[t] == 1 and not writes[t]:
+    pairs = {t for t, actor, component in seen.starts.keys() & seen.stops.keys()
+             if actor and component and actor != component and starts[t] == 1 and not writes[t]}
+    if pairs:
+        from extract_spike_interactions import recovered_starts
+        recovered = recovered_starts(export, have)
+        for t in sorted(pairs):
+            if t not in recovered:
+                counts["uncorroborated defuse RPC pairs"] += 1
+                continue
             seen.taps.append(t)
             seen.fields_seen.add(DEFUSE_STATE)
             counts["defuse taps recovered from paired RPCs"] += 1
+            kind = "defuse restarts" if recovered[t] == "restart" else "same-millisecond defuse taps"
+            counts[f"{kind} recovered from paired RPCs"] += 1
     return seen
 
 

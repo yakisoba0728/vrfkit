@@ -198,7 +198,7 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
                    section_at_end=bomb["section"], time_remaining_at_end=bomb["remaining"])
 
 
-def _scan(export: Path, counts: Counter, events, channels, pending, beeps=None) -> tuple:
+def _scan(export: Path, counts: Counter, events, channels, pending=None, beeps=None) -> tuple:
     """`(calls, effects, bombs, defuses, planted_at_site, instigators)` of fields.parquet."""
     calls, open_calls, effects = [], {}, []
     bombs, defuses, planted_at_site = {}, [], {}
@@ -209,7 +209,7 @@ def _scan(export: Path, counts: Counter, events, channels, pending, beeps=None) 
         columns += ["handle", "compatible_checksum"]
     rows = iter_selected(export / "fields.parquet", columns, _with_beeps if beeps else _mask,
                          require_columns=columns if beeps else _COLUMNS,
-                         text_columns=("group_path", "field_name"), collect=(pending,))
+                         text_columns=("group_path", "field_name"), collect=(pending,) if pending is not None else ())
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
         first_call, writes, scoped = len(calls), [], True
         for ordinal, row in frame:
@@ -254,6 +254,16 @@ def _scan(export: Path, counts: Counter, events, channels, pending, beeps=None) 
         for _, row in writes:
             _bomb_row(row, bombs, defuses, planted_at_site, counts)
     return calls, effects, bombs, defuses, planted_at_site, instigators
+
+
+def recovered_starts(export, available):
+    """Corroborate same-frame pairs for rounds only when the state projection is present."""
+    if not available.issuperset(_COLUMNS) or not (export / "actors.parquet").is_file():
+        return {}
+    channels = defaultdict(list)
+    events = actor_boundaries(export / "actors.parquet", channels=channels)
+    attempts = _scan(export, Counter(), events, channels)[3]
+    return {a["start_time_ms"]: a["start_source"] for a in attempts if a["start_source"] in ("instant", "restart")}
 
 
 def _proxy_body(at, writes, events, bodies, counts, *, require_bot):
@@ -445,8 +455,7 @@ def _instant_reset(calls, fields, history, index):
 def _tap(start, stop, writes, events, bombs, defuses, counts):
     """A hold can start and stop between two successive clock writes."""
     who = start["params"].get("Defuser")
-    if (len(writes) != 1 or not who or set(start["params"]) != {"Defuser"} or not _valid_stop(stop)
-            or not all(start["key"][:2]) or start["key"][:2] != stop["key"][:2]):
+    if len(writes) != 1 or not who or set(start["params"]) != {"Defuser"} or not _valid_stop(stop):
         return
     i, row = writes[0]
     key = row["lifetime"]
@@ -475,15 +484,20 @@ def _restart(calls, writes, events, bombs, defuses, counts):
     """Handle a restart hidden between replicated bomb states."""
     calls = [c for c in calls if c["rpc"] not in NOTIFICATIONS]
     names = [c["rpc"] for c in calls]
+    if not writes or len(calls) not in (2, 3):
+        return
+    source = calls[0]["key"]
+    if (not scoped_call(source) or any(c["key"][:2] != source[:2] or c["key"][4:] != source[4:]
+                                       for c in calls[1:])):
+        return
     if names == [DEFUSE_START, DEFUSE_STOP]:
         _tap(*calls, writes, events, bombs, defuses, counts)
         return
-    if names not in ([DEFUSE_STOP, DEFUSE_START], [DEFUSE_STOP, DEFUSE_START, DEFUSE_STOP]) or not writes:
+    if names not in ([DEFUSE_STOP, DEFUSE_START], [DEFUSE_STOP, DEFUSE_START, DEFUSE_STOP]):
         return
     stop, start = calls[:2]
     who = start["params"].get("Defuser")
-    if (not who or not all(start["key"][:2]) or stop["key"][:2] != start["key"][:2]
-            or stop["packet_id"] > start["packet_id"] or calls[-1]["last_order"] >= writes[0][0]
+    if (not who or stop["packet_id"] > start["packet_id"] or calls[-1]["last_order"] >= writes[0][0]
             or calls[-1]["packet_id"] > writes[0][1]["packet_id"]
             or set(start["params"]) != {"Defuser"} or not _valid_stop(stop)):
         return

@@ -643,7 +643,7 @@ class BombColumnsTests(ExportTestCase):
                 self.assertIs(rows[0]["defuse_reached_half"], True)
                 self.assertEqual(rows[0]["defuser_guid"], expected)
 
-    def test_defuse_rpc_pairs_add_taps_only_where_state_missed_the_boundary(self):
+    def test_defuse_rpc_pairs_alone_cannot_establish_a_restart_or_tap(self):
         fields = [*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                   (1400, 30, 46, "BombDefuseStartRPC.Defuser", None, None),
                   (1400, 31, 88, "BombDefuseState", 1, None),
@@ -658,11 +658,21 @@ class BombColumnsTests(ExportTestCase):
         self.write(fields, self.EVENTS[:2])
         rows, counts, problems = rounds.build(self.export)
         self.assertEqual(problems, [])
-        self.assertEqual(rows[0]["defuse_taps"], 4)
+        self.assertEqual(rows[0]["defuse_taps"], 2)
         self.assertEqual(counts["BombDefuseStartRPC invocations"], 4)
         self.assertEqual(counts["defuse start RPCs without a defusing write"], 3)
         self.assertEqual(counts["defusing writes without a start RPC"], 1)
-        self.assertEqual(counts["defuse taps recovered from paired RPCs"], 2)
+        self.assertEqual(counts["defuse taps recovered from paired RPCs"], 0)
+        self.assertEqual(counts["uncorroborated defuse RPC pairs"], 2)
+
+    def test_missing_or_zero_component_keys_cannot_pair_a_tap(self):
+        for actor, component in ((46, None), (46, 0), (0, 500), (46, 46)):
+            with self.subTest(actor=actor, component=component):
+                self.write([(1400, 30, actor, rounds.DEFUSE_START, 88, None, component),
+                            (1400, 31, actor, rounds.DEFUSE_STOP, None, None, component)], self.EVENTS[:2])
+                rows, counts, _ = rounds.build(self.export)
+                self.assertIsNone(rows[0]["defuse_taps"])
+                self.assertEqual(counts["uncorroborated defuse RPC pairs"], 0)
 
     def test_a_defuser_is_named_only_on_a_defused_round(self):
         """A defuse that was abandoned names nobody."""
@@ -685,7 +695,8 @@ class BombColumnsTests(ExportTestCase):
                   (1200, 20, 46, "BombPlantStartRPC.PlantSite", 1, None),
                   (1200, 20, 46, "BombPlantStartRPC.Planter", 2, None),
                   (1300, 40, 46, "BombPlantStartRPCExtra", None, None)]
-        for subset, expected in ((fields[:-1], 2), (fields[-1:], None)):
+        for subset, expected in ((fields[:-1], 2), (fields[-1:], None), (fields[:2], 1),
+                                 ([fields[0], (*fields[1], 600)], 2), ([fields[0], (1200, *fields[3][1:]), fields[1]], 2)):
             with self.subTest(expected=expected):
                 self.write(subset, self.EVENTS[:1])
                 rows, counts, _ = rounds.build(self.export)
