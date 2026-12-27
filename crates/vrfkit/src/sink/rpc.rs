@@ -878,25 +878,43 @@ impl ExportSink<'_> {
         scratch: &mut String,
         names: &mut super::intern::NameInterner,
     ) -> Option<Arc<str>> {
-        if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
-            let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
-            if cache.get_group_by_path(&candidate).is_some() {
-                return Some(names.intern(&candidate));
-            }
-        }
-
-        // Most groups have no colon here. Test that byte before comparing
-        // the whole function name, even when the name itself contains ':'.
-        let width = function_name.len() + 1;
-        let mut matches = cache.groups().iter().filter(|group| {
-            let path = group.path.as_bytes();
-            path.len() >= width
-                && path[path.len() - width] == b':'
-                && path.ends_with(function_name.as_bytes())
-        });
-        let only = matches.next()?;
-        matches.next().is_none().then(|| names.intern(&only.path))
+        rpc_parameter_group(
+            cache,
+            current_group_path,
+            function_name,
+            scratch,
+            |name, _| names.intern(name),
+        )
     }
+}
+
+/// Keep the queried spelling for the row path, and the actual group for
+/// packet-local lookups, even when the cache resolves a direct alias.
+pub(crate) fn rpc_parameter_group<'a, T>(
+    cache: &'a NetGuidCache,
+    current_group_path: &str,
+    function_name: &str,
+    scratch: &mut String,
+    select: impl FnOnce(&str, &'a NetFieldExportGroup) -> T,
+) -> Option<T> {
+    if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
+        let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
+        if let Some(group) = cache.get_group_by_path(&candidate) {
+            return Some(select(&candidate, group));
+        }
+    }
+
+    // Most groups have no colon here. Test that byte before comparing
+    // the whole function name, even when the name itself contains ':'.
+    let width = function_name.len() + 1;
+    let mut matches = cache.groups().iter().filter(|group| {
+        let path = group.path.as_bytes();
+        path.len() >= width
+            && path[path.len() - width] == b':'
+            && path.ends_with(function_name.as_bytes())
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then(|| select(&only.path, only))
 }
 
 /// Handle, admitted bit widths, path suffix and type for one RPC array member.

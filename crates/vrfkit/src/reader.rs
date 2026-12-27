@@ -1,5 +1,8 @@
 //! Library entry point over the CLI's shared main and checkpoint decode passes.
 
+mod schema;
+pub use schema::{FieldDeclaration, PacketSchema};
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -136,55 +139,6 @@ impl ReadOptions {
         } else {
             MovementCapture::Provenance
         }
-    }
-}
-
-/// Read-only view of this stream's schema at the end of a packet. A
-/// checkpoint starts with its own tables. Lookups do not include updates
-/// from later packets, and cannot distinguish updates within one packet.
-/// The final partial flush sees the state at the end of that stream.
-#[derive(Clone, Copy)]
-pub struct PacketSchema<'a>(pub(crate) &'a NetGuidCache);
-
-impl std::fmt::Debug for PacketSchema<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PacketSchema")
-            .field("groups", &self.0.group_count())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'a> PacketSchema<'a> {
-    /// Rendered field name and compatible checksum at a zero-based handle.
-    /// Requires the full case-sensitive group path. No leaf or alias fallback.
-    #[must_use]
-    pub fn field(self, path: &str, handle: u32) -> Option<(&'a str, u32)> {
-        let group = self.0.get_group_by_path(path)?;
-        let field = group.get_field(handle)?;
-        Some((&field.name, field.compatible_checksum))
-    }
-
-    /// Registered path and optional containing GUID. An unknown GUID has no
-    /// entry. A registered top-level path has an entry but no outer.
-    #[must_use]
-    pub fn guid(self, net_guid: u32) -> Option<(&'a str, Option<u32>)> {
-        Some((
-            self.0.get_path_by_guid(net_guid)?,
-            self.0.get_outer_guid(net_guid).map(|g| g.0),
-        ))
-    }
-
-    /// Gameplay tag name declared for this network index.
-    #[must_use]
-    pub fn gameplay_tag(self, index: u32) -> Option<&'a str> {
-        self.0.get_gameplay_tag_name(index)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn empty() -> PacketSchema<'static> {
-        static EMPTY: std::sync::LazyLock<NetGuidCache> =
-            std::sync::LazyLock::new(NetGuidCache::new);
-        PacketSchema(&EMPTY)
     }
 }
 

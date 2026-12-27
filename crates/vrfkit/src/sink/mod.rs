@@ -24,7 +24,7 @@ mod intern;
 mod measured_routes;
 mod paths;
 mod rpc;
-pub(crate) use rpc::{declares_life_change, may_follow_rpc_params};
+pub(crate) use rpc::{declares_life_change, may_follow_rpc_params, rpc_parameter_group};
 mod stream;
 
 pub use failure_stats::{FailureAggregate, MAX_FAILURE_CELLS};
