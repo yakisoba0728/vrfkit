@@ -2,6 +2,7 @@
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
 import errno
 import os
+import stat
 import subprocess
 import unittest
 from pathlib import Path
@@ -134,15 +135,26 @@ class DiscoverTests(TempDirTestCase):
             scan = corpus_scan.discover(root, recursive=True)
         self.assertEqual(scan.files, sorted([lower, upper]))
 
+    def _junction(self, link):
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
+                                cwd=self.root, capture_output=True)
+        if result.returncode == 0:
+            self.addCleanup(link.rmdir)
+            return
+        # Some Windows filesystems and runtimes lack reparse-point creation.
+        # Supply the two metadata queries while scanning a real directory.
+        link.mkdir()
+        (link / "excluded.vrf").touch()
+        info = SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
+        lstat, junction = Path.lstat, atomic_io._junction
+        self.enterContext(mock.patch.object(Path, "lstat", lambda p: info if p == link else lstat(p)))
+        self.enterContext(mock.patch.object(atomic_io, "_junction",
+                                            lambda entry: Path(entry.path) == link or junction(entry)))
+
     def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
-        # mklink /J works without symbolic-link privileges on Windows runners.
-        # The in-root target exercises the explicit removal guard independently
-        # of the separate out-of-root containment check.
         link = self.root / "linked"
         if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
-                           cwd=self.root, check=True, capture_output=True)
-            self.addCleanup(link.rmdir)
+            self._junction(link)
         else:
             link.symlink_to("old", target_is_directory=True)
         self.assertTrue(atomic_io.is_link(link))

@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TempDirTestCase, denied_listing, denied_stat, linked_output,
-                     malformed_manifests, refused_symlink, run_cli)
+                     malformed_manifests, refused_symlink, retained_parquet_readers, run_cli)
 import atomic_io
 import export_jsonl
 
@@ -433,6 +433,20 @@ class ExportJsonlTests(TempDirTestCase):
                                                "--out", out, encoding="cp1252")
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertRegex(stderr, r"^FAILED: .*\\uacb0\\uacfc")
+
+    def test_the_source_reader_closes_before_atomic_replacement(self):
+        _, export, output = self.fixture()
+        replace = atomic_io.os.replace
+        with retained_parquet_readers() as readers:
+            def checked(source, target):
+                self.assertEqual(len(readers), 1)
+                self.assertTrue(readers[0].closed)
+                replace(source, target)
+
+            with mock.patch.object(atomic_io.os, "replace", side_effect=checked) as publish:
+                export_jsonl.export_jsonl(export, output)
+                publish.assert_called_once()
+        self.assertEqual(self.read_lines(output)[0]["rows"], 5)
 
     def test_symlink_aliases_are_refused_and_hardlinks_preserve_input_bytes(self):
         root, export, output = self.fixture()

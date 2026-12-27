@@ -243,6 +243,54 @@ def write_block(handle, batch, template, encodings, float_groups) -> None:
     template.write(handle, tokens)
 
 
+def _write_rows(parquet, source, handle, columns, batch_size):
+    fields = selected_fields(parquet.schema_arrow, columns)
+    schema = pa.schema(fields)
+    names = schema.names
+    encodings = [encoding_for(field.type) for field in fields]
+    grids = arrow_json.MOVEMENT_GRIDS if source.name == "movement.parquet" else {}
+    by_grid = {}
+    for i, field in enumerate(fields):
+        if field.type == pa.float32():
+            by_grid.setdefault(grids.get(field.name), []).append(i)
+    float_groups = [(grid, items[i:i + FLOAT_GROUP_SIZE]) for grid, items in by_grid.items()
+                    for i in range(0, len(items), FLOAT_GROUP_SIZE)]
+    expected_rows = parquet.metadata.num_rows
+    header = {
+        "type": "schema", "format": FORMAT, "version": FORMAT_VERSION,
+        "table": source.name, "rows": expected_rows,
+        "columns": [
+            {"name": field.name, "arrow_type": str(field.type),
+             "nullable": field.nullable, "encoding": encoding}
+            for field, encoding in zip(fields, encodings)
+        ],
+    }
+    rows = 0
+    encode = _ENCODER.encode
+    parts = [('{"type":"row","values":{' if i == 0 else ",") + encode(name) + ":"
+             for i, name in enumerate(names)]
+    parts.append("}}\n")
+    template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows),
+                                       _block_text_type(parts, encodings))
+
+    handle.write((encode(header) + "\n").encode("utf-8"))
+    for batch in parquet.iter_batches(batch_size=batch_size, columns=names,
+                                      use_threads=False):
+        # Arrow column projection can include a name prefix. Verify
+        # the exact selected flat schema rather than exporting extras.
+        if not batch.schema.equals(schema):
+            raise ValueError("Parquet batch columns differ from the selected schema")
+        check_finite(batch, names, encodings, rows)
+        for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
+            write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
+                        template, encodings, float_groups)
+        rows += batch.num_rows
+        del batch
+    if rows != expected_rows:
+        raise ValueError("decoded row count differs from Parquet metadata")
+    return rows, len(names)
+
+
 def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                  columns: list[str] | None = None,
                  batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
@@ -259,60 +307,19 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
     before = _generation(source)
     replays = tuple(_replay_paths(export)) if before[1] else ()
     protect_inputs(export, source, output, replays)
-    with pq.ParquetFile(source, pre_buffer=False) as parquet:
-        fields = selected_fields(parquet.schema_arrow, columns)
-        schema = pa.schema(fields)
-        names = schema.names
-        encodings = [encoding_for(field.type) for field in fields]
-        grids = arrow_json.MOVEMENT_GRIDS if source.name == "movement.parquet" else {}
-        by_grid = {}
-        for i, field in enumerate(fields):
-            if field.type == pa.float32():
-                by_grid.setdefault(grids.get(field.name), []).append(i)
-        float_groups = [(grid, items[i:i + FLOAT_GROUP_SIZE]) for grid, items in by_grid.items()
-                        for i in range(0, len(items), FLOAT_GROUP_SIZE)]
-        expected_rows = parquet.metadata.num_rows
-        header = {
-            "type": "schema", "format": FORMAT, "version": FORMAT_VERSION,
-            "table": source.name, "rows": expected_rows,
-            "columns": [
-                {"name": field.name, "arrow_type": str(field.type),
-                 "nullable": field.nullable, "encoding": encoding}
-                for field, encoding in zip(fields, encodings)
-            ],
-        }
-        rows = 0
-        encode = _ENCODER.encode
-        parts = [('{"type":"row","values":{' if i == 0 else ",") + encode(name) + ":"
-                 for i, name in enumerate(names)]
-        parts.append("}}\n")
-        template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows),
-                                           _block_text_type(parts, encodings))
+    rows = count = 0
 
-        def write(handle):
-            nonlocal rows
-            handle.write((encode(header) + "\n").encode("utf-8"))
-            for batch in parquet.iter_batches(batch_size=batch_size, columns=names,
-                                              use_threads=False):
-                # Arrow column projection can include a name prefix. Verify
-                # the exact selected flat schema rather than exporting extras.
-                if not batch.schema.equals(schema):
-                    raise ValueError("Parquet batch columns differ from the selected schema")
-                check_finite(batch, names, encodings, rows)
-                for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
-                    write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
-                                template, encodings, float_groups)
-                rows += batch.num_rows
-                del batch
-            if rows != expected_rows:
-                raise ValueError("decoded row count differs from Parquet metadata")
+    def write(handle):
+        nonlocal rows, count
+        # A hard link to the source can only be replaced after closing the reader on Windows.
+        with pq.ParquetFile(source, pre_buffer=False) as parquet:
+            rows, count = _write_rows(parquet, source, handle, columns, batch_size)
+        if _generation(source) != before:
+            raise ValueError("source table or manifest changed during JSONL export")
+        protect_inputs(export, source, output, replays)
 
-            if _generation(source) != before:
-                raise ValueError("source table or manifest changed during JSONL export")
-            protect_inputs(export, source, output, replays)
-
-        atomic_io.atomic_write_file(output, write)
-    return {"rows": rows, "columns": len(names), "table": source.name}
+    atomic_io.atomic_write_file(output, write)
+    return {"rows": rows, "columns": count, "table": source.name}
 
 
 def main(argv=None) -> int:
