@@ -42,8 +42,9 @@ pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::notifications::Error as NotificationError;
 pub use vrf_decode::replicated::{
     AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
-    PredictedForceModule, ReferenceList, RewardWrite, RiftTimer, RiftUpdate, Selection,
-    SelectionAttachment, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
+    PredictedForceModule, ReferenceList, RevealDelta, RevealDuration, RevealWrite, RewardWrite,
+    RiftTimer, RiftUpdate, Selection, SelectionAttachment, SlotModifier, SlotModifiers,
+    TrackedRewards, VoiceSwitch,
 };
 pub use vrf_decode::structs::{EliminatedTeam, RoundResultUpdate};
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
@@ -121,6 +122,9 @@ routes! {
     DownedPoint,
     RiftReplenishTimes,
     RiftStartTimer,
+    DebuffRevealedCharacters,
+    DebuffRevealedActors,
+    LastRevealSource,
 }
 
 impl Route {
@@ -235,6 +239,12 @@ pub enum Value {
     RiftReplenishTimes(RiftUpdate),
     /// Both arguments of one complete MultiCastStartTimer call.
     RiftStartTimer(RiftTimer<f64>),
+    /// A team reveal list. Changes in list membership require applying the
+    /// whole delta, including any truncation or movement between slots.
+    Revealed(RevealDelta),
+    /// A component's source actor or an explicit zero. This property can
+    /// follow the new list in the same packet.
+    LastRevealSource(u32),
     Attachments(Vec<AssetId>),
     /// One explicit empty pair or two group/state pairs, in wire order.
     VoiceSwitches(Vec<VoiceSwitch>),
@@ -320,7 +330,15 @@ impl Value {
             | Self::RiftStartTimer(_)
             | Self::InputCapture(_)
             | Self::TripWire(_) => (1, 2),
-            Self::Hit(_) => (1, 1),
+            Self::Revealed(list) => {
+                let leaves = list
+                    .writes()
+                    .iter()
+                    .map(|w| u64::from(w.leaf_count()))
+                    .sum();
+                return (list.writes().len() as u64, leaves);
+            }
+            Self::LastRevealSource(_) | Self::Hit(_) => (1, 1),
             Self::Health(call) => (1, usize::from(call.parameter_count)),
             Self::LifeNotification(changes) => (changes.len(), 4),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),

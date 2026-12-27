@@ -18,6 +18,7 @@ pub mod health;
 pub(super) mod hits;
 mod life;
 pub(super) mod notifications;
+mod recon;
 mod references;
 pub(super) mod rift;
 mod rounds;
@@ -102,6 +103,7 @@ pub(super) struct Plan {
     modifiers: ModifierLayout,
     selection: decode::SelectionLayout,
     rounds: vrf_decode::structs::RoundResultLayout,
+    recon: Option<decode::RevealLayout>,
     references: references::Layout,
     pub(super) rift: bool,
     zoom: zoom::Layout,
@@ -132,6 +134,7 @@ impl Plan {
             modifiers,
             selection: decode::SelectionLayout::for_branch(branch)?,
             rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
+            recon: decode::RevealLayout::for_branch(branch),
             references: references::Layout::new(version),
             rift: rift::measured(version),
             zoom: zoom::Layout::new(version),
@@ -199,6 +202,9 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "RoundResults" => Some(Route::RoundResults),
         "Actors" if row.group_path.as_ref() == references::CONTEXT => Some(Route::ActorList),
         "RequestedIgnoreActors" => Some(Route::RequestedIgnoreActors),
+        "DebuffRevealedCharacters" => Some(Route::DebuffRevealedCharacters),
+        "DebuffRevealedActors" => Some(Route::DebuffRevealedActors),
+        "LastRevealSource" => Some(Route::LastRevealSource),
         "RiftReplenishTimesWithCD" => Some(Route::RiftReplenishTimes),
         "EntranceResults" => Some(Route::EntranceResults),
         "ExitResults" => Some(Route::ExitResults),
@@ -370,6 +376,16 @@ impl Plan {
             Route::ActorList | Route::RequestedIgnoreActors if self.characters => {
                 self.references.decode(cache, group, row, scope, raw)
             }
+            Route::DebuffRevealedCharacters
+            | Route::DebuffRevealedActors
+            | Route::LastRevealSource => recon::decode(
+                self.recon.ok_or(Error::Unmeasured)?,
+                cache,
+                group,
+                row,
+                scope,
+                raw,
+            ),
             Route::RiftReplenishTimes if self.rift => rift::property(cache, group, row, scope, raw),
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
