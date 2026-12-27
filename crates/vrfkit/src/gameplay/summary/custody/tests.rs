@@ -393,3 +393,67 @@ fn match_builder_includes_custody_without_companion_values_and_preserves_refusal
     assert_eq!(builder.observe(&bad), Err(MatchError::Custody));
     assert_eq!(builder.finish(&replay), Err(MatchError::Custody));
 }
+
+#[test]
+fn ordered_inventory_separates_same_millisecond_transfers_and_superseded_equips() {
+    let equip = |t| row("CurrentEquippable", t, ITEM);
+    let end = || row("Owner", 20, OLD);
+    let start = || row("Owner", 10, BODY);
+    for (writes, expected) in [
+        (vec![start(), end(), equip(20)], None),
+        (vec![start(), equip(20), end()], Some(1)),
+        (
+            vec![
+                equip(10),
+                row("NewCurrentEquippable", 10, 0),
+                start(),
+                end(),
+            ],
+            None,
+        ),
+        (
+            vec![
+                equip(10),
+                row("NewCurrentEquippable", 10, 16),
+                start(),
+                end(),
+            ],
+            None,
+        ),
+        (vec![equip(10), start(), end()], Some(0)),
+        (vec![start(), equip(10), end()], Some(1)),
+        (
+            vec![
+                start(),
+                equip(10),
+                row("NewCurrentEquippable", 10, 0),
+                end(),
+            ],
+            Some(1),
+        ),
+    ] {
+        let mut b = builder();
+        fields(&mut b, &writes);
+        let custody = b.finish(&roster(), &[]).unwrap();
+        let interval = &custody.intervals[0];
+        assert!(interval.in_hand);
+        assert_eq!(interval.selection_field_row, expected);
+        assert_eq!(interval.ordered_in_hand(), expected.is_some());
+        assert_eq!(custody.inventory_writes, 1);
+        assert!(custody.carrier_at(20).is_none());
+    }
+}
+
+#[test]
+fn ordered_inventory_respects_packet_order_at_the_actor_close() {
+    for packet in [19, 20, 21] {
+        let mut b = builder();
+        b.actor(&actor(ITEM, BOMB, "close", 20), 2);
+        let mut equip = row("CurrentEquippable", 20, ITEM);
+        equip.packet_id = packet;
+        fields(&mut b, &[row("Owner", 10, BODY), equip]);
+        let custody = b.finish(&roster(), &[]).unwrap();
+        assert!(custody.intervals[0].in_hand);
+        assert_eq!(custody.intervals[0].ordered_in_hand(), packet <= 20);
+    }
+}

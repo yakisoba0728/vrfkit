@@ -84,6 +84,19 @@ pub struct CustodyInterval {
     /// owner names this Spike within the inclusive millisecond interval.
     /// False means no such observation, even if the Spike may have been held.
     pub in_hand: bool,
+    /// A selection inside the half-open interval in packet and field
+    /// order, or the last selection earlier in the opening millisecond if
+    /// still current. Clears and other items supersede earlier selections.
+    /// This independent witness leaves the v1 `in_hand` flag unchanged.
+    pub selection_field_row: Option<u64>,
+}
+
+impl CustodyInterval {
+    /// Whether this interval has an [ordered inventory witness](Self::selection_field_row).
+    #[must_use]
+    pub const fn ordered_in_hand(&self) -> bool {
+        self.selection_field_row.is_some()
+    }
 }
 
 /// Main-stream ownership, sorted by start time then Spike actor GUID.
@@ -125,6 +138,14 @@ impl SpikeCustody {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Position {
+    time: u32,
+    packet: u32,
+    rank: u8,
+    row: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Change {
     time_ms: u32,
@@ -135,14 +156,42 @@ struct Change {
 
 impl Change {
     // Actor opens precede fields in their packet. Closes follow them.
-    fn order(&self) -> (u32, u32, u8, u64) {
+    fn order(&self) -> Position {
         let (rank, row) = match self.source {
             CustodySource::ActorOpen(row) => (0, row),
             CustodySource::Owner(row) | CustodySource::Instigator(row) => (1, row),
             CustodySource::ActorClose(row) => (2, row),
         };
-        (self.time_ms, self.packet, rank, row)
+        Position {
+            time: self.time_ms,
+            packet: self.packet,
+            rank,
+            row,
+        }
     }
+}
+
+struct Equip {
+    at: Position,
+    next: Option<Position>,
+}
+
+fn inventory_evidence(
+    held: &[Equip],
+    from: Position,
+    end: Option<Position>,
+) -> (bool, Option<u64>) {
+    let first_ms = held.partition_point(|w| w.at.time < from.time);
+    let inclusive = held
+        .get(first_ms)
+        .is_some_and(|w| end.is_none_or(|e| w.at.time <= e.time));
+
+    let first = held.partition_point(|w| w.at < from);
+    let prior = held[..first]
+        .last()
+        .filter(|w| w.at.time == from.time && w.next.is_none_or(|p| p >= from));
+    let witness = prior.or_else(|| held.get(first).filter(|w| end.is_none_or(|e| w.at < e)));
+    (inclusive, witness.map(|w| w.at.row))
 }
 
 struct ActorEvent {
@@ -156,7 +205,7 @@ pub(super) struct Builder {
     owners: BTreeMap<u32, Vec<Change>>,
     proxies: BTreeMap<u32, Vec<Change>>,
     actors: Vec<ActorEvent>,
-    inventory: Vec<(u32, u32, u32)>,
+    inventory: BTreeMap<u32, Vec<(Position, u32)>>,
 }
 
 fn reference(field: &FieldRecord, declared: bool) -> Result<u32, MatchError> {
@@ -214,9 +263,13 @@ impl Builder {
                     .object_net_guid
                     .is_some_and(|id| id != 0 && id & 1 == 0 && id != actor);
                 let item = reference(field, valid)?;
-                if item != 0 {
-                    self.inventory.push((item, actor, field.time_ms));
-                }
+                let at = Position {
+                    time: field.time_ms,
+                    packet: field.packet_id,
+                    rank: 1,
+                    row: ordinal,
+                };
+                self.inventory.entry(actor).or_default().push((at, item));
                 return Ok(());
             }
             _ => return Ok(()),
@@ -242,14 +295,18 @@ impl Builder {
         }
         let actors = related_actors(&self.owners, self.actors, self.proxies)?;
         let mut inventory = BTreeMap::<_, Vec<_>>::new();
-        for (item, actor, time) in self.inventory {
-            if self.owners.contains_key(&item) {
-                inventory.entry((item, actor)).or_default().push(time);
-                custody.inventory_writes += 1;
+        for (actor, mut writes) in self.inventory {
+            writes.sort_unstable_by_key(|&(at, _)| at);
+            for (i, &(at, item)) in writes.iter().enumerate() {
+                if self.owners.contains_key(&item) {
+                    let next = writes.get(i + 1).map(|&(at, _)| at);
+                    inventory
+                        .entry((item, actor))
+                        .or_default()
+                        .push(Equip { at, next });
+                    custody.inventory_writes += 1;
+                }
             }
-        }
-        for writes in inventory.values_mut() {
-            writes.sort_unstable();
         }
         for (bomb, mut log) in self.owners {
             log.sort_unstable_by_key(Change::order);
@@ -332,7 +389,7 @@ impl Actor {
 
     // Every measured Spike has one actor lifetime. It may still be open
     // at end of stream. Do not combine writes from recycled GUIDs.
-    fn bomb_close(&self, log: &[Change]) -> Result<Option<(u32, u32)>, MatchError> {
+    fn bomb_close(&self, log: &[Change]) -> Result<Option<Change>, MatchError> {
         let (open, rest) = self.changes.split_first().ok_or(MatchError::Custody)?;
         if self.class.as_deref() != Some(BOMB)
             || !matches!(open.source, CustodySource::ActorOpen(_))
@@ -346,7 +403,7 @@ impl Actor {
                 if matches!(close.source, CustodySource::ActorClose(_))
                     && log.last().is_some_and(|c| c.order() < close.order()) =>
             {
-                Ok(Some((close.time_ms, close.packet)))
+                Ok(Some(*close))
             }
             _ => Err(MatchError::Custody),
         }
@@ -402,11 +459,11 @@ struct Span<'a> {
     owner: Change,
     actor: &'a Actor,
     starts: &'a [RoundStart],
-    held: &'a [u32],
+    held: &'a [Equip],
 }
 
 impl Span<'_> {
-    fn append(&mut self, roster: &Roster, next: Option<&Change>, close: Option<(u32, u32)>) {
+    fn append(&mut self, roster: &Roster, next: Option<&Change>, close: Option<Change>) {
         let changes = &self.actor.changes;
         let mut from = self.owner;
         let mut holder = SpikeHolder::Unknown;
@@ -419,13 +476,15 @@ impl Span<'_> {
                 }
                 for change in &changes[i..] {
                     if next.is_some_and(|n| change.order() >= n.order())
-                        || close.is_some_and(|c| (change.time_ms, change.packet) > c)
+                        || close.is_some_and(|c| {
+                            (change.time_ms, change.packet) > (c.time_ms, c.packet)
+                        })
                     {
                         break;
                     }
                     let updated = proxy_holder(roster, change);
                     if updated.carrier() != holder.carrier() {
-                        self.push(from, holder, Some(change.time_ms));
+                        self.push(from, holder, Some(*change));
                         from = *change;
                         holder = updated;
                     }
@@ -437,14 +496,14 @@ impl Span<'_> {
                 }
             }
         }
-        let end = next.map_or_else(|| close.map(|c| c.0), |c| Some(c.time_ms));
-        self.push(from, holder, end);
+        self.push(from, holder, next.copied().or(close));
     }
 
-    fn push(&mut self, from: Change, holder: SpikeHolder, to_ms: Option<u32>) {
+    fn push(&mut self, from: Change, holder: SpikeHolder, end: Option<Change>) {
         let t = from.time_ms;
         let i = self.starts.partition_point(|s| s.time_ms <= t);
-        let j = self.held.partition_point(|&h| h < t);
+        let (in_hand, selection_field_row) =
+            inventory_evidence(self.held, from.order(), end.map(|c| c.order()));
         let CustodySource::Owner(owner_field_row) = self.owner.source else {
             unreachable!("the ownership log contains only Owner writes");
         };
@@ -457,12 +516,10 @@ impl Span<'_> {
             source: from.source,
             packet_id: from.packet,
             from_ms: t,
-            to_ms,
+            to_ms: end.map(|c| c.time_ms),
             round_number: self.starts[..i].last().map(|s| s.round_number),
-            in_hand: self
-                .held
-                .get(j)
-                .is_some_and(|&h| to_ms.is_none_or(|end| h <= end)),
+            in_hand,
+            selection_field_row,
         });
     }
 }
