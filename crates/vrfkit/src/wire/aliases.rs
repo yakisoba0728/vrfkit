@@ -93,6 +93,23 @@ impl<'a> Decoder<'a> {
         Some(self.project(kind, schema, row, scope))
     }
 
+    pub(crate) fn subequippable(
+        self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+    ) -> Option<Result<u32, Error>> {
+        if row.handle != 2 || !matches!(row.group_path.as_ref(), catalog::LEGACY_GUN | catalog::GUN)
+        {
+            return None;
+        }
+        self.decode(schema, row, Scope::Main).map(|r| {
+            r.and_then(|c| match c.value {
+                Value::Subequippable(id) => Ok(id),
+                _ => Err(Error::Declaration),
+            })
+        })
+    }
+
     /// Candidate row offsets in physical order, including refusals.
     pub fn observations(
         self,

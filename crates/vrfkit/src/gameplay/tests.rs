@@ -125,7 +125,7 @@ pub(super) fn empty_snapshot(index: u32) -> crate::CheckpointSummary {
 fn failed_observations_survive_later_callbacks_and_completion() {
     use super::{
         InputTimeline, MatchBuilder, abilities, connections, economy, effects, health, scores,
-        targets, ultimates,
+        targets, ultimates, weapons,
     };
     use crate::{ReplayEvent, ReplayReader};
 
@@ -151,6 +151,7 @@ fn failed_observations_survive_later_callbacks_and_completion() {
     check!(effects::Builder);
     check!(scores::Builder, scores::Origin::FirstWrite);
     check!(ultimates::Builder, ultimates::Origin::FirstWrite);
+    check!(weapons::Builder);
     check!(InputTimeline);
     check!(MatchBuilder);
 }

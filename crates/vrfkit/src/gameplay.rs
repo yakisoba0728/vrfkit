@@ -18,8 +18,8 @@
 //! [`abilities`] follows sparse cast statistics and checks reported target
 //! increments against independently bound heals. [`classes`] maps exact
 //! class paths to catalog labels. [`arenas`] checks Sequoia cover attachments.
-//! [`targets`] links reusable
-//! target IDs to actor lifetimes and checkpoints. All observations remain
+//! [`weapons`] follows Deadeye's ability weapon bindings.
+//! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order.
 
@@ -52,6 +52,7 @@ pub mod targets;
 #[cfg(test)]
 mod tests;
 pub mod ultimates;
+pub mod weapons;
 
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
