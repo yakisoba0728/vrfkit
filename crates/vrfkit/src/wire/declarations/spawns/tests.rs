@@ -9,6 +9,15 @@ use crate::{
 use vrf_testkit::{BitWrite, BitWriter};
 
 fn call(version: &str, route: Route, handles: &[u32], bad: &str) -> Result<Value, Error> {
+    example_spawn(version, route, handles, bad).1.value
+}
+
+pub(crate) fn example_spawn(
+    version: &str,
+    route: Route,
+    handles: &[u32],
+    bad: &str,
+) -> (Vec<FieldRecord>, crate::wire::Observation) {
     let owner = if bad == "swift" {
         SWIFT_STATE_CNC
     } else {
@@ -135,7 +144,7 @@ fn call(version: &str, route: Route, handles: &[u32], bad: &str) -> Result<Value
     } else {
         assert_eq!(counts.decoded, 0);
     }
-    obs.value
+    (rows, obs)
 }
 
 #[test]

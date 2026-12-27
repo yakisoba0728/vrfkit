@@ -21,6 +21,7 @@
 //! [`weapons`] follows Deadeye's ability weapon bindings. [`blinds`]
 //! tracks overlapping blind effects across slot changes and checkpoints.
 //! [`firing`] checks shot references and every projectile direction.
+//! [`lives`] binds complete respawns and resurrections to their prior bodies.
 //! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order. Histories that join by time reject a summary with a
@@ -56,6 +57,7 @@ pub mod firing;
 pub mod health;
 mod identity;
 mod inputs;
+pub mod lives;
 mod records;
 mod roster;
 pub mod scores;

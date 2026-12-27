@@ -26,13 +26,13 @@ pub(crate) use declarations::gameplay::{
     ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
 };
 pub use declarations::health;
-#[cfg(test)]
-pub(crate) use declarations::location::tests::example_location;
 pub use declarations::location::{FiringParameters, LocationPlay};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub use declarations::spawns::Resurrection;
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, armor, asset, gameplay, hits, location, parameter, property, rift};
+#[cfg(test)]
+pub(crate) use declarations::{location::tests::example_location, spawns::tests::example_spawn};
 pub use vrf_decode::reset_pose::ResetPose;
 
 use vrf_decode::continuous_effects::SnapshotScope;
@@ -357,10 +357,7 @@ impl Value {
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) | Self::ResetForRespawn(_) => (1, 4),
-            Self::Resurrect(r) => (
-                1,
-                2 + usize::from(r.caster_kills.is_some()) + usize::from(r.target_kills.is_some()),
-            ),
+            Self::Resurrect(r) => (1, r.parameter_count()),
             Self::RiftReplenishTimes(RiftUpdate::Clear) => (0, 0),
             Self::RiftReplenishTimes(_)
             | Self::RiftStartTimer(_)

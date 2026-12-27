@@ -39,6 +39,12 @@ pub struct Resurrection {
     pub target_kills: Option<i32>,
 }
 
+impl Resurrection {
+    pub(crate) fn parameter_count(self) -> usize {
+        2 + usize::from(self.caster_kills.is_some()) + usize::from(self.target_kills.is_some())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in crate::wire) struct Layout {
     reset: reset_pose::Layout,
@@ -187,4 +193,4 @@ fn resurrection(handles: &[u32], rows: &[FieldRecord]) -> Result<Value, Error> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
