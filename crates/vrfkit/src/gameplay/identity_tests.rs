@@ -760,7 +760,7 @@ mod roster {
 
     fn reporter(b: &mut RosterBuilder, event: &'static str, class: &str, channel: u32) {
         let mut actor = actor(1, 80, channel, event);
-        actor.class_path = Some(class.into());
+        actor.class_path = (!class.is_empty()).then(|| class.into());
         b.observe(&ReplayEvent::Records(ReplayRecords {
             actors: &[actor],
             ..batch(&[], &[])

@@ -630,6 +630,7 @@ fn an_intermediate_projectile_can_have_closed_but_the_ability_must_still_be_live
                 event: "close",
                 time_ms: 100,
                 packet_id: 1,
+                class_path: None,
                 ..open(closed, "")
             },
             |_| true,

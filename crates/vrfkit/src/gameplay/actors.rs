@@ -28,7 +28,7 @@ pub(super) struct Actor {
     packet: u32,
     time: u32,
     channel: u32,
-    dormant: bool,
+    dormant: Option<Stamp>,
     pub closed: Option<Stamp>,
 }
 
@@ -76,7 +76,7 @@ impl Actors {
                     packet: row.packet_id,
                     time: row.time_ms,
                     channel: row.channel_index,
-                    dormant: false,
+                    dormant: None,
                     closed: None,
                 }));
                 return;
@@ -84,23 +84,28 @@ impl Actors {
             Entry::Occupied(slot) => slot.into_mut(),
         };
         let Some(actor) = entry else { return };
+        if actor.closed.is_some()
+            || row.packet_id < actor.packet
+            || row.time_ms < actor.time
+            || actor
+                .dormant
+                .is_some_and(|at| row.packet_id < at.packet || row.time_ms < at.time)
+            || row.class_path.as_ref().is_some_and(|c| c != &actor.class)
+        {
+            *entry = None;
+            return;
+        }
         match row.event {
-            "dormant" if actor.closed.is_none() => actor.dormant = true,
-            "open"
-                if actor.dormant
-                    && actor.closed.is_none()
-                    && row.class_path.as_ref() == Some(&actor.class)
-                    && actor.packet <= row.packet_id
-                    && actor.time <= row.time_ms =>
-            {
+            "open" if actor.dormant.is_some() && row.class_path.is_some() => {
                 actor.packet = row.packet_id;
                 actor.time = row.time_ms;
                 actor.channel = row.channel_index;
-                actor.dormant = false;
+                actor.dormant = None;
             }
-            "close" if actor.closed.is_none() && actor.channel == row.channel_index => {
-                actor.closed = Some(at);
+            "dormant" if actor.dormant.is_none() && actor.channel == row.channel_index => {
+                actor.dormant = Some(at);
             }
+            "close" if actor.channel == row.channel_index => actor.closed = Some(at),
             _ => *entry = None,
         }
     }
@@ -114,6 +119,9 @@ impl Actors {
         (actor.packet <= row.packet_id
             && actor.time <= row.time_ms
             && actor.channel == row.channel_index
+            && actor
+                .dormant
+                .is_none_or(|at| row.packet_id <= at.packet && row.time_ms <= at.time)
             && actor.before_close(row.packet_id, row.time_ms))
         .then_some(&actor.class)
     }
@@ -122,5 +130,78 @@ impl Actors {
     pub fn consistent(&self, source: RecordProvenance) -> bool {
         self.get(source.actor_net_guid)
             .is_some_and(|a| a.active(source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gameplay::tests::declaration;
+
+    fn event(event: &'static str, packet_id: u32, channel_index: u32) -> ActorRecord {
+        ActorRecord {
+            actor_net_guid: 4,
+            class_path: Some("Hero".into()),
+            time_ms: packet_id * 10,
+            packet_id,
+            channel_index,
+            event,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dormant_stops_writes_until_a_same_class_wake_can_change_channel() {
+        let mut actors = Actors::default();
+        actors.observe(&event("open", 1, 4), |_| true);
+        actors.observe(&event("dormant", 2, 4), |_| true);
+        let mut field = declaration(2, 4, 10);
+        field.time_ms = 20;
+        assert_eq!(actors.class_at(&field), Some("Hero"));
+        field.packet_id = 3;
+        field.time_ms = 30;
+        assert_eq!(actors.class_at(&field), None);
+        actors.observe(&event("open", 3, 9), |_| true);
+        assert_eq!(actors.class_at(&field), None);
+        field.channel_index = 9;
+        assert_eq!(actors.class_at(&field), Some("Hero"));
+        actors.observe(&event("close", 3, 9), |_| true);
+        assert_eq!(actors.class_at(&field), Some("Hero"));
+        field.packet_id += 1;
+        assert_eq!(actors.class_at(&field), None);
+    }
+
+    #[test]
+    fn contradictory_lifetime_events_permanently_invalidate_the_actor() {
+        for bad in [
+            event("open", 3, 9),
+            ActorRecord {
+                time_ms: 39,
+                ..event("open", 5, 4)
+            },
+            event("dormant", 5, 4),
+            event("close", 3, 4),
+            ActorRecord {
+                class_path: Some("Other".into()),
+                ..event("close", 5, 4)
+            },
+        ] {
+            let mut actors = Actors::default();
+            actors.observe(&event("open", 1, 4), |_| true);
+            actors.observe(&event("dormant", 4, 4), |_| true);
+            actors.observe(&bad, |_| true);
+            actors.observe(&event("open", 6, 4), |_| true);
+            assert!(actors.get(4).is_none());
+        }
+        for bad in [
+            event("dormant", 2, 9),
+            event("close", 2, 9),
+            event("close", 0, 4),
+        ] {
+            let mut actors = Actors::default();
+            actors.observe(&event("open", 1, 4), |_| true);
+            actors.observe(&bad, |_| true);
+            assert!(actors.get(4).is_none());
+        }
     }
 }
