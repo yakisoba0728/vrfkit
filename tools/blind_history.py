@@ -47,21 +47,23 @@ def _item(index, before, patch, ordinal):
     return {"index": index, "values": values, "origins": origins}
 
 
-def _handoff(before, size, patch, values):
-    # In three single-slot replacements the new play and the prior stop
-    # shared the first tick at or past expiry. One changed configuration
-    # and duration together. Each inherited the three server ID fields.
-    keys = {"BlindId", "EffectID", "StartNetMovementTime", "CausingActor"}
-    if size != 1 or len(before) != 1 or patch.keys() not in (keys, keys | {"BlindConfig", "InitialDuration"}):
+def _handoff(before, size, patch, values, refresh):
+    if size != 1 or len(before) != 1:
         return False
     old = before[0]["values"]
+    if values["EffectID"] == old["EffectID"] or not values["CausingActor"]:
+        return False
     elapsed = (values["StartNetMovementTime"] - old["StartNetMovementTime"]) * 128
-    return (values["EffectID"] != old["EffectID"] and values["CausingActor"] != 0
-            and values["CausingActor"] != old["CausingActor"]
-            and elapsed == math.ceil(old["InitialDuration"] * 128))
+    expiry = math.ceil(old["InitialDuration"] * 128)
+    keys = {"BlindId", "EffectID", "StartNetMovementTime"}
+    if refresh and patch.keys() == keys | {"InitialDuration"}:
+        return elapsed > 0 and elapsed + 1 == expiry and values["InitialDuration"] > old["InitialDuration"]
+    keys.add("CausingActor")
+    return (patch.keys() in (keys, keys | {"BlindConfig", "InitialDuration"})
+            and values["CausingActor"] != old["CausingActor"] and elapsed == expiry)
 
 
-def _transition(before, delta, ordinal):
+def _transition(before, delta, ordinal, refresh):
     """Apply sparse writes by position, then follow identities across positions."""
     live = {item["values"]["BlindId"]: item for item in before}
     current, ids, effects = [], set(), set()
@@ -84,7 +86,7 @@ def _transition(before, delta, ordinal):
             item.update(kind="retained" if previous["index"] == j else "moved",
                         entry_index=previous["entry_index"], previous_index=previous["index"])
         else:
-            if patch.keys() != KEYS and not _handoff(before, delta["size"], patch, values):
+            if patch.keys() != KEYS and not _handoff(before, delta["size"], patch, values, refresh):
                 raise WireError("blind_partial_new")
             item.update(kind="first", previous_index=None)
         current.append(item)
@@ -105,7 +107,7 @@ class History:
         for item in before:
             self.entries[item["entry_index"]]["invalidated_at"] = i
 
-    def apply(self, i, row, delta):
+    def apply(self, i, row, delta, *, _refresh=False):
         if row.get("checkpoint_index") != self.scope:
             raise WireError("blind_population")
         key = _key(row)
@@ -114,7 +116,7 @@ class History:
         try:
             if last and (last[0] > now[0] or last[1] > now[1] or last[2] >= i):
                 raise WireError("blind_order")
-            items, gone = _transition(before, delta, i)
+            items, gone = _transition(before, delta, i, _refresh)
             if any(item["kind"] == "first" and (key, item["values"]["BlindId"]) in self.seen for item in items):
                 raise WireError("blind_reappeared")
         except WireError:
