@@ -780,7 +780,7 @@ def event_rows(export, *, all_columns=False):
     """Full payload evidence for group validation in physical event order."""
     columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
                "payload_seconds", "raw_payload"]
-    table = event_table(export / "events.parquet", columns, all_columns=all_columns)
+    table = event_table(export / "events.parquet", columns, optional=("time2",), all_columns=all_columns)
     require_text_columns(table.schema, "payload_name")
     return column_records(table)
 

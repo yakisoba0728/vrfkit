@@ -236,6 +236,12 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNone(validate_death_payload(self.event()))
         self.assertIsNone(validate_death_payload(self.event(True)))
 
+    def test_instant_event_clocks_agree_when_the_end_column_is_present(self):
+        self.assertIsNone(validate_death_payload(dict(self.event(), time2=500)))
+        for end in (499, 501, 500., False, None):
+            with self.subTest(end=end):
+                self.assertEqual(validate_death_payload(dict(self.event(), time2=end)), "payload_time")
+
     def test_size_and_time_are_exact_export_integers(self):
         row = self.event()
         # A matching float clock can still fall outside the event's u32 range.

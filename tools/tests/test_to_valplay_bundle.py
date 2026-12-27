@@ -3589,6 +3589,9 @@ class ServerTimelineEventTests(unittest.TestCase):
 
     def test_structural_payload_tuple_fails_closed_on_tag_or_time_drift(self):
         _, timeline, _ = self.convert_timeline([
+            {"group": "characterUltimateUsed", "time1": 500, "time2": 501,
+             "word0": 42, "payload_tag": 11, "payload_name": "EReplayEventGroup::CharacterUltimateUsed",
+             "payload_seconds": 0.5},
             {"group": "roundStarted", "time1": 100, "time2": 100,
              "payload_tag": 99,
              "payload_name": "EReplayEventGroup::RoundStart",

@@ -593,6 +593,7 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
         )
         if (
             expected_tag is not None
+            and second_time == first_time
             and type(tag) is int
             and tag == expected_tag
             and payload_enum_name == expected_name

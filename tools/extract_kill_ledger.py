@@ -236,7 +236,9 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
         or struct.pack('<d', row['payload_seconds']) != struct.pack('<d', float(seconds))):
         return 'payload_seconds_column'
     time_ms = row['time1']
-    if type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001:
+    end = row.get('time2', time_ms)
+    if (type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001
+            or type(end) is not int or end != time_ms):
         return 'payload_time'
     return None
 
