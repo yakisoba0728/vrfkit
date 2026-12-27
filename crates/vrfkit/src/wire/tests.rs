@@ -449,7 +449,7 @@ fn complete_call_capture_requires_the_matching_route() {
         ("MulticastNotifyOverhealDecay", Route::OverhealDecay),
         ("MulticastSectionLifeChange", Route::SectionLifeChange),
     ] {
-        for route in Route::ALL {
+        for route in Route::all() {
             let call =
                 Capture::new(BUILD, Routes::only(&[route])).capture_call("", 0, Some(name), &bits);
             assert_eq!(call.is_some(), route == required);

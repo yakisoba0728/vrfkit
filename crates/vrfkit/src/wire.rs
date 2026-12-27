@@ -61,23 +61,28 @@ fn generated_name(rendered: &str, prefix: &str) -> bool {
 }
 
 macro_rules! routes {
-    ($($variant:ident,)+) => {
+    ($($legacy:ident,)+ ; $($variant:ident,)+) => {
         /// One observed wire identity, with independent zero-inclusive counts.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[non_exhaustive]
-        pub enum Route { $($variant,)+ }
+        pub enum Route { $($legacy,)+ $($variant,)+ }
 
         impl Route {
-            /// All routes in counter order. Its length grows as routes are added.
-            pub const ALL: [Self; [$(Self::$variant,)+].len()] = [$(Self::$variant,)+];
+            /// The original 31 routes, retained for callers using the fixed array.
+            /// See [`Self::SUPPORTED`] for the complete slice in counter order.
+            #[deprecated(note = "use Route::all() or Route::SUPPORTED to include new routes")]
+            pub const ALL: [Self; 31] = [$(Self::$legacy,)+];
+
+            /// Every supported route, in [`Counts::iter`] order.
+            pub const SUPPORTED: &'static [Self] = &[$(Self::$legacy,)+ $(Self::$variant,)+];
 
             /// Iterate all supported routes without depending on their count.
             pub fn all() -> impl ExactSizeIterator<Item = Self> + DoubleEndedIterator {
-                Self::ALL.into_iter()
+                Self::SUPPORTED.iter().copied()
             }
         }
 
-        const _: () = assert!(Route::ALL.len() <= u64::BITS as usize);
+        const _: () = assert!(Route::SUPPORTED.len() <= u64::BITS as usize);
     };
 }
 
@@ -113,6 +118,7 @@ routes! {
     Heal,
     OverhealDecay,
     SectionLifeChange,
+    ;
     ActiveBlinds,
     SelectedV2,
     RoundResults,
@@ -156,7 +162,8 @@ pub struct Routes(u64);
 
 impl Routes {
     pub const NONE: Self = Self(0);
-    pub const ALL: Self = Self::only(&Route::ALL);
+    /// Includes every route in [`Route::SUPPORTED`].
+    pub const ALL: Self = Self::only(Route::SUPPORTED);
 
     /// Build a set from the named identities, ignoring repetitions.
     #[must_use]
@@ -191,7 +198,7 @@ impl Routes {
         self.0 == 0
     }
 
-    /// Selected routes in the same order as [`Route::ALL`].
+    /// Selected routes in the same order as [`Route::all`].
     pub fn iter(self) -> impl Iterator<Item = Route> {
         Route::all().filter(move |&route| self.contains(route))
     }
@@ -521,14 +528,14 @@ impl RouteCounts {
 pub struct Counts {
     /// Distinguishes unselected routes from selected routes with no observations.
     pub routes: Routes,
-    totals: Box<[RouteCounts; Route::ALL.len()]>,
+    totals: Box<[RouteCounts; Route::SUPPORTED.len()]>,
 }
 
 impl Default for Counts {
     fn default() -> Self {
         Self {
             routes: Routes::NONE,
-            totals: Box::new([RouteCounts::default(); Route::ALL.len()]),
+            totals: Box::new([RouteCounts::default(); Route::SUPPORTED.len()]),
         }
     }
 }

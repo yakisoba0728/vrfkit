@@ -80,7 +80,7 @@ fn check_counts(counts: Option<&Counts>, routes: Routes, valid: bool) {
     assert_eq!(counts.is_some(), routes != Routes::NONE);
     if let Some(counts) = counts {
         assert_eq!(counts.routes, routes);
-        assert!(counts.iter().map(|(route, _)| route).eq(Route::ALL));
+        assert!(counts.iter().map(|(route, _)| route).eq(Route::all()));
         for (route, c) in counts.iter() {
             assert_eq!(c, counts.get(route));
             if route != Route::TeamSwitches || !routes.contains(route) {
@@ -197,6 +197,55 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
 }
 
 #[test]
+fn fixed_legacy_array_retains_its_type_and_discriminants() {
+    #[allow(deprecated)]
+    const LEGACY: [Route; 31] = Route::ALL;
+    assert_eq!(Route::SUPPORTED[..31], LEGACY);
+    assert_eq!(
+        LEGACY,
+        [
+            Route::SlotModifiers,
+            Route::MultiContents,
+            Route::AttachmentDataAssetIds,
+            Route::TeamSwitches,
+            Route::AllSwitches,
+            Route::SpecificAllies,
+            Route::PredictedForceModules,
+            Route::ForceCleanup,
+            Route::Skin,
+            Route::SkinLevel,
+            Route::Charm,
+            Route::CharmLevel,
+            Route::Chroma,
+            Route::TrackedRewards,
+            Route::InputCapture,
+            Route::EffectStop,
+            Route::MeleeImpact,
+            Route::ActiveEffects,
+            Route::AbilityTunings,
+            Route::HaloAction,
+            Route::BombBeep,
+            Route::ZoomTransition,
+            Route::ZoomCooldown,
+            Route::VoiceEvent,
+            Route::VoicePriority,
+            Route::GameplayEffects,
+            Route::DamageBase,
+            Route::DamagePoint,
+            Route::Heal,
+            Route::OverhealDecay,
+            Route::SectionLifeChange,
+        ]
+    );
+    let original = Routes::only(&LEGACY);
+    assert_eq!(original.len(), 31);
+    assert!(original.iter().eq(LEGACY));
+    assert!(!original.contains(Route::ActiveBlinds));
+    assert!(Routes::ALL.contains(Route::ActiveBlinds));
+    assert!(Route::all().eq(Route::SUPPORTED.iter().copied()));
+}
+
+#[test]
 fn route_selection_replaces_previous_choices_and_keeps_counter_order() {
     assert_eq!(ReadOptions::default().wire_routes, Routes::NONE);
     assert!(Routes::NONE.is_empty());
@@ -206,9 +255,9 @@ fn route_selection_replaces_previous_choices_and_keeps_counter_order() {
             .enumerate()
             .all(|(i, route)| route as usize == i)
     );
-    assert!(Routes::ALL.iter().eq(Route::ALL));
+    assert!(Routes::ALL.iter().eq(Route::all()));
     assert_eq!(Routes::NONE.iter().next(), None);
-    for route in Route::ALL {
+    for route in Route::all() {
         let one = ReadOptions::default()
             .with_wire_values(true)
             .with_wire_routes(&[route, route]);
@@ -240,7 +289,7 @@ fn empty_matches_distinguish_disabled_routes_from_empty_history() {
         &[Route::InputCapture],
         InputTimeline::WIRE_ROUTES,
         MatchBuilder::WIRE_ROUTES,
-        &Route::ALL,
+        Route::SUPPORTED,
     ] {
         let mut game = MatchBuilder::default();
         let mut inputs = InputTimeline::default();
