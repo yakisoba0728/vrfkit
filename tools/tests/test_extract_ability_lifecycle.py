@@ -5,7 +5,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, replace_column_value, rewrite_parquet, run_cli
+from support import TempDirTestCase, read_parquet, replace_column_value, rewrite_parquet, run_cli
 import extract_ability_lifecycle as lifecycle
 import test_controlled_pawns as pawn
 from wire_fixtures import FIELD_SCHEMA
@@ -578,7 +578,7 @@ class InstigatorTests(TempDirTestCase):
         saved = out.read_bytes()
         self.assertEqual(self.dart(json.loads(saved))["instigator_evidence"]["physical_row_ordinal"], 7)
         fields = self.root / "fields.parquet"
-        reduced = pq.read_table(fields).drop(["handle", "compatible_checksum"])
+        reduced = read_parquet(fields).drop(["handle", "compatible_checksum"])
         pq.write_table(reduced, fields)
         code, _, error = run_cli(lifecycle.main, *argv, "--with-instigators")
         self.assertEqual(code, 1)
