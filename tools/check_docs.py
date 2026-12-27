@@ -105,11 +105,11 @@ def check_tools(usage: str, shipped=None) -> list[str]:
 def _layer_crates(usage):
     """Read only the Crate cells of a contiguous, unfenced Layer table."""
     header, column, previous = None, None, 0
-    for number, line in unfenced_lines(usage):
+    for line_number, line in unfenced_lines(usage):
         row = line.strip()
-        if number != previous + 1 or "|" not in row:
+        if line_number != previous + 1 or "|" not in row:
             header = column = None
-        previous = number
+        previous = line_number
         cells = [c.strip() for c in re.split(r"(?<!\\)\|", row.removeprefix("|").removesuffix("|"))]
         if cells.count("Layer") == cells.count("Crate") == 1:
             header, column = cells, None
