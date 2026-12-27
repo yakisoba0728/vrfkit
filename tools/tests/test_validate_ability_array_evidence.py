@@ -231,17 +231,17 @@ def manifest_text(declaration=None, declared=True, groups=None):
     return json.dumps({"net_field_export_groups": groups})
 
 
-def write_export(export, rows, manifest):
+def write_export(export, rows, manifest, *, row_group_size=None):
     if manifest is not None:
         (export / "manifest.json").write_text(manifest, encoding="utf-8")
     types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
              "handle": pa.uint32(), "field_name": pa.string(), "value_i64": pa.int64(),
              "value_f64": pa.float64(), "value_bool": pa.bool_(), "value_str": pa.string()}
     pq.write_table(pa.table({
-        "group_path": [PATH_KEY[0]] * len(rows),
+        "group_path": [r.get("group_path", PATH_KEY[0]) for r in rows],
         **{name: [value] * len(rows) for name, value in CONTEXT.items()},
         **{name: pa.array([row.get(name) for row in rows], kind) for name, kind in types.items()},
-    }), export / "fields.parquet")
+    }), export / "fields.parquet", row_group_size=row_group_size)
 
 
 def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None, groups=None):
@@ -323,10 +323,38 @@ class MainTests(TempDirTestCase):
 
     def test_filtered_out_row_breaks_physical_child_adjacency(self):
         rows = export_rows(path_point())
-        rows.insert(1, dict(rows[0], field_name="Unrelated"))
-        code, out = run_main(rows, flags=["--compare-typed"])
+        for position in (1, 2, 3):
+            with self.subTest(position=position):
+                gap = dict(rows[0], field_name="Unrelated")
+                code, out = run_main([*rows[:position], gap, *rows[position:]], flags=["--compare-typed"])
+                self.assertEqual(code, 1)
+                self.assertIn("noncontiguous array children", out)
+
+    def test_empty_blind_delta_between_triples_but_never_inside_one(self):
+        groups = json.loads(manifest_text())["net_field_export_groups"]
+        path, label, crc = evidence.BLINDS
+        members = [(label, crc), *BLIND_MEMBERS]
+        groups.append({"path": path, "fields": [
+            dict(handle=h, name=n, compatible_checksum=c) for h, (n, c) in enumerate(members, 2)]})
+        empty = dict(group_path=path, field_name=label, compatible_checksum=crc,
+                     handle=2, bit_count=16, raw_bits=b"\x02\0")
+        rows = export_rows(path_point())
+        code, out = run_main([*rows, empty, *rows], groups=groups)
+        self.assertEqual(code, 0, out)
+        code, out = run_main([*rows[:-1], empty, rows[-1]], groups=groups)
         self.assertEqual(code, 1)
         self.assertIn("noncontiguous array children", out)
+
+    def test_adjacent_parents_can_span_batches_and_row_groups(self):
+        directory = self.tmp()
+        rows = export_rows(path_point())
+        write_export(directory, rows + rows, manifest_text(), row_group_size=3)
+        select = evidence.iter_selected
+        with mock.patch.object(evidence, "iter_selected",
+                               side_effect=lambda *a, **kw: select(*a, **kw, batch_size=1)):
+            code, out, err = run_cli(evidence.main, directory, "--compare-typed")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("NetworkedProjectilePath': 6", out)
 
     def test_bad_checksum_beside_a_good_parent_cannot_disappear(self):
         parent = export_rows(path_point())[-1]
