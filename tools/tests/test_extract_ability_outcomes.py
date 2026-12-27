@@ -201,6 +201,14 @@ class OutcomeTests(TempDirTestCase):
         self.assertEqual(summary["source_player_state_net_guid"], 30)
         self.assertEqual(summary["source_character_net_guid"], 20)
         self.assertEqual(summary["clock"]["reported_phase"]["projected_ms"], 1750.)
+        observation = summary["clock"]["observation"]
+        self.assertTrue(observation["round_event_agrees"])
+        self.assertEqual((observation["prior_phase"], observation["through_ms_phase"]), (4, 4))
+        self.assertEqual(summary["first_row_ordinal"], u["first_row_ordinal"])
+        self.assertEqual(report.doc["reported_observed_pair"]["4/4"], 1)
+        self.assertEqual(report.doc["reported_observed_pair"]["5/2"], 0)
+        self.assertEqual([c[k] for k in ("first_effect", "repeated_effect", "effect_time_change", "statistic_change",
+                                         "round_event_agreement", "projection_close_32")], [1, 1, 0, 0, 1, 0])
         self.assertEqual(summary["first_round_phase"], 4)
         self.assertEqual(summary["values"], report.frames[1]["values"])
         self.assertEqual([f["values"]["effects"][0]["value"] for f in report.frames], [5., 6.])

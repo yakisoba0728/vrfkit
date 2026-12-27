@@ -150,6 +150,28 @@ class PhaseWireTests(unittest.TestCase):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_cast_before_same_millisecond_transition_keeps_both_phase_views(self):
+        q = timeline()
+        prior = q.observation(8, 200, 10, 0, 3)
+        self.assertEqual((prior["prior_phase"], prior["through_ms_phase"]), (3, 4))
+        self.assertEqual((prior["prior_state_row_ordinal"], prior["through_ms_state_row_ordinal"]), (5, 9))
+        self.assertTrue(prior["in_reported_interval"])
+        self.assertTrue(prior["round_event_agrees"])
+        self.assertFalse(q.observation(10, 200, 11, 0, 4)["in_reported_interval"])
+        held = q.observation(11, 300, 12, 0, 3)
+        self.assertEqual((held["prior_phase"], held["through_ms_phase"]), (4, 4))
+        self.assertFalse(held["in_reported_interval"])
+
+    def test_reset_does_not_advance_the_event_index_before_its_round_starts(self):
+        q = timeline()
+        between = q.observation(20, 400, 21, 0, 5)
+        self.assertEqual((between["round_event_index"], between["round_event_ordinal"]), (0, 3))
+        self.assertEqual(between["through_ms_phase"], 2)
+        self.assertTrue(between["round_event_agrees"])
+        self.assertFalse(q.observation(20, 430, 22, 0, 5)["round_event_agrees"])
+        early = q.observation(1, 1, 1, 0, 7)
+        self.assertTrue(all(v is None for v in early.values()))
+
     def test_only_complete_transitions_reset_the_clock(self):
         q = timeline()
         self.assertEqual(q.initial, 0)

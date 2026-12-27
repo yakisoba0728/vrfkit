@@ -12,7 +12,7 @@ from collections import Counter
 from ability_bindings import Rounds
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
-from ability_views import Casts, first_heal
+from ability_views import CHECK_COUNTS, Casts, Checks, first_heal
 from atomic_io import ndjson_files, ndjson_reader, report_tool, sha256_file as sha
 from domain_report import Report, source_files
 import combat_stream
@@ -26,7 +26,7 @@ INPUTS = (*health.INPUTS, "events.parquet")
 SOURCES = source_files(__file__)
 OUTPUTS = ("rounds", "phases", "transitions", "repeats", "clocks", "references", "inventory",
            "updates", "frames", "casts", "changes", "heals")
-COUNTS = (*OUTPUTS, "cast_rows", "verified_frames", "controlled_updates", "extra_zero_arrays", "rejected",
+COUNTS = (*OUTPUTS, *CHECK_COUNTS, "cast_rows", "verified_frames", "controlled_updates", "extra_zero_arrays", "rejected",
           "health_rejected", "bound_heals", "matched_heals", "unmatched_bound_heals", "healing_targets",
           "exact_prefixes", "first_heal_clocks", "sampled_effect_times", "equal_effect_times")
 
@@ -47,6 +47,7 @@ class Outcomes(Report):
         super().__init__(files, COUNTS)
         self.stream = Stream(roster)
         self.bindings, self.results = Counter(), Counter()
+        self.checks = Checks()
 
     def _phase(self, rounds):
         if any(r["status"] != "decoded" for r in self.stream.phase_rows):
@@ -72,9 +73,13 @@ class Outcomes(Report):
             self.emit("updates", item)
             for frame in frames:
                 self.counts["verified_frames"] += frame["source_player_state_net_guid"] is not None
+                if frame["changed"]:
+                    frame["effect_identity_changes"] = self.checks.frame(frame)
                 self.emit("frames", frame)
         for cast in casts.summaries(timeline, game):
+            self.checks.cast(cast)
             self.emit("casts", cast)
+        self.counts.update(self.checks.counts)
         return casts.changes
 
     def _compare(self, change, calls, timeline, game):
@@ -126,7 +131,8 @@ def write(export, stage):
     with ndjson_files(stage, OUTPUTS) as files:
         report = Outcomes(files, roster)
         report.run(export, stage)
-    return report.receipt(stage, SOURCES, roster.build, heal_bindings=report.bindings,
+    return report.receipt(stage, SOURCES, roster.build, reported_observed_pair=report.checks.phase_pairs,
+                          heal_bindings=report.bindings,
                           heal_results=report.results, health_receipt_sha256=sha(stage / "health" / "receipt.json"))
 
 

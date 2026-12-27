@@ -6,6 +6,7 @@ import unittest
 import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_history import History, changes
 from ability_updates import Array
+from ability_views import Checks
 from combat_reports import Write
 from wire_bits import WireError
 
@@ -53,6 +54,31 @@ def step(history, items, *, at=50, t=100, a=40, obj=46, size=None):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_rewritten_values_are_equal_even_when_their_sources_change(self):
+        history = History()
+        first, = step(history, {0: signal()})
+        same, = step(history, {0: signal(80)}, at=100)
+        retained, = step(history, {}, at=101, size=1)
+        changed, = step(history, {0: {12: Write(110, 2)}}, at=111)
+        self.assertEqual([first.changed, same.changed, retained.changed, changed.changed], [True, False, False, True])
+        self.assertNotEqual(first.values["source_rows"], same.values["source_rows"])
+
+    def test_effect_identity_changes_do_not_follow_target_only_updates(self):
+        history, checks = History(), Checks()
+
+        def observe(at, patch):
+            frame, = step(history, {0: patch}, at=at)
+            return checks.frame({"cast_index": frame.index, "parent_row_ordinal": at, "values": frame.values})
+
+        self.assertEqual(observe(50, signal()), [])
+        self.assertEqual(observe(60, {13: array({0: {18: array({0: {20: Write(59, 7.)}})}})}), [])
+        changed = observe(70, {13: array({0: {17: Write(69, 0.)}})})
+        self.assertEqual(changed, [dict(effect_index=0, first_parent_row_ordinal=50,
+                                        first_statistic=9, first_time=4.5)])
+        self.assertEqual(observe(80, {13: array({0: {14: Write(78, 3), 17: Write(79, 4.5)}})}), changed)
+        self.assertEqual([checks.counts[k] for k in ("first_effect", "repeated_effect", "statistic_change",
+                                                    "effect_time_change")], [1, 3, 1, 1])
+
     def test_only_changed_values_gain_new_sources(self):
         h = History()
         first, = step(h, {0: signal()})

@@ -64,6 +64,20 @@ def _identity(cast):
     return None
 
 
+def content(node, *, omit_empty=False):
+    """Compare reconstructed values independently of their physical source rows."""
+    result = {}
+    for h, write in node.items():
+        if h in (9, 13, 18):
+            if write or not omit_empty:
+                result[h] = tuple(content(write[j], omit_empty=omit_empty) for j in range(len(write)))
+        elif h == 3:
+            result[h] = write.value and write.value["player_state_net_guid"]
+        else:
+            result[h] = write.value
+    return result
+
+
 @dataclass(frozen=True)
 class Frame:
     index: int
@@ -75,6 +89,10 @@ class Frame:
     @property
     def values(self):
         return _values(self.current)
+
+    @property
+    def changed(self):
+        return self.previous is None or (self.current is not self.previous and content(self.current) != content(self.previous))
 
 
 class History:
