@@ -191,6 +191,92 @@ fn round_corroboration_checks_each_nonempty_list_without_filling_missing_teams()
 }
 
 #[test]
+fn a_valid_two_sided_winner_requires_a_playing_role_and_a_measured_outcome() {
+    for label in ["invalid", "round_outcome_count", "cheat", "elimination"] {
+        let mut rows = result(0, label);
+        rows.drain(4..6);
+        let wire = crate::gameplay::round_result_events(&rows);
+        assert_eq!(wire.items[0].result.as_deref(), Some(label));
+        for role in ["defender", "none", "free_for_all", "any", "role_count"] {
+            rows[3].value = FieldValue::Str(role.to_owned());
+            let mut b = rounds::Builder::default();
+            phase(&mut b, 3, 100, 1);
+            b.starts.push(start(100, 0));
+            let res = apply_results(&mut b, &rows);
+            if label == "elimination" && role == "defender" {
+                res.unwrap();
+                let table = b.finish().unwrap();
+                assert_eq!(table.completed().count(), 1);
+                assert_eq!(table.wins(Team::Blue), 1);
+            } else {
+                assert_eq!(res, Err(MatchError::Result), "{label} {role}");
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_round_codes_must_agree_with_both_sides() {
+    let mut rows = result(0, "time_expired");
+    let parent = rows.pop().unwrap();
+    for (key, value) in [
+        ("WinningTeamMode", FieldValue::I64(1)),
+        ("TeamResults[0].TeamName", FieldValue::Str("Red".into())),
+        (
+            "TeamResults[0].TeamRole",
+            FieldValue::Str("attacker".into()),
+        ),
+        ("TeamResults[0].TeamNumber", FieldValue::I64(2)),
+        ("TeamResults[0].TeamOutcome", FieldValue::I64(2)),
+        ("TeamResults[1].TeamNumber", FieldValue::I64(1)),
+        ("TeamResults[1].TeamOutcome", FieldValue::I64(1)),
+    ] {
+        rows.push(field(&format!("RoundResults[0].{key}"), 110, value));
+    }
+    rows.push(parent);
+    apply_results(&mut rounds::Builder::default(), &rows).unwrap();
+    for (index, value) in [(6, 0), (6, 2), (9, 1), (10, 1), (11, 2), (12, 2), (12, 7)] {
+        let mut bad = rows.clone();
+        bad[index].value = FieldValue::I64(value);
+        assert_eq!(
+            apply_results(&mut rounds::Builder::default(), &bad),
+            Err(MatchError::Result),
+            "{index} {value}"
+        );
+    }
+}
+
+#[test]
+fn retransmitted_results_count_once_and_a_conflict_cannot_replace_them() {
+    let mut b = rounds::Builder::default();
+    phase(&mut b, 3, 100, 1);
+    b.starts.push(start(100, 0));
+    let mut rows = result(0, "elimination");
+    rows.drain(4..6);
+    for time in [110, 111, 113] {
+        for row in &mut rows {
+            row.time_ms = time;
+        }
+        apply_results(&mut b, &rows).unwrap();
+    }
+    for (i, value) in [(1, "time_expired"), (2, "Red"), (3, "attacker")] {
+        let mut changed = rows.clone();
+        changed[i].value = FieldValue::Str(value.into());
+        assert_eq!(apply_results(&mut b, &changed), Err(MatchError::Result));
+    }
+    let table = b.finish().unwrap();
+    assert_eq!(table.wins(Team::Blue), 1);
+    let win = table.results().next().unwrap();
+    assert_eq!(win.source.time_ms, 113);
+    assert!(
+        win.previous_sources
+            .iter()
+            .map(|s| s.time_ms)
+            .eq([110, 111])
+    );
+}
+
+#[test]
 fn ambiguous_starts_and_ambiguous_ceremonies_stay_unset() {
     let mut b = rounds::Builder::default();
     phase(&mut b, 2, 10, 1);

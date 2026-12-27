@@ -77,7 +77,10 @@ impl Team {
 #[non_exhaustive]
 pub struct RoundWin {
     pub round_number: u32,
+    /// The last corroborated update.
     pub source: RecordProvenance,
+    /// Earlier agreeing updates in physical order. Each win counts once.
+    pub previous_sources: Vec<RecordProvenance>,
     pub winning_team: Team,
     pub winning_role: AresTeamRole,
     pub result: AresRoundOutcome,
@@ -107,13 +110,36 @@ impl RoundWin {
         }
         let winning_team = Team::from_label(row.winning_team.as_deref()?)?;
         let winning_role = AresTeamRole::from_label(row.winning_team_role.as_deref()?)?;
+        let result = AresRoundOutcome::from_label(row.result.as_deref()?)?;
+        let winning_team_mode = row.winning_team_mode.map(u8::try_from).transpose().ok()?;
+        if !matches!(
+            winning_role,
+            AresTeamRole::Attacker | AresTeamRole::Defender
+        ) || !matches!(
+            result,
+            AresRoundOutcome::Elimination
+                | AresRoundOutcome::Defuse
+                | AresRoundOutcome::Detonate
+                | AresRoundOutcome::TimeExpired
+                | AresRoundOutcome::Surrendered
+        ) || winning_team_mode.is_some_and(|mode| mode != 1)
+        {
+            return None;
+        }
         let (mut winner, mut opponent) = (false, false);
         for team in &row.teams {
             let name = Team::from_label(team.team_name.as_deref()?)?;
             let role = AresTeamRole::from_label(team.team_role.as_deref()?)?;
             let won = name == winning_team;
+            let number = match name {
+                Team::Blue => 1,
+                Team::Red => 2,
+            };
+            let outcome = if won { 1 } else { 2 };
             let seen = if won { &mut winner } else { &mut opponent };
             if *seen
+                || team.team_number.is_some_and(|n| n != number)
+                || team.team_outcome.is_some_and(|n| n != outcome)
                 || !matches!(role, AresTeamRole::Attacker | AresTeamRole::Defender)
                 || won != (role == winning_role)
             {
@@ -127,10 +153,11 @@ impl RoundWin {
         Some(Self {
             round_number,
             source: row.source,
+            previous_sources: Vec::new(),
             winning_team,
             winning_role,
-            result: AresRoundOutcome::from_label(row.result.as_deref()?)?,
-            winning_team_mode: row.winning_team_mode.map(u8::try_from).transpose().ok()?,
+            result,
+            winning_team_mode,
             teams: row.teams,
             eliminated_teams: row.eliminated_teams,
         })
@@ -342,8 +369,20 @@ impl Builder {
             return Err(MatchError::Result);
         }
         for row in updates.items {
-            let win = RoundWin::project(row).ok_or(MatchError::Result)?;
-            // Each measured resend is complete, so the last update wins.
+            let mut win = RoundWin::project(row).ok_or(MatchError::Result)?;
+            if let Some(prior) = self.results.get_mut(&win.round_number) {
+                if prior.winning_team != win.winning_team
+                    || prior.winning_role != win.winning_role
+                    || prior.result != win.result
+                    || prior.winning_team_mode != win.winning_team_mode
+                    || prior.eliminated_teams != win.eliminated_teams
+                    || (win.winning_team_mode.is_some() && prior.teams != win.teams)
+                {
+                    return Err(MatchError::Result);
+                }
+                win.previous_sources = std::mem::take(&mut prior.previous_sources);
+                win.previous_sources.push(prior.source);
+            }
             self.results.insert(win.round_number, win);
         }
         Ok(())

@@ -231,12 +231,16 @@ mod tests {
     }
 
     fn entry(expanded: bool, teams: &[u32]) -> BitWriter {
+        result(81, expanded, teams, 2)
+    }
+
+    fn result(parent: u32, expanded: bool, teams: &[u32], code: u64) -> BitWriter {
         let mut w = BitWriter::new();
         w.int_packed(9).int_packed(8);
         if expanded {
             w.int_packed(83).int_packed(3).bits(1, 3);
         }
-        let winner = 82 + u32::from(expanded);
+        let winner = parent + 1 + u32::from(expanded);
         name(&mut w, winner, "Blue");
         w.int_packed(winner + 2).int_packed(3).bits(1, 3);
         if expanded {
@@ -262,8 +266,8 @@ mod tests {
                 .int_packed(nested.bit_len())
                 .extend_bits(&nested);
         }
-        let outcome = if expanded { 91 } else { 84 };
-        w.int_packed(outcome + 1).int_packed(4).bits(2, 4);
+        let outcome = parent + if expanded { 10 } else { 3 };
+        w.int_packed(outcome + 1).int_packed(4).bits(code, 4);
         if !teams.is_empty() {
             let mut list = BitWriter::new();
             list.int_packed(teams.len() as u32);
@@ -322,6 +326,35 @@ mod tests {
     }
 
     #[test]
+    fn wire_outcomes_preserve_sentinels_and_special_modes() {
+        for expanded in [false, true] {
+            for code in [
+                AresRoundOutcome::Cheat,
+                AresRoundOutcome::RoundOutcomeCount,
+                AresRoundOutcome::Invalid,
+            ] {
+                let (raw, bits) = result(81, expanded, &[], code as u64).finish();
+                let rows = layout(expanded).decode(&raw, bits).unwrap();
+                assert_eq!(rows[0].result.round_result, Some(code));
+            }
+        }
+    }
+
+    #[test]
+    fn short_recordings_only_support_omitted_eliminated_teams() {
+        for (version, parent) in [("12.10", 95), ("12.11", 95), ("13.00", 92)] {
+            let branch = format!("++Ares-Core+release-{version}");
+            let layout = RoundResultLayout::for_branch(&branch).unwrap();
+            let (raw, bits) = result(parent, false, &[], 2).finish();
+            assert_eq!(layout.decode(&raw, bits).unwrap()[0].result.round_number, 7);
+            for ids in [&[12][..], &[302], &[302, 304]] {
+                let (raw, bits) = result(parent, false, ids, 2).finish();
+                assert_eq!(layout.decode(&raw, bits), Err(Error::Scope));
+            }
+        }
+    }
+
+    #[test]
     fn rejects_truncated_repeated_out_of_order_and_noncanonical_lists() {
         let layout = layout(false);
         for ids in [
@@ -329,6 +362,7 @@ mod tests {
             &[7],
             &[302, 302],
             &[12, 14],
+            &[12, 302],
             &[302, 14],
             &[302, 304, 306],
         ] {
