@@ -48,13 +48,14 @@ def fixture():
     return Roster(f.BUILD, declared, registry, actors)
 
 
-def request(fn, i, *, player=30, payer=200, time=120):
+def request(fn, i, *, player=30, payer=200, time=120, packet=None):
+    packet = time if packet is None else packet
     channel, obj, _ = REQUESTERS[player]
     args = [(0 if fn == CANCEL else GUN), int(fn != CANCEL), payer]
     out = []
     for j, (name, checksum) in MEMBERS[fn].items():
         raw = bytes([args[j]]) if j == 1 else packed(args[j])
-        out.append((i + j, field_row(time_ms=time, packet_id=time, actor_net_guid=player,
+        out.append((i + j, field_row(time_ms=time, packet_id=packet, actor_net_guid=player,
                                      channel_index=channel, group_path=REQUEST + "_ClassNetCache",
                                      handle={MAKE: 2, CANCEL: 0, FULFILL: 1}[fn],
                                      compatible_checksum=checksum, object_net_guid=obj,
@@ -63,13 +64,14 @@ def request(fn, i, *, player=30, payer=200, time=120):
     return out
 
 
-def delivery(ledger, i, *, owner=20, payer=200, item=400, component=410, at=120):
+def delivery(ledger, i, *, owner=20, payer=200, item=400, component=410, at=120, packet=None):
+    packet = at if packet is None else packet
     for j, (name, value) in enumerate((("Owner", owner), ("Purchaseable", GUN), ("PurchasingPlayerState", payer))):
         group = ITEM if name == "Owner" else gun.PURCHASE
         h, crc = {"Owner": (11, 1022089157), "Purchaseable": (2, 1335589074),
                   "PurchasingPlayerState": (4, 1171100612)}[name]
         data = packed(value)
-        row = field_row(time_ms=at, packet_id=at, actor_net_guid=item, channel_index=12 if item == 400 else 14,
+        row = field_row(time_ms=at, packet_id=packet, actor_net_guid=item, channel_index=12 if item == 400 else 14,
                         group_path=group, handle=h, compatible_checksum=crc,
                         object_net_guid=component if j else None, field_name=name,
                         raw_bits=data, bit_count=8 * len(data))
@@ -81,8 +83,9 @@ def prepared(opponent=0):
     for j, (state, (channel, obj, pawn)) in enumerate(REQUESTERS.items()):
         row = field_row(time_ms=12, packet_id=3, actor_net_guid=state, channel_index=channel,
                         group_path=TEAM, field_name="241", handle=2, compatible_checksum=965928656,
-                        object_net_guid=obj + 4, raw_bits=bytes([opponent if state == 200 else 0]), bit_count=8)
-        roster.observe(j, row)
+                        object_net_guid=obj + 4, raw_bits=bytes([(opponent or 0) if state == 200 else 0]), bit_count=8)
+        if state != 200 or opponent is not None:
+            roster.observe(j, row)
         roster.observe(4 + j, f.row(state, "SpawnedCharacter", pawn))
         roster.observe(8 + j, f.row(pawn, "PlayerState", state))
     return gun.Ledger(roster)
@@ -205,9 +208,54 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((counts["superseded_request"], counts["pending_at_end"], counts["live_at_end"]), (1, 1, 0))
         self.assertEqual(counts["fulfill"], 0)
 
+    def test_equal_time_purchase_needs_a_nonregressing_packet_and_strictly_later_row(self):
+        for start, packet, exact in ((40, 16, False), (40, 17, True), (40, 18, True),
+                                     (28, 17, False), (29, 17, True)):
+            with self.subTest(start=start, packet=packet):
+                ledger = prepared()
+                sequence(ledger, packet=17)
+                delivery(ledger, start, packet=packet)
+                result = ledger.results()
+                call = result["calls"][-1]
+                self.assertEqual((call["last_row_ordinal"], call["packet_id"], call["time_ms"]), (28, 17, 120))
+                self.assertEqual(call["purchase_status"], "exact_purchase" if exact else "no_purchase")
+                self.assertEqual(result["counts"]["exact_purchase"], int(exact))
+                if exact:
+                    self.assertEqual(call["purchase"]["first_row_ordinal"], start)
+                    self.assertEqual(call["purchase"]["first_packet_id"], packet)
+                else:
+                    self.assertIsNone(call["purchase"])
+
+    def test_regressing_packet_clears_only_the_affected_request(self):
+        for bad in (CANCEL, FULFILL):
+            with self.subTest(bad=bad):
+                ledger = prepared()
+                ledger.call(request(MAKE, 20, packet=17))
+                ledger.call(request(MAKE, 22, player=90, packet=17))
+                ledger.call(request(CANCEL, 24, packet=16 if bad == CANCEL else 18))
+                ledger.call(request(FULFILL, 26, packet=17 if bad == FULFILL else 19))
+                ledger.call(request(CANCEL, 29, player=90, packet=20))
+                ledger.call(request(FULFILL, 31, player=90, packet=21))
+                delivery(ledger, 40)
+                delivery(ledger, 50, owner=80, item=402, component=412)
+                result = ledger.results()
+                lost, preserved = result["calls"][3::2]
+                for key in ("make_row_ordinal", "cancel_row_ordinal", "purchase"):
+                    self.assertIsNone(lost[key])
+                self.assertEqual((preserved["make_row_ordinal"], preserved["cancel_row_ordinal"]), (22, 29))
+                self.assertEqual(preserved["purchase"]["actor_net_guid"], 402)
+                counts = result["counts"]
+                self.assertEqual(counts["cancelled_without_make"], int(bad == CANCEL))
+                self.assertEqual((counts["fulfilled_without_cancel"], counts["exact_purchase"]), (1, 1))
+                self.assertEqual((counts["pending_at_end"], counts["live_at_end"]), (0, 0))
+
     def test_no_fulfillment_from_a_future_or_different_participant(self):
-        for option in ("early", "time", "enemy", "self", "other_payer", "wrong_owner", "cancel", "broken", "clear"):
-            ledger = prepared(opponent=int(option == "enemy"))
+        reasons = {"early": (), "time": (), "other_payer": (), "wrong_owner": (),
+                   "enemy": ("foreign_team",), "unknown": ("unknown_team",), "self": ("payer_equals_recipient",),
+                   "cancel": ("fulfilled_without_cancel",), "clear": ("no_body",),
+                   "broken": ("rejected_calls", "fulfilled_without_cancel")}
+        for option, expected in reasons.items():
+            ledger = prepared(opponent=None if option == "unknown" else int(option == "enemy"))
             if option == "clear":
                 ledger.roster.observe(16, f.row(30, "SpawnedCharacter", 0))
             ledger.call(request(MAKE, 20, time=80))
@@ -220,8 +268,12 @@ class DeliveryTests(unittest.TestCase):
             result = ledger.results()
             with self.subTest(option=option):
                 self.assertIsNone(result["calls"][-1]["purchase"])
-                self.assertEqual(result["counts"]["no_purchase"], 1)
-                self.assertEqual(result["counts"]["fulfill"], 1)
+                counts = result["counts"]
+                self.assertEqual((counts["fulfill"], counts["no_purchase"]), (1, 1))
+                self.assertEqual((counts["pending_at_end"], counts["live_at_end"], counts["exact_purchase"]),
+                                 (0, 0, 0))
+                for reason in sorted(set().union(*reasons.values())):
+                    self.assertEqual(counts[reason], int(reason in expected), reason)
 
     def test_multiple_candidates_and_multiple_claims_preserve_ambiguity(self):
         for repeated in (True, False):

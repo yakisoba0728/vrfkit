@@ -25,15 +25,19 @@ ENDING = {8: ("MulticastTimeoutEnding", 943640310)}
 NO = "/Game/Voting/Surrender/SurrenderNoOption.SurrenderNoOption_C"
 
 
-def decoder(group, *, outer=60, build=team.NEW):
+def decoder(group, *, outer=60, build=team.NEW, second_vote=False):
     schema = {group: CODES, YES[group]: COUNTS, NO: COUNTS, team.BOMB: CLOCKS, CACHE: ENDING,
               team.TEAM: {2: ("241", 965928656)}}
     registry = {**team.REG, 62: (YES[group].split(".")[-1][:-2], outer), 64: ("SurrenderNoOption", outer)}
     actor = dict(event="open", class_path=group, actor_net_guid=60, channel_index=30, time_ms=20, packet_id=2)
-    return team.Decoder(build, schema, registry, Actors([*team.actors(), actor]))
+    actors = [*team.actors(), actor]
+    if second_vote:
+        actors.append(dict(actor, actor_net_guid=70, channel_index=35))
+        registry[72] = (YES[group].split(".")[-1][:-2], 70)
+    return team.Decoder(build, schema, registry, Actors(actors))
 
 
-def row(group, handle, cell, time_ms):
+def row(group, handle, cell, time_ms, *, packet=None):
     option = group == NO or group in YES.values()
     actor = 100 if group in (CACHE, team.BOMB) else 60
     mapping = ENDING if group == CACHE else CLOCKS if group == team.BOMB else COUNTS if option else CODES
@@ -42,7 +46,7 @@ def row(group, handle, cell, time_ms):
     return field_row(group_path=group, handle=handle, actor_net_guid=actor, channel_index=actor // 2,
                      field_name=name, compatible_checksum=None if group == CACHE else crc,
                      object_net_guid=64 if group == NO else 62 if option else None, bit_count=bits, raw_bits=payload,
-                     time_ms=time_ms, packet_id=time_ms)
+                     time_ms=time_ms, packet_id=time_ms if packet is None else packet)
 
 
 def roster(players):
@@ -90,6 +94,48 @@ def summary(rows, group=SURRENDER, *, recipient="Blue", at=100, ordinal=12, oute
 
 
 class MatchVoteTests(unittest.TestCase):
+    def test_physical_order_is_checked_per_actor_before_tallying(self):
+        start = row(TIMEOUT, 15, team.role(2), 80, packet=17)
+        other = dict(start, actor_net_guid=70, channel_index=35, packet_id=12, time_ms=44)
+        decision = row(TIMEOUT, 15, team.role(3), 80, packet=17)
+
+        def compare(ordinal, **changes):
+            records = [(21, start), (22, other), (ordinal, dict(decision, **changes))]
+            return votes.compare(decoder(TIMEOUT, second_vote=True), records, None, [])["histories"]
+
+        first, second = compare(23)
+        self.assertEqual((first["actor_net_guid"], second["actor_net_guid"]), (60, 70))
+        self.assertEqual([r["physical_row_ordinal"] for r in first["states"]], [21, 23])
+        self.assertEqual([r["physical_row_ordinal"] for r in second["states"]], [22])
+        for ordinal, changes in ((21, {}), (23, {"time_ms": 79}), (23, {"packet_id": 16})):
+            with self.subTest(ordinal=ordinal, changes=changes), self.assertRaisesRegex(WireError, "vote_order"):
+                compare(ordinal, **changes)
+
+    def test_timeout_association_requires_one_eligible_decision_at_the_call_time(self):
+        for decision, expected in ((100, None), (101, 60)):
+            with self.subTest(decision=decision):
+                rows = ballot(TIMEOUT, finish=True)
+                for original in rows[2:]:
+                    other = dict(original, actor_net_guid=70, channel_index=35)
+                    if other["object_net_guid"] is not None:
+                        other["object_net_guid"] = 72
+                    if other["field_name"] == "CurrentState" and other["time_ms"] == 100:
+                        other["time_ms"] = decision
+                    rows.append(other)
+                records = enumerate(sorted(rows + timed(), key=lambda r: r["time_ms"]))
+                reader = decoder(TIMEOUT, build=team.P+"13.05", second_vote=True)
+                result = votes.compare(reader, records, None, [])
+                self.assertEqual([(v["actor_net_guid"], v["decision"]["time_ms"]) for v in result["histories"]],
+                                 [(60, 100), (70, decision)])
+                for vote in result["histories"]:
+                    self.assertEqual(vote["requester"], 20)
+                    for key in ("threshold_met", "valid_roster", "tallies_within_roster"):
+                        self.assertIs(vote[key], True)
+                window, = result["timeouts"]
+                self.assertTrue(window["complete"])
+                self.assertTrue(window["measured_build"])
+                self.assertEqual(window["vote_actor_net_guid"], expected)
+
     def test_counts_following_the_decision_are_labeled_and_later_ticks_cannot_confirm_it(self):
         rows = ballot(needed=None)
         rows.append(row(YES[SURRENDER], 3, team.number(2), 100))
