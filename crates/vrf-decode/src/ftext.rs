@@ -1,7 +1,4 @@
-//! Strict structural decoder for the measured FText histories used by overlays.
-//!
-//! It preserves wire identifiers and argument trees; it makes no localization
-//! or gameplay-meaning inference.
+//! Measured FText histories, preserving identifiers and ordered arguments.
 
 use crate::format::WriteNumbers;
 use core::fmt::{self, Write};
@@ -19,10 +16,7 @@ const MAX_FORMAT_ARGUMENTS: i32 = 128;
 /// A complete measured FText history tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FTextTree {
-    /// History 4 (`AsNumber`): a number the game formats when it displays the
-    /// text. `BombGameState_C.OverrideMatchTimerText` sends it whenever the
-    /// match timer is overridden; a double source (argument type 3) is the
-    /// only one observed, and the only one read.
+    /// History 4 (`AsNumber`) with a double source, as in `OverrideMatchTimerText`.
     AsNumber {
         flags: u32,
         /// The source double's bits: exact and comparable (`f64` is not
@@ -45,10 +39,7 @@ pub enum FTextTree {
         source: Box<FTextTree>,
         arguments: Vec<FTextArgument>,
     },
-    /// The observed empty form: history 255 with zero flags and a zero i32
-    /// after the history byte. That i32 is most likely Unreal's
-    /// `bHasCultureInvariantString` archive bool rather than a length; a 1
-    /// would be followed by a string, and is refused as `InvalidEmptyForm`.
+    /// History 255 with zero flags and a trailing zero archive word.
     Empty { flags: u32 },
 }
 /// `FNumberFormattingOptions` in wire order: two archive bools (whole u32s,
@@ -238,8 +229,7 @@ impl FTextTree {
     }
 }
 
-/// Charge one node (each tree and each format argument) against the budget;
-/// the first charge past `MAX_NODES` (256) returns, so `+= 1` cannot overflow.
+/// Count each tree and each format argument once.
 fn charge_node_budget(nodes: &mut u16) -> Result<(), FTextTreeError> {
     *nodes += 1;
     if *nodes > MAX_NODES {
@@ -399,8 +389,6 @@ fn format_history<T: TextOutput>(
 /// optional formatting options and the target culture.
 #[inline]
 fn as_number<T: TextOutput>(r: &mut BitReader<'_>, flags: u32) -> Result<T, FTextTreeError> {
-    // Only a double (3) has been observed; any other type is refused rather
-    // than read with a guessed width.
     let tag = r.read_u8()?;
     if tag != 3 {
         return Err(FTextTreeError::UnsupportedArgumentTag { tag });
@@ -440,63 +428,36 @@ fn read_archive_bool(r: &mut BitReader<'_>) -> Result<bool, FTextTreeError> {
     }
 }
 
-/// A length past the payload is `InvalidLength`, as `read_fstring` reports it.
 #[inline]
 fn read_string(r: &mut BitReader<'_>, retain: bool) -> Result<String, FTextTreeError> {
-    if !retain {
-        // Revisit rejected strings only, to distinguish the FText-specific
-        // size and terminator errors from encoding failures.
-        let mut probe = r.clone();
-        if probe
-            .validate_terminated_fstring(MAX_STRING_BYTES as i64)
-            .is_ok()
-        {
-            *r = probe;
-            return Ok(String::new());
+    let mut start = r.clone();
+    match crate::decode::scalar::read_terminated_fstring(r, MAX_STRING_BYTES as i64, retain) {
+        Ok(text) => Ok(text),
+        Err(err @ BitError::InvalidLength { length, .. }) => {
+            // Lengths are signed i32 counts of UTF-8 bytes or UTF-16 units.
+            let bytes = length.unsigned_abs() * if length < 0 { 2 } else { 1 };
+            if bytes > MAX_STRING_BYTES {
+                return Err(FTextTreeError::StringTooLong {
+                    bytes,
+                    max_bytes: MAX_STRING_BYTES,
+                });
+            }
+            Err(err.into())
         }
+        Err(err @ BitError::InvalidString { .. }) => {
+            // FText distinguishes a missing terminator from bad text.
+            let units = start.read_i32()?;
+            let width = if units < 0 { 16 } else { 8 };
+            if let Some(last) = units.unsigned_abs().checked_sub(1) {
+                start.skip_bits(u64::from(last) * u64::from(width))?;
+                if start.read_bits(width)? != 0 {
+                    return Err(FTextTreeError::MissingStringTerminator);
+                }
+            }
+            Err(err.into())
+        }
+        Err(err) => Err(err.into()),
     }
-    let start = r.position();
-    let length = r.read_i32()?;
-    if length == 0 {
-        return Ok(String::new());
-    };
-    // A positive length counts UTF-8 bytes, a negative one UTF-16 units.
-    let wide = length < 0;
-    let units = u64::from(length.unsigned_abs());
-    let bytes = units.saturating_mul(if wide { 2 } else { 1 });
-    if bytes > MAX_STRING_BYTES {
-        return Err(FTextTreeError::StringTooLong {
-            bytes,
-            max_bytes: MAX_STRING_BYTES,
-        });
-    };
-    if bytes * 8 > r.bits_remaining() {
-        let length = i64::from(length);
-        return Err(BitError::InvalidLength {
-            position: start,
-            length,
-        }
-        .into());
-    }
-    let text = if wide {
-        let mut v = Vec::with_capacity(units as usize);
-        for _ in 0..units {
-            v.push(r.read_bits(16)? as u16);
-        }
-        if v.pop() != Some(0) {
-            return Err(FTextTreeError::MissingStringTerminator);
-        };
-        String::from_utf16(&v).ok()
-    } else {
-        // `bytes <= bits_remaining / 8` above, so the copy cannot run short.
-        let mut v = vec![0u8; units as usize];
-        r.copy_bits_to(&mut v, units * 8)?;
-        if v.pop() != Some(0) {
-            return Err(FTextTreeError::MissingStringTerminator);
-        };
-        String::from_utf8(v).ok()
-    };
-    text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }
 
 pub(crate) fn json_string(s: &mut String, value: &str) -> fmt::Result {
