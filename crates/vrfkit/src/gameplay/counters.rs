@@ -1,4 +1,4 @@
-//! Shared field-order and baseline checks for main-stream counters.
+//! Shared field ordering and main-stream counter baselines.
 
 use super::{RecordProvenance, actors::Actors};
 use crate::{FieldRecord, PacketSchema, ReplayRecords, ReplaySummary};
@@ -16,7 +16,7 @@ pub enum Origin {
     Zero,
 }
 
-/// Physical main-stream field ordinal, zero-based, and its packet context.
+/// Zero-based field ordinal in one stream or snapshot, with its packet context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Position {
@@ -91,11 +91,15 @@ impl Stream {
         Some(start)
     }
 
+    pub fn covers(&self, fields: u64, actors: u64, packets: u32) -> bool {
+        self.fields == fields
+            && self.actors.rows == actors
+            && self.packet.is_none_or(|p| p < packets)
+    }
+
     pub fn complete(&self, replay: &ReplaySummary, origin: Origin) -> bool {
         self.branch.as_ref() == Some(&replay.metadata.header.replay_version.branch)
-            && self.fields == replay.field_rows
-            && self.actors.rows == replay.actor_rows
-            && self.packet.is_none_or(|p| p < replay.packets)
+            && self.covers(replay.field_rows, replay.actor_rows, replay.packets)
             && (origin == Origin::FirstWrite
                 || (replay.block_verdict() == crate::ValidationVerdict::Passed
                     && replay.network.partial_errors == 0
