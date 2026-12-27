@@ -1112,8 +1112,7 @@ fn decompress_encrypted_rejected() {
 mod event_chunks {
     use super::*;
 
-    /// The inner payload of the first `roundStarted` event in 02d4d478, byte for
-    /// byte: real bytes, whose 46-byte length the parser must respect exactly.
+    /// One complete RoundStart window, including its clock.
     const REFERENCE_ROUND_START_PAYLOAD: [u8; 46] = [
         0x02, 0x00, 0x00, 0x00, // group tag (RoundStart)
         0x00, 0x00, 0x00, 0x00, // one group-dependent word
@@ -1145,8 +1144,9 @@ mod event_chunks {
 
     #[test]
     fn event_chunk_reference_round_start() {
+        const ID: &str = "test-round-start";
         let payload = build_event_chunk(
-            "02d4d478-1dfb-4412-9a77-29ca29105a9d_DC4D6C49E0C640FD814D88134F0A8642",
+            ID,
             "roundStarted",
             "0",
             62,
@@ -1155,16 +1155,12 @@ mod event_chunks {
         );
 
         let event = parse_event_chunk(&payload).unwrap();
-        assert_eq!(
-            event.id,
-            "02d4d478-1dfb-4412-9a77-29ca29105a9d_DC4D6C49E0C640FD814D88134F0A8642"
-        );
+        assert_eq!(event.id, ID);
         assert_eq!(event.group, "roundStarted");
         assert_eq!(event.metadata, "0");
         assert_eq!(event.time1, 62);
         assert_eq!(event.time2, 62);
         assert_eq!(event.size_in_bytes, 46);
-        // The payload is handed back untouched -- not reinterpreted, not truncated.
         assert_eq!(event.payload, &REFERENCE_ROUND_START_PAYLOAD);
         assert_eq!(event.trailing_bytes, 0);
     }

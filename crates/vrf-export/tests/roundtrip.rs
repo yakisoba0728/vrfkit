@@ -611,9 +611,7 @@ fn field_object_net_guid_roundtrips_and_is_nullable() {
 
 // --- events ---------------------------------------------------------------
 
-/// The first `roundStarted` payload from the reference replay, byte for byte.
-/// It carries an embedded 0x00 and a tail that is not valid text, which is the
-/// point: this column has to survive bytes that are not a string.
+/// Embedded NULs and a non-UTF-8 tail must survive Parquet encoding.
 const REFERENCE_EVENT_PAYLOAD: [u8; 46] = [
     0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, b'E', b'R', b'e', b'p',
     b'l', b'a', b'y', b'E', b'v', b'e', b'n', b't', b'G', b'r', b'o', b'u', b'p', b':', b':', b'R',
@@ -622,11 +620,13 @@ const REFERENCE_EVENT_PAYLOAD: [u8; 46] = [
 
 #[test]
 fn event_roundtrip_preserves_payload_bytes_exactly() {
+    const ROUND: &str = "test-round-start";
+    const DEATH: &str = "test-character-death";
     let batch = roundtrip::<EventsTable>(
         "event_roundtrip",
         [
             EventRecord {
-                id: "02d4d478_DC4D6C49E0C640FD814D88134F0A8642".into(),
+                id: ROUND.into(),
                 group: "roundStarted".into(),
                 metadata: "0".into(),
                 time1: 62,
@@ -641,7 +641,7 @@ fn event_roundtrip_preserves_payload_bytes_exactly() {
             },
             // A second group, so the dictionary column carries more than one value.
             EventRecord {
-                id: "02d4d478_0B756A9C4B10407DB9D3A4093C057D43".into(),
+                id: DEATH.into(),
                 group: "characterDeath".into(),
                 metadata: String::new(),
                 time1: 50402,
@@ -659,7 +659,8 @@ fn event_roundtrip_preserves_payload_bytes_exactly() {
     assert_eq!(batch.num_rows(), 2);
 
     let id = col(&batch, "id").as_string::<i32>();
-    assert_eq!(id.value(0), "02d4d478_DC4D6C49E0C640FD814D88134F0A8642");
+    assert_eq!(id.value(0), ROUND);
+    assert_eq!(id.value(1), DEATH);
 
     let group = col(&batch, "group").as_dictionary::<Int32Type>();
     let group_values = group.downcast_dict::<StringArray>().unwrap();
