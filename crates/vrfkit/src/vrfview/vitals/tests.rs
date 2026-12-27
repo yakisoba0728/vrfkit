@@ -37,6 +37,7 @@ fn log(readings: &[(u32, u32, Reading)]) -> Vitals {
         v.writes.push(Write {
             t,
             ordinal: i as u64,
+            packet: None,
             item,
             reading,
         });

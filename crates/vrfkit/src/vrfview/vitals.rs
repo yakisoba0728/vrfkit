@@ -33,6 +33,7 @@ enum Reading {
 struct Write {
     t: u32,
     ordinal: u64,
+    packet: Option<u32>,
     item: u32,
     reading: Reading,
 }
@@ -55,6 +56,7 @@ impl Vitals {
         self.writes.push(Write {
             t,
             ordinal,
+            packet: None,
             item: item.unwrap_or(0),
             reading: Reading::Slot {
                 body,
@@ -71,6 +73,7 @@ impl Vitals {
             let value = actor_number(schema, row, "CurrentRegenPool", 2_095_197_785);
             self.writes.push(Write {
                 t: row.time_ms,
+                packet: Some(row.packet_id),
                 ordinal,
                 item: row.actor_net_guid,
                 reading: value.map_or(Reading::Invalid, Reading::Pool),
@@ -84,6 +87,7 @@ impl Vitals {
             let actor = row.actor_net_guid;
             let mut write = Write {
                 t: row.time_ms,
+                packet: Some(row.packet_id),
                 ordinal: offset + w.fields.start as u64,
                 item: actor,
                 reading: Reading::Invalid,
@@ -152,8 +156,9 @@ impl Vitals {
                 ordinal,
                 item,
                 reading,
+                packet,
             } = w;
-            let class = classes.armor(item, t);
+            let class = classes.armor(item, t, packet);
             let section = self.sections.get(&item).copied().flatten();
             match reading {
                 Reading::Body(body, change) => {

@@ -9,7 +9,7 @@ use crate::{ActorRecord, FieldRecord};
 
 /// Physical actor ordinal and the two independent replay coordinates.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     pub ordinal: u64,
     pub packet: u32,
     pub time: u32,
@@ -22,7 +22,7 @@ impl Stamp {
 }
 
 #[derive(Debug)]
-pub(super) struct Actor {
+pub(crate) struct Actor {
     pub class: Arc<str>,
     pub opened: Stamp,
     packet: u32,
@@ -55,7 +55,7 @@ impl Actor {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Actors {
+pub(crate) struct Actors {
     entries: BTreeMap<u32, Option<Actor>>,
     pub rows: u64,
 }

@@ -45,7 +45,7 @@ fn check_clock<E>(first: Option<E>, non_finite_times: u64, clock_error: E) -> Re
 }
 
 pub mod abilities;
-mod actors;
+pub(crate) mod actors;
 pub mod arenas;
 pub mod blinds;
 pub mod classes;

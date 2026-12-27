@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     ActorRecord, FieldRecord, PacketSchema,
-    gameplay::classes::{Agent, Asset},
+    gameplay::{
+        actors::Actors,
+        classes::{self, Agent, Asset},
+    },
     groups::ARES_INVENTORY,
     wire::health::field_guid,
 };
@@ -15,69 +18,41 @@ use std::collections::BTreeMap;
 
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
 
-#[derive(Clone, Copy)]
-struct Known {
-    asset: Asset,
-    open: u32,
-    close: Option<u32>,
-}
-
 #[derive(Default)]
-pub(super) struct Classes(BTreeMap<u32, Option<Known>>);
+pub(super) struct Classes(Actors);
 
 impl Classes {
     pub fn observe(&mut self, actors: &[ActorRecord]) {
         for a in actors {
-            if a.actor_net_guid == 0 || a.actor_net_guid & 1 != 0 {
-                continue;
-            }
-            let slot = self.0.entry(a.actor_net_guid);
-            match a.event {
-                "open" => {
-                    let asset = a.class_path.as_deref().and_then(Asset::identify);
-                    slot.and_modify(|entry| {
-                        if entry.is_some_and(|v| {
-                            Some(v.asset) != asset || v.close.is_some() || a.time_ms < v.open
-                        }) {
-                            *entry = None;
-                        }
-                    })
-                    .or_insert_with(|| {
-                        asset.map(|asset| Known {
-                            asset,
-                            open: a.time_ms,
-                            close: None,
-                        })
-                    });
-                }
-                "close" => {
-                    if let Some(v) = slot.or_default() {
-                        v.close.get_or_insert(a.time_ms);
-                    }
-                }
-                _ => (),
-            }
+            self.0.observe(a, |path| {
+                Asset::identify(path).is_some() || classes::lookup(path).is_some()
+            });
         }
     }
 
+    fn path(&self, id: u32, t: u32, packet: Option<u32>) -> Option<&str> {
+        let actor = self.0.get(id)?;
+        let opened = actor.opened.time <= t && packet.is_none_or(|p| p >= actor.opened.packet);
+        let closed = actor
+            .closed
+            .is_some_and(|end| t > end.time || packet.map_or(t == end.time, |p| p >= end.packet));
+        (opened && !closed).then_some(actor.class.as_ref())
+    }
+
     fn get(&self, id: u32, t: u32) -> Option<Asset> {
-        let v = (*self.0.get(&id)?)?;
-        (v.open <= t && v.close.is_none_or(|end| t < end)).then_some(v.asset)
+        Asset::identify(self.path(id, t, None)?)
     }
 
     pub fn agent(&self, body: u32) -> Option<Agent> {
-        let Asset::Body(agent) = (*self.0.get(&body)?)?.asset else {
-            return None;
-        };
-        Some(agent)
+        Agent::from_character_class(&self.0.get(body)?.class)
     }
 
     pub fn weapon(&self, item: u32, t: u32) -> Option<&'static str> {
         self.get(item, t)?.weapon()
     }
 
-    pub fn armor(&self, item: u32, t: u32) -> Option<&'static str> {
-        let Asset::Armor(label) = self.get(item, t)? else {
+    pub fn armor(&self, item: u32, t: u32, packet: Option<u32>) -> Option<&'static str> {
+        let Asset::Armor(label) = Asset::identify(self.path(item, t, packet)?)? else {
             return None;
         };
         Some(label)
@@ -313,6 +288,25 @@ mod tests {
             class_path: Some(path.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn item_close_distinguishes_earlier_packets_at_the_same_time() {
+        let mut classes = Classes::default();
+        let mut shield = actor(8, "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C");
+        shield.packet_id = 3;
+        shield.time_ms = 10;
+        classes.observe(&[shield.clone()]);
+        shield.event = "close";
+        shield.time_ms = 20;
+        shield.packet_id = 7;
+        classes.observe(&[shield]);
+        assert_eq!(classes.armor(8, 10, Some(2)), None);
+        assert_eq!(classes.armor(8, 10, Some(3)), Some("Heavy"));
+        assert_eq!(classes.armor(8, 20, Some(6)), Some("Heavy"));
+        assert_eq!(classes.armor(8, 20, Some(7)), None);
+        assert_eq!(classes.armor(8, 20, None), None);
+        assert_eq!(classes.armor(8, 21, Some(6)), None);
     }
 
     #[test]
