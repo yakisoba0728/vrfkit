@@ -178,3 +178,143 @@ fn a_broken_impact_does_not_capture_a_later_flag() {
         (8, 4, 4, 4)
     );
 }
+
+fn ability_hit(flags: u8, marker: bool, face: Option<i32>) -> BitWriter {
+    let mut bits = melee_hit(flags, None);
+    let material = bits.len() - (16 + 16 + 8 + 32 + 16 + 9 + 8);
+    if marker {
+        bits[material + 17] = true;
+        bits[material + 73] = true;
+    }
+    if face.is_none() {
+        bits.splice(material..material + 16, [false; 8]);
+    }
+    if let Some(index) = face {
+        let code = bits.split_off(bits.len() - 8);
+        bits.i32(index).extend_bits(&code);
+    }
+    bits
+}
+
+#[test]
+fn both_tripwire_receivers_use_the_primary_group_without_crossing_call_boundaries() {
+    const BASE: &str = "/Game/Characters/Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire";
+    let primary = format!("{BASE}.GameObject_Gumshoe_4_TripWire_C");
+    let args = format!("{primary}:SetTripWireLocation");
+    let one = ability_hit(0x79, true, None);
+    let two = ability_hit(0x59, true, Some(0));
+    for second in [false, true] {
+        let class = if second {
+            format!("{BASE}_SecondWire.GameObject_Gumshoe_4_TripWire_SecondWire_C")
+        } else {
+            primary.clone()
+        };
+        let path = format!("{class}_ClassNetCache");
+        let mut rig = fixture("13.11", false);
+        rig.cache
+            .set_net_guid_path(503, "Body", Some(NetworkGuid(501)))
+            .unwrap();
+        rig.declare_group(3, &path, 2, [(1, "SetTripWireLocation", 129904656)]);
+        rig.declare_group(
+            4,
+            &args,
+            2,
+            [
+                (0, "HitResultMarker1", 1782917251),
+                (1, "HitResultMarker2", 748101095),
+            ],
+        );
+        let mut sink = rig.sink();
+        sink.current_actor_guid = 30;
+        sink.set_current_group_path(path.into());
+        for mask in [1, 2, 3] {
+            let mut body = BitWriter::new();
+            body.bit(false);
+            for (h, bits) in [(1, &one), (2, &two)] {
+                if mask & h != 0 {
+                    body.int_packed(h)
+                        .int_packed(bits.bit_len())
+                        .extend_bits(bits);
+                }
+            }
+            let (raw, bits) = body.int_packed(0).finish();
+            sink.on_rpc(1, bits, BitReader::with_bit_len(&raw, bits.into()).unwrap());
+        }
+        let wire = sink.records.wire.as_ref().unwrap();
+        assert_eq!(wire.rows.len(), 3);
+        let counts = wire.counts.get(Route::TripWire);
+        assert_eq!(
+            (counts.decoded, counts.wire_errors, counts.leaves),
+            (1, 2, 2)
+        );
+        let obs = &wire.rows[2];
+        let Ok(Value::TripWire(hits)) = &obs.value else {
+            panic!("{:?}", obs.value)
+        };
+        assert_eq!(hits[0].physical_material_net_guid, 0);
+        assert_eq!(hits[1].physical_material_net_guid, 301);
+        assert_eq!(hits[1].face_index, Some(0));
+        let source = obs.source(&sink.records.fields).unwrap();
+        assert_eq!(source.len(), 2);
+        assert_eq!(source[0].raw_bits.as_deref(), Some(pack(&one).as_slice()));
+        assert_eq!(source[1].raw_bits.as_deref(), Some(pack(&two).as_slice()));
+    }
+}
+
+#[test]
+fn breach_properties_follow_projectile_slot_changes_and_live_references() {
+    const SHOT: &str = "/Game/Characters/Breach/S0/Ability_Q/Projectile_Breach_Q_ThroughWalls_Flash.Projectile_Breach_Q_ThroughWalls_Flash_C";
+    for (version, slot, wrong_outer, expected) in [
+        ("11.06", 14, false, 2),
+        ("11.06", 15, false, 0),
+        ("13.11", 15, false, 2),
+        ("13.11", 14, false, 0),
+        ("13.11", 15, true, 0),
+        ("13.09", 15, false, 0),
+    ] {
+        let mut rig = fixture(version, false);
+        rig.declare_group(
+            3,
+            SHOT,
+            slot + 2,
+            [
+                (slot, "EntranceResults", 2081587991),
+                (slot + 1, "ExitResults", 3834864442),
+            ],
+        );
+        if wrong_outer {
+            rig.cache
+                .set_net_guid_path(502, "Body", Some(NetworkGuid(504)))
+                .unwrap();
+        }
+        let mut sink = rig.sink();
+        sink.set_current_group_path(SHOT.into());
+        sink.current_actor_guid = 30;
+        for (h, flags) in [(slot, 0x79), (slot + 1, 0x78)] {
+            let (raw, n) = ability_hit(flags, false, None).finish();
+            sink.on_field(h, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+        }
+        sink.records.finish_wire_block(sink.cache);
+        let wire = sink.records.wire.as_ref().unwrap();
+        assert_eq!(wire.rows.len(), 2);
+        assert_eq!(wire.rows[0].route, Route::EntranceResults);
+        assert_eq!(wire.rows[1].route, Route::ExitResults);
+        assert_eq!(
+            wire.rows
+                .iter()
+                .filter(|v| matches!(v.value, Ok(Value::Hit(_))))
+                .count(),
+            expected
+        );
+        assert_eq!(sink.records.fields.len(), 2);
+        if expected == 2 {
+            for hit in &wire.rows {
+                let Ok(Value::Hit(hit)) = &hit.value else {
+                    panic!()
+                };
+                assert_eq!(hit.actor_net_guid, 500);
+                assert_eq!(hit.component_net_guid, 502);
+            }
+        }
+    }
+}

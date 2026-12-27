@@ -15,6 +15,7 @@ use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 mod active;
 pub(super) mod gameplay;
 pub mod health;
+pub(super) mod hits;
 pub(super) mod notifications;
 mod rounds;
 pub(super) mod voice;
@@ -103,6 +104,7 @@ pub(super) struct Plan {
     effects: EffectLayout,
     pub(super) gameplay: gameplay::Layout,
     pub(super) health: health::Layout,
+    pub(super) hits: hits::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
@@ -129,6 +131,7 @@ impl Plan {
             effects: EffectLayout::for_branch(branch)?,
             gameplay: gameplay::Layout::new(version, characters),
             health: health::Layout::new(branch, version),
+            hits: hits::Layout::new(version),
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
@@ -185,6 +188,8 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "ActiveBlinds" => Some(Route::ActiveBlinds),
         "SelectedV2" => Some(Route::SelectedV2),
         "RoundResults" => Some(Route::RoundResults),
+        "EntranceResults" => Some(Route::EntranceResults),
+        "ExitResults" => Some(Route::ExitResults),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -316,6 +321,9 @@ impl Plan {
         };
         let (raw, bits) = payload(row)?;
         match route {
+            Route::EntranceResults | Route::ExitResults => {
+                self.hits.property(cache, group, row, route, scope, raw)
+            }
             Route::AbilityTunings if self.tunings => {
                 require(
                     row.actor_net_guid & 1 == 0
@@ -445,8 +453,7 @@ impl Plan {
             (MELEE_RPC, 1_443_370_584),
             MELEE_PARAMS,
         )?;
-        let bits = payload.bits_remaining();
-        let impact = vrf_decode::melee::decode_rpc(payload)?;
+        let impact = vrf_decode::melee::decode_rpc(payload.clone())?;
         let first = rows.first().ok_or(MeleeError::Framing)?;
         let optional = impact.was_backstab.is_some();
         let members = &MELEE_FIELDS[..1 + usize::from(optional)];
@@ -465,27 +472,15 @@ impl Plan {
                     .zip(members)
                     .all(|(row, &sig)| argument(first, row, 1, MELEE_RPC, sig)),
         )?;
-        // Clear prefix, one-byte handle, two-byte width, optional bool
-        // header and payload, then a one-byte zero handle.
-        if bits != 33 + u64::from(first.bit_count) + 17 * u64::from(optional)
-            || !first.value.is_none()
-            || first.raw_bits.as_deref().map(<[u8]>::len)
-                != Some(first.bit_count.div_ceil(8) as usize)
-            || rows.get(1).is_some_and(|r| {
-                r.bit_count != 1
-                    || r.value_bool() != impact.was_backstab
-                    || r.raw_bits.as_deref() != Some(&[1][..])
-            })
+        if !first.value.is_none()
+            || rows
+                .get(1)
+                .is_some_and(|r| r.value_bool() != impact.was_backstab)
+            || !hits::matches_call(payload, rows)
         {
             return Err(MeleeError::Framing.into());
         }
-        let hit = &impact.hit;
-        require(
-            physical_material(cache, hit.physical_material_net_guid)
-                && (hit.component_net_guid == 0
-                    || cache.get_outer_guid(hit.component_net_guid).map(|g| g.0)
-                        == Some(hit.actor_net_guid)),
-        )?;
+        require(hits::references(cache, &impact.hit))?;
         Ok(Value::MeleeImpact(Box::new(impact)))
     }
 

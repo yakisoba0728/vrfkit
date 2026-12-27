@@ -26,7 +26,7 @@ pub(crate) use declarations::gameplay::{
 pub use declarations::health;
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
-use declarations::{Plan, asset, gameplay, parameter, property};
+use declarations::{Plan, asset, gameplay, hits, parameter, property};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
@@ -104,6 +104,9 @@ routes! {
     ActiveBlinds,
     SelectedV2,
     RoundResults,
+    TripWire,
+    EntranceResults,
+    ExitResults,
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -219,6 +222,12 @@ pub enum Value {
     /// One melee hit result and the optional backstab parameter. The
     /// source actor is the weapon. The hit actor may be null.
     MeleeImpact(Box<MeleeImpact>),
+    /// Both marker results from one call, in parameter order. Mirrored
+    /// actors can send the same two markers in reverse order.
+    TripWire(Box<[HitResult; 2]>),
+    /// A Breach entrance or exit property. The route identifies the trace
+    /// direction. These properties alone cannot establish a damage result.
+    Hit(Box<HitResult>),
     /// One complete damage, heal, decay or section call. The source
     /// range includes the original parameters and any expanded children.
     Health(health::Call),
@@ -267,7 +276,8 @@ impl Value {
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
-            Self::InputCapture(_) => (1, 2),
+            Self::InputCapture(_) | Self::TripWire(_) => (1, 2),
+            Self::Hit(_) => (1, 1),
             Self::Health(call) => (1, usize::from(call.parameter_count)),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
             Self::EffectStop(stop) => (
@@ -336,6 +346,8 @@ pub enum Error {
     GameplayEffect(#[from] GameplayEffectError),
     #[error(transparent)]
     Melee(#[from] MeleeError),
+    #[error(transparent)]
+    Hit(vrf_decode::hit_result::Error),
     #[error("invalid damage or health RPC framing")]
     Health,
     #[error(transparent)]
@@ -410,6 +422,7 @@ impl RouteCounts {
                 | Error::LifeChange(_)
                 | Error::DamageAssists(_)
                 | Error::Melee(_)
+                | Error::Hit(_)
                 | Error::Notification(_)
                 | Error::Code
                 | Error::Asset,
@@ -463,6 +476,7 @@ pub(crate) enum Call<'a> {
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
     Melee(BitReader<'a>),
+    TripWire(BitReader<'a>),
     Notification(&'static notifications::Spec, BitReader<'a>),
 }
 
@@ -516,6 +530,9 @@ impl Capture {
             INPUT_RPC if routes.contains(Route::InputCapture) => Some(Call::Input(payload.clone())),
             STOP_RPC if routes.contains(Route::EffectStop) => Some(Call::Stop(payload.clone())),
             MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Call::Melee(payload.clone())),
+            hits::TRIP_RPC if routes.contains(Route::TripWire) => {
+                Some(Call::TripWire(payload.clone()))
+            }
             BEEP_RPC if routes.contains(Route::BombBeep) => {
                 Some(Call::Notification(&notifications::BEEP, payload.clone()))
             }
@@ -663,6 +680,10 @@ impl Capture {
             Call::Melee(bits) => (
                 Route::MeleeImpact,
                 plan.and_then(|p| p.melee(cache, rows, parameters, bits)),
+            ),
+            Call::TripWire(bits) => (
+                Route::TripWire,
+                plan.and_then(|p| p.hits.trip_wire(cache, rows, parameters, bits)),
             ),
             Call::Stop(bits) => (
                 Route::EffectStop,

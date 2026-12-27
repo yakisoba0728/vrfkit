@@ -36,6 +36,7 @@ fn eight_shapes_preserve_presence_signed_coordinates_and_names() {
                     actor_net_guid: 500,
                     component_net_guid: 502,
                     bone_name: bone.map(str::to_string),
+                    face_index: None,
                     element_index: 2,
                 }
             );
@@ -179,37 +180,4 @@ fn component_reference_cannot_be_the_hit_actor_itself() {
     let comp = hit.len() - 8 - 9 - 16;
     hit[comp..comp + 16].copy_from_slice(BitWriter::new().int_packed(500));
     assert_eq!(read(&hit), Err(Error::Value));
-}
-
-#[test]
-fn fixed_normals_require_a_quantized_unit_vector() {
-    let read = |x: u16, y: u16, z: u16| {
-        let (raw, _) = BitWriter::new().u16(x).u16(y).u16(z).finish();
-        normal(&mut BitReader::new(&raw))
-    };
-    assert_eq!(read(1, 32768, 32768), Ok([-32767, 0, 0]));
-    assert_eq!(read(65535, 32768, 32768), Ok([32767, 0, 0]));
-    assert_eq!(read(65534, 32768, 32768), Err(Error::Value));
-    assert_eq!(read(0, 32768, 32768), Err(Error::Value));
-    assert_eq!(read(0, 0, 0), Err(Error::Value));
-}
-
-#[test]
-fn point_width_is_minimal_for_positive_and_negative_extremes() {
-    for width in 9..=17 {
-        let half = 1_i32 << (width - 2);
-        for x in [-2 * half, -half - 1, -half, 0, half - 1, half, 2 * half - 1] {
-            let (raw, _) = BitWriter::new()
-                .serialized_int(64 + width, 128)
-                .bits(x as u64, width)
-                .bits(0, 2 * width)
-                .finish();
-            let p = point(&mut BitReader::new(&raw));
-            if (-half..half).contains(&x) {
-                assert_eq!(p, Err(Error::Framing));
-            } else {
-                assert_eq!(p, Ok([x, 0, 0]));
-            }
-        }
-    }
 }
