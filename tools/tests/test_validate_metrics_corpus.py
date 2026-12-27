@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import DEEP_JSON, TempDirTestCase, denied_listing, denied_stat, link_denied, run_cli
+from support import (DEEP_JSON, TempDirTestCase, denied_listing, denied_stat, link_denied,
+                     refused_symlink, run_cli)
 import validate_metrics_corpus as guard
 
 OK = {"id": "a", "stage": "ok", "elapsed_s": 1.0, "sections": {"combat": "EXACT"}}
@@ -313,10 +314,14 @@ class MainWiringTests(TempDirTestCase):
     def test_ambiguous_suffixes_do_not_choose_an_input(self):
         (guard.EXPORTS / "b").mkdir()
         (guard.EXPORTS / "b" / "metrics.json").write_text('{"combat":1}', encoding="utf-8")
-        (guard.VRF_DIR / "b.VRF").write_bytes(b"first")
-        if (guard.VRF_DIR / "b.Vrf").exists():
-            return  # A case-insensitive volume cannot hold both candidates.
-        (guard.VRF_DIR / "b.Vrf").write_bytes(b"second")
+        first, second = guard.VRF_DIR / "b.VRF", guard.VRF_DIR / "b.Vrf"
+        first.write_bytes(b"first")
+        if second.exists():
+            # A case-insensitive volume cannot hold both spellings at once.
+            first.unlink()
+            self.enterContext(mock.patch.object(guard, "find_replays", return_value=[first, second]))
+        else:
+            second.write_bytes(b"second")
         code, output = self.run_main(only=("b",))
         self.assertEqual(code, 2, output)
         self.assertIn("ambiguous", output)
@@ -409,13 +414,10 @@ class MainWiringTests(TempDirTestCase):
         previous.write_bytes(b"previous")
         other = bundle.with_name("other")
         other.mkdir(parents=True)
-        try:
-            bundle.symlink_to(other, target_is_directory=True)
-        except OSError as exc:
-            if link_denied(exc):
-                self.skipTest(str(exc))
-            raise
-        self.assertEqual(guard.process("a")["stage"], "input")
+        with refused_symlink(bundle, other, "lstat", directory=True):
+            result = guard.process("a")
+        self.assertEqual(result["stage"], "input")
+        self.assertIn("linked or repeated work directory", result["error"])
         self.assertEqual(previous.read_bytes(), b"previous")
         self.assertEqual(self.run_calls, [])
 
@@ -426,14 +428,10 @@ class MainWiringTests(TempDirTestCase):
         (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
         source = export / "other.json"
         source.write_bytes(b'{"combat":1}')
-        try:
-            (guard.EXPORTS / "b" / "metrics.json").symlink_to(source)
-        except OSError as exc:
-            if link_denied(exc):
-                self.skipTest(str(exc))
-            raise
-        code, output = self.run_main(("a", "b"))
+        with refused_symlink(guard.EXPORTS / "b" / "metrics.json", source, "resolve"):
+            code, output = self.run_main(("a", "b"))
         self.assertEqual(code, 2, output)
+        self.assertIn("input overlaps a work directory", output)
         self.assertEqual(source.read_bytes(), b'{"combat":1}')
         self.assertEqual(self.run_calls, [])
 

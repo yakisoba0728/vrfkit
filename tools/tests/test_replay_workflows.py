@@ -662,11 +662,7 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertNotIn("roundEnded", timeline.BOOKMARKS)
 
     def test_bookmark_names_are_real_event_groups(self):
-        # Every bookmark must be a group the Rust container can emit; a name
-        # that exists nowhere matches no row and nothing reports it.
         source = (Path(__file__).resolve().parents[2] / "crates" / "vrf-container" / "src" / "event.rs")
-        if not source.is_file():
-            self.skipTest("crates/ not present in this checkout")
         text = source.read_text(encoding="utf-8")
         for name in timeline.BOOKMARKS:
             with self.subTest(name=name):
