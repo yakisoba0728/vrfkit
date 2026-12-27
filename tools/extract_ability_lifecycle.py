@@ -46,6 +46,7 @@ def classify_candidate(class_path: str | None) -> dict | None:
         "classification_evidence": evidence,
         "character_path_segment": class_path.split("/", 4)[3],
         "ability_slot": known.ability_slot if known else None,
+        "ability_name": known.ability_name if known else None,
         "actor_category": known.actor_category if known else None,
     }
 

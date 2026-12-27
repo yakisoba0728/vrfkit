@@ -178,6 +178,7 @@ def _row(guid: int, open_rec: tuple, close_ms):
         "actor_net_guid": guid, "class_path": cp, "effect_type": classify(cp),
         "actor_kind": actor_kind(cp), "agent": agent_codename(cp),
         "ability_slot": known.ability_slot if known else None,
+        "ability_name": known.ability_name if known else None,
         "actor_category": known.actor_category if known else None,
         "spawn_x": x, "spawn_y": y, "spawn_z": z, "open_ms": open_ms, "close_ms": close_ms,
         "duration_ms": (close_ms - open_ms) if close_ms is not None else None,
@@ -259,7 +260,7 @@ SCHEMA = pa.schema([
     *((name, pa.string()) for name in ("class_path", "effect_type", "actor_kind", "agent")),
     *((name, pa.float32()) for name in ("spawn_x", "spawn_y", "spawn_z")),
     *((name, pa.int64()) for name in ("open_ms", "close_ms", "duration_ms")),
-    ("ability_slot", pa.string()), ("actor_category", pa.string()),
+    ("ability_slot", pa.string()), ("actor_category", pa.string()), ("ability_name", pa.string()),
 ])
 
 

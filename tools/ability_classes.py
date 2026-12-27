@@ -10,10 +10,13 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import NamedTuple
 
+from export_scan import character_asset
+
 
 class AbilityClass(NamedTuple):
     ability_slot: str
     actor_category: str
+    ability_name: str
     effect_type: str | None = None
 
 
@@ -29,9 +32,56 @@ def ability_segment(class_path: str) -> str | None:
 
 def _path(asset: str) -> str:
     # A few object names differ in case from the package name.
-    if "." not in asset:
-        asset += "." + asset.rsplit("/", 1)[-1] + "_C"
-    return "/Game/Characters/" + asset
+    return "/Game/Characters/" + asset if "." in asset else character_asset(asset)
+
+
+class _Roster(NamedTuple):
+    Grenade: str
+    Ability1: str | None
+    Ability2: str
+    Ultimate: str
+    Passive: str | None = None
+
+
+_REFERENCE = {
+    "AggroBot": _Roster("Mosh Pit", "Wingman", "Dizzy", "Thrash", "Globule"),
+    "BountyHunter": _Roster("Prowler", "Seize", "Haunt", "Nightfall", "Terror Trails"),
+    "Breach": _Roster("Aftershock", "Flashpoint", "Fault Line", "Rolling Thunder"),
+    "Cable": _Roster("Barrier Mesh", "Sonic Sensor", "GravNet", "Annihilation"),
+    "Cashew": _Roster("Stealth Drone", "Special Delivery", "Guided Salvo", "Armageddon"),
+    "Clay": _Roster("Boom Bot", "Blast Pack", "Paint Shells", "Showstopper"),
+    "Deadeye": _Roster("Trademark", "Headhunter", "Rendezvous", "Tour De Force"),
+    "Grenadier": _Roster("FRAG/ment", "FLASH/drive", "ZERO/point", "NULL/cmd"),
+    "Guide": _Roster("Regrowth", "Trailblazer", "Guiding Light", "Seekers"),
+    "Gumshoe": _Roster("Trapwire", "Cyber Cage", "Spycam", "Neural Theft"),
+    "Hunter": _Roster("Owl Drone", "Shock Bolt", "Recon Bolt", "Hunter's Fury"),
+    "Iris": _Roster("M-pulse", "Harmonize", "Waveform", "Bassquake"),
+    "Killjoy": _Roster("Nanoswarm", "ALARMBOT", "TURRET", "Lockdown"),
+    "Mage": _Roster("Storm Surge", "High Tide", "Cove", "Reckoning"),
+    "Nox": _Roster("Razorvine", "Shear", "Arc Rose", "Steel Garden"),
+    "Pandemic": _Roster("Snake Bite", "Poison Cloud", "Toxic Screen", "Viper's Pit", "Toxin"),
+    "Paprika": _Roster("Flow", "Flashbulb", "Displacement", "Suspension", "Telekinesis"),
+    "Phoenix": _Roster("Blaze", "Hot Hands", "Curveball", "Run it Back", "Inner Fire"),
+    "Pine": _Roster("Crosscut", "Chokehold", "Interceptor", "Evolution"),
+    "Rift": _Roster("Gravity Well", "Nova Pulse", "Nebula", "Cosmic Divide", "Astral Form"),
+    "Sarge": _Roster("Stim Beacon", "Incendiary", "Sky Smoke", "Orbital Strike"),
+    "Sequoia": _Roster("Contingency", "Undercut", "Double Tap", "Kill Contract", "Focus"),
+    "Smonk": _Roster("Pick-me-up", "Meddle", "Ruse", "Not Dead Yet"),
+    "Sprinter": _Roster("Fast Lane", "Relay Bolt", "High Gear", "Overdrive", "Battery"),
+    "Stealth": _Roster("FAKEOUT", "BLINDSIDE", "GATECRASH", "DIMENSIONAL DRIFT"),
+    "Terra": _Roster("Saturate", "Lightspeed", "Refract", "Convergent Paths"),
+    "Thorne": _Roster("Barrier Orb", "Slow Orb", "Healing Orb", "Resurrection"),
+    "Vampire": _Roster("Leer", "Devour", "Dismiss", "Empress", "Vitality"),
+    "Wraith": _Roster("Shrouded Step", "Paranoia", "Dark Cover", "From the Shadows"),
+    "Wushu": _Roster("Cloudburst", None, "Tailwind", "Blade Storm", "Drift"),
+}
+
+
+def _label(asset, slot, role, effect_type=None):
+    name = getattr(_REFERENCE[asset.partition("/")[0]], slot)
+    if name is None:
+        raise ValueError(f"unknown slot {slot} for {asset}")
+    return AbilityClass(slot, role, name, effect_type)
 
 
 # Package, roster slot, actor role, optional persistent-effect family.
@@ -442,4 +492,4 @@ _ASSETS = (
     ("Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production", "Ultimate", "ability"),
     ("Wushu/S0/Glide/Ability_Wushu_Passive_Glide", "Passive", "ability"),
 )
-ABILITY_CLASSES = MappingProxyType({_path(asset): AbilityClass(*labels) for asset, *labels in _ASSETS})
+ABILITY_CLASSES = MappingProxyType({_path(asset): _label(asset, *labels) for asset, *labels in _ASSETS})

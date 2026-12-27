@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 
 from support import ExportTestCase, read_parquet, retained_parquet_readers, run_cli, write_rows
 from wire_fixtures import field_row
+from ability_classes import ABILITY_CLASSES
 import extract_damage_events as damage
 
 CLASS_NET_CACHE = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -125,6 +126,26 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assertEqual(counts["deaths without a killing blow"], 1)
         _, counts, _ = damage.build(self.write(kills, [(118, PAWN)]))  # the death after the blow
         self.assertEqual(counts["killing blows without a death"], 1)
+
+    def test_feed_rejects_mutual_ambiguity_even_when_all_rows_can_be_paired_greedily(self):
+        fields = invocation(108, PAWN, killed=True) + invocation(110, PAWN, killed=True)
+        for times, ambiguous, shared in (([100, 105], 2, 2), ([100], 0, 1), ([101, 110], 1, 1)):
+            with self.subTest(times=times):
+                _, counts, problems = damage.build(self.write(fields, [(t, PAWN) for t in times]))
+                self.assertEqual(counts["kill feed pairs"], 0)
+                self.assertEqual(counts["ambiguous killing blows"], ambiguous)
+                self.assertEqual(counts["multiply claimed deaths"], shared)
+                self.assertEqual(counts["killing blows without a death"], 2)
+                self.assertEqual(counts["deaths without a killing blow"], len(times))
+                self.assertTrue(problems)
+
+    def test_feed_uses_the_closed_zero_to_fifty_millisecond_window(self):
+        for lag in (-1, 0, 41, 50, 51):
+            with self.subTest(lag=lag):
+                fields = invocation(100, PAWN, killed=True)
+                _, counts, problems = damage.build(self.write(fields, [(100 - lag, PAWN)]))
+                self.assertEqual(counts["kill feed pairs"], int(0 <= lag <= 50))
+                self.assertEqual(bool(problems), not 0 <= lag <= 50)
 
     def test_unlabelled_spawned_body_still_pairs_with_its_character_death(self):
         export = self.write(invocation(108, PAWN, killed=True), [(100, PAWN)])
@@ -282,11 +303,18 @@ class AppendedColumnsTests(DamageFixture):
         self.assertEqual(counts["weapon classes without a display name"], 0)
 
     def test_an_unlisted_ability_weapon_has_a_class_but_no_name_and_is_counted(self):
-        unknown = "/Game/Characters/Pine/S0/Ability_E/Ability_Pine_E_RadEater.Ability_Pine_E_RadEater_C"
+        unknown = "/Game/Characters/Pine/S0/Ability_E/Ability_Pine_E_RadEater.Ability_Pine_E_RadEater_New_C"
         rows = replace_params(extras(100, WALL), EquippableUsed=(SALVO_GUID, None, None, None))
         row, counts = self.only(rows, actors={WALL: "/Game/X/Wall.Wall_C", SALVO_GUID: unknown})
         self.assertEqual((row["weapon_class_path"], row["weapon_name"]), (unknown, None))
         self.assertEqual(counts["weapon classes without a display name"], 1)
+
+    def test_reference_ability_fills_the_exact_formerly_unnamed_class(self):
+        path = "/Game/Characters/Pine/S0/Ability_E/Ability_Pine_E_RadEater.Ability_Pine_E_RadEater_C"
+        rows = replace_params(extras(100, WALL), EquippableUsed=(SALVO_GUID, None, None, None))
+        row, counts = self.only(rows, actors={WALL: "/Game/X/Wall.Wall_C", SALVO_GUID: path})
+        self.assertEqual((row["weapon_class_path"], row["weapon_name"]), (path, "Interceptor"))
+        self.assertEqual(counts["weapon classes without a display name"], 0)
 
     def test_a_guid_the_actor_table_never_opened_resolves_through_net_guids(self):
         rows = replace_params(extras(100, WALL), EquippableUsed=(GUN + 9, None, None, None))
@@ -318,15 +346,19 @@ class AppendedColumnsTests(DamageFixture):
         """to_valplay_bundle prices weapons by equippable_table's name."""
         from equippable_table import EQUIPPABLE_BY_PATH
         self.assertEqual(set(damage.ABILITY_NAMES) & set(EQUIPPABLE_BY_PATH), set())
-        self.assertTrue(all(damage.ABILITY_CAUSER_MARK in path for path in damage.ABILITY_NAMES))
+        self.assertEqual(set(damage.ABILITY_NAMES), ABILITY_CLASSES.keys() - EQUIPPABLE_BY_PATH.keys())
 
     def test_ability_classes_keep_unusual_spelling_and_package_subdirectories(self):
-        self.assertEqual(len(damage.ABILITY_NAMES), 14)
+        self.assertEqual(len(damage.ABILITY_NAMES), 388)
         for path, name in (
             ("/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
              "Ability_Aggrobot_C_ExplodeyPatch_C", "Mosh Pit"),
             ("/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
              "Ability_Phoenix_4_Molotov_Production_C", "Hot Hands"),
+            ("/Game/Characters/Killjoy/S0/Ability_4/GameObject_Killjoy_4_BeeSwarm_Damage."
+             "GameObject_Killjoy_4_BeeSwarm_Damage_C", "Nanoswarm"),
+            ("/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade."
+             "Pawn_Aggrobot_SeekerNade_C", "Wingman"),
         ):
             self.assertEqual(damage.ABILITY_NAMES[path], name)
             self.assertNotIn(path.lower(), damage.ABILITY_NAMES)
