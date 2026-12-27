@@ -60,6 +60,8 @@ pub(crate) fn hit(victim: u32, amount: f32, kills: i32, row: u64) -> Hit {
         position: at(pawn, row + 18),
         assists_position: None,
         player_state_link: at(pawn, 1),
+        victim_spawn: Some(at(victim, 2)),
+        prior_opposition: Some(victim >= 10),
         victim_player_state: victim,
         damage: Box::new(damage),
         suppression: None,
@@ -530,5 +532,159 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
                 assert!(b.actions.is_empty());
             }
         }
+    }
+}
+
+#[test]
+fn prior_opposition_needs_reciprocal_victim_and_two_earlier_owned_teams() {
+    use crate::gameplay::tests::{batch, declaration, group};
+    use crate::groups::{BOMB_PLAYER_STATE as STATE, GRENADIER};
+    use crate::wire::{
+        Observation, Value,
+        health::{Call, Update},
+    };
+    use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+
+    const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
+    let mut cache = NetGuidCache::new();
+    group(
+        &mut cache,
+        1,
+        STATE,
+        &[(198, "SpawnedCharacter", 1413303948)],
+    );
+    group(&mut cache, 2, GRENADIER, &[(14, "PlayerState", 3964024390)]);
+    group(&mut cache, 3, TEAM, &[(2, "241", 965928656)]);
+    let actors = [(2, STATE), (10, STATE), (210, GRENADIER)].map(|(id, class)| ActorRecord {
+        event: "open",
+        actor_net_guid: id,
+        channel_index: id,
+        packet_id: 1,
+        class_path: Some(class.into()),
+        ..Default::default()
+    });
+    let team = |state, code| FieldRecord {
+        handle: 2,
+        field_name: Some("241".into()),
+        compatible_checksum: Some(965928656),
+        object_net_guid: Some(state + 100),
+        group_path: TEAM.into(),
+        bit_count: 8,
+        raw_bits: Some(vec![code].into()),
+        value: FieldValue::I64(code.into()),
+        ..declaration(1, state, 0)
+    };
+    for (case, prior, retro) in [
+        ("enemy", Some(true), Some(true)),
+        ("friendly", Some(false), Some(false)),
+        ("late source", None, Some(true)),
+        ("late victim", None, Some(true)),
+        ("unknown", None, None),
+        ("foreign", None, None),
+        ("stale", None, Some(true)),
+        ("cleared", None, Some(true)),
+        ("contested", None, Some(true)),
+    ] {
+        for state in [2, 10] {
+            let name = if case == "foreign" && state == 2 {
+                "WrongTeam"
+            } else {
+                "BombTeam"
+            };
+            cache
+                .set_net_guid_path(state + 100, name, Some(NetworkGuid(state)))
+                .unwrap();
+        }
+        let mut fields = vec![
+            FieldRecord {
+                group_path: GRENADIER.into(),
+                field_name: Some("PlayerState".into()),
+                compatible_checksum: Some(3964024390),
+                ..declaration(1, 210, 10)
+            },
+            FieldRecord {
+                handle: 198,
+                ..declaration(1, 10, 210)
+            },
+            team(2, u8::from(case != "friendly")),
+            team(10, 0),
+        ];
+        if let Some((state, pawn)) = match case {
+            "stale" => Some((10, 212)),
+            "cleared" => Some((10, 0)),
+            "contested" => Some((2, 210)),
+            _ => None,
+        } {
+            fields.push(FieldRecord {
+                handle: 198,
+                ..declaration(1, state, pawn)
+            });
+        }
+        let mut damage = hit(10, 4., 0, 0).damage;
+        damage.damage_type = 0;
+        damage.killed_target = false;
+        if case == "unknown" {
+            damage.damager_player_state = 12;
+        }
+        if case == "late source" {
+            fields.swap(2, 3);
+        }
+        let start = if matches!(case, "late source" | "late victim") {
+            3
+        } else {
+            fields.len()
+        };
+        fields.insert(
+            start,
+            FieldRecord {
+                compatible_checksum: Some(1975676705),
+                ..declaration(1, 210, 210)
+            },
+        );
+        let call = Observation {
+            fields: start..start + 1,
+            route: Route::DamageBase,
+            value: Ok(Value::Health(Call {
+                rpc_bits: 41,
+                parameter_bits: 16,
+                parameter_count: 1,
+                update: Update::Damage(damage),
+            })),
+        };
+        let mut b = Builder {
+            layout: source::Layout::new("++Ares-Core+release-13.11").unwrap(),
+            ..Default::default()
+        };
+        let result = b.records(ReplayRecords {
+            schema: PacketSchema(&cache),
+            fields: &fields,
+            actors: &actors,
+            wire_routes: Routes::only(Builder::WIRE_ROUTES),
+            wire_values: Some(&[call]),
+            ..batch(&[], &[])
+        });
+        if case == "foreign" {
+            assert_eq!(result, Err(Error::Binding { row: 2 }));
+            continue;
+        }
+        result.unwrap();
+        let h = b.history;
+        assert_eq!(h.hits[0].prior_opposition, prior, "{case}");
+        assert_eq!(h.retrospective_opposition(0), retro, "{case}");
+        assert_eq!(
+            h.attributed_hits().next().map(|(_, opposed)| opposed),
+            prior
+        );
+        let ambiguous = matches!(case, "stale" | "cleared" | "contested");
+        assert_eq!(
+            h.hits[0].victim_spawn.map(|p| p.field_row_ordinal),
+            (!ambiguous).then_some(1)
+        );
+        assert_eq!(h.coverage.without_reciprocal, u64::from(ambiguous));
+        assert_eq!(
+            h.coverage.without_prior_teams,
+            u64::from(!ambiguous && prior.is_none())
+        );
     }
 }

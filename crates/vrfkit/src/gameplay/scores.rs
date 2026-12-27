@@ -21,7 +21,10 @@ mod tests;
 #[cfg(all(test, feature = "export"))]
 pub(crate) use tests::hit as example_hit;
 
-use super::{Team, counters::Stream};
+use super::{
+    Team,
+    counters::{Reference, Stream},
+};
 use crate::wire::{self, Route, Routes, health::Damage};
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplaySummary};
 use std::collections::BTreeMap;
@@ -84,6 +87,11 @@ pub struct Hit {
     pub position: Position,
     pub assists_position: Option<Position>,
     pub player_state_link: Position,
+    /// Earlier SpawnedCharacter write when the victim is claimed by one active state.
+    pub victim_spawn: Option<Position>,
+    /// Whether the damager opposed the victim, using only prior reciprocal
+    /// victim and team evidence. Unknown sides are distinct from friendly fire.
+    pub prior_opposition: Option<bool>,
     pub victim_player_state: u32,
     pub damage: Box<Damage>,
     pub suppression: Option<Suppression>,
@@ -244,6 +252,10 @@ pub struct Coverage {
     pub wire: wire::Counts,
     /// Damage calls without a player pawn mapping, including world targets.
     pub without_player: u64,
+    /// Linked hits missing the reciprocal victim write.
+    pub without_reciprocal: u64,
+    /// Reciprocal hits missing either earlier team code.
+    pub without_prior_teams: u64,
     pub null_type_lethals: u64,
     pub same_side_assists: u64,
     pub compared: u64,
@@ -267,6 +279,23 @@ pub struct History {
 }
 
 impl History {
+    /// Compare the whole-read team declarations used by the score model.
+    /// For attribution at the call, see [`Hit::prior_opposition`].
+    #[must_use]
+    pub fn retrospective_opposition(&self, hit: usize) -> Option<bool> {
+        let hit = self.hits.get(hit)?;
+        let victim = self.sides.get(&hit.victim_player_state)?;
+        let damager = self.sides.get(&hit.damage.damager_player_state)?;
+        Some(victim.team != damager.team)
+    }
+
+    /// Hits with an earlier reciprocal victim and two earlier team codes.
+    pub fn attributed_hits(&self) -> impl Iterator<Item = (&Hit, bool)> {
+        self.hits
+            .iter()
+            .filter_map(|h| Some((h, h.prior_opposition?)))
+    }
+
     pub fn scores(&self) -> impl Iterator<Item = &Interval> {
         self.intervals
             .iter()
@@ -317,7 +346,8 @@ enum Action {
 pub struct Builder {
     stream: Stream,
     layout: source::Layout,
-    links: BTreeMap<u32, (u32, Position)>,
+    links: BTreeMap<u32, Reference>,
+    spawns: BTreeMap<u32, Reference>,
     components: BTreeMap<u32, u32>,
     actions: Vec<Action>,
     history: History,

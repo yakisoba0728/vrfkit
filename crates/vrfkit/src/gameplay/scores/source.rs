@@ -5,8 +5,8 @@ use super::{
 };
 use crate::gameplay::{
     PHASE_GROUP, PHASE_SWIFT_PLAY_GROUP,
-    counters::{declared, player},
-    health::{Evidence, EvidenceKind, EvidenceValue},
+    counters::{Reference, declared, player},
+    health::{Evidence, EvidenceKind},
     identity::spawn_slot,
 };
 use crate::wire::{
@@ -73,13 +73,8 @@ impl Layout {
     }
 }
 
-fn owned(schema: PacketSchema<'_>, actor: u32, id: u32, name: Option<&str>) -> bool {
-    id != 0
-        && id != actor
-        && id & 1 == 0
-        && schema.guid(id).is_some_and(|(n, outer)| {
-            outer == Some(actor) && !n.is_empty() && name.is_none_or(|expected| expected == n)
-        })
+fn owned(schema: PacketSchema<'_>, actor: u32, id: u32, name: &str) -> bool {
+    id != 0 && id != actor && id & 1 == 0 && schema.guid(id) == Some((name, Some(actor)))
 }
 
 impl Builder {
@@ -123,20 +118,20 @@ impl Builder {
         let at = || Position::new(f, row);
         let invalid = Error::Binding { row };
         if let Some(e) = Evidence::binding(&self.stream.actors, self.layout.spawn, f, schema, row) {
-            let Some(EvidenceValue::Reference(id)) = e.value else {
-                return Err(invalid);
-            };
-            if id & 1 != 0 {
-                return Err(invalid);
-            }
+            let link = Reference::from_binding(e).ok_or(invalid)?;
             if e.kind == EvidenceKind::PlayerState {
-                self.links.insert(state, (id, at()));
-            } else if id != 0 {
-                self.actions.push(Action::Participation(
-                    at(),
-                    state,
-                    Reason::Spawned { character: id },
-                ));
+                self.links.insert(state, link);
+            } else {
+                self.spawns.insert(state, link);
+                if link.target != 0 {
+                    self.actions.push(Action::Participation(
+                        link.position,
+                        state,
+                        Reason::Spawned {
+                            character: link.target,
+                        },
+                    ));
+                }
             }
             return Ok(());
         }
@@ -198,7 +193,7 @@ impl Builder {
             let id = health::field_guid(f).map_err(|_| malformed)?;
             if f.object_net_guid.is_some()
                 || self.stream.actors.class_at(f) != Some(path)
-                || !owned(schema, state, id, Some("PlayerScoreComponent"))
+                || !owned(schema, state, id, "PlayerScoreComponent")
                 || self
                     .components
                     .insert(state, id)
@@ -219,7 +214,7 @@ impl Builder {
                     (Some([1]), 8) if f.value.is_none() || f.value_i64() == Some(1) => Team::Blue,
                     _ => return Err(malformed),
                 };
-                if !owned(schema, state, id, None) {
+                if !owned(schema, state, id, "BombTeam") {
                     return Err(invalid);
                 }
                 let prior = self
@@ -255,7 +250,7 @@ impl Builder {
                 } else {
                     "BasicCombatStatsComponent"
                 };
-                if !owned(schema, state, id, Some(component))
+                if !owned(schema, state, id, component)
                     || (counter == Counter::Score && self.components.get(&state) != Some(&id))
                 {
                     return Err(invalid);
@@ -274,10 +269,12 @@ impl Builder {
     }
 
     fn pawn(&self, character: u32, at: Position) -> Option<(u32, Position)> {
-        let &(state, prior) = self.links.get(&character)?;
+        let &Reference {
+            target: state,
+            position: prior,
+        } = self.links.get(&character)?;
         (state != 0
-            && prior.field_row_ordinal < at.field_row_ordinal
-            && prior.source.time_ms <= at.source.time_ms
+            && prior.precedes(at)
             && self.stream.actors.get(character)?.active(at.source)
             && self
                 .stream
@@ -285,6 +282,26 @@ impl Builder {
                 .get(state)
                 .is_some_and(|a| player(&a.class) && a.active(at.source)))
         .then_some((state, prior))
+    }
+
+    fn victim_spawn(&self, pawn: u32, victim: u32, at: Position) -> Option<Position> {
+        let mut claims = self.spawns.values().filter(|link| {
+            link.target == pawn
+                && link.position.precedes(at)
+                && self
+                    .stream
+                    .actors
+                    .get(link.position.source.actor_net_guid)
+                    .is_some_and(|a| a.active(at.source))
+        });
+        let first = claims.next()?.position;
+        (first.source.actor_net_guid == victim && claims.next().is_none()).then_some(first)
+    }
+
+    fn team_before(&self, state: u32, at: Position) -> Option<Team> {
+        let side = self.history.sides.get(&state)?;
+        (side.position.precedes(at) && self.stream.actors.get(state)?.active(at.source))
+            .then_some(side.team)
     }
 
     fn hit(
@@ -325,8 +342,8 @@ impl Builder {
             1_975_676_705
         })
         .ok_or(invalid)?;
-        let Some((victim_player_state, player_state_link)) = self.pawn(damage.character, position)
-        else {
+        let at = Position::new(&rows[0], fields.start);
+        let Some((victim_player_state, player_state_link)) = self.pawn(damage.character, at) else {
             self.history.coverage.without_player += 1;
             return Ok(());
         };
@@ -346,12 +363,26 @@ impl Builder {
         let class = self.stream.actors.class_at(&rows[0]).ok_or(invalid)?;
         let (suppression, bomb_explosion) =
             exceptions(batch.schema, class, damage).ok_or(invalid)?;
+        let victim_spawn = self.victim_spawn(damage.character, victim_player_state, at);
+        let prior_opposition = victim_spawn.and_then(|_| {
+            Some(
+                self.team_before(damage.damager_player_state, at)?
+                    != self.team_before(victim_player_state, at)?,
+            )
+        });
+        if victim_spawn.is_none() {
+            self.history.coverage.without_reciprocal += 1;
+        } else if prior_opposition.is_none() {
+            self.history.coverage.without_prior_teams += 1;
+        }
         self.actions.push(Action::Hit(self.history.hits.len()));
         self.history.hits.push(Hit {
             fields,
             position,
             assists_position,
             player_state_link,
+            victim_spawn,
+            prior_opposition,
             victim_player_state,
             damage: damage.clone(),
             suppression,
@@ -398,7 +429,7 @@ pub(super) fn exceptions(
                     schema,
                     d.character,
                     health.component_net_guid,
-                    Some("HealthDamageSection"),
+                    "HealthDamageSection",
                 ) {
                     return None;
                 }

@@ -37,6 +37,12 @@ pub struct Write {
 }
 
 impl Position {
+    pub(super) fn precedes(self, at: Self) -> bool {
+        self.field_row_ordinal < at.field_row_ordinal
+            && self.source.packet_id <= at.source.packet_id
+            && self.source.time_ms <= at.source.time_ms
+    }
+
     pub(super) fn new(f: &FieldRecord, field_row_ordinal: u64) -> Self {
         Self {
             field_row_ordinal,
