@@ -617,6 +617,28 @@ fn a_bare_fname_index_still_reaches_the_handle_fallback() {
 }
 
 #[test]
+fn only_bare_decimal_indices_share_the_handle_diagnostic_name() {
+    const ENTRIES: &[OverlayEntry] = &[entry("Health", FieldType::Int32)];
+    const HANDLES: &[OverlayHandleEntry] = &[at(7, "Health")];
+    let table = OverlayTable::with_handles(ENTRIES, HANDLES);
+    for name in [None, Some("0"), Some("248"), Some("Health")] {
+        let (row, stats) = probe(&table, name, 7, None, &[0], 8);
+        assert_eq!(row.unwrap().into_columns(), (None, None, None, None));
+        let error = stats.error_report.top_n(1).pop().unwrap();
+        assert_eq!(error.field_name, "Health");
+        assert_eq!(error.error_kind, crate::DecodeErrorKind::Eof);
+        assert_eq!(stats.handle_conflicts_refused, 0);
+    }
+    for name in ["", "-1", " 0", "0 ", "1a", "248_1", "\u{ff10}"] {
+        let (row, stats) = probe(&table, Some(name), 7, None, &[0], 8);
+        assert!(row.is_none(), "{name:?}");
+        assert_eq!(stats.not_in_table, 1);
+        assert_eq!(stats.handle_conflicts_refused, 1);
+        assert_eq!(stats.error_report.total_errors(), 0);
+    }
+}
+
+#[test]
 fn a_b_prefixed_spelling_difference_is_not_treated_as_a_conflict() {
     const ENTRIES: &[OverlayEntry] = &[entry("bIsQueued", FieldType::Bool)];
     const HANDLES: &[OverlayHandleEntry] = &[at(7, "bIsQueued")];
