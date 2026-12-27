@@ -16,6 +16,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod lives;
+
 const ARMOR: usize = 11;
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
 
@@ -62,6 +64,8 @@ impl Classes {
 
 #[derive(Debug, Clone, Copy)]
 enum Key {
+    Reset,
+    Spawn,
     Binding(usize),
     Contents(u32),
     Equipped { legacy: bool },
@@ -121,6 +125,16 @@ impl Inventory {
 
 impl Gear {
     pub fn observe(&mut self, schema: PacketSchema<'_>, row: &FieldRecord, ordinal: u64) {
+        if let Ok(Some(spawn)) = crate::gameplay::spawned_character_observation(row) {
+            self.entries.push(Entry {
+                t: row.time_ms,
+                ordinal,
+                body: spawn.character.net_guid,
+                key: Key::Spawn,
+                value: Some(spawn.player_state_net_guid),
+            });
+            return;
+        }
         self.vitals.pool(schema, row, ordinal);
         let (key, name, crc) = match (row.group_path.as_ref(), row.handle) {
             (ARES_INVENTORY, h @ (2 | 3 | 5 | 6 | 7 | 11 | 13)) => {
@@ -178,28 +192,34 @@ impl Gear {
         });
     }
 
-    pub fn finish(mut self, players: &Players, classes: &Classes, out: &mut Timeline) {
-        self.entries.sort_by_key(|w| w.t);
+    pub fn finish(
+        mut self,
+        players: &Players,
+        classes: &Classes,
+        phases: &[crate::gameplay::PhaseTransition],
+        out: &mut Timeline,
+    ) {
+        self.entries.extend(lives::resets(out, players, phases));
+        self.entries
+            .sort_by_key(|w| (w.t, w.ordinal, !matches!(w.key, Key::Reset)));
         let mut entries = self.entries.into_iter().peekable();
-        let mut inventory = BTreeMap::<u32, Inventory>::new();
-        for i in 0..out.rounds.len() {
-            let Some(live) = out.rounds[i].live else {
-                continue;
+        let mut bags = Bags::default();
+        for i in 0..=out.rounds.len() {
+            let live = match out.rounds.get(i) {
+                Some(r) => match r.live {
+                    Some(t) => t,
+                    None => continue,
+                },
+                None => u32::MAX,
             };
             while let Some(w) = entries.next_if(|w| w.t <= live) {
-                if let Some(p) = players.body(w.body) {
-                    inventory.entry(w.body).or_default().apply(
-                        w,
-                        p,
-                        classes,
-                        &mut self.vitals,
-                        out,
-                    );
-                }
+                bags.apply(w, players, classes, &mut self.vitals, out);
             }
-            let round = &mut out.rounds[i];
+            let Some(round) = out.rounds.get_mut(i) else {
+                break;
+            };
             let mut options = BTreeMap::new();
-            for (&body, bag) in &inventory {
+            for (&body, bag) in &bags.inventory {
                 if bag.touched.is_none_or(|t| t < round.start) || !bag.observed_binding {
                     continue;
                 }
@@ -212,15 +232,86 @@ impl Gear {
             }
             round.loadouts = options.into_values().flatten().collect();
         }
-        for w in entries {
-            if let Some(p) = players.body(w.body) {
-                inventory
-                    .entry(w.body)
-                    .or_default()
-                    .apply(w, p, classes, &mut self.vitals, out);
+        self.vitals.finish(players, classes, out);
+    }
+}
+
+#[derive(Default)]
+struct Bags {
+    inventory: BTreeMap<u32, Inventory>,
+    active: BTreeMap<u32, u32>,
+    assigned: BTreeMap<u32, u32>,
+}
+
+impl Bags {
+    fn forget(&mut self, body: u32, w: Entry, vitals: &mut Vitals) {
+        if let Some(bag) = self.inventory.get_mut(&body) {
+            bag.touched = None;
+            bag.contents.clear();
+        }
+        vitals.forget(w.t, w.ordinal, body, !matches!(w.key, Key::Reset));
+    }
+
+    fn apply(
+        &mut self,
+        w: Entry,
+        players: &Players,
+        classes: &Classes,
+        vitals: &mut Vitals,
+        out: &mut Timeline,
+    ) {
+        let Some(p) = players.body(w.body) else {
+            return;
+        };
+        let body = w.body;
+        if matches!(w.key, Key::Reset) {
+            self.forget(body, w, vitals);
+            if self.active.get(&p) == Some(&body) {
+                self.active.remove(&p);
+                out.state(w.t, w.ordinal, p, Change::Weapon(None));
+            }
+            return;
+        }
+        if matches!(w.key, Key::Spawn) && w.value.and_then(|v| players.state(v)) != Some(p) {
+            return;
+        }
+        if matches!(w.key, Key::Equipped { legacy: true })
+            && self.inventory.get(&body).is_some_and(|b| b.modern)
+        {
+            return;
+        }
+        if matches!(w.key, Key::Equipped { .. } | Key::Spawn) && w.value.is_some() {
+            if let Some(prior) = self.active.insert(p, body).filter(|&id| id != body) {
+                self.forget(prior, w, vitals);
+                out.state(w.t, w.ordinal, p, Change::Weapon(None));
             }
         }
-        self.vitals.finish(players, classes, out);
+        if matches!(w.key, Key::Spawn) {
+            return;
+        }
+        let bag = self.inventory.entry(body).or_default();
+        bag.apply(w, p, classes, vitals, out);
+        if !matches!(w.key, Key::Binding(ARMOR))
+            && !matches!(w.key, Key::Contents(slot) if Some(slot)==bag.bindings[ARMOR])
+        {
+            return;
+        }
+        let Some(item) = bag.armor().filter(|&id| id != 0) else {
+            return;
+        };
+        let Some(old) = self.assigned.insert(item, body).filter(|&id| id != body) else {
+            return;
+        };
+        let Some(old) = self
+            .inventory
+            .get_mut(&old)
+            .filter(|b| b.armor() == Some(item))
+        else {
+            return;
+        };
+        if let Some(slot) = old.bindings[ARMOR] {
+            old.contents.remove(&slot);
+        }
     }
 }
 
@@ -255,6 +346,7 @@ impl Inventory {
             count(&mut out.diagnostics, "invalidInventory", 1);
         }
         match w.key {
+            Key::Spawn | Key::Reset => return,
             Key::Equipped { legacy } => {
                 if legacy && self.modern {
                     return;
@@ -367,6 +459,93 @@ mod tests {
         }
         assert!(out.states.iter().map(|s| s.ordinal).eq([1, 2, 4]));
         assert!(matches!(out.states[1].change, Change::Weapon(None)));
+    }
+
+    #[test]
+    fn cleared_loadout_needs_fresh_contents_but_keeps_bindings() {
+        let mut classes = Classes::default();
+        classes.observe(&[actor(24, "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C")]);
+        let players = Players {
+            bodies: BTreeMap::from([(2, 1), (4, 2), (6, 1)]),
+            states: BTreeMap::from([(10, 1)]),
+            ..Default::default()
+        };
+        for (key, body, value) in [
+            (Key::Reset, 2, None),
+            (Key::Spawn, 6, Some(10)),
+            (Key::Contents(20), 4, Some(24)),
+        ] {
+            let mut out = Timeline::default();
+            let mut bags = Bags::default();
+            let mut vitals = Vitals::default();
+            let apply = |bags: &mut Bags,
+                         out: &mut Timeline,
+                         vitals: &mut Vitals,
+                         ordinal,
+                         body,
+                         key,
+                         value| {
+                bags.apply(
+                    Entry {
+                        t: 5,
+                        ordinal,
+                        body,
+                        key,
+                        value,
+                    },
+                    &players,
+                    &classes,
+                    vitals,
+                    out,
+                );
+            };
+            for (i, (actor, key, value)) in [
+                (2, Key::Equipped { legacy: false }, 0),
+                (2, Key::Binding(0), 12),
+                (2, Key::Binding(1), 14),
+                (2, Key::Binding(ARMOR), 16),
+                (2, Key::Contents(12), 0),
+                (2, Key::Contents(14), 0),
+                (2, Key::Contents(16), 24),
+                (4, Key::Binding(ARMOR), 20),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                apply(
+                    &mut bags,
+                    &mut out,
+                    &mut vitals,
+                    i as u64,
+                    actor,
+                    key,
+                    Some(value),
+                );
+            }
+            assert!(bags.inventory[&2].loadout(1, &classes, 5).is_some());
+            apply(&mut bags, &mut out, &mut vitals, 8, body, key, value);
+            assert!(bags.inventory[&2].loadout(1, &classes, 5).is_none());
+            assert_eq!(bags.inventory[&2].bindings[ARMOR], Some(16));
+            for (i, slot) in [12, 14, 16].into_iter().enumerate() {
+                apply(
+                    &mut bags,
+                    &mut out,
+                    &mut vitals,
+                    9 + i as u64,
+                    2,
+                    Key::Contents(slot),
+                    Some(0),
+                );
+            }
+            let empty = bags.inventory[&2].loadout(1, &classes, 5).unwrap();
+            assert!(empty.armor_type.is_none());
+            vitals.finish(&players, &classes, &mut out);
+            assert!(
+                out.states
+                    .iter()
+                    .any(|s| s.p == 1 && s.ordinal == 8 && matches!(s.change, Change::Armor(None)))
+            );
+        }
     }
 
     #[test]

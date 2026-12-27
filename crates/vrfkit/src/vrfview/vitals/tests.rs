@@ -103,6 +103,65 @@ fn slot_precedes_owner_hints_and_neither_a_detached_nor_an_old_body_can_supply_l
 }
 
 #[test]
+fn reset_requires_fresh_attachment_and_body_replacement_invalidates_the_slot() {
+    for replaced in [true, false] {
+        let mut v = log(&[
+            (1, 24, slot(2, 24)),
+            (2, 24, life(Some(2), 45.)),
+            (4, 24, life(Some(2), 33.)),
+            (5, 24, Reading::Owner(Some(2))),
+            (6, 24, life(Some(2), 10.)),
+        ]);
+        v.forget(3, 0, 2, replaced);
+        let mut expected = vec![(1, 1, None), (2, 1, Some(45.)), (3, 1, None)];
+        if !replaced {
+            expected.extend([(5, 1, None), (6, 1, Some(10.))]);
+        }
+        let out = project(v);
+        assert_eq!(balances(&out), expected);
+        assert_eq!(
+            out.diagnostics["unplacedArmorLife"],
+            if replaced { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn same_tick_balances_stop_at_the_earlier_of_clear_or_reset() {
+    let omitted = Reading::Life {
+        body: None,
+        value: None,
+    };
+    for clear in [false, true] {
+        let mut v = log(&[
+            (1, 24, slot(2, 24)),
+            (2, 24, life(Some(2), 35.)),
+            (
+                2,
+                24,
+                if clear {
+                    Reading::Owner(None)
+                } else {
+                    life(Some(2), 0.)
+                },
+            ),
+            (2, 24, if clear { life(Some(2), 0.) } else { omitted }),
+            (2, 24, life(Some(2), 12.)),
+        ]);
+        v.writes.last_mut().unwrap().ordinal = 5;
+        v.forget(2, 4, 2, false);
+        let out = project(v);
+        let mut expected = vec![(1, 1, None), (2, 1, Some(35.))];
+        if !clear {
+            expected.push((2, 1, Some(0.)));
+        }
+        expected.push((2, 1, None));
+        assert_eq!(balances(&out), expected);
+        assert_eq!(out.diagnostics["unplacedArmorLife"], 1 + u64::from(clear));
+    }
+}
+
+#[test]
 fn restoring_an_owner_requires_the_same_body_and_retained_slot() {
     let out = project(log(&[
         (1, 24, slot(2, 24)),

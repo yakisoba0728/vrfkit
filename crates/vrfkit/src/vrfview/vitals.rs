@@ -16,6 +16,10 @@ const PLASMA: &str = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
 #[derive(Clone, Copy)]
 enum Reading {
     Body(u32, Change),
+    Forget {
+        body: u32,
+        replaced: bool,
+    },
     Slot {
         body: u32,
         empty: bool,
@@ -50,6 +54,16 @@ impl Vitals {
         if *old != Some(section) {
             *old = None;
         }
+    }
+
+    pub fn forget(&mut self, t: u32, ordinal: u64, body: u32, replaced: bool) {
+        self.writes.push(Write {
+            t,
+            ordinal,
+            item: 0,
+            packet: None,
+            reading: Reading::Forget { body, replaced },
+        });
     }
 
     pub fn slot(&mut self, t: u32, ordinal: u64, body: u32, item: Option<u32>) {
@@ -164,6 +178,16 @@ impl Vitals {
                 Reading::Body(body, change) => {
                     if let Some(p) = players.body(body) {
                         out.state(t, ordinal, p, change);
+                    }
+                }
+                Reading::Forget { body, replaced } => {
+                    if let Some(p) = players.body(body) {
+                        if replaced && book.slots.get(&p).is_some_and(|&(b, _)| b == body) {
+                            book.slots.insert(p, (body, 0));
+                        }
+                        if book.worn.get(&p).is_some_and(|&(b, _)| b == body) {
+                            book.wear(w, p, body, None, false, out);
+                        }
                     }
                 }
                 Reading::Slot { body, empty } => {

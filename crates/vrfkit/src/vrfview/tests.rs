@@ -292,7 +292,7 @@ fn equipped_ability_uses_one_exact_slot_on_the_matching_agent() {
                 set(5, 0, 12, 8);
             }
             let mut out = Timeline::default();
-            gear.finish(&players, &classes, &mut out);
+            gear.finish(&players, &classes, &[], &mut out);
             let mut expected = json!({"t":999,"p":1,"weapon":"Paint Shells"});
             if case == "exact" {
                 expected["equippedSlot"] = json!(h - 2);
@@ -378,7 +378,7 @@ fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
             ..Default::default()
         })
     }
-    gear.finish(&p, &classes, &mut out);
+    gear.finish(&p, &classes, &[], &mut out);
     out.states.sort_by_key(|s| (s.t, s.ordinal));
     for i in [0, 2, 3, 4] {
         assert!(out.rounds[i].loadouts.is_empty());

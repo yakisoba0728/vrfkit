@@ -340,7 +340,8 @@ impl Source {
         out.blinds(&players, &self.blinds.finish(r)?);
         out.firing(&players, &self.firing.finish(r)?);
         out.objective(&players, &game.custody, self.actions);
-        self.gear.finish(&players, &self.classes, &mut out);
+        self.gear
+            .finish(&players, &self.classes, &game.rounds.transitions, &mut out);
         Ok(out.finish(players.rows, tracks, r, hz))
     }
 }
