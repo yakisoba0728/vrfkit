@@ -1,8 +1,4 @@
-"""Guards for the metrics guard, whose baseline-free invariants carry its
-weight. The headline case is the measured shape of the 13.02 break:
-ClientRoundStart RPCs said 21 rounds while BombGameState RoundResults produced
-none, so team_score was empty.
-"""
+"""Exercise metric invariants, drift, pipeline failures and baseline publication."""
 import contextlib
 import copy
 import importlib.util
@@ -75,15 +71,6 @@ class InvariantTests(unittest.TestCase):
         self.assertEqual(guard.invariants(HEALTHY), [])
 
     def test_the_13_02_round_results_break_is_caught(self):
-        """R1 (no rounds at all) and R2 (the two round sources disagree) each
-        catch it, so neither can rot silently.
-
-        R3 deliberately does NOT fire: an empty team_score sums to 0, as
-        rounds_objective is 0. R3 catches a round with no recorded winner
-        within a working RoundResults stream; an absent stream is R1 and R2's
-        job. Rewiring R3 to the RPC count would duplicate R2 and risk a false
-        positive on a recording that stops mid-round.
-        """
         bad = guard.invariants(ROUND_RESULTS_BREAK)
         self.assertTrue(bad, "the 13.02 regression must not pass")
         codes = " ".join(bad)
@@ -102,7 +89,6 @@ class InvariantTests(unittest.TestCase):
         self.assertTrue(any("R3" in b for b in bad), bad)
 
     def test_kills_without_damage_is_caught(self):
-        """A combat report that stops decoding while the kill timeline works."""
         v = dict(HEALTHY, damage_dealt=0.0)
         bad = guard.invariants(v)
         self.assertTrue(any("R5" in b for b in bad), bad)
@@ -112,12 +98,9 @@ class InvariantTests(unittest.TestCase):
         self.assertTrue(any("R4" in b for b in bad), bad)
 
     def test_kills_need_not_equal_deaths(self):
-        """Resurrection breaks that equality on correct data; the measurement
-        is in check_metrics_baseline's module docstring."""
         self.assertEqual(guard.invariants(dict(HEALTHY, kills=150, deaths=151)), [])
 
     def test_a_zero_kill_fixture_is_not_a_violation(self):
-        """The three small fixtures have 1 player and no kills."""
         v = dict(HEALTHY, kills=0, deaths=0, damage_dealt=0.0, players=1,
                  combat_players=1, rounds_rpc=7, rounds_objective=7,
                  team_score={"Blue": 6, "Red": 1}, economy_rounds=7)
@@ -154,7 +137,6 @@ class DriftTests(unittest.TestCase):
         self.assertIn("151", drift[0])
 
     def test_a_key_appearing_or_vanishing_is_drift(self):
-        """A metric that stops being extracted must not read as unchanged."""
         got = copy.deepcopy(HEALTHY)
         del got["shot_rays"]
         drift = guard.compare("13.02", got, HEALTHY)
@@ -162,9 +144,6 @@ class DriftTests(unittest.TestCase):
 
 
 class UpdateScopeTests(unittest.TestCase):
-    """A scoped `--update --only X` keeps every other build pinned; only a
-    full run replaces the set (see `merged_metrics`)."""
-
     STORED = {"12.10": {"kills": 1}, "13.02": {"kills": 2}}
 
     def test_a_scoped_update_replaces_only_the_build_it_looked_at(self):
@@ -173,8 +152,6 @@ class UpdateScopeTests(unittest.TestCase):
         self.assertEqual(merged, {"12.10": {"kills": 1}, "13.02": {"kills": 9}})
 
     def test_an_unscoped_update_replaces_the_whole_set(self):
-        """A full run alone may retire a build: merging would keep one pinned
-        after it left REPLAYS and fail every later run."""
         merged = guard.merged_metrics(self.STORED, {"13.02": {"kills": 9}},
                                       only=None)
         self.assertEqual(sorted(merged), ["13.02"])
@@ -210,14 +187,11 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(got, (None, stage, why))
 
     def test_no_build_points_at_the_directory_the_game_rotates(self):
-        """Saved\\Demos is VALORANT's own, and the game rotates it."""
         for build, path in guard.REPLAYS.items():
             self.assertNotIn("Saved\\Demos", path, f"{build} points at Saved\\Demos")
 
 
 class BaselineJsonTests(TempDirTestCase):
-    """Baseline JSON is strict, including the default REPLAYS loaded at import."""
-
     def test_load_replays_rejects_duplicate_keys_and_nonfinite_numbers(self):
         baseline = self.tmp() / "baseline.json"
         baseline.write_text('{"replays": {"a": "x.vrf"}}', encoding="utf-8")
@@ -279,9 +253,6 @@ RAW_METRICS = {
 
 
 class ExtractShapeTests(unittest.TestCase):
-    """`extract()`, the only code that reads valplay's real JSON shape, against
-    one; every other test starts from the flattened `HEALTHY` dict."""
-
     def test_scalar_fields_are_read_from_their_nested_path(self):
         got = guard.extract(RAW_METRICS)
         self.assertEqual(got["rounds_rpc"], 6)
@@ -314,16 +285,11 @@ class ExtractShapeTests(unittest.TestCase):
         self.assertEqual(got["kast_rounds"], 9)    # 5 + 4
 
     def test_shots_are_summed_across_weapons_not_taken_from_distinct_weapons(self):
-        """`shots` and `distinct_weapons` read different things off the same
-        `weapons` block -- a copy/paste of one into the other would pass every
-        other test here since both are small integers."""
         got = guard.extract(RAW_METRICS)
         self.assertEqual(got["shots"], 42)  # 30 + 12
         self.assertNotEqual(got["shots"], got["distinct_weapons"])
 
     def test_a_renamed_per_player_counter_is_an_error_not_a_zero(self):
-        """A missing key, or a value that is not a count, must fail, never
-        read as a plausible 0; a present 0 stays 0 (p2's assists above)."""
         for section, player, field in (("combat", "p2", "headshots"),
                                        ("tactical", "p1", "trade_kills"),
                                        ("kast", "p2", "kast_rounds")):
@@ -339,9 +305,7 @@ class ExtractShapeTests(unittest.TestCase):
                         guard.extract(raw)
 
     def test_a_player_with_no_combat_entry_does_not_crash_the_sum(self):
-        """`_sum` walks `combat.per_player`, not `players` -- a player present
-        in `players` but absent from `combat.per_player` (never fired a shot,
-        never took damage) must not raise, and must not count."""
+        """Combat sums follow combat.per_player, which may omit a roster member."""
         raw = copy.deepcopy(RAW_METRICS)
         raw["players"].append("p3")
         got = guard.extract(raw)
@@ -366,9 +330,6 @@ def mutated_metrics(path, value=_DELETE):
 
 
 class MalformedMetricsTests(TempDirTestCase):
-    """Malformed metrics JSON is a per-replay failure, not an exception out of
-    `run_one`; a bug inside `extract` itself still propagates."""
-
     def setUp(self):
         self.replay = self.tmp() / "match.vrf"
         self.replay.write_bytes(b"fixture")
@@ -417,10 +378,7 @@ class MalformedMetricsTests(TempDirTestCase):
                 guard.run_one("13.02", self.replay, Path("exe"))
 
 
-#: Stand-ins for the three stages `run_one` shells out to: a file named
-#: `export` run under `sys.executable` (see test_validate_corpus's
-#: FAKE_VALIDATE_SCRIPT), and `.py` files patched onto `guard.BUNDLE_TOOL` /
-#: `guard.COMPUTE_METRICS`.
+# Fake the three child processes while retaining real filesystem boundaries.
 FAKE_EXPORT_SCRIPT = '''\
 import sys
 from pathlib import Path
@@ -439,8 +397,6 @@ out.mkdir(parents=True, exist_ok=True)
 print("bundle ok")
 '''
 
-#: Copies the metrics.json the test staged (its path in an inherited
-#: environment variable) to `-o`, so one fake plays every scenario.
 FAKE_METRICS_SCRIPT = '''\
 import os
 import shutil
@@ -454,9 +410,6 @@ print("metrics ok")
 
 
 class RunOneScratchTests(TempDirTestCase):
-    """The scratch prefix is fixed, so a custom baseline build key is data,
-    never a path component."""
-
     def setUp(self):
         self.replay = self.tmp() / "match.vrf"
         self.replay.write_bytes(b"fixture")
@@ -478,9 +431,6 @@ class RunOneScratchTests(TempDirTestCase):
 
 
 class MainWiringTests(TempDirTestCase):
-    """`main()` must call the pure functions above and act on them before
-    deciding an exit code."""
-
     def setUp(self):
         self.root = self.tmp()
         (self.root / "export").write_text(FAKE_EXPORT_SCRIPT, encoding="utf-8")
@@ -500,21 +450,27 @@ class MainWiringTests(TempDirTestCase):
     def stage_metrics(self, metrics: dict) -> None:
         staged = self.root / "desired_metrics.json"
         staged.write_text(json.dumps(metrics), encoding="utf-8")
-        os.environ["VRFKIT_TEST_DESIRED_METRICS"] = str(staged)
-        self.addCleanup(os.environ.pop, "VRFKIT_TEST_DESIRED_METRICS", None)
+        self.enterContext(mock.patch.dict(os.environ, VRFKIT_TEST_DESIRED_METRICS=str(staged)))
 
-    def run_main(self, extra_args=()):
-        code, out, _ = run_cli(guard.main, "--exe", sys.executable, "--only", "test", "--jobs", "1",
-                               *extra_args, prog="check_metrics_baseline.py", merged=True)
-        return code, out
+    def run_main(self, baseline, *args, encoding=None, selection=("--only", "test")):
+        code, output, _ = run_cli(guard.main, "--exe", sys.executable, *selection, "--jobs", "1",
+                                  "--baseline", baseline, *args, prog="check_metrics_baseline.py",
+                                  merged=True, encoding=encoding)
+        return code, output
+
+    def run_custom(self, baseline, *args, encoding=None):
+        return self.run_main(baseline, *args, selection=(), encoding=encoding)
+
+    def baseline(self):
+        path = self.root / "baseline.json"
+        path.write_text(json.dumps({"metrics": {"test": guard.extract(RAW_METRICS)}}), encoding="utf-8")
+        return path
 
     def test_a_healthy_run_matching_the_baseline_exits_zero(self):
         self.stage_metrics(RAW_METRICS)
-        baseline = self.root / "baseline.json"
-        baseline.write_text(json.dumps(
-            {"metrics": {"test": guard.extract(RAW_METRICS)}}), encoding="utf-8")
+        baseline = self.baseline()
 
-        code, output = self.run_main(["--baseline", str(baseline)])
+        code, output = self.run_main(baseline)
 
         self.assertEqual(code, 0, output)
 
@@ -523,18 +479,14 @@ class MainWiringTests(TempDirTestCase):
         original = b'{"metrics": {}}'
         baseline.write_bytes(original)
         with mock.patch.object(guard, "ThreadPoolExecutor") as workers:
-            code, output = self.run_main(["--baseline", baseline, "--update",
-                                          "--only", "unknown-b", "--only", "unknown-a"])
+            code, output = self.run_main(baseline, "--update",
+                                          "--only", "unknown-b", "--only", "unknown-a")
         self.assertEqual(code, 2, output)
         self.assertIn("unknown-a, unknown-b", output)
         workers.assert_not_called()
         self.assertEqual(baseline.read_bytes(), original)
 
     def test_an_invariant_violation_fails_the_run_and_refuses_to_update(self):
-        """The headline case: R1/R2 fire (see `InvariantTests`), and `main()`
-        must both exit non-zero AND leave the baseline untouched under
-        `--update` -- pinning a broken run would make the NEXT clean run look
-        like drift instead of a fix."""
         broken = dict(RAW_METRICS)
         broken["objective"] = {"round_count": 0, "team_score": {}}
         broken["economy_detail"] = {"rounds": 0}
@@ -543,7 +495,7 @@ class MainWiringTests(TempDirTestCase):
         original = json.dumps({"metrics": {}})
         baseline.write_text(original, encoding="utf-8")
 
-        code, output = self.run_main(["--baseline", str(baseline), "--update"])
+        code, output = self.run_main(baseline, "--update")
 
         self.assertEqual(code, 1, output)
         self.assertIn("R1", output)
@@ -556,7 +508,7 @@ class MainWiringTests(TempDirTestCase):
         original = json.dumps({"metrics": {}})
         baseline.write_text(original, encoding="utf-8")
         with mock.patch.object(guard, "_run_builds", return_value=({}, ["test: export exited 1"])):
-            code, output = self.run_main(["--baseline", str(baseline), "--update"])
+            code, output = self.run_main(baseline, "--update")
         self.assertEqual(code, 1, output)
         self.assertIn("export exited 1", output)
         self.assertEqual(baseline.read_text(encoding="utf-8"), original)
@@ -569,33 +521,24 @@ class MainWiringTests(TempDirTestCase):
         baseline.write_text(json.dumps({"metrics": {"test": stored}}),
                             encoding="utf-8")
 
-        code, output = self.run_main(["--baseline", str(baseline)])
+        code, output = self.run_main(baseline)
 
         self.assertEqual(code, 1, output)
         self.assertIn("drifted", output)
         self.assertIn("kills", output)
 
     def test_a_renamed_per_player_counter_fails_the_pipeline(self):
-        """Reported like any other failed stage, with the counter named,
-        not read as 0 and compared with the baseline."""
         renamed = copy.deepcopy(RAW_METRICS)
         renamed["combat"]["per_player"]["p1"]["kill_count"] = (
             renamed["combat"]["per_player"]["p1"].pop("kills"))
         self.stage_metrics(renamed)
-        baseline = self.root / "baseline.json"
-        baseline.write_text(json.dumps({"metrics": {"test": guard.extract(RAW_METRICS)}}),
-                            encoding="utf-8")
+        baseline = self.baseline()
 
-        code, output = self.run_main(["--baseline", str(baseline)])
+        code, output = self.run_main(baseline)
 
         self.assertEqual(code, 1, output)
         self.assertIn("PIPELINE FAILED", output)
         self.assertIn("'kills'", output)
-
-    def run_custom(self, *args, encoding=None):
-        code, out, _ = run_cli(guard.main, "--exe", sys.executable, "--jobs", "1", *args,
-                               prog="check_metrics_baseline.py", merged=True, encoding=encoding)
-        return code, out
 
     def test_a_custom_baseline_supplies_its_own_replays(self):
         self.stage_metrics(RAW_METRICS)
@@ -603,11 +546,10 @@ class MainWiringTests(TempDirTestCase):
         baseline.write_text(json.dumps({"replays": {"custom": str(self.replay)},
                                         "metrics": {"custom": guard.extract(RAW_METRICS)}}),
                             encoding="utf-8")
-        # The module default names only "test": before the fix `--only custom` was unknown.
-        code, output = self.run_custom("--baseline", str(baseline), "--only", "custom")
+        code, output = self.run_custom(baseline, "--only", "custom")
         self.assertEqual(code, 0, output)
         self.assertIn("custom", output)
-        code, output = self.run_custom("--baseline", str(baseline), "--only", "test")
+        code, output = self.run_custom(baseline, "--only", "test")
         self.assertEqual(code, 2, output)
         self.assertIn("unknown build(s): test; known: ['custom']", output)
 
@@ -618,7 +560,7 @@ class MainWiringTests(TempDirTestCase):
         for document in ({"replays": replays}, {"replays": replays, "metrics": {}}):
             with self.subTest(document=document):
                 baseline.write_text(json.dumps(document), encoding="utf-8")
-                code, output = self.run_custom("--baseline", str(baseline), "--update")
+                code, output = self.run_custom(baseline, "--update")
                 self.assertEqual(code, 0, output)
                 written = json.loads(baseline.read_bytes())
                 self.assertEqual(written["replays"], replays)
@@ -637,7 +579,7 @@ class MainWiringTests(TempDirTestCase):
             baseline.write_bytes(original)
             with self.subTest(name=name, label=label), mock.patch.object(
                     guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as run:
-                code, output = self.run_main(["--baseline", baseline, "--update"])
+                code, output = self.run_main(baseline, "--update")
                 self.assertEqual(code, 2, output)
                 self.assertIn(f"replays.{name} must name a .vrf file", output)
                 run.assert_not_called()
@@ -658,7 +600,7 @@ class MainWiringTests(TempDirTestCase):
             with self.subTest(build=build, record=record), mock.patch.object(guard, "ThreadPoolExecutor") as workers:
                 original = json.dumps({"replays": replays, "metrics": {build: record}}).encode()
                 baseline.write_bytes(original)
-                code, output = self.run_main(["--baseline", baseline, "--update"])
+                code, output = self.run_main(baseline, "--update")
                 self.assertEqual(code, 2, output)
                 self.assertIn(f"metrics.{build}", output)
                 self.assertEqual(baseline.read_bytes(), original)
@@ -670,7 +612,7 @@ class MainWiringTests(TempDirTestCase):
         stored = {"test": {"kills": False}, "other": HEALTHY}
         baseline.write_text(json.dumps({"replays": replays, "metrics": stored}), encoding="utf-8")
         with mock.patch.object(guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")):
-            code, output = self.run_main(["--baseline", baseline, "--update"])
+            code, output = self.run_main(baseline, "--update")
         self.assertEqual(code, 0, output)
         written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(written["metrics"], {"test": guard.extract(RAW_METRICS), "other": HEALTHY})
@@ -681,7 +623,7 @@ class MainWiringTests(TempDirTestCase):
         baseline = self.root / "missing_team.json"
         baseline.write_text(json.dumps({"metrics": {"test": guard.extract(fresh)}}), encoding="utf-8")
         with mock.patch.object(guard, "run_pipeline", return_value=(fresh, "ok", "")):
-            code, output = self.run_main(["--baseline", baseline])
+            code, output = self.run_main(baseline)
         self.assertEqual(code, 1, output)
         self.assertIn("team_score", output)
 
@@ -691,7 +633,7 @@ class MainWiringTests(TempDirTestCase):
         original = json.dumps({"replays": replays, "metrics": {"other": dict(HEALTHY, rounds_rpc=0)}})
         baseline.write_text(original, encoding="utf-8")
         with mock.patch.object(guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")) as work:
-            code, output = self.run_main(["--baseline", baseline, "--update"])
+            code, output = self.run_main(baseline, "--update")
         self.assertEqual(code, 2, output)
         self.assertIn("R2", output)
         self.assertEqual(baseline.read_text(encoding="utf-8"), original)
@@ -704,13 +646,12 @@ class MainWiringTests(TempDirTestCase):
         baseline = self.root / "fresh.json"
         baseline.write_text(original, encoding="utf-8")
         with mock.patch.object(guard, "run_pipeline", return_value=(fresh, "ok", "")):
-            code, output = self.run_main(["--baseline", baseline, "--update"])
+            code, output = self.run_main(baseline, "--update")
         self.assertEqual(code, 1, output)
         self.assertIn("team_score", output)
         self.assertEqual(baseline.read_text(encoding="utf-8"), original)
 
     def test_a_stored_windows_label_resolves_by_separator_without_rewriting_its_key(self):
-        """Resolve the pinned directory separately from the bare replay root."""
         self.stage_metrics(RAW_METRICS)
         corpus = self.root / "vrfkit" / "baseline-corpora" / "build_test"
         corpus.mkdir(parents=True)
@@ -721,7 +662,7 @@ class MainWiringTests(TempDirTestCase):
                             encoding="utf-8")
         with mock.patch.dict(os.environ, {"VRFKIT_SYNTHETIC_ROOT": str(self.root),
                                           "VRFKIT_CORPUS_DIR": str(self.root / "other")}):
-            code, output = self.run_custom("--baseline", str(baseline), "--update")
+            code, output = self.run_custom(baseline, "--update")
         self.assertEqual(code, 0, output)
         written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(written["replays"], {"test": label})
@@ -730,8 +671,7 @@ class MainWiringTests(TempDirTestCase):
     def test_update_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "baseline-\uacb0\uacfc.json"
-        code, output = self.run_custom(
-            "--baseline", str(baseline), "--only", "test", "--update", encoding="cp1252")
+        code, output = self.run_custom(baseline, "--only", "test", "--update", encoding="cp1252")
         self.assertEqual(code, 0, output)
         self.assertTrue(baseline.is_file())
         self.assertIn("\\uacb0\\uacfc.json", output)
@@ -739,7 +679,7 @@ class MainWiringTests(TempDirTestCase):
     def test_a_baseline_without_replays_falls_back_to_the_default_map(self):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "fresh.json"   # not yet written: --update creates it
-        code, output = self.run_custom("--baseline", str(baseline), "--only", "test", "--update")
+        code, output = self.run_custom(baseline, "--only", "test", "--update")
         self.assertEqual(code, 0, output)
         self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["replays"],
                          {"test": str(self.replay)})
@@ -749,18 +689,18 @@ class MainWiringTests(TempDirTestCase):
             baseline = self.root / "bad.json"
             baseline.write_text(json.dumps({"replays": bad, "metrics": {}}), encoding="utf-8")
             with self.subTest(replays=bad):
-                code, output = self.run_custom("--baseline", str(baseline))
+                code, output = self.run_custom(baseline)
                 self.assertEqual(code, 2, output)
                 self.assertIn("`replays` must map build to a replay path", output)
         baseline.write_text("[1]", encoding="utf-8")
-        code, output = self.run_custom("--baseline", str(baseline))
+        code, output = self.run_custom(baseline)
         self.assertEqual(code, 2, output)
         self.assertIn("is not a JSON object", output)
 
     def test_a_build_without_a_replay_path_fails_instead_of_crashing(self):
         baseline = self.root / "custom.json"
         baseline.write_text(json.dumps({"replays": {"custom": ""}, "metrics": {}}), encoding="utf-8")
-        code, output = self.run_custom("--baseline", str(baseline))
+        code, output = self.run_custom(baseline)
         self.assertEqual(code, 1, output)
         self.assertIn("no replay path is configured", output)
         self.assertNotIn("Traceback", output)
@@ -770,7 +710,7 @@ class MainWiringTests(TempDirTestCase):
         for jobs in ("0", "-1"):
             with self.subTest(jobs=jobs), mock.patch.object(guard, "ThreadPoolExecutor") as pool:
                 with self.assertRaises(SystemExit) as raised:
-                    self.run_main(["--jobs", jobs, "--baseline", str(self.root / "new.json"), "--update"])
+                    self.run_main(self.root / "new.json", "--jobs", jobs, "--update")
                 self.assertEqual(raised.exception.code, 2)
                 pool.assert_not_called()
 
@@ -779,7 +719,7 @@ class MainWiringTests(TempDirTestCase):
         baseline = self.root / "does-not-exist.json"
         with mock.patch.object(guard, "run_pipeline",
                                return_value=(None, "export", "should not run")) as run:
-            code, output = self.run_main(["--baseline", str(baseline)])
+            code, output = self.run_main(baseline)
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
         run.assert_not_called()
@@ -790,7 +730,7 @@ class MainWiringTests(TempDirTestCase):
             with self.subTest(stored=stored), mock.patch.object(
                     guard, "run_pipeline", return_value=(copy.deepcopy(RAW_METRICS), "ok", "")) as run:
                 baseline.write_text(json.dumps(stored), encoding="utf-8")
-                code, output = self.run_custom("--baseline", str(baseline))
+                code, output = self.run_custom(baseline)
                 run.assert_not_called()
                 self.assertEqual(code, 2, output)
                 self.assertIn("missing metrics", output)
@@ -800,7 +740,7 @@ class MainWiringTests(TempDirTestCase):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "baseline.json"
         baseline.write_text('{"metrics":{}}', encoding="utf-8")
-        code, output = self.run_custom("--baseline", str(baseline))
+        code, output = self.run_custom(baseline)
         self.assertEqual(code, 1, output)
         self.assertIn("absent from the baseline", output)
 
@@ -813,7 +753,7 @@ class MainWiringTests(TempDirTestCase):
             for extra in ((), ("--update",)):
                 with self.subTest(bad=bad, extra=extra):
                     baseline.write_text(bad, encoding="utf-8")
-                    code, output = self.run_custom("--baseline", str(baseline), *extra)
+                    code, output = self.run_custom(baseline, *extra)
                     self.assertEqual(code, 2, output)
                     self.assertNotIn("Traceback", output)
                     self.assertEqual(baseline.read_text(encoding="utf-8"), bad)
@@ -823,7 +763,7 @@ class MainWiringTests(TempDirTestCase):
         baseline = self.root / "baseline.json"
         baseline.write_text(json.dumps({"metrics": {}}), encoding="utf-8")
 
-        code, output = self.run_main(["--baseline", str(baseline)])
+        code, output = self.run_main(baseline)
 
         self.assertEqual(code, 1, output)
         self.assertIn("did not complete the pipeline", output)
