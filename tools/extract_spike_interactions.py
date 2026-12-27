@@ -31,7 +31,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
-from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
+from domain_lifetimes import END_OF_PACKET, actor_boundaries, channel_matches, lifetime_index
 from domain_report import closed_counts
 from export_scan import SITE_LETTERS, bomb_destinations, plant_site_evidence, read_round_starts
 from player_identity import load_player_bodies, pending_bodies
@@ -89,6 +89,7 @@ COUNT_KEYS = (
     "plant sites from default A",
     "truncated BombPlantedRPC calls",
     "TimedBomb rows without a usable value", "TimedBomb rows with a non-finite value",
+    "TimedBomb rows outside the actor scope", "TimedBomb rows without channel evidence",
     "defuse starts that superseded an open attempt", "defuse restarts recovered from paired RPCs",
     "same-millisecond defuses recovered from paired RPCs",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
@@ -197,17 +198,20 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
                    section_at_end=bomb["section"], time_remaining_at_end=bomb["remaining"])
 
 
-def _scan(export: Path, counts: Counter, events, pending, beeps=None) -> tuple:
+def _scan(export: Path, counts: Counter, events, channels, pending, beeps=None) -> tuple:
     """`(calls, effects, bombs, defuses, planted_at_site, instigators)` of fields.parquet."""
     calls, open_calls, effects = [], {}, []
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    columns = [*_COLUMNS, "channel_index", "handle", "compatible_checksum"] if beeps else _COLUMNS
-    rows = iter_selected(export / "fields.parquet", columns, _with_beeps if beeps else _mask, require_columns=True,
+    columns = [*_COLUMNS, "channel_index"]
+    if beeps:
+        columns += ["handle", "compatible_checksum"]
+    rows = iter_selected(export / "fields.parquet", columns, _with_beeps if beeps else _mask,
+                         require_columns=columns if beeps else _COLUMNS,
                          text_columns=("group_path", "field_name"), collect=(pending,))
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
-        first_call, writes = len(calls), []
+        first_call, writes, scoped = len(calls), [], True
         for ordinal, row in frame:
             require_field_keys(ordinal, row)
             packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
@@ -228,13 +232,24 @@ def _scan(export: Path, counts: Counter, events, pending, beeps=None) -> tuple:
                                 "destination_net_guid": row["actor_net_guid"], "location": location})
             else:
                 guid = row["actor_net_guid"]
-                index = lifetime_index(events.get(guid, ()), (time_ms, packet, ordinal))
+                position = time_ms, packet, ordinal
+                history = events.get(guid, ())
+                index = lifetime_index(history, position)
+                match = channel_matches(channels.get(guid, ()), position, row.get("channel_index"))
+                if (group != spike_clock.BOMB or row["object_net_guid"] is not None or match is False
+                        or not guid or guid & 1 or not index or history[index - 1][1:] != ("open", spike_clock.BOMB)):
+                    counts["TimedBomb rows outside the actor scope"] += 1
+                    scoped = False
+                    if beeps and name == spike_clock.TIMER:
+                        raise InputError("incorrect timed bomb clock owner")
+                    continue
+                counts["TimedBomb rows without channel evidence"] += match is None
                 row["lifetime"] = guid, index
                 row["value"] = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
                 if beeps and name == spike_clock.TIMER:
                     beeps.clock(ordinal, row)
                 writes.append((ordinal, row))
-        if first_call < len(calls):
+        if scoped and first_call < len(calls):
             _restart(calls[first_call:], writes, events, bombs, defuses, counts)
         for _, row in writes:
             _bomb_row(row, bombs, defuses, planted_at_site, counts)
@@ -319,12 +334,13 @@ def build(export: Path, *, with_beeps=False) -> dict:
     pending = pending_bodies()
     starts, round_numbers = read_round_starts(export)
 
-    events = actor_boundaries(export / "actors.parquet")
+    channels = defaultdict(list)
+    events = actor_boundaries(export / "actors.parquet", channels=channels)
     spawns = {(guid, index): position[0] for guid, history in events.items()
               for index, (position, event, path) in enumerate(history, 1)
-              if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX)}
+              if guid and not guid & 1 and event == "open" and path == spike_clock.BOMB}
     beeps = spike_clock.Beeps.read(export, manifest) if with_beeps else None
-    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events, pending, beeps)
+    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events, channels, pending, beeps)
     bodies = load_player_bodies(export, manifest, pending=pending).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     _close_open_defuses(bombs, events, counts)
@@ -411,7 +427,7 @@ def _active_bomb(history, index, first):
     if not index or lifetime_index(history, at) != index:
         return False
     _, event, path = history[index - 1]
-    return event == "open" and (path or "").endswith(TIMED_BOMB_SUFFIX)
+    return event == "open" and path == spike_clock.BOMB
 
 
 def _instant_reset(calls, fields, history, index):
@@ -436,7 +452,7 @@ def _tap(start, stop, writes, events, bombs, defuses, counts):
     key = row["lifetime"]
     bomb = bombs.get(key)
     if (not bomb or bomb["open"] or bomb["completed"] or row["field_name"] != "TimeRemainingToExplode"
-            or row["object_net_guid"] is not None or not valid_window(row["raw_bits"], row["bit_count"], 64)
+            or not valid_window(row["raw_bits"], row["bit_count"], 64)
             or not start["last_order"] < stop["order"] <= stop["last_order"] < i
             or not start["packet_id"] < stop["packet_id"] < row["packet_id"]
             or not _active_bomb(events.get(key[0], ()), key[1], start)):
