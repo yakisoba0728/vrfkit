@@ -397,6 +397,33 @@ def read_parquet(path):
         return source.read()
 
 
+@contextlib.contextmanager
+def edit_rows(path):
+    """Edit a fixture's rows in order without changing the Arrow schema."""
+    table = read_parquet(path)
+    rows = table.to_pylist()
+    yield rows
+    write_rows(path, rows, table.schema)
+
+
+def insert_row_copy(path, source, *, at=None, **changes):
+    """Insert a modified copy without recoding the other rows."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = read_parquet(path)
+    if at is None:
+        at = len(table)
+    if not 0 <= at <= len(table) or not 0 <= source < len(table):
+        raise IndexError((source, at))
+    row, = table.slice(source, 1).to_pylist()
+    unknown = changes.keys() - row.keys()
+    if unknown:
+        raise KeyError(sorted(unknown))
+    copy = pa.Table.from_pylist([row | changes], schema=table.schema)
+    pq.write_table(pa.concat_tables([table.slice(0, at), copy, table.slice(at)]), path)
+
+
 def replace_column_value(path, name, value):
     """Replace a fixture column with one value and its inferred Arrow type."""
     import pyarrow as pa
