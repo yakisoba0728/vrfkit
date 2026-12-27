@@ -577,9 +577,16 @@ mod tests {
         archive(guids.len() as u32, &body, frame)
     }
 
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Stop {
+        Guid,
+        Group,
+        Field,
+    }
+
     #[derive(Default, Debug, PartialEq, Eq)]
     struct RecordingSink {
-        stop_on_guid: bool,
+        stop: Option<Stop>,
         guids: Vec<GuidEvent>,
         groups: Vec<(u32, u32, String, u32)>,
         fields: Vec<FieldEvent>,
@@ -605,10 +612,7 @@ mod tests {
                 name_index,
                 flags,
             ));
-            if self.stop_on_guid {
-                return Err("stop");
-            }
-            Ok(())
+            self.check(Stop::Guid)
         }
 
         fn on_export_group(
@@ -624,7 +628,7 @@ mod tests {
                 group_path.to_owned(),
                 declared_slots,
             ));
-            Ok(())
+            self.check(Stop::Group)
         }
 
         fn on_export_field(
@@ -654,7 +658,7 @@ mod tests {
                 number,
             ));
             assert_eq!(checksum, 0xdead_beef);
-            Ok(())
+            self.check(Stop::Field)
         }
     }
 
@@ -690,9 +694,16 @@ mod tests {
     }
 
     impl RecordingSink {
-        fn stopping() -> Self {
+        fn check(&self, seen: Stop) -> core::result::Result<(), &'static str> {
+            if self.stop == Some(seen) {
+                return Err("stop");
+            }
+            Ok(())
+        }
+
+        fn stopping(stop: Stop) -> Self {
             Self {
-                stop_on_guid: true,
+                stop: Some(stop),
                 ..Self::default()
             }
         }
@@ -727,7 +738,7 @@ mod tests {
             &[0xA5],
         );
         let mut cache = NetGuidCache::new();
-        let mut sink = RecordingSink::stopping();
+        let mut sink = RecordingSink::stopping(Stop::Guid);
         let error = read_checkpoint_tables_with_sink(&archive, &mut cache, &mut sink).unwrap_err();
 
         assert!(matches!(error, CheckpointReadError::Sink("stop")));
@@ -735,6 +746,43 @@ mod tests {
         assert!(cache.get_path_by_guid(7).is_none());
         assert!(cache.get_path_by_guid(8).is_none());
         assert_eq!(cache.group_count(), 0);
+    }
+
+    #[test]
+    fn observer_rejection_leaves_the_group_or_field_uncommitted() {
+        let archive = build(
+            &[(7, 0, Some("First"), 0)],
+            &[
+                ("Group", 1, 2, &[(0, "A", 0), (1, "B", 0)]),
+                ("Later", 2, 0, &[]),
+            ],
+            &[],
+        );
+        for stop in [Stop::Group, Stop::Field] {
+            let mut cache = NetGuidCache::new();
+            let mut sink = RecordingSink::stopping(stop);
+            let error =
+                read_checkpoint_tables_with_sink(&archive, &mut cache, &mut sink).unwrap_err();
+            assert!(matches!(error, CheckpointReadError::Sink("stop")));
+            assert_eq!(cache.get_path_by_guid(7), Some("First"));
+            assert_eq!(sink.guids.len(), 1);
+            assert_eq!(sink.groups, [(0, 1, "Group".into(), 2)]);
+            let field = usize::from(stop == Stop::Field);
+            assert_eq!(sink.fields.len(), field);
+            assert_eq!(cache.group_count(), field);
+            assert_eq!(cache.field_slot_count(), 2 * field);
+            if stop == Stop::Field {
+                assert_eq!(sink.fields[0].4, "A");
+                assert_eq!(
+                    cache
+                        .get_group_by_index(1)
+                        .unwrap()
+                        .populated_fields()
+                        .count(),
+                    0
+                );
+            }
+        }
     }
 
     #[test]
@@ -909,7 +957,7 @@ mod tests {
     fn path_budget_preserves_earlier_sink_error() {
         let archive = build(&[(7, 0, Some("AB"), 0), (8, 0, None, 0)], &[], &[]);
         let mut cache = NetGuidCache::new();
-        let mut sink = RecordingSink::stopping();
+        let mut sink = RecordingSink::stopping(Stop::Guid);
         let error = read_limited(&archive, &mut cache, &mut sink, 2).unwrap_err();
         assert!(matches!(error, CheckpointReadError::Sink("stop")));
         sink.assert_stopped();
@@ -1232,17 +1280,44 @@ mod tests {
 
     #[test]
     fn a_nonzero_reserved_word_is_an_error() {
-        let mut archive = build(&[], &[], &[]);
-        archive[8..12].copy_from_slice(&7u32.to_le_bytes());
-        let cache = rejected(
-            &archive,
-            SchemaError::CheckpointReservedWordSet {
-                offset: 8,
-                value: 7,
-            },
-        );
-        assert!(cache.net_guid_entries().is_empty());
-        assert_eq!(cache.group_count(), 0);
+        for offset in [4, 8, 12] {
+            let mut archive = build(&[], &[], &[]);
+            archive[offset..offset + 4].copy_from_slice(&7u32.to_le_bytes());
+            let cache = rejected(
+                &archive,
+                SchemaError::CheckpointReservedWordSet { offset, value: 7 },
+            );
+            assert!(cache.net_guid_entries().is_empty());
+            assert_eq!(cache.group_count(), 0);
+        }
+    }
+
+    #[test]
+    fn count_limits_precede_truncated_tables_and_do_not_register_entries() {
+        for (field, max, guid) in [
+            ("guid entries", 1_000_000u32, true),
+            ("export groups", 100_000, false),
+        ] {
+            for count in [max, max + 1, u32::MAX] {
+                let data = if guid {
+                    archive(count, &[], &[])
+                } else {
+                    archive(0, &count.to_le_bytes(), &[])
+                };
+                let mut cache = NetGuidCache::new();
+                let error = read_checkpoint_tables(&data, &mut cache).unwrap_err();
+                if count == max {
+                    assert!(matches!(error, SchemaError::Bitio(_)));
+                } else {
+                    assert_eq!(
+                        error,
+                        SchemaError::CheckpointCountOverflow { field, count, max }
+                    );
+                }
+                assert_eq!(cache.group_count(), 0);
+                assert!(cache.net_guid_entries().is_empty());
+            }
+        }
     }
 
     #[test]
