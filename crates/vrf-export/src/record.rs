@@ -107,7 +107,7 @@ impl FieldValue {
 /// A row can describe a field, an RPC, a parameter or a derived child.
 /// An unresolved ClassNetCache block also produces a row for its entire
 /// payload, even when the reader can recover individual RPCs within it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldRecord {
     /// Replay time in milliseconds when the packet was read.
     pub time_ms: u32,
@@ -184,7 +184,7 @@ impl FieldRecord {
 /// A single movement sample ready for export: one decoded move, nothing
 /// merged. Every field is set; a variant-0 move carries no velocity and gets
 /// 0.0. Use `move_type == 0` to distinguish that case.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovementRecord {
     /// Replay time in milliseconds when the packet was read.
     pub time_ms: u32,

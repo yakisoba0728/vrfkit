@@ -99,7 +99,7 @@ pub struct MovementContext {
 }
 
 /// Counts for one RPC, including its decoded prefix on [`crate::RpcDecodeReport`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RpcDecodeResult {
     /// Total moves decoded across all updates.
     pub total_moves: u32,

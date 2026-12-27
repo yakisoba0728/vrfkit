@@ -8,8 +8,8 @@ use std::convert::Infallible;
 
 use common::*;
 use vrfkit::{
-    CheckpointEvent, MovementWire, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords,
-    ValidationVerdict,
+    CheckpointEvent, FieldRecord, MovementProvenance, MovementRecord, MovementWire, ReadOptions,
+    ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary, ValidationVerdict,
 };
 
 const ACTOR: u32 = 3;
@@ -49,9 +49,7 @@ fn movement_rpc(input_body: &[bool]) -> BitWriter {
             .bit(false);
     }
     data.bits(0, 3);
-    // Native component envelope: movement, the absolute input-section end,
-    // and the component headers with an optional unresolved input body.
-    // No replay bytes are embedded.
+    // The input end is absolute within the native component.
     let input_end = data.len() + 16 + 8 + input_body.len();
     data.u16(input_end as u16)
         .u8(0xA3)
@@ -95,8 +93,7 @@ fn content_block(input_body: &[bool]) -> BitWriter {
         .serialized_int(0, 2)
         .int_packed(rpc.bit_len())
         .extend_bits(&rpc);
-    // Empty RPCs are legal and emit no movement. Nine bits per record can
-    // reach any residue modulo64, so the inverse only needs one word width.
+    // Empty RPCs advance nine bits, reaching every residue modulo 64.
     while plain.len() % 64 != 0 {
         plain.serialized_int(0, 2).int_packed(0);
     }
@@ -107,8 +104,7 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
     let block = content_block(input_body);
     let mut opened = BitWriter::new();
     opened.int_packed(ACTOR).extend_bits(&block);
-    // Empty packets create non-adjacent fragment IDs without changing the
-    // reliable sequence on channel2. An ordinary packet then checks reset.
+    // Skip packet IDs without breaking the channel sequence, then send a complete bunch.
     let packets = [
         reliable_packet(2, &opened[..8], true, Some((true, false))),
         vec![1],
@@ -138,41 +134,74 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
         CLASS,
         &refs,
     );
-    let mut result = replay_preamble();
-    result.extend(chunk(1, &replay_data(&frames, frames.len())));
-    result
+    replay_frames(&frames)
 }
 
-#[test]
-fn reader_delivers_paired_movement_provenance_after_real_partial_reassembly() {
-    let data = replay(&[]);
-    let mut observed = Vec::new();
+#[derive(Default, Debug, PartialEq)]
+struct Pass {
+    fields: Vec<FieldRecord>,
+    moves: Vec<(MovementRecord, MovementProvenance)>,
+}
+
+impl Pass {
+    fn record(&mut self, batch: ReplayRecords<'_>) {
+        assert!(batch.movement_wire.is_none());
+        assert_eq!(batch.movement.len(), batch.movement_provenance.len());
+        assert_eq!(batch.movement.len() as u64, batch.movement_count);
+        self.moves.extend(
+            batch
+                .movement
+                .iter()
+                .copied()
+                .zip(batch.movement_provenance.iter().copied()),
+        );
+        self.fields.extend_from_slice(batch.fields);
+    }
+
+    fn check_unresolved(&self) {
+        let rpc = movement_rpc(&[true]);
+        let expected = pack(&rpc);
+        let mut count = 0;
+        for field in &self.fields {
+            if field.field_name.as_deref() == Some(RPC) && field.bit_count > 0 {
+                assert_eq!(field.bit_count, rpc.bit_len());
+                assert_eq!(field.raw_bits.as_deref(), Some(expected.as_slice()));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        assert_eq!(self.moves.len(), 4);
+    }
+}
+
+fn read_main(input: &[bool]) -> (Pass, ReplaySummary) {
+    let mut observed = Pass::default();
     let mut movement_batches = 0;
     let summary = ReplayReader::new()
-        .read(&data, |event| {
+        .read(&replay(input), |event| {
             if let ReplayEvent::Records(batch) = event {
-                assert!(batch.movement_wire.is_none());
-                assert_eq!(batch.movement.len(), batch.movement_provenance.len());
-                if !batch.movement.is_empty() {
-                    movement_batches += 1;
-                }
-                for (movement, provenance) in batch.movement.iter().zip(batch.movement_provenance) {
-                    observed.push((*movement, *provenance));
-                }
+                observed.record(batch);
+                movement_batches += usize::from(!batch.movement.is_empty());
             }
             Ok::<(), Infallible>(())
         })
         .unwrap();
     assert_eq!(movement_batches, 2);
     assert_eq!(summary.movement_rows, 4);
-    assert_eq!(observed.len(), 4);
+    assert_eq!(observed.moves.len(), 4);
     assert_eq!(summary.packets, 7);
     assert_eq!(summary.network.partial_completed, 1);
     assert_eq!(summary.network.partial_errors, 0);
     assert_eq!(summary.network.lost_content_blocks(), 0);
-    assert_eq!(summary.decode_counters["movement_rpc_errors"], 0);
     assert_eq!(summary.block_verdict(), ValidationVerdict::Passed);
-    for (index, (movement, provenance)) in observed.iter().enumerate() {
+    (observed, summary)
+}
+
+#[test]
+fn reader_delivers_paired_movement_provenance_after_real_partial_reassembly() {
+    let (pass, summary) = read_main(&[]);
+    assert_eq!(summary.decode_counters["movement_rpc_errors"], 0);
+    for (index, (movement, provenance)) in pass.moves.iter().enumerate() {
         let move_index = (index % 2) as u32;
         let completion = if index < 2 { 5 } else { 6 };
         let initial = if index < 2 { 0 } else { 6 };
@@ -207,44 +236,9 @@ fn reader_delivers_paired_movement_provenance_after_real_partial_reassembly() {
 
 #[test]
 fn reader_preserves_the_whole_rpc_when_input_component_body_is_unresolved() {
-    let input_body = [true];
-    let rpc = movement_rpc(&input_body);
-    let expected_raw = pack(&rpc);
-    let data = replay(&input_body);
-    let mut fields = Vec::new();
-    let mut movement_rows = 0;
-    let summary = ReplayReader::new()
-        .read(&data, |event| {
-            if let ReplayEvent::Records(batch) = event {
-                assert_eq!(batch.movement.len(), batch.movement_provenance.len());
-                movement_rows += batch.movement.len();
-                fields.extend(
-                    batch
-                        .fields
-                        .iter()
-                        .filter(|field| {
-                            field.field_name.as_deref() == Some(RPC) && field.bit_count > 0
-                        })
-                        .cloned(),
-                );
-            }
-            Ok::<(), Infallible>(())
-        })
-        .unwrap();
-
-    // Both the reassembled RPC and the later ordinary RPC keep their decoded
-    // movement prefix plus every original raw bit of the unsupported body.
-    assert_eq!(movement_rows, 4);
-    assert_eq!(fields.len(), 2);
-    for field in fields {
-        assert_eq!(field.bit_count, rpc.bit_len());
-        assert_eq!(field.raw_bits.as_deref(), Some(expected_raw.as_slice()));
-    }
-    assert_eq!(summary.movement_rows, 4);
+    let (pass, summary) = read_main(&[true]);
+    pass.check_unresolved();
     assert_eq!(summary.decode_counters["movement_rpc_errors"], 2);
-    assert_eq!(summary.network.lost_content_blocks(), 0);
-    assert_eq!(summary.network.partial_errors, 0);
-    assert_eq!(summary.block_verdict(), ValidationVerdict::Passed);
 }
 
 fn with_snapshots(main: Vec<u8>) -> Vec<u8> {
@@ -308,9 +302,10 @@ fn movement_wire_is_optional_and_tracks_prefixes_in_each_pass() {
                         _ => return Ok::<(), Infallible>(()),
                     };
                     check_move_wire(batch, enabled);
-                    batches.push(format!(
-                        "{:?} {:?} {:?}",
-                        batch.fields, batch.movement, batch.movement_provenance
+                    batches.push((
+                        batch.fields.to_vec(),
+                        batch.movement.to_vec(),
+                        batch.movement_provenance.to_vec(),
                     ));
                     Ok(())
                 })
@@ -332,10 +327,8 @@ fn movement_wire_is_optional_and_tracks_prefixes_in_each_pass() {
 #[test]
 fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
     let combined = with_snapshots(replay(&[true]));
-    let mut main_moves = Vec::new();
-    let mut checkpoint_moves = [Vec::new(), Vec::new()];
-    let mut main_fields = Vec::new();
-    let mut checkpoint_fields = [Vec::new(), Vec::new()];
+    let mut main = Pass::default();
+    let mut snapshots = [Pass::default(), Pass::default()];
     let mut completed = Vec::new();
     let summary = ReplayReader
         .read_with_options(
@@ -343,32 +336,12 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
             ReadOptions::default().with_checkpoints(true),
             |event| {
                 match event {
-                    ReplayEvent::Records(batch) => {
-                        main_moves.extend(
-                            batch
-                                .movement
-                                .iter()
-                                .zip(batch.movement_provenance)
-                                .map(|(a, b)| (*a, *b)),
-                        );
-                        main_fields.extend_from_slice(batch.fields);
-                    }
+                    ReplayEvent::Records(batch) => main.record(batch),
                     ReplayEvent::Checkpoint(CheckpointEvent::Records {
                         checkpoint,
                         records,
                         ..
-                    }) => {
-                        let index = checkpoint.identity.checkpoint_index as usize;
-                        assert_eq!(records.movement.len(), records.movement_provenance.len());
-                        checkpoint_moves[index].extend(
-                            records
-                                .movement
-                                .iter()
-                                .zip(records.movement_provenance)
-                                .map(|(a, b)| (*a, *b)),
-                        );
-                        checkpoint_fields[index].extend_from_slice(records.fields);
-                    }
+                    }) => snapshots[checkpoint.identity.checkpoint_index as usize].record(records),
                     ReplayEvent::Checkpoint(CheckpointEvent::Summary(summary)) => {
                         completed.push(summary.clone())
                     }
@@ -378,36 +351,12 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
             },
         )
         .unwrap();
-    assert_eq!(main_moves.len(), 4);
-    // Exact raw rows, so the checkpoint equality below carries preservation
-    // into both snapshots instead of comparing two equally lossy passes.
-    let rpc = movement_rpc(&[true]);
-    let expected_raw = pack(&rpc);
-    let raw_rpcs: Vec<_> = main_fields
-        .iter()
-        .filter(|field| field.field_name.as_deref() == Some(RPC) && field.bit_count > 0)
-        .collect();
-    assert_eq!(
-        raw_rpcs.len(),
-        2,
-        "unresolved input body must retain raw RPCs"
-    );
-    for field in raw_rpcs {
-        assert_eq!(field.bit_count, rpc.bit_len());
-        assert_eq!(field.raw_bits.as_deref(), Some(expected_raw.as_slice()));
-    }
+    main.check_unresolved();
     assert_eq!(summary.checkpoints.movement_rows, 8);
     check_diagnostic_counts(&combined, summary.checkpoints);
     assert_eq!(completed.len(), 2);
-    for index in 0..2 {
-        assert_eq!(
-            format!("{:?}", checkpoint_moves[index]),
-            format!("{main_moves:?}")
-        );
-        assert_eq!(
-            format!("{:?}", checkpoint_fields[index]),
-            format!("{main_fields:?}")
-        );
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        assert_eq!(snapshot, &main);
         assert_eq!(completed[index].movement_rows, 4);
         assert_eq!(completed[index].decode_counters, summary.decode_counters);
         assert_eq!(
@@ -474,7 +423,7 @@ fn count_only_preserves_every_prefix_field_and_checkpoint_total() {
                     assert_eq!(batch.movement.len(), n);
                     assert_eq!(batch.movement_provenance.len(), n);
                     check_move_wire(batch, wire);
-                    batches.push((scope, batch.movement_count, format!("{:?}", batch.fields)));
+                    batches.push((scope, batch.movement_count, batch.fields.to_vec()));
                     Ok(())
                 })
                 .unwrap();
