@@ -2,7 +2,8 @@
 
 Includes the engagement report from the same scan. NetGUIDs are local to
 this export. A zero is a count of observations, never a substitute for a
-missing scoreboard value. See receipt.json for coverage and losses.
+missing scoreboard value. Version 1 counts all starts in played_rounds.
+Use confirmed_played_rounds and confirmed_teams for completed results only.
 """
 from __future__ import annotations
 
@@ -36,11 +37,12 @@ LAST_COLUMNS = tuple(prefix + key for key in (*SCORES.values(), "score")
 IDENTITY = [("player_state_net_guid", pa.uint32()), ("team", pa.string())]
 PLAYER_ROUNDS = pa.schema([("round_number", pa.int32()), *IDENTITY, ("role", pa.string()),
                            ("body_at_buy_end", pa.uint32()), ("team_won", pa.bool_()), *METRIC_COLUMNS,
-                           ("has_played_result", pa.bool_())])
+                           ("has_played_result", pa.bool_()), ("confirmed_team_won", pa.bool_())])
 PLAYERS = pa.schema([*IDENTITY, ("rounds_with_body", pa.int64()), ("attacking_rounds", pa.int64()),
                      ("defending_rounds", pa.int64()), *METRIC_COLUMNS,
                      *((key, pa.int64()) for key in LAST_COLUMNS),
-                     ("score_per_played_round", pa.float64())])
+                     ("score_per_played_round", pa.float64()), ("score_per_confirmed_round", pa.float64()),
+                     ("confirmed_attacking_rounds", pa.int64()), ("confirmed_defending_rounds", pa.int64())])
 ROUND_FIELDS = {
     "round_number": pa.int32(), "start_ms": pa.uint32(), "buy_end_ms": pa.uint32(),
     "post_round_ms": pa.uint32(), "winning_team": pa.string(), "winning_role": pa.string(),
@@ -55,11 +57,13 @@ ROUND_FIELDS = {
     "opening_team": pa.string(), "opening_team_won": pa.bool_(), "live_enemy_kills": pa.int64(),
     "live_deaths": pa.int64(), "trades": pa.int64(), "last_player_gap": pa.string(),
     "ceremony": pa.string(), "unlinked_live_death": pa.bool_(),
-    **dict.fromkeys(ultimates.ROUND_METRICS, pa.int64()),
-    **SITE_FIELDS, **RESULT_FIELDS,
+    **dict.fromkeys((*ultimates.METRICS, "live_ultimate_events"), pa.int64()),
 }
+ADDITIONAL_FIELDS = {"live_distinct_ultimate_payloads": pa.int64(), **SITE_FIELDS, **RESULT_FIELDS}
 ROUNDS = pa.schema([*ROUND_FIELDS.items(), ("clutch_player", pa.uint32()), ("transition_type", pa.int32()),
-                    ("teams_on_match_point", pa.list_(pa.int32())), ("penalized_players", pa.list_(pa.uint32()))])
+                    ("teams_on_match_point", pa.list_(pa.int32())), ("penalized_players", pa.list_(pa.uint32())),
+                    *ADDITIONAL_FIELDS.items(), ("confirmed_opening_team_won", pa.bool_()),
+                    ("confirmed_post_plant_outcome", pa.string())])
 
 
 def _metrics():
@@ -69,11 +73,17 @@ def _metrics():
 def _round(item):
     transition = item["transition_to_round"] or {}
     penalties = item["penalty_updates"]
-    return {**{k: item[k] for k in ROUND_FIELDS},
-            "clutch_player": (item["clutch_award"] or {}).get("player_state_net_guid"),
-            "transition_type": transition.get("type_code"),
-            "teams_on_match_point": transition.get("teams_on_match_point"),
-            "penalized_players": sorted({p for patch in penalties for p in patch["players"]}) if penalties else None}
+    row = {k: item[k] for k in (*ROUND_FIELDS, *ADDITIONAL_FIELDS)}
+    row.update(clutch_player=(item["clutch_award"] or {}).get("player_state_net_guid"),
+               transition_type=transition.get("type_code"), teams_on_match_point=transition.get("teams_on_match_point"),
+               penalized_players=sorted({p for patch in penalties for p in patch["players"]}) if penalties else None,
+               confirmed_opening_team_won=item["opening_team_won"],
+               confirmed_post_plant_outcome=item["post_plant_outcome"])
+    if not row["has_played_result"]:
+        # The v1 projections compare the transmitted winner on every started row.
+        row["opening_team_won"] = engagements._winner(row, row["opening_team"], confirmed=False)
+        row["post_plant_outcome"] = engagements.plant_outcome(row, row["winning_role"])
+    return row
 
 
 def _scores(data, diagnostics):
@@ -109,7 +119,8 @@ def _player_rounds(item, row, states, diagnostics):
         table[state] = {"round_number": item["round_number"], "player_state_net_guid": state,
                         "team": team.get("name"), "role": team.get("role"),
                         "body_at_buy_end": (player.get("body") or {}).get("character_net_guid"),
-                        "team_won": engagements._winner(item, team.get("name")),
+                        "team_won": engagements._winner(row, team.get("name"), confirmed=False),
+                        "confirmed_team_won": engagements._winner(item, team.get("name")),
                         "has_played_result": item["has_played_result"], **_metrics()}
     if item["first_contact_damager"] is not None:
         first = table[item["first_contact_damager"]]
@@ -119,7 +130,7 @@ def _player_rounds(item, row, states, diagnostics):
     if item["opening_killer"] is not None:
         opener = table[item["opening_killer"]]
         opener["opening_kills"] = 1
-        opener["opening_team_wins"] = int(item["opening_team_won"] is True)
+        opener["opening_team_wins"] = int(row["opening_team_won"] is True)
         loss = table[item["opening_victim"]]
         loss["opening_deaths"] = 1
         if item["opening_trade_player"] is not None:
@@ -176,11 +187,14 @@ def _players(by_round, states, scores, diagnostics):
             diagnostics[f"unknown_{label}_counter"] += "last_" + label + "s" not in latest
         yield {"player_state_net_guid": state, "team": team,
                "rounds_with_body": sum(r["body_at_buy_end"] is not None for r in rows),
-               "attacking_rounds": sum(r["role"] == "attacker" for r in played),
-               "defending_rounds": sum(r["role"] == "defender" for r in played),
+               "attacking_rounds": sum(r["role"] == "attacker" for r in rows),
+               "defending_rounds": sum(r["role"] == "defender" for r in rows),
+               "confirmed_attacking_rounds": sum(r["role"] == "attacker" for r in played),
+               "confirmed_defending_rounds": sum(r["role"] == "defender" for r in played),
                **{k: sum(r[k] for r in rows) for k, _ in METRIC_COLUMNS},
                **{k: latest.get(k) for k in LAST_COLUMNS},
-               "score_per_played_round": score / len(played) if score is not None and played else None}
+               "score_per_played_round": score / len(rows) if score is not None and rows else None,
+               "score_per_confirmed_round": score / len(played) if score is not None and played else None}
 
 
 def _teams(rounds):
@@ -233,10 +247,13 @@ def summarize(data):
     players = list(_players(by_round, states, _scores(data, diagnostics), diagnostics))
     player_rounds = [r for table in by_round.values() for r in table.values()]
     diagnostics.update(players=len(players), player_rounds=len(player_rounds))
+    counts = data.match.counts
+    played = [r for r in rounds if r["has_played_result"]]
     report = {"schema_version": 1, "replay_build": data.match.roster.build,
-              **{k: data.match.counts[k] for k in ("started_rounds", "played_rounds", "awarded_unplayed",
-                                                    "started_awards", "unknown_results")},
-              "teams": list(_teams([r for r in rounds if r["has_played_result"]])),
+              "played_rounds": len(rounds), "awarded_unplayed": counts["awarded_unplayed"] - counts["started_awards"],
+              "confirmed_played_rounds": len(played), "score_awards": counts["awarded_unplayed"],
+              **{k: counts[k] for k in ("started_rounds", "started_awards", "unknown_results")},
+              "teams": list(_teams(rounds)), "confirmed_teams": list(_teams(played)),
               "players": players, "rounds": rounds,
               "counts": data.counts, "coverage": diagnostics}
     return report, player_rounds

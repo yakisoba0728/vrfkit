@@ -24,7 +24,7 @@ OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "ultimate_ev
 GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
         "life_sequence", "unlinked_death", "no_live_damage")
 COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
-          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "started_awards",
+          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "started_awards", "played_surrenders",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
           "opening_kills", "tied_opening_kills", "comparable_openings", "first_pair_openings",
           "first_damager_openings", "opening_trades", "known_plant_lineups", "unknown_plant_lineups",
@@ -59,24 +59,29 @@ def _clutch(signals, chosen):
     return None
 
 
-def _winner(item, team):
-    if not item.get("has_played_result", True):
+def _winner(item, team, *, confirmed=True):
+    if confirmed and not item.get("has_played_result", True):
         return None
     winner = item["winning_team"]
     return team == winner if winner in tactics.SIDES and team in tactics.SIDES else None
 
 
-def _objective(item, counts):
-    planted = item["plant_ms"] is not None
-    counts["observed_plants"] += planted
-    winner = item["winning_role"] if item.get("has_played_result", True) else None
-    counts["plants_without_known_winner"] += planted and winner not in ("attacker", "defender")
-    if not planted:
+def plant_outcome(item, winner):
+    if item["plant_ms"] is None:
         return None
     if item["defuse_ms"] is not None and item["defuse_ms"] > item["plant_ms"] and winner == "defender":
-        counts["observed_retakes"] += 1
         return "defender_defuse"
     return {"attacker": "attacker_win", "defender": "defender_win"}.get(winner)
+
+
+def _objective(item, counts):
+    planted = item["plant_ms"] is not None
+    winner = item["winning_role"] if item.get("has_played_result", True) else None
+    outcome = plant_outcome(item, winner)
+    counts["observed_plants"] += planted
+    counts["plants_without_known_winner"] += planted and outcome is None
+    counts["observed_retakes"] += outcome == "defender_defuse"
+    return outcome
 
 
 def _opening_pair(contact, opening, trades, counts):
@@ -140,6 +145,7 @@ class Analysis:
         else:
             self._run(match)
         self.counts.update({name: len(rows) for name, rows in self.rows.items()})
+        self.counts["played_surrenders"] = self.counts["started_awards"]
         self.counts = closed_counts(self.counts, COUNTS)
 
     def _run(self, match):
