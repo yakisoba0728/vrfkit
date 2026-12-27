@@ -1,4 +1,4 @@
-//! Continuous-effect stops and independent `ServerActiveEffects` snapshots.
+//! Continuous-effect commands, blind deltas and independent active arrays.
 //!
 //! The caller verifies the manager, live declarations, tags and references.
 //! The stop need not have a matching play. Preserve repeated stops, omitted
@@ -9,8 +9,10 @@ use vrf_bitio::{BitError, BitReader};
 
 mod active;
 mod blinds;
+mod location;
 pub use active::{ActiveEffect, EffectSocket, SnapshotScope, Tagged};
 pub use blinds::{ActiveBlinds, BlindWrite};
+pub use location::{EffectId, LocationPlay, LocationStop};
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +98,7 @@ pub struct Layout {
     source: EffectSource,
     has_type: bool,
     sparse_first: bool,
+    location: location::Support,
 }
 
 impl Layout {
@@ -116,6 +119,7 @@ impl Layout {
             source,
             has_type: !matches!(version, "12.10" | "13.00"),
             sparse_first: version == "13.04",
+            location: location::Support::new(version),
         })
     }
 
@@ -136,27 +140,42 @@ impl Layout {
         self.source.read(r)
     }
 
+    fn command_id(self, r: &mut BitReader<'_>, first: u32) -> Result<EffectId, Error> {
+        if self.source_first {
+            self.source(r, first)?;
+        }
+        fixed(r, first + u32::from(self.source_first), 64)?;
+        let effect_id = r.read_u64()? as i64;
+        if !self.source_first {
+            self.source(r, first + 1)?;
+        }
+        fixed(r, first + 2, 1)?;
+        let local = r.read_bit()?;
+        fixed(r, first + 3, 1)?;
+        let transient = r.read_bit()?;
+        if effect_id <= 0 || local {
+            return Err(Error::Value);
+        }
+        Ok(EffectId {
+            effect_id,
+            source_id: self.source,
+            local,
+            transient,
+        })
+    }
+
     /// Decode exactly one RPC, from the clear checksum flag through the
     /// zero handle. The reader must be bounded to this call's declared bits.
     pub fn decode_stop(self, mut r: BitReader<'_>) -> Result<EffectStop, Error> {
         if r.read_bit()? {
             return Err(Error::Framing);
         }
-        if self.source_first {
-            self.source(&mut r, 0)?;
-        }
-        fixed(&mut r, u32::from(self.source_first), 64)?;
-        let effect_id = r.read_u64()? as i64;
-        if !self.source_first {
-            self.source(&mut r, 1)?;
-        }
-        fixed(&mut r, 2, 1)?;
-        let local = r.read_bit()?;
-        fixed(&mut r, 3, 1)?;
-        let transient = r.read_bit()?;
-        if effect_id <= 0 || local {
-            return Err(Error::Value);
-        }
+        let EffectId {
+            effect_id,
+            source_id,
+            local,
+            transient,
+        } = self.command_id(&mut r, 0)?;
 
         // Slot 4 has no measured write. A type always preceded a clock.
         let stop_effect_type = if let Some(width) = wire::short_field_width(&mut r, 5) {
@@ -182,7 +201,7 @@ impl Layout {
         }
         Ok(EffectStop {
             effect_id,
-            source_id: self.source,
+            source_id,
             local,
             transient,
             stop_effect_type,
