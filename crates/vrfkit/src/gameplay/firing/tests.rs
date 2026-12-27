@@ -13,14 +13,25 @@ use crate::{
 const PRIMARY: &str = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
 
 fn collect(case: &str) -> Result<History, Error> {
+    build(Builder::default(), case)
+}
+
+pub(crate) fn recorded(case: &str) -> Result<History, Error> {
+    build(Builder::recording_refusals(), case)
+}
+
+fn build(mut builder: Builder, case: &str) -> Result<History, Error> {
     let mut summary = ReplayReader
         .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
         .unwrap();
     summary.metadata.header.replay_version.branch = format!(
         "++Ares-Core+release-{}",
-        if case == "branch" { "12.99" } else { "12.06" }
+        match case {
+            "branch" => "12.99",
+            "unsupported" => "13.00",
+            _ => "12.06",
+        }
     );
-    let mut builder = Builder::default();
     builder.observe(&ReplayEvent::Metadata(&summary.metadata))?;
     let mut actors = Vec::new();
     let gun = Agent::Deadeye
@@ -38,7 +49,7 @@ fn collect(case: &str) -> Result<History, Error> {
             ("wrong", 16) => Agent::Wushu.character_class(),
             ("state", 14) => JANUS_CONTROLLER,
             ("asset", 12) => "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C",
-            ("primary", 12) => PRIMARY,
+            ("primary" | "two" | "mixed", 12) => PRIMARY,
             ("missing", 16) => continue,
             _ => path,
         };
@@ -54,10 +65,10 @@ fn collect(case: &str) -> Result<History, Error> {
             ..Default::default()
         });
     }
-    let (fields, obs) = example_location(
+    let (mut fields, mut obs) = example_location(
         true,
         match case {
-            "ping" => "ping",
+            "ping" | "two" | "ammo100" => case,
             "refused" => "payload",
             _ => "",
         },
@@ -65,8 +76,20 @@ fn collect(case: &str) -> Result<History, Error> {
     let mut counts = Counts::default();
     let route = Route::LocationPlay;
     counts.routes = Routes::only(Builder::WIRE_ROUTES);
+    if case == "unsupported" {
+        obs.value = Err(crate::wire::Error::Unmeasured);
+    }
     counts.get_mut(route).observe(&fields, &obs.value);
     let mut observations = vec![obs];
+    if matches!(case, "mixed" | "late_mixed") {
+        for kind in ["ammo100", "two"] {
+            let (extra, mut o) = example_location(true, kind);
+            counts.get_mut(route).observe(&extra, &o.value);
+            o.fields = fields.len()..fields.len() + extra.len();
+            fields.extend(extra);
+            observations.push(o);
+        }
+    }
     match case {
         "overlap" => observations.push(observations[0].clone()),
         "short" => observations[0].fields.end -= 1,
@@ -96,7 +119,7 @@ fn collect(case: &str) -> Result<History, Error> {
     if case == "repeat" {
         builder.observe(&ReplayEvent::Records(records))?;
     }
-    if case == "reopen" {
+    if matches!(case, "reopen" | "late_mixed") {
         let mut later = actors[1].clone();
         later.packet_id = 3;
         builder.observe(&ReplayEvent::Records(ReplayRecords {
@@ -106,7 +129,11 @@ fn collect(case: &str) -> Result<History, Error> {
             ..records
         }))?;
     }
-    summary.actor_rows = actors.len() as u64 + u64::from(case == "reopen");
+    summary.actor_rows = actors.len() as u64
+        + u64::from(matches!(
+            case,
+            "reopen" | "late_mixed" | "closed" | "dormant"
+        ));
     summary.packets = 4;
     summary.field_rows = fields.len() as u64 + u64::from(case == "summary");
     summary.wire_counts = Some(counts);
@@ -170,6 +197,82 @@ fn firing_evidence_requires_complete_coverage_and_compatible_live_actors() {
     assert_eq!(collect("refused"), Err(Error::Play));
     assert_eq!(collect("wire"), Err(Error::MissingWire));
     assert_eq!(collect("branch"), Err(Error::Unsupported));
+}
+
+#[test]
+fn optional_refusals_keep_actor_errors_separate_from_wire_and_coverage() {
+    for case in [
+        "controller",
+        "wrong",
+        "missing",
+        "channel",
+        "reopen",
+        "closed",
+        "dormant",
+    ] {
+        let h = recorded(case).unwrap();
+        assert_eq!(h.plays.decoded, 1);
+        assert!(h.shots().is_empty());
+        assert_eq!(
+            h.refusals(),
+            [Refusal {
+                fields: 0..13,
+                reason: Reason::Actor
+            }],
+            "{case}"
+        );
+    }
+    for case in ["repeat", "overlap", "short", "overrun", "summary", "stream"] {
+        assert_eq!(recorded(case), Err(Error::Incomplete), "{case}");
+    }
+    assert_eq!(recorded("wire"), Err(Error::MissingWire));
+    assert_eq!(recorded("branch"), Err(Error::Unsupported));
+    let h = recorded("unsupported").unwrap();
+    assert!(!h.supported);
+    assert_eq!(h.plays.unmeasured, 1);
+    assert_eq!(
+        h.refusals()[0].reason,
+        Reason::Wire(crate::wire::Error::Unmeasured)
+    );
+    assert!(recorded("ping").unwrap().refusals().is_empty());
+}
+
+#[test]
+fn a_late_actor_conflict_does_not_reorder_intervening_wire_refusals() {
+    assert_eq!(collect("mixed"), Err(Error::Play));
+    let h = recorded("mixed").unwrap();
+    assert!(h.supported);
+    assert_eq!(
+        (h.plays.observed, h.plays.decoded, h.plays.wire_errors),
+        (3, 2, 1)
+    );
+    assert_eq!(h.projectiles(), 3);
+    assert_eq!(h.shots().len(), 2);
+    assert_eq!(h.shots()[1].fields, 26..39);
+    assert_eq!(&*h.shots()[1].vectors, &[[1., 0., 0.], [0., -1., 0.]]);
+    let profile = Refusal {
+        fields: 13..26,
+        reason: Reason::Wire(crate::wire::Error::ContinuousEffect(
+            crate::wire::EffectError::LocationProfile,
+        )),
+    };
+    assert_eq!(h.refusals(), std::slice::from_ref(&profile));
+    let late = recorded("late_mixed").unwrap();
+    assert!(late.shots().is_empty());
+    assert_eq!(
+        late.refusals(),
+        [
+            Refusal {
+                fields: 0..13,
+                reason: Reason::Actor
+            },
+            profile,
+            Refusal {
+                fields: 26..39,
+                reason: Reason::Actor
+            }
+        ]
+    );
 }
 
 #[test]

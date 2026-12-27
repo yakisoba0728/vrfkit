@@ -86,18 +86,46 @@ impl Shot {
     }
 }
 
+/// A location play for which no verified firing event can be published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// Half-open main-stream field range, including any preserved raw payload.
+    pub fields: Range<u64>,
+    pub reason: Reason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reason {
+    /// The complete RPC did not pass the declaration and payload checks.
+    Wire(crate::wire::Error),
+    /// Verified firing parameters lacked a consistent active actor or class.
+    Actor,
+}
+
 #[derive(Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct History {
     /// All location plays including non-firing effects such as pings.
     pub plays: RouteCounts,
+    /// The branch has measured location plays, even if none were recorded here.
+    pub supported: bool,
     shots: Vec<Shot>,
+    refusals: Vec<Refusal>,
 }
 
 impl History {
     #[must_use]
     pub fn shots(&self) -> &[Shot] {
         &self.shots
+    }
+
+    /// Rejected calls in field order when using [`Builder::recording_refusals`].
+    /// A successfully decoded non-firing effect is not a refusal.
+    #[must_use]
+    pub fn refusals(&self) -> &[Refusal] {
+        &self.refusals
     }
 
     /// Half-open replay clock window. File order is preserved even when
@@ -121,10 +149,21 @@ pub struct Builder {
     controller: Option<&'static str>,
     history: History,
     error: Option<Error>,
+    keep_refusals: bool,
 }
 
 impl Builder {
     pub const WIRE_ROUTES: &'static [Route] = &[Route::LocationPlay];
+
+    /// Keep independently verified shots when other plays fail wire or
+    /// actor checks. Stream order, count and clock errors remain fatal.
+    #[must_use]
+    pub fn recording_refusals() -> Self {
+        Self {
+            keep_refusals: true,
+            ..Self::default()
+        }
+    }
 
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         checked_observation!(self, self.add(event))
@@ -135,6 +174,8 @@ impl Builder {
             (None, ReplayEvent::Metadata(metadata)) => {
                 let branch = &metadata.header.replay_version.branch;
                 let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
+                self.history.supported = vrf_decode::continuous_effects::Layout::for_branch(branch)
+                    .is_some_and(|l| l.has_location_play());
                 self.controller = Some(crate::groups::replay_controller(version));
                 self.stream.branch = Some(branch.clone());
                 Ok(())
@@ -158,31 +199,51 @@ impl Builder {
             .iter()
             .filter(|o| o.route == Route::LocationPlay)
         {
-            let Ok(Value::LocationPlay(call)) = &obs.value else {
-                return Err(Error::Play);
-            };
             let rows = obs.source(batch.fields).ok_or(Error::Incomplete)?;
-            let first = rows.first().ok_or(Error::Incomplete)?;
-            if obs.fields.start < end || rows.len() != call.values.handles().count() {
+            if obs.fields.start < end {
                 return Err(Error::Incomplete);
             }
             self.history.plays.observe(rows, &obs.value);
             end = obs.fields.end;
-            if let Some(params) = call.firing {
-                if actors.class_at(first) != self.controller {
-                    return Err(Error::Actor);
+            let fields = start + obs.fields.start as u64..start + end as u64;
+            let call = match &obs.value {
+                Ok(Value::LocationPlay(call)) => call,
+                Err(err) if self.keep_refusals => {
+                    self.history.refusals.push(Refusal {
+                        fields,
+                        reason: Reason::Wire(err.clone()),
+                    });
+                    continue;
                 }
-                let fields = start + obs.fields.start as u64..start + end as u64;
+                _ => return Err(Error::Play),
+            };
+            if !self.history.supported || rows.len() != call.values.handles().count() {
+                return Err(Error::Incomplete);
+            }
+            if let Some(params) = call.firing {
+                let first = rows.first().ok_or(Error::Incomplete)?;
                 let at = Position::new(first, fields.start);
-                self.history
-                    .shots
-                    .push(shot(actors, at, fields, call, params)?);
+                let result = if actors.class_at(first) == self.controller {
+                    shot(actors, at, fields.clone(), call, params)
+                } else {
+                    Err(Error::Actor)
+                };
+                match result {
+                    Ok(s) => self.history.shots.push(s),
+                    Err(Error::Actor) if self.keep_refusals => {
+                        self.history.refusals.push(Refusal {
+                            fields,
+                            reason: Reason::Actor,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
     }
 
-    pub fn finish(self, r: &ReplaySummary) -> Result<History, Error> {
+    pub fn finish(mut self, r: &ReplaySummary) -> Result<History, Error> {
         super::check_clock(self.error, r.non_finite_frame_times, Error::Clock)?;
         let counts = r
             .wire_counts
@@ -195,20 +256,33 @@ impl Builder {
             return Err(Error::Incomplete);
         }
         let actors = &self.stream.actors;
-        for shot in &self.history.shots {
+        let refused = &mut self.history.refusals;
+        self.history.shots.retain(|shot| {
             let p = shot.parameters;
-            if !actors.consistent(shot.position.source)
-                || [
+            let valid = actors.consistent(shot.position.source)
+                && [
                     p.weapon_net_guid,
                     p.player_state_net_guid,
                     p.character_net_guid,
                 ]
                 .iter()
-                .any(|&id| actors.get(id).is_none())
-            {
-                return Err(Error::Actor);
+                .all(|&id| {
+                    actors
+                        .get(id)
+                        .is_some_and(|a| a.active(shot.position.source))
+                });
+            if !valid {
+                refused.push(Refusal {
+                    fields: shot.fields.clone(),
+                    reason: Reason::Actor,
+                });
             }
+            valid
+        });
+        if !self.keep_refusals && !refused.is_empty() {
+            return Err(Error::Actor);
         }
+        refused.sort_by_key(|r| r.fields.start);
         Ok(self.history)
     }
 }
