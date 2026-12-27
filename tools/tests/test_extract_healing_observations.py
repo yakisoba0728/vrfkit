@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from support import TempDirTestCase, run_cli, write_manifest, write_rows
 import extract_healing_observations as tool
 from wire_fixtures import (
+    ACTOR_SCHEMA,
     CHECKPOINT_FIELD_SCHEMA as CHECKPOINT_SCHEMA,
     FIELD_SCHEMA as SCHEMA,
     actor_row,
@@ -23,9 +24,6 @@ from wire_fixtures import (
 
 ABILITY = "/Game/Characters/X/Abilities/A.A_C"
 OTHER = "/Game/Abilities/Other.Other_C"
-ACTOR_SCHEMA = pa.schema([("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
-                          ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
-                          ("event", pa.string()), ("class_path", pa.string())])
 
 
 def ref(v):

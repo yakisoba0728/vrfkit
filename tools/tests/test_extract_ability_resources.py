@@ -126,11 +126,9 @@ class Extract(TempDirTestCase):
         ret, stdout, stderr = run_cli(tool.main, *args)
         self.assertEqual((ret, stderr), (code, ""))
         doc = json.loads((out / "receipt.json").read_bytes())
-        self.assertEqual(doc["schema_version"], 1)
-        self.assertEqual(doc["replay_build"], fields.BUILD)
+        self.assert_fields(doc, schema_version=1, replay_build=fields.BUILD)
         self.assertIs(doc["with_checkpoints"], saved)
-        self.assertEqual(doc["timing_window_ms"], 32)
-        self.assertEqual(doc["death_window_ms"], 50)
+        self.assert_fields(doc, timing_window_ms=32, death_window_ms=50)
         self.assertEqual(doc["counts"]["rejected"], sum(doc["rejection_reasons"].values()))
         self.assertEqual(list(map(json.loads, stdout.splitlines())), [doc["counts"], doc["rejection_reasons"]])
         self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
@@ -213,22 +211,20 @@ class Extract(TempDirTestCase):
         self.assertEqual(second["cast_index"], 3)
         self.assertEqual(observe(1, 7, 25), [])
         rewrite, = observe(1, 27, 30)
-        self.assertEqual(rewrite["previous_placement_parent"], 10)
-        self.assertEqual(rewrite["cast_location_row"], 27)
+        self.assert_fields(rewrite, previous_placement_parent=10, cast_location_row=27)
 
     def test_delay_signature_and_cooldown_across_row_groups(self):
         rows = sequence()
         output, doc = self.report(rows)
         n = doc["counts"]
-        self.assertEqual((n["resources"], n["comparisons"], n["snapshots"], n["missing"]), (8, 4, 0, 0))
-        self.assertEqual((n["owners"], n["scores"], n["deaths"], n["casts"]), (1, 1, 1, 1))
-        self.assertEqual((n["spending"], n["observed_cast"], n["phase_cast"], n["buy_end_cast"]), (1, 0, 1, 1))
-        self.assertEqual((n["shifted_observed_cast"], n["shifted_phase_cast"], n["shifted_buy_end_cast"]), (0, 0, 0))
-        self.assertEqual((n["signature_rows"], n["signature_with_score"], n["signature_with_death"]), (1, 1, 1))
-        self.assertEqual((n["cooldowns"], n["cooldown_gains"], n["shifted_cooldown_gains"]), (1, 1, 0))
-        self.assertEqual((n["world_samples"], n["matching_world_samples"], n["rewrites"]), (1, 1, 0))
-        self.assertEqual((n["amounts"], n["differences"], n["bound_decreases"]), (3, 2, 1))
-        self.assertEqual((n["shifted_signature_with_score"], n["shifted_signature_with_death"]), (0, 0))
+        self.assert_fields(n, resources=8, comparisons=4, snapshots=0, missing=0, owners=1, scores=1,
+                           deaths=1, casts=1, spending=1, amounts=3, differences=2, bound_decreases=1)
+        self.assert_fields(n, observed_cast=0, phase_cast=1, buy_end_cast=1, shifted_observed_cast=0,
+                           shifted_phase_cast=0, shifted_buy_end_cast=0)
+        self.assert_fields(n, signature_rows=1, signature_with_score=1, signature_with_death=1,
+                           shifted_signature_with_score=0, shifted_signature_with_death=0)
+        self.assert_fields(n, cooldowns=1, cooldown_gains=1, shifted_cooldown_gains=0,
+                           world_samples=1, matching_world_samples=1, rewrites=0)
         self.assertEqual(n["cast_rows"], len(views.cast()) + len(views.more()))
         self.assertNotIn("player", load(output, "casts")[0]["values"])
         self.assertNotIn("effects", load(output, "casts")[0]["values"])
@@ -239,7 +235,7 @@ class Extract(TempDirTestCase):
         spend, = load(output, "spending")
         self.assertEqual(spend["reported_phase"], [0])
         point, = spend["observations"]
-        self.assertEqual((point["observation_lag_ms"], point["reported_delta_ms"]), (350, 0.))
+        self.assert_fields(point, observation_lag_ms=350, reported_delta_ms=0.)
         self.assertTrue(point["game_elapsed"]["equal"])
         pairs = load(output, "comparisons")
         self.assertEqual(pairs[1]["inventory"]["item_net_guid"], 210)
@@ -262,14 +258,13 @@ class Extract(TempDirTestCase):
                                                 ultimate(22000, 300)])
         output, doc = self.run_report(src, root / "results", saved=False, code=1)
         counts = doc["counts"]
-        self.assertEqual((counts["resources"], counts["respawns"], counts["ultimates"], counts["rejected"]),
-                         (9, 2, 1, 2))
+        self.assert_fields(counts, resources=9, respawns=2, ultimates=1, rejected=2)
         resources, respawns = load(output, "resources"), load(output, "respawns")
         self.assertEqual([r["physical_row_ordinal"] for r in resources],
                          [30, 31, 32, 33, 34, 74, 88, 89, 91])
         self.assertEqual([r["physical_row_ordinal"] for r in respawns], [90, 91])
         self.assertEqual([r["event_row_ordinal"] for r in load(output, "ultimates")], [2])
-        self.assertEqual((respawns[0]["value"], respawns[0]["difference"]), (1, None))
+        self.assert_fields(respawns[0], value=1, difference=None)
         self.assertEqual(resources[-1]["physical_row_ordinal"], respawns[-1]["physical_row_ordinal"])
         self.assertNotEqual(resources[-1]["status"], "decoded")
         self.assertNotEqual(respawns[-1]["status"], "decoded")
@@ -309,9 +304,7 @@ class Extract(TempDirTestCase):
         self.assertEqual([r["physical_row_ordinal"] for r in rows], [1, 2, 3, 4, 6, 7, 8, 9, 10])
         self.assertTrue(all(r["main"]["through_equal"] for r in rows))
         self.assertFalse(rows[0]["main"]["prior_equal"])
-        self.assertEqual(doc["counts"]["matching_snapshots"], 9)
-        self.assertEqual(doc["counts"]["prior_matching_snapshots"], 6)
-        self.assertEqual(doc["counts"]["missing"], 0)
+        self.assert_fields(doc["counts"], matching_snapshots=9, prior_matching_snapshots=6, missing=0)
 
     def test_missing_duplicate_mutated_and_unregistered_snapshots_fail(self):
         rows = sequence()
@@ -371,9 +364,7 @@ class Extract(TempDirTestCase):
             root = self.tmp()
             src = fixture(root, rows, events=[views.inv.event(125), death(2092, who=20, **damaged)])
             doc = tool.extract(src, root / "out")
-            self.assertEqual(doc["counts"]["deaths"], 1)
-            self.assertEqual(doc["counts"]["signature_with_death"], 0)
-            self.assertEqual(doc["counts"]["rejected"], 1)
+            self.assert_fields(doc["counts"], deaths=1, signature_with_death=0, rejected=1)
 
     def test_limit_report_counts_observations_separately(self):
         s = Scene()
@@ -391,8 +382,7 @@ class Extract(TempDirTestCase):
                         matching_snapshots=0, boundary_snapshots=0, rejected=0)
         self.assertEqual({k: report.counts[k] for k in expected}, expected)
         row = json.loads(files["post_death"].getvalue())
-        self.assertEqual(row["restore_signals"]["ultimate_rows"], [0])
-        self.assertEqual(row["restore_signals"]["respawn_rows"], [1])
+        self.assert_fields(row["restore_signals"], ultimate_rows=[0], respawn_rows=[1])
         self.assertEqual([json.loads(r)["value"] for r in files["smoke_limits"].getvalue().splitlines()], [1, 2])
 
     def test_dictionary_masks_preserve_kleene_nulls_for_plain_and_dictionary_columns(self):

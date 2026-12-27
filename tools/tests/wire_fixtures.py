@@ -92,6 +92,10 @@ def array(elements) -> tuple[bytes, int]:
 
 
 #: fields.parquet's columns as the extractors read them, names as plain strings.
+ACTOR_SCHEMA = pa.schema([
+    ("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("channel_index", pa.uint32()),
+    ("actor_net_guid", pa.uint32()), ("event", pa.string()), ("class_path", pa.string()),
+])
 FIELD_SCHEMA = pa.schema([
     ("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("channel_index", pa.uint32()),
     ("actor_net_guid", pa.uint32()), ("object_net_guid", pa.uint32()),
