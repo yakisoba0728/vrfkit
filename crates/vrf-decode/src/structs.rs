@@ -23,8 +23,8 @@
 //! - RoundResults (`BombGameState`; 13.01: 93..=96, 13.02: 81..=84,
 //!   13.09: 82..=93):
 //!   `WinningTeam` (FName), `WinningTeamRole` and `RoundResult` (enum bytes of
-//!   variable width), `EliminatedTeams` (skipped; declared at TWO consecutive
-//!   handles in every build, one name arm covering both). 13.09 adds
+//!   variable width), `EliminatedTeams` (decoded by [`RoundResultLayout`]
+//!   with separate list and element declarations). 13.09 adds
 //!   `WinningTeamMode` (an enum byte with unknown names, kept raw) and the
 //!   nested `TeamResults` array (typed members by declared name, raw parent retained).
 //! - RoundInfos (`OwnerExclusivePlayerInfo`; 40..=44 in both builds):
@@ -46,7 +46,8 @@ mod tests;
 
 pub use round_infos::{PlayerRoundInfo, decode_round_infos};
 pub use round_results::{
-    AresRoundOutcome, AresTeamRole, RoundResult, TeamRoundResult, decode_round_results,
+    AresRoundOutcome, AresTeamRole, EliminatedTeam, RoundResult, RoundResultLayout,
+    RoundResultUpdate, TeamRoundResult, decode_round_results,
 };
 pub use team_economy::{TeamEconomyUpdate, decode_team_economy_declared};
 

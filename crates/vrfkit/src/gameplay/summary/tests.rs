@@ -74,6 +74,13 @@ fn result(number: u32, outcome: &str) -> Vec<FieldRecord> {
     rows
 }
 
+fn apply_results(b: &mut rounds::Builder, items: &[FieldRecord]) -> Result<(), MatchError> {
+    b.results(
+        items.last().unwrap(),
+        crate::gameplay::round_result_events(items),
+    )
+}
+
 #[test]
 fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     let mut b = rounds::Builder::default();
@@ -87,9 +94,9 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     phase(&mut b, 250, 135, 0);
     phase(&mut b, 2, 140, 1);
     b.starts.extend([start(129, 9), start(100, 8)]);
-    b.results(&result(9, "surrendered")).unwrap();
-    b.results(&result(8, "elimination")).unwrap();
-    b.results(&result(10, "surrendered")).unwrap();
+    apply_results(&mut b, &result(9, "surrendered")).unwrap();
+    apply_results(&mut b, &result(8, "elimination")).unwrap();
+    apply_results(&mut b, &result(10, "surrendered")).unwrap();
     b.activity(119, false);
     b.activity(121, true);
     b.activity(140, false);
@@ -115,6 +122,23 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     assert!(table.at(140).is_none());
     assert_eq!(table.awarded.len(), 1);
     assert_eq!(table.awarded[0].round_number, 10);
+    assert_eq!(
+        table
+            .completed()
+            .map(PlayedRound::round_number)
+            .collect::<Vec<_>>(),
+        [Some(8)]
+    );
+    assert_eq!(
+        table
+            .surrender_awards()
+            .map(|r| r.round_number)
+            .collect::<Vec<_>>(),
+        [9, 10]
+    );
+    assert_eq!(table.results().count(), 3);
+    assert_eq!(table.wins(Team::Blue), 3);
+    assert_eq!(table.wins(Team::Red), 0);
 }
 
 #[test]
@@ -150,7 +174,7 @@ fn missing_confirmation_bad_open_order_and_unmatched_results_are_rejected() {
     phase(&mut b, 2, 12, 1);
     assert_eq!(b.finish(), Err(MatchError::OpeningOrder));
     let mut b = rounds::Builder::default();
-    b.results(&result(5, "defuse")).unwrap();
+    apply_results(&mut b, &result(5, "defuse")).unwrap();
     assert_eq!(b.finish(), Err(MatchError::Result));
     for i in [0, 1, 2, 3, 4, 5, 6] {
         let mut items = result(1, "elimination");
@@ -162,7 +186,7 @@ fn missing_confirmation_bad_open_order_and_unmatched_results_are_rejected() {
             _ => {}
         }
         assert_eq!(
-            rounds::Builder::default().results(&items),
+            apply_results(&mut rounds::Builder::default(), &items),
             Err(MatchError::Result),
             "index {i}"
         );
@@ -913,5 +937,117 @@ fn match_builder_forwards_branch_coverage_to_the_embedded_roster() {
         builder.observe(&ReplayEvent::Metadata(&meta)).unwrap();
         let roster = builder.roster.finish().unwrap();
         assert_eq!(roster.team_coverage.supported, supported, "{branch}");
+    }
+}
+
+#[test]
+fn eliminated_team_may_be_the_winner_and_requires_both_declarations_and_the_game_outer() {
+    use crate::ReplayRecords;
+    use crate::gameplay::{
+        round_result_update,
+        tests::{batch, group},
+    };
+    use crate::wire::{Capture, Error, Routes, Value};
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    let mut fields = result(0, "detonate");
+    fields.drain(4..6);
+    let parent = fields.len() - 1;
+    let signatures = [
+        (81, "RoundResults", 1_690_573_007),
+        (82, "WinningTeam", 1_483_079_871),
+        (83, "WinningTeamRole", 1_956_960_439),
+        (84, "RoundResult", 933_158_172),
+        (85, "EliminatedTeams", 2_026_293_610),
+        (86, "EliminatedTeams", 2_200_299_280),
+    ];
+    let (raw, bits) = BitWriter::new()
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(83)
+        .int_packed(105)
+        .bit(false)
+        .i32(5)
+        .bytes(b"Blue")
+        .u8(0)
+        .i32(0)
+        .int_packed(84)
+        .int_packed(3)
+        .bits(2, 3)
+        .int_packed(85)
+        .int_packed(4)
+        .bits(2, 4)
+        .int_packed(86)
+        .int_packed(56)
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(87)
+        .int_packed(8)
+        .int_packed(42)
+        .int_packed(0)
+        .int_packed(0)
+        .int_packed(0)
+        .int_packed(0)
+        .finish();
+    fields[parent].handle = 81;
+    fields[parent].raw_bits = Some(raw.into());
+    fields[parent].bit_count = bits;
+    let routes = Routes::only(&[Route::RoundResults]);
+    for (n, outer) in [(5, 22), (6, 20), (6, 22)] {
+        let mut cache = NetGuidCache::new();
+        group(&mut cache, 1, BOMB_GAME_STATE, &signatures[..n]);
+        cache
+            .set_net_guid_path(42, "BlueTeam", Some(NetworkGuid(outer)))
+            .unwrap();
+        let mut capture = Capture::new("++Ares-Core+release-13.08", routes);
+        capture.block(&cache, &fields);
+        let records = ReplayRecords {
+            fields: &fields,
+            wire_routes: routes,
+            wire_values: Some(&capture.rows),
+            ..batch(&[], &[])
+        };
+        assert!(records.wire_at(parent - 1).is_none());
+        assert!(records.wire_at(parent + 1).is_none());
+        assert!(round_result_update(records, 0).is_none());
+        let observation = records.wire_at(parent).unwrap();
+        let rows = round_result_update(records, parent).unwrap();
+        if n != 6 || outer != 22 {
+            assert_eq!(observation.value, Err(Error::Declaration));
+            assert!(rows.items.is_empty());
+            assert_eq!(rows.refused, 1);
+            continue;
+        }
+        assert!(matches!(&observation.value, Ok(Value::RoundResults(_))));
+        assert_eq!(
+            rows.items[0].eliminated_teams.as_ref().unwrap()[0].component_net_guid,
+            42
+        );
+        let mut altered = fields.clone();
+        altered[2].value = FieldValue::Str("Red".to_owned());
+        assert_eq!(
+            round_result_update(
+                ReplayRecords {
+                    fields: &altered,
+                    ..records
+                },
+                parent
+            )
+            .unwrap()
+            .refused,
+            1
+        );
+        let mut b = rounds::Builder::default();
+        phase(&mut b, 3, 1, 1);
+        b.starts.push(start(1, 0));
+        b.results(&fields[parent], rows).unwrap();
+        let game = b.finish().unwrap();
+        let win = game.results().next().unwrap();
+        assert_eq!(win.winning_team, Team::Blue);
+        assert_eq!(
+            win.eliminated_teams.as_ref().unwrap()[0].component_net_guid,
+            42
+        );
     }
 }

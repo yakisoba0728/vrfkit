@@ -60,7 +60,7 @@ pub use identity::{
 pub use records::{
     DamageEvent, DamageKind, KillEvent, LifeChange, Projection, RecordProvenance, RoundInfoEvent,
     RoundResultEvent, TeamEconomyEvent, TeamResult, damage_events, kill_events, round_info_events,
-    round_result_events, team_economy_events,
+    round_result_events, round_result_update, team_economy_events,
 };
 
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};

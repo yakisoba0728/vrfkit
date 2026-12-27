@@ -16,6 +16,7 @@ mod active;
 pub(super) mod gameplay;
 pub mod health;
 pub(super) mod notifications;
+mod rounds;
 mod voice;
 mod zoom;
 
@@ -96,6 +97,7 @@ pub(super) const REWARDS: &[Signature] = &[
 pub(super) struct Plan {
     modifiers: ModifierLayout,
     selection: decode::SelectionLayout,
+    rounds: vrf_decode::structs::RoundResultLayout,
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
@@ -121,6 +123,7 @@ impl Plan {
         Some(Self {
             modifiers,
             selection: decode::SelectionLayout::for_branch(branch)?,
+            rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
@@ -177,6 +180,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "ServerActiveEffects" => Some(Route::ActiveEffects),
         "ActiveBlinds" => Some(Route::ActiveBlinds),
         "SelectedV2" => Some(Route::SelectedV2),
+        "RoundResults" => Some(Route::RoundResults),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -321,6 +325,10 @@ impl Plan {
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
+            }
+            Route::RoundResults => {
+                require(check(self.rounds.parent(), ("RoundResults", 1_690_573_007)))?;
+                rounds::decode(self.rounds, cache, group, row, raw)
             }
             Route::SelectedV2 => {
                 require(check(2, ("SelectedV2", 4_218_721_055)))?;

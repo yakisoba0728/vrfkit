@@ -7,8 +7,8 @@ pub use vrf_decode::structs::{AresRoundOutcome, AresTeamRole};
 
 use super::{MatchError, Spike, spike};
 use crate::gameplay::{
-    GameplayKind, PHASE_FIELD, PHASE_GROUP, PHASE_SWIFT_PLAY_GROUP, RecordProvenance, RoundPhase,
-    RoundResultEvent, TeamResult, identity::checked_guid, round_phase_event, round_result_events,
+    GameplayKind, PHASE_FIELD, PHASE_GROUP, PHASE_SWIFT_PLAY_GROUP, Projection, RecordProvenance,
+    RoundPhase, RoundResultEvent, TeamResult, identity::checked_guid, round_phase_event,
 };
 use crate::groups::BOMB_GAME_STATE;
 use crate::{ActorRecord, FieldRecord};
@@ -63,6 +63,9 @@ pub struct RoundWin {
     pub result: AresRoundOutcome,
     pub winning_team_mode: Option<u8>,
     pub teams: Vec<TeamResult>,
+    /// Explicit component references in transmitted order. Requires the
+    /// RoundResults companion, selected by [`super::read_path`].
+    pub eliminated_teams: Option<Vec<crate::wire::EliminatedTeam>>,
 }
 
 impl RoundWin {
@@ -99,6 +102,7 @@ impl RoundWin {
             result: AresRoundOutcome::from_label(row.result.as_deref()?)?,
             winning_team_mode: row.winning_team_mode.map(u8::try_from).transpose().ok()?,
             teams: row.teams,
+            eliminated_teams: row.eliminated_teams,
         })
     }
 }
@@ -179,6 +183,38 @@ pub struct RoundTable {
 }
 
 impl RoundTable {
+    /// Joined non-surrender results in phase order. A final start can share
+    /// its index with the first surrender award.
+    pub fn completed(&self) -> impl Iterator<Item = &PlayedRound> {
+        self.played.iter().filter(|r| {
+            r.win
+                .as_ref()
+                .is_some_and(|w| w.result != AresRoundOutcome::Surrendered)
+        })
+    }
+
+    /// All wins in phase order followed by the unjoined awards.
+    pub fn results(&self) -> impl Iterator<Item = &RoundWin> {
+        self.played
+            .iter()
+            .filter_map(|r| r.win.as_ref())
+            .chain(&self.awarded)
+    }
+
+    /// All surrender awards, including the one joined to a final start.
+    pub fn surrender_awards(&self) -> impl Iterator<Item = &RoundWin> {
+        self.results()
+            .filter(|win| win.result == AresRoundOutcome::Surrendered)
+    }
+
+    /// Number of observed wins for a side, including surrender awards.
+    #[must_use]
+    pub fn wins(&self, team: Team) -> usize {
+        self.results()
+            .filter(|win| win.winning_team == team)
+            .count()
+    }
+
     /// Match a time in milliseconds against inclusive phase openings. A
     /// trailing unstarted reset ends the last interval even though it has no row.
     #[must_use]
@@ -262,14 +298,17 @@ impl Builder {
         Ok(())
     }
 
-    pub fn results(&mut self, fields: &[FieldRecord]) -> Result<(), MatchError> {
-        let parent = fields.last().ok_or(MatchError::Result)?;
+    pub fn results(
+        &mut self,
+        parent: &FieldRecord,
+        updates: Projection<RoundResultEvent>,
+    ) -> Result<(), MatchError> {
         self.game_state(parent, false)?;
         if parent.compatible_checksum != Some(1_690_573_007) {
             return Err(MatchError::Result);
         }
-        let updates = round_result_events(fields);
-        if updates.refused != 0 || updates.parents_without_elements != 0 {
+        if updates.refused != 0 || updates.parents_without_elements != 0 || updates.items.is_empty()
+        {
             return Err(MatchError::Result);
         }
         for row in updates.items {

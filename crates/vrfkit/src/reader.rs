@@ -224,6 +224,15 @@ pub struct ReplayRecords<'a> {
 }
 
 impl<'a> ReplayRecords<'a> {
+    /// Find the companion observation covering a packet-local field index,
+    /// including any refusal. A multi-field call owns its whole source range.
+    #[must_use]
+    pub fn wire_at(self, field_index: usize) -> Option<&'a crate::wire::Observation> {
+        let rows = self.wire_values?;
+        let i = rows.partition_point(|row| row.fields.end <= field_index);
+        rows.get(i).filter(|row| row.fields.contains(&field_index))
+    }
+
     fn from_buffers(buffers: &'a RecordBuffers, cache: &'a NetGuidCache) -> Self {
         Self {
             schema: PacketSchema(cache),

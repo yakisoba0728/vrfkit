@@ -472,12 +472,88 @@ pub struct RoundResultEvent {
     pub winning_team_role: Option<String>,
     pub winning_team_mode: Option<i64>,
     pub teams: Vec<TeamResult>,
+    /// Present only through [`round_result_update`] with the RoundResults
+    /// route selected and an explicit list in this update.
+    pub eliminated_teams: Option<Vec<crate::wire::EliminatedTeam>>,
 }
 
 /// The `RoundResults` elements in `fields`.
 #[must_use]
 pub fn round_result_events(fields: &[FieldRecord]) -> Projection<RoundResultEvent> {
     array_events(fields, BOMB_GAME_STATE, "RoundResults", round_result)
+}
+
+/// Project a single RoundResults parent and its preceding children. When
+/// [`crate::wire::Route::RoundResults`] is selected, verify the projection
+/// against the complete wire entries and retain eliminated-team references.
+/// A missing or conflicting companion refuses the whole parent. Returns
+/// `None` for an out-of-bounds index or an unrelated field.
+#[must_use]
+pub fn round_result_update(
+    records: crate::ReplayRecords<'_>,
+    parent_index: usize,
+) -> Option<Projection<RoundResultEvent>> {
+    use crate::wire::{Route, Value};
+    let field = records.fields.get(parent_index)?;
+    if field.field_name.as_deref() != Some("RoundResults")
+        || vrf_decode::canonical_group(&field.group_path) != BOMB_GAME_STATE
+    {
+        return None;
+    }
+    let mut rows = round_result_events(parent(records.fields, parent_index, "RoundResults"));
+    if records.wire_routes.contains(Route::RoundResults) {
+        let updates = records
+            .wire_at(parent_index)
+            .and_then(|value| match &value.value {
+                Ok(Value::RoundResults(updates))
+                    if value.route == Route::RoundResults
+                        && value.fields == (parent_index..parent_index + 1) =>
+                {
+                    Some(updates)
+                }
+                _ => None,
+            });
+        if let Some(updates) = updates.filter(|updates| {
+            rows.refused == 0
+                && updates.len() == rows.items.len()
+                && rows
+                    .items
+                    .iter()
+                    .zip(*updates)
+                    .all(|(row, u)| row.agrees(&u.result))
+        }) {
+            for (row, update) in rows.items.iter_mut().zip(updates) {
+                row.eliminated_teams.clone_from(&update.eliminated_teams);
+            }
+        } else {
+            rows.items.clear();
+            rows.refused = 1;
+        }
+    }
+    Some(rows)
+}
+
+impl RoundResultEvent {
+    fn agrees(&self, rr: &vrf_decode::structs::RoundResult) -> bool {
+        self.index == rr.round_number as usize
+            && self.round_number == Some(rr.round_number.into())
+            && self.winning_team == rr.winning_team
+            && self.winning_team_mode == rr.winning_team_mode.map(i64::from)
+            && self.winning_team_role.as_deref() == rr.winning_team_role.map(|r| r.as_str())
+            && self.result.as_deref() == rr.round_result.map(|r| r.as_str())
+            && self.teams.len() == rr.team_results.as_ref().map_or(0, Vec::len)
+            && self
+                .teams
+                .iter()
+                .zip(rr.team_results.iter().flatten())
+                .all(|(a, b)| {
+                    a.index == b.index as usize
+                        && a.team_name == b.team_name
+                        && a.team_number == b.team_number.map(i64::from)
+                        && a.team_role.as_deref() == b.team_role.map(|r| r.as_str())
+                        && a.team_outcome == b.team_outcome.map(i64::from)
+                })
+    }
 }
 
 fn round_result(
@@ -494,6 +570,7 @@ fn round_result(
         winning_team_role: None,
         winning_team_mode: None,
         teams: Vec::new(),
+        eliminated_teams: None,
     };
     let mut teams: BTreeMap<usize, TeamResult> = BTreeMap::new();
     for &(_, member, field) in rows {

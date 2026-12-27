@@ -37,11 +37,11 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
+pub(crate) fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
     wire::expect_small(r, key, Error::Layout)
 }
 
-fn packed(r: &mut BitReader<'_>) -> Result<u32> {
+pub(crate) fn packed(r: &mut BitReader<'_>) -> Result<u32> {
     r.read_minimal_int_packed()?.ok_or(Error::Window)
 }
 
@@ -67,13 +67,13 @@ fn dense<T>(
     )
 }
 
-fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
+pub(crate) fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
     expect(r, handle + 1)?;
     let bits = packed(r)?;
     Ok(r.sub_reader(bits.into())?)
 }
 
-fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
+pub(crate) fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
     expect(r, handle + 1)?;
     expect(r, bits)
 }

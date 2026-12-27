@@ -6,7 +6,9 @@ use super::framing::{decode_elements, member_name, read_narrow_byte};
 use super::{Result, StructBlobError};
 use crate::decode::scalar::read_fname;
 
-/// Names this blob in error messages.
+mod updates;
+pub use updates::{EliminatedTeam, RoundResultLayout, RoundResultUpdate};
+
 const CONTEXT: &str = "RoundResults";
 
 /// A byte enum with its wire values and the snake_case spelling exporters
@@ -109,8 +111,9 @@ pub struct RoundResult {
     pub team_results: Option<Vec<TeamRoundResult>>,
 }
 
-/// Decode a `BombGameState.RoundResults` blob; see the module docs for
-/// `reader`, `declared` and why members are selected by declared name.
+/// Decode a sparse `BombGameState.RoundResults` blob by declared names.
+/// Use [`RoundResultLayout::decode`] for the complete measured layouts,
+/// including the two identically named EliminatedTeams declarations.
 pub fn decode_round_results(
     reader: &mut BitReader<'_>,
     declared: &[Option<&str>],
@@ -136,8 +139,7 @@ pub fn decode_round_results(
                 "TeamResults" => {
                     row.team_results = Some(decode_team_results(sub, declared)?);
                 }
-                // Still opaque: preserve the whole parent blob, rather than
-                // assert an unmeasured object-reference grammar.
+                // Names alone cannot distinguish the list from its element.
                 "EliminatedTeams" => sub.skip_remaining(),
                 _ => return Ok(None),
             }

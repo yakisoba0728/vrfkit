@@ -43,6 +43,7 @@ pub use vrf_decode::replicated::{
     PredictedForceModule, RewardWrite, Selection, SelectionAttachment, SlotModifier, SlotModifiers,
     TrackedRewards, VoiceSwitch,
 };
+pub use vrf_decode::structs::{EliminatedTeam, RoundResultUpdate};
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
 
 macro_rules! routes {
@@ -100,6 +101,7 @@ routes! {
     SectionLifeChange,
     ActiveBlinds,
     SelectedV2,
+    RoundResults,
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -226,6 +228,8 @@ pub enum Value {
     ActiveBlinds(ActiveBlinds),
     /// The complete selection table, in zero-based wire order.
     SelectedV2(Vec<Selection>),
+    /// Complete round entries, including each optional eliminated-team list.
+    RoundResults(Vec<RoundResultUpdate>),
     /// One ActiveGameplayEffects delta on the source component. Each
     /// replication ID belongs to that component, including on deletions.
     GameplayEffects {
@@ -284,6 +288,12 @@ impl Value {
                 return (items.len() as u64, leaves);
             }
             Self::SelectedV2(rows) => {
+                return (
+                    rows.len() as u64,
+                    rows.iter().map(|entry| entry.leaf_count() as u64).sum(),
+                );
+            }
+            Self::RoundResults(rows) => {
                 return (
                     rows.len() as u64,
                     rows.iter().map(|entry| entry.leaf_count() as u64).sum(),

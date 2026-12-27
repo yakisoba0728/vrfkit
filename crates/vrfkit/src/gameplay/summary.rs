@@ -103,8 +103,8 @@ pub struct MatchBuilder {
 }
 
 impl MatchBuilder {
-    /// Companion routes required for a complete summary, including rewards.
-    pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards];
+    /// Companion routes for rewards and explicit eliminated-team lists.
+    pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards, Route::RoundResults];
 
     /// Observe every Reader callback in file order, including metadata.
     ///
@@ -169,9 +169,11 @@ impl MatchBuilder {
                         "KillData" => self
                             .ledger
                             .kills(parent(records.fields, index, name), ordinal)?,
-                        "RoundResults" => {
-                            self.rounds.results(parent(records.fields, index, name))?
-                        }
+                        "RoundResults" => self.rounds.results(
+                            field,
+                            super::round_result_update(*records, index)
+                                .ok_or(MatchError::Result)?,
+                        )?,
                         _ => self
                             .rounds
                             .field(field, name, records.fields[..index].last())?,
