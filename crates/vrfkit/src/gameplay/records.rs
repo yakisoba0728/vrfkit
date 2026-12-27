@@ -1,39 +1,18 @@
-//! Typed projections of decoded `FieldRecord` batches: damage notifications,
-//! round results, team economy, kill data and per-round economy.
+//! Typed projections of damage, kills, round results and economy updates
+//! from a batch of `FieldRecord` rows. [`ActorReference`] retains the wire value.
 //!
-//! Every function is a pure pass over a slice the caller already holds
-//! (`ReplayEvent::Records`' fields). [`super::MatchBuilder`] uses the round and
-//! kill projections. Reader and export keep the original rows unchanged.
+//! Rows share a frame when their canonical group, name prefix, packet,
+//! channel, actor and subobject agree. Other groups are skipped. An unrelated
+//! row of the same group, repeated member or parent following its children
+//! ends the frame. Swiftplay uses the canonical `BombGameState` group.
+//! Arrays group known members by index.
 //!
-//! # Grouping
+//! Rows have no invocation ordinal. Two calls in one packet may merge
+//! until a repeated member identifies the second call.
 //!
-//! A projection keeps one frame per replicated invocation: the rows of its
-//! canonical group and name prefix that share packet, channel, actor and
-//! subobject and arrive one after another (rows of other groups between them
-//! are skipped). A frame ends where any of those change, where the prefix
-//! changes, where an unrelated row of the same group appears, where a member
-//! repeats, or after a parent row that follows its child rows. Swiftplay's
-//! canonical bomb game state group is matched as `BombGameState`. Array
-//! projections cut each frame into its `Name[i]` elements; unknown nested
-//! members create no element.
-//!
-//! A repeated member is the only sign of a second invocation in one packet:
-//! rows carry no invocation ordinal. So a member the first invocation omitted
-//! and the second sends before its first repeated one joins the first.
-//!
-//! # Refusals
-//!
-//! A frame or element that names a member this module reads but carries it
-//! with another value type is refused whole and counted in
-//! [`Projection::refused`]: a partly read record would pass as a complete one.
-//! An RPC invocation the reader could not walk whole, which it follows with a
-//! raw row named after the function alone (same packet, channel, actor,
-//! subobject and handle), is refused too. A call that emits no parameters
-//! has no earlier rows to invalidate.
-//! A member the wire did not send is `None`, never zero, and a member this
-//! module does not read is ignored. Nothing here resolves a reference to a
-//! player, awards credit or joins an event to another: [`ActorReference`] stays
-//! a bare wire value.
+//! Missing members stay `None`. A wrong value type rejects the whole frame
+//! or element. A trailing raw RPC with the same source and handle rejects
+//! the preceding partial call. [`Projection::refused`] counts these rejections.
 
 use std::collections::{BTreeMap, HashSet};
 

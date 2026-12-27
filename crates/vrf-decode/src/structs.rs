@@ -1,29 +1,14 @@
-//! Decoders for Valorant struct-array blobs that arrive as opaque raw bits.
+//! Sparse RepLayout arrays for rounds and economy.
 //!
-//! | Field | Export group | Purpose | Module |
-//! |-------|-------------|---------|--------|
-//! | `RoundResults` | `BombGameState` | Per-round winning team and outcome | `round_results` |
-//! | `TeamEconomy` | `BombGameState` | Team loadout value per round | `team_economy` |
-//! | `RoundInfos` | `OwnerExclusivePlayerInfo` | Per-player per-round credit | `round_infos` |
+//! Supply a reader bounded to the blob and the group's member names indexed
+//! by handle. Handles vary by build. An undeclared member fails the update.
+//! Inline FName strings are limited to 1,024 bytes.
 //!
-//! The decoders use RepLayout dynamic-array framing and resolve each member
-//! by its declared name in the enclosing group. Missing declarations are
-//! errors. Member handles vary by build. FName strings are capped at 1024 bytes.
-//!
-//! - RoundResults (`BombGameState`) includes
-//!   `WinningTeam` (FName), `WinningTeamRole` and `RoundResult` (enum bytes of
-//!   variable width), `EliminatedTeams` (decoded by [`RoundResultLayout`]
-//!   with separate list and element declarations). 13.09 adds
-//!   `WinningTeamMode` (an enum byte with unknown names, kept raw) and the
-//!   nested `TeamResults` array (typed members by declared name, raw parent retained).
-//! - RoundInfos (`OwnerExclusivePlayerInfo`; 40..=44 in both builds):
-//!   `RoundNumber`, `StartOfRoundMoney`, `StartOfRoundLoadoutValue`,
-//!   `EndOfRoundMoney`, `EndOfRoundLoadoutValue` (all Int32).
-//! - TeamEconomy (`BombGameState` through 13.01; 53..=55 in the 12.01-12.05
-//!   samples, 56..=58 from 12.06): `241`, the Team component NetGUID
-//!   exported as `ReplicationId`, and `LoadoutValue`,
-//!   `AverageLoadoutValue` (Int32). From 13.02 the property lives in
-//!   separately replicated BaseTeamState actors.
+//! - [`RoundResultLayout`] distinguishes both `EliminatedTeams` declarations
+//!   and reads the nested `TeamResults` and raw `WinningTeamMode` from 13.09.
+//! - [`decode_round_infos`] reads per-player credits and loadout values.
+//! - [`decode_team_economy_declared`] reads `BombGameState.TeamEconomy`
+//!   through 13.01. From 13.02 team state actors carry these updates.
 
 mod framing;
 mod round_infos;

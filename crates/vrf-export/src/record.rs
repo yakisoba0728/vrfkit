@@ -1,10 +1,4 @@
-//! The input structs the writers consume. They carry no Arrow or Parquet
-//! types, so they compile with `parquet` off and a consumer such as `vrfkit
-//! validate` gets records without arrow, parquet or zstd in its build.
-//!
-//! The producer shares repeated names through `Arc<str>`. The reference
-//! replay has 475 distinct `group_path` values. Pool hits need only a
-//! reference count increment (docs/PERFORMANCE_NOTES.md#name-interning).
+//! Arrow-independent writer inputs. Repeated names share `Arc<str>` allocations.
 
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -135,11 +129,8 @@ pub struct FieldRecord {
     /// `None` when the field name is unknown (unmapped export index).
     /// Interned when present: see the module docs.
     pub field_name: Option<Arc<str>>,
-    /// The `compatible_checksum` the replay declares for this handle: Unreal
-    /// hashes the property's name and *type* into it, so it is a build-stable
-    /// address and the overlay's last-resort type lookup. **`None` means the
-    /// replay declares none**: only rows resolved through a
-    /// `NetFieldExportGroup` carry one, not array leaves or struct blobs.
+    /// Checksum of the resolved export declaration. Derived array leaves
+    /// and synthetic rows without a declaration carry `None`.
     pub compatible_checksum: Option<u32>,
     /// Width of the payload in bits.
     pub bit_count: u32,
@@ -155,7 +146,7 @@ pub struct FieldRecord {
 
 impl FieldRecord {
     /// Logical text and payload bytes, charging shared names on every row.
-    /// Arrow materializes each reference in its string columns.
+    /// The byte budget is independent of dictionary compression.
     #[must_use]
     pub fn variable_bytes(&self) -> usize {
         self.group_path
@@ -549,7 +540,7 @@ pub struct EventRecord {
     pub time2: u32,
     /// Declared payload size from the chunk header (SizeInBytes).
     pub payload_size: i32,
-    /// The payload verbatim. Undecoded on purpose.
+    /// The complete payload, including any decoded words.
     pub raw_payload: Vec<u8>,
     /// First payload word (after the u32 group tag). `None` when the group
     /// carries none (spike events), is unknown, or the payload is too short.
@@ -591,27 +582,17 @@ pub struct PartialRecord {
     pub channel_index: u32,
     /// The channel's reliable sequence, or the packet id for an unreliable partial.
     pub channel_sequence: i32,
-    /// Source bunch header flag.
     pub open: bool,
-    /// Source bunch header flag.
     pub close: bool,
-    /// Source bunch header flag.
     pub dormant: bool,
-    /// Source bunch header flag.
     pub replication_paused: bool,
-    /// Source bunch header flag.
     pub reliable: bool,
-    /// Source bunch header flag.
     pub partial: bool,
-    /// Source bunch header flag.
     pub partial_initial: bool,
-    /// Source bunch header flag.
     pub partial_final: bool,
-    /// Source bunch header flag.
     pub has_package_map_exports: bool,
-    /// Source bunch header flag.
     pub has_must_be_mapped_guids: bool,
-    /// Source bunch close reason.
+    /// Close reason from the source bunch header.
     pub close_reason: u8,
     /// Source bunch's payload size in bits.
     pub source_payload_bit_count: i32,
@@ -625,9 +606,6 @@ pub struct PartialRecord {
 mod tests {
     use super::*;
 
-    /// The record is the unit of memory for the whole main stream (every field
-    /// row is held until a row group fills), so its width is pinned: the typed
-    /// value is one 32-byte slot, not four options (64 bytes).
     #[test]
     fn field_record_stays_compact() {
         assert!(
@@ -642,8 +620,6 @@ mod tests {
         );
     }
 
-    /// Each column tuple maps to its variant, and the getters answer only for
-    /// their own variant: a float is never read back as an integer.
     #[test]
     fn columns_map_to_one_variant_and_the_getters_do_not_cross() {
         let cases = [

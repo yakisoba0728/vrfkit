@@ -182,38 +182,24 @@ pub enum CheckpointPathMode {
     LiteralPathTable,
 }
 
-/// Read a checkpoint archive's guid cache and export-group map into `cache`,
-/// and report where its DemoFrame begins.
+/// Read the decompressed checkpoint into a fresh cache and locate its DemoFrame.
+/// Keep the snapshot separate from the main stream's cache.
 ///
-/// `data` is the decompressed archive (`vrf_container::decompress_checkpoint`).
-/// `cache` must be fresh: a checkpoint restates the whole schema, and merging
-/// it into the live cache would combine independent snapshots.
-///
-/// # GUID path indices
-///
-/// An indexed path is a zero-based position among the literal paths before it
-/// in this checkpoint; references are not appended, and the table resets per
-/// call. It matches the main stream's own paths on 1,018 replays of 24 builds
-/// (docs/CHECKPOINT_PATH_RESOLUTION.md; the export guards repeat the check):
-/// agreement between two readers, not an engine specification. An index past
-/// the preceding literals is rejected; raw indices stay available to
-/// [`CheckpointTableSink`], and [`CheckpointPathMode::LegacyDecimal`] (via
-/// [`read_checkpoint_tables_with_sink_mode`]) reproduces legacy paths.
+/// A path index selects a preceding literal in this checkpoint, zero-based.
+/// References add no entries. [`CheckpointTableSink`] sees the original index.
+/// [`read_checkpoint_tables_with_sink_mode`] also supports
+/// [`CheckpointPathMode::LegacyDecimal`] for comparison.
 ///
 /// # Errors
 ///
-/// Beyond truncation, each `Checkpoint*` [`SchemaError`] is a check that the
-/// cursor is still aligned. `PathIsString` accepts only 0 and 1; the FName
-/// kind and exported-slot flag accept any nonzero byte. Each export group
-/// must have its own index and path keys, including replay aliases.
-/// The cache's [`SchemaLimits`](crate::SchemaLimits) also apply, as
-/// [`SchemaError::ResourceLimit`]: its default 4,096 groups bind long before
-/// the 100,000 wire check.
-/// GUID paths also have a cumulative 256 MiB resolved UTF-8 byte budget per
-/// checkpoint, including repeated GUIDs and literal/legacy paths. Exceeding it
-/// returns [`SchemaError::ResourceLimit`] before that entry's observer runs or
-/// its path is stored; indexed text is never copied. Prior callbacks are
-/// provisional.
+/// Rejects truncation, misaligned tables, invalid path flags or indices,
+/// and colliding group indices, paths or aliases. FName kinds and exported
+/// slots accept any nonzero flag. [`crate::SchemaLimits`] also apply.
+///
+/// The 256 MiB resolved GUID path budget charges each occurrence, including
+/// repeated GUIDs and indexed references. Exceeding it returns
+/// [`SchemaError::ResourceLimit`] before that entry's callback or storage.
+/// Earlier callbacks remain provisional.
 pub fn read_checkpoint_tables(data: &[u8], cache: &mut NetGuidCache) -> Result<CheckpointTables> {
     let mut sink = NoopCheckpointTableSink;
     match read_checkpoint_tables_with_sink(data, cache, &mut sink) {
