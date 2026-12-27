@@ -1,6 +1,4 @@
-"""`extract_active_effects.py`: a dormant actor is not despawned, and its
-open-ended instance is counted as `went_dormant`; the classifier's keyword
-false positives stay excluded."""
+"""Check dormancy, actor classification and emitted movement tracks."""
 from __future__ import annotations
 
 import contextlib
@@ -20,7 +18,6 @@ import extract_active_effects as effects
 
 
 def schema_of(path):
-    """A file's schema through an owned reader, closed before it is compared."""
     with pq.ParquetFile(path, pre_buffer=False) as source:
         return source.schema_arrow
 
@@ -54,15 +51,12 @@ class DormantCloseTests(TempDirTestCase):
         export = _export(self.root, [(7, "open", 100), (7, "close", 100)])
         path = export / "actors.parquet"
         table = read_parquet(path).append_column("packet_id", [pa.array([2, 3])])
-        table = table.set_column(3, "class_path", pa.array([CLASS, None]))
-        pq.write_table(table.take([1, 0]), path)
-        (instance,), tally = effects.build_with_tally(export)
-        self.assertEqual((instance["duration_ms"], tally["closes_without_open"]), (0, 0))
-
-        table = table.set_column(3, "class_path", pa.array([CLASS, CLASS]))
-        pq.write_table(table.take([1, 0]), path)
-        (instance,), tally = effects.build_with_tally(export)
-        self.assertEqual((instance["duration_ms"], tally["closes_without_open"]), (0, 0))
+        for closing_class in (None, CLASS):
+            with self.subTest(closing_class=closing_class):
+                source = table.set_column(3, "class_path", pa.array([CLASS, closing_class]))
+                pq.write_table(source.take([1, 0]), path)
+                (instance,), tally = effects.build_with_tally(export)
+                self.assertEqual((instance["duration_ms"], tally["closes_without_open"]), (0, 0))
 
     def test_dormant_wake_moves_the_channel_but_cannot_change_effect_class(self):
         export = _export(self.root, [(7, "open", 100), (7, "dormant", 200),
@@ -115,39 +109,34 @@ class DormantCloseTests(TempDirTestCase):
         self.assertEqual(instance["duration_ms"], 100)
 
     def test_a_dormant_actor_does_not_end_its_effect_instance(self):
-        """Dormancy is not destruction: the instance stays open-ended."""
         rows = effects.build_with_tally(_export(self.root, [(7, "open", 100), (7, "dormant", 500)]))[0]
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["close_ms"])
         self.assertIsNone(rows[0]["duration_ms"])
 
     def test_a_dormant_instance_is_counted_rather_than_quietly_open_ended(self):
-        """The table alone cannot tell it from a row the export cut off."""
+        """An open-ended row also occurs when the export cuts off."""
         out = _export(self.root, [(7, "open", 100), (7, "dormant", 500)])
         self.assertEqual(effects.build_with_tally(out)[1]["went_dormant"], 1)
 
     def test_a_real_close_still_ends_the_instance(self):
-        rows = effects.build_with_tally(_export(self.root, [(7, "open", 100), (7, "close", 500)]))[0]
-        self.assertEqual((rows[0]["close_ms"], rows[0]["duration_ms"]), (500, 400))
-        self.assertEqual(
-            effects.build_with_tally(_export(self.root, [(7, "open", 100), (7, "close", 500)]))[1]
-            ["went_dormant"], 0)
+        export = _export(self.root, [(7, "open", 100), (7, "close", 500)])
+        (row,), tally = effects.build_with_tally(export)
+        self.assert_fields(row, close_ms=500, duration_ms=400)
+        self.assertEqual(tally["went_dormant"], 0)
+
+    def assert_single_lifetime(self, *updates):
+        export = _export(self.root, [(7, "open", 100), *updates, (7, "close", 900)])
+        rows, tally = effects.build_with_tally(export)
+        self.assertEqual(len(rows), 1)
+        self.assert_fields(rows[0], open_ms=100, close_ms=900, duration_ms=800)
+        self.assertEqual(tally["went_dormant"], 1)
 
     def test_an_actor_that_wakes_after_dormancy_keeps_one_instance(self):
-        """Never gone: two instances would be a false despawn/respawn pair."""
-        out = _export(self.root, [(7, "open", 100), (7, "dormant", 300), (7, "close", 900)])
-        rows, tally = effects.build_with_tally(out)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["open_ms"], rows[0]["close_ms"]), (100, 900))
-        self.assertEqual(tally["went_dormant"], 1)
+        self.assert_single_lifetime((7, "dormant", 300))
 
     def test_a_wake_up_open_after_dormancy_does_not_start_a_second_instance(self):
-        out = _export(self.root, [(7, "open", 100), (7, "dormant", 300), (7, "open", 400),
-                                  (7, "dormant", 500), (7, "close", 900)])
-        rows, tally = effects.build_with_tally(out)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["open_ms"], rows[0]["close_ms"]), (100, 900))
-        self.assertEqual(tally["went_dormant"], 1)
+        self.assert_single_lifetime((7, "dormant", 300), (7, "open", 400), (7, "dormant", 500))
 
     def test_a_second_open_without_dormancy_after_a_wake_splits_the_instance(self):
         out = _export(self.root, [(7, "open", 100), (7, "dormant", 200), (7, "open", 300),
@@ -173,19 +162,16 @@ ULT_ORB = "/Game/GameObjects/CollectibleOrbs/UltPointOrb.UltPointOrb_C"
 
 
 class ClassifierTests(unittest.TestCase):
-    """Substring keywords that match names they were not written for."""
+    """Exercise incidental substrings inside unrelated class names."""
 
     def test_chambers_ult_gun_is_not_an_effect(self):
-        """'fire' inside 'FIreRate': an equippable, not a zone."""
         self.assertFalse(effects.is_effect_class(GIANTSLAYER))
 
     def test_breachs_flash_through_walls_is_not_a_wall(self):
-        """'wall' inside 'ThroughWalls': a flash projectile, not an effect."""
         self.assertFalse(effects.is_effect_class(BREACH_FLASH))
 
     def test_classify_reads_the_name_the_filter_reads(self):
-        """Not needed by the corpus: a 'ThroughWall' name with a real keyword
-        is classified by that keyword, never as the wall the filter refused."""
+        """A second genuine keyword still classifies the actor."""
         path = "/Game/Characters/X/S0/Ability_Q/Projectile_X_ThroughWall_Trap.Projectile_X_ThroughWall_Trap_C"
         self.assertTrue(effects.is_effect_class(path))
         self.assertEqual(effects.classify(path), "trap")
@@ -195,7 +181,6 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(effects.classify(PHOENIX_WALL), "wall")
 
     def test_brimstones_orbital_strike_is_a_damage_zone_not_an_orb(self):
-        """'orb' inside 'OrbitalStrike', 4-9 s of area damage."""
         self.assertTrue(effects.is_effect_class(ORBITAL_STRIKE))
         self.assertEqual(effects.classify(ORBITAL_STRIKE), "damage_zone")
 
@@ -329,8 +314,7 @@ class TallyTests(TempDirTestCase):
 
 
 class ActorKindTests(TempDirTestCase):
-    """The table keeps a projectile and the zone it places as two rows, by
-    design; `actor_kind` lets a consumer count one of them."""
+    """Use actor_kind to distinguish a projectile from its placed zone."""
 
     def test_actor_kind_is_the_class_leaf_prefix(self):
         for path, kind in (
@@ -365,7 +349,7 @@ MOVEMENT = ('{"linear_velocity":{"x":643,"y":-766,"z":-29},"location":{"x":-339,
 
 
 class TracksTests(TempDirTestCase):
-    """`--tracks` flattens movement rows; an untyped one stays, counted."""
+    """Keep untyped movement rows in track counts."""
 
     def _write_export(self, root):
         export = _export(root, [(7, "open", 100)])
@@ -660,8 +644,7 @@ class TracksTests(TempDirTestCase):
 
 
 class ActorGuidWidthTests(TempDirTestCase):
-    """The export stores actor_net_guid as uint32; a GUID with the top bit set
-    must survive into the output instead of wrapping negative or overflowing."""
+    """High-bit actor GUIDs must remain unsigned."""
 
     GUID = 0x8000_0001
 
