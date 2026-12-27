@@ -138,6 +138,7 @@ mod tests {
     fn reject_unmeasured_spellings_and_widths_preserve_spaces() {
         for invalid in ["", "A\0B", "\u{e9}"] {
             assert_eq!(property_checksum(invalid, "int32", 0), None);
+            assert_eq!(enum_checksum(invalid, "ENUM", 0, 1), None);
             assert_eq!(enum_checksum("Property", invalid, 0, 1), None);
         }
         for width in [0, 9, 255] {

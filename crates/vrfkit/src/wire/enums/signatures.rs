@@ -14,6 +14,8 @@ pub struct Signature {
     pub compatible_checksum: u32,
     pub width: u8,
     pub nested: bool,
+    /// The reflection name includes a generated suffix after `property`.
+    pub generated: bool,
 }
 
 impl Signature {
@@ -27,7 +29,7 @@ impl Signature {
             "241" => "Team",
             name => name,
         };
-        (if self.generated() {
+        (if self.generated {
             name.strip_prefix(self.property)
                 .is_some_and(|s| super::super::generated_name(s, "_"))
         } else {
@@ -36,16 +38,12 @@ impl Signature {
             == Some(self.compatible_checksum)
     }
 
-    const fn generated(self) -> bool {
-        matches!(self.compatible_checksum, 4228208913 | 2267879547)
-    }
-
     pub(super) fn accepts(self, name: &str) -> bool {
         match self.compatible_checksum {
             1710918439 => name == "215",
             4109980037 => name == "216",
             965928656 => name == "241",
-            _ if self.generated() => self.verifies(name),
+            _ if self.generated => self.verifies(name),
             _ => self.property == name,
         }
     }
@@ -67,6 +65,7 @@ macro_rules! signatures {
                 $($crc => Some(&Signature {
                     property: $name, cpp_type:$cpp, parent:$parent,
                     compatible_checksum:$crc, width:$width, nested:$nested,
+                    generated: const { matches!($crc as u32, 4228208913 | 2267879547) },
                 }),)+
                 _ => None,
             }
@@ -81,7 +80,7 @@ macro_rules! signatures {
 
         $(const _: () = {
             let sig=signature($crc).unwrap();
-            if !sig.generated() {
+            if !sig.generated {
                 assert!(matches!(enum_checksum($name,$cpp,$parent,$width),Some($crc)));
             }
         };)+

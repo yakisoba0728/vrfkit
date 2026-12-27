@@ -61,6 +61,47 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
 }
 
 #[test]
+fn generated_names_require_the_full_spelling_parent_and_width() {
+    // Independent CRC32 over lowercase UTF-32LE and the three suffix words.
+    for (id, pair, expected) in [
+        (4228208913, "A1", 4_135_309_798),
+        (2267879547, "F1", 2_780_050_727),
+    ] {
+        let sig = Signature {
+            compatible_checksum: expected,
+            ..*signature(id).unwrap()
+        };
+        let prefix = sig.property;
+        let suffix = pair.repeat(16);
+        let full = format!("{prefix}_{suffix}");
+        assert!(sig.generated && sig.verifies(&full) && sig.accepts(&full));
+        assert!(sig.verifies(&format!("{prefix}_{}", suffix.to_lowercase())));
+        for wrong in [
+            format!("X{full}"),
+            format!("{prefix}{suffix}"),
+            format!("{prefix}_{}", &suffix[1..]),
+            format!("{full}0"),
+            format!("{prefix}_G{}", &suffix[1..]),
+        ] {
+            // A matching checksum must not excuse a bad spelling.
+            assert!(!sig.verifies(&wrong));
+            let matched =
+                vrf_schema::enum_checksum(&wrong, sig.cpp_type, sig.parent, sig.width).unwrap();
+            let bad = Signature {
+                compatible_checksum: matched,
+                ..sig
+            };
+            assert!(!bad.verifies(&wrong));
+        }
+        assert!(!sig.verifies(&format!("{prefix}_0{}", &suffix[1..])));
+        for width in 1..=8 {
+            assert_eq!(Signature { width, ..sig }.verifies(&full), width == 8);
+        }
+        assert!(!Signature { parent: 0, ..sig }.verifies(&full));
+    }
+}
+
+#[test]
 fn hardcoded_names_and_unseen_values_require_exact_raw_and_typed_agreement() {
     const GROUP: &str = "/Script/ShooterGame.BombTeamComponent";
     const CRC: u32 = 965928656;
