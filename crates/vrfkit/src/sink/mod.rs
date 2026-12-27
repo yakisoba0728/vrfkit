@@ -1061,27 +1061,7 @@ mod test_fixtures {
             capacity: u32,
             fields: impl IntoIterator<Item = (u32, &'a str, u32)>,
         ) {
-            self.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                    path.into(),
-                    index,
-                    capacity,
-                ))
-                .unwrap();
-            for (handle, name, compatible_checksum) in fields {
-                assert!(
-                    self.cache
-                        .set_field_on_group(
-                            index,
-                            vrf_schema::NetFieldExport {
-                                handle,
-                                name: name.into(),
-                                compatible_checksum
-                            },
-                        )
-                        .unwrap()
-                );
-            }
+            crate::gameplay::tests::group_sized(&mut self.cache, index, path, capacity, fields);
         }
 
         pub(super) fn sink(&mut self) -> ExportSink<'_> {

@@ -1,26 +1,7 @@
-//! Per-handle plan memo: which declared group an interned group path names,
-//! and, for each handle, everything the hot loop derives from the field's
-//! declared name and checksum. Without it every field row hashed its group path
-//! into `NetGuidCache::by_path` and its name into the [`NameInterner`], matched
-//! the name against every additive pass's literals, and every RPC parameter row
-//! also formatted and hashed `"Function.Param"` and hashed its parameter
-//! group's long path again.
-//!
-//! Only the group position and RPC parameter group lookup depend on the set
-//! of paths. Refresh them on first use after a schema change. The path text
-//! and hash stay fixed for the lifetime of the entry. Read the field live
-//! from the cache even on a hit. A [`FieldPlan`] needs the same declaration
-//! status, name and checksum. A [`ParamPlan`] also needs the same function
-//! and group status. A live rename therefore updates both spelling and route.
-//!
-//! The overlay's resolution lives inside the plan: it is a pure function of the
-//! group path (the entry), the handle (the slot), the field name and the
-//! checksum, against the static table, and a plan is reused only for the exact
-//! name and checksum it was built from. One lookup and one validation therefore
-//! serve the route and the resolution of a field. An RPC parameter the group
-//! does not declare (or whose function has no parameter group) gets an unnamed
-//! plan too. Its slot supplies the handle, so a hit only has to check the
-//! function and whether the group was known.
+//! Cache per-handle routes and overlay resolutions by interned group path.
+//! Recheck the live name, checksum and declaration status on every hit.
+//! A parameter also depends on the function and whether its group exists.
+//! A schema change invalidates group positions and parameter-group lookups.
 
 use std::sync::Arc;
 
@@ -32,29 +13,20 @@ use super::blobs::{FieldRoute, classify_field_route};
 use super::intern::{NameInterner, push_u32};
 use super::rpc::ParamRoute;
 
-/// Group entries held before the memo starts over. Interned paths number in
-/// the hundreds; past the interner's cap every
-/// block's path is a fresh `Arc`, and this bound is what stops the memo
-/// growing with them.
+// Past the interner cap, a block can supply a fresh Arc for every occurrence.
 const MAX_GROUPS: usize = 4_096;
 const MAX_GROUP_PATH_BYTES: usize = 8 * 1024 * 1024;
 
-/// Handles remembered per group; a handle past it is answered without the
-/// memo. Declared slot counts are far below it, but the handle is off the wire.
+// Larger handles bypass the memo.
 const MAX_HANDLES: usize = 1_024;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct FieldNameMemo {
-    /// Keyed by the address of the interned path's text. The entry holds the
-    /// `Arc` itself, so the address cannot be freed and reused by other text
-    /// while its entry exists.
+    // Each group keeps the Arc alive so its address cannot be reused.
     index: FxHashMap<usize, usize>,
-    /// The entries, in the order they were created; `index` and `last` hold
-    /// positions in it.
     groups: Vec<GroupNames>,
     path_bytes: usize,
-    /// The key and position of the entry the last call returned: a block's
-    /// fields all name one path, so most calls skip the hash probe.
+    // Last path address and group index, reused within a block.
     last: Option<(usize, usize)>,
 }
 
@@ -70,16 +42,13 @@ pub(super) struct GroupNames {
     plans: Vec<Option<Box<FieldPlan>>>,
     /// The `"Function.Param"` pooled name and route of each RPC parameter.
     params: Vec<Option<ParamPlan>>,
-    /// The parameter group each RPC handle's function names, for a block of
-    /// this path.
     param_groups: Vec<Option<ParamGroupSlot>>,
 }
 
 /// One handle's declaration as the cache holds it, and what is derived from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FieldPlan {
-    /// The pooled name: the declared one, or the overlay handle table's for a
-    /// group declared without names.
+    /// Declared name or fallback from the handle table.
     pub(super) name: Option<Arc<str>>,
     /// Only a declared field has a checksum, including a declared zero.
     pub(super) checksum: Option<u32>,
@@ -94,11 +63,9 @@ struct ParamPlan {
     /// and only the unqualified parameter keys the overlay.
     function_len: usize,
     checksum: Option<u32>,
-    /// Whether the plan came from a declared parameter name (as opposed to a
-    /// synthesized `"{function}._h{handle}"`).
+    // A declared parameter can have the same spelling as a fallback.
     named: bool,
-    /// Whether the route was classified against this entry's path as the
-    /// parameter group, or with no parameter group (`None`).
+    // The parameter group participates in route classification.
     grouped: bool,
 }
 
@@ -211,8 +178,6 @@ impl FieldPlan {
         }
     }
 
-    /// Whether this plan was built from `declared`: the same declared name text
-    /// and checksum, or still undeclared.
     fn built_from(&self, declared: Option<(&str, u32)>) -> bool {
         match declared {
             Some((name, checksum)) => {
@@ -224,8 +189,7 @@ impl FieldPlan {
 }
 
 impl GroupNames {
-    /// Position of this path's group in `NetGuidCache::groups`, as
-    /// `NetGuidCache::group_index_by_path` returned it under this generation.
+    /// Current position in the schema cache.
     pub(super) fn group_index(&self) -> Option<usize> {
         self.lookup.group
     }
@@ -236,9 +200,6 @@ impl GroupNames {
         self.hash
     }
 
-    /// The plan for the field at `handle`, whose live declaration is `declared`
-    /// (`(name, compatible_checksum)`, `None` when the group declares nothing
-    /// there): reused only when built from that same declaration.
     pub(super) fn field(
         &mut self,
         names: &mut NameInterner,
@@ -353,6 +314,7 @@ fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32, hint: usize) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gameplay::tests::{group_sized, set_field};
     use crate::sink::MeasuredArrayRoute;
     use crate::sink::blobs::{ArrayKind, Expansion, PlayerField, StructBlob};
     use vrf_schema::{NetFieldExport, NetFieldExportGroup};
@@ -371,8 +333,6 @@ mod tests {
         cache
     }
 
-    /// A remembered plan is compared with the cache's current text: a rename
-    /// re-plans rather than shipping the old spelling.
     #[test]
     fn a_renamed_field_is_not_served_its_old_name() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing");
@@ -389,35 +349,22 @@ mod tests {
         let qualified = |entry: &mut GroupNames, interner: &mut NameInterner, f, p| {
             entry.param(interner, 2, f, Some(p), None, true).qualified
         };
-        assert_eq!(
-            &*qualified(entry, &mut interner, "Fire", "Damage"),
-            "Fire.Damage"
-        );
-        assert_eq!(
-            &*qualified(entry, &mut interner, "Fire", "Amount"),
-            "Fire.Amount"
-        );
-        assert_eq!(
-            &*qualified(entry, &mut interner, "Fir", "e.Amount"),
-            "Fir.e.Amount"
-        );
-        // The same byte length, function prefix and parameter suffix still
-        // need a separator in the right place. Check the function text too.
+        // Equal prefixes and suffixes can put the separator at different offsets.
         for (function, param, expected) in [
+            ("Fire", "Damage", "Fire.Damage"),
+            ("Fire", "Amount", "Fire.Amount"),
+            ("Fir", "e.Amount", "Fir.e.Amount"),
             ("Fire", "Amount", "Fire.Amount"),
             ("Fir", ".Amount", "Fir..Amount"),
             ("Win", ".Amount", "Win..Amount"),
         ] {
             assert_eq!(&*qualified(entry, &mut interner, function, param), expected);
         }
-        // Past the remembered handles the answer is still right.
         let far = entry.field(&mut interner, u32::MAX, Some(("Far", 7)));
         assert_eq!(far.name.as_deref(), Some("Far"));
         assert_eq!(far.checksum, Some(7));
     }
 
-    /// The same checksum change that leaves a name alone still re-plans: a
-    /// plan is only reused for the declaration it was built from.
     #[test]
     fn a_plan_is_not_reused_for_another_checksum_or_declaredness() {
         let path: Arc<str> = Arc::from("/Script/ShooterGame.OwnerExclusivePlayerInfo");
@@ -443,169 +390,89 @@ mod tests {
         assert_eq!(entry.field(&mut interner, 3, None).name, None);
     }
 
-    /// Every declaration the additive passes own, as (group, handle, name,
-    /// declared checksum, expected route).
-    fn declarations() -> Vec<(&'static str, u32, &'static str, u32, FieldRoute)> {
+    const PLAYER: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
+    const GAME: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+    const OWNER: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
+    const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
+    const REPORT: &str = "/Script/ShooterGame.CombatReportComponent";
+    const STATS: &str = "/Script/ShooterGame.Comp_AbilityStatisticsReplicator";
+    const OTHER: &str = "/Script/ShooterGame.Other";
+    const LATE: &str = "/Script/Late.Group";
+
+    type Declaration = (&'static str, u32, &'static str, u32, FieldRoute);
+
+    fn declarations() -> [Declaration; 14] {
+        use MeasuredArrayRoute::{FocusProjectiles, TrackedRewards};
+        use PlayerField::{Other, SpawnedCharacter, Subject};
         let plain = FieldRoute::PLAIN;
         let player = |player| FieldRoute { player, ..plain };
-        let measured = |route| FieldRoute {
-            expansion: Some(Expansion::Array(ArrayKind::Measured(route))),
+        let expand = |kind| FieldRoute {
+            expansion: Some(kind),
             ..plain
         };
-        vec![
+        let array = |kind| expand(Expansion::Array(kind));
+        let measured = |route| array(ArrayKind::Measured(route));
+        let blob = |kind| expand(Expansion::Blob(kind));
+        let focus = FieldRoute {
+            player: Other,
+            ..measured(FocusProjectiles)
+        };
+        [
+            (PLAYER, 4, "Subject", 11, player(Subject)),
+            (PLAYER, 5, "SpawnedCharacter", 12, player(SpawnedCharacter)),
+            (PLAYER, 6, "Score", 13, player(Other)),
+            (PLAYER, 12, "FocusProjectiles", 957_945_936, focus),
+            (GAME, 7, "RoundResults", 14, blob(StructBlob::RoundResults)),
+            (GAME, 8, "TeamEconomy", 15, blob(StructBlob::TeamEconomy)),
+            (OWNER, 9, "RoundInfos", 16, blob(StructBlob::RoundInfos)),
             (
-                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
-                4,
-                "Subject",
-                11,
-                player(PlayerField::Subject),
-            ),
-            (
-                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
-                5,
-                "SpawnedCharacter",
-                12,
-                player(PlayerField::SpawnedCharacter),
-            ),
-            (
-                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
-                6,
-                "Score",
-                13,
-                player(PlayerField::Other),
-            ),
-            (
-                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
-                12,
-                "FocusProjectiles",
-                957_945_936,
-                FieldRoute {
-                    player: PlayerField::Other,
-                    ..measured(MeasuredArrayRoute::FocusProjectiles)
-                },
-            ),
-            (
-                "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
-                7,
-                "RoundResults",
-                14,
-                FieldRoute {
-                    expansion: Some(Expansion::Blob(StructBlob::RoundResults)),
-                    ..plain
-                },
-            ),
-            (
-                "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
-                8,
-                "TeamEconomy",
-                15,
-                FieldRoute {
-                    expansion: Some(Expansion::Blob(StructBlob::TeamEconomy)),
-                    ..plain
-                },
-            ),
-            (
-                "/Script/ShooterGame.OwnerExclusivePlayerInfo",
-                9,
-                "RoundInfos",
-                16,
-                FieldRoute {
-                    expansion: Some(Expansion::Blob(StructBlob::RoundInfos)),
-                    ..plain
-                },
-            ),
-            (
-                "/Script/ShooterGame.OwnerExclusivePlayerInfo",
+                OWNER,
                 10,
                 "TrackedRewards",
                 976_048_801,
-                measured(MeasuredArrayRoute::TrackedRewards),
+                measured(TrackedRewards),
             ),
+            (OWNER, 11, "TrackedRewards", 5, plain),
             (
-                "/Script/ShooterGame.OwnerExclusivePlayerInfo",
-                11,
-                "TrackedRewards",
-                5,
-                plain,
-            ),
-            (
-                "/Script/ShooterGame.MultiItemSlot",
+                MULTI,
                 3,
                 "MultiContents",
                 17,
-                FieldRoute {
-                    expansion: Some(Expansion::MultiContents),
-                    ..plain
-                },
+                expand(Expansion::MultiContents),
             ),
+            (REPORT, 2, "Rounds", 18, array(ArrayKind::Rounds)),
             (
-                "/Script/ShooterGame.CombatReportComponent",
-                2,
-                "Rounds",
-                18,
-                FieldRoute {
-                    expansion: Some(Expansion::Array(ArrayKind::Rounds)),
-                    ..plain
-                },
-            ),
-            (
-                "/Script/ShooterGame.Comp_AbilityStatisticsReplicator",
+                STATS,
                 2,
                 "AbilityCastsThisRound",
                 19,
-                FieldRoute {
-                    expansion: Some(Expansion::Array(ArrayKind::AbilityCasts)),
-                    ..plain
-                },
+                array(ArrayKind::AbilityCasts),
             ),
-            ("/Script/ShooterGame.Other", 2, "Rounds", 20, plain),
-            ("/Script/ShooterGame.Other", 3, "Subject", 21, plain),
+            (OTHER, 2, "Rounds", 20, plain),
+            (OTHER, 3, "Subject", 21, plain),
         ]
     }
 
-    /// A cached plan equals one computed from scratch, hit after hit and across
-    /// a live rename and a schema change.
     #[test]
     fn cached_plans_equal_freshly_computed_ones() {
         let mut interner = NameInterner::default();
         let mut memo = FieldNameMemo::default();
         let mut cache = NetGuidCache::new();
-        let mut index = 0;
-        let mut paths: Vec<(&str, u32)> = Vec::new();
+        // Keep one Arc per path alive across all passes.
+        let mut arcs: Vec<Arc<str>> = Vec::new();
         for (path, handle, name, checksum, _) in declarations() {
-            let group = match paths.iter().find(|(known, _)| *known == path) {
-                Some(&(_, group)) => group,
+            let index = match cache.get_group_by_path(path) {
+                Some(group) => group.path_name_index,
                 None => {
-                    index += 1;
-                    cache
-                        .add_export_group(NetFieldExportGroup::new(path.to_owned(), index, 32))
-                        .unwrap();
-                    paths.push((path, index));
+                    arcs.push(path.into());
+                    let index = arcs.len() as u32;
+                    group_sized(&mut cache, index, path, 32, []);
                     index
                 }
             };
-            assert!(
-                cache
-                    .set_field_on_group(
-                        group,
-                        NetFieldExport {
-                            handle,
-                            compatible_checksum: checksum,
-                            name: name.to_owned()
-                        },
-                    )
-                    .unwrap()
-            );
+            set_field(&mut cache, index, handle, name, checksum);
         }
-        // One `Arc` per path for the whole test: the memo keys on its address,
-        // so only a held handle is ever served from an earlier pass.
-        let mut arcs: Vec<Arc<str>> = declarations()
-            .iter()
-            .map(|d| d.0)
-            .chain(["/Script/Late.Group"])
-            .map(Arc::from)
-            .collect();
-        arcs.dedup();
+        arcs.push(LATE.into());
         let arc = |path: &str| arcs.iter().find(|a| &***a == path).cloned().unwrap();
         let live = |cache: &NetGuidCache, path: &str, handle| {
             let group = cache.get_group_by_path(path).unwrap();
@@ -642,9 +509,7 @@ mod tests {
                     let entry = memo.group(cache, &path);
                     for _ in 0..3 {
                         let got = entry.field(interner, handle, Some((&name, checksum)));
-                        assert_eq!(got.name, fresh.name, "{path} {handle}");
-                        assert_eq!((got.checksum, got.route), (fresh.checksum, fresh.route));
-                        assert_eq!(got.overlay, fresh.overlay, "{path} {handle}");
+                        assert_eq!(got, fresh, "{path} {handle}");
                     }
                 }
             };
@@ -658,65 +523,28 @@ mod tests {
             assert_eq!(got.route, route, "{path} {handle} {name}");
         }
 
-        // A live rename moves no stamp; the plan follows the declaration.
-        let player_group = paths[0].1;
-        assert!(
-            cache
-                .set_field_on_group(
-                    player_group,
-                    NetFieldExport {
-                        handle: 6,
-                        compatible_checksum: 13,
-                        name: "Subject".to_owned()
-                    },
-                )
-                .unwrap()
-        );
+        let player = cache.get_group_by_path(PLAYER).unwrap().path_name_index;
+        set_field(&mut cache, player, 6, "Subject", 13);
         check(&mut memo, &mut interner, &cache);
-        let path = arc(paths[0].0);
+        let path = arc(PLAYER);
         let renamed = memo
             .group(&cache, &path)
             .field(&mut interner, 6, Some(("Subject", 13)));
         assert_eq!(renamed.route.player, PlayerField::Subject);
 
-        // The same name under another checksum is a different array identity.
-        let owner = paths
-            .iter()
-            .find(|(path, _)| path.ends_with("OwnerExclusivePlayerInfo"))
-            .unwrap()
-            .1;
-        assert!(
-            cache
-                .set_field_on_group(
-                    owner,
-                    NetFieldExport {
-                        handle: 10,
-                        compatible_checksum: 5,
-                        name: "TrackedRewards".to_owned()
-                    },
-                )
-                .unwrap()
-        );
+        let owner = cache.get_group_by_path(OWNER).unwrap().path_name_index;
+        set_field(&mut cache, owner, 10, "TrackedRewards", 5);
         check(&mut memo, &mut interner, &cache);
-        let path = arc("/Script/ShooterGame.OwnerExclusivePlayerInfo");
+        let path = arc(OWNER);
         let moved = memo
             .group(&cache, &path)
             .field(&mut interner, 10, Some(("TrackedRewards", 5)));
         assert_eq!(moved.route.expansion, None);
 
-        // An unrelated registration refreshes group positions on next use.
-        cache
-            .add_export_group(NetFieldExportGroup::new(
-                "/Script/Late.Group".to_owned(),
-                99,
-                4,
-            ))
-            .unwrap();
+        group_sized(&mut cache, 99, LATE, 4, []);
         check(&mut memo, &mut interner, &cache);
     }
 
-    /// A cached parameter route equals a freshly classified one, and a changed
-    /// declared checksum re-classifies rather than reusing the old identity.
     #[test]
     fn cached_parameter_routes_equal_freshly_classified_ones() {
         let path: Arc<str> = Arc::from(
@@ -759,7 +587,6 @@ mod tests {
             }
             assert_eq!(fresh.targeting_for_test(), checksum == Some(2_052_180_909));
         }
-        // Another handle of the same entry is classified for its own handle.
         let other = entry.param(
             &mut interner,
             1,
@@ -796,9 +623,6 @@ mod tests {
         }
     }
 
-    /// The parameter group a handle's function names is recomputed after a
-    /// schema change: a group declared late is found, not shadowed by the
-    /// earlier "none".
     #[test]
     fn a_schema_change_drops_a_remembered_missing_parameter_group() {
         let block: Arc<str> = Arc::from("/Script/Game.Thing_ClassNetCache");
@@ -817,30 +641,19 @@ mod tests {
         let cached = memo.group(&cache, &block).param_groups[3].as_ref().unwrap();
         assert!(Arc::ptr_eq(&function, &cached.function));
         assert_eq!(find(&mut memo, &cache), None);
-        cache
-            .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
-            .unwrap();
+        group_sized(&mut cache, 2, param_path, 4, []);
         assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
         // A replacement removes the parameter group at that same index.
-        cache
-            .add_export_group(NetFieldExportGroup::new("/Other".into(), 2, 4))
-            .unwrap();
+        group_sized(&mut cache, 2, "/Other", 4, []);
         assert_eq!(find(&mut memo, &cache), None);
-        cache
-            .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
-            .unwrap();
+        group_sized(&mut cache, 2, param_path, 4, []);
         assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
-        // Another function at the same handle is not served the first's group.
         let other = memo
             .group(&cache, &block)
             .param_group(3, &Arc::from("Reload"), || None);
         assert_eq!(other, None);
     }
 
-    /// A plan's overlay resolution is served only for the name and checksum it
-    /// was built from: `Owner` resolves by name (an engine object reference),
-    /// an unknown name does not, and the same handle must not carry one to
-    /// the other.
     #[test]
     fn a_plan_overlay_is_only_reused_for_its_own_inputs() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing");
@@ -867,14 +680,11 @@ mod tests {
         for (name, checksum) in inputs {
             let got = entry.field(&mut interner, 3, Some((name, checksum)));
             assert_eq!(got.overlay, direct(name, checksum), "{name} / {checksum}");
-            // The parameter plan resolves under the same rules.
             let param = entry.param(&mut interner, 3, "F", Some(name), Some(checksum), true);
             assert_eq!(param.overlay, direct(name, checksum), "{name} / {checksum}");
         }
     }
 
-    /// An undeclared parameter's plan is cached for its exact function, handle
-    /// and route-group mode, and equals a freshly computed one.
     #[test]
     fn an_unnamed_parameter_plan_is_reused_only_for_its_inputs() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing_ClassNetCache");
@@ -944,9 +754,7 @@ mod tests {
         let mut cache = cache_with("/X/_Core/T", 1, &[(0, "Old")]);
         assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
         for (name, position) in [(takeover, Some(1)), ("/Script/G.New", Some(0))] {
-            cache
-                .add_export_group(NetFieldExportGroup::new(name.into(), 2, 1))
-                .unwrap();
+            group_sized(&mut cache, 2, name, 1, []);
             assert_eq!(memo.group(&cache, &path).group_index(), position);
         }
         cache.clear();
@@ -973,7 +781,6 @@ mod tests {
         assert_eq!(memo.groups.len(), 1);
     }
 
-    /// One function prefix can recur in thousands of distinct display names.
     #[test]
     fn the_pool_and_parameter_plans_bound_generated_text_together() {
         let mut memo = FieldNameMemo::default();

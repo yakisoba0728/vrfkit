@@ -16,7 +16,7 @@ pub(crate) fn group(
 pub(crate) fn group_sized<'a>(
     cache: &mut NetGuidCache,
     index: u32,
-    path: &str,
+    path: impl Into<String>,
     count: u32,
     handles: impl IntoIterator<Item = (u32, &'a str, u32)>,
 ) {
