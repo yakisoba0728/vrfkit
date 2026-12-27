@@ -1150,6 +1150,82 @@ mod event_chunks {
         }
     }
 
+    const BOOKMARK_BRANCH: &str = "++Ares-Core+release-13.11";
+
+    fn bookmark_body() -> Vec<u8> {
+        let mut body = Vec::new();
+        add_u32(&mut body, 12);
+        let opaque = [8, 4, 4, 4, 12].map(|n| "a".repeat(n)).join("-");
+        add_fstring(&mut body, &opaque);
+        add_fstring(&mut body, "EReplayEventGroup::Bookmark");
+        add_f32(&mut body, 1.25);
+        body
+    }
+
+    #[test]
+    fn bookmark_clock_is_scoped_and_separate_from_fixed_word_payloads() {
+        let bytes = build_event_chunk("id", "bookmark", "", 1250, 1250, &bookmark_body());
+        let event = parse_event_chunk(&bytes).unwrap();
+        assert_eq!(event.bookmark_seconds(BOOKMARK_BRANCH), Some(1.25));
+        for branch in [
+            "++Ares-Core+release-china-13.11",
+            "++Ares-Core+release-13.10",
+            "++Ares-Core+release-13.12",
+            "++Ares-Core+release-13.11 ",
+        ] {
+            assert_eq!(event.bookmark_seconds(branch), None);
+        }
+        assert_eq!(known_event_word_count("bookmark"), None);
+        for mode in [EventValidation::Layout, EventValidation::Strict] {
+            assert_eq!(
+                validate_known_event(&event, mode),
+                Err(EventValidationError::UnknownGroup)
+            );
+        }
+        let corruptions: [fn(&mut EventChunk<'_>); 6] = [
+            |e| e.time2 += 1,
+            |e| e.size_in_bytes -= 1,
+            |e| e.size_in_bytes = -1,
+            |e| e.trailing_bytes = 1,
+            |e| e.metadata.push('x'),
+            |e| e.group.push('x'),
+        ];
+        for change in corruptions {
+            let mut invalid = event.clone();
+            change(&mut invalid);
+            assert_eq!(invalid.bookmark_seconds(BOOKMARK_BRANCH), None);
+        }
+    }
+
+    #[test]
+    fn bookmark_requires_exact_framing_and_clock_agreement() {
+        let clock = |body: &[u8]| {
+            let bytes = build_event_chunk("id", "bookmark", "", 1250, 1250, body);
+            parse_event_chunk(&bytes)
+                .unwrap()
+                .bookmark_seconds(BOOKMARK_BRANCH)
+        };
+        let mut body = bookmark_body();
+        for end in 0..body.len() {
+            assert_eq!(clock(&body[..end]), None, "prefix {end}");
+        }
+        body.push(0);
+        assert_eq!(clock(&body), None);
+        body.pop();
+        let seconds = body.len() - 4;
+        for i in 0..seconds {
+            body[i] ^= 0x80;
+            assert_eq!(clock(&body), None, "offset {i}");
+            body[i] ^= 0x80;
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.248, 1.252] {
+            body[seconds..].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(clock(&body), None);
+        }
+        body[seconds..].copy_from_slice(&1.251_f32.to_le_bytes());
+        assert_eq!(clock(&body), Some(1.251));
+    }
+
     #[test]
     fn event_payload_refuses_a_word_count_that_does_not_consume_exactly() {
         assert!(parse_event_payload(&REFERENCE_ROUND_START_PAYLOAD, 0).is_none());
