@@ -209,6 +209,10 @@ def refused_symlink(link, target, mode, *, directory=False):
 
 
 class TempDirTestCase(unittest.TestCase):
+    def assert_fields(self, record, /, **expected):
+        for key, value in expected.items():
+            self.assertEqual(record[key], value, key)
+
     def tmp(self) -> Path:
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
