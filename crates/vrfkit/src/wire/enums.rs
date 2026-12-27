@@ -1,6 +1,6 @@
 //! Numeric enum codes in declared properties, RPC arguments and nested arrays.
 //!
-//! This projection works directly on a [`ReplayRecords`] batch. It needs no
+//! This projection works on a [`crate::ReplayRecords`] batch. It needs no
 //! wire routes and never changes field values, including existing integers.
 //! One source field can back several array members or a complete wire call.
 //! A code verifies its own field, without claiming the entire RPC succeeded.

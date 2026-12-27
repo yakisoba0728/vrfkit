@@ -1,20 +1,12 @@
-//! Unreal Engine replication layer: packets -> bunches -> content blocks -> fields.
+//! Unreal Engine packets, bunches, content blocks and field streams.
 //!
-//! No field payload is skipped, descriptor or not. Every property and RPC
-//! reaches the caller's sink as `(handle, bit_count, raw_bits)`, which works
-//! because the field stream is self-describing: each field carries its handle
-//! and length.
+//! Each successfully framed property or RPC reaches [`field::FieldSink`]
+//! with its handle and a bounded bit reader. To retain whole blocks whose
+//! function table could not be resolved, implement
+//! [`ReplicationSink::on_unresolved_class_net_cache_payload`].
 //!
-//! ```text
-//! packet  : sentinel-trimmed byte slice -> bit stream
-//! bunch   : header + partial reassembly state machine
-//! content : framing loop; header + payload per block
-//! field   : self-describing handle/size stream
-//! ```
-//!
-//! The caller injects export-group resolution (which names map to which
-//! handles), typed field decoding, and NetGuidCache storage (through
-//! [`net_guid::GuidPathSink`]).
+//! The caller supplies export-group resolution, typed field decoding and
+//! GUID storage through [`net_guid::GuidPathSink`].
 //!
 //! A malformed bunch is discarded and counted; it does not abort the replay.
 //! [`NetStats::framing_residuals`] keeps malformed packet tails, unsupported

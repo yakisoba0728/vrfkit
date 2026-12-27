@@ -1,49 +1,14 @@
-//! Type-aware field decoders for Unreal Engine replay primitives: every field
-//! update arrives as raw bits, and this crate turns them into typed values.
+//! Type-aware readers for Unreal Engine replay fields.
 //!
-//! # Design: additive overlay
+//! [`decode_field`] reads a window of one declared [`FieldType`]. With the
+//! `overlay` feature, `resolve_overlay` selects a reader from the live
+//! declaration. Missing names, unknown mappings and explicit raw or skip
+//! entries have separate counters. Only a failed typed decode increments
+//! `decoded_err`. The caller keeps the original window in either case.
 //!
-//! Raw bits are always preserved. A successful decode fills one `value_*`
-//! slot; a failure leaves them all `None` and increments an error counter, so
-//! an unknown field or a layout change loses nothing, it only lacks a typed
-//! value. Nothing here ever substitutes a plausible value for one it could not
-//! read.
-//!
-//! [`decode_field`] reads one declared [`FieldType`]. The type and its reader
-//! describe how many bits it consumes. Three optional decoders use the
-//! field's name or array shape. They handle RepLayout arrays, named struct
-//! blobs and `EffectContainer` arrays. The last of these produces a JSON
-//! array in `value_str`.
-//!
-//! # Module map
-//!
-//! | Module | What it owns |
-//! |--------|--------------|
-//! | `types` | The model structs and their `Display` forms |
-//! | `decode` | `FieldType`, `DecodedValue` and the dispatch; `scalar` and `geometry` hold the readers |
-//! | `ftext` | The strict `FText` history-tree reader |
-//! | `overlay` | The `(group_path, field_name)` table, its hash index and the resolution order |
-//! | `table` | The overlay table, maintained here; `tools/apply_type_corrections.py` rewrites its counts |
-//! | `checksum_table`, `scoped_types` | GENERATED -- never hand-edited |
-//! | `array` | The RepLayout dynamic-array walker and the nesting schema |
-//! | `structs` | The three named struct blobs, one module each |
-//! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
-//! | `wire` | Exact zero padding and minimal packed integers for strict routes |
-//! | `connection_status` | Opt-in reader for player connection status arrays |
-//! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
-//! | `fastarray` | FastArray custom-delta framing |
-//! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
-//! | `continuous_effects` | Opt-in continuous-effect stop decoder |
-//! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
-//! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
-//! | `input_event` | Opt-in input capture variant decoder |
-//! | `hit_result` | Bounded hit windows and complete tripwire marker pairs |
-//! | `melee` | Complete melee impact calls |
-//! | `notifications` | Complete halo and timed-bomb notification calls |
-//! | `reset_pose` | Opt-in reader for character reset transforms |
-//! | `replicated` | Inventory, reward, asset, voice, ability tuning and force-module arrays |
-//! | `temporary_death` | Opt-in reader for temporary-death section changes |
-//! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
+//! The [module index](#modules) lists the specialized readers, including
+//! [`life_changes`] for complete section arrays. The checksum and scoped
+//! lookup tables are generated. Update the source evidence to change them.
 //!
 //! # Feature flags
 //!

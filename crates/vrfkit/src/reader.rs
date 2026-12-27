@@ -373,11 +373,10 @@ impl ReplayReader {
 
     /// Decode with explicit limits for this read's replay-wide schema cache.
     ///
-    /// The limits cover groups, declared slots (including empty slots),
-    /// path rebuilds, live GUID mappings and retained schema text. Total
-    /// memory, input buffers, decompressed chunks and consumer storage
-    /// remain independent. Zero groups refuses all group declarations.
-    /// Zero slots permits empty groups. Checkpoints are still skipped.
+    /// [`SchemaLimits`] covers registered groups, declared slots (including
+    /// holes), path replacements, live GUID mappings and retained schema
+    /// text bytes. Input buffers, decompression, consumer storage and total
+    /// memory are outside these limits. Checkpoints are skipped.
     ///
     /// A refused declaration returns [`ReadError::Replay`]. Its error source
     /// chain retains [`crate::SchemaError::ResourceLimit`] with the requested

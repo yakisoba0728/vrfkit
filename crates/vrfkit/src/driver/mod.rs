@@ -119,9 +119,7 @@ struct MainTables<W: Write + Send> {
 }
 
 impl<W: Write + Send + 'static> MainTables<W> {
-    /// Every table's writer, over `create(file name)`. Unless `serial`,
-    /// `fields` and `movement` encode on their own threads; the others are a
-    /// couple of hundred rows, far below a thread's worth of encoding.
+    /// Unless serial, fields and movement each encode on a separate thread.
     fn open(
         mut create: impl FnMut(&str) -> Result<W, CliError>,
         serial: bool,

@@ -1591,8 +1591,7 @@ fn nested_array_preflight_requires_bounds_nonzero_windows_and_terminators() {
         unexpected.len() as u32,
         &[7]
     ));
-    // The generic array walker skips zero-width members. The projectile
-    // route must reject one even when all three expected members follow.
+    // An extra zero-width member invalidates an otherwise complete point.
     let path_with_unknown_zero = one_element(&[
         (4, Vec::new()),
         (1, unpack(&[0; 4])),

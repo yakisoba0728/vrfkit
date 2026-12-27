@@ -279,8 +279,7 @@ pub struct MovementProvenance {
     pub move_index: u32,
 }
 
-/// A single actor lifecycle record ready for export. The paths are not
-/// interned: ~3,800 rows a match, under 0.1 MB to save.
+/// One actor lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ActorRecord {
     /// Replay time in milliseconds of the lifecycle event.
@@ -291,9 +290,8 @@ pub struct ActorRecord {
     pub channel_index: u32,
     /// NetGUID of the actor.
     pub actor_net_guid: u32,
-    /// "open", "close", or "dormant". Only "close" is a despawn: read as one,
-    /// dormancy cuts short a persistent ability's life and double-counts its
-    /// re-open as a second spawn.
+    /// "open", "close", or "dormant". A dormant actor can reopen on a
+    /// different channel without starting another lifetime.
     pub event: &'static str,
     /// Resolved class path; `None` when the GUID cache lacks the mapping.
     pub class_path: Option<Arc<str>>,
