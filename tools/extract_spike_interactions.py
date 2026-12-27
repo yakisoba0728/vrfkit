@@ -31,7 +31,7 @@ import pyarrow.compute as pc
 from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
-from export_scan import bomb_destinations, read_round_starts
+from export_scan import SITE_LETTERS, bomb_destinations, plant_site_evidence, read_round_starts
 from player_identity import load_player_bodies, pending_bodies
 import spike_clock
 from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFUSER_KILLED,
@@ -46,7 +46,6 @@ DESTINATION_SUFFIX = "BombDestination_C_ClassNetCache"
 TIMED_BOMB_SUFFIX = "TimedBomb.TimedBomb_C"
 SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
 UNRESOLVED = "__vrfkit_unresolved"
-SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 RPC_PREFIXES = ("BombPlant", "BombDefuse", EXPLODE)
 RPC_MEMBERS = {
     PLANT_START: {"Planter": "ref", "PlantSite": "enum"},
@@ -597,28 +596,18 @@ def _pair_plants(calls, counts) -> list:
     return plants
 
 
-def _site_index(plant, prop_values, unreadable, counts):
-    """A usable property or RPC value names the site. Never default past a lost write."""
-    param = plant["plant_site_param"]
+def _site_index(plant, prop_values, unreadable, letter, counts):
     usable = [value for value in prop_values if value is not None]
     if len(usable) == 1:
         plant["planted_at_site_property"] = usable[0]
-    if len(usable) > 1 or (usable and param is not None and usable[0] != param):
-        counts["plant site sources disagree"] += 1
-        plant["site_source"] = "conflict"
-        return None
-    if param is not None or usable:
-        plant["site_source"] = "rpc" if param is not None else "property"
-        if usable and param is not None:
-            plant["site_source"] = "both"
-        plant["observed_site_index"] = param if param is not None else usable[0]
-        return plant["observed_site_index"]
-    if unreadable or prop_values:
-        plant["site_source"] = "unreadable"
-        return None
-    plant["site_source"] = "omitted"
-    counts["plant sites from default A"] += 1
-    return 0
+    index, evidence = plant_site_evidence(
+        plant["planted_at_site_property"], plant["plant_site_param"], letter, planted=True,
+        unreadable=unreadable or None in prop_values, ambiguous=len(usable) > 1)
+    plant.update(evidence)
+    counts["plant site sources disagree"] += evidence["site_source"] in ("ambiguous", "conflict")
+    counts["plant sites from default A"] += evidence["site_source"] == "omitted"
+    counts["BombDestination name disagrees with plant_site"] += evidence["site_agrees_with_destination"] is False
+    return index
 
 
 def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None:
@@ -661,12 +650,8 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
             counts["plants without a bomb actor"] += 1
             # An explicit write on an unassignable candidate is not an omitted enum.
             unreadable |= any(actor in planted_at_site for actor in spawned)
-        plant["site_index"] = _site_index(plant, prop_values, unreadable, counts)
+        plant["site_index"] = _site_index(plant, prop_values, unreadable, letter, counts)
         plant["site"] = SITE_LETTERS.get(plant["site_index"])
-        plant["destination_site"] = letter
-        if letter is not None and plant["site"] is not None:
-            plant["site_agrees_with_destination"] = letter == plant["site"]
-            counts["BombDestination name disagrees with plant_site"] += letter != plant["site"]
     counts["site effects not matched to a plant"] = sum(id(e) not in used for e in effects)
 
 

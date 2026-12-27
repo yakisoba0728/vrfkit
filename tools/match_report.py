@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import report_tool, sha256_file
 import extract_engagements as engagements
+from extract_rounds import SITE_FIELDS
 from match_context import INPUTS, Match
 from tactical_rounds import SIDES
 from tactical_signals import ACTIVE
@@ -54,6 +55,7 @@ ROUND_FIELDS = {
     "live_deaths": pa.int64(), "trades": pa.int64(), "last_player_gap": pa.string(),
     "ceremony": pa.string(), "unlinked_live_death": pa.bool_(),
     **dict.fromkeys(ultimates.ROUND_METRICS, pa.int64()),
+    **SITE_FIELDS,
 }
 ROUNDS = pa.schema([*ROUND_FIELDS.items(), ("clutch_player", pa.uint32()), ("transition_type", pa.int32()),
                     ("teams_on_match_point", pa.list_(pa.int32())), ("penalized_players", pa.list_(pa.uint32()))])

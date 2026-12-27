@@ -410,12 +410,24 @@ class BombColumnsTests(ExportTestCase):
         rows, counts, problems = rounds.build(self.export)
         self.assertEqual(problems, [])
         self.assertEqual([r["plant_site"] for r in rows], [0, 1])
+        self.assertEqual([r["observed_site_index"] for r in rows], [None, 1])
+        self.assertEqual([r["site_source"] for r in rows], ["omitted", "both"])
         self.assertEqual([(r["plant_x"], r["plant_y"], r["plant_z"]) for r in rows],
                          [(1.5, -2.5, 3.0), (4.0, 5.0, 6.0)])
         self.assertEqual([r["planter_guid"] for r in rows], [1220, 1220])
         self.assertEqual(counts["plant_site from default A"], 1)
         self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
         self.assertEqual(counts["plants without a plant_site"], 0)
+
+    def test_explicit_zero_and_absent_plant_remain_distinct_from_omission(self):
+        self.write(self.plant(1300, self.SITE_B, (1.0, 2.0, 3.0), rpc_site=0), self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual((rows[0]["observed_site_index"], rows[0]["site_source"]), (0, "rpc"))
+        self.assertEqual(counts["plant_site from default A"], 0)
+        self.assertEqual(rows[0]["destination_site"], "B")
+        self.assertIs(rows[0]["site_agrees_with_destination"], False)
+        self.assertTrue(all(rows[1][key] is None for key in rounds.SITE_FIELDS))
 
     def test_the_site_falls_back_to_the_value_a_plant_replicates(self):
         """An actor the export never named still leaves the replicated site."""
@@ -438,6 +450,8 @@ class BombColumnsTests(ExportTestCase):
         rows, counts, problems = rounds.build(self.export)
         self.assertEqual(problems, [])
         self.assertEqual(rows[0]["plant_site"], 1)
+        self.assertEqual(rows[0]["destination_site"], "A")
+        self.assertIs(rows[0]["site_agrees_with_destination"], False)
         self.assertEqual(counts["BombDestination name disagrees with plant_site"], 1)
         self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
 
@@ -516,6 +530,7 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual(problems, [])
         self.assertIsNone(rows[0]["plant_site"])
         self.assertEqual(counts["plant_site repeated in a round (left null)"], 1)
+        self.assertEqual(rows[0]["site_source"], "ambiguous")
         self.assertEqual(counts["plant_site from default A"], 0)
 
     def test_an_unusable_planted_at_site_does_not_default_to_a(self):
@@ -523,6 +538,8 @@ class BombColumnsTests(ExportTestCase):
                     (1300, 110, 77, "PlantedAtSite", None, None)], self.EVENTS[:2])
         rows, counts, _ = rounds.build(self.export)
         self.assertIsNone(rows[0]["plant_site"])
+        self.assertEqual(rows[0]["site_source"], "unreadable")
+        self.assertIsNone(rows[0]["site_agrees_with_destination"])
         self.assertEqual(counts["plant_site from default A"], 0)
         self.assertEqual(counts["plants without a plant_site"], 1)
 

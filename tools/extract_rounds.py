@@ -11,14 +11,10 @@ phase the replay lacks stays null.
 `RoundResults` is joined by `RoundNumber` but never makes a row: a surrender
 pads it with awarded rounds nobody played (12 on each public fixture).
 
-`plant_site` is the replicated site (A = 0, B = 1, C = 2):
-`TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` are the wire sources,
-and when neither sends a value the enum's omitted default is site A. A plant
-call the exporter cut short (a bare `BombPlantedRPC` row) or a source without a
-readable value rules the default out. A `BombDestination_<letter>` actor name is not a site source (Icebox's
-`BombDestination_A_0` has `BombSite` B); a differing name is counted, never
-used to name the site or fail the run. Two replicated sources that name
-different sites fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
+`observed_site_index` uses only PlantedAtSite and BombPlantedRPC.PlantSite.
+`plant_site` also applies the omitted default A (0). Truncated or unreadable
+writes prevent that default. The destination letter is diagnostic. Two
+disagreeing site values fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
 `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps`) are
 filed into a round by time like the plant; a count is null, not 0, when the
 replay never replicates its field. `defuse_taps` counts every `BombDefuseState`
@@ -40,14 +36,13 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli
-from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named
+from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named, plant_site_evidence
 from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
                        require_projection, require_text_columns, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
                  6: "side_switch_ms"}
-#: Sent in the same frame as their phase: 0 ms apart on all 25 A/B exports.
 PHASE_RPCS = {2: "ClientResetRound", 3: "ClientRoundStart", 4: "ClientBuyPhaseEnd",
               6: "Multicast Side Switch Event"}
 SPIKE_COLUMNS = {"spikePlanted": "plant_ms", "spikeDefused": "defuse_ms",
@@ -80,17 +75,18 @@ _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLA
                    *PHASE_RPCS.values()])
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "value_i64", "value_str")
 
+SITE_FIELDS = {"observed_site_index": pa.int32(), "site_source": pa.string(),
+               "destination_site": pa.string(), "site_agrees_with_destination": pa.bool_()}
 SCHEMA = pa.schema([
     ("round_ordinal", pa.int32()), ("round_number", pa.int32()),
     *((column, pa.int64()) for column in PHASE_COLUMNS.values()),
     *((column, pa.string()) for column in (*RESULT_COLUMNS.values(), "attacker_team")),
-    # plant_site: 0 = A, 1 = B, 2 = C, from the replicated site values (omitted default A).
     ("plant_ms", pa.int64()), ("plant_site", pa.int32()),
     ("defuse_ms", pa.int64()), ("explode_ms", pa.int64()),
     *((axis, pa.float64()) for axis in ("plant_x", "plant_y", "plant_z")),
     ("planter_guid", pa.int64()), ("defuser_guid", pa.int64()), ("defuse_reached_half", pa.bool_()),
     ("plant_attempts", pa.int32()), ("defuse_taps", pa.int32()), ("ceremony", pa.string()),
-    ("ultimates_used", pa.int32()),
+    ("ultimates_used", pa.int32()), *SITE_FIELDS.items(),
 ])
 
 #: Values filed into a round by time: roundStarted word0, spike events, the site
@@ -132,7 +128,7 @@ def _mask(batch):
 
 def _site_actors(export: Path, counts: Counter) -> dict:
     sites = bomb_destinations(export, counts, "BombDestination GUIDs named two sites", optional=True)
-    return {guid: ord(letter) - ord("A") for guid, (letter, _) in sites.items() if letter}
+    return {guid: letter for guid, (letter, _) in sites.items() if letter}
 
 
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
@@ -489,38 +485,26 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
 
 
 def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
-    """Resolve one round's site and location from the sources filed into it,
-    then drop the private keys. The replicated `PlantedAtSite` and
-    `BombPlantedRPC.PlantSite` values name the site; an omitted enum is the
-    default site A. A `BombDestination` actor name is only diagnostic evidence
-    and never names the site or fails the run."""
+    """Resolve site and location, then discard the per-round join keys."""
     destination = r.pop("_site_effects", None)
-    ambiguous = r.pop("_site_ambiguous", False)
-    unusable = r.pop("_site_unusable", False)
-    named = {"PlantedAtSite": r["plant_site"],
-             "BombPlantedRPC.PlantSite": r.pop("_rpc_site", None)}
-    seen = {source: site for source, site in named.items() if site is not None}
+    prop, rpc = r["plant_site"], r.pop("_rpc_site", None)
     planted = r["plant_ms"] is not None or r.get("_effects_location") is not None or r.get("_rpc_location") is not None
-    conflict = len(set(seen.values())) > 1
-    if conflict:
+    r["plant_site"], evidence = plant_site_evidence(
+        prop, rpc, destination, planted=planted, unreadable=r.pop("_site_unusable", False),
+        ambiguous=r.pop("_site_ambiguous", False))
+    r.update(evidence)
+    source = r["site_source"]
+    if source == "conflict":
         counts["plant site sources disagree"] += 1
+        seen = {PLANTED_AT_SITE: prop, RPC_PLANT_SITE: rpc}
         problems.append(f"plant site sources disagree in round {r['round_number']}: {seen}")
-        r["plant_site"] = None
-    elif ambiguous:
-        r["plant_site"] = None
-    elif seen:
-        source = next(iter(seen))
-        r["plant_site"] = seen[source]
-        counts[f"plant_site from {source}"] += 1
-    elif planted and not unusable:
-        r["plant_site"] = 0
+    elif source == "omitted":
         counts["plant_site from default A"] += 1
-    else:
-        r["plant_site"] = None
-    if destination is not None and r["plant_site"] is not None and destination != r["plant_site"]:
-        counts["BombDestination name disagrees with plant_site"] += 1
-    if not conflict and r["plant_site"] is None and planted:
+    elif r["observed_site_index"] is not None:
+        counts[f"plant_site from {PLANTED_AT_SITE if prop is not None else RPC_PLANT_SITE}"] += 1
+    elif planted:
         counts["plants without a plant_site"] += 1
+    counts["BombDestination name disagrees with plant_site"] += r["site_agrees_with_destination"] is False
     where = {r.pop("_effects_location", None), r.pop("_rpc_location", None)} - {None}
     if len(where) > 1:
         counts["plant location sources disagree"] += 1

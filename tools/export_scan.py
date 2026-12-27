@@ -373,6 +373,7 @@ def named_guids(export, file, column, mask, counts, key, *, optional=True):
 
 
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
+SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 
 
 def bomb_destinations(export, counts, key, *, optional=False):
@@ -384,6 +385,27 @@ def bomb_destinations(export, counts, key, *, optional=False):
                         counts, key, optional=optional)
     return {guid: (match[1] if (match := _SITE_NAME.match(path)) else None, path)
             for guid, path in names.items() if path}
+
+
+def plant_site_evidence(prop, rpc, destination, *, planted, unreadable, ambiguous=False):
+    """Keep omission distinct from an observed zero. Destination names are diagnostic."""
+    observed = None
+    if ambiguous:
+        source = "ambiguous"
+    elif prop is not None and rpc is not None and prop != rpc:
+        source = "conflict"
+    elif prop is not None:
+        observed, source = prop, "both" if rpc is not None else "property"
+    elif rpc is not None:
+        observed, source = rpc, "rpc"
+    elif unreadable:
+        source = "unreadable"
+    else:
+        source = "omitted" if planted else None
+    index = 0 if source == "omitted" else observed
+    agreement = SITE_LETTERS[index] == destination if index is not None and destination else None
+    return index, {"observed_site_index": observed, "site_source": source,
+                   "destination_site": destination, "site_agrees_with_destination": agreement}
 
 
 def grouped_declarations(manifest):
