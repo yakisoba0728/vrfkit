@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Derive evidence-first ability actor ownership and lifecycle candidates.
+"""Follow character ability actors across opens, wakes and closes.
 
-No cast-count claim. A candidate is admitted only when its class lives below
-``/Game/Characters/<name>/`` with an explicit ability path segment. Owner and
-Instigator are reported as replicated references, linked to a player only
-when an unambiguous one equals a ``SpawnedCharacter`` pawn
-(``player_identity.py``), which is still not proof of a cast.
-
-A wake from dormancy continues the lifetime (``domain_lifetimes.py``): the
-record keeps the first open's channel, time and class, and reads its rows from
-the channel the actor woke on. A wake under another class path is a conflict.
+Only an exact class match supplies a roster slot and role. Unknown classes
+under explicit ability directories remain structural candidates. Owner and
+Instigator can link a player body to an actor without proving a cast.
 """
 
 from __future__ import annotations
@@ -19,6 +13,7 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 from pathlib import Path
 
+from ability_classes import ABILITY_CLASSES, ability_segment
 from atomic_io import load_manifest, run_json_cli
 from domain_lifetimes import Dormancy, channel_opening
 from player_identity import FINAL_PROVENANCE, actor_references, player_bodies
@@ -39,25 +34,19 @@ UNRESOLVED_REASONS = (
 
 
 def classify_candidate(class_path: str | None) -> dict | None:
-    """Return structural classification evidence, never a name-keyword guess."""
     if not class_path:
         return None
-    parts = class_path.split("/")
-    if len(parts) < 5 or parts[:3] != ["", "Game", "Characters"]:
-        return None
-    character = parts[3]
-    if character.startswith("_") or not all(parts[3:]):
-        return None
-    evidence = next((part for part in parts[4:-1]
-                     if part.casefold() == "abilities"
-                     or part.casefold().startswith("ability_")), None)
+    known = ABILITY_CLASSES.get(class_path)
+    evidence = class_path if known else ability_segment(class_path)
     if evidence is None:
         return None
     return {
         "classification": "character_ability_path_candidate",
-        "classification_provenance": "class_path_segment",
+        "classification_provenance": "exact_class_path" if known else "class_path_segment",
         "classification_evidence": evidence,
-        "character_path_segment": character,
+        "character_path_segment": class_path.split("/", 4)[3],
+        "ability_slot": known.ability_slot if known else None,
+        "actor_category": known.actor_category if known else None,
     }
 
 
@@ -128,7 +117,9 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
                and row.get("group_path") == instance["class_path"]]
     owner = _reference(related, "Owner")
     instigator = _reference(related, "Instigator")
-    ambiguous = instance["same_packet_reopen"] or instance["wake_class_conflict"] or ended_by == "wake_class_conflict"
+    conflict = any(ref["net_guid"] in bodies.conflicts for ref in (owner, instigator))
+    ambiguous = (instance["same_packet_reopen"] or instance["wake_class_conflict"]
+                 or ended_by == "wake_class_conflict" or conflict)
     link, two_players = _player_link((owner, instigator), bodies.subjects, ambiguous)
     reasons = {
         ended_by,
@@ -136,11 +127,9 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
         "same_packet_channel_reopen_ambiguous" if instance["same_packet_reopen"] else None,
         "component_reference_rows_ignored" if len(related) != len(bounded) else None,
         "owner_instigator_player_conflict" if two_players else None,
+        "manifest_character_guid_conflict" if conflict else None,
         "no_unambiguous_manifest_player_reference" if link is None else None,
     }
-    if any(ref["net_guid"] in bodies.conflicts
-           for ref in (owner, instigator) if ref["net_guid"] is not None):
-        reasons.add("manifest_character_guid_conflict")
     for name, ref in (("owner", owner), ("instigator", instigator)):
         if ref["status"] != "resolved":
             reasons.add(f"{name}_{ref['status']}")
@@ -264,6 +253,9 @@ def _totals(records: list[dict], wakes: int, event_counts: Counter, bodies) -> d
     reason_counts = Counter(reason for row in records for reason in row["unresolved_reasons"])
     return {
         "candidate_instances": len(records), "linked_player_reference": linked,
+        "exact_class_matches": sum(row["actor_category"] is not None for row in records),
+        "actor_categories": dict(sorted(Counter(row["actor_category"] or "unmapped"
+                                                for row in records).items())),
         "linked_via_non_final_spawned_character": sum(
             row["player_reference_provenance"] == "spawned_character_history_reference"
             for row in records),
@@ -306,11 +298,10 @@ def summary(document, out):
     yield "wrote {} ({} candidate(s), {} linked, {} unresolved, {} closed, {} right-censored)".format(
         out, totals["candidate_instances"], totals["linked_player_reference"],
         totals["unresolved_player_reference"], totals["closed"], totals["right_censored"])
-    # Printed with its zero, so 0 reads as "none".
     yield "  linked via an earlier SpawnedCharacter pawn: {}; player identity: {}".format(
         totals["linked_via_non_final_spawned_character"],
         json.dumps(totals["player_identity"], sort_keys=True))
-    for key in ("unresolved_reasons", "actor_events_seen"):
+    for key in ("actor_categories", "unresolved_reasons", "actor_events_seen"):
         yield f"  {key.replace('_', ' ')}: {json.dumps(totals[key], sort_keys=True)}"
     yield "  went dormant: {}; conflicting manifest character guids: {}".format(
         totals["went_dormant"], totals["conflicting_manifest_character_guids"])

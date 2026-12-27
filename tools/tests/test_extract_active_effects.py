@@ -13,6 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import ability_classes
 from support import (DEEP_JSON, TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
                      retained_parquet_readers, run_cli)
 import extract_active_effects as effects
@@ -233,6 +234,45 @@ class MissedClassTests(unittest.TestCase):
     def test_an_orb_that_leaves_a_patch_is_still_an_orb(self):
         orb = _character("Ability_X", "GameObject_Aggrobot_Reclaim_Orb_ExplodeyPatch")
         self.assertEqual(effects.classify(orb), "orb")
+
+    def test_registry_has_unique_consistent_full_paths(self):
+        classes = ability_classes.ABILITY_CLASSES
+        self.assertEqual(len(classes), len(ability_classes._ASSETS))
+        self.assertEqual(classes[GIANTSLAYER].actor_category, "ability_weapon")
+        self.assertNotIn(GIANTSLAYER.replace("FIre", "Fire"), classes)
+        for path, label in classes.items():
+            with self.subTest(path=path):
+                self.assertTrue(path.startswith("/Game/Characters/") and path.endswith("_C"))
+                self.assertIn(label.ability_slot, ("Grenade", "Ability1", "Ability2", "Ultimate", "Passive"))
+                self.assertEqual(effects.is_effect_class(path), label.effect_type is not None)
+                if label.effect_type:
+                    self.assertIn(label.effect_type, effects.EFFECT_TYPES)
+                    self.assertNotIn(label.actor_category, {"ability", "ability_weapon", "proxy", "warning"})
+
+    def test_exact_roles_override_keywords_and_folder_letters(self):
+        for folder, name, slot, role, family in (
+                ("Ability_Q", "GameObject_Nox_WallTrap", "Ability1", "trap", "trap"),
+                ("Ability_4", "Zone_Gumshoe_4_Cage", "Ability1", "smoke", "smoke"),
+                ("Ability_Q", "GameObject_Gumshoe_Q_CageTrap", "Ability1", "deployable", "trap"),
+                ("Ability_4", "GameObject_Sequoia_4_MovingCover_Slower", "Grenade", "wall", "wall"),
+                ("Ability_4", "GameObject_Killjoy_4_BeeSwarm_Damage", "Grenade", "ground_zone", "damage_zone"),
+                ("Ability_4", "Projectile_Cable_4_NetToss", "Ability2", "projectile", "slow")):
+            with self.subTest(name=name):
+                path = _character(folder, name)
+                self.assertTrue(effects.is_effect_class(path))
+                row = effects._row(1, (10, None, None, None, path), 20)
+                self.assertEqual((row["ability_slot"], row["actor_category"], row["effect_type"]),
+                                 (slot, role, family))
+
+    def test_unknown_folders_and_known_controllers_do_not_create_effects(self):
+        for path in (_character("Ability_MapTargetSmoke", "GameObject_Sarge_4_SmokeManager_Production"),
+                     "/Game/Characters/AggroBot/S0/Ability_E/Projectile_E_Aggrobot_OrbSpawner."
+                     "Projectile_E_Aggrobot_OrbSpawner_C",
+                     "/Game/Characters/X/S0/Ability_Smoke/Actor.Actor_C",
+                     "/Game/Characters/X/Unrelated/Smoke.Smoke_C",
+                     "/Game/Weapons/Projectile_Fire.Projectile_Fire_C"):
+            with self.subTest(path=path):
+                self.assertFalse(effects.is_effect_class(path))
 
 
 class TallyTests(TempDirTestCase):

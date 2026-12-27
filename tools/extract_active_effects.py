@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""Derive a table of persistent ability effects from an export.
+"""Derive effect actor lifetimes, spawn transforms and optional movement tracks.
 
-Persistent abilities (smokes, walls, slows, traps and trapwires, molly, decay
-and explosive patches, recon and reveal bolts, ult orbs) spawn an actor with a class, a spawn location and an
-open/close lifetime, all in actors.parquet. This filters the effect actors,
-pairs each open with its close into a lifetime, classifies the effect and
-writes one row per effect instance. A `close` with no open before it, and every
-unmapped game object, patch, projectile or zone class, are counted and
-printed. A trapwire's second endpoint is counted separately. A sonar pulse
-and the bolt that emitted it are different actors.
-
-`spawn_x/y/z` is the spawn transform: a placed effect's world location.
-`--tracks` also writes actor_tracks.parquet, one row per `ReplicatedMovement`
-update (location, velocity, yaw; world units) or
-`MulticastAddSmokeScreenPoint.Translation` wall point. An untyped row stays,
-with null coordinates, and is counted by class.
+An effect family can include several actors per cast, such as a projectile
+and the zone it places. Open and close bound replication, not visibility or
+damage. A null role and slot mark a name-based candidate or a neutral orb.
+`--tracks` adds movement updates and smoke screen points, retaining untyped
+updates with null coordinates.
 """
 
 from __future__ import annotations
@@ -32,15 +23,15 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from ability_classes import ABILITY_CLASSES, ability_segment
 from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair, strict_json_loads)
 from domain_lifetimes import boundary_rows
 from wire_bits import FIELD_LABELS, finite_vector_text, iter_selected, require_selected_keys, text_mask
 
-# Case-insensitive class-path substrings, broad on purpose. Three false matches
-# are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
-# `gun_` leaf exclusion, Breach's ThroughWalls flash by NOT_EFFECT_TOKENS,
-# Brimstone's OrbitalStrike by `classify`.
+ULT_ORB = "/Game/GameObjects/CollectibleOrbs/UltPointOrb.UltPointOrb_C"
+
+# Only unfamiliar ability assets use the leaf-name fallback.
 EFFECT_KEYWORDS = (
     "smoke", "wall", "barrier", "toxicscreen", "slow", "trap", "cage", "molotov", "fire",
     "decayexplosion", "decaynade", "orb", "drone", "scout", "recon", "nanoswarm", "alarmbot",
@@ -48,25 +39,22 @@ EFFECT_KEYWORDS = (
     "patch_nettoss", "revealbolt", "c_explodeypatch", "pandemic_x_circular",
 )
 
-# Removed before matching. Phoenix's `FlameWall_ThroughWall` stays a wall; a
-# `TripWire_SecondWire` is the other end of a trapwire already counted.
+# Keep FlameWall in FlameWall_ThroughWall, and ignore the second wire endpoint.
 NOT_EFFECT_TOKENS = ("throughwall", "tripwire_secondwire")
 
-#: Every `effect_type` value, in the order the summary prints them.
 EFFECT_TYPES = ("smoke", "wall", "slow", "trap", "damage_zone", "orb", "recon", "other")
 
 
 def _keyword_text(class_path: str) -> str:
-    """The lower-cased class path with `NOT_EFFECT_TOKENS` removed."""
-    c = class_path.lower()
+    c = class_path.rsplit("/", 1)[-1].lower()
     for token in NOT_EFFECT_TOKENS:
         c = c.replace(token, "")
     return c
 
 
-# A class's coarse effect family. Order matters: "SlowField" is a slow, and
-# "OrbitalStrike" a damage zone before "orb" can claim it.
 def classify(class_path: str) -> str:
+    if known := ABILITY_CLASSES.get(class_path):
+        return known.effect_type or "other"
     c = _keyword_text(class_path)
     if "smoke" in c or "pandemic_x_circular" in c:
         return "smoke"
@@ -86,11 +74,8 @@ def classify(class_path: str) -> str:
     return "other"
 
 
-#: Leaf-name prefix -> `actor_kind`. A projectile and the zone it places are
-#: two rows by design (Omen's smoke: a 2.3 s projectile, then a 16 s zone).
 ACTOR_KINDS = {"projectile": "projectile", "gameobject": "game_object",
                "zone": "zone", "patch": "patch", "pawn": "pawn"}
-#: Every `actor_kind` value, in the order the summary prints them.
 ACTOR_KIND_ORDER = (*ACTOR_KINDS.values(), "other")
 
 
@@ -100,9 +85,6 @@ def actor_kind(class_path: str) -> str:
     return ACTOR_KINDS.get(leaf.split("_", 1)[0].lower(), "other")
 
 
-# The internal agent codename from /Game/Characters/<name>/ (Sarge = Brimstone,
-# Smonk = Clove, Pandemic = Viper, ...), left as-is: display names are
-# equippable_table.py's.
 AGENT_RE = re.compile(r"/Game/Characters/(\w+)/")
 
 
@@ -114,18 +96,16 @@ def agent_codename(class_path: str) -> str:
 def is_effect_class(class_path: str) -> bool:
     if not class_path:
         return False
+    if known := ABILITY_CLASSES.get(class_path):
+        return known.effect_type is not None
+    if class_path == ULT_ORB:
+        return True
+    if not ability_segment(class_path):
+        return False
     c = _keyword_text(class_path)
-    if not any(k in c for k in EFFECT_KEYWORDS):
-        return False
-    # `Ability_` leaves are controllers alive all match, not the actor they
-    # spawn; `Gun_` leaves are weapons.
-    leaf = class_path.rsplit("/", 1)[-1].lower()
-    if leaf.startswith(("ability_", "gun_")):
-        return False
-    return True
+    return not c.startswith(("ability_", "gun_")) and any(k in c for k in EFFECT_KEYWORDS)
 
 
-#: Leaf prefixes an effect could hide behind: what the filter leaves out is tallied.
 SKIPPED_PREFIXES = ("GameObject_", "Patch_", "Projectile_", "Zone_")
 
 
@@ -140,7 +120,7 @@ def _read_events(actors_path: Path, tally: dict) -> dict:
         leaf = path.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if path else ""
         if "tripwire_secondwire" in leaf.lower():
             endpoints.add(guid)
-        elif leaf.startswith(SKIPPED_PREFIXES):
+        elif path not in ABILITY_CLASSES and leaf.startswith(SKIPPED_PREFIXES):
             skipped[leaf].add(guid)
     tally["skipped"] = {leaf: len(guids) for leaf, guids in skipped.items()}
     tally["companion_ends"] = len(endpoints)
@@ -173,11 +153,12 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     actors_path = out_dir / "actors.parquet"
     if not path_exists(actors_path):
         raise SystemExit(f"no actors.parquet in {out_dir} -- run `vrfkit export` first")
-    # `went_dormant` counts each instance that saw a `dormant` event once, however it ends.
     tally = {"went_dormant": 0, "closes_without_open": 0}
     rows = [row for guid, events in _read_events(actors_path, tally).items()
             for row in _instances(guid, events, tally)]
     rows.sort(key=lambda r: (r["open_ms"], r["actor_net_guid"]))
+    tally["keyword_candidates"] = sum(r["actor_category"] is None and r["class_path"] != ULT_ORB
+                                      for r in rows)
     return rows, tally
 
 
@@ -187,6 +168,7 @@ SPAWN = struct.Struct("<3f")
 
 def _row(guid: int, open_rec: tuple, close_ms):
     open_ms, x, y, z, cp = open_rec
+    known = ABILITY_CLASSES.get(cp)
     point = (x, y, z)
     if point != (None, None, None) and (
             not all(type(v) in (int, float) and abs(v) <= MAX_FLOAT32 for v in point)
@@ -195,6 +177,8 @@ def _row(guid: int, open_rec: tuple, close_ms):
     return {
         "actor_net_guid": guid, "class_path": cp, "effect_type": classify(cp),
         "actor_kind": actor_kind(cp), "agent": agent_codename(cp),
+        "ability_slot": known.ability_slot if known else None,
+        "actor_category": known.actor_category if known else None,
         "spawn_x": x, "spawn_y": y, "spawn_z": z, "open_ms": open_ms, "close_ms": close_ms,
         "duration_ms": (close_ms - open_ms) if close_ms is not None else None,
     }
@@ -275,6 +259,7 @@ SCHEMA = pa.schema([
     *((name, pa.string()) for name in ("class_path", "effect_type", "actor_kind", "agent")),
     *((name, pa.float32()) for name in ("spawn_x", "spawn_y", "spawn_z")),
     *((name, pa.int64()) for name in ("open_ms", "close_ms", "duration_ms")),
+    ("ability_slot", pa.string()), ("actor_category", pa.string()),
 ])
 
 
@@ -334,7 +319,6 @@ def main(argv=None) -> int:
     by_type = Counter(r["effect_type"] for r in rows)
     by_kind = Counter(r["actor_kind"] for r in rows)
     console(f"wrote {args.out} ({len(rows)} effect instances)")
-    # Zeros included: a family that stopped matching must read as 0.
     for t in EFFECT_TYPES:
         print(f"  {t:12s} {by_type[t]}")
     print("  by actor kind (class leaf prefix):")
@@ -345,6 +329,7 @@ def main(argv=None) -> int:
     print(f"  {'':12s} ({tally['went_dormant']} instance(s) went dormant at "
           f"some point, open-ended or not)")
     print(f"  closes without an open, dropped: {tally['closes_without_open']}")
+    print(f"  keyword-only candidates: {tally['keyword_candidates']}")
     skipped = tally["skipped"]
     print(f"  unmapped effect candidate classes: {len(skipped)}")
     print(f"  companion tripwire ends: {tally['companion_ends']}")

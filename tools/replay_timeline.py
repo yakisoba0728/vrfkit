@@ -149,7 +149,8 @@ def _build(export, start, end, pawn, abilities, effects, *, stream):
         import extract_ability_lifecycle
         for index, item in enumerate(extract_ability_lifecycle.build(export)["records"]):
             attrs = dict(actor=item["actor_net_guid"], player=item["linked_player_net_guid"],
-                         path=item["class_path"], unresolved=item["unresolved_reasons"])
+                         path=item["class_path"], unresolved=item["unresolved_reasons"],
+                         ability_slot=item.get("ability_slot"), actor_category=item.get("actor_category"))
             add(item["opened_time_ms"], "ability_actor_open", "ability_lifecycle", index, **attrs)
             if item["closed_time_ms"] is not None:
                 add(item["closed_time_ms"], "ability_actor_close", "ability_lifecycle", index, **attrs)

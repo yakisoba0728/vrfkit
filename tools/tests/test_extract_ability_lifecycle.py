@@ -193,6 +193,25 @@ class AbilityLifecycleTests(TempDirTestCase):
             with self.subTest(path=path):
                 self.assertIsNone(lifecycle.classify_candidate(path))
 
+    def test_exact_asset_can_supply_a_slot_outside_an_ability_folder(self):
+        leaf = "GameObject_Aggrobot_Reclaim_Orb_SeekerNade"
+        orb = f"/Game/Characters/AggroBot/S0/ReclaimOrbs/{leaf}.{leaf}_C"
+        unknown = "/Game/Characters/AggroBot/S0/Ability_Q/Unknown.Unknown_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", orb),
+                          self.actor(20, 2, 8, 200, "open", unknown)], [])
+        first, second = doc["records"]
+        self.assertEqual((first["ability_slot"], first["actor_category"],
+                          first["classification_provenance"]), ("Ability1", "reclaim_orb", "exact_class_path"))
+        self.assertIsNone(first["linked_player_net_guid"])
+        self.assertEqual((second["ability_slot"], second["actor_category"],
+                          second["classification_evidence"]), (None, None, "Ability_Q"))
+        self.assertEqual(doc["totals"]["exact_class_matches"], 1)
+        self.assertEqual(doc["totals"]["actor_categories"], {"reclaim_orb": 1, "unmapped": 1})
+        for other in (orb.replace("AggroBot", "Aggrobot"), orb + "_ClassNetCache",
+                      orb.replace("ReclaimOrbs", "Other")):
+            with self.subTest(path=other):
+                self.assertIsNone(lifecycle.classify_candidate(other))
+
     def test_a_wake_under_another_class_is_a_conflict_not_a_continuation(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
         other = "/Game/Characters/Sarge/S0/Ability_E/Wall.Wall_C"
@@ -291,6 +310,22 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertIsNone(row["linked_player_net_guid"])
         self.assertIn("manifest_character_guid_conflict", row["unresolved_reasons"])
         self.assertEqual(doc["totals"]["conflicting_manifest_character_guids"], 1)
+
+    def test_conflicting_body_claim_blocks_the_other_role(self):
+        (self.root / "manifest.json").write_text(json.dumps({"players": [
+            {"character_net_guid": 50, "subject": "one"},
+            {"character_net_guid": 50, "subject": "two"},
+            {"character_net_guid": 60, "subject": "three"}]}), encoding="utf-8")
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        for owner, instigator in ((50, 60), (60, 50)):
+            with self.subTest(owner=owner):
+                doc = self.write([self.actor(10, 1, 7, 100, "open", path)],
+                                 [self.field(11, 2, 7, 100, "Owner", owner),
+                                  self.field(12, 3, 7, 100, "Instigator", instigator)])
+                row, = doc["records"]
+                self.assertIsNone(row["linked_player_net_guid"])
+                self.assertIsNone(row["linked_player_subject"])
+                self.assertIn("manifest_character_guid_conflict", row["unresolved_reasons"])
 
     def test_zero_is_preserved_as_explicit_null_reference(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
