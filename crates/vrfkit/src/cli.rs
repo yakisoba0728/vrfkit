@@ -7,18 +7,21 @@ use crate::inspect;
 use crate::oracle;
 use crate::terminal::safe;
 
-const USAGE: &str = "\
-vrfkit -- VALORANT replay (.vrf) toolkit
+const USAGE: &[&str] = &[
+    "vrfkit -- VALORANT replay (.vrf) toolkit
 
 USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics]
     vrfkit gameplay <file.vrf> [--json]
-    vrfkit vrfview  <file.vrf> [--sample-hz <rate>]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+",
+    #[cfg(feature = "export")]
+    "    vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
                     [--progress] [--cancel-file <path>]
-    vrfkit --help | -h       Print this text (also `vrfkit <subcommand> --help`)
+",
+    "    vrfkit --help | -h       Print this text (also `vrfkit <subcommand> --help`)
     vrfkit --version | -V    Print the vrfkit version (also after a subcommand)
 
 SUBCOMMANDS:
@@ -33,14 +36,17 @@ SUBCOMMANDS:
     gameplay  Summarize the roster, rounds, spike, deaths and reward updates
               --json  Print a main-stream report with replay-local references.
                       Account identifiers and player names are omitted.
-    vrfview   Write a redacted vrfview v1 JSON bundle to stdout (export feature)
-              --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
-                           or 0 for all distinct timestamps
     diag      Walk ReplayData and every Checkpoint chunk and aggregate every
               stream failure (kind, cause, group, function count, handle)
               into one bounded JSON document. Writes no table.
               --json  Write the aggregate to a file instead of stdout
               --include-payloads  Include bounded raw payload samples
+",
+    #[cfg(feature = "export")]
+    "    vrfview   Write a redacted vrfview v1 JSON bundle to stdout
+              --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
+                           or 0 for all distinct timestamps
+              --gzip       Compress stdout with a reproducible gzip header
     export    Write six Parquet tables (fields, movement, actors,
               net_guids, events, partials) + manifest.json into --out,
               which must be new, empty or hold only export output:
@@ -59,21 +65,22 @@ SUBCOMMANDS:
                              events are unaffected either way; checkpoint
                              partial rejections, if any, are added to
                              partials.
-";
+",
+];
 
 /// Dispatch one command line and return its exit code: 0, except that
 /// `validate` is an oracle and returns its own, so `Ok` does not mean "clean".
 /// See [`oracle::Verdict`].
 pub fn run(args: &[String]) -> Result<u8, CliError> {
     if args.len() < 2 {
-        return Err(CliError::Usage(USAGE.to_string()));
+        return Err(CliError::Usage(USAGE.concat()));
     }
 
     let subcommand = args[1].as_str();
     if SUBCOMMANDS.contains(&subcommand) {
         match info_request(subcommand, &args[2..]) {
             Some(InfoRequest::Help) => {
-                writeln!(io::stdout(), "{USAGE}")?;
+                writeln!(io::stdout(), "{}", USAGE.concat())?;
                 return Ok(0);
             }
             Some(InfoRequest::Version) => {
@@ -115,7 +122,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             "{subcommand} is not available: this binary was built without the `export` feature"
         ))),
         "help" | "--help" | "-h" => {
-            writeln!(io::stdout(), "{USAGE}")?;
+            writeln!(io::stdout(), "{}", USAGE.concat())?;
             Ok(0)
         }
         "--version" | "-V" => {
@@ -123,14 +130,22 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             Ok(0)
         }
         other => Err(CliError::Usage(format!(
-            "unknown subcommand: {}\n{USAGE}",
-            safe(other)
+            "unknown subcommand: {}\n{}",
+            safe(other),
+            USAGE.concat()
         ))),
     }
 }
 
 const SUBCOMMANDS: &[&str] = &[
-    "inspect", "validate", "gameplay", "diag", "export", "vrfview",
+    "inspect",
+    "validate",
+    "gameplay",
+    "diag",
+    #[cfg(feature = "export")]
+    "export",
+    #[cfg(feature = "export")]
+    "vrfview",
 ];
 
 /// Every option that takes the next argument as its value, whatever it looks
@@ -278,7 +293,7 @@ fn export(args: &[String]) -> Result<(), CliError> {
 #[cfg(feature = "export")]
 fn vrfview(args: &[String]) -> Result<(), CliError> {
     const RATE: &str = "--sample-hz requires an integer in 0..=1000";
-    let (file, [], [rate]) = parse(args, [], [("--sample-hz", RATE)])?;
+    let (file, [gzip], [rate]) = parse(args, ["--gzip"], [("--sample-hz", RATE)])?;
     let mut options = crate::vrfview::Options::default();
     if let Some(rate) = rate {
         options = rate
@@ -289,9 +304,13 @@ fn vrfview(args: &[String]) -> Result<(), CliError> {
     }
     let (bundle, _) = options.read_path(file).map_err(CliError::from_read)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
-    bundle.write_json(&mut out).map_err(io::Error::from)?;
-    writeln!(out)?;
-    out.flush()?;
+    if gzip {
+        bundle.write_gzip(out)?;
+    } else {
+        bundle.write_json(&mut out).map_err(io::Error::from)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
     Ok(())
 }
 

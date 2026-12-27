@@ -38,6 +38,13 @@ fn help_and_version_exit_zero_on_stdout() {
         let run = vrfkit(&args);
         assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
         assert!(run.stdout.contains("USAGE:"), "{args:?}: {}", run.stdout);
+        for command in ["export", "vrfview"] {
+            assert_eq!(
+                run.stdout.contains(&format!("vrfkit {command} ")),
+                cfg!(feature = "export")
+            );
+        }
+        assert_eq!(run.stdout.contains("--gzip"), cfg!(feature = "export"));
         assert!(run.stderr.is_empty(), "{args:?}: {}", run.stderr);
     }
     let version = format!("vrfkit {}", env!("CARGO_PKG_VERSION"));
@@ -297,5 +304,27 @@ fn viewer_errors_precede_json_and_keep_output_empty() {
     assert!(run.stdout.is_empty());
     if cfg!(feature = "export") {
         assert!(run.stderr.contains("duplicate option"));
+    }
+}
+
+#[test]
+fn gated_help_and_gzip_options_obey_compiled_availability() {
+    for sub in ["vrfview", "export"] {
+        let run = vrfkit(&[sub, "--help"]);
+        assert_eq!(run.code, Some(if cfg!(feature = "export") { 0 } else { 1 }));
+        if !cfg!(feature = "export") {
+            assert!(run.stdout.is_empty());
+            assert!(run.stderr.contains("without the `export` feature"));
+        }
+    }
+    for options in [
+        ["--sample-hz", "--gzip"],
+        ["--gzip", "--gzip"],
+        ["--gzip", "--gzip=1"],
+    ] {
+        let run = vrfkit(&["vrfview", "missing.vrf", options[0], options[1]]);
+        assert_eq!(run.code, Some(1));
+        assert!(run.stdout.is_empty());
+        assert!(!run.stderr.contains("missing.vrf"));
     }
 }

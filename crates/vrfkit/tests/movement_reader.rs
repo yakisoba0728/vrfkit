@@ -574,3 +574,59 @@ fn viewer_joins_a_later_roster_once_and_keeps_the_final_correction() {
         Err(vrfkit::ReadError::Consumer(Error::Movement))
     ));
 }
+
+#[cfg(feature = "export")]
+#[test]
+fn viewer_gzip_is_reproducible_anonymous_and_checks_the_trailer_and_flush() {
+    use std::io::{self, Read, Write};
+    use std::process::Command;
+    let subject = [8, 4, 4, 4, 12].map(|n| "a".repeat(n)).join("-");
+    let data = with_roster(replay(&[]), CHARACTER, &subject);
+    let (bundle, _) = vrfkit::vrfview::Options::default().read(&data).unwrap();
+    let dir = scratch("vrfview", "gzip");
+    let path = dir.join("input.vrf");
+    std::fs::write(&path, &data).unwrap();
+    let mut compressed = Vec::new();
+    bundle.write_gzip(&mut compressed).unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .args(["vrfview", path_arg(&path), "--gzip"])
+        .output()
+        .unwrap();
+    assert!(cli.status.success() && cli.stderr.is_empty());
+    assert_eq!(cli.stdout, compressed);
+    let mut member = flate2::read::GzDecoder::new(compressed.as_slice());
+    let header = member.header().unwrap();
+    assert_eq!(header.mtime(), 0);
+    assert_eq!(header.operating_system(), 255);
+    assert_eq!(header.filename(), None);
+    assert_eq!(header.comment(), None);
+    let mut plain = String::new();
+    member.read_to_string(&mut plain).unwrap();
+    assert_eq!(plain, vrfkit(&["vrfview", path_arg(&path)]).stdout);
+    assert!(!plain.contains(&subject));
+
+    struct FailingWriter(usize);
+    impl Write for FailingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let n = self.0.min(data.len());
+            self.0 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+    for limit in [0, compressed.len() - 1] {
+        assert_eq!(
+            bundle.write_gzip(FailingWriter(limit)).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+    assert_eq!(
+        bundle
+            .write_gzip(FailingWriter(usize::MAX))
+            .unwrap_err()
+            .to_string(),
+        "flush failed"
+    );
+}

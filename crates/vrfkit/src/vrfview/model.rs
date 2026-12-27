@@ -375,4 +375,19 @@ impl Bundle {
     pub fn write_json(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, self)
     }
+
+    /// Write one newline-terminated JSON document as deterministic gzip.
+    /// Check the trailer and flush without embedding a name or timestamp.
+    pub fn write_gzip(&self, writer: impl std::io::Write) -> std::io::Result<()> {
+        use std::io::{BufWriter, Write};
+        let encoder = flate2::GzBuilder::new()
+            .mtime(0)
+            .operating_system(255)
+            .write(writer, flate2::Compression::new(5));
+        let mut buffer = BufWriter::with_capacity(64 * 1024, encoder);
+        self.write_json(&mut buffer)?;
+        writeln!(buffer)?;
+        let encoder = buffer.into_inner().map_err(|err| err.into_error())?;
+        encoder.finish()?.flush()
+    }
 }
