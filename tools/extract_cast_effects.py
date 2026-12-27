@@ -22,7 +22,7 @@ import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, iter_selected, text_mask
+from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, iter_selected, sorted_u32, text_mask
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -86,8 +86,8 @@ def context_groups(directory, counts):
 def state_rows(export, groups, clicks):
     items = {r["associated_net_guid"] for r in groups}
     items.update(r["actor_net_guid"] for r in clicks if r["ability"] in SMOKES)
-    owners = pa.array(sorted(items), type=pa.uint32())
-    sources = pa.array(sorted({r["source_net_guid"] for r in groups}), type=pa.uint32())
+    owners = sorted_u32(items)
+    sources = sorted_u32({r["source_net_guid"] for r in groups})
     names = pa.array(sorted(name for _, name in SLOT_FIELDS))
 
     def mask(batch):

@@ -13,7 +13,7 @@ from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
                        projected_file, read_parquet, require_checkpoint_keys, require_u32_keys,
-                       rows_at, selected_batches, uint32_column)
+                       rows_at, selected_batches, sorted_u32, uint32_column)
 
 
 class Actors:
@@ -132,7 +132,7 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
         return {}, {}
     if not all(map(is_u32, guids)):
         raise InputError("invalid checkpoint_index in requested snapshots")
-    wanted = pa.array(sorted(guids), pa.uint32())
+    wanted = sorted_u32(guids)
     labels = {} if labels is None else labels
 
     def mask(batch):

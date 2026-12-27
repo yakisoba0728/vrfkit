@@ -29,7 +29,7 @@ from replication_schema import Declarations
 from resource_respawns import OBSERVED
 import tactical_signals as signals
 from ultimate_points import History, SERIES, TIME, claims, group_payloads, steps
-from wire_bits import (CP_FIELDS, FIELDS, WireError, event_rows, field_scope, iter_selected,
+from wire_bits import (CP_FIELDS, FIELDS, WireError, event_rows, field_scope, group_slots, iter_selected,
                        require_field_clock, same_coordinates, text_mask)
 
 USE = "characterUltimateUsed"
@@ -50,25 +50,20 @@ SOURCES = source_files(__file__)
 
 def _mask(build, phases=None):
     routes = state_routes(build)
-    states = pa.array(sorted(PLAYER_STATE_GROUPS))
-    slots = pa.array([routes[k][0] for k in (routes if phases else STATE_FIELDS)], pa.uint32())
+    player = group_slots(PLAYER_STATE_GROUPS, (routes[k][0] for k in (routes if phases else STATE_FIELDS)))
     names = pa.array([*STATE_FIELDS, *([SPAWN, "PlayerState", *phase_clocks.NAMES] if phases else [])])
     if phases:
-        paths = pa.array(sorted({p for p, _ in phases.routes}))
-        handles = pa.array(sorted({h for _, h in phases.routes if isinstance(h, int) and 0 <= h < 2**32}),
-                           pa.uint32())
+        phase = group_slots({p for p, _ in phases.routes},
+                            {h for _, h in phases.routes if isinstance(h, int) and 0 <= h < 2**32})
 
     def choose(batch):
         identity = text_mask(batch, "field_name", pc.is_in, names)
-        player = text_mask(batch, "group_path", pc.is_in, states)
-        h = batch.column("handle")
         score = text_mask(batch, "group_path", pc.equal, signals.SCORE)
-        keep = pc.or_kleene(identity, pc.or_kleene(score, pc.and_(player, pc.is_in(h, slots))))
+        keep = pc.or_kleene(identity, pc.or_kleene(score, player(batch)))
         if phases:
             body = text_mask(batch, "group_path", pc.ends_with, "_PC_C")
-            link = pc.and_(body, pc.equal(h, ROSTER_FIELDS["PlayerState"][0]))
-            phase = pc.and_(text_mask(batch, "group_path", pc.is_in, paths), pc.is_in(h, handles))
-            keep = pc.or_kleene(keep, pc.or_kleene(phase, link))
+            link = pc.and_(body, pc.equal(batch.column("handle"), ROSTER_FIELDS["PlayerState"][0]))
+            keep = pc.or_kleene(keep, pc.or_kleene(phase(batch), link))
         return keep
 
     return choose

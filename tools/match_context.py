@@ -19,7 +19,7 @@ import life_stream
 import tactical_signals as wire
 import team_state
 from ultimate_points import group_payloads
-from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, event_rows, group_slots, require_field_clock, text_mask
 
 COUNTS = ("started_rounds", "played_rounds", "awarded_unplayed", "started_awards", "unknown_results",
           "objective_events", "switch_events", "ultimate_events",
@@ -59,11 +59,9 @@ def _mask(roster, lives, routes):
     functions = "^(?:" + "|".join((*wire.PARAMETERS, *life_stream.ROUTES)) + ")"
     labels = pa.array(sorted({*wire.PROPERTIES, *team_state.GAME_NAMES, "AssignedTeamState"}))
     groups = pa.array([team_state.TEAM, team_state.BASE, team_state.INFO])
-    caches = pa.array(sorted(life_stream.CACHES))
-    slots = pa.array([*lives.handles, *_game_signals(lives)])
+    game = group_slots(life_stream.CACHES, [*lives.handles, *_game_signals(lives)])
+    routed = group_slots({g for g, _ in routes}, {h for _, h in routes})
     participants = selection(roster.build)
-    paths = pa.array(sorted({g for g, _ in routes}))
-    handles = pa.array(sorted({h for _, h in routes}))
 
     def by_name(name):
         return pc.or_kleene(pc.match_substring_regex(name, functions), pc.is_in(name, labels))
@@ -71,9 +69,8 @@ def _mask(roster, lives, routes):
     def mask(batch):
         named = text_mask(batch, "field_name", by_name)
         team = text_mask(batch, "group_path", pc.is_in, groups)
-        game = pc.and_(text_mask(batch, "group_path", pc.is_in, caches), pc.is_in(batch["handle"], slots))
-        routed = pc.and_(text_mask(batch, "group_path", pc.is_in, paths), pc.is_in(batch["handle"], handles))
-        return pc.or_kleene(pc.or_kleene(named, team), pc.or_kleene(game, pc.or_kleene(routed, participants(batch))))
+        calls = pc.or_kleene(game(batch), pc.or_kleene(routed(batch), participants(batch)))
+        return pc.or_kleene(pc.or_kleene(named, team), calls)
 
     return mask
 

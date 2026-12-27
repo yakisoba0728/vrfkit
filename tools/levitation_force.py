@@ -10,14 +10,14 @@ from collections import Counter, defaultdict
 import math
 import struct
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
 from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, finite_vectors, iter_selected,
-                       require_vector_double, same_coordinates, same_number, text_mask, valid_window, vector_text_matches)
+                       require_vector_double, same_coordinates, same_number, sorted_u32, text_mask,
+                       valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -69,7 +69,7 @@ def _parameter(row, name):
 
 
 def _calls(export, actors):
-    ids = pa.array(sorted(actors), pa.uint32())
+    ids = sorted_u32(actors)
 
     def select(b):
         return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), text_mask(b, "group_path", pc.equal, CNC))

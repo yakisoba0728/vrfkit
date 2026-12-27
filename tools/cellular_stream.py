@@ -15,7 +15,7 @@ import cellular_footsteps as steps
 import cellular_grid as grid
 import continuous_effects as effects
 from wire_bits import (FIELDS as COLUMNS, WireError, iter_selected, iter_text_matches, packed_guid,
-                       require_u32_keys, text_mask)
+                       require_u32_keys, sorted_u32, text_mask)
 
 
 
@@ -68,7 +68,7 @@ def _is_patch(row):
 
 
 def _shots(path, columns, heads):
-    packets = pa.array(sorted(set(heads.values())), pa.uint32())
+    packets = sorted_u32(set(heads.values()))
 
     def mask(batch):
         by_slot = pc.and_(text_mask(batch, "group_path", pc.equal, effects.CNC), pc.equal(batch.column("handle"), 1))

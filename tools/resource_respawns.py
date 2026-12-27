@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing, nullcontext
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from ability_classes import CHARACTER_CLASSES
@@ -14,7 +13,7 @@ from effect_links import witness
 from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, sorted_u32, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
@@ -102,7 +101,7 @@ class BodySignals:
     def life_mask(self):
         if not self.bodies:
             return None
-        actors = pa.array(sorted(self.bodies), pa.uint32())
+        actors = sorted_u32(self.bodies)
 
         def select(batch):
             group = text_mask(batch, "group_path", pc.equal, INVENTORY)

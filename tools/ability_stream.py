@@ -21,7 +21,7 @@ import phase_clocks
 import phase_samples
 from player_identity import PLAYER_STATE_GROUPS
 import team_state
-from wire_bits import FIELDS, iter_selected, text_mask
+from wire_bits import FIELDS, group_slots, iter_selected, text_mask
 
 FORMS = {p for p in controlled_pawns.PAWNS if p.endswith("_PC_C")}
 OWNERS = set(PLAYER_STATE_GROUPS) | {controlled_pawns.PAWNS[k] for k in FORMS}
@@ -49,16 +49,13 @@ def _mask(routes, with_teams):
             # Leave malformed declarations for the existing decoder to assess.
             whole.add(path)
     fields, groups = pa.array(sorted(names)), pa.array(sorted(whole))
-    routed, slots = pa.array(sorted(paths)), pa.array(sorted(handles), pa.uint32())
+    routed = group_slots(paths, handles)
 
     def keep(batch):
         named = text_mask(batch, "field_name", lambda n: pc.or_kleene(
             pc.is_in(n, fields), pc.starts_with(n, ARRAY)))
         direct = text_mask(batch, "group_path", pc.is_in, groups)
-        # The cross product is a superset. _role checks the exact pair.
-        by_path = text_mask(batch, "group_path", pc.is_in, routed)
-        by_slot = pc.and_(by_path, pc.is_in(batch.column("handle"), slots))
-        return pc.or_kleene(named, pc.or_(direct, by_slot))
+        return pc.or_kleene(named, pc.or_(direct, routed(batch)))
 
     return keep
 

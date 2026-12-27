@@ -14,7 +14,7 @@ from export_scan import is_u32
 from inventory_slots import (BUILDS, INVENTORY, MULTI, SHIFTED, SINGLE, InventoryState,
                              reference, row_reference)
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import WireError, check_typed_column, same_coordinates, text_mask
+from wire_bits import WireError, check_typed_column, same_coordinates, sorted_u32, text_mask
 
 EQUIP = "NewCurrentEquippable"
 CHECKSUM = 3387035138
@@ -160,7 +160,7 @@ class AlternateInventory:
         self.slots = InventoryState()
         self.pending = deque()
         self.cutoff = -1
-        self._ids = pa.array(sorted(self.forms), pa.uint32())
+        self._ids = sorted_u32(self.forms)
         self._handles = pa.array(list(REF_HANDLES), pa.uint32())
         self._names = pa.array(list(REF_HANDLES.values()))
         self._groups = pa.array(list(SLOT_NAMES))

@@ -73,11 +73,12 @@ ROUTES = {
             "11.09 12.00 12.06 12.09 13.01 13.02 13.04 13.05 13.10 china-13.11"), VALVE + EXTRA),
 }
 PATHS = {p + CLASS_NET_CACHE for p in ROUTES}
+_OWNER_PATHS = pa.array(sorted(PATHS))
 ARGUMENTS = {p + ":" + route.function for p, route in ROUTES.items()}
 
 
 def _mask(batch):
-    owners = text_mask(batch, "group_path", pc.is_in, pa.array(sorted(PATHS)))
+    owners = text_mask(batch, "group_path", pc.is_in, _OWNER_PATHS)
     members = text_mask(batch, "field_name", pc.match_substring_regex,
                         r"^MulticastAdd(TunnelPoint|Anchor|SmokeScreenPoint)\.")
     return pc.or_kleene(members, pc.and_(owners, pc.equal(batch.column("handle"), 1)))

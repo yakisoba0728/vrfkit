@@ -870,6 +870,23 @@ def text_mask(batch, name, predicate, *args):
     return _dictionary_mask(column, predicate, args)
 
 
+def sorted_u32(keys):
+    """Build a deterministic membership set with a stable dtype even when empty."""
+    return pa.array(sorted(keys), pa.uint32())
+
+
+def group_slots(paths, handles):
+    """Select the cross product, including damaged field names. Readers check exact pairs."""
+    groups = pa.array(sorted(paths), pa.string())
+    slots = sorted_u32(handles)
+
+    def mask(batch):
+        selected = text_mask(batch, "group_path", pc.is_in, groups)
+        return pc.and_(selected, pc.is_in(batch.column("handle"), slots))
+
+    return mask
+
+
 def field_pairs(pairs):
     """Match exact non-null (group_path, field_name) pairs.
 
@@ -1255,7 +1272,7 @@ def selected_guid_names(export, guids, *, actors=False):
         path, key, name = export / "actors.parquet", "actor_net_guid", "class_path"
     else:
         path, key, name = export / "net_guids.parquet", "net_guid", "path"
-    wanted = pa.array(sorted(guids), pa.uint32())
+    wanted = sorted_u32(guids)
     table = read_selected(path, [key, name], lambda b: pc.is_in(b[key], value_set=wanted),
                           u32_keys=(key,))
     return zip(table[key], table[name], strict=True)

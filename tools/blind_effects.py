@@ -19,7 +19,7 @@ from blind_manager import UNOBSERVED
 from blind_populations import COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
-from wire_bits import WireError, iter_selected, packed_guid, text_mask
+from wire_bits import WireError, iter_selected, packed_guid, sorted_u32, text_mask
 
 LOCATION = "FXC.FinalLocation"
 CONTAINER = fx.PLAY + ".EffectContainer"
@@ -64,7 +64,7 @@ def selected(export, roster, entries, *, collect=()):
 
 
 def packet_mask(markers):
-    packets = pa.array(sorted(set(markers.values())), pa.uint32())
+    packets = sorted_u32(set(markers.values()))
     return lambda batch: pc.is_in(batch.column("packet_id"), packets)
 
 

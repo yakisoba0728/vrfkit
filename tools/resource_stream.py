@@ -14,7 +14,7 @@ from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
 from wire_bits import (CP_FIELDS, InputError, WireError, checkpoint_labels, iter_selected,
-                       read_parquet, text_mask)
+                       read_parquet, sorted_u32, text_mask)
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
 
@@ -24,8 +24,8 @@ def _components(registry):
 
 
 def _mask(objects, items=None):
-    guids = pa.array(sorted(objects), type=pa.uint32())
-    actors = pa.array(sorted(items or ()), type=pa.uint32())
+    guids = sorted_u32(objects)
+    actors = sorted_u32(items or ())
     groups = pa.array(sorted(COMPONENTS))
 
     def select(batch):

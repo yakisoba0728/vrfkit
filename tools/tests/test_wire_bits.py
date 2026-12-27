@@ -1310,6 +1310,20 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(list(wire.iter_selected(path, ["flag"], mask, probe_columns=["flag"])),
                          [(2, {"flag": True}), (5, {"flag": True})])
 
+    def test_group_slots_select_broad_candidates_across_local_dictionaries_and_damaged_names(self):
+        select = wire.group_slots({"A", "B"}, (h for h in (2, 1)))
+        left = pa.table({"group_path": ["A", "B", None, "C"], "handle": [2, 1, 1, 1]})
+        right = pa.table({"group_path": ["B", "A", "B", "A"], "handle": [None, 3, 2, 1]})
+        expected = [True, True, False, False, False, False, True, True]
+        self.assertEqual(select(pa.concat_tables([left, right])).to_pylist(), expected)
+        encoded = pa.concat_tables([p.set_column(0, "group_path", p["group_path"].dictionary_encode())
+                                    for p in (left, right)])
+        extra = encoded.append_column("field_name", pa.array(["damaged", None] * 4))
+        self.assertEqual(select(extra).to_pylist(), expected)
+        self.assertFalse(any(wire.group_slots((), ())(extra).to_pylist()))
+        self.assertEqual(wire.sorted_u32(()).type, pa.uint32())
+        self.assertEqual(wire.sorted_u32([2**32 - 1, 0]).to_pylist(), [0, 2**32 - 1])
+
     def test_field_pairs_distinguish_cross_products_dictionary_nulls_and_local_codes(self):
         wanted = {("A", "p"), ("A", "q"), ("B", "p"), ("C", "r")}
         mask = wire.field_pairs(wanted)
