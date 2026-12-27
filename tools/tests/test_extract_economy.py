@@ -77,15 +77,18 @@ class EconomyFixture(ExportTestCase):
 
 
 class RoundSnapshotTests(EconomyFixture):
+    def opening_balance(self, player):
+        return self.money(player, 1010, "StartOfRoundMoney", 800)
+
     def rows(self, **kw):
         return [*self.base_rows(),
                 *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0, StartOfRoundLoadoutValue=0,
                            EndOfRoundMoney=2250, EndOfRoundLoadoutValue=300, **kw),
                 *info_rows(B, 1900, 11, 0, RoundNumber=0, StartOfRoundMoney=0, StartOfRoundLoadoutValue=0,
                            EndOfRoundMoney=150, EndOfRoundLoadoutValue=0, **kw),
-                self.money(A, 1010, "StartOfRoundMoney", 800), self.money(A, 1500, "Money", 350),
+                self.opening_balance(A), self.money(A, 1500, "Money", 350),
                 self.money(A, 1890, "Money", 2250), self.money(A, 1890, "TotalMoneyGranted", 3000),
-                self.money(B, 1010, "StartOfRoundMoney", 800), self.money(B, 1500, "Money", 100)]
+                self.opening_balance(B), self.money(B, 1500, "Money", 100)]
 
     def snapshots(self, rows, **kw):
         document = economy.build(self.write(rows, **kw))
@@ -185,9 +188,9 @@ class RoundSnapshotTests(EconomyFixture):
     def test_a_snapshot_joins_round_infos_money_and_player(self):
         document, snaps = self.snapshots(self.rows())
         a = snaps["subject-a"]
-        self.assertEqual((a["round_number"], a["end_money"], a["end_loadout_value"], a["start_money"],
-                          a["total_money_granted"], a["money_low"]), (0, 2250, 300, 800, 3000, 350))
-        self.assertEqual((a["player_state_net_guid"], a["owner_info_net_guid"]), (10, 11))
+        self.assert_fields(a, round_number=0, end_money=2250, end_loadout_value=300, start_money=800,
+                           total_money_granted=3000, money_low=350, player_state_net_guid=10,
+                           owner_info_net_guid=11)
         self.assertEqual(snaps["subject-b"]["end_money"], 150)
         self.assertEqual(document["counts"]["end money equals the last Money write"], 1)
         self.assertEqual(document["counts"]["end money differs from the last Money write"], 1)
@@ -207,8 +210,8 @@ class RoundSnapshotTests(EconomyFixture):
         """Start members were 0 on every measured row: a 0 start loadout is not a measurement."""
         document, snaps = self.snapshots(self.rows())
         a = snaps["subject-a"]
-        self.assertEqual((a["start_loadout_value"], a["round_infos_start_money"],
-                          a["round_infos_start_loadout_value"]), (None, None, None))
+        self.assert_fields(a, start_loadout_value=None, round_infos_start_money=None,
+                           round_infos_start_loadout_value=None)
         self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 0)
         self.assertFalse(document["summary"]["start_members_reported"])
 
@@ -218,7 +221,7 @@ class RoundSnapshotTests(EconomyFixture):
                           StartOfRoundLoadoutValue=400, EndOfRoundMoney=1, EndOfRoundLoadoutValue=2)
         document, snaps = self.snapshots(rows)
         a = snaps["subject-a"]
-        self.assertEqual((a["round_infos_start_money"], a["round_infos_start_loadout_value"]), (800, 400))
+        self.assert_fields(a, round_infos_start_money=800, round_infos_start_loadout_value=400)
         self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 2)
         self.assertTrue(document["summary"]["start_members_reported"])
 
@@ -230,8 +233,7 @@ class RoundSnapshotTests(EconomyFixture):
     def test_a_player_who_left_keeps_the_rounds_they_played(self):
         rows = [*self.rows(), *self.owner(2500, A, 0)]
         document, snaps = self.snapshots(rows)
-        self.assertEqual(snaps["subject-a"]["player_state_net_guid"], 10)
-        self.assertEqual(snaps["subject-a"]["total_money_granted"], 3000)
+        self.assert_fields(snaps["subject-a"], player_state_net_guid=10, total_money_granted=3000)
         self.assertEqual(document["counts"]["RoundInfos actors without a player"], 0)
         self.assertEqual(document["counts"]["RoundInfos actors with more than one owner"], 0)
 
@@ -334,7 +336,7 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(self.lows(self.two_rounds((1500, 2250), (2900, 5250))), ([2250, 2250], 0))
 
     def test_the_component_start_is_a_low_candidate_even_without_an_earlier_money_write(self):
-        rows = [*self.two_rounds((1900, 2700)), self.money(A, 1010, "StartOfRoundMoney", 800)]
+        rows = [*self.two_rounds((1900, 2700)), self.opening_balance(A)]
         self.assertEqual(self.lows(rows), ([800, 800], 0))
 
     def test_overtime_reset_without_a_switch_does_not_overwrite_the_previous_round(self):
@@ -458,7 +460,7 @@ class RoundSnapshotTests(EconomyFixture):
                                        EndOfRoundLoadoutValue=0)
         document, _ = self.snapshots(rows)
         second = [r for r in document["round_snapshots"] if r["subject"] == "subject-a"][1]
-        self.assertEqual((second["round_number"], second["start_money"]), (1, 800))
+        self.assert_fields(second, round_number=1, start_money=800)
         self.assertEqual(document["counts"]["start money carried from an earlier round"], 1)
 
     def test_before_rewards_money_is_placed_in_its_round(self):
@@ -468,12 +470,14 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(snaps["subject-a"]["end_money_before_rewards"], 350)
         self.assertIsNone(snaps["subject-b"]["end_money_before_rewards"])
 
+    def write_checkpoint_group(self, path="/Script/ShooterGame.OwnerExclusivePlayerInfo"):
+        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
+                                 "ordinal": pa.array([4], pa.uint32()), "group_path": [path]}),
+                       self.export / "checkpoint_export_groups.parquet")
+
     def test_declared_members_agree_across_the_manifest_and_the_checkpoint_tables(self):
         export = self.write(self.rows())
-        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
-                                 "ordinal": pa.array([4], pa.uint32()),
-                                 "group_path": ["/Script/ShooterGame.OwnerExclusivePlayerInfo"]}),
-                       export / "checkpoint_export_groups.parquet")
+        self.write_checkpoint_group()
         fields = {"checkpoint_index": [0, 0], "group_ordinal": [4, 4], "handle": [40, 41],
                   "rendered_name": ["RoundNumber", "StartOfRoundMoney"]}
         pq.write_table(pa.table(fields), export / "checkpoint_export_fields.parquet")
@@ -490,10 +494,7 @@ class RoundSnapshotTests(EconomyFixture):
 
     def test_declarations_come_from_the_checkpoint_tables_alone_when_the_manifest_has_none(self):
         export = self.write(self.rows(children=False), declared=False)
-        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
-                                 "ordinal": pa.array([4], pa.uint32()),
-                                 "group_path": ["/Script/ShooterGame.OwnerExclusivePlayerInfo"]}),
-                       export / "checkpoint_export_groups.parquet")
+        self.write_checkpoint_group()
         pq.write_table(pa.table({"checkpoint_index": pa.array([0] * 5, pa.uint32()),
                                  "group_ordinal": pa.array([4] * 5, pa.uint32()),
                                  "handle": pa.array(list(HANDLES.values())[1:], pa.uint32()),
@@ -544,14 +545,14 @@ class RoundSnapshotTests(EconomyFixture):
                 *info_rows(A, 3900, 12, 1, RoundNumber=2, StartOfRoundMoney=0,
                            StartOfRoundLoadoutValue=0, EndOfRoundMoney=200,
                            EndOfRoundLoadoutValue=0),
-                self.money(A, 1010, "StartOfRoundMoney", 800),
+                self.opening_balance(A),
                 self.money(A, 1500, "Money", 100),
                 self.money(A, 2500, "Money", 5),
                 self.money(A, 3100, "Money", 50)]
         document, snaps = self.snapshots(rows, events=[(1000, 0), (2000, None), (3000, 2)])
         self.assertEqual(document["counts"]["roundStarted events without a round number"], 1)
         by_number = {r["round_number"]: r for r in document["round_snapshots"]}
-        self.assertEqual((by_number[0]["money_low"], by_number[0]["round_number"]), (100, 0))
+        self.assert_fields(by_number[0], money_low=100, round_number=0)
         self.assertEqual(by_number[2]["money_low"], 5)  # the 5 written in the unnumbered round is carried in
 
     def test_round_start_requires_a_u32_time_and_an_optional_u32_number(self):
@@ -577,8 +578,7 @@ class RoundSnapshotTests(EconomyFixture):
                 self.money(A, 1010, "TotalMoneyGranted", 2500, packet=6)]
         document, snaps = self.snapshots(rows)
         second = snaps["subject-a"]
-        self.assertEqual(second["start_money"], 700)
-        self.assertEqual(second["total_money_granted"], 2500)
+        self.assert_fields(second, start_money=700, total_money_granted=2500)
         self.assertEqual(document["counts"]["start money carried from an earlier round"], 1)
 
     def test_an_untyped_money_write_is_counted_and_keeps_the_minimum_null(self):
@@ -586,7 +586,7 @@ class RoundSnapshotTests(EconomyFixture):
                 *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0,
                            StartOfRoundLoadoutValue=0, EndOfRoundMoney=100,
                            EndOfRoundLoadoutValue=0),
-                self.money(A, 1010, "StartOfRoundMoney", 800),
+                self.opening_balance(A),
                 self.money(A, 1500, "Money", 100, packet=50),
                 row(1600, 51, A["ps"], economy.MONEY_GROUP, "Money", value_i64=None)]
         document, snaps = self.snapshots(rows)
@@ -606,10 +606,7 @@ class RoundSnapshotTests(EconomyFixture):
 
     def test_one_checkpoint_declaration_table_alone_fails(self):
         export = self.write(self.rows())
-        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
-                                 "ordinal": pa.array([4], pa.uint32()),
-                                 "group_path": [economy.OEPI_GROUP]}),
-                       export / "checkpoint_export_groups.parquet")
+        self.write_checkpoint_group(economy.OEPI_GROUP)
         with self.assertRaisesRegex(ValueError, "must exist together"):
             economy.build(export)
 
@@ -705,11 +702,16 @@ class PurchaseTests(EconomyFixture):
                             value_bool=session))
         return rows
 
+    def purchase_export(self, rows=None, **kw):
+        if rows is None:
+            rows = self.purchase(1100, 500)
+        return self.write([*self.base_rows(), *rows], **kw)
+
     def purchases(self, rows, **kw):
-        return economy.build(self.write([*self.base_rows(), *rows], **kw))
+        return economy.build(self.purchase_export(rows, **kw))
 
     def test_purchase_owner_history_and_round_scan_share_the_same_input(self):
-        self.assert_shared_bodies(economy.build, self.write([*self.base_rows(), *self.purchase(1100, 500)]))
+        self.assert_shared_bodies(economy.build, self.purchase_export())
 
     def test_purchase_fields_can_cross_packets_but_not_components_or_conflicting_writes(self):
         rows = self.purchase(1100, 500, owner=B, source=2)
@@ -737,7 +739,7 @@ class PurchaseTests(EconomyFixture):
         for table, key, guid, name, path, output in (
                 ("actors", "actor_net_guid", 500, "class_path", VANDAL, "equippable_class_path"),
                 ("net_guids", "net_guid", 7001, "path", "Weapon", "purchaseable")):
-            export = self.write([*self.base_rows(), *self.purchase(1100, 500)])
+            export = self.purchase_export()
             for other in (None, path, "another"):
                 labels = [other, path] if table == "actors" else [path, other]
                 pq.write_table(pa.table({key: [guid, guid], name: labels}), export / f"{table}.parquet")
@@ -751,12 +753,11 @@ class PurchaseTests(EconomyFixture):
     def test_a_purchase_names_its_item_buyer_round_and_class(self):
         document = self.purchases(self.purchase(1100, 500))
         (p,) = document["purchases"]
-        self.assertEqual((p["time_ms"], p["round_number"], p["buyer_subject"], p["owner_subject"],
-                          p["purchased_for_other"], p["transaction_source"]),
-                         (1100, 0, "subject-a", "subject-a", False, None))
-        self.assertEqual((p["purchaseable"], p["equippable_class_path"], p["equippable_name"],
-                          p["is_current_session_purchase"]),
-                         ("Default__AK47WeaponPurchase_C", VANDAL, "Vandal", True))
+        self.assert_fields(p, time_ms=1100, round_number=0, buyer_subject="subject-a",
+                           owner_subject="subject-a", purchased_for_other=False,
+                           transaction_source=None, purchaseable="Default__AK47WeaponPurchase_C",
+                           equippable_class_path=VANDAL, equippable_name="Vandal",
+                           is_current_session_purchase=True)
 
     def test_a_purchase_at_the_exact_round_start_belongs_to_the_new_round(self):
         document = self.purchases([*self.purchase(1999, 500), *self.purchase(2000, 501)])
@@ -774,8 +775,8 @@ class PurchaseTests(EconomyFixture):
         rows = self.purchase(2100, 500, buyer=A, owner=B, source=2) + self.purchase(2200, 501, source=12)
         document = self.purchases(rows)
         by_actor = {p["equippable_net_guid"]: p for p in document["purchases"]}
-        self.assertEqual((by_actor[500]["round_number"], by_actor[500]["purchased_for_other"],
-                          by_actor[500]["owner_subject"]), (1, True, "subject-b"))
+        self.assert_fields(by_actor[500], round_number=1, purchased_for_other=True,
+                           owner_subject="subject-b")
         self.assertEqual(by_actor[501]["purchased_for_other"], False)
         counts = document["counts"]
         self.assertEqual((counts["purchases for another player"], counts["purchase source 2 with buyer == owner"]),
@@ -788,8 +789,8 @@ class PurchaseTests(EconomyFixture):
     def test_a_purchase_without_a_buyer_or_item_keeps_the_absence_visible(self):
         document = self.purchases(self.purchase(1100, 502, buyer=None, item=9999, session=None))
         (p,) = document["purchases"]
-        self.assertEqual((p["buyer_subject"], p["purchased_for_other"], p["purchaseable"],
-                          p["is_current_session_purchase"]), (None, None, None, None))
+        self.assert_fields(p, buyer_subject=None, purchased_for_other=None, purchaseable=None,
+                           is_current_session_purchase=None)
         self.assertEqual(document["counts"]["purchases without a buyer"], 1)
         self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
         self.assertEqual(p["evidence"], "incomplete")
@@ -813,7 +814,7 @@ class PurchaseTests(EconomyFixture):
         self.assertEqual(doc["summary"]["components_by_evidence"], {"unattributed_ability": 1, "incomplete": 2})
         self.assertEqual(doc["counts"]["buyer and item identified"], 0)
         a, b, c = doc["purchases"]
-        self.assertEqual((a["ability_slot"], a["ability_name"], a["buyer_subject"]), ("Ability1", "Updraft", None))
+        self.assert_fields(a, ability_slot="Ability1", ability_name="Updraft", buyer_subject=None)
         self.assertEqual((b["evidence"], c["ability_slot"]), ("incomplete", None))
 
     def test_a_buyer_the_manifest_does_not_list_is_counted(self):
@@ -850,7 +851,7 @@ class PurchaseTests(EconomyFixture):
         self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
 
     def test_float_registry_keys_are_refused_before_publishing(self):
-        self.write([*self.base_rows(), *self.purchase(1100, 500)])
+        self.purchase_export()
         self.assert_rejects_float_keys(economy, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
 
 
