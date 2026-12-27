@@ -95,7 +95,7 @@ pub struct Body {
     pub spawned_row_ordinal: u64,
 }
 
-/// Both earlier Owner writes identify the transmitted controller.
+/// Both earlier Owner writes identify a controller distinct from the body and state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Controller {
@@ -349,9 +349,16 @@ impl<'a> Prior<'a> {
         sender: Body,
         at: RecordProvenance,
     ) -> Option<Controller> {
+        if id == 0
+            || id & 1 != 0
+            || id == sender.character_net_guid
+            || id == sender.player_state_net_guid
+        {
+            return None;
+        }
         let (body, b) = self.reference(sender.character_net_guid, EvidenceKind::Owner, at)?;
         let (state, s) = self.reference(sender.player_state_net_guid, EvidenceKind::Owner, at)?;
-        (id != 0 && body == id && state == id).then_some(Controller {
+        (body == id && state == id).then_some(Controller {
             controller_net_guid: id,
             body_owner_row_ordinal: b,
             state_owner_row_ordinal: s,

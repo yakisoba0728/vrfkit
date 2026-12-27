@@ -277,6 +277,36 @@ fn open(id: u32, class: &str) -> ActorRecord {
 }
 
 #[test]
+fn reciprocal_owners_must_name_a_separate_dynamic_controller() {
+    use EvidenceKind::*;
+
+    let mut actors = Actors::default();
+    actors.observe(&open(2, HERO), |_| true);
+    actors.observe(&open(12, BOMB_PLAYER_STATE), |_| true);
+    for id in [0, 2, 3, 12, 6] {
+        let mut update = heal(4.);
+        let Update::Heal(h) = &mut update else {
+            unreachable!()
+        };
+        h.event_instigator = Some(id);
+        let mut history = history(vec![call(1, update)]);
+        history.evidence = vec![
+            write(2, 0, PlayerState, 12),
+            write(12, 1, SpawnedCharacter, 2),
+            write(2, 2, Owner, id),
+            write(12, 3, Owner, id),
+        ];
+        history.link(&actors);
+        let link = &history.links()[0];
+        assert!(link.sender.is_some());
+        assert_eq!(
+            link.controller.map(|c| c.controller_net_guid),
+            (id == 6).then_some(id)
+        );
+    }
+}
+
+#[test]
 fn invalid_later_write_shadows_old_evidence_and_only_breaks_the_dependent_links() {
     use EvidenceKind::*;
     for invalid in 0..8 {

@@ -518,7 +518,10 @@ fn player_and_body_are_independent_and_only_earlier_claims_count() {
 fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
     const PAWN: &str = "/Game/Characters/Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C";
     const BODY: &str = "/Game/Characters/Rift/Rift_PC.Rift_PC_C";
-    for invalid in 0..=5 {
+    for (invalid, owner) in (0..5)
+        .map(|i| (Some(i), 6))
+        .chain([0, 2, 3, 12, 14, 6].map(|owner| (None, owner)))
+    {
         let mut f = Fixture::new();
         group(&mut f.cache, 8, PAWN, &[PLAYER, INSTIGATOR, OWNER]);
         group(&mut f.cache, 9, BODY, &[PLAYER, OWNER]);
@@ -529,19 +532,24 @@ fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
         let mut writes = [
             field(2, PAWN, PLAYER, 12),
             field(2, PAWN, INSTIGATOR, 14),
-            field(2, PAWN, OWNER, 6),
-            field(14, BODY, OWNER, 6),
-            field(12, STATE, OWNER, 6),
+            field(2, PAWN, OWNER, owner),
+            field(14, BODY, OWNER, owner),
+            field(12, STATE, OWNER, owner),
         ];
-        if invalid < writes.len() {
-            let row = &mut writes[invalid];
+        if let Some(index) = invalid {
+            let row = &mut writes[index];
             row.value = FieldValue::I64(0);
             row.raw_bits = Some(vec![0].into());
         }
         f.fields.extend(writes);
         f.add(array(1, [(0, cast(1.))]));
+        if owner & 1 != 0 {
+            assert_eq!(f.collect(), Err(Error::Actor));
+            continue;
+        }
         let h = f.collect().unwrap();
-        if invalid < 5 {
+        if invalid.is_some() || owner != 6 {
+            assert_eq!(h.coverage.controlled_updates, 0, "{owner} {invalid:?}");
             assert!(h.updates[0].possession.is_none());
             assert!(h.frames[0].source.is_none());
         } else {
