@@ -875,6 +875,7 @@ fn revival_uses_the_whole_call_and_requires_both_prior_and_roster_evidence() {
     players.bodies.insert(8, 2);
     out.lives(&players, &h);
     assert_eq!(out.diagnostics["unknownRevive"], 3);
+    assert_eq!(out.uncertain_lives, [1, 1]);
     assert_eq!(
         to_value(out.events).unwrap(),
         json!([{"kind":"revive","t":1,"p":1,"caster":1}])

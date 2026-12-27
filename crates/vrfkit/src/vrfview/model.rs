@@ -197,6 +197,7 @@ struct Provenance {
 pub(super) struct Timeline {
     pub states: Vec<State>,
     pub events: Vec<Event>,
+    pub uncertain_lives: Vec<u32>,
     pub rounds: Vec<Round>,
     pub diagnostics: Counters,
 }

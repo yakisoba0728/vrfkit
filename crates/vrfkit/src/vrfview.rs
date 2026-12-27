@@ -288,6 +288,13 @@ impl Source {
 
     fn records(&mut self, batch: ReplayRecords<'_>) {
         self.classes.observe(batch.actors);
+        for o in batch.wire_values.unwrap_or_default() {
+            if o.route == Route::Resurrect && o.value.is_err() {
+                if let Some(row) = batch.fields.get(o.fields.start) {
+                    self.timeline.uncertain_lives.push(row.time_ms);
+                }
+            }
+        }
         self.movement
             .observe(batch.movement, &mut self.timeline.diagnostics);
         for (i, row) in batch.fields.iter().enumerate() {

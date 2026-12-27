@@ -247,6 +247,7 @@ impl Timeline {
                 continue;
             };
             let Some(p) = call.target.and_then(|b| players.bound(b)) else {
+                self.uncertain_lives.push(call.position.source.time_ms);
                 count(&mut self.diagnostics, "unknownRevive", 1);
                 continue;
             };
