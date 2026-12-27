@@ -14,49 +14,72 @@ use std::collections::BTreeMap;
 
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
 
+#[derive(Clone, Copy)]
+struct Known {
+    asset: Asset,
+    open: u32,
+    close: Option<u32>,
+}
+
 #[derive(Default)]
-pub(super) struct Classes(BTreeMap<u32, Option<Asset>>);
+pub(super) struct Classes(BTreeMap<u32, Option<Known>>);
 
 impl Classes {
     pub fn observe(&mut self, actors: &[ActorRecord]) {
-        for a in actors
-            .iter()
-            .filter(|a| a.event == "open" && a.actor_net_guid != 0)
-        {
-            let value = a.class_path.as_deref().and_then(Asset::identify);
-            self.0
-                .entry(a.actor_net_guid)
-                .and_modify(|prior| {
-                    if *prior != value {
-                        *prior = None;
+        for a in actors {
+            if a.actor_net_guid == 0 || a.actor_net_guid & 1 != 0 {
+                continue;
+            }
+            let slot = self.0.entry(a.actor_net_guid);
+            match a.event {
+                "open" => {
+                    let asset = a.class_path.as_deref().and_then(Asset::identify);
+                    slot.and_modify(|entry| {
+                        if entry.is_some_and(|v| {
+                            Some(v.asset) != asset || v.close.is_some() || a.time_ms < v.open
+                        }) {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert_with(|| {
+                        asset.map(|asset| Known {
+                            asset,
+                            open: a.time_ms,
+                            close: None,
+                        })
+                    });
+                }
+                "close" => {
+                    if let Some(v) = slot.or_default() {
+                        v.close.get_or_insert(a.time_ms);
                     }
-                })
-                .or_insert(value);
+                }
+                _ => (),
+            }
         }
     }
 
-    fn get(&self, id: u32) -> Option<Asset> {
-        self.0.get(&id).copied().flatten()
+    fn get(&self, id: u32, t: u32) -> Option<Asset> {
+        let v = (*self.0.get(&id)?)?;
+        (v.open <= t && v.close.is_none_or(|end| t < end)).then_some(v.asset)
     }
 
     pub fn agent(&self, body: u32) -> Option<Agent> {
-        if let Some(Asset::Body(agent)) = self.get(body) {
-            Some(agent)
-        } else {
-            None
-        }
+        let Asset::Body(agent) = (*self.0.get(&body)?)?.asset else {
+            return None;
+        };
+        Some(agent)
     }
 
-    pub fn weapon(&self, item: u32) -> Option<&'static str> {
-        self.get(item)?.weapon()
+    pub fn weapon(&self, item: u32, t: u32) -> Option<&'static str> {
+        self.get(item, t)?.weapon()
     }
 
-    pub fn armor(&self, item: u32) -> Option<&'static str> {
-        if let Some(Asset::Armor(label)) = self.get(item) {
-            Some(label)
-        } else {
-            None
-        }
+    pub fn armor(&self, item: u32, t: u32) -> Option<&'static str> {
+        let Asset::Armor(label) = self.get(item, t)? else {
+            return None;
+        };
+        Some(label)
     }
 }
 
@@ -64,7 +87,7 @@ impl Classes {
 enum Key {
     Binding(usize),
     Contents(u32),
-    Equipped,
+    Equipped { legacy: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,12 +106,13 @@ pub(super) struct Gear(Vec<Entry>);
 struct Inventory {
     bindings: [Option<u32>; 3],
     observed_binding: bool,
+    modern: bool,
     contents: BTreeMap<u32, Option<u32>>,
     touched: Option<u32>,
 }
 
 impl Inventory {
-    fn loadout(&self, p: u32, classes: &Classes) -> Option<Loadout> {
+    fn loadout(&self, p: u32, classes: &Classes, live: u32) -> Option<Loadout> {
         let [Some(a), Some(b), Some(c)] = self.bindings else {
             return None;
         };
@@ -106,7 +130,7 @@ impl Inventory {
             if item == 0 {
                 continue;
             }
-            match (slot, classes.get(item)?) {
+            match (slot, classes.get(item, live)?) {
                 (0, Asset::Primary(name)) => loadout.primary = Some(name),
                 (1, Asset::Sidearm(name)) => loadout.sidearm = Some(name),
                 (2, Asset::Armor(name)) => loadout.armor_type = Some(name),
@@ -124,12 +148,20 @@ impl Gear {
             (ARES_INVENTORY, 3) => (Key::Binding(1), "ItemSlots", 15_587_442),
             (ARES_INVENTORY, 13) => (Key::Binding(2), "ItemSlots", 1_867_528_214),
             (ARES_INVENTORY, 28..=30) if row.field_name.as_deref() == Some("CurrentEquippable") => {
-                (Key::Equipped, "CurrentEquippable", 1_729_235_497)
+                (
+                    Key::Equipped { legacy: true },
+                    "CurrentEquippable",
+                    1_729_235_497,
+                )
             }
             (ARES_INVENTORY, 21..=22)
                 if row.field_name.as_deref() == Some("NewCurrentEquippable") =>
             {
-                (Key::Equipped, "NewCurrentEquippable", 3_387_035_138)
+                (
+                    Key::Equipped { legacy: false },
+                    "NewCurrentEquippable",
+                    3_387_035_138,
+                )
             }
             (SLOT, 0) => (
                 Key::Contents(row.object_net_guid.unwrap_or(0)),
@@ -189,7 +221,7 @@ impl Gear {
                     options
                         .entry(p)
                         .and_modify(|prior| *prior = None)
-                        .or_insert_with(|| bag.loadout(p, classes));
+                        .or_insert_with(|| bag.loadout(p, classes, live));
                 }
             }
             round.loadouts = options.into_values().flatten().collect();
@@ -216,9 +248,13 @@ impl Inventory {
             count(&mut out.diagnostics, "invalidInventory", 1);
         }
         match w.key {
-            Key::Equipped => {
+            Key::Equipped { legacy } => {
+                if legacy && self.modern {
+                    return;
+                }
                 if let Some(id) = w.value {
-                    let name = classes.weapon(id);
+                    self.modern |= !legacy;
+                    let name = classes.weapon(id, w.t);
                     if id != 0 && name.is_none() {
                         count(&mut out.diagnostics, "unlabelledItem", 1);
                     }
@@ -237,7 +273,7 @@ impl Inventory {
         }
         let after = self.armor();
         if before != after {
-            let label = after.and_then(|item| classes.armor(item));
+            let label = after.and_then(|item| classes.armor(item, w.t));
             if after.is_some_and(|item| item != 0) && label.is_none() {
                 count(&mut out.diagnostics, "unlabelledArmor", 1);
             }
@@ -252,12 +288,59 @@ impl Inventory {
 mod tests {
     use super::*;
 
+    fn actor(actor_net_guid: u32, path: &str) -> ActorRecord {
+        ActorRecord {
+            actor_net_guid,
+            event: "open",
+            class_path: Some(path.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_later_class_or_legacy_equip_cannot_rewrite_weapon_history() {
+        let mut classes = Classes::default();
+        let mut gun = actor(
+            18,
+            "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C",
+        );
+        gun.time_ms = 10;
+        classes.observe(&[gun.clone()]);
+        gun.event = "close";
+        gun.time_ms = 60;
+        classes.observe(&[gun]);
+        assert_eq!(classes.weapon(18, 9), None);
+        assert_eq!(classes.weapon(18, 10), Some("Vandal"));
+        assert_eq!(classes.weapon(18, 60), None);
+        let mut out = Timeline::default();
+        let mut bag = Inventory::default();
+        for (ordinal, legacy, value) in
+            [(1, true, 18), (2, false, 0), (3, true, 18), (4, false, 18)]
+        {
+            bag.apply(
+                Entry {
+                    t: 10,
+                    ordinal,
+                    body: 2,
+                    key: Key::Equipped { legacy },
+                    value: Some(value),
+                },
+                1,
+                &classes,
+                &mut out,
+            );
+        }
+        assert!(out.states.iter().map(|s| s.ordinal).eq([1, 2, 4]));
+        assert!(matches!(out.states[1].change, Change::Weapon(None)));
+    }
+
     #[test]
     fn armor_changes_clear_the_old_label_and_life_until_the_new_item_is_known() {
-        let classes = Classes(BTreeMap::from([
-            (24, Some(Asset::Armor("Heavy"))),
-            (26, Some(Asset::Armor("Light"))),
-        ]));
+        let mut classes = Classes::default();
+        classes.observe(&[
+            actor(24, "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C"),
+            actor(26, "/Game/Gear/LightArmorItem.LightArmorItem_C"),
+        ]);
         for (key, value) in [
             (Key::Binding(2), Some(0)),
             (Key::Binding(2), Some(18)),

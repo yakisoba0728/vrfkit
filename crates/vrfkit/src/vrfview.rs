@@ -375,7 +375,9 @@ impl Source {
             };
             let change = match b.armor {
                 None => Change::Hp(b.value.into()),
-                Some(id) if self.classes.armor(id).is_some() => Change::Armor(Some(b.value.into())),
+                Some(id) if self.classes.armor(id, b.t).is_some() => {
+                    Change::Armor(Some(b.value.into()))
+                }
                 _ => continue,
             };
             out.state(b.t, b.ordinal, p, change);

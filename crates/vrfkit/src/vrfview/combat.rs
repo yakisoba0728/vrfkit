@@ -122,7 +122,7 @@ impl Timeline {
                 target: Some(target),
                 ordinal: hit.fields.start,
                 t,
-                weapon: classes.weapon(d.equippable_used),
+                weapon: classes.weapon(d.equippable_used, t),
                 amount: Some(d.damage_dealt.into()),
                 lethal: Some(d.killed_target),
                 at: point
