@@ -22,7 +22,7 @@ def declarations(build):
     if build == NEW:
         fields = {81 + k: v for k, v in results.EXPANDED.items()}
         return {50: team.WINNER, 51: POINTS, 52: CODE, **fields}
-    return {50: team.WINNER, 51: CODE, **{89 + k: v for k, v in results.MEMBERS.items()}}
+    return {50: team.WINNER, 51: CODE, **{results.handle(build) + k: v for k, v in results.MEMBERS.items()}}
 
 
 def decoder(build=NEW, *, registry=team.REG):
@@ -46,11 +46,11 @@ def label(value):
 
 
 def batch(build=NEW, start=0, count=1, *, code=0, eliminated=(), sides=("Blue", "Red"),
-          first_role=1, first_outcome=1, t=100):
-    early = build == OLD
-    h = 89 if early else 81
+          first_role=1, first_outcome=1, t=100, indices=None):
+    early = build != NEW
+    h = results.handle(build)
     children, entries = [], []
-    for index in range(start, start + count):
+    for index in range(start, start + count) if indices is None else indices:
         def child(key, value, index=index):
             column = "value_i64" if type(value) is int else "value_str"
             children.append(dict(row(0, (0, None), (f"RoundResults[{index}].{key}", None), t),
@@ -62,7 +62,7 @@ def batch(build=NEW, start=0, count=1, *, code=0, eliminated=(), sides=("Blue", 
         child("RoundResult", {0: "elimination", 1: "defuse", 2: "detonate", 3: "time_expired",
                               5: "surrendered"}.get(code, "unknown"))
         if early:
-            cells = [(90, *label("Blue")), (91, *team.role(1))]
+            cells = [(h + 1, *label("Blue")), (h + 2, *team.role(1))]
         else:
             child("WinningTeamMode", 1)
             teams = []
@@ -74,7 +74,7 @@ def batch(build=NEW, start=0, count=1, *, code=0, eliminated=(), sides=("Blue", 
                                    ("Role", "attacker" if role == 1 else "defender"), ("Outcome", outcome)):
                     child(f"TeamResults[{k}].Team{key}", value)
             cells = [(82, *team.role(1)), (83, *label("Blue")), (84, *team.role(1)), (85, *nested(teams))]
-        tail = 93 if early else 92
+        tail = h + 4 if early else 92
         cells.append((tail - 1, 4, bytes([code])))
         if eliminated:
             cells.append((tail, *nested((k, [(tail + 1, *team.guid(g))]) for k, g in enumerate(eliminated))))
@@ -118,6 +118,37 @@ class ResultTests(TempDirTestCase):
         [detonation] = results.decode(decoder(), list(enumerate(batch(code=2, eliminated=(302,)))))
         self.assertEqual(detonation["eliminated_teams"][0]["team"], detonation["winning_team"])
 
+    def test_eliminated_layout_gates_for_both_reference_widths(self):
+        registry = {**team.REG, 30: ("RedTeam", 100), 32: ("BlueTeam", 100)}
+        for version in ("12.09", "12.10", "12.11", "13.00", "13.01", "13.11"):
+            build = team.P + version
+            for refs in ((), (30,), (302,), (300, 302), (30, 32), (30, 302), (300, 32)):
+                with self.subTest(version=version, refs=refs):
+                    source = decoder(build, registry=registry)
+                    rows = enumerate(batch(build, eliminated=refs))
+                    if ((refs and version in ("12.10", "12.11", "13.00"))
+                            or (len(refs) == 2 and min(refs) < 128)):
+                        with self.assertRaisesRegex(WireError, "result_eliminated_layout"):
+                            results.ledger(source, rows)
+                    else:
+                        [r], _ = results.ledger(source, rows)
+                        self.assertEqual(tuple(e["component_net_guid"] for e in r["eliminated_teams"] or ()), refs)
+
+    def test_same_slot_may_repeat_in_a_complete_update_but_never_change_or_leave_a_hole(self):
+        initial = batch(count=2)
+        later = batch(indices=(0, 2), t=150)
+        rows, _ = results.ledger(decoder(), enumerate(initial + later))
+        self.assertEqual([r["result_index"] for r in rows], [0, 1, 2])
+        self.assertEqual(rows[0]["time_ms"], 100)
+        self.assertEqual(rows[0]["resends"], [dict(physical_row_ordinal=len(initial + later) - 1,
+                                                   time_ms=150, packet_id=150)])
+        self.assertNotIn("resends", rows[1])
+        self.assertEqual(report(initial * 2, 2)["played"], {"Blue": 2, "Red": 0})
+        for bad in (batch(start=1, code=2), batch(start=1, eliminated=(300,)), batch(start=3),
+                    batch(indices=(1, 0)), batch(start=0), batch(indices=(0, 3)), batch(start=128)):
+            with self.assertRaises(WireError):
+                results.ledger(decoder(), enumerate(initial + bad))
+
     def test_score_awards_are_independent_of_starts_and_transmitted_points(self):
         rows = [*batch(count=2), *batch(start=2, count=3, code=5, t=225)]
         x = report([*rows, *end(5, points=2)], 3)
@@ -145,7 +176,7 @@ class ResultTests(TempDirTestCase):
         self.assertIsNone(results.completion(played, {}, 2)["evidence"])
 
     def test_shape_and_correlated_wrong_projections_fail(self):
-        for kwargs in (dict(code=4), dict(first_role=2), dict(first_outcome=2), dict(sides=("Blue",)),
+        for kwargs in (dict(code=4), dict(code=6), dict(code=7), dict(first_role=2), dict(first_outcome=2), dict(sides=("Blue",)),
                        dict(sides=("Blue", "Blue")), dict(sides=("Blue", "Green")),
                        dict(eliminated=(300, 300)), dict(eliminated=(28,)), dict(start=1)):
             with self.subTest(**kwargs), self.assertRaises(WireError):
@@ -158,7 +189,7 @@ class ResultTests(TempDirTestCase):
                 results.ledger(decoder(), enumerate(rows))
         rows = batch()
         for records in (list(enumerate(rows))[1:], list(enumerate(rows))[:-1],
-                        [(i + (i > 1), r) for i, r in enumerate(rows)], list(enumerate(rows * 2))):
+                        [(i + (i > 1), r) for i, r in enumerate(rows)], list(enumerate(rows)) * 2):
             with self.assertRaises(WireError):
                 results.ledger(decoder(), records)
 

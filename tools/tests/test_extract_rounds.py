@@ -226,6 +226,29 @@ class ExtractRoundsTests(ExportTestCase):
         with self.assertRaisesRegex(ValueError, "repeated member"):
             rounds.build(self.export)
 
+    def test_only_a_complete_identical_projection_may_repeat(self):
+        repeated = result_rows(2600, 1, "Red", "attacker", "detonate")
+        rows, counts, problems = rounds.build(self.two_rounds(repeated))
+        self.assertEqual(problems, [])
+        self.assertEqual([r["result"] for r in rows], ["elimination", "detonate"])
+        self.assertEqual(counts["RoundResults identical projected resends"], 1)
+        self.assertEqual(counts["RoundResults entries"], 2)
+        for bad in (repeated[:2], repeated[1:], list(reversed(repeated)),
+                    result_rows(2600, 1, "Red", "attacker", "surrendered"),
+                    [*repeated[:1], (2600, "Other", None, None), *repeated[1:]],
+                    [*repeated[:3], (2601, *repeated[3][1:])]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "repeated member"):
+                rounds.build(self.two_rounds(bad))
+
+    def test_result_sentinels_do_not_confirm_a_win_or_award(self):
+        for sentinel in ("invalid", "count"):
+            fields = [*phase_rows(1000), *result_rows(1500, 0, "Blue", "attacker", sentinel)]
+            [row], counts, problems = rounds.build(self.write(fields, EVENTS[:1]))
+            self.assertEqual(problems, [])
+            self.assertEqual(counts["starts without a known result"], 1)
+            self.assertIsNone(row["has_played_result"])
+            self.assertIsNone(row["score_award"])
+
     def test_results_join_by_round_number_not_by_position(self):
         fields = [*phase_rows(1000), *phase_rows(2000),
                   *result_rows(2600, 6, "Red", "attacker", "defuse"),

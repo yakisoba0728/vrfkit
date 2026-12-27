@@ -28,6 +28,8 @@ ROOTS = (*TERMINAL, ARRAY)
 RESULTS = {0: "elimination", 1: "defuse", 2: "detonate", 3: "time_expired", 5: "surrendered"}
 TEAMS = {"Blue": 1, "Red": 2}
 LATE_INLINE = release_builds("12.09 12.10 12.11")
+WITHOUT_ELIMINATED = release_builds("12.10 12.11 13.00")
+POSITION = ("physical_row_ordinal", "time_ms", "packet_id")
 COMPLETION = ("CompletionState", compatible_enum_checksum("CompletionState", "EMatchCompletionState", 4, 1977073318))
 MEMBERS = {
     0: (ARRAY, 1690573007), 1: ("WinningTeam", 1483079871), 2: ("WinningTeamRole", 1956960439),
@@ -67,7 +69,7 @@ def _label(cell):
     return label
 
 
-def _entries(cell, h, declarations, members, *, start=0):
+def _entries(cell, h, declarations, members, *, start=None):
     size, count, leaves = parse_array(cell[1], cell[0], canonical=True)
     entries = {}
     for index, field, width, raw in leaves:
@@ -75,7 +77,11 @@ def _entries(cell, h, declarations, members, *, start=0):
         if offset not in members or declarations.get(field) != members[offset]:
             raise WireError("result_declaration")
         entries.setdefault(index, {})[offset] = (width, raw)
-    if count != len(entries) or not count or list(entries) != list(range(start, size)):
+    # Nested arrays must be full. A main update may repeat any earlier complete slot.
+    first = 0 if start is None else start
+    if (count != len(entries) or not count or not first <= size <= 128
+            or list(entries) != sorted(entries)
+            or [i for i in entries if i >= first] != list(range(first, size))):
         raise WireError("result_indices")
     return entries
 
@@ -140,7 +146,7 @@ def _projection(rows, index, winner, role, outcome, teams):
 
 
 def decode(decoder, rows, start=0, *, scope=None):
-    """Validate one main append or a checkpoint prefix against its physical child rows."""
+    """Validate a complete update and its physical child rows. The ledger compares resends."""
     i, parent = rows[-1]
     projected = array_children(rows, "result_origin", scope=scope)
     h = handle(decoder.build)
@@ -169,6 +175,8 @@ def decode(decoder, rows, start=0, *, scope=None):
         if expanded:
             teams = _teams(_entries(cells[4], h, declarations, members), winner, role)
         if tail in cells:
+            if decoder.build in WITHOUT_ELIMINATED or cells[tail][0] not in (56, 64, 112):
+                raise WireError("result_eliminated_layout")
             eliminated = _eliminated(_entries(cells[tail], h, declarations, members), decoder, game, tail + 1)
         _projection(projected, index, winner, ROLES[role], RESULTS[outcome], teams)
         result.append({"result_index": index, "physical_row_ordinal": i, "time_ms": parent["time_ms"],
@@ -203,13 +211,21 @@ def ledger(decoder, records, *, scope=None):
                 or row["object_net_guid"] is not None or (game is not None and game != actor)):
             raise WireError("result_game")
         game = actor
-        if previous is not None and (i <= previous[0] or row["time_ms"] < previous[1]
+        if previous is not None and (i - len(children) <= previous[0] or row["time_ms"] < previous[1]
                                      or row["packet_id"] < previous[2]):
             raise WireError("result_order")
         previous = i, row["time_ms"], row["packet_id"]
         if field == ARRAY:
             children.append((i, row))
-            results.extend(decode(decoder, children, len(results), scope=scope))
+            for update in decode(decoder, children, len(results), scope=scope):
+                index = update["result_index"]
+                if index == len(results):
+                    results.append(update)
+                    continue
+                prior = results[index]
+                if any(prior[k] != v for k, v in update.items() if k not in POSITION):
+                    raise WireError("result_conflicting_resend")
+                prior.setdefault("resends", []).append({k: update[k] for k in POSITION})
             children.clear()
             continue
         if children or scope is not None or field not in TERMINAL or field in terminal:

@@ -40,6 +40,9 @@ SPIKE_COLUMNS = {"spikePlanted": "plant_ms", "spikeDefused": "defuse_ms",
                  "spikeExploded": "explode_ms"}
 RESULT_COLUMNS = {"WinningTeam": "winning_team", "WinningTeamRole": "winning_role",
                   "RoundResult": "result"}
+CORE_RESULT = ("RoundNumber", *RESULT_COLUMNS)
+FULL_RESULT = (*CORE_RESULT, "WinningTeamMode",
+               *(f"TeamResults[{i}].Team{k}" for i in range(2) for k in ("Name", "Number", "Role", "Outcome")))
 AWARDED = "surrendered"
 PLAYED = frozenset(("elimination", "defuse", "detonate", "time_expired"))
 RESULT_FIELDS = {"result_index": pa.uint32(), "has_played_result": pa.bool_(), "score_award": pa.bool_()}
@@ -91,7 +94,7 @@ SITE_SOURCES = ("PlantedAtSite", "BombPlantedRPC.PlantSite", "default A")
 COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "phase repeated in a round (first kept)", *PHASE_RPCS.values(),
               "named RPC repeated in its frame", "unstarted final round (dropped)",
-              "RoundResults entries", "RoundResults joined to a played round",
+              "RoundResults entries", "RoundResults identical projected resends", "RoundResults joined to a played round",
               "RoundResults awarded, not played", "RoundResults awards at a started index",
               "starts without a known result",
               *(f"{what} before the first round" for what in PLACED),
@@ -139,7 +142,7 @@ class _Fields:
     """What fields.parquet says: the rounds its phases open, and the values to file into them."""
 
     def __init__(self):
-        self.rounds, self.results = [], {}
+        self.rounds, self.results, self.result_rows = [], {}, {}
         self.observed = []  # (what, time, value) of every value filed into a round by time
         self.attempts, self.plant_call, self.fields_seen = [], None, set()
         self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
@@ -242,11 +245,33 @@ def _add_activity(seen: _Fields, ordinal: int, row: dict, value, counts: Counter
         index, member = indexed_member(name, "RoundResults")
         if member.startswith("TeamResults["):
             indexed_member(member, "TeamResults")
-        numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
-        entry = seen.results.setdefault(index, {})
-        if member in entry:
-            raise InputError(f"repeated member on RoundResults index {index}")
-        entry[member] = value if numeric else row["value_str"]
+        numeric = member in ("RoundNumber", "WinningTeamMode") or member.endswith((".TeamNumber", ".TeamOutcome"))
+        seen.results.setdefault(index, {}).setdefault(member, value if numeric else row["value_str"])
+        seen.result_rows.setdefault(index, []).append((ordinal, call_key(row), member, value, row["value_str"]))
+
+
+def _check_resends(seen, counts):
+    """Only a complete contiguous projection can repeat. Raw list identity belongs to match_results."""
+    for index, writes in seen.result_rows.items():
+        entry = seen.results[index]
+        width = len(entry)
+        if len(writes) == width:
+            continue
+        error = f"repeated member on RoundResults index {index}"
+        if (tuple(entry) not in (CORE_RESULT, FULL_RESULT) or None in entry.values()
+                or entry["RoundNumber"] != index or len(writes) % width):
+            raise InputError(error)
+        first = previous = writes[0][1]
+        for start in range(0, len(writes), width):
+            ordinal, key, *_ = writes[start]
+            if (key[:2] != first[:2] or key[4:] != first[4:] or key[3] < previous[3]
+                    or (key[2] or 0) < (previous[2] or 0)):
+                raise InputError(error)
+            for k in range(width):
+                if writes[start + k] != (ordinal + k, key, *writes[k][2:]):
+                    raise InputError(error)
+            previous = key
+        counts["RoundResults identical projected resends"] += len(writes) // width - 1
 
 
 def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
@@ -265,6 +290,7 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
             _add_phase(seen.rounds, t, value, counts)
         elif not _add_plant_source(seen, ordinal, row, value, site_of, counts):
             _add_activity(seen, ordinal, row, value, counts)
+    _check_resends(seen, counts)
     counts["BombPlantStartRPC invocations"] = len(seen.attempts)
     starts = Counter(t for t, _, _ in seen.starts.elements())
     writes = Counter(seen.taps)
