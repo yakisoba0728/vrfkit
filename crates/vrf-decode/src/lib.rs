@@ -66,9 +66,6 @@ pub mod unique_net_id;
 mod array;
 #[cfg(feature = "overlay")]
 mod checksum_table;
-/// Decoder for the `EffectContainer` arrays RPCs carry as `FloatValues` /
-/// `ObjectValues` / `VectorValues`, wired into the export through
-/// [`effect::decode_effect_blob_json`]. See the module docs.
 #[cfg(feature = "effect")]
 pub mod effect;
 #[cfg(any(feature = "effect", feature = "structs"))]
