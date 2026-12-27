@@ -267,3 +267,42 @@ fn real_zero_clock_matches_but_a_non_finite_clock_on_either_side_is_refused() {
         [PositionMatch::Equal]
     );
 }
+
+#[test]
+fn equal_positions_and_ranked_identities_are_independent() {
+    let mut f = Fixture::new();
+    f.add(array(2, [(0, initial()), (1, initial())]));
+    let h = f.collect().unwrap();
+    for (capacity, variant, rank) in [
+        (2, 0, Some(true)),
+        (2, 1, Some(false)),
+        (2, 2, None),
+        (1, 0, Some(false)),
+    ] {
+        let mut f = Fixture::new();
+        let mut second = initial();
+        match variant {
+            1 => second[1].1 = unpack(&[3]),
+            2 => second[0].1 = unpack(subject(14, "b").raw_bits.as_deref().unwrap()),
+            _ => (),
+        }
+        let slots = [(0, initial()), (1, second)];
+        f.add(array(capacity, slots.into_iter().take(capacity as usize)));
+        let s = saved(&f).unwrap();
+        let m = h.compare_snapshot(&s).next().unwrap();
+        assert_eq!(m.positions[0], PositionMatch::Equal);
+        assert_eq!(m.main_capacity, Some(2));
+        assert_eq!(m.saved_capacity, capacity as usize);
+        assert_eq!(m.rank_agreement[0], rank);
+        assert_eq!(m.identity_agrees(0), rank.filter(|_| capacity == 2));
+        assert_eq!(m.identity_agrees(usize::MAX), None);
+        assert_eq!(
+            m.identity_agrees(1),
+            match (capacity, variant) {
+                (2, 0) => Some(true),
+                (2, 1) => Some(false),
+                _ => None,
+            }
+        );
+    }
+}
