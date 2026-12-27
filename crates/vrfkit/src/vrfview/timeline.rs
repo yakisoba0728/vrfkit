@@ -126,7 +126,7 @@ impl Timeline {
         &mut self,
         table: &RoundTable,
         first: u32,
-        last: u32,
+        final_end: u64,
         players: &Players,
     ) -> Result<(), super::Error> {
         if table.played.is_empty() {
@@ -134,7 +134,7 @@ impl Timeline {
             self.rounds.push(Round {
                 number: 1,
                 start: first,
-                end: u64::from(last).max(u64::from(first) + 1),
+                end: final_end.max(u64::from(first) + 1),
                 ..Default::default()
             });
             return Ok(());
@@ -150,7 +150,7 @@ impl Timeline {
                 .played
                 .get(i + 1)
                 .map(|r| u64::from(start(r)))
-                .unwrap_or_else(|| u64::from(last).max(u64::from(t) + 1));
+                .unwrap_or_else(|| final_end.max(u64::from(t) + 1));
             if end <= u64::from(t) {
                 return Err(super::Error::Rounds);
             }

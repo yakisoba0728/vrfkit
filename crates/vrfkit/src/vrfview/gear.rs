@@ -235,14 +235,72 @@ impl Inventory {
                 self.contents.insert(id, w.value);
             }
         }
-        if let Some(item) = self.armor().filter(|&v| Some(v) != before) {
-            let label = classes.armor(item);
-            if item != 0 && label.is_none() {
+        let after = self.armor();
+        if before != after {
+            let label = after.and_then(|item| classes.armor(item));
+            if after.is_some_and(|item| item != 0) && label.is_none() {
                 count(&mut out.diagnostics, "unlabelledArmor", 1);
             }
             // Equipping a new item does not establish its remaining life.
             out.state(w.t, w.ordinal, p, Change::ArmorType(label));
             out.state(w.t, w.ordinal, p, Change::Armor(None));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn armor_changes_clear_the_old_label_and_life_until_the_new_item_is_known() {
+        let classes = Classes(BTreeMap::from([
+            (24, Some(Asset::Armor("Heavy"))),
+            (26, Some(Asset::Armor("Light"))),
+        ]));
+        for (key, value) in [
+            (Key::Binding(2), Some(0)),
+            (Key::Binding(2), Some(18)),
+            (Key::Contents(16), Some(0)),
+            (Key::Binding(2), None),
+            (Key::Contents(16), None),
+        ] {
+            let mut bag = Inventory::default();
+            let mut out = Timeline::default();
+            let mut apply = |ordinal, key, value, out: &mut Timeline| {
+                bag.apply(
+                    Entry {
+                        t: 7,
+                        ordinal,
+                        body: 2,
+                        key,
+                        value,
+                    },
+                    1,
+                    &classes,
+                    out,
+                );
+            };
+            apply(1, Key::Binding(2), Some(16), &mut out);
+            apply(2, Key::Contents(16), Some(24), &mut out);
+            out.state(7, 3, 1, Change::Armor(Some(50.)));
+            apply(4, key, value, &mut out);
+            apply(5, Key::Contents(18), Some(26), &mut out);
+            assert!(matches!(out.states[3].change, Change::ArmorType(None)));
+            assert!(matches!(out.states[4].change, Change::Armor(None)));
+            assert_eq!(
+                out.diagnostics.contains_key("invalidInventory"),
+                value.is_none()
+            );
+            if value == Some(18) {
+                assert!(matches!(
+                    out.states[5].change,
+                    Change::ArmorType(Some("Light"))
+                ));
+                assert!(matches!(out.states[6].change, Change::Armor(None)));
+            } else {
+                assert_eq!(out.states.len(), 5);
+            }
         }
     }
 }

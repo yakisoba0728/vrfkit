@@ -103,7 +103,8 @@ fn native_round_boundaries_win_and_missing_or_reversed_phases_are_not_filled() {
         counts: Default::default(),
     };
     let mut out = Timeline::default();
-    out.rounds(&table, u32::MAX, u32::MAX, &p).unwrap();
+    out.rounds(&table, u32::MAX, u64::from(u32::MAX), &p)
+        .unwrap();
     assert_eq!(out.rounds[0].end, 1u64 << 32);
     let mut r = PlayedRound {
         open_ms: 2,
@@ -585,5 +586,32 @@ fn refused_layers_are_partial_even_without_a_single_emitted_event() {
                 expected
             );
         }
+    }
+}
+
+#[test]
+fn final_interval_includes_observations_and_does_not_extend_a_later_duration() {
+    let mut r = summary();
+    r.metadata.info.length_in_ms = 60;
+    assert_eq!(end_exclusive(&r, 49), 60);
+    assert_eq!(end_exclusive(&r, 60), 61);
+    r.frame_times = Some(crate::FrameTimeRange::at(0).union(crate::FrameTimeRange::at(80)));
+    assert_eq!(end_exclusive(&r, 49), 81);
+    for last in [100, u32::MAX] {
+        let table = RoundTable {
+            played: vec![PlayedRound {
+                start_ms: Some(25),
+                buy_end_ms: Some(last),
+                ..Default::default()
+            }],
+            starts: vec![],
+            awarded: vec![],
+            counts: Default::default(),
+        };
+        let mut out = Timeline::default();
+        out.rounds(&table, 0, end_exclusive(&r, last), &Players::default())
+            .unwrap();
+        assert_eq!(out.rounds[0].end, u64::from(last) + 1);
+        assert_eq!(out.rounds[0].live, Some(last));
     }
 }

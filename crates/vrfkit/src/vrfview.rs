@@ -205,6 +205,14 @@ impl Players {
     }
 }
 
+fn end_exclusive(replay: &ReplaySummary, last: u32) -> u64 {
+    let duration = u64::try_from(replay.metadata.info.length_in_ms).unwrap_or_default();
+    let observed = replay
+        .frame_times
+        .map_or(last, |frames| last.max(frames.max_ms));
+    duration.max(u64::from(observed) + 1)
+}
+
 #[derive(Default)]
 struct Source {
     game: MatchBuilder,
@@ -316,9 +324,8 @@ impl Source {
         };
         let last = self
             .last_time
-            .max(tracks.iter().map(motion::Track::last).max().unwrap_or(0))
-            .max(u32::try_from(r.metadata.info.length_in_ms).unwrap_or_default());
-        out.rounds(&game.rounds, first, last, &players)?;
+            .max(tracks.iter().map(motion::Track::last).max().unwrap_or(0));
+        out.rounds(&game.rounds, first, end_exclusive(r, last), &players)?;
         out.counters(
             &players,
             &scores,
