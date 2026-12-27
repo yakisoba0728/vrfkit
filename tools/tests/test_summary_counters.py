@@ -318,6 +318,51 @@ class PinOrDiffTests(unittest.TestCase):
 
 
 class TerminationSignalTests(unittest.TestCase):
+    def test_rearm_once_nested_in_cleanup_and_preserve_ignored_signals(self):
+        sig = sc.signal
+        original = dict.fromkeys(sc._stop_signals(), sig.SIG_IGN)
+        original[sig.SIGINT] = sig.default_int_handler
+        current = original.copy()
+        with mock.patch.multiple(sig, signal=current.__setitem__, getsignal=current.get):
+            with sc.termination_signals():
+                outer = current.copy()
+                with self.assertRaises(KeyboardInterrupt):
+                    current[sig.SIGINT](sig.SIGINT, None)
+                with sc.rearmed_signals():
+                    for signum in current.keys() - {sig.SIGINT}:
+                        self.assertEqual(current[signum], sig.SIG_IGN)
+                    with self.assertRaises(KeyboardInterrupt):
+                        current[sig.SIGINT](sig.SIGINT, None)
+                    current[sig.SIGINT](sig.SIGINT, None)
+                self.assertEqual(current, outer)
+                current[sig.SIGINT](sig.SIGINT, None)
+        self.assertEqual(current, original)
+
+    def test_partial_install_restores_only_changed_handlers(self):
+        sig = sc.signal
+        first, second, *_ = sc._stop_signals()
+        original = {first: sig.default_int_handler, second: sig.SIG_DFL}
+        for changed in (False, True):
+            current = original.copy()
+
+            def install(signum, handler):
+                if signum == second and handler != original[second]:
+                    if changed:
+                        current[signum] = handler
+                    raise OSError("install failed")
+                self.assertIsNot(current[signum], handler)
+                current[signum] = handler
+
+            with (self.subTest(changed=changed), self.assertRaisesRegex(OSError, "install failed"),
+                  mock.patch.multiple(sig, signal=install, getsignal=current.get), sc.termination_signals()):
+                self.fail("entered despite failure")
+            self.assertEqual(current, original)
+
+    def test_worker_leaves_process_signals_untouched(self):
+        with (mock.patch.object(sc.threading, "current_thread", return_value=object()),
+              mock.patch.object(sc, "_stop_signals") as stop, sc.termination_signals(), sc.rearmed_signals()):
+            stop.assert_not_called()
+
     def test_only_default_handlers_are_replaced_and_the_first_signal_wins(self):
         sig = sc.signal
         interrupt, terminate = sig.SIGINT, sig.SIGTERM

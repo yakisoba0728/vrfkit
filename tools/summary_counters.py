@@ -518,11 +518,28 @@ def _stop_signals() -> tuple:
 
 
 @contextmanager
-def termination_signals():
-    """Let a CLI unwind its child processes on the first catchable interruption."""
+def _stop_handlers(stop, replace):
     if threading.current_thread() is not threading.main_thread():
         yield
         return
+
+    def restore(signum, previous):
+        if signal.getsignal(signum) is stop:
+            signal.signal(signum, previous)
+
+    with ExitStack() as cleanup:
+        for signum in _stop_signals():
+            current = signal.getsignal(signum)
+            if replace(signum, current):
+                # A signal can interrupt installation after the new handler takes effect.
+                cleanup.callback(restore, signum, current)
+                signal.signal(signum, stop)
+        yield
+
+
+@contextmanager
+def termination_signals():
+    """Let a CLI unwind child processes on the first catchable interruption."""
     stopping = False
 
     def stop(signum, frame):
@@ -536,28 +553,16 @@ def termination_signals():
             raise error
         pending.append(error)
 
-    previous = {}
-    try:
-        for signum in _stop_signals():
-            current = signal.getsignal(signum)
-            if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
-                previous[signum] = current
-                signal.signal(signum, stop)
+    def default(signum, current):
+        return current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL)
+
+    with _stop_handlers(stop, default):
         yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
 
 
 @contextmanager
 def rearmed_signals():
-    """Let one more signal raise, for a cleanup wait inside `termination_signals`.
-
-    Ignored signals stay ignored, as does every signal after that one.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
+    """Allow one more interruption during a cleanup wait, preserving ignored signals."""
     raised = False
 
     def stop(signum, frame):
@@ -566,17 +571,8 @@ def rearmed_signals():
             raised = True
             raise KeyboardInterrupt
 
-    previous = {}
-    try:
-        for signum in _stop_signals():
-            current = signal.getsignal(signum)
-            if callable(current):
-                previous[signum] = current
-                signal.signal(signum, stop)
+    with _stop_handlers(stop, lambda signum, current: callable(current)):
         yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
 
 
 def spawn_options() -> dict:
