@@ -41,8 +41,8 @@ pub struct Spike {
     /// World coordinates in wire X, Y, Z order.
     pub location: Option<[f64; 3]>,
     pub planter_guid: Option<u32>,
-    /// Last nonzero CurrentDefuser in the interval through 100 ms after the
-    /// native defuse declaration, following the Python round extractor.
+    /// Last CurrentDefuser from plant (or round opening) through 100 ms
+    /// after the defuse declaration, inclusive. A zero clears the estimate.
     pub defuser_guid: Option<u32>,
     pub plant_attempts: Option<u64>,
     pub defuse_taps: Option<u64>,
@@ -353,9 +353,14 @@ impl Bucket {
         let defuser_guid = self.defuse.value.and_then(|end| {
             self.defusers
                 .into_iter()
-                .filter(|&(time, who)| who != 0 && time <= end.saturating_add(100))
+                .filter(|&(time, _)| {
+                    self.plant.value.is_none_or(|start| time >= start)
+                        && time <= end.saturating_add(100)
+                })
+                // max_by_key keeps the last physical write at a tied clock.
                 .max_by_key(|&(time, _)| time)
                 .map(|(_, who)| who)
+                .filter(|&who| who != 0)
         });
         Ok(Spike {
             plant_ms: self.plant.value,

@@ -389,7 +389,36 @@ fn scalar_width_raw_mismatch_and_wrong_scope_cannot_supply_a_site() {
 }
 
 #[test]
-fn defuse_taps_match_same_component_and_keep_latest_nonzero_through_slack() {
+fn defuser_uses_inclusive_plant_and_slack_clocks_and_the_last_physical_clear() {
+    let defuser = |plant: Option<u32>, end: u32, writes: &[(u32, u8)]| {
+        let mut b = spike::Builder::default();
+        if let Some(t) = plant {
+            b.planted(t);
+        }
+        b.defused(end);
+        for &(t, who) in writes {
+            apply(&mut b, spike_row("CurrentDefuser", t, who)).unwrap();
+        }
+        settle(b).unwrap().0.defuser_guid
+    };
+    for (writes, expected) in [
+        (&[(9, 20)][..], None),
+        (&[(10, 20)], Some(20)),
+        (&[(10, 20), (19, 0)], None),
+        (&[(18, 20), (18, 12)], Some(12)),
+        (&[(18, 20), (18, 0)], None),
+        (&[(18, 20), (120, 0), (121, 22)], None),
+        (&[(120, 20), (121, 12), (50, 0)], Some(20)),
+        (&[(121, 20)], None),
+    ] {
+        assert_eq!(defuser(Some(10), 20, writes), expected, "{writes:?}");
+    }
+    assert_eq!(defuser(None, 20, &[(9, 20)]), Some(20));
+    assert_eq!(defuser(None, u32::MAX, &[(u32::MAX, 12)]), Some(12));
+}
+
+#[test]
+fn defuse_taps_match_same_component_and_keep_latest_write_through_slack() {
     let mut b = spike::Builder::default();
     b.planted(10);
     b.defused(25);
