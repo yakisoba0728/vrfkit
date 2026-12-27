@@ -12,6 +12,7 @@
 //! preceding field writes. [`connections`] tracks independently owned AFK and
 //! status votes. [`economy`] collects credit histories and purchases.
 //! [`scores`] compares each score and combat counter write with earlier hits.
+//! [`ultimates`] separates point balances, native uses and active flags.
 //! [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
 //! [`abilities`] follows sparse cast statistics and checks reported target
@@ -34,6 +35,7 @@ mod roster;
 pub mod scores;
 mod summary;
 pub mod targets;
+pub mod ultimates;
 #[cfg(test)]
 mod tests;
 
