@@ -175,6 +175,7 @@ class ExtractRoundsTests(ExportTestCase):
         with retained_parquet_readers() as readers:
             code, _, stderr = self.run_main(out)
             self.assertGreaterEqual(len(readers), 2)
+            self.assertEqual(sum(r.test_path == str(self.export / "fields.parquet") for r in readers), 1)
             self.assertTrue(all(reader.closed for reader in readers))
         self.assertEqual(code, 1)
         self.assertIn("phase 4", stderr)

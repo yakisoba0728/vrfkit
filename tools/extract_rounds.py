@@ -29,7 +29,7 @@ from atomic_io import parquet_cli
 from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named, plant_site_evidence
 from spike_calls import BOMB, call_key, scoped_call
 from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
-                       require_projection, require_text_columns, require_u32_keys, text_mask)
+                       require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -276,12 +276,10 @@ def _check_resends(seen, counts):
 
 def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
     fields = export / "fields.parquet"
-    with pq.ParquetFile(fields, pre_buffer=False) as source:
-        require_projection(source, ("time_ms", "field_name", "value_i64", "value_str"))
-        require_text_columns(source.schema_arrow, "field_name", "value_str")
-        have = set(source.schema_arrow.names)
     seen = _Fields()
-    for ordinal, row in iter_selected(fields, [c for c in _FIELD_COLUMNS if c in have], _mask):
+    required = ("time_ms", "field_name", "value_i64", "value_str")
+    for ordinal, row in iter_selected(fields, _FIELD_COLUMNS, _mask, require_columns=required,
+                                      text_columns=("field_name", "value_str")):
         name, t, value = _checked(ordinal, row)
         if (name in (PLANTED_AT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION)
                 and (row.get("object_net_guid") is not None or row.get("group_path", BOMB) != BOMB)):
@@ -301,7 +299,7 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
              if actor and component and actor != component and starts[t] == 1 and not writes[t]}
     if pairs:
         from extract_spike_interactions import recovered_starts
-        recovered = recovered_starts(export, have)
+        recovered = recovered_starts(export, set(pq.read_schema(fields).names))
         for t in sorted(pairs):
             if t not in recovered:
                 counts["uncorroborated defuse RPC pairs"] += 1

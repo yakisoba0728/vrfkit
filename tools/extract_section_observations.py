@@ -167,7 +167,8 @@ def selected_rows(path, columns, *, as_tuple=False):
 
     # These are wide projections. Checkpoint groups rarely contain a match.
     probe = ["field_name"] if "checkpoint_index" in columns else None
-    return iter_selected(path, columns, wanted, probe_columns=probe,
+    optional = [k for k in columns if k != "field_name"] if as_tuple else ()
+    return iter_selected(path, columns, wanted, probe_columns=probe, fill_missing=optional,
                          batch_size=16384, as_tuple=as_tuple, text_columns=("field_name",))
 
 
@@ -547,12 +548,7 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     observations = array()
     main = export / "fields.parquet"
     ordered = _packets_in_order(main)
-    with pq.ParquetFile(main, pre_buffer=False) as source:
-        tuple_rows = set(FIELDS).issubset(source.schema_arrow.names)
-    with closing(selected_rows(main, FIELDS, as_tuple=tuple_rows)) as main_rows:
-        # A reduced export may omit nullable typed columns.
-        rows_iter = main_rows if tuple_rows else (
-            (i, tuple(row.get(k) for k in FIELDS)) for i, row in main_rows)
+    with closing(selected_rows(main, FIELDS, as_tuple=True)) as rows_iter:
         for route, key, rows, segments in _grouped_rows(rows_iter, ordered):
             obs = readers[route].parse(key, rows, paths, segments, timeline_only)
             local = by_route[route]

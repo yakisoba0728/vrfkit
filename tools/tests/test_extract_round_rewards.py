@@ -6,7 +6,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, edit_rows, read_parquet, run_cli, write_rows
+from support import DEEP_JSON, TempDirTestCase, edit_rows, read_parquet, retained_parquet_readers, run_cli, write_rows
 from wire_fixtures import FIELD_SCHEMA, BitWriter, pack_bits
 import extract_round_rewards as rr
 
@@ -94,6 +94,7 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
                "bit_count", "raw_bits", "value_i64", "value_bool")
     SCHEMA = pa.schema([FIELD_SCHEMA.field(name) for name in COLUMNS])
+
     def setUp(self):
         self.export = self.tmp()
 
@@ -116,6 +117,21 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         table = read_parquet(path)
         values = [component if name == MONEY else None for name in table["group_path"].to_pylist()]
         pq.write_table(table.append_column("object_net_guid", pa.array(values, pa.uint32())), path)
+
+    def test_missing_coordinates_agree_with_explicit_nulls_but_reject_invalid_present_values(self):
+        expected = self.build(won_round())
+        path = self.export / "fields.parquet"
+        table = read_parquet(path)
+        for key in ("object_net_guid", "channel_index"):
+            with self.subTest(key=key):
+                pq.write_table(table.append_column(key, pa.nulls(len(table), pa.uint32())), path)
+                with retained_parquet_readers() as readers:
+                    self.assertEqual(rr.build(self.export), expected)
+                    self.assertEqual([r.test_path for r in readers], [str(path)])
+                    self.assertTrue(readers[0].closed)
+                pq.write_table(table.append_column(key, pa.array([-1] * len(table))), path)
+                with self.assertRaisesRegex(ValueError, key):
+                    rr.build(self.export)
 
     def test_money_rows_from_a_reassigned_component_cannot_certify_a_reward(self):
         self.with_money_component([*won_round(), dict(money(1200, 1), actor_net_guid=STATE_GUID + 20)], 78)

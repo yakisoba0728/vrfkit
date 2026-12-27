@@ -24,7 +24,6 @@ from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, parquet_cli
 from check_unique_ids import decode as subject_unique_id
@@ -32,8 +31,8 @@ from export_scan import declaration_groups, is_u32
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member,
-                       iter_selected, optional_scalar, owner_reference, remember_component, require_projection,
-                       require_selected_keys, require_text_columns, string_codes)
+                       iter_selected, optional_scalar, owner_reference, remember_component,
+                       require_selected_keys, string_codes)
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
@@ -235,21 +234,15 @@ def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     path = export / "fields.parquet"
     optional = ("channel_index", "object_net_guid", "value_f64", "value_str")
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group_path", "field_name")
-        missing = dict.fromkeys(k for k in optional if k not in source.schema_arrow.names)
-    nullable = [k for k in optional[:2] if k not in missing]
 
     def mask(batch):
         keep = _mask(batch)
-        require_selected_keys(batch, keep, ("time_ms", "packet_id", "actor_net_guid", "handle"), nullable)
+        require_selected_keys(batch, keep, ("time_ms", "packet_id", "actor_net_guid", "handle"), optional[:2])
         return keep
 
-    with closing(iter_selected(path, [*columns, *optional], mask)) as selected:
+    with closing(iter_selected(path, [*columns, *optional], mask, require_columns=columns,
+                               text_columns=("group_path", "field_name"), fill_missing=optional)) as selected:
         for ordinal, row in selected:
-            if missing:
-                row.update(missing)
             group, actor = row["group_path"], row["actor_net_guid"]
             name = _label(row["field_name"])[0]
             position = row["time_ms"], row["packet_id"], ordinal

@@ -683,11 +683,17 @@ class SectionObservationTests(support.TempDirTestCase):
         result = tool.extract(export, hash_inputs=False)
         self.assertIsNone(result["observations"][0]["raw_lifecycle_tokens"]["RespawnNumber"][0]["raw_bits_hex"])
 
-    def test_missing_optional_column_falls_back_to_dict_rows(self):
-        route, items, manifest = fixture()
-        export = self.export([(o, r) for o, r in items], manifest)
-        table = support.read_parquet(export / "fields.parquet").drop(["value_str"])
-        pq.write_table(table, export / "fields.parquet")
-        result = tool.extract(export, hash_inputs=False)
+    def test_missing_optional_column_keeps_tuple_order_and_physical_ordinals(self):
+        _, items, manifest = fixture()
+        export = self.export(items, manifest)
+        path = export / "fields.parquet"
+        complete = tool.extract(export, hash_inputs=False)
+        table = support.read_parquet(path).drop(["value_str"])
+        pq.write_table(table.select(table.column_names[::-1]), path, row_group_size=2)
+        with support.retained_parquet_readers() as readers:
+            result = tool.extract(export, hash_inputs=False)
+            self.assertEqual(sum(r.test_path == str(path) for r in readers), 2)
+            self.assertTrue(all(r.closed for r in readers))
+        self.assertEqual(result, complete)
         self.assertEqual(result["counts"]["main_coordinate_groups"], 1)
         self.assertIsNone(result["observations"][0]["source_rows"][0]["value_str"])
