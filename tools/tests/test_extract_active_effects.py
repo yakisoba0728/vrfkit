@@ -73,35 +73,38 @@ class DormantCloseTests(TempDirTestCase):
         self.assertEqual(effects.build_with_tally(export)[0][0]["duration_ms"], 300)
         for key, values in (("class_path", [CLASS, CLASS, PHOENIX_WALL, PHOENIX_WALL]),
                             ("channel_index", [3, 3, 8, 3])):
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            with self.subTest(key=key):
                 pq.write_table(table.set_column(table.schema.get_field_index(key), key, pa.array(values)), path)
+                with self.assertRaisesRegex(ValueError, "inconsistent actor class or channel"):
+                    effects.build_with_tally(export)
+
+    def assert_invalid_open(self, key, value):
+        with self.subTest(key=key, value=value):
+            export = _export(self.root, [(7, "open", 100)])
+            replace_column_value(export / "actors.parquet", key, value)
+            reason = "finite float32 spawn" if key.startswith("spawn_") else f"'{key}' must contain uint32"
+            with self.assertRaisesRegex(ValueError, reason):
                 effects.build_with_tally(export)
 
     def test_actor_keys_and_complete_finite_float32_spawns_are_required(self):
         for key, bad in (("actor_net_guid", -1), ("actor_net_guid", 7.), ("time_ms", 1.),
                          ("time_ms", 2**32), ("spawn_x", None), ("spawn_y", 1e100),
                          ("spawn_y", True), ("spawn_z", float("nan")), ("spawn_z", float("inf"))):
-            with self.subTest(key=key, value=bad), self.assertRaises(ValueError):
-                export = _export(self.root, [(7, "open", 100)])
-                replace_column_value(export / "actors.parquet", key, bad)
-                effects.build_with_tally(export)
+            self.assert_invalid_open(key, bad)
 
     def test_spawn_coordinates_must_round_trip_as_wire_float32(self):
         for value in (2**24 + 1, 1.0 + 2**-25, 2**-150):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                export = _export(self.root, [(7, "open", 100)])
-                replace_column_value(export / "actors.parquet", "spawn_x", value)
-                effects.build_with_tally(export)
+            self.assert_invalid_open("spawn_x", value)
 
     def test_later_effect_event_requires_a_later_packet(self):
         export = _export(self.root, [(7, "open", 100), (7, "close", 200)])
         path = export / "actors.parquet"
         table = read_parquet(path)
         for packet in (3, 4):
-            with self.subTest(packet=packet), self.assertRaises(ValueError):
+            with self.subTest(packet=packet):
                 pq.write_table(table.append_column("packet_id", [pa.array([4, packet])]), path)
-                effects.build_with_tally(export)
-
+                with self.assertRaisesRegex(ValueError, "inconsistent actor time and packet order"):
+                    effects.build_with_tally(export)
 
     def test_completely_absent_spawn_is_distinct_from_a_partial_position(self):
         export = _export(self.root, [(7, "open", 100), (7, "close", 200)])
@@ -470,10 +473,11 @@ class TracksTests(TempDirTestCase):
 
     def test_track_coordinates_need_unsigned_integer_ids_and_clocks(self):
         for key, bad in (("time_ms", -1), ("packet_id", 0.), ("actor_net_guid", 2**32)):
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            with self.subTest(key=key):
                 self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT)])
                 replace_column_value(self.export / "fields.parquet", key, bad)
-                effects.tracks(self.export)
+                with self.assertRaisesRegex(ValueError, f"'{key}' must contain uint32"):
+                    effects.tracks(self.export)
 
     def test_rounded_track_coordinates_are_untyped_and_signed_zero_survives_parquet(self):
         import math

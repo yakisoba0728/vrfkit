@@ -101,12 +101,18 @@ class DecodeTests(unittest.TestCase):
         roster = fixture()
         self.assertEqual(gun.decode(roster, request(MAKE, 1))["requested_gun"], "Default__MiXeD_C")
         self.assertIsNone(gun.decode(roster, request(CANCEL, 3))["requested_gun"])
-        for changes in ({GUN: ("Default__Mixed_C", PACKAGE)}, {GUN: ("MiXeD_C", PACKAGE)},
-                        {PACKAGE: ("/Game/Test/MiXeD", 99)}, {34: ("GunRequestComponent", 90)}):
-            with self.subTest(changes=changes), self.assertRaises(WireError):
+        for changes, reason in (
+            ({GUN: ("Default__Mixed_C", PACKAGE)}, "request_default"),
+            ({GUN: ("MiXeD_C", PACKAGE)}, "request_default"),
+            ({PACKAGE: ("/Game/Test/MiXeD", 99)}, "request_default"),
+            ({34: ("GunRequestComponent", 90)}, "request_identity"),
+        ):
+            with self.subTest(changes=changes):
                 roster = fixture()
                 roster.registry.update(changes)
-                gun.decode(roster, request(MAKE, 10))
+                args = request(MAKE, 10)
+                with self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    gun.decode(roster, args)
         a, b = request(MAKE, 0)
         roster = fixture()
         roster.registry[51] = roster.registry[GUN]

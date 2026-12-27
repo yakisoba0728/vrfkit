@@ -450,7 +450,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
 
     def test_proxy_references_cannot_survive_a_wake_with_conflicting_actor_identity(self):
         for event, channel, path in (("dormant", 4, WINGMAN), ("close", 4, WINGMAN), ("open", 4, WRAITH)):
-            with self.subTest(event=event), self.assertRaises(ValueError):
+            with self.subTest(event=event):
                 root = self.export()
                 actors = read_parquet(root / "actors.parquet").to_pylist()
                 for row in actors:
@@ -461,7 +461,8 @@ class ReconnectedCarrierTests(TempDirTestCase):
                     actors.append(dict(proxy, event="dormant", time_ms=450))
                 actors.append(dict(proxy, event=event, channel_index=channel, time_ms=500, class_path=path))
                 pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
-                spike.build(root)
+                with self.assertRaisesRegex(ValueError, "inconsistent actor class or channel"):
+                    spike.build(root)
 
 
     def test_proxy_wake_keeps_its_instigator_and_a_new_lifetime_does_not(self):
