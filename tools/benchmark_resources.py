@@ -242,7 +242,7 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
     if sys.platform != "win32" and resource:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     values = {"wall_seconds": elapsed, **resource_metrics(usage, elapsed, platform.system())}
-    if peak and values["peak_rss_bytes"] is None:
+    if peak > (values["peak_rss_bytes"] or 0):
         values["peak_rss_bytes"] = peak
     return {"status": status, "exit_code": code, "measurements": values}
 
