@@ -4,6 +4,8 @@
 Only an exact class match supplies a roster slot and role. Unknown classes
 under explicit ability directories remain structural candidates. Owner and
 Instigator can link a player body to an actor without proving a cast.
+Use --with-instigators to check the first positive Instigator write against
+earlier reciprocal body or controlled pawn references.
 """
 
 from __future__ import annotations
@@ -15,9 +17,14 @@ from pathlib import Path
 
 from ability_classes import ABILITY_CLASSES, ability_segment
 from atomic_io import load_manifest, run_json_cli
+import combat_actors
+import controlled_pawns
 from domain_lifetimes import Dormancy, channel_opening
-from player_identity import FINAL_PROVENANCE, actor_references, player_bodies
-from wire_bits import (ACTOR_COORDINATES as JOIN_KEYS, column_records, optional_scalar, owner_reference,
+from effect_links import actor_ref
+from movement_evidence import Actors
+from player_identity import FINAL_PROVENANCE, actor_references, manifest_subjects, player_bodies
+from replication_schema import main_declarations
+from wire_bits import (ACTOR_COORDINATES as JOIN_KEYS, WireError, column_records, optional_scalar, owner_reference,
                        read_parquet, require_u32_keys)
 
 
@@ -72,25 +79,97 @@ def _reference(rows: list[dict], field: str) -> dict:
     return {"net_guid": None, "status": status, "evidence": evidence}
 
 
-def _sources(export_dir):
+class _Instigators:
+    """Follow Instigator only. A pawn owning the effect can belong to a different player."""
+
+    def __init__(self, manifest, actors, bodies):
+        self.roster = combat_actors.Roster(manifest["replay_build"], main_declarations(manifest),
+                                          {}, Actors(actors))
+        self.pawns = controlled_pawns.Possession(self.roster)
+        self.bodies = bodies
+        self.players = manifest_subjects(manifest)
+
+    def observe(self, i, row):
+        if controlled_pawns.relevant(row):
+            self.pawns.observe(i, row)
+        elif row["field_name"] in ("SpawnedCharacter", "PlayerState") and combat_actors.relevant(row):
+            self.roster.observe(i, row)
+
+    def evidence(self, rows, target, linked):
+        if not target:
+            return None
+        first = None
+        for row in rows:
+            if row["field_name"] != "Instigator":
+                continue
+            opened = self.roster.actors.on_channel(row)
+            if not opened or opened["class_path"] != row["group_path"] or row["actor_net_guid"] == target:
+                return None
+            try:
+                value = actor_ref(row, self.roster.declared)
+            except WireError:
+                return None
+            if value and value != target:
+                return None
+            if value and first is None:
+                first = row
+        if first is None:
+            return None
+        i = first["physical_row_ordinal"]
+        opened = self.roster.actors.at(target, first)
+        if not opened:
+            return None
+        pawn = None
+        if opened["class_path"] in controlled_pawns.PAWNS:
+            pawn = self.pawns.resolve(target, first, i)
+            if (not pawn or target in self.bodies.subjects or target in self.bodies.conflicts
+                    or pawn["shared_owner_net_guid"] == first["actor_net_guid"]):
+                return None
+            body = pawn["source_body"]
+        else:
+            body = self.roster.body(target, first, i)
+        if not body:
+            return None
+        who = body["character_net_guid"]
+        if (who not in self.bodies.subjects or who == first["actor_net_guid"]
+                or self.players.get(body["player_state_net_guid"]) != self.bodies.subjects[who]
+                or (linked is not None and who != linked)):
+            return None
+        # A teleport or recharge proxy can replicate on another agent's body.
+        path = self.roster.actors.opens[who]["class_path"]
+        group = first["group_path"].split("/", 4)[3]
+        same = path.startswith(f"/Game/Characters/{group}/") if path.startswith("/Game/Characters/") else None
+        return {"physical_row_ordinal": i, "body": body, "controlled_pawn": pawn,
+                "same_character_path_segment": same}
+
+
+def _sources(export_dir, with_instigators):
     """Share the field projection while resolving identity before actor joins."""
     manifest = load_manifest(export_dir)
     spawned, references = [], []
-    for ordinal, row in actor_references(export_dir, channel=True):
+    extra = ("PlayerState",) if with_instigators else ()
+    for ordinal, row in actor_references(export_dir, *extra, channel=True, full=with_instigators):
         if row["field_name"] == "SpawnedCharacter":
             spawned.append(row)
-        else:
-            references.append((ordinal, row))
+            if not with_instigators:
+                continue
+        references.append((ordinal, row))
     bodies = player_bodies(manifest, spawned)
     actors = list(column_records(read_parquet(
         export_dir / "actors.parquet", columns=list(ACTOR_COLUMNS))))
     for ordinal, row in enumerate(actors):
         require_u32_keys(ordinal, row, "actors", *JOIN_KEYS)
+    instigators = _Instigators(manifest, actors, bodies) if with_instigators else None
     fields_by_actor = defaultdict(list)
     for ordinal, row in references:
         require_u32_keys(ordinal, row, "fields", *JOIN_KEYS)
+        if instigators:
+            instigators.observe(ordinal, row)
+            if row["field_name"] not in ("Instigator", "Owner"):
+                continue
+            row["physical_row_ordinal"] = ordinal
         fields_by_actor[row["actor_net_guid"]].append(row)
-    return bodies, actors, fields_by_actor
+    return bodies, actors, fields_by_actor, instigators
 
 
 def _bounded(rows, instance, before):
@@ -112,7 +191,7 @@ def _player_link(references: tuple, players: dict, ambiguous: bool) -> tuple[int
 
 
 def _record(instance: dict, close_row: dict | None, ended_by: str | None,
-            bounded: list[dict], bodies) -> dict:
+            bounded: list[dict], bodies, instigators) -> dict:
     """One candidate lifetime; `ended_by` is why a later open cut it off."""
     related = [row for row in bounded if row["object_net_guid"] is None
                and row.get("group_path") == instance["class_path"]]
@@ -135,7 +214,7 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
         if ref["status"] != "resolved":
             reasons.add(f"{name}_{ref['status']}")
     events = instance["following_events"]
-    return {
+    record = {
         **instance["classification"],
         **{k: instance[k] for k in ("actor_net_guid", "channel_index", "class_path")},
         "opened_time_ms": instance["time_ms"], "opened_packet_id": instance["packet_id"],
@@ -153,11 +232,18 @@ def _record(instance: dict, close_row: dict | None, ended_by: str | None,
             "spawned_character_history_reference"),
         "unresolved_reasons": sorted(reasons - {None}),
     }
+    if instigators:
+        blocked = ambiguous or two_players or owner["status"] == "conflicting_updates"
+        record["instigator_evidence"] = (
+            None if blocked else instigators.evidence(related, instigator["net_guid"], link))
+    return record
 
 
 def _unlink_ambiguous(record: dict) -> None:
     """Its channel reopened in the packet that closed it: keep no player link."""
     record.update(linked_player_net_guid=None, linked_player_subject=None, player_reference_provenance=None)
+    if "instigator_evidence" in record:
+        record["instigator_evidence"] = None
     record["unresolved_reasons"] = sorted(set(record["unresolved_reasons"]) | {
         "same_packet_channel_reopen_ambiguous", "no_unambiguous_manifest_player_reference"})
 
@@ -165,10 +251,11 @@ def _unlink_ambiguous(record: dict) -> None:
 class _Lifetimes:
     """Follow lifecycle rows in physical order; only candidate lifetimes become records."""
 
-    def __init__(self, fields_by_actor: dict, bodies):
+    def __init__(self, fields_by_actor: dict, bodies, instigators=None):
         self.records = []
         self.wakes = 0
         self._fields, self._bodies = fields_by_actor, bodies
+        self._instigators = instigators
         self._dormancy = Dormancy()
         self._latest = {}  # actor -> (channel, class path) of its latest open
         self._open = {}  # actor -> candidate lifetime
@@ -178,7 +265,7 @@ class _Lifetimes:
     def _finish(self, instance: dict, close_row: dict | None, ended_by: str | None,
                 before: tuple[int, int] | None) -> None:
         bounded = _bounded(self._fields[instance["actor_net_guid"]], instance, before)
-        self.records.append(_record(instance, close_row, ended_by, bounded, self._bodies))
+        self.records.append(_record(instance, close_row, ended_by, bounded, self._bodies, self._instigators))
 
     def _release(self, actor: int) -> dict:
         instance = self._open.pop(actor)
@@ -271,9 +358,9 @@ def _totals(records: list[dict], wakes: int, event_counts: Counter, bodies) -> d
     }
 
 
-def build(export_dir: Path) -> dict:
-    bodies, actors, fields_by_actor = _sources(export_dir)
-    lifetimes = _Lifetimes(fields_by_actor, bodies)
+def build(export_dir: Path, *, with_instigators=False) -> dict:
+    bodies, actors, fields_by_actor, instigators = _sources(export_dir, with_instigators)
+    lifetimes = _Lifetimes(fields_by_actor, bodies, instigators)
     event_counts = Counter({event: 0 for event in ACTOR_EVENTS})
     actors.sort(key=itemgetter("time_ms", "packet_id", "channel_index"))
     for row in actors:
@@ -285,12 +372,17 @@ def build(export_dir: Path) -> dict:
     lifetimes.finish_open()
     records = sorted(lifetimes.records, key=itemgetter(
         "opened_time_ms", "opened_packet_id", "channel_index", "actor_net_guid"))
+    totals = _totals(records, lifetimes.wakes, event_counts, bodies)
+    if with_instigators:
+        proofs = [row["instigator_evidence"] for row in records if row["instigator_evidence"]]
+        totals["verified_instigators"] = len(proofs)
+        totals["via_controlled_pawn"] = sum(p["controlled_pawn"] is not None for p in proofs)
     return {
         "schema_version": 1,
         "semantics": "candidate actor lifecycles; not an ability cast ledger",
         "source": str(export_dir.resolve()),
         "records": records,
-        "totals": _totals(records, lifetimes.wakes, event_counts, bodies),
+        "totals": totals,
     }
 
 
@@ -307,10 +399,15 @@ def summary(document, out):
     yield "  went dormant: {}; conflicting manifest character guids: {}".format(
         totals["went_dormant"], totals["conflicting_manifest_character_guids"])
     yield "  lifetimes continued by a wake: {}".format(totals["woke_from_dormancy"])
+    if "verified_instigators" in totals:
+        yield "  verified instigators: {}; via controlled pawn: {}".format(
+            totals["verified_instigators"], totals["via_controlled_pawn"])
 
 
 def main(argv: list[str] | None = None) -> int:
-    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], indent=2)
+    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], indent=2,
+                        switches={"with_instigators": "require earlier reciprocal evidence for a separate "
+                                  "instigator link, including controlled pawns"})
 
 
 if __name__ == "__main__":

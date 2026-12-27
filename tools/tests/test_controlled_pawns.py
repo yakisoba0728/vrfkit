@@ -18,6 +18,8 @@ PAWN = "/Game/Characters/Hunter/S0/Ability_E/Drone/Pawn_Hunter_E_Drone.Pawn_Hunt
 OWNER, INST, PS, BODY = "Owner", "Instigator", "PlayerState", "SpawnedCharacter"
 FIELDS = {OWNER: (11, 1022089157), INST: (13, 220456479), PS: (14, 3964024390), BODY: (198, 1413303948)}
 CLASSES = {20: STATE, 24: STATE, 40: PC, 44: PC, 60: PAWN}
+LINKS = ((9, 20, OWNER, 12), (10, 40, OWNER, 12), (11, 20, BODY, 40), (12, 40, PS, 20),
+         (30, 60, OWNER, 12), (31, 60, INST, 40), (32, 60, PS, 20))
 
 
 def row(a, key, v, i, *, classes=CLASSES, **changes):
@@ -41,9 +43,7 @@ def prepare(*, classes=CLASSES, build=BUILD, omit=(), more=(), delta=None, strip
         del decl[classes[60]][stripped]
     roster = Roster(build, decl, {}, actors)
     result = wire.Possession(roster)
-    events = [(9, 20, OWNER, 12), (10, 40, OWNER, 12), (11, 20, BODY, 40), (12, 40, PS, 20),
-              (30, 60, OWNER, 12), (31, 60, INST, 40), (32, 60, PS, 20)]
-    for i, a, key, value in events:
+    for i, a, key, value in LINKS:
         if i not in omit:
             f = row(a, key, value, i, classes=classes) | (delta or {}).get(i, {})
             if key == BODY or (key == PS and a == 40):

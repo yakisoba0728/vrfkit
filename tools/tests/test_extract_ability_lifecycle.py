@@ -5,8 +5,15 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, replace_column_value, rewrite_parquet
+from support import TempDirTestCase, replace_column_value, rewrite_parquet, run_cli
 import extract_ability_lifecycle as lifecycle
+import test_controlled_pawns as pawn
+from wire_fixtures import FIELD_SCHEMA
+
+ACTOR_SCHEMA = pa.schema([
+    ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
+    ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
+    ("event", pa.string()), ("class_path", pa.string())])
 
 
 class AbilityLifecycleTests(TempDirTestCase):
@@ -16,10 +23,6 @@ class AbilityLifecycleTests(TempDirTestCase):
             {"character_net_guid": 50, "subject": "player-50"}]}), encoding="utf-8")
 
     def write(self, actors, fields):
-        actor_schema = pa.schema([
-            ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
-            ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
-            ("event", pa.string()), ("class_path", pa.string())])
         # Only actor-level properties have a null object_net_guid.
         field_schema = pa.schema([
             ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
@@ -27,7 +30,7 @@ class AbilityLifecycleTests(TempDirTestCase):
             ("object_net_guid", pa.uint32()),
             ("group_path", pa.string()), ("field_name", pa.string()),
             ("value_i64", pa.int64())])
-        pq.write_table(pa.Table.from_pylist(actors, schema=actor_schema), self.root / "actors.parquet")
+        pq.write_table(pa.Table.from_pylist(actors, schema=ACTOR_SCHEMA), self.root / "actors.parquet")
         pq.write_table(pa.Table.from_pylist(fields, schema=field_schema), self.root / "fields.parquet")
         return lifecycle.build(self.root)
 
@@ -456,3 +459,130 @@ class AbilityLifecycleTests(TempDirTestCase):
                          [self.field(11, 2, 7, 100, "Owner", None)])
         owner = doc["records"][0]["replicated_owner"]
         self.assertEqual((owner["status"], owner["evidence"]), ("missing", []))
+
+
+class InstigatorTests(TempDirTestCase):
+    DART = ("/Game/Characters/Hunter/S0/Ability_E/Drone/"
+            "GameObject_Hunter_E_Drone_RevealDart.GameObject_Hunter_E_Drone_RevealDart_C")
+
+    def setUp(self):
+        self.root = self.tmp()
+        self.classes = pawn.CLASSES | {80: self.DART}
+        self.actors = [AbilityLifecycleTests.actor(1, 1, a // 2, a, "open", path)
+                       for a, path in self.classes.items()]
+        groups = [{"path": path, "fields": [
+            {"name": name, "handle": h, "compatible_checksum": crc}
+            for name, (h, crc) in pawn.FIELDS.items()]} for path in sorted(set(self.classes.values()))]
+        self.manifest = {"replay_build": pawn.BUILD, "net_field_export_groups": groups,
+                         "players": [{"actor_net_guid": 20, "character_net_guid": 40, "subject": "first"},
+                                     {"actor_net_guid": 24, "character_net_guid": 44, "subject": "second"}]}
+        self.links = [self.row(i, a, key, v) for i, a, key, v in pawn.LINKS]
+
+    def row(self, i=40, a=80, key="Instigator", v=60, **options):
+        return pawn.row(a, key, v, i, classes=self.classes, value_i64=v, **options)
+
+    def write(self, rows):
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+        pq.write_table(pa.Table.from_pylist(self.actors, schema=ACTOR_SCHEMA), self.root / "actors.parquet")
+        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), self.root / "fields.parquet",
+                       row_group_size=3)
+
+    @staticmethod
+    def dart(doc):
+        return next(r for r in doc["records"] if r["actor_net_guid"] == 80)
+
+    def evidence(self, *rows, links=None):
+        self.write([*(self.links if links is None else links), *rows])
+        return self.dart(lifecycle.build(self.root, with_instigators=True))["instigator_evidence"]
+
+    def test_one_scan_prior_body_and_drone_keep_the_original_lifetime_links(self):
+        self.write([*self.links, self.row(), self.row(41)])
+        doc, main, checkpoints = self.counted_field_scans(lambda: lifecycle.build(self.root, with_instigators=True))
+        self.assertEqual((main, checkpoints), (1, 0))
+        self.assertEqual((doc["totals"]["verified_instigators"], doc["totals"]["via_controlled_pawn"]), (2, 1))
+        drone = next(r for r in doc["records"] if r["actor_net_guid"] == 60)
+        self.assertEqual(drone["linked_player_net_guid"], 40)
+        self.assertIsNone(drone["instigator_evidence"]["controlled_pawn"])
+        dart = self.dart(doc)
+        self.assertIsNone(dart["linked_player_net_guid"])
+        proof = dart["instigator_evidence"]
+        self.assertEqual(proof["physical_row_ordinal"], 7)
+        self.assertEqual(proof["body"], drone["instigator_evidence"]["body"])
+        self.assertTrue(proof["same_character_path_segment"])
+        self.assertEqual(proof["body"]["player_state_net_guid"], 20)
+        self.assertEqual(proof["controlled_pawn"]["pawn_player_state_row_ordinal"], 6)
+        self.assertNotIn("first", json.dumps(proof))
+        for record in doc["records"]:
+            del record["instigator_evidence"]
+        for key in ("verified_instigators", "via_controlled_pawn"):
+            del doc["totals"][key]
+        self.assertEqual(doc, lifecycle.build(self.root))
+
+    def test_a_proxy_on_another_character_preserves_the_instigator_without_matching_the_class(self):
+        path = ("/Game/Characters/Sequoia/S0/Ability_X/"
+                "Equippable_Sequoia_X_ArenaTeleport.Equippable_Sequoia_X_ArenaTeleport_C")
+        self.classes[80] = self.actors[-1]["class_path"] = path
+        for entry in self.manifest["net_field_export_groups"]:
+            if entry["path"] == self.DART:
+                entry["path"] = path
+        proof = self.evidence(self.row(v=40))
+        self.assertEqual(proof["body"]["character_net_guid"], 40)
+        self.assertFalse(proof["same_character_path_segment"])
+
+    def test_no_chain_through_owner_or_another_player(self):
+        self.assertIsNone(self.evidence(self.row(key=pawn.OWNER)))
+        self.assertIsNone(self.evidence(self.row(key=pawn.OWNER, v=44), self.row()))
+        self.assertIsNone(self.evidence(self.row(key=pawn.OWNER, v=44), self.row(v=40)))
+        self.assertIsNone(self.evidence(self.row(key=pawn.OWNER), self.row(41, key=pawn.OWNER, v=44), self.row()))
+        self.assertIsNone(self.evidence(self.row(v=80)))
+        self.assertIsNone(self.evidence(self.row(v=44)))
+        self.assertIsNone(self.evidence(self.row(v=88)))
+        self.assertIsNone(self.evidence(self.row(), self.row(41, v=44)))
+        self.manifest["players"][1]["character_net_guid"] = 60
+        self.assertIsNone(self.evidence(self.row()))
+
+    def test_an_anonymous_final_body_cannot_supply_the_earlier_state_identity(self):
+        del self.manifest["players"][0]["actor_net_guid"]
+        self.assertIsNone(self.evidence(self.row()))
+        self.assertIsNone(self.evidence(self.row(v=40)))
+
+    def test_first_positive_write_cannot_borrow_later_evidence_or_another_clock(self):
+        self.assertIsNone(self.evidence(self.row(32), self.links[-1], self.row(41), links=self.links[:-1]))
+        self.assertIsNone(self.evidence(self.row(), links=self.links[:-1] + [dict(self.links[-1], packet_id=42)]))
+        self.assertIsNone(self.evidence(self.row(), links=self.links[:-1] + [dict(self.links[-1], time_ms=42)]))
+        self.assertIsNone(self.evidence(self.row(36, 60, pawn.PS, 0), self.row()))
+        self.assertIsNone(self.evidence(self.row(36, 20, pawn.BODY, 0), self.row(v=40)))
+        self.assertEqual(self.evidence(self.row(v=0), self.row(41))["physical_row_ordinal"], 8)
+
+    def test_invalid_declaration_and_untyped_conflict_block_the_proof(self):
+        for change in ({"handle": 12}, {"compatible_checksum": 0}, {"object_net_guid": 82}):
+            with self.subTest(change=change):
+                self.assertIsNone(self.evidence(self.row(**change)))
+        self.assertIsNone(self.evidence(self.row(), dict(self.row(41, v=44), value_i64=None)))
+        self.manifest["net_field_export_groups"] = [g for g in self.manifest["net_field_export_groups"]
+                                                    if g["path"] != self.DART]
+        self.assertIsNone(self.evidence(self.row()))
+
+    def test_channel_reuse_clears_prior_proof_on_the_closed_actor(self):
+        self.actors.extend([AbilityLifecycleTests.actor(50, 50, 40, 80, "close"),
+                            AbilityLifecycleTests.actor(50, 50, 40, 90, "open", self.DART)])
+        self.assertIsNone(self.evidence(self.row()))
+
+    def test_cli_requires_full_evidence_only_when_requested(self):
+        self.write([*self.links, self.row()])
+        out = self.root / "result.json"
+        argv = ["--export", str(self.root), "--out", str(out)]
+        code, text, errors = run_cli(lifecycle.main, *argv, "--with-instigators")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("verified instigators: 2; via controlled pawn: 1", text)
+        saved = out.read_bytes()
+        self.assertEqual(self.dart(json.loads(saved))["instigator_evidence"]["physical_row_ordinal"], 7)
+        fields = self.root / "fields.parquet"
+        reduced = pq.read_table(fields).drop(["handle", "compatible_checksum"])
+        pq.write_table(reduced, fields)
+        code, _, error = run_cli(lifecycle.main, *argv, "--with-instigators")
+        self.assertEqual(code, 1)
+        self.assertIn("handle", error)
+        self.assertEqual(out.read_bytes(), saved)
+        self.assertEqual(run_cli(lifecycle.main, *argv)[0], 0)
+        self.assertNotIn("instigator_evidence", self.dart(json.loads(out.read_bytes())))
