@@ -38,6 +38,16 @@ pub(super) fn open(id: u32, class: &str) -> ActorRecord {
     }
 }
 
+pub(super) fn lifecycle(id: u32, class: &str, event: &'static str, time_ms: u32) -> ActorRecord {
+    ActorRecord {
+        channel_index: 0,
+        event,
+        time_ms,
+        packet_id: time_ms,
+        ..open(id, class)
+    }
+}
+
 pub(super) fn packet<'a>(
     cache: &'a NetGuidCache,
     actors: &'a [ActorRecord],

@@ -1,7 +1,7 @@
 use super::*;
 use crate::gameplay::{
     MatchBuilder, RosterBuilder,
-    tests::{batch, declaration, packed, subject},
+    tests::{batch, declaration, lifecycle as actor, packed, subject},
 };
 use crate::{FieldValue, ReplayEvent, ReplayReader, ReplayRecords};
 use vrf_testkit::replay_preamble;
@@ -10,17 +10,6 @@ const ITEM: u32 = 8;
 const BOT: u32 = 12;
 const BODY: u32 = 22;
 const OLD: u32 = 20;
-
-fn actor(id: u32, class: &str, event: &'static str, t: u32) -> ActorRecord {
-    ActorRecord {
-        actor_net_guid: id,
-        class_path: Some(class.into()),
-        event,
-        time_ms: t,
-        packet_id: t,
-        ..ActorRecord::default()
-    }
-}
 
 fn row(name: &str, t: u32, value: u32) -> FieldRecord {
     let (group, guid, handle, checksum) = match name {
@@ -70,6 +59,12 @@ fn fields(b: &mut Builder, rows: &[FieldRecord]) {
     }
 }
 
+#[track_caller]
+fn completed(mut b: Builder, rows: &[FieldRecord]) -> SpikeCustody {
+    fields(&mut b, rows);
+    b.finish(&roster(), &[]).unwrap()
+}
+
 #[test]
 fn explicit_owner_writes_keep_order_ties_and_the_last_observed_body() {
     let mut b = builder();
@@ -114,9 +109,8 @@ fn explicit_owner_writes_keep_order_ties_and_the_last_observed_body() {
 
 #[test]
 fn proxy_requires_an_earlier_write_and_splits_only_when_the_carrier_changes() {
-    let mut b = builder();
-    fields(
-        &mut b,
+    let c = completed(
+        builder(),
         &[
             row("Owner", 3, BOT),
             row("Instigator", 3, OLD),
@@ -129,7 +123,6 @@ fn proxy_requires_an_earlier_write_and_splits_only_when_the_carrier_changes() {
             row("Instigator", 8, OLD),
         ],
     );
-    let c = b.finish(&roster(), &[]).unwrap();
     assert_eq!(c.owner_writes, 2);
     assert_eq!(c.intervals.len(), 6);
     let rows = &c.intervals;
@@ -163,8 +156,8 @@ fn opens_clear_proxy_state_before_fields_and_closes_clear_after_fields() {
     b.actor(&actor(BOT, PROXY, "open", 5), 3);
     b.actor(&actor(BOT, PROXY, "close", 7), 4);
     b.actor(&actor(ITEM, BOMB, "close", 7), 5);
-    fields(
-        &mut b,
+    let c = completed(
+        b,
         &[
             row("Instigator", 2, BODY),
             row("Owner", 3, BOT),
@@ -172,7 +165,6 @@ fn opens_clear_proxy_state_before_fields_and_closes_clear_after_fields() {
             row("Instigator", 7, OLD),
         ],
     );
-    let c = b.finish(&roster(), &[]).unwrap();
     assert_eq!(c.intervals.len(), 5);
     assert!(c.carrier_at(4).is_some());
     assert_eq!(c.intervals[1].source, CustodySource::ActorOpen(3));
@@ -214,9 +206,8 @@ fn pickup_classes_are_exact_and_missing_claims_stay_unknown() {
 
 #[test]
 fn inventory_uses_the_owner_and_bomb_and_includes_both_endpoints() {
-    let mut b = builder();
-    fields(
-        &mut b,
+    let c = completed(
+        builder(),
         &[
             row("NewCurrentEquippable", 20, ITEM),
             row("CurrentEquippable", 12, ITEM),
@@ -228,7 +219,6 @@ fn inventory_uses_the_owner_and_bomb_and_includes_both_endpoints() {
             row("CurrentEquippable", 30, 0),
         ],
     );
-    let c = b.finish(&roster(), &[]).unwrap();
     assert_eq!(c.inventory_writes, 2);
     assert_eq!(
         c.intervals.iter().map(|i| i.in_hand).collect::<Vec<_>>(),
@@ -244,8 +234,7 @@ fn overlapping_spikes_and_an_exact_close_have_no_unique_carrier() {
     b.actor(&actor(ITEM, BOMB, "close", 9), 4);
     let mut second = row("Owner", 4, BODY);
     second.actor_net_guid = 6;
-    fields(&mut b, &[row("Owner", 4, BODY), second]);
-    let c = b.finish(&roster(), &[]).unwrap();
+    let c = completed(b, &[row("Owner", 4, BODY), second]);
     assert_eq!(c.intervals[0].bomb_net_guid, 6);
     assert_eq!(c.intervals[1].bomb_net_guid, ITEM);
     for t in [4, 6, 7, 9, 10] {
@@ -399,42 +388,17 @@ fn ordered_inventory_separates_same_millisecond_transfers_and_superseded_equips(
     let equip = |t| row("CurrentEquippable", t, ITEM);
     let end = || row("Owner", 20, OLD);
     let start = || row("Owner", 10, BODY);
+    let switch = |item| row("NewCurrentEquippable", 10, item);
     for (writes, expected) in [
         (vec![start(), end(), equip(20)], None),
         (vec![start(), equip(20), end()], Some(1)),
-        (
-            vec![
-                equip(10),
-                row("NewCurrentEquippable", 10, 0),
-                start(),
-                end(),
-            ],
-            None,
-        ),
-        (
-            vec![
-                equip(10),
-                row("NewCurrentEquippable", 10, 16),
-                start(),
-                end(),
-            ],
-            None,
-        ),
+        (vec![equip(10), switch(0), start(), end()], None),
+        (vec![equip(10), switch(16), start(), end()], None),
         (vec![equip(10), start(), end()], Some(0)),
         (vec![start(), equip(10), end()], Some(1)),
-        (
-            vec![
-                start(),
-                equip(10),
-                row("NewCurrentEquippable", 10, 0),
-                end(),
-            ],
-            Some(1),
-        ),
+        (vec![start(), equip(10), switch(0), end()], Some(1)),
     ] {
-        let mut b = builder();
-        fields(&mut b, &writes);
-        let custody = b.finish(&roster(), &[]).unwrap();
+        let custody = completed(builder(), &writes);
         let interval = &custody.intervals[0];
         assert!(interval.in_hand);
         assert_eq!(interval.selection_field_row, expected);
@@ -451,8 +415,7 @@ fn ordered_inventory_respects_packet_order_at_the_actor_close() {
         b.actor(&actor(ITEM, BOMB, "close", 20), 2);
         let mut equip = row("CurrentEquippable", 20, ITEM);
         equip.packet_id = packet;
-        fields(&mut b, &[row("Owner", 10, BODY), equip]);
-        let custody = b.finish(&roster(), &[]).unwrap();
+        let custody = completed(b, &[row("Owner", 10, BODY), equip]);
         assert!(custody.intervals[0].in_hand);
         assert_eq!(custody.intervals[0].ordered_in_hand(), packet <= 20);
     }
@@ -474,16 +437,14 @@ fn pickup_identity_needs_an_earlier_open_or_a_unique_same_frame_open() {
             pickup.event = "close";
             b.actor(&pickup, 3);
         }
-        fields(&mut b, &[row("Owner", 10, 30)]);
-        let c = b.finish(&roster(), &[]).unwrap();
+        let c = completed(b, &[row("Owner", 10, 30)]);
         assert_eq!(c.intervals[0].holder, expected);
         assert_eq!(c.intervals[0].owner_class.as_deref(), Some(GROUND));
     }
     let mut b = builder();
     b.actor(&actor(30, "", "open", 8), 2);
     b.actor(&actor(30, GROUND, "close", 50), 3);
-    fields(&mut b, &[row("Owner", 10, 30)]);
-    let c = b.finish(&roster(), &[]).unwrap();
+    let c = completed(b, &[row("Owner", 10, 30)]);
     assert_eq!(c.intervals[0].holder, SpikeHolder::Unknown);
 }
 
@@ -499,14 +460,15 @@ fn compatible_wakes_retain_the_proxy_and_do_not_recycle_the_spike() {
     for channel in [0, 8] {
         let mut b = wake_builder();
         for (i, (id, class)) in [(BOT, PROXY), (ITEM, BOMB)].into_iter().enumerate() {
-            let mut boundary = actor(id, class, "dormant", 4);
-            b.actor(&boundary, 2 + i as u64);
-            boundary = actor(id, class, "open", 5);
-            boundary.channel_index = channel;
-            b.actor(&boundary, 4 + i as u64);
-            boundary = actor(id, class, "close", 7);
-            boundary.channel_index = channel;
-            b.actor(&boundary, 6 + i as u64);
+            for (event, time, index, source) in [
+                ("dormant", 4, 0, 2),
+                ("open", 5, channel, 4),
+                ("close", 7, channel, 6),
+            ] {
+                let mut boundary = actor(id, class, event, time);
+                boundary.channel_index = index;
+                b.actor(&boundary, source + i as u64);
+            }
         }
         let c = b.finish(&roster(), &[]).unwrap();
         let interval = c.carrier_at(6).unwrap();

@@ -88,15 +88,19 @@ fn apply_results(b: &mut rounds::Builder, items: &[FieldRecord]) -> Result<(), M
 #[test]
 fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     let mut b = rounds::Builder::default();
-    phase(&mut b, 3, 101, 1);
-    phase(&mut b, 3, 102, 0);
-    phase(&mut b, 4, 115, 1);
-    phase(&mut b, 5, 120, 0);
-    phase(&mut b, 6, 121, 1);
-    phase(&mut b, 2, 122, 2);
-    phase(&mut b, 3, 130, 1);
-    phase(&mut b, 250, 135, 0);
-    phase(&mut b, 2, 140, 1);
+    for (byte, time, calls) in [
+        (3, 101, 1),
+        (3, 102, 0),
+        (4, 115, 1),
+        (5, 120, 0),
+        (6, 121, 1),
+        (2, 122, 2),
+        (3, 130, 1),
+        (250, 135, 0),
+        (2, 140, 1),
+    ] {
+        phase(&mut b, byte, time, calls);
+    }
     b.starts.extend([start(129, 9), start(100, 8)]);
     apply_results(&mut b, &result(9, "surrendered")).unwrap();
     apply_results(&mut b, &result(8, "elimination")).unwrap();
@@ -652,14 +656,7 @@ const KILLER: ActorReference = ActorReference { net_guid: 20 };
 const VICTIM: ActorReference = ActorReference { net_guid: 22 };
 
 fn actor(pawn: ActorReference, event: &'static str, time_ms: u32) -> ActorRecord {
-    ActorRecord {
-        actor_net_guid: pawn.net_guid,
-        time_ms,
-        packet_id: time_ms,
-        class_path: Some(CHARACTER.into()),
-        event,
-        ..ActorRecord::default()
-    }
+    crate::gameplay::tests::lifecycle(pawn.net_guid, CHARACTER, event, time_ms)
 }
 
 fn mapping(pawn: ActorReference, time: u32, state: u8) -> FieldRecord {
@@ -896,15 +893,12 @@ fn malformed_lifetimes_and_mapping_mutations_do_not_misattribute_deaths() {
             }
             1 => open.time_ms = 1,
             2 => open.time_ms = 0,
-            3 => {
-                b.actor(&actor(KILLER, "close", 2), 3).unwrap();
-                open.class_path = None;
-            }
-            4 => {
-                b.actor(&actor(KILLER, "close", 2), 3).unwrap();
-            }
             _ => {
-                b.actor(&actor(KILLER, "close", 4), 3).unwrap();
+                let closed = if i == 5 { 4 } else { 2 };
+                b.actor(&actor(KILLER, "close", closed), 3).unwrap();
+                if i == 3 {
+                    open.class_path = None;
+                }
             }
         }
         b.actor(&open, 4).unwrap();
@@ -922,7 +916,10 @@ fn malformed_lifetimes_and_mapping_mutations_do_not_misattribute_deaths() {
             3 => r.raw_bits = None,
             _ => r.value = FieldValue::I64(2),
         }
-        assert!(mapped().mapping(&r, 3).is_err());
+        assert_eq!(
+            mapped().mapping(&r, 3),
+            Err(MatchError::Field("character PlayerState"))
+        );
     }
 }
 
@@ -1074,8 +1071,7 @@ mod reward_ledger {
         later_packet.packet_id += 1;
         let mut earlier = info(2);
         earlier.time_ms -= 1;
-        // First input actor determines group order. Time, packet and row
-        // order then determine each actor's independent sequence.
+        // Actor groups follow input order even when their writes regress in time.
         for (ordinal, actor, update) in [
             (2, info(2), delta(3, vec![change])),
             (3, info(1), delta(1, vec![named(0, "Other")])),
