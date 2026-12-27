@@ -5,6 +5,7 @@ use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 use vrf_testkit::{BitWrite, BitWriter};
 
 mod notification_calls;
+mod references;
 mod voice;
 mod zoom;
 const BUILD: &str = "++Ares-Core+release-13.11";

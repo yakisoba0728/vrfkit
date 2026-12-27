@@ -42,8 +42,8 @@ pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::notifications::Error as NotificationError;
 pub use vrf_decode::replicated::{
     AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
-    PredictedForceModule, RewardWrite, Selection, SelectionAttachment, SlotModifier, SlotModifiers,
-    TrackedRewards, VoiceSwitch,
+    PredictedForceModule, ReferenceList, RewardWrite, Selection, SelectionAttachment, SlotModifier,
+    SlotModifiers, TrackedRewards, VoiceSwitch,
 };
 pub use vrf_decode::structs::{EliminatedTeam, RoundResultUpdate};
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
@@ -107,6 +107,8 @@ routes! {
     TripWire,
     EntranceResults,
     ExitResults,
+    ActorList,
+    RequestedIgnoreActors,
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -200,6 +202,10 @@ pub struct VoiceEvent {
 pub enum Value {
     SlotModifiers(SlotModifiers),
     MultiContents(MultiContents),
+    /// The transition context's stored slots, even when the active context is null.
+    ActorList(ReferenceList),
+    /// A projectile's ordered ignore list. Includes repetitions and unresolved IDs.
+    RequestedIgnoreActors(ReferenceList),
     Attachments(Vec<AssetId>),
     /// One explicit empty pair or two group/state pairs, in wire order.
     VoiceSwitches(Vec<VoiceSwitch>),
@@ -271,6 +277,7 @@ impl Value {
             Self::SlotModifiers(SlotModifiers::Components(_)) | Self::SpecificAllies(_) => (2, 1),
             Self::SlotModifiers(SlotModifiers::Inline(_)) => (2, 2),
             Self::MultiContents(items) => (items.writes.len(), 1),
+            Self::ActorList(list) | Self::RequestedIgnoreActors(list) => (list.writes().len(), 1),
             Self::Attachments(ids) => (ids.len(), 4),
             Self::VoiceSwitches(switches) => (switches.len(), 2),
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),

@@ -17,6 +17,7 @@ pub(super) mod gameplay;
 pub mod health;
 pub(super) mod hits;
 pub(super) mod notifications;
+mod references;
 mod rounds;
 pub(super) mod voice;
 mod zoom;
@@ -99,6 +100,7 @@ pub(super) struct Plan {
     modifiers: ModifierLayout,
     selection: decode::SelectionLayout,
     rounds: vrf_decode::structs::RoundResultLayout,
+    references: references::Layout,
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
@@ -126,6 +128,7 @@ impl Plan {
             modifiers,
             selection: decode::SelectionLayout::for_branch(branch)?,
             rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
+            references: references::Layout::new(version),
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
@@ -188,6 +191,8 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "ActiveBlinds" => Some(Route::ActiveBlinds),
         "SelectedV2" => Some(Route::SelectedV2),
         "RoundResults" => Some(Route::RoundResults),
+        "Actors" if row.group_path.as_ref() == references::CONTEXT => Some(Route::ActorList),
+        "RequestedIgnoreActors" => Some(Route::RequestedIgnoreActors),
         "EntranceResults" => Some(Route::EntranceResults),
         "ExitResults" => Some(Route::ExitResults),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
@@ -333,6 +338,9 @@ impl Plan {
                         && declares(group, 3, &TUNINGS[1..]),
                 )?;
                 tunings(cache, raw, bits)
+            }
+            Route::ActorList | Route::RequestedIgnoreActors if self.characters => {
+                self.references.decode(cache, group, row, scope, raw)
             }
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;

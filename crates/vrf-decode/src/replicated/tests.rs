@@ -804,3 +804,87 @@ fn selection_layout_rejects_shifted_missing_and_nonempty_mappings() {
         assert!(layout.decode(&raw, bits).is_err());
     }
 }
+
+#[test]
+fn actor_lists_preserve_holes_nulls_static_references_and_clears() {
+    for parent in [0, 1] {
+        let read = |raw: &[u8], bits| ReferenceList::actors(raw, bits, parent);
+        let updates = [
+            refs(parent + 1, 3, &[(1, 0), (2, 16385)]),
+            refs(parent + 1, 3, &[(0, 220), (2, 220)]),
+            refs(parent + 1, 2, &[]).int_packed(0).clone(),
+            refs(parent + 1, 0, &[]),
+        ];
+        let mut slots = Vec::new();
+        for (i, w) in updates.iter().enumerate() {
+            let list = exact(w, read);
+            assert_eq!(list.extra_zero(), i == 2);
+            assert_eq!(list.is_complete(), i == 3);
+            list.apply(&mut slots);
+            assert_eq!(slots.len(), list.capacity() as usize);
+            assert_eq!(
+                slots,
+                match i {
+                    0 => vec![None, Some(0), Some(16385)],
+                    1 => vec![Some(220), Some(0), Some(220)],
+                    2 => vec![Some(220), Some(0)],
+                    _ => vec![],
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn projectile_lists_preserve_repeated_positions_and_sparse_appends() {
+    let read = ReferenceList::requested_ignore_actors;
+    let mut slots = Vec::new();
+    let initial = [220, 222, 0, 224, 222, 0, 224];
+    let rows: Vec<_> = (0..).zip(initial).collect();
+    let first = exact(&refs(5, 7, &rows), read);
+    assert!(first.is_complete());
+    first.apply(&mut slots);
+    assert!(slots.iter().copied().eq(initial.map(Some)));
+    let append = exact(&refs(5, 9, &[(7, 224), (8, 16384)]), read);
+    assert_eq!(append.writes(), [(7, 224), (8, 16384)]);
+    append.apply(&mut slots);
+    assert_eq!(slots[7..], [Some(224), Some(16384)]);
+    assert!(slots[..7].iter().copied().eq(initial.map(Some)));
+    let end = exact(&refs(5, 87, &[(86, 256)]), read);
+    end.apply(&mut slots);
+    assert!(slots[9..86].iter().all(Option::is_none));
+    assert_eq!(slots[86], Some(256));
+}
+
+#[test]
+fn references_refuse_out_of_order_slots_inexact_windows_and_unmeasured_shapes() {
+    for w in [
+        refs(1, 15, &[(0, 220)]),
+        refs(1, 2, &[(0, 220), (0, 222)]),
+        refs(1, 2, &[(1, 220), (0, 222)]),
+        refs(1, 1, &[(1, 220)]),
+        refs(2, 1, &[(0, 220)]),
+        refs(1, 1, &[(0, 2)]),
+        refs(1, 1, &[(0, 1 << 21)]),
+        refs(1, 1, &[(0, 220)]).int_packed(0).clone(),
+        refs(1, 2, &[]),
+        refs(1, 2, &[]).int_packed(1).clone(),
+        refs(1, 0, &[]).int_packed(0).clone(),
+    ] {
+        let (raw, bits) = w.finish();
+        assert!(ReferenceList::actors(&raw, bits, 0).is_err());
+    }
+    assert_eq!(ReferenceList::actors(&[], 0, u32::MAX), Err(Error::Scope));
+    for w in [
+        refs(5, 0, &[]),
+        refs(5, 2, &[]),
+        refs(5, 88, &[(87, 222)]),
+        refs(5, 2, &[(0, 220)]),
+        refs(5, 4, &[(1, 220), (3, 222)]),
+        refs(5, 4, &[(1, 220), (2, 221), (3, 222)]),
+        refs(5, 1, &[(0, 221)]),
+    ] {
+        let (raw, bits) = w.finish();
+        assert!(ReferenceList::requested_ignore_actors(&raw, bits).is_err());
+    }
+}

@@ -1,5 +1,4 @@
-//! Exact NetGUID windows and measured inventory, reward, voice, force-module
-//! and ability tuning arrays.
+//! Exact NetGUID windows and measured sparse or dense property and RPC arrays.
 //!
 //! The caller verifies the enclosing property or RPC, branch and live
 //! declarations before decoding. Handles here are zero-based. A refusal
@@ -9,8 +8,10 @@
 use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
+mod references;
 mod rewards;
 mod selection;
+pub use references::ReferenceList;
 pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};
 pub use selection::{Selection, SelectionAttachment, SelectionLayout};
 
@@ -204,24 +205,30 @@ fn sparse<T>(
     raw: &[u8],
     bits: u32,
     max: u8,
-    mut row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
+    row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
 ) -> Result<(u8, Vec<T>)> {
     let mut r = wire::window(raw, bits, Error::Window)?;
-    let capacity = packed(&mut r)?;
+    let result = sparse_reader(&mut r, max, row)?;
+    r.at_end().then_some(result).ok_or(Error::Window)
+}
+
+fn sparse_reader<T>(
+    r: &mut BitReader<'_>,
+    max: u8,
+    mut row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
+) -> Result<(u8, Vec<T>)> {
+    let capacity = packed(r)?;
     if capacity > u32::from(max) {
         return Err(Error::Layout);
     }
     let mut writes = Vec::new();
     let mut next = 0;
-    while let Some(index) = packed(&mut r)?.checked_sub(1) {
+    while let Some(index) = packed(r)?.checked_sub(1) {
         if index < next || index >= capacity {
             return Err(Error::Layout);
         }
         next = index + 1;
-        writes.push(row(&mut r, index as u8)?);
-    }
-    if !r.at_end() {
-        return Err(Error::Window);
+        writes.push(row(r, index as u8)?);
     }
     Ok((capacity as u8, writes))
 }
