@@ -242,9 +242,7 @@ impl FieldSink for ExportSink<'_> {
                 )
             })
             .map(|mut captured| {
-                if let crate::wire::Call::Health { actor_class, .. }
-                | crate::wire::Call::Location { actor_class, .. } = &mut captured
-                {
+                if let crate::wire::Call::Actor { actor_class, .. } = &mut captured {
                     *actor_class = self.current_actor_class();
                 }
                 let params = field_name

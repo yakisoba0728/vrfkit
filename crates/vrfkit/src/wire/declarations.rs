@@ -24,6 +24,7 @@ mod recon;
 mod references;
 pub(super) mod rift;
 mod rounds;
+pub(super) mod spawns;
 pub(super) mod voice;
 mod zoom;
 
@@ -115,6 +116,7 @@ pub(super) struct Plan {
     pub(super) health: health::Layout,
     pub(super) hits: hits::Layout,
     life: life::Layout,
+    pub(super) spawns: spawns::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
@@ -147,6 +149,7 @@ impl Plan {
             health: health::Layout::new(branch, version),
             hits: hits::Layout::new(version),
             life: life::Layout::new(branch, version),
+            spawns: spawns::Layout::new(branch, version)?,
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"

@@ -219,7 +219,7 @@ pub(crate) fn example_location(
     let r = BitReader::with_bit_len(&bytes, n.into()).unwrap();
     let mut capture = Capture::new(BRANCH, Routes::only(&[route]));
     let mut call = capture.capture_call(CNC, slot, Some(function), &r).unwrap();
-    let Call::Location { actor_class, .. } = &mut call else {
+    let Call::Actor { actor_class, .. } = &mut call else {
         panic!()
     };
     *actor_class = Some(

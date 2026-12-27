@@ -30,8 +30,10 @@ pub use declarations::health;
 pub(crate) use declarations::location::tests::example_location;
 pub use declarations::location::{FiringParameters, LocationPlay};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
+pub use declarations::spawns::Resurrection;
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, armor, asset, gameplay, hits, location, parameter, property, rift};
+pub use vrf_decode::reset_pose::ResetPose;
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
@@ -141,6 +143,8 @@ routes! {
     ArmorSetLife,
     LocationPlay,
     LocationStop,
+    ResetForRespawn,
+    Resurrect,
 }
 
 impl Route {
@@ -300,6 +304,10 @@ pub enum Value {
     /// One call on an attached armor section. Kept independent of the
     /// player's damage, healing and section broadcasts.
     Armor(ArmorUpdate),
+    /// Complete yaw-only reset pose. Body ownership is a separate gameplay join.
+    ResetForRespawn(ResetPose),
+    /// The two player states and any transmitted per-round kill counters.
+    Resurrect(Resurrection),
     /// One present LifeChangeEvents array from a temporary-death or downed
     /// notification. An accompanying damage call can repeat these changes.
     LifeNotification(Vec<health::Change>),
@@ -348,7 +356,11 @@ impl Value {
             Self::VoiceSwitches(switches) => (switches.len(), 2),
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
-            Self::Asset(_) => (1, 4),
+            Self::Asset(_) | Self::ResetForRespawn(_) => (1, 4),
+            Self::Resurrect(r) => (
+                1,
+                2 + usize::from(r.caster_kills.is_some()) + usize::from(r.target_kills.is_some()),
+            ),
             Self::RiftReplenishTimes(RiftUpdate::Clear) => (0, 0),
             Self::RiftReplenishTimes(_)
             | Self::RiftStartTimer(_)
@@ -444,6 +456,8 @@ pub enum Error {
     #[error(transparent)]
     LifeNotification(#[from] vrf_decode::temporary_death::Error),
     #[error(transparent)]
+    ResetPose(#[from] vrf_decode::reset_pose::Error),
+    #[error(transparent)]
     DamageAssists(#[from] vrf_decode::damage_assists::Error),
     #[error(transparent)]
     Notification(#[from] NotificationError),
@@ -512,6 +526,7 @@ impl RouteCounts {
                 | Error::Health
                 | Error::LifeChange(_)
                 | Error::LifeNotification(_)
+                | Error::ResetPose(_)
                 | Error::DamageAssists(_)
                 | Error::Melee(_)
                 | Error::Hit(_)
@@ -559,12 +574,7 @@ impl Counts {
 /// Only these functions consume a complete call. All other RPC routes
 /// retain individual arguments as they arrive, with disjoint function names.
 pub(crate) enum Call<'a> {
-    Health {
-        route: Route,
-        payload: BitReader<'a>,
-        actor_class: Option<std::sync::Arc<str>>,
-    },
-    Location {
+    Actor {
         route: Route,
         payload: BitReader<'a>,
         actor_class: Option<std::sync::Arc<str>>,
@@ -612,23 +622,18 @@ impl Capture {
         payload: &BitReader<'a>,
     ) -> Option<Call<'a>> {
         let routes = self.counts.routes;
-        if let Some(route) = location::identify(group, handle) {
-            return routes.contains(route).then(|| Call::Location {
-                route,
-                payload: payload.clone(),
-                actor_class: None,
-            });
-        }
         if let Some(spec) = armor::spec(group, handle) {
             return routes
                 .contains(spec.route)
                 .then(|| Call::Armor(spec, payload.clone()));
         }
         let name = name.unwrap_or_default();
-        if let Some(route) =
-            health::identify(name).or_else(|| self.plan?.health.reserved(group, handle))
+        if let Some(route) = location::identify(group, handle)
+            .or_else(|| declarations::spawns::identify(self.plan.as_ref(), group, handle, name))
+            .or_else(|| health::identify(name))
+            .or_else(|| self.plan?.health.reserved(group, handle))
         {
-            return routes.contains(route).then(|| Call::Health {
+            return routes.contains(route).then(|| Call::Actor {
                 route,
                 payload: payload.clone(),
                 actor_class: None,
@@ -746,38 +751,25 @@ impl Capture {
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
-            Call::Health {
+            Call::Actor {
                 route,
                 payload,
                 actor_class,
             } => (
                 route,
                 plan.and_then(|p| {
-                    p.health.decode(
-                        route,
-                        cache,
-                        rows,
-                        parameters,
-                        payload,
-                        actor_class.as_deref(),
-                    )
-                }),
-            ),
-            Call::Location {
-                route,
-                payload,
-                actor_class,
-            } => (
-                route,
-                plan.and_then(|p| {
-                    p.location(
-                        route,
-                        cache,
-                        rows,
-                        parameters,
-                        payload,
-                        actor_class.as_deref(),
-                    )
+                    let class = actor_class.as_deref();
+                    match route {
+                        Route::LocationPlay | Route::LocationStop => {
+                            p.location(route, cache, rows, parameters, payload, class)
+                        }
+                        Route::ResetForRespawn | Route::Resurrect => p
+                            .spawns
+                            .decode(route, cache, rows, parameters, payload, class),
+                        _ => p
+                            .health
+                            .decode(route, cache, rows, parameters, payload, class),
+                    }
                 }),
             ),
             Call::GameplayEffects => {

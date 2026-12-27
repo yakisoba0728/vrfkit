@@ -15,6 +15,7 @@ use super::{
     source_component,
 };
 use cursor::Cursor;
+pub(in crate::wire) use cursor::vector as field_vector;
 pub(crate) use cursor::{
     boolean as field_bool, float as field_float, int32 as field_int, reference as field_guid,
 };

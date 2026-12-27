@@ -284,7 +284,7 @@ fn text(row: &FieldRecord, value: &str) -> Result<(), Error> {
         .ok_or(Error::Code)
 }
 
-fn vector(row: &FieldRecord, [x, y, z]: [f64; 3]) -> Result<FVector, Error> {
+pub(in crate::wire) fn vector(row: &FieldRecord, [x, y, z]: [f64; 3]) -> Result<FVector, Error> {
     let result = FVector { x, y, z };
     if !row.value.is_none() {
         text(row, &result.to_string())?;
