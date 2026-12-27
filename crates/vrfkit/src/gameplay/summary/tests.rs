@@ -63,8 +63,8 @@ fn result(number: u32, outcome: &str) -> Vec<FieldRecord> {
         ("RoundResult", outcome),
         ("WinningTeam", "Blue"),
         ("WinningTeamRole", "defender"),
-        ("TeamResults[1].TeamName", "Red"),
-        ("TeamResults[1].TeamRole", "attacker"),
+        ("TeamResults[1].TeamName", "Blue"),
+        ("TeamResults[1].TeamRole", "defender"),
     ] {
         member(name, FieldValue::Str(value.to_owned()));
     }
@@ -142,6 +142,55 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
 }
 
 #[test]
+fn round_corroboration_checks_each_nonempty_list_without_filling_missing_teams() {
+    for (first, second, ok) in [
+        (None, None, true),
+        (None, Some(("Blue", "defender")), true),
+        (Some(("Red", "attacker")), Some(("Blue", "defender")), true),
+        (
+            Some(("Blue", "defender")),
+            Some(("Blue", "defender")),
+            false,
+        ),
+        (
+            Some(("Green", "attacker")),
+            Some(("Blue", "defender")),
+            false,
+        ),
+        (Some(("Red", "any")), Some(("Blue", "defender")), false),
+        (Some(("Red", "defender")), Some(("Blue", "defender")), false),
+        (Some(("Red", "attacker")), None, false),
+    ] {
+        let mut rows = result(0, "elimination");
+        rows.drain(4..6);
+        let parent = rows.pop().unwrap();
+        let mut count = 0;
+        for (i, team) in [first, second].into_iter().enumerate() {
+            if let Some((name, role)) = team {
+                count += 1;
+                for (key, value) in [("TeamName", name), ("TeamRole", role)] {
+                    rows.push(field(
+                        &format!("RoundResults[0].TeamResults[{i}].{key}"),
+                        110,
+                        FieldValue::Str(value.into()),
+                    ));
+                }
+            }
+        }
+        rows.push(parent);
+        let raw = crate::gameplay::round_result_events(&rows);
+        assert_eq!(raw.items[0].teams.len(), count);
+        let mut b = rounds::Builder::default();
+        apply_results(&mut b, &result(0, "elimination")).unwrap();
+        let outcome = apply_results(&mut b, &rows);
+        assert_eq!(outcome.is_ok(), ok, "{first:?} {second:?}");
+        if !ok {
+            assert_eq!(outcome, Err(MatchError::Result));
+        }
+    }
+}
+
+#[test]
 fn ambiguous_starts_and_ambiguous_ceremonies_stay_unset() {
     let mut b = rounds::Builder::default();
     phase(&mut b, 2, 10, 1);
@@ -181,7 +230,8 @@ fn missing_confirmation_bad_open_order_and_unmatched_results_are_rejected() {
         items[i].value = FieldValue::Str("Blue".into());
         match i {
             2 => items[i].value = FieldValue::Str("other".into()),
-            5 => items[i].value = FieldValue::Str("defender".into()),
+            4 => items[i].value = FieldValue::Str("Red".into()),
+            5 => items[i].value = FieldValue::Str("attacker".into()),
             6 => items[i].compatible_checksum = None,
             _ => {}
         }

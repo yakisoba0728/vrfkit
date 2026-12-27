@@ -107,12 +107,22 @@ impl RoundWin {
         }
         let winning_team = Team::from_label(row.winning_team.as_deref()?)?;
         let winning_role = AresTeamRole::from_label(row.winning_team_role.as_deref()?)?;
+        let (mut winner, mut opponent) = (false, false);
         for team in &row.teams {
-            if (team.team_name.as_deref()? == winning_team.as_str())
-                != (team.team_role.as_deref()? == winning_role.as_str())
+            let name = Team::from_label(team.team_name.as_deref()?)?;
+            let role = AresTeamRole::from_label(team.team_role.as_deref()?)?;
+            let won = name == winning_team;
+            let seen = if won { &mut winner } else { &mut opponent };
+            if *seen
+                || !matches!(role, AresTeamRole::Attacker | AresTeamRole::Defender)
+                || won != (role == winning_role)
             {
                 return None;
             }
+            *seen = true;
+        }
+        if opponent && !winner {
+            return None;
         }
         Some(Self {
             round_number,
