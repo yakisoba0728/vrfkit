@@ -24,7 +24,7 @@ OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "ultimate_ev
 GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
         "life_sequence", "unlinked_death", "no_live_damage")
 COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
-          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "played_surrenders",
+          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "started_awards",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
           "opening_kills", "tied_opening_kills", "comparable_openings", "first_pair_openings",
           "first_damager_openings", "opening_trades", "known_plant_lineups", "unknown_plant_lineups",
@@ -60,6 +60,8 @@ def _clutch(signals, chosen):
 
 
 def _winner(item, team):
+    if not item.get("has_played_result", True):
+        return None
     winner = item["winning_team"]
     return team == winner if winner in tactics.SIDES and team in tactics.SIDES else None
 
@@ -67,7 +69,7 @@ def _winner(item, team):
 def _objective(item, counts):
     planted = item["plant_ms"] is not None
     counts["observed_plants"] += planted
-    winner = item["winning_role"]
+    winner = item["winning_role"] if item.get("has_played_result", True) else None
     counts["plants_without_known_winner"] += planted and winner not in ("attacker", "defender")
     if not planted:
         return None
@@ -210,7 +212,7 @@ class Analysis:
         counts["missing_buy_lineup"] += phase is None
         counts["unresolved_starting_team"] += sum(p["team"] is None for p in players)
         counts["unresolved_starting_body"] += sum(p["body"] is None for p in players)
-        counts["played_surrenders"] += item["result"] == "surrendered"
+        counts["started_awards"] += item["score_award"] is True
         counts["incomplete_live_window"] += phase is None or item["post_round_ms"] is None
         contacts = self.by_round[n]
         counts["rounds_without_combat"] += not contacts

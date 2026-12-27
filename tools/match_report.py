@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import report_tool, sha256_file
 import extract_engagements as engagements
-from extract_rounds import SITE_FIELDS
+from extract_rounds import RESULT_FIELDS, SITE_FIELDS
 from match_context import INPUTS, Match
 from tactical_rounds import SIDES
 from tactical_signals import ACTIVE
@@ -35,7 +35,8 @@ LAST_COLUMNS = tuple(prefix + key for key in (*SCORES.values(), "score")
                      for prefix in ("last_", "row_of_last_"))
 IDENTITY = [("player_state_net_guid", pa.uint32()), ("team", pa.string())]
 PLAYER_ROUNDS = pa.schema([("round_number", pa.int32()), *IDENTITY, ("role", pa.string()),
-                           ("body_at_buy_end", pa.uint32()), ("team_won", pa.bool_()), *METRIC_COLUMNS])
+                           ("body_at_buy_end", pa.uint32()), ("team_won", pa.bool_()), *METRIC_COLUMNS,
+                           ("has_played_result", pa.bool_())])
 PLAYERS = pa.schema([*IDENTITY, ("rounds_with_body", pa.int64()), ("attacking_rounds", pa.int64()),
                      ("defending_rounds", pa.int64()), *METRIC_COLUMNS,
                      *((key, pa.int64()) for key in LAST_COLUMNS),
@@ -55,7 +56,7 @@ ROUND_FIELDS = {
     "live_deaths": pa.int64(), "trades": pa.int64(), "last_player_gap": pa.string(),
     "ceremony": pa.string(), "unlinked_live_death": pa.bool_(),
     **dict.fromkeys(ultimates.ROUND_METRICS, pa.int64()),
-    **SITE_FIELDS,
+    **SITE_FIELDS, **RESULT_FIELDS,
 }
 ROUNDS = pa.schema([*ROUND_FIELDS.items(), ("clutch_player", pa.uint32()), ("transition_type", pa.int32()),
                     ("teams_on_match_point", pa.list_(pa.int32())), ("penalized_players", pa.list_(pa.uint32()))])
@@ -108,7 +109,8 @@ def _player_rounds(item, row, states, diagnostics):
         table[state] = {"round_number": item["round_number"], "player_state_net_guid": state,
                         "team": team.get("name"), "role": team.get("role"),
                         "body_at_buy_end": (player.get("body") or {}).get("character_net_guid"),
-                        "team_won": engagements._winner(item, team.get("name")), **_metrics()}
+                        "team_won": engagements._winner(item, team.get("name")),
+                        "has_played_result": item["has_played_result"], **_metrics()}
     if item["first_contact_damager"] is not None:
         first = table[item["first_contact_damager"]]
         first["first_contacts"] = 1
@@ -163,6 +165,7 @@ def _contact(table, contact, diagnostics):
 def _players(by_round, states, scores, diagnostics):
     for state in states:
         rows = [table[state] for table in by_round.values()]
+        played = [r for r in rows if r["has_played_result"]]
         names = {r["team"] for r in rows if r["team"]}
         team = next(iter(names)) if len(names) == 1 else None
         latest = scores[state]
@@ -173,11 +176,11 @@ def _players(by_round, states, scores, diagnostics):
             diagnostics[f"unknown_{label}_counter"] += "last_" + label + "s" not in latest
         yield {"player_state_net_guid": state, "team": team,
                "rounds_with_body": sum(r["body_at_buy_end"] is not None for r in rows),
-               "attacking_rounds": sum(r["role"] == "attacker" for r in rows),
-               "defending_rounds": sum(r["role"] == "defender" for r in rows),
+               "attacking_rounds": sum(r["role"] == "attacker" for r in played),
+               "defending_rounds": sum(r["role"] == "defender" for r in played),
                **{k: sum(r[k] for r in rows) for k, _ in METRIC_COLUMNS},
                **{k: latest.get(k) for k in LAST_COLUMNS},
-               "score_per_played_round": score / len(rows) if score is not None and rows else None}
+               "score_per_played_round": score / len(played) if score is not None and played else None}
 
 
 def _teams(rounds):
@@ -231,8 +234,10 @@ def summarize(data):
     player_rounds = [r for table in by_round.values() for r in table.values()]
     diagnostics.update(players=len(players), player_rounds=len(player_rounds))
     report = {"schema_version": 1, "replay_build": data.match.roster.build,
-              "played_rounds": len(rounds), "awarded_unplayed": data.match.counts["awarded_unplayed"],
-              "teams": list(_teams(rounds)), "players": players, "rounds": rounds,
+              **{k: data.match.counts[k] for k in ("started_rounds", "played_rounds", "awarded_unplayed",
+                                                    "started_awards", "unknown_results")},
+              "teams": list(_teams([r for r in rounds if r["has_played_result"]])),
+              "players": players, "rounds": rounds,
               "counts": data.counts, "coverage": diagnostics}
     return report, player_rounds
 

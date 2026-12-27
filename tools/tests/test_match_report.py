@@ -136,6 +136,34 @@ class MatchTests(TempDirTestCase):
         self.assertEqual(doc["players"][0]["score_per_played_round"], 210.)
         self.assertEqual([t["played_round_wins"] for t in doc["teams"]], [0, 1])
 
+    def test_the_first_surrender_award_can_share_a_started_index(self):
+        fields = source.records()
+        for field in fields:
+            if field["field_name"] == "RoundResults[0].RoundResult":
+                field["value_str"] = "surrendered"
+        for t, name, value, label in source.result_rows(500, 1, "Blue", "defender", "surrendered"):
+            fields.append(source.field_row(field_name=name, value_i64=value, value_str=label, time_ms=t, packet_id=30))
+        doc, players = self.publish(source.fixture(self.tmp(), fields=fields))
+        self.assertEqual((doc["started_rounds"], doc["played_rounds"], doc["awarded_unplayed"]), (1, 0, 2))
+        self.assertEqual((doc["started_awards"], doc["unknown_results"]), (1, 0))
+        self.assertEqual(doc["rounds"][0]["result_index"], 0)
+        self.assertTrue(doc["rounds"][0]["score_award"])
+        self.assertFalse(doc["rounds"][0]["has_played_result"])
+        self.assertEqual([t["played_round_wins"] for t in doc["teams"]], [0, 0])
+        self.assertEqual(len(players), 4)
+        self.assertTrue(all(p["team_won"] is None and p["has_played_result"] is False for p in players))
+        self.assertIsNone(doc["players"][0]["score_per_played_round"])
+        self.assertIsNone(doc["rounds"][0]["post_plant_outcome"])
+
+    def test_missing_outcome_is_neither_played_nor_an_award(self):
+        fields = [r for r in source.records() if r["field_name"] != "RoundResults[0].RoundResult"]
+        doc, _ = self.publish(source.fixture(self.tmp(), fields=fields))
+        self.assertEqual((doc["started_rounds"], doc["played_rounds"], doc["awarded_unplayed"]), (1, 0, 0))
+        self.assertEqual(doc["unknown_results"], 1)
+        self.assertIsNone(doc["rounds"][0]["has_played_result"])
+        self.assertIsNone(doc["rounds"][0]["score_award"])
+        self.assertIsNone(doc["players"][0]["score_per_played_round"])
+
     def test_mid_report_failure_and_input_change_cannot_leave_partial_tables(self):
         src = source.fixture(self.tmp())
         out = src.parent / "match"

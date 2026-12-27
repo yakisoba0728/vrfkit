@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive rounds.parquet from an export: one row per played round.
+"""Derive rounds.parquet with one row for each round start.
 
 Rows come from the game state's `MulticastSetPhase.NewPhase` RPC: 2 reset,
 3 round start, 4 buy phase end, 5 an unnamed post-round phase (no RPC names
@@ -8,8 +8,9 @@ checked against the named RPC sent in the same frame; any difference fails
 the run. `buy_end_ms` is the epoch of `AbilityCastsThisRound[].CastTime`. A
 phase the replay lacks stays null.
 
-`RoundResults` is joined by `RoundNumber` but never makes a row: a surrender
-pads it with awarded rounds nobody played (12 on each public fixture).
+Join `RoundResults` by `RoundNumber` without manufacturing extra starts.
+The first surrender award can occupy the final start's index. Keep that
+start distinct from both a played result and the remaining score awards.
 
 `observed_site_index` uses only PlantedAtSite and BombPlantedRPC.PlantSite.
 `plant_site` also applies the omitted default A (0). Truncated or unreadable
@@ -49,8 +50,9 @@ SPIKE_COLUMNS = {"spikePlanted": "plant_ms", "spikeDefused": "defuse_ms",
                  "spikeExploded": "explode_ms"}
 RESULT_COLUMNS = {"WinningTeam": "winning_team", "WinningTeamRole": "winning_role",
                   "RoundResult": "result"}
-#: The result of a round a surrender awarded rather than played.
 AWARDED = "surrendered"
+PLAYED = frozenset(("elimination", "defuse", "detonate", "time_expired"))
+RESULT_FIELDS = {"result_index": pa.uint32(), "has_played_result": pa.bool_(), "score_award": pa.bool_()}
 OTHER_TEAM = {"Red": "Blue", "Blue": "Red"}
 PLANTED_AT_SITE = "PlantedAtSite"
 SITE_EFFECTS = "MulticastActivateBombSiteEffects.BombLocation"
@@ -86,7 +88,7 @@ SCHEMA = pa.schema([
     *((axis, pa.float64()) for axis in ("plant_x", "plant_y", "plant_z")),
     ("planter_guid", pa.int64()), ("defuser_guid", pa.int64()), ("defuse_reached_half", pa.bool_()),
     ("plant_attempts", pa.int32()), ("defuse_taps", pa.int32()), ("ceremony", pa.string()),
-    ("ultimates_used", pa.int32()), *SITE_FIELDS.items(),
+    ("ultimates_used", pa.int32()), *SITE_FIELDS.items(), *RESULT_FIELDS.items(),
 ])
 
 #: Values filed into a round by time: roundStarted word0, spike events, the site
@@ -99,7 +101,8 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "phase repeated in a round (first kept)", *PHASE_RPCS.values(),
               "named RPC repeated in its frame", "unstarted final round (dropped)",
               "RoundResults entries", "RoundResults joined to a played round",
-              "RoundResults awarded, not played",
+              "RoundResults awarded, not played", "RoundResults awards at a started index",
+              "starts without a known result",
               *(f"{what} before the first round" for what in PLACED),
               *(f"{what} repeated in a round (left null)" for what in PLACED),
               "max |roundStarted - start_ms| ms",
@@ -240,7 +243,10 @@ def _add_activity(seen: _Fields, row: dict, value, counts: Counter) -> None:
         if member.startswith("TeamResults["):
             indexed_member(member, "TeamResults")
         numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
-        seen.results.setdefault(index, {})[member] = value if numeric else row["value_str"]
+        entry = seen.results.setdefault(index, {})
+        if member in entry:
+            raise InputError(f"repeated member on RoundResults index {index}")
+        entry[member] = value if numeric else row["value_str"]
 
 
 def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
@@ -411,10 +417,20 @@ def _set_activity(r: dict, ordinal: int, activity: _Activity) -> None:
 def _join_result(r: dict, by_number: dict, counts: Counter, problems: list) -> None:
     entry = by_number.pop(r["round_number"], None) if r["round_number"] is not None else None
     if entry is None:
+        counts["starts without a known result"] += 1
         return
-    counts["RoundResults joined to a played round"] += 1
+    r["result_index"] = entry["_index"]
     for member, column in RESULT_COLUMNS.items():
         r[column] = entry.get(member)
+    if r["result"] == AWARDED:
+        r.update(score_award=True, has_played_result=False)
+        counts["RoundResults awards at a started index"] += 1
+        counts["RoundResults awarded, not played"] += 1
+    elif r["result"] in PLAYED:
+        r.update(score_award=False, has_played_result=True)
+        counts["RoundResults joined to a played round"] += 1
+    else:
+        counts["starts without a known result"] += 1
     team, role = entry.get("WinningTeam"), entry.get("WinningTeamRole")
     r["attacker_team"] = {"attacker": team, "defender": OTHER_TEAM.get(team)}.get(role)
     _check_team_results(entry, team, role, counts, problems)
@@ -422,7 +438,7 @@ def _join_result(r: dict, by_number: dict, counts: Counter, problems: list) -> N
 
 def _results_by_number(results: dict, counts: Counter, problems: list) -> dict:
     counts["RoundResults entries"] = len(results)
-    by_number = {entry.get("RoundNumber", ("index", i)): entry for i, entry in results.items()}
+    by_number = {entry.get("RoundNumber", ("index", i)): dict(entry, _index=i) for i, entry in results.items()}
     if len(by_number) != len(results):
         problems.append("RoundResults repeats a RoundNumber")
     return by_number
@@ -535,7 +551,7 @@ def _check_team_results(entry: dict, team, role, counts: Counter, problems: list
 
 
 def main(argv=None) -> int:
-    return parquet_cli(__doc__, build, SCHEMA, "played round(s)", argv, source=Path(__file__))
+    return parquet_cli(__doc__, build, SCHEMA, "round start(s)", argv, source=Path(__file__))
 
 
 if __name__ == "__main__":

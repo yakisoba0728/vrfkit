@@ -207,6 +207,25 @@ class ExtractRoundsTests(ExportTestCase):
         self.assertEqual((len(rows), problems), (2, []))
         self.assertEqual(counts["RoundResults awarded, not played"], 11)
 
+    def test_the_last_start_and_first_score_award_share_an_index(self):
+        fields = [*phase_rows(1000), *phase_rows(2000),
+                  *result_rows(1500, 0, "Blue", "attacker", "elimination"),
+                  *result_rows(2200, 1, "Red", "defender", "surrendered"),
+                  *result_rows(2200, 2, "Red", "defender", "surrendered")]
+        starts = [("roundStarted", 1010, 0), ("roundStarted", 2010, 1)]
+        rows, counts, problems = rounds.build(self.write(fields, starts))
+        self.assertFalse(problems)
+        self.assertEqual([(r["result_index"], r["has_played_result"], r["score_award"]) for r in rows],
+                         [(0, True, False), (1, False, True)])
+        self.assertEqual(counts["RoundResults joined to a played round"], 1)
+        self.assertEqual(counts["RoundResults awards at a started index"], 1)
+        self.assertEqual(counts["RoundResults awarded, not played"], 2)
+
+    def test_a_repeated_member_cannot_silently_replace_a_played_result(self):
+        self.two_rounds([(2600, "RoundResults[1].RoundResult", None, "surrendered")])
+        with self.assertRaisesRegex(ValueError, "repeated member"):
+            rounds.build(self.export)
+
     def test_results_join_by_round_number_not_by_position(self):
         fields = [*phase_rows(1000), *phase_rows(2000),
                   *result_rows(2600, 6, "Red", "attacker", "defuse"),

@@ -21,7 +21,8 @@ import team_state
 from ultimate_points import group_payloads
 from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
-COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "switch_events", "ultimate_events",
+COUNTS = ("started_rounds", "played_rounds", "awarded_unplayed", "started_awards", "unknown_results",
+          "objective_events", "switch_events", "ultimate_events",
           "team_writes", "life_calls", "ultimate_writes",
           "participant_updates", "phases", "end_round_calls", "match_point_lists", "notification_calls",
           "controlled_notifications", "alarm_calls", "sighting_lists", "sightings", "score_bindings",
@@ -109,7 +110,10 @@ class Match:
         self.rounds, counts, problems = extract_rounds.build(export)
         if problems:
             raise WireError("round_evidence")
-        self.counts["played_rounds"] = len(self.rounds)
+        self.counts["started_rounds"] = len(self.rounds)
+        self.counts["played_rounds"] = counts["RoundResults joined to a played round"]
+        self.counts["started_awards"] = counts["RoundResults awards at a started index"]
+        self.counts["unknown_results"] = counts["starts without a known result"]
         self.counts["awarded_unplayed"] = counts["RoundResults awarded, not played"]
         events = list(event_rows(export))
         self.starts = Rounds(events).starts
