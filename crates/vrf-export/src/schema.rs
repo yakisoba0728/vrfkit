@@ -292,7 +292,7 @@ macro_rules! schema_refs {
 }
 
 schema_refs! {
-    checkpoint_fields_schema_ref => checkpoint_fields_schema(fields_schema),
+    checkpoint_fields_schema_ref => checkpoint_fields_schema,
     checkpoint_actors_schema_ref => checkpoint_actors_schema(actors_schema),
     checkpoint_net_guids_schema_ref => checkpoint_net_guids_schema(net_guids_schema),
     checkpoint_blocks_schema_ref => checkpoint_blocks_schema(blocks_schema),
@@ -320,6 +320,12 @@ columns! {
 /// `base` with the two checkpoint identity columns in front of its own.
 fn checkpoint_schema(base: Schema) -> Schema {
     Schema::new([identity_schema().fields().to_vec(), base.fields().to_vec()].concat())
+}
+
+/// Field columns with the checkpoint identity prefix. The Python fixture
+/// schema check reads this expression directly.
+pub fn checkpoint_fields_schema() -> Schema {
+    checkpoint_schema(fields_schema())
 }
 
 columns! {
