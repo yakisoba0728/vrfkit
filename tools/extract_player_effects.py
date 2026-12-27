@@ -61,11 +61,13 @@ def blind_coverage(parent: dict, children: list[dict]) -> str:
             or parent.get("raw_bits") is None):
         return "unknown"
     try:
-        _, _, expected = arrays.inspect(parent, arrays.ROUTES[arrays.BLINDS])
+        (_, _, expected), issue = arrays.inspect_blind(parent, arrays.ROUTES[arrays.BLINDS])
     except ValueError:
         return "unknown"
     if len(expected) != len(children):
         return "missing_or_partial"
+    if issue:
+        return issue
     if not expected:
         return "empty_delta"
     if any(child["raw_bits"] is None or child["bit_count"] is None
@@ -110,6 +112,8 @@ class _Observations:
         except WireError:
             self.tally["blind_parent_decode_rejections"] += 1
             return "missing_or_partial" if self._children else "unknown"
+        if issue := blind_manager.shape_issue(frame["size"], frame["writes"], frame["extra_zero"]):
+            return issue
         if not frame["writes"]:
             return "empty_delta"
         if self._children:
@@ -309,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
         elif totals["blind_coverage_counts"]["missing_or_partial"] or totals["blind_orphan_child_rows"]:
             print("WARNING: incomplete or inconsistent ActiveBlinds evidence. "
                   "Re-export before interpreting blind counts.", file=sys.stderr)
+        elif any(key.startswith("blind_profile_") for key in totals["blind_coverage_counts"]):
+            print("WARNING: unmeasured ActiveBlinds layout. Check blind_coverage_counts.", file=sys.stderr)
         return [json.dumps(totals, sort_keys=True)]
 
     return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], spool_arrays=True, indent=2)

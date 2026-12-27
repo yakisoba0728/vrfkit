@@ -27,6 +27,29 @@ class PopulationTests(support.TempDirTestCase):
         with self.assert_parquet_error(KeyError, "time_ms"):
             stream.main_stream(out, roster)
 
+    def test_unmeasured_shape_keeps_the_parent_and_breaks_the_state_chain(self):
+        for size, extra, why in [(0, True, "extra_zero"), (1, False, "missing_zero"),
+                                 (3, False, "missing_zero"), (4, True, "capacity")]:
+            with self.subTest(size=size, extra=extra):
+                rows = f.delta() + f.delta(size, [], extra=extra, index=70) + f.delta(1, [], extra=True, index=80)
+                pop = self.play(rows)
+                accepted, refused, later = pop.writes
+                self.assertEqual((accepted["status"], accepted["array_shape"]), ("decoded", "measured"))
+                self.assertEqual(refused["status"], "blind_profile_" + why)
+                self.assertEqual(refused["array_shape"], refused["status"])
+                self.assertEqual(refused["windows"][0]["physical_row_ordinal"], 70)
+                self.assertEqual(refused["delta"], dict(size=size, writes={}, extra_zero=extra))
+                self.assertNotIn("state", refused)
+                self.assertEqual(pop.entries[0]["invalidated_at"], 70)
+                self.assertEqual(later["status"], "blind_incomplete")
+
+    def test_unknown_config_refuses_attribution_after_a_valid_shape(self):
+        registry = {759: ("Unknown_C", 761), 761: ("/Game/Unknown", None)}
+        pop = stream._configured(self.play(f.delta()), {None: registry})
+        self.assertEqual(pop.writes[0]["array_shape"], "measured")
+        self.assertEqual(pop.entries[0]["status"], "blind_asset")
+        self.assertIsNone(pop.entries[0]["config_path"])
+
     def test_duration_with_unchanged_overlap_and_explicit_clear(self):
         rows = f.delta() + [(61, f.longest(1.75))]
         rows += f.delta(2, [(1, f.item(3, 96, 430, 1.25, 5.25))], index=80, t=1080, packet=90)

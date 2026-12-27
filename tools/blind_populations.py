@@ -8,7 +8,7 @@ import pyarrow.compute as pc
 
 from blind_assets import resolve
 from blind_history import History
-from blind_manager import ARRAY, GROUP, LONGEST, Decoder
+from blind_manager import ARRAY, GROUP, LONGEST, Decoder, shape_issue
 from combat_reports import COORDS
 from movement_evidence import snapshot_evidence
 from replication_schema import Declarations
@@ -108,8 +108,12 @@ def read(rows, build, scopes, registries, actors):
             if kind == "longest":
                 record["value"] = decoder.duration(row)
             else:
-                record["delta"] = decoder.array(batch)
-                record["state"] = histories[scope].apply(i, row, record["delta"])
+                delta = record["delta"] = decoder.array(batch)
+                issue = shape_issue(delta["size"], delta["writes"], delta["extra_zero"])
+                record["array_shape"] = issue or "measured"
+                if issue:
+                    raise WireError(issue)
+                record["state"] = histories[scope].apply(i, row, delta)
             record.update(status="decoded", raw_bits_hex=row["raw_bits"].hex())
         except WireError as error:
             record["status"] = str(error)

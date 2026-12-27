@@ -282,6 +282,21 @@ def blind_export(export, effect_handle, source_handle, hardcoded_source=False):
 
 
 class MainTests(TempDirTestCase):
+    def test_shape_gate_retains_the_count_of_readable_parents(self):
+        export = blind_export(self.tmp(), 4, 5)
+        path = export / "fields.parquet"
+        table = read_parquet(path)
+        row = table.to_pylist()[0]
+        for raw, status in [(bytes([2, 0]), "blind_profile_missing_zero"), (bytes([2, 0, 0]), "measured")]:
+            parent = dict(row, raw_bits=raw, bit_count=len(raw) * 8)
+            pq.write_table(pa.Table.from_pylist([parent], schema=table.schema), path)
+            for strict in (False, True):
+                args = ["--require-blind-shape"] if strict else []
+                code, out, _ = run_cli(evidence.main, export, *args)
+                self.assertEqual(code, int(strict and status != "measured"))
+                self.assertIn("'ActiveBlinds': 1", out)
+                self.assertIn(status, out)
+
     def test_a_hardcoded_source_name_is_read_at_its_own_width(self):
         export = blind_export(self.tmp(), effect_handle=5, source_handle=4, hardcoded_source=True)
         code, out, err = run_cli(evidence.main, export)

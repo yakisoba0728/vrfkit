@@ -162,6 +162,23 @@ class PlayerEffectTests(TempDirTestCase):
             self.assertEqual(doc["totals"]["blind_updates_from_parent"], 2)
             self.assertEqual(doc["totals"]["blind_coverage_counts"]["empty_delta"], 1)
 
+    def test_unmeasured_blind_layouts_preserve_only_observed_updates(self):
+        for build in (blind.OLD, blind.MODERN):
+            with self.subTest(build=build):
+                rows = [r for _, r in blind.delta(4, build=build)]
+                doc = self.indexed(build, rows) if build == blind.OLD else self.export(rows)
+                totals = doc["totals"]
+                self.assertEqual(totals["blind_coverage_counts"]["blind_profile_capacity"], 1)
+                self.assertEqual(totals["verified_blind_updates"], 0)
+                self.assertEqual(totals["unverified_blind_updates"], int(build == blind.MODERN))
+                self.assertEqual([r["blind_evidence"] for r in doc["records"]],
+                                 ["blind_profile_capacity"] if build == blind.MODERN else [])
+                code, stdout, stderr = run_cli(effects.main, "--export", self.root,
+                                               "--out", self.root / "effects.json")
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(stdout), totals)
+                self.assertIn("unmeasured ActiveBlinds", stderr)
+
     def test_indexed_children_are_checked_once_and_never_patched_over(self):
         for build in (blind.OLD, blind.MIDDLE):
             values = blind.item(build=build)

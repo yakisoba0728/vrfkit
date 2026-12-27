@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
+from blind_manager import shape_issue
 from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
 from wire_bits import (FIELD_LABELS, GROUP_COORDINATES, OBJECT_COORDINATES, VALUE_COLUMNS, array_window, iter_selected,
@@ -147,11 +148,27 @@ def _decode(row, spec):
         children[child_name] = (handle, width, data, column, value)
         observations[(handle, width)] += 1
     points = _prediction(size, children) if path_point else ()
-    return (seen, observations, children), points
+    issue = None
+    if not path_point:
+        issue = shape_issue(size, seen, trailer)
+        if len({j for j, *_ in leaves}) != seen:
+            issue = "blind_profile_empty_item"
+        elif any(a[:2] >= b[:2] for a, b in zip(leaves, leaves[1:])):
+            issue = "blind_profile_member_order"
+    return (seen, observations, children), points, issue
 
 
 def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
+    """Inspect array syntax, including unmeasured empty-delta layouts."""
     return _decode(row, spec)[0]
+
+
+def inspect_blind(row, spec):
+    """Return syntax observations and an independent measured-shape refusal, if any."""
+    if (row.get("group_path"), row.get("field_name"), row.get("compatible_checksum")) != BLINDS:
+        raise ValueError("wrong ActiveBlinds route")
+    parsed, _, issue = _decode(row, spec)
+    return parsed, issue
 
 
 def projectile_path(row: dict) -> tuple[PathPoint, ...]:
@@ -262,13 +279,14 @@ def relevant_rows(export: Path, compare_typed: bool, *, with_ordinals=False):
         yield (i, row) if with_ordinals else row
 
 
-def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
+def check_export(export: Path, compare_typed: bool, *, require_blind_shape=False) -> tuple[bool, Counter]:
     """One export's report line; `(failed, inspected parent rows per route)`."""
     failed = False
     rows = Counter({key[1]: 0 for key in ROUTES})
     elements = Counter()
     members = Counter()
     typed = Counter({key[1]: 0 for key in ROUTES})
+    shapes = Counter()
     pending = {key[1]: [] for key in ROUTES}
     specs, problems = declared_specs(export)
     routes = {key[:2]: key for key in ROUTES}
@@ -297,7 +315,13 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
             pending[key[1]].clear()
             continue
         try:
-            count, observed, expected_children = inspect(row, specs[key])
+            if key == BLINDS:
+                parsed, issue = inspect_blind(row, specs[key])
+                shapes[issue or "measured"] += 1
+                failed |= bool(issue and require_blind_shape)
+            else:
+                parsed = inspect(row, specs[key])
+            count, observed, expected_children = parsed
             if compare_typed:
                 emitted = pending[key[1]]
                 compare_children(row, expected_children, [r for _, r in emitted])
@@ -321,7 +345,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
             failed = True
             console(f"{export}: declaration mismatch: {why}")
     console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
-            f"typed_children={dict(typed)} members={dict(members)}")
+            f"typed_children={dict(typed)} members={dict(members)} blind_shapes={dict(shapes)}")
     return failed, rows
 
 
@@ -330,12 +354,14 @@ def main(argv=None) -> int:
     parser.add_argument("exports", nargs="+", type=Path)
     parser.add_argument("--require-routes", action="store_true", help="fail if either route has zero rows across all exports")
     parser.add_argument("--compare-typed", action="store_true", help="compare emitted child rows to an independent decode of parent raw bits")
+    parser.add_argument("--require-blind-shape", action="store_true",
+                        help="also require measured ActiveBlinds capacities, order and empty-update trailers")
     args = parser.parse_args(argv)
     failed = False
     total_rows = Counter()
     for export in args.exports:
         try:
-            bad, rows = check_export(export, args.compare_typed)
+            bad, rows = check_export(export, args.compare_typed, require_blind_shape=args.require_blind_shape)
         except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
             failed = True
             console(f"{export}: cannot read: {exc}")

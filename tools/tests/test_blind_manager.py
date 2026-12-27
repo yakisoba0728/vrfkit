@@ -5,7 +5,9 @@ import unittest
 
 import support  # noqa: F401  (puts tools/ on sys.path)
 import blind_fixtures as f
+from blind_manager import shape_issue
 from movement_evidence import Actors
+import validate_ability_array_evidence as arrays
 from wire_bits import WireError
 
 
@@ -156,3 +158,38 @@ class TestManager(unittest.TestCase):
                         (width, raw[:-1] + bytes([raw[-1] | 128])), (width + 8, b"\3\0" + raw[1:])):
             with self.assertRaises(WireError):
                 decoder.array([*rows[:-1], (last, parent | {"raw_bits": data, "bit_count": n})])
+
+    def test_syntax_and_measured_shapes_are_distinct_across_capacities(self):
+        decoder = f.decoder()
+        spec = arrays.ROUTES[arrays.BLINDS]
+        with self.assertRaisesRegex(ValueError, "route"):
+            arrays.inspect_blind(dict(f.delta()[-1][1], field_name="Other"), spec)
+        for size in (0, 1, 3, 4):
+            for extra in (False, True):
+                with self.subTest(size=size, extra=extra):
+                    rows = f.delta(size, [], extra=extra)
+                    parent = rows[-1][1]
+                    frame = decoder.array(rows)
+                    expected = ("blind_profile_capacity" if size > 3 else
+                                "blind_profile_extra_zero" if not size and extra else
+                                "blind_profile_missing_zero" if size and not extra else None)
+                    self.assertEqual(shape_issue(frame["size"], frame["writes"], frame["extra_zero"]), expected)
+                    self.assertEqual(arrays.inspect_blind(parent, spec)[1], expected)
+                    self.assertEqual(arrays.inspect(parent, spec)[0], 0)
+                    bad = dict(parent, raw_bits=parent["raw_bits"] + bytes([2]), bit_count=parent["bit_count"] + 8)
+                    with self.assertRaises(WireError):
+                        decoder.array([(1, bad)])
+                    with self.assertRaises(ValueError):
+                        arrays.inspect_blind(bad, spec)
+            patch = [(max(0, size - 1), {11: f.item()[11]})]
+            rows = f.delta(size, patch)
+            if size:
+                frame = decoder.array(rows)
+                expected = "blind_profile_capacity" if size > 3 else None
+                self.assertEqual(shape_issue(frame["size"], frame["writes"], frame["extra_zero"]), expected)
+                self.assertEqual(arrays.inspect_blind(rows[-1][1], spec)[1], expected)
+            else:
+                with self.assertRaises(WireError):
+                    decoder.array(rows)
+            with self.assertRaises(WireError):
+                decoder.array(f.delta(size, patch, extra=True))

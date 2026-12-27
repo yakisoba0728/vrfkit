@@ -1,8 +1,7 @@
 """Read ActiveBlinds in its own declaration and actor population.
 
-The legacy exporter preserves only the parent window. Newer builds
-also expose a row for each changed leaf. Offsets always refer to the
-parent, including when a leaf has no separate physical row.
+Older exports may omit changed leaves for indexed sources. Offsets refer
+to the parent. Keep readable array syntax separate from the measured shape.
 """
 from __future__ import annotations
 
@@ -25,6 +24,15 @@ MEMBERS = {
     13: (LONGEST, 3668710569),
 }
 KEYS = frozenset(MEMBERS[h][0] for h in range(3, 12))
+
+
+def shape_issue(size, changed, extra_zero):
+    """The measured serializer adds a zero only to nonempty arrays with no edits."""
+    if size > 3:
+        return "blind_profile_capacity"
+    if (size > 0 and not changed) != extra_zero:
+        return "blind_profile_extra_zero" if extra_zero else "blind_profile_missing_zero"
+    return None
 
 
 def _member(name, raw, width, indexed):
