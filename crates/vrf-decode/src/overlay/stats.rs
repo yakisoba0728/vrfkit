@@ -1,7 +1,4 @@
-//! Counters and the per-field breakdown an overlay pass accumulates: the export
-//! summary's only view of the overlay, with the report saying *which* field
-//! failed. The reference replay records zero decode errors, so all but the
-//! plain counters is a cold path, written for clarity.
+//! Overlay counters and a bounded report of failures by field and cause.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -11,46 +8,24 @@ use vrf_bitio::BitError;
 use crate::decode::{DecodeError, FieldType};
 use crate::ftext::FTextTreeError;
 
-/// Why a decode failed, so the operator knows whether to fix the overlay type,
-/// the bit-count expectation or something structural. It is the report's only
-/// per-cause column (`field_name` says which field), so every failure maps to
-/// its own cause through exhaustive matches with no wildcard: a new error
-/// variant has to be classified before it compiles. The exception is
-/// `BitError`, which is `#[non_exhaustive]` and so needs a wildcard here: a
-/// variant added to it without a case below reads [`Self::Unclassified`].
+/// Cause shown for each failed field in an [`OverlayErrorReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum DecodeErrorKind {
-    /// BitReader reached EOF before the decoder finished consuming: the type
-    /// needs more bits than the field carries.
+    /// The bit reader ran out of input.
     Eof,
-    /// Decoder finished but bits remained unconsumed: the type is narrower
-    /// than the field, or not its layout.
+    /// The decoder left unconsumed bits.
     Residual,
-    /// Zero-bit payload with a non-zero-expecting type, or no payload bytes
-    /// for a non-zero `bit_count`.
+    /// A required payload was absent or had zero width.
     ZeroBits,
-    /// The bits are not a valid encoding of the type: an IntPacked that never
-    /// terminates or overflows, a length prefix longer than the payload or its
-    /// cap, a string that is not UTF-8 or UTF-16, a framing rule the payload
-    /// breaks. `Eof` and `Residual` say the type and the field disagree about
-    /// length; this says the content itself is not the type.
+    /// Invalid encoding, length, text or framing.
     Malformed,
-    /// The bits decoded, but to something the decoder refuses rather than
-    /// render wrong: an unsigned value past `i64::MAX`, a non-finite
-    /// component, an FText history or FName number with no display form, a
-    /// length over the table's configured cap -- or a table parameter (a zero
-    /// quantization scale or `SerializedInt` maximum) no value can be read
-    /// against. Usually a table entry to revisit rather than a wire problem.
+    /// Unsupported value, configured limit or invalid decoder parameter.
     Rejected,
-    /// A `BitError` variant [`Self::from_bit_error`] has no case for: the
-    /// failure is still counted, under a label that says the classification
-    /// is missing rather than a plausible guess.
+    /// A new [`BitError`] without a specific classification.
     Unclassified,
 }
 
-/// `pad`, not `write_str`: the report prints this in a padded column, and
-/// `write_str` ignores the width it is formatted with.
 impl std::fmt::Display for DecodeErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.pad(match self {
@@ -65,10 +40,8 @@ impl std::fmt::Display for DecodeErrorKind {
 }
 
 impl DecodeErrorKind {
-    /// The kind of a bit-level read failure, shared by every decoder that
-    /// reports into [`OverlayErrorReport`]. Only [`BitError::Eof`] is an EOF.
-    /// Invalid caller parameters are `Rejected`, not `Malformed`: no payload
-    /// bit is at fault when a width, scale or maximum is invalid.
+    /// Classify invalid caller parameters as [`Self::Rejected`] and only a
+    /// bit-level [`BitError::Eof`] as [`Self::Eof`].
     pub fn from_bit_error(err: &BitError) -> Self {
         match err {
             BitError::Eof { .. } => Self::Eof,
@@ -86,9 +59,6 @@ impl DecodeErrorKind {
         }
     }
 
-    /// The kind of an overlay decode failure. A refusal (the bits read fine but
-    /// say something the decoder will not return) is `Rejected`: a mistyped
-    /// FText, this repo's costliest bug shape, must not read as leftover bits.
     pub(crate) fn from_decode_error(err: &DecodeError) -> Self {
         match err {
             DecodeError::BitIo(bit) => Self::from_bit_error(bit),
@@ -122,26 +92,19 @@ impl DecodeErrorKind {
     }
 }
 
-/// Most distinct (group, field, type, bit_count, kind) buckets a report keeps.
-/// A genuine overlay has a few dozen; the bound stops a stream whose group
-/// paths or field names are all distinct from growing the report without
-/// limit. A failure past it joins [`OverlayErrorReport::overflow_errors`].
+/// Maximum distinct buckets retained by an [`OverlayErrorReport`].
 pub const MAX_OVERLAY_ERROR_BUCKETS: usize = 4096;
 
 /// Innermost bucket key: (declared type, bit_count, error_kind).
 type BucketKey = (FieldType, u32, DecodeErrorKind);
 
-/// Per-(group, field, type, bit_count, error_kind) failure counts: call
-/// [`Self::record`] on every failure, then [`Self::top_n`] for the dominant
-/// sources. At most [`MAX_OVERLAY_ERROR_BUCKETS`] distinct buckets are kept;
-/// failures that would open another are tallied in [`Self::overflow_errors`],
-/// so [`Self::total_errors`] stays exact.
+/// Failure counts by group, field, type, bit count and error kind.
+/// After [`MAX_OVERLAY_ERROR_BUCKETS`], new keys contribute to [`Self::overflow_errors`]
+/// and [`Self::total_errors`] without growing the table.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct OverlayErrorReport {
-    /// Group path, then field name, then bucket key; value: occurrence count.
-    /// Nested so an existing bucket is found from borrowed `&str`s without
-    /// allocating its key.
+    /// Nested maps allow borrowed keys on repeated errors.
     counts: HashMap<String, HashMap<String, HashMap<BucketKey, u64>>>,
     /// Distinct buckets in `counts`.
     buckets: usize,
@@ -221,7 +184,6 @@ impl OverlayErrorReport {
             .insert(key, count);
     }
 
-    /// Every bucket as (group, field, key, count), in no particular order.
     fn iter(&self) -> impl Iterator<Item = (&str, &str, BucketKey, u64)> {
         self.counts.iter().flat_map(|(group, fields)| {
             fields.iter().flat_map(move |(field, buckets)| {
@@ -260,8 +222,7 @@ impl OverlayErrorReport {
     pub fn merge_from(&mut self, other: &Self) {
         let room = MAX_OVERLAY_ERROR_BUCKETS - self.buckets;
         if room != 0 && other.buckets > room {
-            // Only a partially filled report can make admission depend
-            // on the order in which we visit the incoming hash buckets.
+            // Admission at a partial cap must be independent of hash order.
             for row in other.ranked(other.buckets) {
                 self.add(row.group, row.field, row.key, row.count);
             }
@@ -289,14 +250,12 @@ impl OverlayErrorReport {
             .collect()
     }
 
-    /// Total number of distinct error buckets kept (at most
-    /// [`MAX_OVERLAY_ERROR_BUCKETS`]; the overflow tally is not a bucket).
+    /// Distinct retained buckets.
     pub fn bucket_count(&self) -> usize {
         self.buckets
     }
 
-    /// Failures that fell past the bucket cap: counted in
-    /// [`Self::total_errors`] but attributed to no field.
+    /// Failures for new keys encountered after the cap.
     pub fn overflow_errors(&self) -> u64 {
         self.overflow
     }
@@ -327,21 +286,15 @@ pub struct OverlayStats {
     pub not_in_table: u64,
     /// Fields where field_name was None (unmapped handle).
     pub no_field_name: u64,
-    /// Handle fallbacks refused because the replay declared a DIFFERENT,
-    /// unresolved field name at that handle (docs/OVERLAY_RESOLUTION.md
-    /// "Fail-closed on a handle conflict"). Not a `decoded_err`: nothing failed
-    /// to decode, the overlay declined to claim a type.
+    /// Unresolved fields whose declarations conflict with an explicit handle.
+    /// These also count towards `not_in_table`.
     pub handle_conflicts_refused: u64,
     /// Per-field breakdown of the failures, recorded on every failure.
     pub error_report: OverlayErrorReport,
 }
 
 impl OverlayStats {
-    /// Add the six counters of `other` into `self`. `error_report` is not
-    /// merged: callers fold it into one report shared by every pass, so a
-    /// checkpoint-only failure still reaches the summary. The destructure has
-    /// no `..`, so a new counter does not compile until it is summed here,
-    /// where both the export and `diag` totals come from.
+    /// Sum counters only. Merge the shared report separately with [`OverlayErrorReport::merge_from`].
     pub fn merge_counts_from(&mut self, other: &Self) {
         let Self {
             decoded_ok,
