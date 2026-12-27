@@ -1,24 +1,12 @@
 #!/usr/bin/env python3
-"""Generate `crates/vrf-decode/src/checksum_table.rs` from export manifests.
+"""Generate the Rust checksum type table from declared, typed donors.
 
-Unreal hashes a property's type into each field's `compatible_checksum`, so the
-checksum is a content address, stable across builds (`Scale3D` is 2983776962 on
-every build checked). A field the overlay table does not type takes the type of
-a typed field sharing its checksum: this records `checksum -> FieldType` for
-every `(group_path, field_name)` the table types.
-
-A checksum whose donors disagree is dropped (on the 1,018-replay corpus only
-`ReplicatedMovement`, Byte vs Short rotators); a committed entry they now make
-unsafe fails `--check` and is omitted on write. A committed type changes only
-through `--retype CHECKSUM`, refused unless the committed and learned types
-disagree, and in `--check`. A write records ambiguous checksums alongside
-the generated table so a narrower basis cannot reintroduce them. `--check`
-requires at least one shared checksum, or the requested `--min-overlap`.
-
-Usage:
-    python tools/extract_checksum_types.py --export out/probe [--export out/other]
-    python tools/extract_checksum_types.py --export out/probe --check
-    python tools/extract_checksum_types.py --export out/probe --retype 1129645208
+A compatible checksum can transfer a type to a field the overlay table
+does not name. Exclude conflicting donors and persist exclusions so
+smaller samples cannot restore them. --check rejects conflicts with
+committed entries and requires at least one shared checksum by default.
+Changing a committed type requires an explicit --retype for a measured
+disagreement in write mode.
 """
 
 from __future__ import annotations

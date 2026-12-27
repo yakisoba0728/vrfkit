@@ -256,11 +256,8 @@ RELEASE_CLAIM_RES = (
 )
 RELEASE_DOCS = ("README.md", "docs/ADOPTION.md", "docs/USAGE.md")
 
-#: Numbers quoted in prose *and* produced by something runnable, as `(required
-#: literal, count pattern, context, window)`, narrow enough that a match is always
-#: that claim. With a context, the count counts only when the context sits on
-#: its line or within `window` lines above (prose wraps: "`ADDITIONS` ..." then
-#: "currently 142 of them").
+# Each measured claim needs its literal and count pattern. A context can
+# appear on the same line or within the preceding window of wrapped prose.
 MEASURED_RE = {
     "corrections": ("corrections", re.compile(MEASURED_CLAIM + r" corrections"), None, 0),
     "additions": ("currently", re.compile(rf"currently {MEASURED_CLAIM} of them"),
@@ -578,16 +575,10 @@ OVERLAY_COUNTER_KEYS = {
     "Effect blobs": "effect_blobs_decoded",
 }
 
-#: The five buckets `print_overlay` (crates/vrfkit/src/driver/summary.rs) sums
-#: to print `Rows offered`. Their sum is `overlay_rows_offered` exactly, so a
-#: break means a bucket was added or one stopped counting.
-#: `overlay_decode_errors` belongs here although `OVERLAY_COUNTER_KEYS` excludes
-#: it: that exclusion is about doc prose, not arithmetic, and without it the
-#: check would pass only while the pinned decode-error count is 0.
+# Rows offered includes decode errors even though prose omits that bucket.
 OVERLAY_PARTITION = summary_counters.OVERLAY_PARTITION
 
-#: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
-#: derived rather than pinned so it cannot drift from the two counters.
+# Derive Typed from Decoded OK and Rows offered.
 TYPED_RE = re.compile(r"Typed:[ \t]*([^\s%]+)[ \t]*%")
 OVERLAY_PATTERNS = {
     label: re.compile(rf"{re.escape(label)}:[ \t]*(_*[+-]?\d[\w,.+-]*)")

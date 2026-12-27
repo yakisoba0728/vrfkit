@@ -485,10 +485,7 @@ def _rpc_first_parameters(manifest):
     return first - other
 
 
-#: `actors.event` -> the bundle event type (`open` is actor_spawned). `dormant`
-#: suspends replication of a live actor, NOT a despawn: valplay pairs
-#: spawn/close into a lifetime, so a settled wall published as a close would
-#: read as destroyed. An unmapped value becomes `actor_lifecycle_unknown`.
+# A dormant actor is still live. Closing it here would truncate its lifetime.
 _ACTOR_EVENT_TYPES = {
     "close": "actor_closed",
     "dormant": "actor_dormant",
@@ -817,12 +814,8 @@ def _write_movement_window(handle, table, template):
     def load(name):
         return required_column(table, name, "movement").to_numpy(zero_copy_only=False)
 
-    # The last sub-move per (packet, character), as the reference keeps: a
-    # packet's move chain shares one time_ms, and valplay's posture.py counts
-    # a dt=0 leg short (distance_m 3.1-5.2 m low). Keyed on the PACKET, never
-    # the millisecond, which also merges two packets landing in one ms. The
-    # first index of each (packet << 32 | char) key in the reversed array is
-    # its last in the original; both are uint32, so the pack cannot collide.
+    # Keep the last sub-move per packet and character. Milliseconds can span
+    # multiple packets, and zero-duration legs bias valplay's distance estimate.
     character = load("character_net_guid")
     key64 = packed_key(load("packet_id"), character)
     first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]

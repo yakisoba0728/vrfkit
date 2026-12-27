@@ -186,11 +186,8 @@ def _entry_rows(entries):
         yield from column_rows(batch)
 
 
-#: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
-#: included. Per kind, joined = path_equal + indexed_case_alias (indexed
-#: entries only) + path_differs = outer_equal +
-#: outer_value_differs + outer_presence_differs; indexed entries are joined,
-#: unjoined or unresolved.
+# Joined rows partition by both path and outer. Only indexed entries can
+# use case aliases or remain unresolved. Keep zero counts in print order.
 GUID_CROSSCHECK_KEYS = (
     "indexed_joined", "indexed_path_equal", "indexed_case_alias", "indexed_path_differs",
     "indexed_unresolved", "indexed_outer_equal", "indexed_outer_value_differs",
@@ -383,11 +380,8 @@ def _frames(quality, checkpoints):
     return values
 
 
-#: `(what, pick)`: counts the manifest publishes that must equal the summary's,
-#: zeros included. None is a zero gate -- each is a measured shape, legitimately
-#: nonzero. Summary and manifest read one variable for the frame skips and
-#: `Trailing bytes`, so crates/vrfkit/tests/frame_skips.rs and
-#: checkpoint_unread.rs guard the wiring this cannot see.
+# Manifest and summary counts must agree, including nonzero skips.
+# Rust tests check the shared counters at their sources.
 MANIFEST_CHECKS = (
     ("tracked rewards opaque-empty", _sink("tracked_rewards_opaque_empty_variants")),
     ("targeting world-location", _sink("targeting_world_locations_decoded")),

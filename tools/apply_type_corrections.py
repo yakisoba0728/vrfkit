@@ -281,11 +281,8 @@ ADDITIONS = pins([
     # bIsActive occupies one bit. The user array identifies the interaction.
     ("/Script/ShooterGame.UsableComponent", "Float", "HighestProgress"),
     ("/Script/ShooterGame.UsableComponent", "Bool", "bIsActive"),
-    # The user side of a hold-to-interact (plant, defuse, orb), one struct per
-    # character. Its members' checksums imply one parent under int32 ChangeId,
-    # float CurrentUsingStartTime and UUsableComponent* CurrentUsingComponent;
-    # no non-enum spelling reproduces UseFinishType there.
-    # ChangeId: 32 bits, LE i32 2..161, strictly increasing per actor 9,207/9,207.
+    # Hold interactions share a struct parent. ChangeId is a per-actor i32
+    # that increased on all 9,207 measured updates.
     (INTERACTABLE_USER, "Int32", "ChangeId"),
     # CurrentUsingStartTime: equals the pawn's ReplayLastTransformUpdateTimeStamp
     # on 2,060 of 2,137 starts, the other 77 resumed defuses 3.5 s earlier; -1.0 cleared.
@@ -309,18 +306,12 @@ ADDITIONS = pins([
     # CorrectionIndex at the same point. The handle moved at 12.04; the name did not.
     ("/Script/ShooterGame.AresInventory", "Int32",
      ("CorrectionIndex", "LastSeenClientCorrectionIndex")),
-    # The 16 (17 from 13.09) slots of a static array: each slot is its own
-    # declaration, handles 2..17 (2..18) with one checksum each, identical on
-    # every build. All 143,766 rows (41 exports, 29 builds, main and checkpoint)
-    # consume exactly as one IntPacked NetGUID, none null, all even (dynamic);
-    # 113,635 name an object the same export carries fields for.
+    # Each static slot has its own checksum at handles 2..17, plus 18 from
+    # 13.09. All 143,766 sampled rows held one nonzero dynamic NetGUID.
     ("/Script/ShooterGame.AresInventory", "ObjectNetGuid", "ItemSlots"),
-    # An FTransform parameter arrives as three double vectors, none declared:
-    # as 3 x f64 Scale3D is exactly (1, 1, 1) on every row, and `248` is a map
-    # location. `249` is the Rotation FQuat's X/Y/Z (747197698 reproduces
-    # `Transform: FTransform -> Rotation: FQuat`); W is not sent, sqrt(1 - |xyz|^2):
-    # all 12,698,371 rows are 192 bits with |xyz| <= 1. Its value_str is the
-    # quaternion's (x,y,z), not Euler angles.
+    # FTransform stores scale, translation (248) and quaternion XYZ (249)
+    # as double triples. W is omitted. All 12,698,371 measured rotations
+    # had 192 bits and squared length <= 1.
     ((LOCAL_EFFECT, *REPLAY_EFFECTS), "VectorDouble", "248"),
     (("/Script/ShooterGame.EffectManagerComponent:MulticastPlayContinuousEffect", CLIENT_CONTINUOUS,
       "/Script/ShooterGame.EffectManagerComponent:MulticastPlayOneShotEffect", CLIENT_ONE_SHOT),
@@ -340,11 +331,9 @@ ADDITIONS = pins([
     ("/Game/GameModes/Bomb/BombDestination.BombDestination_C:MulticastActivateBombSiteEffects",
      "VectorDouble", "BombLocation"),
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "VectorDouble", "PlantLocation"),
-    # 873 plants over 76 replays, 11.06-13.06. BombPlanter: 16/24-bit IntPacked,
-    # the spike's BombEquippable_C.Owner at the RPC on 873/873 (Gekko's Wingman
-    # when it plants). PlantSite: 2 bits when sent, equal to PlantedAtSite of the
-    # TimedBomb opened at the same time_ms on 873/873; both absent together is
-    # the default site 0, so it takes PlantedAtSite's type.
+    # In 873 measured plants the planter matched the spike owner, including
+    # Wingman. The optional two-bit site matched the TimedBomb site. Keep
+    # an omitted site distinct from an explicit zero.
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "ObjectNetGuid", "BombPlanter"),
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "EnumByte", "PlantSite"),
     # The latest non-null TimedBomb.CurrentDefuser at the RPC on 224/224.
@@ -364,12 +353,9 @@ ADDITIONS = pins([
     # A dense id, 1..765 on 3,741 rows; 3336285386 reproduces only as
     # `HandleNumber: uint32`, and bit 31 is never set.
     (FORCE_MODULE, "UInt32", "HandleNumber"),
-    # The other NetMulticastApplyForceModule parameters (665,519 calls), each
-    # checksum this parameter's alone at one width. A row's `handle` is the
-    # function slot, 1 for Apply.
-    # RespawnNumber: i32 0..38, equal to the character's AresInventory.RespawnNumber
-    # on 665,363 of 665,370 rows. Not ForceModuleManagerComponent.RespawnNumber
-    # (3044239005): do not merge them.
+    # Apply uses function slot 1. RespawnNumber matches inventory on
+    # 665,363 of 665,370 comparisons. The manager field has a distinct
+    # checksum (3044239005).
     (FORCE_MODULE, "Int32", "RespawnNumber"),
     # NetTimestamp: finite f32 0.0..252.7 agreeing with the character's typed
     # clocks; its epoch is per actor and life, NOT replay time.
@@ -416,11 +402,8 @@ ADDITIONS = pins([
     # bits zero (a widened f32), wrapping like an angle. Its handle moved from
     # 17 to 18, so only the name keys it.
     (HAWK_FLASH, "Double", "Banking"),
-    # Cypher's trapwire and cage, moved in 13.01 from Ability_E/TripWire and
-    # Ability_4/CageTrap (whose entries stay for 11.06-13.00) with identical
-    # fields, handles and checksums; no replay declares both. Only Deployed's
-    # checksum is donated (these are its only carriers).
-    # Deployed: 1 bit, always true; false is the default and never sent.
+    # The 13.01 Cypher paths retain the old declarations. Deployed is a
+    # one-bit true write, omitted for the default false value.
     (character_asset("Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire"), "Bool", "Deployed"),
     (character_asset("Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire_SecondWire"), "Bool", "Deployed"),
     # CreatedByCharacter: 16-bit IntPacked or the 8-bit null, every non-null

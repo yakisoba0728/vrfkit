@@ -1,26 +1,16 @@
 #!/usr/bin/env python3
-"""Check which overlay entries remain declared in each build of one region.
+"""Check overlay declarations across builds in one region, including checkpoints.
 
-Read main and checkpoint declarations. Resolve table entries in Rust order,
-including handle aliases for Role and RemoteRole. Check the overlay's name,
-handle, checksum, scoped, remap and alias tables plus measured route roots.
-Nested member tables, RPC-specific schemas and blob decoders are out of scope.
+Resolve aliases, remaps and measured route roots in Rust order. Search for
+moved groups by name or rare shared declarations and compare their resolved
+types. Nested tables and individual RPC or blob schemas are out of scope.
 
-Compare each build with preceding builds back to REFERENCE_REPLAYS. When a
-group disappears, look for a successor of the same kind with a related name
-or a shared rare declaration. A move is covered if the successor resolves to
-the same type. Report vanished groups, checksum drift and conflicts separately.
+For k sightings in c prior exports, the chance of zero in m more is
+C(c+m-k, m) / C(c+m, m). Require MIN_CONTEXT and p <= ALPHA before
+reporting loss. Include preceding builds in the selected roots.
 
-Among c reference replays with k declaring an entry, the chance of seeing
-no declarations in m more is C(c+m-k, m) / C(c+m, m). Require p <= ALPHA
-and at least MIN_CONTEXT replays before treating an absence as evidence.
-
-Exit 1 for an unexpected evidenced field loss or uncovered move, a stale
-exception in a judgeable build, invalid declarations or a source parse error.
-Exit 2 for insufficient evidence. Include older exports in the same roots.
-The default region is global. The report counts exports from other regions.
-
-    python tools/check_entry_survival.py --root DIR [--root DIR ...] [--show Gumshoe] [--json report.json]
+Exit 1 for unexpected loss, uncovered moves, stale exceptions or malformed
+input. Exit 2 for insufficient evidence.
 """
 
 from __future__ import annotations

@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
-"""Extract conservative, joined match observations from a vrfkit export.
+"""Join match observations, purchases, equipment, results and votes.
 
-PurchasedItemComponent rows are snapshots. Preserve the ordered gun requests,
-deliveries and same-time payer debits as distinct evidence. Money decreases
-between a team switch and the next round start are listed separately.
+Keep purchase snapshots, requests, deliveries, payer debits and team-switch
+decreases distinct. Suppress all-zero RoundInfos start money but retain
+explicit zeros in a mixed export. Separate played results from score awards
+and compare each against completion and voting evidence.
 
-Validate round results against the game-state arrays and the recorded
-completion code. Keep played scores and terminal awards separate.
-
-RoundInfos start money was populated through 12.03. From 12.04 through
-13.11 every start was zero. Suppress all-zero starts and count them. Keep
-explicit zeros when another start in the export is nonzero.
-
-An equip interval ends at the next inventory write or at the inventory actor's
-close, whichever comes first, and `end_boundary` names which. A `weapon_guid`
-of 0 is the wire's empty hand (a null reference), not a weapon.
+An equip interval ends at the next inventory write or actor close. A zero
+weapon_guid means an empty hand.
 """
 
 from __future__ import annotations

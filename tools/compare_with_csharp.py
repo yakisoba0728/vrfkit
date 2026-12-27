@@ -1,19 +1,8 @@
-"""Compare vrfkit (Rust) parser output against the C# reference parser's output.
+"""Compare a local C# replay export with the corresponding vrfkit export.
 
-It is a report, not a gate: vrfkit exports more than the C# parser, so
-"vrfkit only" is expected, and C#-only pairs are listed under INVESTIGATE, not
-gated. Only a comparison that measured nothing fails (`coverage_problems`).
-NDJSON is streamed.
-
-Usage:
-    python tools/compare_with_csharp.py CSHARP_DIR VRFKIT_DIR [--out REPORT]
-
-    CSHARP_DIR   the C# export (manifest.json, events.ndjson, movement.ndjson)
-    VRFKIT_DIR   vrfkit's export of the same replay (manifest.json,
-                 fields.parquet, movement.parquet)
-    --out        where the report is written (default:
-                 VRFKIT_DIR/comparison_report.txt); it may not be one of the
-                 inputs above
+Stream the reference events and movement. Report C#-only pairs under
+INVESTIGATE and list additional vrfkit output separately. A comparison
+with no measurable overlap fails. Individual differences are diagnostic.
 """
 
 from __future__ import annotations

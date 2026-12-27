@@ -41,11 +41,9 @@ ROUTES = {
 ROUTE_BY_IDENTITY = {identity: route for route, identity in ROUTES.items()}
 STREAMS = ("fields", "checkpoint_fields")
 
-#: (route, stream) -> builds whose windows were all walked exactly, in
-#: agreement with an independent reader: measured, not supported. Another build
-#: rejects as `unvalidated_build`, an empty set as `unvalidated_*_route`, and
-#: the exit is nonzero. cnc_h1 has no 12.10/12.11 or checkpoint windows; its
-#: 13.00 entry rests on six windows (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
+# Admit only windows checked by an independent reader. The cnc_h1 route
+# has no checkpoint, 12.10 or 12.11 evidence. Its six 13.00 windows are
+# documented in docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md.
 ACCEPTED_BUILDS = {
     ("cnc_h1", "fields"): SAMPLED_26 | release_builds("13.00"),
     ("cnc_h1", "checkpoint_fields"): frozenset(),
