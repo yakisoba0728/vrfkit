@@ -682,3 +682,90 @@ fn trimming_an_effect_drops_target_presence_before_an_append() {
     assert!(!h.presence(1).unwrap().targets(1));
     assert!(!h.presence(2).unwrap().targets(1));
 }
+
+pub(crate) fn example_cast(phase: u8, offset: f32) -> (History, crate::gameplay::RoundTable) {
+    use crate::gameplay::{PhaseTransition, PlayedRound, RoundPhase, RoundTable};
+    let mut f = Fixture::new();
+    let mut members = cast(1.);
+    members[3] = (6, unpack(&[phase]));
+    members[4] = (7, amount(offset));
+    f.add(array(1, [(0, members)]));
+    let h = f.collect().unwrap();
+    let declaration = h.rounds()[0];
+    let round = PlayedRound {
+        declaration: Some(declaration),
+        open_ms: 90,
+        reset_ms: Some(90),
+        start_ms: Some(100),
+        buy_end_ms: Some(201),
+        post_round_ms: Some(1000),
+        ..Default::default()
+    };
+    let transitions = [(0, 90, 2), (1, 100, 3), (2, 201, 4), (4, 1000, 5)]
+        .map(|(field_row_ordinal, time_ms, value)| PhaseTransition {
+            field_row_ordinal,
+            time_ms,
+            phase: RoundPhase::from_wire(value),
+        })
+        .to_vec();
+    (
+        h,
+        RoundTable {
+            played: vec![round],
+            starts: vec![declaration],
+            transitions,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn cast_estimates_keep_phases_separate_and_round_only_the_sum() {
+    use crate::gameplay::RoundPhase;
+    for code in 0..=255 {
+        assert_eq!(RoundPhase::from_wire(code).wire_value(), code);
+    }
+    for (phase, origin) in [(2, 90), (3, 100), (4, 201), (5, 1000)] {
+        let (h, table) = example_cast(phase, 0.0625);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert_eq!(clock.reported_phase.wire_value(), phase);
+        assert_eq!(clock.before_update.unwrap().phase, RoundPhase::BuyPhaseEnd);
+        assert_eq!(
+            clock.through_ms.unwrap().phase,
+            RoundPhase::UnnamedPostRound
+        );
+        assert_eq!(clock.observed_ms, 1000);
+        assert_eq!(clock.buy_end.unwrap().time_ms, 263.5);
+        let estimate = clock.reported.unwrap();
+        assert_eq!(estimate.origin_ms, origin);
+        assert_eq!(estimate.time_ms, f64::from(origin) + 62.5);
+        assert_eq!(estimate.observation_lag_ms, 937.5 - f64::from(origin));
+        assert_eq!(clock.agreed_ms(), (phase == 4).then_some(264));
+    }
+}
+
+#[test]
+fn cast_estimates_refuse_ambiguous_or_missing_origins_and_unusable_offsets() {
+    let (h, mut table) = example_cast(3, 0.);
+    table.played[0].buy_end_ms = None;
+    let clock = h.cast_clock(0, &table).unwrap();
+    assert_eq!(clock.reported.unwrap().time_ms, 100.);
+    assert_eq!(clock.buy_end, None);
+    assert_eq!(clock.agreed_ms(), None);
+    assert_eq!(h.cast_clock(1, &table), None);
+    table.played.push(table.played[0].clone());
+    assert_eq!(h.cast_clock(0, &table), None);
+    table.played.pop();
+    table.played[0].declaration.as_mut().unwrap().time_ms += 1;
+    assert_eq!(h.cast_clock(0, &table), None);
+    for phase in [6, 255] {
+        let (h, table) = example_cast(phase, 0.);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert!(clock.reported.is_none() && clock.buy_end.is_some());
+        assert_eq!(clock.agreed_ms(), None);
+    }
+    for (offset, expected) in [(0., Some(201)), (-0.0625, None), (5_000_000., None)] {
+        let (h, table) = example_cast(4, offset);
+        assert_eq!(h.cast_clock(0, &table).unwrap().agreed_ms(), expected);
+    }
+}

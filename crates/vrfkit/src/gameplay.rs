@@ -66,9 +66,9 @@ pub use inputs::{
 pub use summary::{
     AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
     DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch, KillObservation,
-    MatchBuilder, MatchError, MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger,
-    RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike,
-    SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
+    MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite, PlayedRound, RewardEnd,
+    RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin,
+    SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
 };
 
 pub use roster::{
@@ -178,6 +178,19 @@ pub enum RoundPhase {
 }
 
 impl RoundPhase {
+    /// Decode a phase label, preserving unrecognized values.
+    #[must_use]
+    pub const fn from_wire(value: u8) -> Self {
+        match value {
+            2 => Self::Reset,
+            3 => Self::RoundStart,
+            4 => Self::BuyPhaseEnd,
+            5 => Self::UnnamedPostRound,
+            6 => Self::SideSwitch,
+            other => Self::Unknown(other),
+        }
+    }
+
     /// The original byte, including unknown values.
     #[must_use]
     pub const fn wire_value(self) -> u8 {
@@ -437,14 +450,7 @@ pub fn round_phase_event(field: &FieldRecord) -> Result<Option<GameplayEvent<'_>
     if field.bit_count != 8 || field.raw_bits.as_deref() != Some(&[value][..]) {
         return Err(GameplayError::PhaseRawValue);
     }
-    let phase = match value {
-        2 => RoundPhase::Reset,
-        3 => RoundPhase::RoundStart,
-        4 => RoundPhase::BuyPhaseEnd,
-        5 => RoundPhase::UnnamedPostRound,
-        6 => RoundPhase::SideSwitch,
-        other => RoundPhase::Unknown(other),
-    };
+    let phase = RoundPhase::from_wire(value);
     Ok(Some(GameplayEvent {
         kind: GameplayKind::RoundPhaseObserved(phase),
         source: GameplaySource::MainField(field),

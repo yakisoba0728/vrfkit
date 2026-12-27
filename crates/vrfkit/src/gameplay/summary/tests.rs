@@ -29,7 +29,9 @@ fn phase(builder: &mut rounds::Builder, byte: u8, time: u32, calls: usize) {
     phase.bit_count = 8;
     phase.raw_bits = Some(vec![byte].into());
     phase.compatible_checksum = Some(3_954_716_686);
-    builder.field(&phase, PHASE_FIELD, None).unwrap();
+    builder
+        .field(&phase, PHASE_FIELD, None, u64::from(time))
+        .unwrap();
     for _ in 0..calls {
         let (name, handle) = match byte {
             2 => ("ClientResetRound", 13),
@@ -41,7 +43,9 @@ fn phase(builder: &mut rounds::Builder, byte: u8, time: u32, calls: usize) {
         let mut rpc = field(name, time, FieldValue::None);
         rpc.group_path = PHASE_GROUP.into();
         rpc.handle = handle;
-        builder.field(&rpc, name, None).unwrap();
+        builder
+            .field(&rpc, name, None, u64::from(time) + 1)
+            .unwrap();
     }
 }
 
@@ -106,6 +110,14 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     assert_eq!(table.counts.unknown_phases, 1);
     assert_eq!(table.counts.repeated_phases, 1);
     assert_eq!(table.counts.repeated_named_rpcs, 1);
+    assert_eq!(table.transitions.len(), 9);
+    assert_eq!(table.phase_at(100), None);
+    assert_eq!(table.phase_before(101), None);
+    assert_eq!(table.phase_before(103).unwrap().time_ms, 102);
+    assert_eq!(table.phase_at(135).unwrap().phase.wire_value(), 250);
+    assert_eq!(table.phase_at(140).unwrap().phase.wire_value(), 2);
+    assert_eq!(table.by_number(8), table.played.first());
+    assert_eq!(table.by_number(10), None);
     assert!(table.at(100).is_none());
     let first = table.at(101).unwrap();
     assert_eq!(first.round_number(), Some(8));
@@ -288,7 +300,7 @@ fn ambiguous_starts_and_ambiguous_ceremonies_stay_unset() {
         row.compatible_checksum = Some(821_289_304);
         row.bit_count = 8;
         row.raw_bits = Some(vec![36].into());
-        b.field(&row, "ChosenCeremonyForRound", None).unwrap();
+        b.field(&row, "ChosenCeremonyForRound", None, 3).unwrap();
     }
     let table = b.finish().unwrap();
     assert_eq!(table.counts.unplaced_starts, 1);

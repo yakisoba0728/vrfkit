@@ -23,8 +23,8 @@ pub use ledger::{
 };
 pub use rewards::{RewardEnd, RewardLedger, RewardLife, RewardPosition};
 pub use rounds::{
-    AresRoundOutcome, AresTeamRole, PlayedRound, RoundCounts, RoundStart, RoundTable, RoundWin,
-    Team,
+    AresRoundOutcome, AresTeamRole, PhaseTransition, PlayedRound, RoundCounts, RoundStart,
+    RoundTable, RoundWin, Team,
 };
 pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 
@@ -179,9 +179,12 @@ impl MatchBuilder {
                             super::round_result_update(*records, index)
                                 .ok_or(MatchError::Result)?,
                         )?,
-                        _ => self
-                            .rounds
-                            .field(field, name, records.fields[..index].last())?,
+                        _ => self.rounds.field(
+                            field,
+                            name,
+                            records.fields[..index].last(),
+                            ordinal,
+                        )?,
                     }
                 }
                 self.fields += records.fields.len() as u64;

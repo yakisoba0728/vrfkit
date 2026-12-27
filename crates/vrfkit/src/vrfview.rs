@@ -337,7 +337,7 @@ impl Source {
         if game.rounds.starts.is_empty() {
             count(&mut out.diagnostics, "missingCastClock", 1);
         } else {
-            out.casts(&players, &self.abilities.finish(r)?);
+            out.casts(&players, &self.abilities.finish(r)?, &game.rounds);
         }
         out.blinds(&players, &self.blinds.finish(r)?);
         out.firing(&players, &self.firing.finish(r)?);

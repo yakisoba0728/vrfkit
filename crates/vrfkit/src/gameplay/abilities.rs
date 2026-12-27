@@ -30,6 +30,9 @@ mod sources;
 mod statistic;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "export"))]
+pub(crate) use tests::example_cast;
+mod timing;
 mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
@@ -38,6 +41,7 @@ pub use matching::{Differences, PositionMatch, SavedComparison};
 pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, SnapshotBuilder, read_checkpoint};
 pub use sources::Possession;
 pub use statistic::Statistic;
+pub use timing::{CastClock, TimeEstimate};
 pub use vrf_decode::FVector;
 
 use std::{ops::Range, sync::Arc};

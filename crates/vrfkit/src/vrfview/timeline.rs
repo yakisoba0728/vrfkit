@@ -15,7 +15,6 @@ use crate::{
     groups::{BOMB_STATE_CNC, SWIFT_STATE_CNC},
     wire::health::field_guid,
 };
-use std::collections::BTreeMap;
 
 const BOMB: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
 const EVENTS: &str = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache";
@@ -396,28 +395,34 @@ impl Timeline {
         }
     }
 
-    pub fn casts(&mut self, players: &Players, history: &abilities::History) {
-        let rounds: BTreeMap<_, _> = self
-            .rounds
-            .iter()
-            .filter_map(|r| Some((r.source_number?, r)))
-            .collect();
-        for c in history.casts() {
-            let v = &history.frames()[c.first].values;
+    pub fn casts(&mut self, players: &Players, history: &abilities::History, table: &RoundTable) {
+        for (index, cast) in history.casts().iter().enumerate() {
+            let frame = &history.frames()[cast.first];
+            let v = &frame.values;
             let placed = (|| {
-                let p = players.state(v.player.value?.player_state_net_guid)?;
-                let segment = rounds.get(&u32::try_from(v.round.value).ok()?)?;
-                let ms = f64::from(segment.live?)
-                    + (f64::from(v.cast_time.value) * 1000.).round_ties_even();
-                if !(f64::from(segment.start)..segment.end as f64).contains(&ms)
-                    || ms > u32::MAX.into()
+                let p = players.state(frame.source?.player_state_net_guid)?;
+                let clock = history.cast_clock(index, table)?;
+                let Some(ms) = clock.agreed_ms() else {
+                    let reason = match (clock.reported, clock.buy_end) {
+                        (Some(a), Some(b)) if a.origin_ms != b.origin_ms => "ambiguousCastClock",
+                        (Some(_), Some(_)) => "invalidCastOffset",
+                        _ => "missingCastTransition",
+                    };
+                    count(&mut self.diagnostics, reason, 1);
+                    return None;
+                };
+                let segment = self.rounds.get(clock.round_ordinal)?;
+                if segment.source_number != Some(clock.round_number)
+                    || segment.live != Some(clock.buy_end?.origin_ms)
+                    || ms < segment.start
+                    || u64::from(ms) >= segment.end
                 {
                     return None;
                 }
                 let at = v.location.value.to_array();
                 Some(Event {
                     kind: "ability",
-                    t: ms as u32,
+                    t: ms,
                     ordinal: v.cast_time.ordinal,
                     p: Some(p),
                     slot: Some(v.slot.value),
@@ -426,6 +431,7 @@ impl Timeline {
                 })
             })();
             if let Some(e) = placed {
+                count(&mut self.diagnostics, "estimatedCastTime", 1);
                 self.events.push(e);
             } else {
                 count(&mut self.diagnostics, "unplacedCast", 1);

@@ -196,7 +196,20 @@ impl PlayedRound {
         self.declaration.map(|declaration| declaration.round_number)
     }
 
-    fn phase(&mut self, phase: RoundPhase) -> &mut Option<u32> {
+    /// First transition into the specified phase in this round.
+    #[must_use]
+    pub fn phase_time(&self, phase: RoundPhase) -> Option<u32> {
+        match phase {
+            RoundPhase::Reset => self.reset_ms,
+            RoundPhase::RoundStart => self.start_ms,
+            RoundPhase::BuyPhaseEnd => self.buy_end_ms,
+            RoundPhase::UnnamedPostRound => self.post_round_ms,
+            RoundPhase::SideSwitch => self.side_switch_ms,
+            RoundPhase::Unknown(_) => None,
+        }
+    }
+
+    fn phase_mut(&mut self, phase: RoundPhase) -> &mut Option<u32> {
         match phase {
             RoundPhase::Reset => &mut self.reset_ms,
             RoundPhase::RoundStart => &mut self.start_ms,
@@ -226,12 +239,23 @@ pub struct RoundCounts {
     pub truncated_plant_calls: u64,
 }
 
+/// One observed phase field, including repeats and unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PhaseTransition {
+    pub field_row_ordinal: u64,
+    pub time_ms: u32,
+    pub phase: RoundPhase,
+}
+
 /// Phase intervals and native round declarations. The two streams have
 /// different clocks and are kept independently available for lookups.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct RoundTable {
     pub played: Vec<PlayedRound>,
+    /// Physical order, including a trailing reset with no played round.
+    pub transitions: Vec<PhaseTransition>,
     /// Unjoined surrendered results, sorted by round number.
     pub awarded: Vec<RoundWin>,
     /// All declarations in timestamp order with physical order breaking ties.
@@ -240,6 +264,36 @@ pub struct RoundTable {
 }
 
 impl RoundTable {
+    /// A unique played round joined to this server-declared number.
+    #[must_use]
+    pub fn by_number(&self, number: u32) -> Option<&PlayedRound> {
+        let mut candidates = self
+            .played
+            .iter()
+            .filter(|r| r.round_number() == Some(number));
+        let round = candidates.next()?;
+        candidates.next().is_none().then_some(round)
+    }
+
+    /// Latest phase through the entire millisecond. Physical order breaks ties.
+    #[must_use]
+    pub fn phase_at(&self, time_ms: u32) -> Option<PhaseTransition> {
+        self.transitions
+            .iter()
+            .filter(|p| p.time_ms <= time_ms)
+            .max_by_key(|p| (p.time_ms, p.field_row_ordinal))
+            .copied()
+    }
+
+    /// Last phase strictly before the supplied main-stream field ordinal.
+    #[must_use]
+    pub fn phase_before(&self, ordinal: u64) -> Option<PhaseTransition> {
+        let end = self
+            .transitions
+            .partition_point(|p| p.field_row_ordinal < ordinal);
+        self.transitions[..end].last().copied()
+    }
+
     /// Joined non-surrender results in phase order. A final start can share
     /// its index with the first surrender award.
     pub fn completed(&self) -> impl Iterator<Item = &PlayedRound> {
@@ -303,6 +357,7 @@ pub(super) struct Builder {
     pub spike: spike::Builder,
     counts: RoundCounts,
     played: Vec<PlayedRound>,
+    transitions: Vec<PhaseTransition>,
     results: BTreeMap<u32, RoundWin>,
     game: Option<u32>,
     named: [Vec<u32>; NAMED.len()],
@@ -393,12 +448,18 @@ impl Builder {
         field: &FieldRecord,
         name: &str,
         previous: Option<&FieldRecord>,
+        field_row_ordinal: u64,
     ) -> Result<(), MatchError> {
         let time = field.time_ms;
         if name == PHASE_FIELD {
             self.game_state(field, true)?;
             if let Some(event) = round_phase_event(field)? {
                 if let GameplayKind::RoundPhaseObserved(phase) = event.kind {
+                    self.transitions.push(PhaseTransition {
+                        field_row_ordinal,
+                        time_ms: time,
+                        phase,
+                    });
                     self.phase(phase, time);
                 }
             }
@@ -446,11 +507,12 @@ impl Builder {
             .played
             .last_mut()
             .expect("the phase opened an interval");
-        if round.phase(phase).is_some() {
+        let slot = round.phase_mut(phase);
+        if slot.is_some() {
             self.counts.repeated_phases += 1;
             return;
         }
-        *round.phase(phase) = Some(time);
+        *slot = Some(time);
         if round.reset_ms.is_none() {
             round.open_ms = round.open_ms.min(time);
         }
@@ -460,8 +522,8 @@ impl Builder {
         for ((phase, rpc, _), sent) in NAMED.iter().zip(&self.named) {
             if !self
                 .played
-                .iter_mut()
-                .filter_map(|round| *round.phase(*phase))
+                .iter()
+                .filter_map(|round| round.phase_time(*phase))
                 .eq(sent.iter().copied())
             {
                 return Err(MatchError::Phase(rpc));
@@ -572,6 +634,7 @@ impl Builder {
         self.spike.finish(&mut self.played, &mut self.counts)?;
         Ok(RoundTable {
             played: self.played,
+            transitions: self.transitions,
             awarded: self.results.into_values().collect(),
             starts: self.starts,
             counts: self.counts,

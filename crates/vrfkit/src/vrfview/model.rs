@@ -334,6 +334,7 @@ impl Timeline {
             notes: &[
                 "Main stream only. Player labels and numbers are local to this recording.",
                 "States reflect transmitted changes. A missing observation does not imply a zero balance.",
+                "Ability times are estimates where the reported phase and buy end share an origin.",
             ],
         };
         Bundle {

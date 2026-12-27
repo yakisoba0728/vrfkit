@@ -96,12 +96,7 @@ fn native_round_boundaries_win_and_missing_or_reversed_phases_are_not_filled() {
         bodies: BTreeMap::from([(2, 1)]),
         ..Default::default()
     };
-    let mut table = RoundTable {
-        played: vec![],
-        starts: vec![],
-        awarded: vec![],
-        counts: Default::default(),
-    };
+    let mut table = RoundTable::default();
     let mut out = Timeline::default();
     out.rounds(&table, u32::MAX, u64::from(u32::MAX), &p)
         .unwrap();
@@ -604,14 +599,41 @@ fn final_interval_includes_observations_and_does_not_extend_a_later_duration() {
                 buy_end_ms: Some(last),
                 ..Default::default()
             }],
-            starts: vec![],
-            awarded: vec![],
-            counts: Default::default(),
+            ..Default::default()
         };
         let mut out = Timeline::default();
         out.rounds(&table, 0, end_exclusive(&r, last), &Players::default())
             .unwrap();
         assert_eq!(out.rounds[0].end, u64::from(last) + 1);
         assert_eq!(out.rounds[0].live, Some(last));
+    }
+}
+
+#[test]
+fn casts_require_an_agreed_origin_and_a_time_inside_the_native_interval() {
+    let p = Players {
+        states: BTreeMap::from([(12, 1)]),
+        ..Default::default()
+    };
+    for (phase, offset, end, reason) in [
+        (4, 0.0625, 265, "estimatedCastTime"),
+        (4, 0.0625, 264, "unplacedCast"),
+        (4, -0.0625, 265, "invalidCastOffset"),
+        (3, 0.0625, 265, "ambiguousCastClock"),
+        (5, 0.0625, 2000, "ambiguousCastClock"),
+        (6, 0.0625, 265, "missingCastTransition"),
+    ] {
+        let (h, table) = abilities::example_cast(phase, offset);
+        let mut out = Timeline::default();
+        out.rounds(&table, 0, end, &p).unwrap();
+        out.casts(&p, &h, &table);
+        assert_eq!(out.diagnostics[reason], 1);
+        if reason == "estimatedCastTime" {
+            assert_eq!(out.events.len(), 1);
+            assert_eq!(out.events[0].t, 264);
+        } else {
+            assert!(out.events.is_empty());
+            assert_eq!(out.diagnostics["unplacedCast"], 1);
+        }
     }
 }
