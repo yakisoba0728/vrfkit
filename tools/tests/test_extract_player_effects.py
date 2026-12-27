@@ -77,6 +77,9 @@ class PlayerEffectTests(TempDirTestCase):
                           "unsupported_build": 0})
         self.assertEqual(sum(totals["blind_coverage_counts"].values()), totals["blind_parent_rows"])
         self.assertEqual(totals["blind_orphan_child_rows"], 0)
+        self.assertEqual((totals["verified_blind_updates"], totals["unverified_blind_updates"]), (1, 1))
+        self.assertEqual([(r["blind_evidence"], r["blind_parent_row_ordinal"]) for r in doc["records"]],
+                         [("verified", 2), ("missing_or_partial", 4)])
         self.assertEqual([r["values"] for r in doc["records"]],
                          [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
 
@@ -104,6 +107,8 @@ class PlayerEffectTests(TempDirTestCase):
                            parent, effect])
         self.assertEqual(doc["totals"]["blind_coverage_counts"]["missing_or_partial"], 2)
         self.assertEqual(doc["totals"]["blind_orphan_child_rows"], 3)
+        self.assertEqual([(r["blind_evidence"], r["blind_parent_row_ordinal"]) for r in doc["records"]],
+                         [("missing_or_partial", 2), ("orphan", None), ("orphan", None)])
         self.assertEqual([r["target_subject"] for r in doc["records"]], ["target", None, "target"])
 
     def test_legacy_parent_only_builds_point_to_the_raw_blind_reader_even_without_parents(self):
@@ -151,6 +156,7 @@ class PlayerEffectTests(TempDirTestCase):
             self.assertEqual(first["values"]["SourceID"], "0")
             self.assertEqual(first["target_subject"], "target")
             self.assertEqual(second["blind_parent_row_ordinal"], 1)
+            self.assertEqual(first["blind_evidence"], "raw_parent")
             self.assertEqual(set(second["values"]), {"BlindId", "StartNetMovementTime",
                                                     "SourceID" if build == blind.OLD else "EffectID"})
             self.assertEqual(doc["totals"]["blind_updates_from_parent"], 2)
@@ -171,6 +177,7 @@ class PlayerEffectTests(TempDirTestCase):
                 self.assertEqual(doc["totals"]["blind_coverage_counts"][outcome], 1)
                 self.assertEqual(doc["totals"]["blind_updates_from_parent"], 0)
                 self.assertEqual(len(doc["records"]), 1)
+                self.assertEqual(doc["records"][0]["blind_evidence"], outcome)
 
     def test_indexed_parent_requires_the_manager_outer_and_source_form(self):
         old = blind.delta(build=blind.OLD)[0][1]

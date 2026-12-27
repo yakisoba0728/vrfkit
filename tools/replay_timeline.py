@@ -161,9 +161,10 @@ def _build(export, start, end, pawn, abilities, effects, *, stream):
         result = extract_player_effects.build(export)
         coverage = {k: result["totals"][k] for k in ("blind_coverage_counts", "blind_orphan_child_rows")}
         for index, item in enumerate(result["records"]):
+            evidence = {key: item[key] for key in ("blind_evidence", "blind_parent_row_ordinal") if key in item}
             add(item["time_ms"], item["kind"], "player_effects", index,
                 actor=item["actor_net_guid"], target_identity=item["target_identity"],
-                effect=item["effect_container_path"], packet_id=item["packet_id"])
+                effect=item["effect_container_path"], packet_id=item["packet_id"], **evidence)
     # Stable for ties within each source. Table order is not cross-stream causality.
     rows.sort(key=lambda r: r["time_ms"])
     movement = [] if pawn is None else _movement(export, start, end, pawn, number, stream)

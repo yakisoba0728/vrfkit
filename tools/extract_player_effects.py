@@ -49,7 +49,8 @@ COUNTERS = ("blind_update", "continuous_start", "continuous_stop",
             "player_body_via_non_final_spawned_character",
             "unconfirmed_target_observations", "blind_parent_rows", "other_effect_rows",
             "same_packet_parameter_restarts", "untyped_members", "blind_orphan_child_rows",
-            "blind_updates_from_parent", "blind_parent_decode_rejections")
+            "blind_updates_from_parent", "blind_parent_decode_rejections", "verified_blind_updates",
+            "unverified_blind_updates")
 _CONTEXT_OF = itemgetter(*CONTEXT)
 
 
@@ -98,6 +99,7 @@ class _Observations:
         self._columns, self._bodies, self._paths = columns, bodies, paths
         self._pending = self._pending_key = None
         self._children = []
+        self._blind_updates = []
         self._orphan_contexts = set()
 
     def _indexed(self, i, parent, context):
@@ -116,7 +118,7 @@ class _Observations:
             self._pending = dict(zip(CONTEXT, context, strict=True))
             self._pending.update(kind="blind_update", source=f"{BLIND_PARENT}[{slot}]",
                                  values={name: leaf["value"] for name, leaf in leaves.items()},
-                                 untyped_members=[], blind_parent_row_ordinal=i)
+                                 untyped_members=[])
             self.tally["blind_updates_from_parent"] += 1
             self._finish()
         return "raw_parent"
@@ -137,6 +139,8 @@ class _Observations:
         blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[")
         if self._children and (_CONTEXT_OF(self._children[0][1]) != context
                                or (name != BLIND_PARENT and not blind_child)):
+            self._finish()
+            self._flush_blinds("orphan", None)
             self._orphan_contexts.add(_CONTEXT_OF(self._children[0][1]))
             self.tally["blind_orphan_child_rows"] += len(self._children)
             self._children.clear()
@@ -148,6 +152,7 @@ class _Observations:
                     self.tally["blind_parent_rows"] += 1
                     status = self._coverage(i, row, context)
                     self.coverage[status] = self.coverage.get(status, 0) + 1
+                    self._flush_blinds(status, i)
                     self._children.clear()
                 return
             self._children.append((i, row))
@@ -185,6 +190,21 @@ class _Observations:
         record, self._pending = self._pending, None
         if record is None:
             return
+        if record["kind"] == "blind_update":
+            self._blind_updates.append(record)
+        else:
+            self._publish(record)
+
+    def _flush_blinds(self, evidence, ordinal):
+        # A spooled record cannot be amended when its parent arrives.
+        verified = evidence in ("verified", "raw_parent")
+        for record in self._blind_updates:
+            record.update(blind_evidence=evidence, blind_parent_row_ordinal=ordinal)
+            self.tally["verified_blind_updates" if verified else "unverified_blind_updates"] += 1
+            self._publish(record)
+        self._blind_updates.clear()
+
+    def _publish(self, record):
         players, provenance = self._bodies.subjects, self._bodies.provenance
         actor = record["actor_net_guid"]
         record["target_identity"] = ("player_body" if actor in players else
@@ -206,6 +226,7 @@ class _Observations:
     def close(self) -> None:
         """Publish the pending invocation and count the children left over."""
         self._finish()
+        self._flush_blinds("orphan", None)
         self.tally["blind_orphan_child_rows"] += len(self._children)
 
 
