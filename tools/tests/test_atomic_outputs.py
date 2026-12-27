@@ -132,10 +132,23 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual(target.read_bytes(), data)
         self.assertEqual(list(root.iterdir()), [target])
 
-    def test_a_late_replay_header_preserves_both_members_of_a_pair(self):
+    def pair_paths(self, old_first=None, old_second=None):
         root = self.tmp()
         first, second = root / "one", root / "two"
-        first.write_bytes(b"prior")
+        if old_first is not None:
+            first.write_bytes(old_first)
+        if old_second is not None:
+            second.write_bytes(old_second)
+        return root, first, second
+
+    @staticmethod
+    def publish_pair(first, second):
+        with atomic_io.staged_pair(first, second) as (left, right):
+            left.write_bytes(b"new")
+            right.write_bytes(b"changed")
+
+    def test_a_late_replay_header_preserves_both_members_of_a_pair(self):
+        root, first, second = self.pair_paths(b"prior")
         data = bytes.fromhex("dd ef f4 43")
         with self.assertRaisesRegex(atomic_io.InvalidOutputError, "replay header"):
             with atomic_io.staged_pair(first, second) as (left, right):
@@ -181,8 +194,7 @@ class AtomicOutputTests(TempDirTestCase):
             self.assertEqual(list(root.iterdir()), [])
 
     def test_pair_recovers_without_hard_links_and_keeps_backup_on_restore_failure(self):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
+        root, first, second = self.pair_paths()
         replace = os.replace
         for busy in (False, True):
             first.write_bytes(b"old")
@@ -199,9 +211,7 @@ class AtomicOutputTests(TempDirTestCase):
                     mock.patch.object(os, "replace", side_effect=refuse), \
                     mock.patch("sys.stderr", new_callable=io.StringIO) as errors, \
                     self.assertRaisesRegex(OSError, "busy"):
-                with atomic_io.staged_pair(first, second) as (left, right):
-                    left.write_bytes(b"new")
-                    right.write_bytes(b"changed")
+                self.publish_pair(first, second)
             self.assertEqual(second.read_bytes(), b"other")
             if busy:
                 backup, = root.glob("*.previous")
@@ -220,10 +230,7 @@ class AtomicOutputTests(TempDirTestCase):
                 self.refuse_pair_cleanup(existing, closed)
 
     def refuse_pair_cleanup(self, existing, errors):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        if existing:
-            first.write_bytes(b"old")
+        root, first, second = self.pair_paths(b"old" if existing else None)
         replace = os.replace
 
         def refuse(src, dst):
@@ -235,17 +242,13 @@ class AtomicOutputTests(TempDirTestCase):
               mock.patch.object(Path, "unlink", side_effect=OSError("cleanup failed")),
               mock.patch("sys.stderr", errors),
               self.assertRaisesRegex(OSError, "publication failed")):
-            with atomic_io.staged_pair(first, second) as (left, right):
-                left.write_bytes(b"new")
-                right.write_bytes(b"changed")
+            self.publish_pair(first, second)
         if not errors.closed:
             self.assertIn("cleanup failed", errors.getvalue())
             self.assertIn(str(first if not existing else next(root.glob("*.previous"))), errors.getvalue())
 
     def test_pair_does_not_reuse_a_previous_recovery_file(self):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        first.write_bytes(b"old")
+        root, first, second = self.pair_paths(b"old")
         with self.assertRaises(FileExistsError):
             with atomic_io.staged_pair(first, second) as (left, right):
                 left.write_bytes(b"new")
@@ -255,11 +258,7 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, {first: b"old", backup: b"recovery"})
 
     def interrupt_pair(self, target, *, old_first=True, link_backup=False):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        if old_first:
-            first.write_bytes(b"old")
-        second.write_bytes(b"other")
+        root, first, second = self.pair_paths(b"old" if old_first else None, b"other")
         real = os.link if link_backup else os.replace
         target = first if target == "first" else second
         fired = False
@@ -279,9 +278,7 @@ class AtomicOutputTests(TempDirTestCase):
 
         with mock.patch.object(atomic_io.os, "link" if link_backup else "replace",
                                side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
-            with atomic_io.staged_pair(first, second) as (left, right):
-                left.write_bytes(b"new")
-                right.write_bytes(b"changed")
+            self.publish_pair(first, second)
         return root, first, second
 
     def test_pair_interrupt_after_first_replace_restores_old_files(self):
@@ -302,19 +299,9 @@ class AtomicOutputTests(TempDirTestCase):
                          {first: b"old", second: b"other"})
 
     def test_pair_keeps_previous_first_output_when_its_stat_is_denied(self):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        first.write_bytes(b"old")
-        second.write_bytes(b"other")
-        replace = os.replace
-
-        def fail_second(src, dst):
-            if Path(dst) == second:
-                raise OSError("busy")
-            replace(src, dst)
-
+        _, first, second = self.pair_paths(b"old", b"other")
         with (contextlib.ExitStack() as stack,
-              mock.patch.object(os, "replace", side_effect=fail_second) as rename,
+              mock.patch.object(os, "replace", side_effect=AssertionError("premature rename")) as rename,
               self.assertRaises(PermissionError)):
             with atomic_io.staged_pair(first, second) as (left, right):
                 left.write_bytes(b"new")
@@ -324,10 +311,7 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual((first.read_bytes(), second.read_bytes()), (b"old", b"other"))
 
     def test_pair_preserves_the_backup_when_the_second_rename_is_uncertain(self):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        first.write_bytes(b"old")
-        second.write_bytes(b"other")
+        root, first, second = self.pair_paths(b"old", b"other")
         replace = os.replace
         errors = io.StringIO()
         with contextlib.ExitStack() as stack:
@@ -339,18 +323,13 @@ class AtomicOutputTests(TempDirTestCase):
 
             with (mock.patch.object(os, "replace", side_effect=fail_second),
                   contextlib.redirect_stderr(errors), self.assertRaisesRegex(OSError, "busy")):
-                with atomic_io.staged_pair(first, second) as (left, right):
-                    left.write_bytes(b"new")
-                    right.write_bytes(b"changed")
+                self.publish_pair(first, second)
         backup, = root.glob("*.previous")
         self.assertEqual((backup.read_bytes(), second.read_bytes()), (b"old", b"other"))
         self.assertIn(str(backup), errors.getvalue())
 
     def test_pair_interrupted_while_rolling_back_keeps_the_backup(self):
-        root = self.tmp()
-        first, second = root / "one", root / "two"
-        first.write_bytes(b"old")
-        second.write_bytes(b"other")
+        root, first, second = self.pair_paths(b"old", b"other")
         replace = os.replace
 
         def fail_second(src, dst):
@@ -361,16 +340,13 @@ class AtomicOutputTests(TempDirTestCase):
         with (mock.patch.object(os, "replace", side_effect=fail_second),
               mock.patch.object(atomic_io, "_roll_back", side_effect=KeyboardInterrupt),
               self.assertRaises(KeyboardInterrupt)):
-            with atomic_io.staged_pair(first, second) as (left, right):
-                left.write_bytes(b"new")
-                right.write_bytes(b"changed")
+            self.publish_pair(first, second)
         backup, = root.glob("*.previous")
         self.assertEqual((first.read_bytes(), backup.read_bytes()), (b"new", b"old"))
 
     def test_a_pair_rewrite_keeps_each_targets_permissions(self):
         self.addCleanup(os.umask, os.umask(0o022))
-        root = self.tmp()
-        first, second = root / "one", root / "two"
+        root, first, second = self.pair_paths()
         for modes in ((0o600, 0o600), (0o600, None), (0o664, 0o640)):
             expected = []
             for path, mode in zip((first, second), modes):
@@ -1130,10 +1106,14 @@ def _report_fixture(export, stage, checkpoints=None):
 
 
 class ReportTests(TempDirTestCase):
-    def test_report_entry_points_bind_the_checkpoint_option_and_receipt_inputs_together(self):
+    def report_inputs(self):
         root = self.tmp()
         source = root / "source"
         source.mkdir()
+        return root, source
+
+    def test_report_entry_points_bind_the_checkpoint_option_and_receipt_inputs_together(self):
+        root, source = self.report_inputs()
         (source / "main").write_bytes(b"observations")
         extract, main = atomic_io.report_tool("Test", "test", ("main",), _report_fixture,
                                               prefix=".test-", checkpoints=("saved",))
@@ -1152,9 +1132,7 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(set(doc["input_sha256_after"]), {"main", "saved"})
 
     def test_report_without_checkpoint_support_does_not_forward_or_accept_the_flag(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
         extract, _ = atomic_io.report_tool("Test", "test", (), _report_fixture, prefix=".test-")
         receipt = pickle.loads(pickle.dumps(extract))(source, root / "out")
         self.assertIsNone(receipt["counts"]["snapshots"])
@@ -1162,18 +1140,14 @@ class ReportTests(TempDirTestCase):
             extract(source, root / "more", with_checkpoints=True)
 
     def test_nonfinite_receipt_aborts_publication_and_removes_the_stage(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
         with self.assertRaises(ValueError):
             atomic_io.staged_output(source, root / "out", (), lambda _: {"value": float("nan")},
                                     prefix=".test-")
         self.assertEqual(list(root.iterdir()), [source])
 
     def test_writer_creating_an_empty_output_directory_is_refused(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
         out = root / "out"
 
         def write(_):
@@ -1186,9 +1160,7 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(set(root.iterdir()), {source, out})
 
     def test_report_does_not_follow_a_dangling_destination_link(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
         out = root / "out"
         with refused_symlink(out, root / "absent", "lstat", directory=True):
             with self.assertRaisesRegex(ValueError, "already exists"):
@@ -1198,9 +1170,7 @@ class ReportTests(TempDirTestCase):
     def test_denied_lstat_never_counts_as_absent_output(self):
         for existing in (False, True):
             with self.subTest(existing=existing):
-                root = self.tmp()
-                source = root / "source"
-                source.mkdir()
+                root, source = self.report_inputs()
                 out = root / "out"
                 if existing:
                     out.mkdir()
@@ -1214,9 +1184,7 @@ class ReportTests(TempDirTestCase):
                 self.assertFalse(list(root.glob(".test-*")))
 
     def test_stage_cleanup_failure_preserves_the_writer_error_and_hides_the_stage_path(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
 
         def fail(_):
             raise ValueError("write failed")
@@ -1231,9 +1199,7 @@ class ReportTests(TempDirTestCase):
         self.assertFalse((root / "out").exists())
 
     def test_input_iterator_is_checked_again_after_writing(self):
-        root = self.tmp()
-        source = root / "source"
-        source.mkdir()
+        root, source = self.report_inputs()
         path = source / "file"
         path.write_bytes(b"before")
         receipt = atomic_io.staged_output(source, root / "out", iter(["file"]), lambda _: {},
