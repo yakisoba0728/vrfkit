@@ -1,19 +1,8 @@
-"""Shared export discovery for the tools that read a directory of exports.
+"""Discover exports, listing skipped staging directories and prior copies.
 
-`vrfkit export` builds in `.{out}.vrfkit-staging-{pid}-{nonce}` and renames
-it over `--out` once complete, moving a prior `--out` to
-`.{out}.vrfkit-previous-{pid}-{nonce}` for one rename; a killed run or an
-undeletable backup leaves them behind. A staging directory can hold a
-footerless `fields.parquet` and no manifest, and a `previous` one is a
-complete export that doubles every count read beside its successor, so
-neither is an export.
-
-`is_generated_sibling` is the one definition of those names, matched exactly
-as crates/vrfkit/src/driver/publish.rs builds them (test_export_scan.py reads
-its constants back). Discovery skips them and lists them under
-`skipped_generated_dirs`, always present, so "nothing skipped" reads apart
-from "never ran". A path named explicitly is never filtered. Nothing here
-deletes; the export warns about leftovers when it next writes there.
+The publisher reserves .{out}.vrfkit-{staging|previous}-{pid}-{nonce}.
+For long names it uses "." as out and prefixes the nonce with a decimal tag.
+Explicit paths bypass discovery. Discovery never deletes leftovers.
 """
 from __future__ import annotations
 
@@ -49,9 +38,7 @@ SAMPLED_29 = SAMPLED_26 | SAMPLED_12_10_TO_13_00
 GENERATED_INFIX = ".vrfkit-"
 GENERATED_KINDS = ("staging", "previous")
 
-#: The names in the module docstring. The destination may hold any character,
-#: newlines included; pid and nonce are ASCII digits only: [0-9], since `\d`
-#: also accepts other scripts' digits, which Rust never writes.
+# Destinations may contain newlines. The publisher uses only ASCII digits.
 GENERATED_SIBLING = re.compile(
     r"\A\..+" + re.escape(GENERATED_INFIX)
     + "(?:" + "|".join(map(re.escape, GENERATED_KINDS)) + ")"
@@ -82,10 +69,7 @@ def unfinished_exports(root: Path) -> list[Path]:
 
 def child_exports(parent: Path, marker: str = "fields.parquet", *,
                   include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
-    """Split `parent`'s direct child directories into candidates
-    and generated siblings, the latter listed even when empty (a
-    staging directory killed early may hold nothing yet). Both sorted and
-    unresolved."""
+    """Sorted candidates and generated siblings, including empty staging directories."""
     candidates: list[Path] = []
     skipped: list[Path] = []
     for child in sorted(parent.iterdir()):

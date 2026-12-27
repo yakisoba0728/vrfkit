@@ -1,13 +1,7 @@
-"""What the guard tools share: the export summary's counter lines as one table,
-and the helpers that run vrfkit and resolve a baseline's input.
+"""Standard-library summary parsing and CLI support for corpus guards.
 
-Each row is a line `crates/vrfkit/src/driver/summary.rs` prints, whitespace
-collapsed and `report::` formatters expanded, with one key per placeholder.
-Every regex is anchored on the whole line: free-text lines (`Struct blob err:`,
-`Movement err:`) can quote a label, and `RPCs:` is a suffix of `Truncated
-RPCs:`. A line that is not printed reads as None, never 0.
-
-Standard library only: check_decode_errors_corpus.py runs without pyarrow.
+Anchor each summary.rs line to exclude quoted labels and suffix collisions.
+An absent counter is None, including counters added in later versions.
 """
 from __future__ import annotations
 
@@ -44,17 +38,13 @@ ROUTES = tuple(f"route_children_{name}" for name in (
     "actor_list_actors", "playspace_auth_playspaces", "attach_children",
     "attachment_data_assets"))
 
-# Added with the exact 12.05 FocusProjectiles route. A summary or manifest
-# without them is from an older executable; their absence is never a zero.
+# Exact 12.05 FocusProjectiles route.
 FOCUS_PROJECTILES_COUNTERS = ("route_children_focus_projectiles", "focus_projectiles_empty_trailers",
                               "focus_projectiles_declaration_refusals")
 
-# Added with the AbilityCastsThisRound EffectLocations route: empty deltas whose one
-# extra zero byte was spared. Absent in an older executable's output, never a zero.
+# AbilityCastsThisRound.EffectLocations empty deltas with a trailing zero byte.
 ABILITY_EFFECT_LOCATIONS_COUNTERS = ("ability_effect_locations_empty_trailers",)
 
-# Added with the ActorListTransitionContext.Actors and
-# PlayspaceComponent.AuthPlayspaces single-object array routes.
 _ACTOR_ARRAYS = (("ActorListActors", "actor_list_actors"),
                  ("PlayspaceAuthPlayspaces", "playspace_auth_playspaces"))
 _ATTACHMENT_ARRAYS = (("AttachChildren", "attach_children"),
@@ -64,9 +54,7 @@ SINGLE_OBJECT_ARRAY_COUNTERS = tuple(
     for suffix in ("_empty_trailers", "_declaration_refusals")
 )
 
-# Current native ComponentDataStream counters. A baseline, summary or manifest
-# carrying any legacy tail/trailer name is refused; its numbers are never
-# interpreted as native envelope data.
+# Reject legacy ComponentDataStream tail and trailer counters on native envelopes.
 MOVEMENT_COUNTERS = tuple("movement_component_" + name for name in (
     "streams", "complete", "errors", "empty", "envelopes", "payload_bytes",
     "unused_bits", "input_headers", "discrepancy_headers"))

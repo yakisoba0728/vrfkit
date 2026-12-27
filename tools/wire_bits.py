@@ -1318,11 +1318,7 @@ class _PendingSelection:
 
 
 class PendingRows(_PendingSelection):
-    """A sparse filter to collect during a wider scan, then drain once.
-
-    A missing mask selects no rows. Rows matching multiple filters share
-    a dict and must be treated as read-only.
-    """
+    """Drain once after a shared scan. Overlapping filters share read-only dicts."""
     def __iter__(self):
         while self._rows:
             yield self._rows.popleft()
@@ -1368,11 +1364,7 @@ def _with_presence(batch, columns, presence, *, allow_missing=False):
 
 
 class PendingTuples(_PendingSelection):
-    """Retain a dense secondary selection in Arrow until the primary scan ends.
-
-    The reader adds these columns to its projection. If the projected buffers
-    exceed the budget, discard them and let the caller repeat the scan.
-    """
+    """Retain projected buffers until drained. On overflow discard all and require a rescan."""
     def __init__(self, mask, columns, *, limit_bytes, presence=None):
         super().__init__(mask)
         self.columns = tuple(columns)
@@ -1518,35 +1510,25 @@ def require_projection(source, columns, *, optional=False):
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
                   as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=(),
                   fill_missing=()):
-    """(physical row ordinal, row) for each row of a Parquet file where
-    `mask(batch)` holds; the filter runs in Arrow, before any row dict.
+    """Yield physical ordinals and rows after filtering batches in Arrow.
 
-    `window=(column, low, high)` skips every row group whose statistics prove
-    the column has no value in [low, high) (either bound may be None). The
-    caller's `mask` must already reject rows outside the window: the skip only
-    saves reading them, and ordinals still count the skipped rows.
+    window=(column, low, high) skips groups outside [low, high) by statistics.
+    Either bound may be None. The mask must still reject out-of-range rows.
+    With probe_columns, the mask first tests those columns alone in each
+    group. Both optimizations preserve ordinals. Use smaller batches to limit
+    memory on wide tables.
 
-    `probe_columns` first reads only those required columns per row group and skips a
-    group whose `mask` matches no row there; `mask` must only read those
-    columns in that pass. It halves work for a selective predicate on a large
-    table with one column dictionary. Smaller `batch_size` limits the live
-    projected columns for wide rows. `as_tuple` yields each row as a tuple in
-    the requested column order. A missing column on a selected batch is an
-    error in this mode because it would shift every following value.
-    Set `require_columns` to True to check the projection even on an empty
-    result, or pass the required subset alongside optional columns.
-    `text_columns` also checks the types of specific labels before filtering.
-    For old exports, `fill_missing` lists optional columns to append as
-    nulls before the main mask and projection. Probes and required columns
-    still need real data. By default, missing optional dict keys are omitted.
+    require_columns=True checks all columns before scanning, or supply just
+    the required names. text_columns checks label types. Missing optional
+    keys are omitted from dicts. Tuple rows require every projected column
+    and follow projection order.
+    fill_missing supplies null columns before the main mask and projection.
+    Probes and required columns always need actual data.
 
-    For presence=(label, names), append one Boolean indicating whether any
-    of those optional columns has a non-null value. The mask sees the input
-    columns and the result retains only this flag alongside the projection.
-    For a full scan, pass PendingRows or PendingTuples filters in collect.
-    PendingTuples columns widen the scan without adding keys to primary
-    row dicts. They can share a tuple or presence projection because their
-    filters run on the original columns. Drain them after the iterator.
+    presence=(label, names) appends a flag for any non-null named value.
+    The mask sees the original data. Drain collect filters after a full scan.
+    A missing filter selects nothing. PendingTuples widens only the scan and
+    supports both tuple and presence projections.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
