@@ -7,13 +7,12 @@ import math
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening, class_changed
 from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
-                       read_parquet, require_checkpoint_keys, require_projection, require_u32_keys,
+                       projected_file, read_parquet, require_checkpoint_keys, require_u32_keys,
                        rows_at, selected_batches, uint32_column)
 
 
@@ -143,8 +142,7 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     def selected(name, columns, *, as_tuple=False):
         path = export / ("checkpoint_" + name + ".parquet")
         keys = ["checkpoint_index", *columns]
-        with pq.ParquetFile(path, pre_buffer=False) as source:
-            require_projection(source, keys)
+        with projected_file(path, keys) as source:
             for ordinal, batch, keep in selected_batches(
                     source, [*keys, "checkpoint_id"], mask, probe_columns=["checkpoint_index"]):
                 checkpoint_labels(batch, labels, keep)
@@ -266,9 +264,8 @@ class Movement:
         path = export / "movement.parquet"
         columns = list(cls.INTS + cls.FLOATS)
         if queries is None:
-            with pq.ParquetFile(path, pre_buffer=False) as source:
+            with projected_file(path, columns) as source:
                 schema, size = source.schema_arrow, source.metadata.num_rows
-                require_projection(source, columns)
                 # On the writer's fixed-width non-nullable schema, build the
                 # final NumPy arrays directly and release each input batch.
                 types = {name: np.uint32 if name in cls.INTS else np.float32 for name in columns}
@@ -290,8 +287,7 @@ class Movement:
         targets = {a: np.array(sorted(ts), dtype=np.int64) for a, ts in points.items()}
         batches, ordinals = [], []
         offset = last_packet = last_time = 0
-        with pq.ParquetFile(path, pre_buffer=False) as source:
-            require_projection(source, columns)
+        with projected_file(path, columns) as source:
             for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
                 if not len(batch):
                     continue

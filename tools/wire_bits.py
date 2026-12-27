@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
@@ -1192,17 +1193,21 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     return selected.values(), conflicts
 
 
-def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
-    """{column: values} of the rows of a Parquet file where `mask(batch)`
-    holds, in physical order; the filter runs in Arrow, batch by batch, so only
-    selected rows are ever Python objects. Check label types before filtering
-    and integer keys on selected rows. Only nullable_u32 allows a missing key."""
-    out = {name: [] for name in columns}
-    columns = list(out)  # A repeated projection still has one list per name.
+@contextmanager
+def projected_file(path, columns, *, text_columns=()):
+    """Open one file without read-ahead and check required names even on empty inputs."""
     with pq.ParquetFile(path, pre_buffer=False) as source:
         require_projection(source, columns)
         if text_columns:
             require_text_columns(source.schema_arrow, *text_columns)
+        yield source
+
+
+def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
+    """Collect selected column values in physical order. Only nullable_u32 permits null keys."""
+    out = {name: [] for name in columns}
+    columns = list(out)  # A repeated projection still has one list per name.
+    with projected_file(path, columns, text_columns=text_columns) as source:
         for _, batch, selected in selected_batches(source, columns, mask):
             hits = batch.filter(selected)
             if not hits.num_rows:

@@ -10,12 +10,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import repeat
 
-import pyarrow.parquet as pq
-
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (InputError, checkpoint_groups, checkpoint_labels, column_rows, column_values,
-                       remember_checkpoint, require_projection, require_text_columns,
-                       uint32_column)
+                       projected_file, remember_checkpoint, require_text_columns, uint32_column)
 
 
 @dataclass
@@ -87,8 +84,7 @@ def population_table(export, name, columns, checkpoint, labels):
     """Read a registry table with an optional snapshot ID in reduced exports."""
     keys = ["checkpoint_index", *columns] if checkpoint else list(columns)
     name = f"checkpoint_{name}" if checkpoint else name
-    with pq.ParquetFile(export / f"{name}.parquet", pre_buffer=False) as source:
-        require_projection(source, keys)
+    with projected_file(export / f"{name}.parquet", keys) as source:
         table = source.read(columns=[*keys, "checkpoint_id"] if checkpoint else keys, use_threads=False)
     if checkpoint:
         checkpoint_labels(table, labels)

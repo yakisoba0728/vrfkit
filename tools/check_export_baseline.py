@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 
 import summary_counters as sc
 from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, load_manifest, sha256_file
-from wire_bits import column_rows, read_parquet, require_projection, uint32_column
+from wire_bits import column_rows, projected_file, read_parquet, uint32_column
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
@@ -165,8 +165,7 @@ MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
 
 def _main_guids(path):
     rows, duplicates, missing = {}, 0, 0
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, MAIN_GUID_COLUMNS)
+    with projected_file(path, MAIN_GUID_COLUMNS) as source:
         _check_guid_schema(source.schema_arrow, MAIN_GUID_COLUMNS)
         for batch in source.iter_batches(columns=list(MAIN_GUID_COLUMNS), use_threads=False):
             for key in ("net_guid", "outer_net_guid"):

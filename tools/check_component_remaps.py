@@ -185,14 +185,11 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     skipped. Streamed in Arrow batches, projecting only the two columns.
     """
     import pyarrow as pa
-    import pyarrow.parquet as pq
-    from wire_bits import require_projection, require_text_columns, text_mask
+    from wire_bits import projected_file, text_mask
 
     out, cnc_bare = {}, {}
-    with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
-        columns = ["group_path", "field_name"]
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, *columns)
+    columns = ["group_path", "field_name"]
+    with projected_file(export_dir / "fields.parquet", columns, text_columns=columns) as source:
         for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
             grouped = pa.table({
                 "group": batch.column("group_path"),

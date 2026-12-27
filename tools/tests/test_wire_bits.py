@@ -1194,12 +1194,17 @@ class ParquetHelperTests(TempDirTestCase):
         with self.subTest("secondary"), self.assertRaisesRegex(ValueError, "presence"):
             wire.PendingTuples(use, ["v"], limit_bytes=512, presence=presence)
 
-    def test_optional_projections_do_not_collapse_duplicate_input_names(self):
-        path = self.tmp() / "ambiguous.parquet"
+    @staticmethod
+    def _ambiguous_inputs(path):
         for count in (0, 1):
             table = pa.Table.from_arrays([pa.array([value][:count], pa.uint32()) for value in (1, 10, 20)],
                                          names=["v", "actor", "actor"])
             pq.write_table(table, path)
+            yield count
+
+    def test_optional_projections_do_not_collapse_duplicate_input_names(self):
+        path = self.tmp() / "ambiguous.parquet"
+        for count in self._ambiguous_inputs(path):
             mask = lambda batch: wire.pc.equal(batch.column("v"), 1)
             for columns in (None, ["v", "actor"], ["v", "actor", "missing"]):
                 with self.subTest(count=count, columns=columns), self.assertRaisesRegex(KeyError, "ambiguous.*actor"):
@@ -1219,11 +1224,16 @@ class ParquetHelperTests(TempDirTestCase):
 
     def test_full_table_reads_cannot_turn_duplicate_columns_into_one_value(self):
         path = self.tmp() / "duplicate.parquet"
-        for count in (0, 1):
-            table = pa.Table.from_arrays([pa.array([value][:count], pa.uint32()) for value in (1, 10, 20)],
-                                         names=["v", "actor", "actor"])
-            pq.write_table(table, path)
+        for count in self._ambiguous_inputs(path):
             self.assertEqual(wire.read_parquet(path, columns=["v"]).to_pydict(), {"v": [1][:count]})
+            with retained_parquet_readers() as readers:
+                for name, error in (("actor", KeyError), ("missing", KeyError), ("v", ValueError)):
+                    with self.assertRaisesRegex(error, name), wire.projected_file(path, [name], text_columns=[name]):
+                        self.fail("accepted invalid label")
+                with wire.projected_file(path, ["v"]) as source:
+                    self.assertEqual(source.metadata.num_rows, count)
+                self.assertEqual(len(readers), 4)
+                self.assertTrue(all(reader.closed for reader in readers))
             for columns in (None, ["v", "actor"], ["actor"]):
                 with self.subTest(count=count, columns=columns), self.assertRaisesRegex(KeyError, "ambiguous.*actor"):
                     wire.read_parquet(path, columns=columns)
