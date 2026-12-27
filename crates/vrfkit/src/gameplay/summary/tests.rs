@@ -1121,6 +1121,7 @@ mod reward_ledger {
         for (pairs, expected) in [
             (vec![], None),
             (vec![(10, 0)], None),
+            (vec![(2, 8)], None),
             (vec![(10, 12)], None),
             (vec![(10, 8), (10, 8), (10, 9)], Some(10)),
             (vec![(10, 8), (12, 8), (10, 8), (14, 9)], None),

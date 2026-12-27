@@ -563,3 +563,58 @@ fn invalid_unrelated_owner_is_deferred_and_the_first_purchase_owner_cannot_be_re
     f.item(12, 4, 2);
     assert_eq!(f.collect(), Err(Error::Reference));
 }
+
+#[test]
+fn owner_controllers_cannot_be_static_or_certify_themselves() {
+    for (slot, actor) in [(2, 2), (3, 6)] {
+        for controller in [actor, 21] {
+            let mut f = Fixture::recent();
+            f.rows[slot] = owner(actor, controller, 1);
+            assert_eq!(f.collect(), Err(Error::Reference));
+        }
+        let mut f = Fixture::recent();
+        f.rows[slot] = owner(actor, 0, 1);
+        f.info(10, 0, &[(1, 1)]);
+        assert_eq!(
+            f.collect().unwrap().snapshots()[0].player_state_net_guid,
+            None
+        );
+    }
+}
+
+#[test]
+fn a_shared_controller_cannot_join_an_info_actor_to_itself() {
+    let mut f = Fixture::recent();
+    f.rows[3].actor_net_guid = 2;
+    f.info(10, 0, &[(1, 1)]);
+    for row in &mut f.rows[4..] {
+        row.actor_net_guid = 2;
+    }
+    let h = f.collect().unwrap();
+    assert_eq!(h.snapshots()[0].owner_info_net_guid, 2);
+    assert_eq!(h.snapshots()[0].player_state_net_guid, None);
+    assert_eq!(h.coverage.snapshots_without_player, 1);
+}
+
+#[test]
+fn purchase_references_are_distinct_from_both_source_ids() {
+    for id in [12, 30, 31] {
+        for handle in [2, 4, 11] {
+            let mut f = Fixture::recent();
+            if handle == 11 {
+                f.rows.push(owner(12, id, 1));
+                f.item(12, 4, 2);
+            } else {
+                f.item(12, handle, id);
+            }
+            if id == 31 && handle == 2 {
+                assert_eq!(
+                    f.collect().unwrap().purchases()[0].purchaseable_net_guid,
+                    Some(31)
+                );
+            } else {
+                assert_eq!(f.collect(), Err(Error::Reference));
+            }
+        }
+    }
+}

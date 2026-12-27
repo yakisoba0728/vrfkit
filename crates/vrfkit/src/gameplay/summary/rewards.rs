@@ -164,7 +164,10 @@ impl Builder {
         for owner in self.info_owners.get(&info)? {
             if let Some(states) = self.owner_states.get(owner) {
                 let &candidate = states.first()?;
-                if states.len() != 1 || joined.is_some_and(|prior| prior != candidate) {
+                if candidate == info
+                    || states.len() != 1
+                    || joined.is_some_and(|prior| prior != candidate)
+                {
                     return None;
                 }
                 joined = Some(candidate);
