@@ -16,6 +16,48 @@ pub use vrf_testkit::replay::*;
 pub use vrf_testkit::*;
 use vrfkit::SchemaError;
 
+pub fn replay_frames(frames: &[u8]) -> Vec<u8> {
+    let mut data = replay_preamble();
+    data.extend(chunk(1, &replay_data(frames, frames.len())));
+    data
+}
+
+pub fn schema_limits(groups: usize, slots: usize) -> vrfkit::SchemaLimits {
+    vrfkit::SchemaLimits::default()
+        .with_max_groups(groups)
+        .with_max_field_slots(slots)
+}
+
+#[track_caller]
+pub fn assert_limit(
+    error: &(dyn Error + 'static),
+    resource: &'static str,
+    requested: usize,
+    limit: usize,
+) {
+    assert_eq!(
+        schema_cause(error),
+        Some(&SchemaError::ResourceLimit {
+            resource,
+            requested,
+            limit
+        })
+    );
+}
+
+pub fn accept_event(_: vrfkit::ReplayEvent<'_>) -> Result<(), std::convert::Infallible> {
+    Ok(())
+}
+
+pub fn record_events(
+    out: &mut Vec<String>,
+) -> impl FnMut(vrfkit::ReplayEvent<'_>) -> Result<(), std::convert::Infallible> {
+    move |event| {
+        out.push(format!("{event:?}"));
+        Ok(())
+    }
+}
+
 pub fn unknown_event_chunk() -> Vec<u8> {
     let mut event = Vec::new();
     add_fstring(&mut event, "synthetic-event");
@@ -58,6 +100,21 @@ pub struct Run {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+impl Run {
+    #[track_caller]
+    pub fn expect_code(self, code: i32) -> Self {
+        assert_eq!(self.code, Some(code), "{}\n{}", self.stdout, self.stderr);
+        self
+    }
+}
+
+#[cfg(feature = "export")]
+pub fn export(path: &Path, out: &Path, flags: &[&str]) -> Run {
+    let mut args = vec!["export", path_arg(path), "--out", path_arg(out)];
+    args.extend_from_slice(flags);
+    vrfkit(&args)
 }
 
 pub fn vrfkit(args: &[&str]) -> Run {

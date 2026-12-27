@@ -7,7 +7,6 @@ mod common;
 mod index;
 
 use std::convert::Infallible;
-use std::error::Error;
 
 use common::*;
 use vrfkit::{
@@ -63,17 +62,15 @@ fn legacy_and_default_options_skip_even_malformed_snapshots() {
     let data = input_with_checkpoint(&[0xde, 0xad]);
     let mut legacy_events = Vec::new();
     let legacy = ReplayReader
-        .read(&data, |event| {
-            legacy_events.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read(&data, record_events(&mut legacy_events))
         .unwrap();
     let mut default_events = Vec::new();
     let default = ReplayReader
-        .read_with_options(&data, ReadOptions::default(), |event| {
-            default_events.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read_with_options(
+            &data,
+            ReadOptions::default(),
+            record_events(&mut default_events),
+        )
         .unwrap();
     assert_eq!(legacy_events, default_events);
     assert_eq!(format!("{legacy:?}"), format!("{default:?}"));
@@ -81,7 +78,7 @@ fn legacy_and_default_options_skip_even_malformed_snapshots() {
     assert_eq!(legacy.checkpoints.chunks, 0);
     assert!(
         ReplayReader
-            .read_with_options(&data, options(), |_| Ok::<(), Infallible>(()))
+            .read_with_options(&data, options(), accept_event)
             .is_err()
     );
 }
@@ -89,9 +86,7 @@ fn legacy_and_default_options_skip_even_malformed_snapshots() {
 #[test]
 fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
     let packet = unresolved_packet();
-    let mut data = replay_preamble();
-    let frames = frame(9.0, &[], 0, &[&packet]);
-    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    let mut data = replay_frames(&frame(9.0, &[], 0, &[&packet]));
     for (path, time) in [("SnapshotA", 3.0), ("SnapshotB", 1.0)] {
         // Deliberately reuse the wire ID: the observed index disambiguates it.
         data.extend(chunk(
@@ -302,17 +297,11 @@ fn file_input_callbacks_equal_slice_with_reused_payload_and_record_buffers() {
     std::fs::write(&path, &data).unwrap();
     let mut expected = Vec::new();
     let memory = ReplayReader
-        .read_with_options(&data, options(), |event| {
-            expected.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read_with_options(&data, options(), record_events(&mut expected))
         .unwrap();
     let mut actual = Vec::new();
     let file = ReplayReader
-        .read_path_with_options(&path, options(), |event| {
-            actual.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read_path_with_options(&path, options(), record_events(&mut actual))
         .unwrap();
     assert_eq!(actual, expected);
     assert_eq!(format!("{file:?}"), format!("{memory:?}"));
@@ -324,8 +313,7 @@ fn file_input_callbacks_equal_slice_with_reused_payload_and_record_buffers() {
 fn checkpoint_and_main_partials_finish_in_their_own_namespaces() {
     let packet = unfinished_partial_packet();
     let frames = frame(1.0, &[], 0, &[&packet]);
-    let mut data = replay_preamble();
-    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    let mut data = replay_frames(&frames);
     for index in 0..2 {
         data.extend(chunk(2, &checkpoint(index, &checkpoint_tables(&frames), 0)));
     }
@@ -364,6 +352,23 @@ fn checkpoint_and_main_partials_finish_in_their_own_namespaces() {
     assert_eq!(result.network.unfinished_partials, 1);
 }
 
+#[track_caller]
+fn same_failure(
+    path: &std::path::Path,
+    data: &[u8],
+    options: ReadOptions,
+) -> ReadError<Infallible> {
+    let memory = ReplayReader
+        .read_with_options(data, options, accept_event)
+        .unwrap_err();
+    let file = ReplayReader
+        .read_path_with_options(path, options, accept_event)
+        .unwrap_err();
+    assert_eq!(memory.to_string(), file.to_string());
+    assert_eq!(format!("{memory:?}"), format!("{file:?}"));
+    memory
+}
+
 #[test]
 fn first_structural_failure_follows_file_order_even_with_main_prefetch() {
     let bad_checkpoint = chunk(2, &checkpoint(0, &[0xde, 0xad], 0));
@@ -380,13 +385,7 @@ fn first_structural_failure_follows_file_order_even_with_main_prefetch() {
             data.extend(bytes);
         }
         std::fs::write(&path, &data).unwrap();
-        let memory = ReplayReader
-            .read_with_options(&data, options(), |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        let file = ReplayReader
-            .read_path_with_options(&path, options(), |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        assert_eq!(memory.to_string(), file.to_string());
+        let memory = same_failure(&path, &data, options());
         assert!(
             memory.to_string().starts_with(if checkpoint_first {
                 "checkpoint checkpoint0:"
@@ -398,9 +397,7 @@ fn first_structural_failure_follows_file_order_even_with_main_prefetch() {
     }
 }
 
-/// The bad chunk above decompresses and fails later in the walk; this one
-/// fails inside decompression, which the file path runs on its prefetch
-/// thread. That thread's error must arrive, not "decompression thread stopped".
+// A prefetched decode failure must survive the worker's exit.
 #[test]
 fn prefetch_decompression_failure_matches_the_slice_path() {
     let mut body = Vec::new();
@@ -415,23 +412,15 @@ fn prefetch_decompression_failure_matches_the_slice_path() {
     let path = dir.join("input.vrf");
     std::fs::write(&path, &data).unwrap();
     for options in [ReadOptions::default(), options()] {
-        let memory = ReplayReader
-            .read_with_options(&data, options, |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        let file = ReplayReader
-            .read_path_with_options(&path, options, |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        assert_eq!(memory.to_string(), file.to_string());
+        let memory = same_failure(&path, &data, options);
         assert!(
             memory.to_string().contains("uncompressed replay data"),
             "{memory}"
         );
-        assert!(!file.to_string().contains("thread stopped"), "{file}");
+        assert!(!memory.to_string().contains("thread stopped"), "{memory}");
     }
 }
 
-/// A frame or container failure inside a snapshot carries the snapshot's
-/// identity; the same frame failure in the main stream stays bare.
 #[test]
 fn snapshot_structural_failures_carry_checkpoint_identity() {
     let packet = unresolved_packet();
@@ -439,8 +428,7 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
     frames.push(0xff);
     let mut unparsed = replay_preamble();
     unparsed.extend(chunk(2, &[1, 0]));
-    let mut main = replay_preamble();
-    main.extend(chunk(1, &replay_data(&frames, frames.len())));
+    let main = replay_frames(&frames);
     let dir = scratch("reader-checkpoints", "snapshot-identity");
     let path = dir.join("input.vrf");
     let mut short_archive = checkpoint(7, &[1, 2, 3], 0);
@@ -463,13 +451,7 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
         ),
     ] {
         std::fs::write(&path, &data).unwrap();
-        let memory = ReplayReader
-            .read_with_options(&data, options(), |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        let file = ReplayReader
-            .read_path_with_options(&path, options(), |_| Ok::<(), Infallible>(()))
-            .unwrap_err();
-        assert_eq!(memory.to_string(), file.to_string());
+        let memory = same_failure(&path, &data, options());
         assert!(memory.to_string().starts_with(prefix), "{memory}");
         let ReadError::Replay(ReplayError::Checkpoint {
             checkpoint_index,
@@ -500,7 +482,7 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
         );
     }
     let bare = ReplayReader
-        .read_with_options(&main, options(), |_| Ok::<(), Infallible>(()))
+        .read_with_options(&main, options(), accept_event)
         .unwrap_err();
     assert!(
         matches!(bare, ReadError::Replay(ReplayError::Frame(_))),
@@ -586,15 +568,11 @@ fn checkpoint_schema_limits_are_independent_and_keep_the_typed_cause() {
     let mut data = input_with_checkpoint(&snapshot("First", &[]));
     data.extend(chunk(2, &checkpoint(1, &snapshot("Second", &[]), 0)));
     let limits = ReadOptions::default()
-        .with_schema_limits(
-            SchemaLimits::default()
-                .with_max_groups(1)
-                .with_max_field_slots(2),
-        )
+        .with_schema_limits(schema_limits(1, 2))
         .with_checkpoints(true);
     assert_eq!(
         ReplayReader
-            .read_with_options(&data, limits, |_| Ok::<(), Infallible>(()))
+            .read_with_options(&data, limits, accept_event)
             .unwrap()
             .checkpoints
             .chunks,
@@ -604,26 +582,10 @@ fn checkpoint_schema_limits_are_independent_and_keep_the_typed_cause() {
         .read_with_options(
             &data,
             limits.with_schema_limits(limits.schema_limits.with_max_field_slots(1)),
-            |_| Ok::<(), Infallible>(()),
+            accept_event,
         )
         .unwrap_err();
-    let mut source: Option<&(dyn Error + 'static)> = Some(&error);
-    let mut found = None;
-    while let Some(current) = source {
-        if let Some(schema) = current.downcast_ref::<SchemaError>() {
-            found = Some(schema);
-            break;
-        }
-        source = current.source();
-    }
-    assert_eq!(
-        found,
-        Some(&SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: 2,
-            limit: 1
-        })
-    );
+    assert_limit(&error, "field slots", 2, 1);
 }
 
 #[test]
