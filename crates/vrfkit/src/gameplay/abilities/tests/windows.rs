@@ -1,21 +1,17 @@
 use super::*;
+use Error::{Actor, Baseline, Declaration, Health, Window};
 
 #[test]
 fn reject_damaged_child_projection_or_parent_without_returning_a_prefix() {
     for variant in 0..19 {
         let mut f = Fixture::new();
-        let end = f.add(array(1, [(0, cast(2.))])) as usize;
-        let child = |h| {
+        let end = f.add(first_slot(cast(2.))) as usize;
+        let [scalar, label, vector, statistic, owner] = [16, 15, 10, 14, 3].map(|h| {
             f.fields
                 .iter()
                 .position(|r| r.handle == h && r.group_path.as_ref() == window::GROUP)
                 .unwrap()
-        };
-        let scalar = child(16);
-        let label = child(15);
-        let vector = child(10);
-        let statistic = child(14);
-        let owner = child(3);
+        });
         let rows = &mut f.fields;
         match variant {
             0 => rows[scalar].value = FieldValue::F64(-2.),
@@ -42,7 +38,12 @@ fn reject_damaged_child_projection_or_parent_without_returning_a_prefix() {
             17 => rows[end].object_net_guid = Some(2),
             _ => rows.swap(scalar, statistic),
         }
-        assert!(f.collect().is_err(), "variant {variant}");
+        let error = match variant {
+            11 | 13 => Declaration,
+            12 | 17 => Actor,
+            _ => Window,
+        };
+        assert_eq!(f.collect(), Err(error), "variant {variant}");
     }
 }
 
@@ -51,7 +52,7 @@ fn blank_array_deltas_keep_only_the_measured_extra_terminator() {
     let mut delta = array(1, []);
     delta.int_packed(0);
     let mut f = Fixture::new();
-    f.add(array(1, [(0, cast(2.))]));
+    f.add(first_slot(cast(2.)));
     f.add(one(9, delta.clone()));
     f.add(one(13, one(18, delta.clone())));
     let h = f.collect().unwrap();
@@ -74,9 +75,9 @@ fn blank_array_deltas_keep_only_the_measured_extra_terminator() {
         one(9, too_long),
     ] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(1.))]));
+        f.add(first_slot(cast(1.)));
         f.add(bits);
-        assert!(f.collect().is_err());
+        assert_eq!(f.collect(), Err(Window));
     }
 }
 
@@ -90,53 +91,43 @@ fn reject_empty_elements_missing_positions_or_noncanonical_order_and_sizes() {
     dup.push((12, amount(0.)));
     let mut nan = initial();
     nan[4].1 = amount(f32::NAN);
-    for bits in [
-        long,
-        array(17, []),
-        array(1, [(0, Vec::new())]),
-        array(1, [(1, initial())]),
-        array(2, [(1, initial())]),
-        array(2, [(0, initial())]),
-        array(1, [(0, shuffled)]),
-        array(1, [(0, dup)]),
-        array(1, [(0, nan)]),
-        array(1, [(0, initial()), (0, initial())]),
-        one(20, amount(0.)),
+    for (bits, error) in [
+        (long, Window),
+        (array(17, []), Window),
+        (array(1, [(0, Vec::new())]), Window),
+        (array(1, [(1, initial())]), Window),
+        (array(2, [(1, initial())]), Baseline),
+        (array(2, [(0, initial())]), Baseline),
+        (array(1, [(0, shuffled)]), Window),
+        (array(1, [(0, dup)]), Window),
+        (array(1, [(0, nan)]), Window),
+        (array(1, [(0, initial()), (0, initial())]), Window),
+        (one(20, amount(0.)), Window),
     ] {
         let mut f = Fixture::new();
         f.add(bits);
-        assert!(f.collect().is_err());
+        assert_eq!(f.collect(), Err(error));
     }
 }
 
 #[test]
 fn branch_and_every_present_declaration_have_to_match() {
-    for (branch, checksum, success) in [
-        ("11.06", 2902927578, true),
-        ("12.02", 1046360960, false),
-        ("12.03", 1046360960, true),
-        ("12.03", 2902927578, false),
-        ("13.11", 2902927578, false),
-        ("13.12", 1046360960, false),
+    let unsupported = Health(health::Error::Unsupported);
+    for (branch, checksum, error) in [
+        ("11.06", 2902927578, None),
+        ("12.02", 1046360960, Some(Declaration)),
+        ("12.03", 1046360960, None),
+        ("12.03", 2902927578, Some(Declaration)),
+        ("13.11", 2902927578, Some(Declaration)),
+        ("13.12", 1046360960, Some(unsupported)),
     ] {
         let mut f = Fixture::new();
-        f.fields.truncate(1); // The test does not need a version-specific spawn slot.
+        f.fields.truncate(1);
         f.summary.metadata.header.replay_version.branch = format!("++Ares-Core+release-{branch}");
         let name = window::signature(14, false).unwrap().0;
-        assert!(
-            f.cache
-                .set_field_on_group(
-                    1,
-                    NetFieldExport {
-                        handle: 14,
-                        name: name.into(),
-                        compatible_checksum: checksum
-                    }
-                )
-                .unwrap()
-        );
-        f.add(array(1, [(0, initial())]));
-        assert_eq!(f.collect().is_ok(), success, "{branch} {checksum}");
+        crate::gameplay::tests::set_field(&mut f.cache, 1, 14, name, checksum);
+        f.add(first_slot(initial()));
+        assert_eq!(f.collect().err(), error, "{branch} {checksum}");
     }
 
     for payload in [
@@ -148,9 +139,9 @@ fn branch_and_every_present_declaration_have_to_match() {
         let mut v = initial();
         let mut e = effect(0.);
         e[1].1 = payload;
-        v.push((13, array(1, [(0, e)])));
-        f.add(array(1, [(0, v)]));
-        assert!(f.collect().is_err());
+        v.push((13, first_slot(e)));
+        f.add(first_slot(v));
+        assert_eq!(f.collect(), Err(Window));
     }
 }
 
@@ -186,12 +177,8 @@ fn require_a_complete_read_with_ordered_rounds_and_all_selected_routes() {
         assert_eq!(f.collect(), Err(Error::Round));
     }
     let mut f = Fixture::new();
-    f.summary
-        .wire_counts
-        .as_mut()
-        .unwrap()
-        .get_mut(Route::MultiContents)
-        .observed += 1;
+    let counts = f.summary.wire_counts.as_mut().unwrap();
+    counts.get_mut(Route::MultiContents).observed += 1;
     assert_eq!(f.collect(), Err(Error::Incomplete));
 }
 
@@ -201,8 +188,8 @@ fn invalid_account_or_subsequent_misplaced_form_claim_never_leaves_an_earlier_li
     let mut bad = account(12, "b");
     bad.field_name = None;
     f.fields.push(bad);
-    f.add(array(1, [(0, initial())]));
-    assert_eq!(f.collect(), Err(Error::Actor));
+    f.add(first_slot(initial()));
+    assert_eq!(f.collect(), Err(Actor));
     const PAWN: &str = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C";
     for kind in [OWNER, INSTIGATOR] {
         let mut f = Fixture::new();
@@ -212,7 +199,7 @@ fn invalid_account_or_subsequent_misplaced_form_claim_never_leaves_an_earlier_li
         let mut wrong = field(32, PAWN, kind, 0);
         wrong.handle = 12;
         f.fields.push(wrong);
-        assert!(matches!(f.collect(), Err(Error::Actor)));
+        assert_eq!(f.collect(), Err(Actor));
     }
 }
 
@@ -229,31 +216,31 @@ fn an_empty_nonzero_delta_needs_the_measured_branch_capacity_and_terminator() {
         one(13, one(18, cleared)),
     ] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(1.))]));
+        f.add(first_slot(cast(1.)));
         f.add(bits);
-        assert_eq!(f.collect(), Err(Error::Window));
+        assert_eq!(f.collect(), Err(Window));
     }
 }
 
 #[test]
 fn terminal_layout_must_cover_unused_members_too() {
-    for (branch, last, success) in [
-        ("13.01", 12, true),
-        ("13.01", 17, true),
-        ("13.01", 19, false),
-        ("13.02", 12, false),
-        ("13.11", 17, false),
-        ("13.11", 20, true),
+    for (branch, last, error) in [
+        ("13.01", 12, None),
+        ("13.01", 17, None),
+        ("13.01", 19, Some(Declaration)),
+        ("13.02", 12, Some(Declaration)),
+        ("13.11", 17, Some(Declaration)),
+        ("13.11", 20, None),
     ] {
         let mut f = Fixture::schema(|g| g.fields[last + 1..].fill(None));
         f.fields.truncate(1);
         f.summary.metadata.header.replay_version.branch = format!("++Ares-Core+release-{branch}");
-        f.add(array(1, [(0, initial())]));
-        assert_eq!(f.collect().is_ok(), success, "{branch} {last}");
+        f.add(first_slot(initial()));
+        assert_eq!(f.collect().err(), error, "{branch} {last}");
     }
     for gap in [9, 10, 13, 14, 17, 19] {
         let mut f = Fixture::schema(|g| g.fields[gap] = None);
-        f.add(array(1, [(0, initial())]));
-        assert_eq!(f.collect(), Err(Error::Declaration));
+        f.add(first_slot(initial()));
+        assert_eq!(f.collect(), Err(Declaration));
     }
 }

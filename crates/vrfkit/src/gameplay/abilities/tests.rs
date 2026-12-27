@@ -1,5 +1,4 @@
-//! Start with artificial array bits, let the ordinary sink project the
-//! children and then give the same callbacks to the ability reader.
+//! Exercise the ordinary sink and ability reader with synthetic arrays.
 
 mod effects;
 mod healing;
@@ -51,8 +50,12 @@ fn array(capacity: u32, writes: impl IntoIterator<Item = (u32, Members)>) -> Bit
     bits
 }
 
+fn first_slot(members: Members) -> BitWriter {
+    array(1, [(0, members)])
+}
+
 fn one(h: u32, bits: BitWriter) -> BitWriter {
-    array(1, [(0, vec![(h, bits)])])
+    first_slot(vec![(h, bits)])
 }
 
 fn amount(n: f32) -> BitWriter {
@@ -105,11 +108,8 @@ fn cast(total: f32) -> Members {
     let mut members = initial();
     members.insert(6, (9, one(10, point())));
     let mut e = effect(total);
-    e.push((
-        18,
-        array(1, [(0, vec![(19, guid(12)), (20, amount(total))])]),
-    ));
-    members.push((13, array(1, [(0, e)])));
+    e.push((18, first_slot(vec![(19, guid(12)), (20, amount(total))])));
+    members.push((13, first_slot(e)));
     members
 }
 
@@ -302,7 +302,7 @@ impl Fixture {
 #[test]
 fn actual_sink_children_preserve_ordinals_and_only_written_values_change() {
     let mut f = Fixture::new();
-    let parent = f.add(array(1, [(0, cast(5.))]));
+    let parent = f.add(first_slot(cast(5.)));
     let next = f.add(target(0.));
     let last = f.add(one(12, unpack(&0_i32.to_le_bytes())));
     let h = f.collect().unwrap();
@@ -362,12 +362,12 @@ fn actual_sink_children_preserve_ordinals_and_only_written_values_change() {
 #[test]
 fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() {
     let mut f = Fixture::new();
-    f.add(array(1, [(0, cast(4.))]));
+    f.add(first_slot(cast(4.)));
     let mut second = initial();
-    second.push((13, array(1, [(0, effect(4.))])));
-    f.add(array(1, [(0, second)]));
+    second.push((13, first_slot(effect(4.))));
+    f.add(first_slot(second));
     f.add(array(0, []));
-    f.add(array(1, [(0, initial())]));
+    f.add(first_slot(initial()));
     let h = f.collect().unwrap();
     assert_eq!(h.updates[2].frames, 2..2);
     assert_eq!(h.coverage.empty_updates, 1);
@@ -383,14 +383,14 @@ fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() 
 
     for clear in [true, false] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         if clear {
             f.add(array(0, []));
             f.add(target(4.));
         } else {
             let mut full = initial();
             full.push((13, one(16, amount(5.))));
-            f.add(array(1, [(0, full)]));
+            f.add(first_slot(full));
         }
         assert_eq!(f.collect(), Err(Error::Baseline));
     }
@@ -400,7 +400,7 @@ fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() 
 fn equal_identifiers_match_by_rank_from_the_end_and_follow_positions() {
     let mut f = Fixture::new();
     f.add(array(2, [(0, cast(2.)), (1, cast(6.))]));
-    f.add(array(1, [(0, cast(7.))]));
+    f.add(first_slot(cast(7.)));
     let h = f.collect().unwrap();
     assert_eq!(
         h.casts,
@@ -426,7 +426,7 @@ fn equal_identifiers_match_by_rank_from_the_end_and_follow_positions() {
 fn ambiguous_effect_or_target_never_supplies_a_predecessor() {
     for duplicate_effect in [false, true] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         let mut e = effect(4.);
         let vals = vec![(19, guid(12)), (20, amount(4.))];
         let mut targets = vec![(0, vals.clone())];
@@ -439,7 +439,7 @@ fn ambiguous_effect_or_target_never_supplies_a_predecessor() {
             effects.push((1, e))
         }
         f.add(one(13, array(effects.len() as u32, effects)));
-        f.add(array(1, [(0, cast(5.))]));
+        f.add(first_slot(cast(5.)));
         let h = f.collect().unwrap();
         assert_eq!(h.changes.len(), if duplicate_effect { 4 } else { 3 });
         for change in &h.changes[1..] {
@@ -468,7 +468,7 @@ fn player_and_body_are_independent_and_only_earlier_claims_count() {
             3 => f.fields.push(field(2, HERO, PLAYER, 0)),
             _ => f.fields[0].time_ms = 1200,
         }
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         if let Some(row) = later {
             f.fields.push(row)
         }
@@ -514,7 +514,7 @@ fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
             row.raw_bits = Some(vec![0].into());
         }
         f.fields.extend(writes);
-        f.add(array(1, [(0, cast(1.))]));
+        f.add(first_slot(cast(1.)));
         if owner & 1 != 0 {
             assert_eq!(f.collect(), Err(Error::Actor));
             continue;
@@ -631,7 +631,7 @@ fn statistic_identity_requires_the_code_full_table_and_wire_key() {
 #[test]
 fn statistics_queries_retain_unknown_labels_and_sparse_changes() {
     let mut f = Fixture::bound();
-    f.add(array(1, [(0, cast(2.))]));
+    f.add(first_slot(cast(2.)));
     f.add(target(3.));
     f.add(one(13, one(15, text(window::GLOBAL, "HealingDone"))));
     let h = f.collect().unwrap();
@@ -657,14 +657,14 @@ fn statistics_queries_retain_unknown_labels_and_sparse_changes() {
 fn empty_targets_are_a_change_once_and_replacement_drops_presence() {
     let mut f = Fixture::new();
     let mut start = initial();
-    start.push((13, array(1, [(0, effect(4.))])));
-    f.add(array(1, [(0, start.clone())]));
+    start.push((13, first_slot(effect(4.))));
+    f.add(first_slot(start.clone()));
     f.add(one(13, one(18, array(0, []))));
     f.add(one(13, one(18, array(0, []))));
     f.add(one(12, unpack(&3_i32.to_le_bytes())));
-    f.add(array(1, [(0, start)]));
+    f.add(first_slot(start));
     f.add(one(13, array(0, [])));
-    f.add(array(1, [(0, initial())]));
+    f.add(first_slot(initial()));
     let h = f.collect().unwrap();
     assert!(h.changes().iter().map(|c| c.frame).eq([0, 1, 4]));
     for c in &h.changes()[1..] {
@@ -691,7 +691,7 @@ fn trimming_an_effect_drops_target_presence_before_an_append() {
     with_targets.push((18, array(0, [])));
     let mut start = initial();
     start.push((13, array(2, [(0, effect(3.)), (1, with_targets)])));
-    f.add(array(1, [(0, start)]));
+    f.add(first_slot(start));
     f.add(one(13, one(16, amount(4.))));
     f.add(one(13, array(2, [(1, second)])));
     let h = f.collect().unwrap();
@@ -706,7 +706,7 @@ pub(crate) fn example_cast(phase: u8, offset: f32) -> (History, crate::gameplay:
     let mut members = cast(1.);
     members[3] = (6, unpack(&[phase]));
     members[4] = (7, amount(offset));
-    f.add(array(1, [(0, members)]));
+    f.add(first_slot(members));
     let h = f.collect().unwrap();
     let declaration = h.rounds()[0];
     let round = PlayedRound {

@@ -106,7 +106,7 @@ fn saved_components_cannot_supply_each_others_baselines_or_overwrite_claims() {
         let mut f = Fixture::new();
         match kind {
             0 => {
-                f.add(array(1, [(0, initial())]));
+                f.add(first_slot(initial()));
                 f.add(array(0, []));
             }
             1 => {
@@ -122,7 +122,12 @@ fn saved_components_cannot_supply_each_others_baselines_or_overwrite_claims() {
                 f.fields[1].compatible_checksum = None;
             }
         }
-        assert!(saved(&f).is_err(), "{kind}");
+        let error = match kind {
+            0 | 1 => Error::Baseline,
+            4 => Error::Incomplete,
+            _ => Error::Actor,
+        };
+        assert_eq!(saved(&f), Err(error), "kind {kind}");
     }
     let mut f = Fixture::new();
     f.add(array(0, []));
@@ -137,7 +142,7 @@ fn saved_components_cannot_supply_each_others_baselines_or_overwrite_claims() {
 fn one_snapshot_declaration_prefix_is_not_a_live_branch_exception() {
     let mut f = Fixture::schema(|g| g.fields[13..].fill(None));
     f.summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.02".into();
-    f.add(array(1, [(0, initial())]));
+    f.add(first_slot(initial()));
     let s = saved(&f).unwrap();
     assert_eq!(s.frames().len(), 1);
     assert!(s.frames()[0].source.is_some());
@@ -174,8 +179,9 @@ fn streaming_snapshot_checks_index_id_counts_and_prior_failure() {
 fn snapshot_comparison_uses_the_last_same_component_update_and_completed_player() {
     let snapshot = saved(&snapshot_fixture()).unwrap();
     let mut f = Fixture::new();
-    f.add(array(2, [(0, cast(1.)), (1, initial())]));
-    f.add(array(2, [(0, cast(5.)), (1, initial())]));
+    for total in [1., 5.] {
+        f.add(array(2, [(0, cast(total)), (1, initial())]));
+    }
     let h = f.collect().unwrap();
     assert_eq!(h.update_at(2, 4, 999), None);
     assert_eq!(h.update_at(2, 6, 1000), None);
@@ -220,7 +226,7 @@ fn location_destroyed_effect_presence_and_different_identities_are_separate() {
     let mut f = Fixture::new();
     let mut a = cast(5.);
     a[1].1 = unpack(&[3]);
-    f.add(array(1, [(0, a)]));
+    f.add(first_slot(a));
     let h = f.collect().unwrap();
     let m = h.compare_snapshot(&snapshot).next().unwrap();
     assert_eq!(
@@ -233,7 +239,7 @@ fn location_destroyed_effect_presence_and_different_identities_are_separate() {
 fn real_zero_clock_matches_but_a_non_finite_clock_on_either_side_is_refused() {
     fn at_zero() -> Fixture {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, initial())]));
+        f.add(first_slot(initial()));
         f.events = vec![round(0, 0)];
         f.summary.frame_times = Some(crate::FrameTimeRange::at(0));
         for row in &mut f.fields {
