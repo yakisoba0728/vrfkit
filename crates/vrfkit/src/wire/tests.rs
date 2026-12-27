@@ -704,6 +704,7 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
             ("InitialDuration", 1370668337),
             ("StartNetMovementTime", 2358118895),
             ("BlindConfig", 4121438116),
+            ("CausingActor", 2370661694),
         ];
         if swap {
             members.swap(2, 3);

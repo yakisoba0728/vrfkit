@@ -1,12 +1,6 @@
-//! Which checksum-gated structured-array routes a replay branch admits.
-//!
-//! A [`MeasuredArrayRoute`] expands one exact (group, parent, checksum) identity
-//! into additive child rows and types children through handle-keyed member
-//! tables, so where a build moved a member the route refuses (counted) or
-//! leaves children untyped: the gate is per build AND per route. A route is
-//! admitted only where it was observed on that build's replays with every array
-//! counter at zero and an independent decoder matched every child; unobserved
-//! is not verified and stays off. Measurements: docs/LEGACY_BUILD_SUPPORT.md.
+//! Per-branch admissions for checksum-gated structured arrays.
+
+use vrf_decode::continuous_effects::Layout as EffectLayout;
 
 /// Which walker can accept this declaration. An RPC parameter or nested
 /// member must never become a flattened property on a checksum match.
@@ -161,15 +155,18 @@ impl NestedArrayLayout {
 pub(crate) struct ArrayRoutePlan {
     routes: MeasuredArrayRoutes,
     layout: NestedArrayLayout,
+    pub(super) effects: Option<EffectLayout>,
 }
 
 impl ArrayRoutePlan {
-    /// An unknown branch admits no measured route and keeps the legacy layout.
+    pub(super) const NONE: Self = Self {
+        routes: MeasuredArrayRoutes::NONE,
+        layout: NestedArrayLayout::Legacy,
+        effects: None,
+    };
+
     pub(crate) fn for_branch(branch: &str) -> Self {
-        Self::pinned(branch).unwrap_or(Self {
-            routes: MeasuredArrayRoutes::NONE,
-            layout: NestedArrayLayout::Legacy,
-        })
+        Self::pinned(branch).unwrap_or(Self::NONE)
     }
 
     /// Each supported branch selects both a wire layout and a positive list
@@ -199,6 +196,7 @@ impl ArrayRoutePlan {
         ]);
         const CHARACTERS: MeasuredArrayRoutes = COMMON.with(&[
             KillData,
+            ActiveBlinds,
             RequestedIgnoreActors,
             FocusProjectiles,
             ActorListActors,
@@ -213,10 +211,7 @@ impl ArrayRoutePlan {
         // The two OwnerExclusivePlayerInfo arrays use different handles before 12.04.
         const OWNER: MeasuredArrayRoutes =
             SELECTED.with(&[AllPlayersObfuscatedPlayerInformation, TrackedRewards]);
-        // Through 12.04 the SourceID and EffectID handles are swapped.
-        // Later 12.x builds have a hardcoded SourceID with a different width.
-        const BLINDS: MeasuredArrayRoutes = OWNER.with(&[ActiveBlinds]);
-        const FULL: MeasuredArrayRoutes = BLINDS.with(&[Path, Visible]);
+        const FULL: MeasuredArrayRoutes = OWNER.with(&[Path, Visible]);
 
         // Include Path and Visible only where the samples carried them.
         let (layout, routes) = match branch {
@@ -234,7 +229,7 @@ impl ArrayRoutePlan {
             "++Ares-Core+release-12.04"
             | "++Ares-Core+release-12.05"
             | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-12.09" => (Legacy, OWNER.with(&[Path, Visible])),
+            | "++Ares-Core+release-12.09" => (Legacy, FULL),
             "++Ares-Core+release-12.06" | "++Ares-Core+release-12.07" => {
                 (Legacy, OWNER.with(&[Visible]))
             }
@@ -253,7 +248,11 @@ impl ArrayRoutePlan {
             | "++Ares-Core+release-china-13.11" => (Release1310, FULL),
             _ => return None,
         };
-        Some(Self { layout, routes })
+        Some(Self {
+            layout,
+            routes,
+            effects: EffectLayout::for_branch(branch),
+        })
     }
 
     /// Only the newer connection parent is expanded into child rows.
@@ -380,6 +379,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         FocusProjectiles,
         ActorListActors,
         PlayspaceAuthPlayspaces,
@@ -389,6 +389,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
         ActorListActors,
@@ -400,19 +401,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
-        ProjectilePath,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
-    /// 12.04, 12.05, 12.08 and 12.09 admit every structured route except ActiveBlinds.
-    const B1204: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
+        ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
         ActorListActors,
@@ -426,6 +415,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         FocusProjectiles,
         ActorListActors,
         PlayspaceAuthPlayspaces,
@@ -453,12 +443,12 @@ mod tests {
         ("++Ares-Core+release-12.01", B1109),
         ("++Ares-Core+release-12.02", B1109),
         ("++Ares-Core+release-12.03", B1109),
-        ("++Ares-Core+release-12.04", B1204),
-        ("++Ares-Core+release-12.05", B1204),
+        ("++Ares-Core+release-12.04", ALL),
+        ("++Ares-Core+release-12.05", ALL),
         ("++Ares-Core+release-12.06", B1207),
         ("++Ares-Core+release-12.07", B1207),
-        ("++Ares-Core+release-12.08", B1204),
-        ("++Ares-Core+release-12.09", B1204),
+        ("++Ares-Core+release-12.08", ALL),
+        ("++Ares-Core+release-12.09", ALL),
         ("++Ares-Core+release-12.10", FIXTURE),
         ("++Ares-Core+release-12.11", FIXTURE),
         ("++Ares-Core+release-13.00", FIXTURE),

@@ -19,3 +19,33 @@ pub(crate) const DOWNED_BASE: &str =
     "/Script/ShooterGame.LifeStateEventsComponent:MulticastReceivePlayerDownedEvent_Base";
 pub(crate) const DOWNED_POINT: &str =
     "/Script/ShooterGame.LifeStateEventsComponent:MulticastReceivePlayerDownedEvent_Point";
+
+/// Complete ActiveBlinds element declarations, in physical handle order from 3.
+pub(crate) const fn blind_members(source_first: bool) -> [(&'static str, u32); 9] {
+    const SOURCE: (&str, u32) = ("SourceID", 4_130_766_059);
+    const EFFECT: (&str, u32) = ("EffectID", 3_321_413_110);
+    [
+        ("BlindId", 2_836_858_544),
+        if source_first { SOURCE } else { EFFECT },
+        if source_first { EFFECT } else { SOURCE },
+        ("bLocalEffect", 2_802_682_995),
+        ("bTransient", 815_378_154),
+        ("InitialDuration", 1_370_668_337),
+        ("StartNetMovementTime", 2_358_118_895),
+        ("BlindConfig", 4_121_438_116),
+        ("CausingActor", 2_370_661_694),
+    ]
+}
+
+pub(crate) fn declares(
+    group: &vrf_schema::NetFieldExportGroup,
+    start: u32,
+    fields: &[(&str, u32)],
+) -> bool {
+    fields.iter().enumerate().all(|(i, &(name, crc))| {
+        start
+            .checked_add(i as u32)
+            .and_then(|handle| group.get_field(handle))
+            .is_some_and(|f| f.name == name && f.compatible_checksum == crc)
+    })
+}

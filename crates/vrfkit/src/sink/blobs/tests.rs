@@ -1,8 +1,9 @@
 use super::rules::{LEAF_RULES, Leaf, LeafDecision, NESTED_RULES, leaf_rule};
 use super::single_object::single_object_array_spec;
 use super::*;
+use crate::sink::measured_routes::MeasuredArrayRoutes;
 use crate::sink::test_fixtures::Rig;
-use crate::sink::{ArrayRoutePlan, ExportStats, MeasuredArrayRoutes, RecordBuffers};
+use crate::sink::{ArrayRoutePlan, ExportStats, RecordBuffers};
 use std::sync::Arc;
 use vrf_bitio::BitReader;
 use vrf_decode::{ArrayDecodeStats, FieldType};
@@ -69,6 +70,16 @@ const BLIND_MEMBERS: [(u32, &str, u32); 9] = [
     (10, "BlindConfig", 4_121_438_116),
     (11, "CausingActor", 2_370_661_694),
 ];
+
+fn blind_declarations(source_first: bool) -> [(u32, &'static str, u32); 9] {
+    let mut members = BLIND_MEMBERS;
+    if source_first {
+        members[1].0 = 5;
+        members[2].0 = 4;
+        members.swap(1, 2);
+    }
+    members
+}
 
 /// A row's four typed columns.
 fn values(row: &FieldRecord) -> (Option<i64>, Option<f64>, Option<bool>, Option<&str>) {
@@ -176,7 +187,7 @@ fn export_array(
     let parent_handle = match identity.1 {
         "FocusProjectiles" => 45,
         "Actors" => 1,
-        "AuthPlayspaces" | "VisibleCharacterOverrides" => 2,
+        "AuthPlayspaces" | "VisibleCharacterOverrides" | "ActiveBlinds" => 2,
         "AttachChildren" => 4,
         "AttachmentDataAssets" => 19,
         _ => 0,
@@ -1856,8 +1867,86 @@ fn active_blinds_changed_member_declaration_retains_only_raw_parent() {
     assert_eq!(stats.array_leaf_decode_errors, 1);
 }
 
-/// `EffectID` is an `int64` (see `LEAF_RULES`): bit 63 set is a
-/// negative ID, not an overflow a `UInt64` read would refuse.
+#[test]
+fn indexed_blinds_use_physical_handles_and_preserve_sparse_nulls() {
+    for (release, first) in [
+        ("11.06", true),
+        ("12.04", true),
+        ("12.05", false),
+        ("12.09", false),
+    ] {
+        let build = format!("++Ares-Core+release-{release}");
+        let members = blind_declarations(first);
+        let source = (if first { 4 } else { 5 }, {
+            let mut bits = vec![true];
+            bits.int_packed(0);
+            bits
+        });
+        let effect = (if first { 5 } else { 4 }, unpack(&19i64.to_le_bytes()));
+        let fields = if first {
+            [source, effect]
+        } else {
+            [effect, source]
+        };
+        for patch in [one_element(&fields), one_leaf(11, &packed(0))] {
+            let (rows, stats) = export_array(BLINDS, &members, &patch, Some(&build));
+            let (parent, children) = rows.fields.split_last().unwrap();
+            assert_eq!(stats.route_children_active_blinds, children.len() as u64);
+            assert_eq!(parent.raw_bits.as_deref(), Some(pack(&patch).as_slice()));
+            assert_eq!(parent.handle, 2);
+            if children.len() == 2 {
+                let source = &children[usize::from(!first)];
+                let effect = &children[usize::from(first)];
+                assert_eq!(
+                    source.field_name.as_deref(),
+                    Some("ActiveBlinds[0].SourceID")
+                );
+                assert_eq!((source.bit_count, source.value_str()), (9, Some("0")));
+                assert_eq!((effect.bit_count, effect.value_i64()), (64, Some(19)));
+                for (row, (handle, raw)) in children.iter().zip(&fields) {
+                    assert_eq!(row.handle, *handle);
+                    assert_eq!(row.raw_bits.as_deref(), Some(pack(raw).as_slice()));
+                    assert_eq!(row.compatible_checksum, None);
+                }
+            } else {
+                assert_eq!(children.len(), 1);
+                assert_eq!((children[0].handle, children[0].value_i64()), (11, Some(0)));
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_blinds_require_complete_declarations_and_measured_source() {
+    let branch = Some("++Ares-Core+release-12.04");
+    let members = blind_declarations(true);
+    let mut wrong = members;
+    wrong[3].2 += 1;
+    let patch = one_leaf(11, &packed(0));
+    for leaves in [&members[1..], &BLIND_MEMBERS[..], &wrong[..]] {
+        let (rows, stats) = export_array(BLINDS, leaves, &patch, branch);
+        assert_eq!(rows.fields.len(), 1);
+        assert_eq!(stats.array_leaf_refusals, 1);
+    }
+    let mut other_index = vec![true];
+    other_index.int_packed(1);
+    for (handle, bits, branch) in [
+        (3, patch.clone(), branch),
+        (2, one_leaf(4, &other_index), branch),
+        (2, one_leaf(4, &[false; 297]), branch),
+        (2, one_leaf(5, &[false; 9]), branch),
+        (2, patch, Some("++Ares-Core+release-12.10")),
+    ] {
+        let (rows, stats) = export_array_at(handle, BLINDS, &members, &bits, branch);
+        assert_eq!(stats.route_children_active_blinds, 0);
+        assert_eq!(rows.fields.len(), 1);
+        assert_eq!(
+            rows.fields[0].raw_bits.as_deref(),
+            Some(pack(&bits).as_slice())
+        );
+    }
+}
+
 #[test]
 fn active_blinds_effect_id_is_signed() {
     let (valid, stats) = export_array(
@@ -2292,7 +2381,17 @@ fn legacy_branches_expand_only_their_admitted_routes() {
             let Some((identity, leaf, bits)) = case_for(route) else {
                 continue;
             };
-            let (records, stats) = export_array(identity, &[leaf], &bits, branch);
+            let members;
+            let leaves = if route == MeasuredArrayRoute::ActiveBlinds {
+                let first = branch
+                    .and_then(vrf_decode::continuous_effects::Layout::for_branch)
+                    .is_some_and(|layout| layout.source_first());
+                members = blind_declarations(first);
+                &members[..]
+            } else {
+                std::slice::from_ref(&leaf)
+            };
+            let (records, stats) = export_array(identity, leaves, &bits, branch);
             let at = format!("{branch:?} {route:?}");
             // One child, counted on its own route alone. The fields are read
             // directly, in `ALL` order: `route_children` would read back any

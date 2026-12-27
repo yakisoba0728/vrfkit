@@ -125,6 +125,12 @@ impl Layout {
         self.source_first
     }
 
+    /// Name representation shared by stop commands, active effects and blinds.
+    #[must_use]
+    pub fn source_id(self) -> EffectSource {
+        self.source
+    }
+
     fn source(self, r: &mut BitReader<'_>, index: u32) -> Result<(), Error> {
         fixed(r, index, self.source.bit_count())?;
         self.source.read(r)

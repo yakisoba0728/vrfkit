@@ -5,7 +5,7 @@ use super::{
     AbilityTuning, AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value,
 };
 use crate::FieldRecord;
-use crate::groups::ARES_INVENTORY;
+use crate::groups::{ARES_INVENTORY, declares};
 use vrf_bitio::BitReader;
 use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
 use vrf_decode::input_event::Layout as InputLayout;
@@ -227,14 +227,6 @@ pub(super) fn parameter(row: &FieldRecord) -> Option<Route> {
         "NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer" => Some(Route::ForceCleanup),
         name => life::parameter(name),
     }
-}
-
-fn declares(group: &NetFieldExportGroup, start: u32, fields: &[Signature]) -> bool {
-    fields.iter().enumerate().all(|(i, &(name, crc))| {
-        group
-            .get_field(start + i as u32)
-            .is_some_and(|f| f.name == name && f.compatible_checksum == crc)
-    })
 }
 
 fn words(group: &NetFieldExportGroup, first: u32, checksums: &[u32; 4]) -> bool {

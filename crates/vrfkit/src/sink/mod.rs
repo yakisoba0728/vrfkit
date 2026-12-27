@@ -48,7 +48,7 @@ use vrf_schema::{FxHashMap, NetGuidCache};
 use field_names::FieldNameMemo;
 use intern::NameInterner;
 pub(crate) use measured_routes::ArrayRoutePlan;
-use measured_routes::{MeasuredArrayRoute, MeasuredArrayRoutes, NestedArrayLayout};
+use measured_routes::MeasuredArrayRoute;
 use paths::{BlockPathMemo, ChannelArchetype};
 
 static TABLE: OverlayTable = OverlayTable::with_handles(&OVERLAY_TABLE, &OVERLAY_HANDLE_TABLE);
@@ -726,12 +726,7 @@ pub struct ExportSink<'a> {
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
-    /// The checksum-gated structured-array routes this replay's branch admits.
-    /// See [`measured_routes`]; empty until `enable_measured_array_routes`.
-    measured_array_routes: MeasuredArrayRoutes,
-    /// The nested-array member layout family this replay's branch is pinned to
-    /// ([`NestedArrayLayout`]); legacy until `enable_measured_array_routes`.
-    nested_array_layout: NestedArrayLayout,
+    array_routes: ArrayRoutePlan,
     checkpoint_block_scope: Option<(CheckpointIdentity, u64, u32)>,
 
     // -- per-content-block context (set by on_content_block) ----------------
@@ -784,8 +779,7 @@ impl<'a> ExportSink<'a> {
             mode: SinkMode::Rows,
             schema_error: None,
             packet_field_bytes: 0,
-            measured_array_routes: MeasuredArrayRoutes::NONE,
-            nested_array_layout: NestedArrayLayout::Legacy,
+            array_routes: ArrayRoutePlan::NONE,
             checkpoint_block_scope: None,
             current_channel: 0,
             current_actor_guid: 0,
@@ -803,18 +797,17 @@ impl<'a> ExportSink<'a> {
     /// Admit a replay's routes and layout, resolved once by
     /// [`ArrayRoutePlan::for_branch`] rather than per packet.
     pub(crate) fn set_array_routes(&mut self, plan: ArrayRoutePlan) {
-        self.measured_array_routes = plan.routes();
-        self.nested_array_layout = plan.layout();
+        self.array_routes = plan;
     }
 
     /// Whether this replay uses the member layouts measured on 13.10 and later.
     fn release_1310_layouts(&self) -> bool {
-        self.nested_array_layout.is_release_1310()
+        self.array_routes.layout().is_release_1310()
     }
 
     /// Whether `route` may expand its parent in this replay.
     fn admits(&self, route: MeasuredArrayRoute) -> bool {
-        self.measured_array_routes.admits(route)
+        self.array_routes.routes().admits(route)
     }
 
     pub(super) fn enable_checkpoint_block_context(

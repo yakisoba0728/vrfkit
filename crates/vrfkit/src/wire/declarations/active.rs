@@ -124,37 +124,17 @@ pub(super) fn blinds(
     raw: &[u8],
 ) -> Result<Value, Error> {
     const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
-    const SOURCE: Signature = ("SourceID", 4_130_766_059);
-    const EFFECT: Signature = ("EffectID", 3_321_413_110);
     require(
         row.actor_net_guid & 1 == 0
             && row.value.is_none()
             && source_component(cache, row, PATH, |name| name == "BlindManagerComponent"),
     )?;
-    let ids = if plan.effects.source_first() {
-        [SOURCE, EFFECT]
-    } else {
-        [EFFECT, SOURCE]
-    };
     let update = plan.effects.decode_blinds(raw, row.bit_count)?;
     if !update.writes.is_empty() {
-        require(declares(group, 4, &ids))?;
+        let members = crate::groups::blind_members(plan.effects.source_first());
+        require(declares(group, 3, &members))?;
     }
     for write in &update.writes {
-        for handle in write.handles() {
-            let sig = match handle {
-                3 => ("BlindId", 2_836_858_544),
-                4 | 5 => continue,
-                6 => ("bLocalEffect", 2_802_682_995),
-                7 => ("bTransient", 815_378_154),
-                8 => ("InitialDuration", 1_370_668_337),
-                9 => ("StartNetMovementTime", 2_358_118_895),
-                10 => ("BlindConfig", 4_121_438_116),
-                11 => ("CausingActor", 2_370_661_694),
-                _ => return Err(Error::Declaration),
-            };
-            require(declares(group, handle, &[sig]))?;
-        }
         if let Some(guid) = write.blind_config_net_guid {
             require(
                 cache
