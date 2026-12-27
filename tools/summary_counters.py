@@ -446,9 +446,15 @@ def read(text: str, wanted) -> dict[str, int | None]:
     return out
 
 
-OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
-                     "overlay_not_in_table", "overlay_no_field_name")
-SUMMARY_SINK_ZERO = tuple("overlay_decode_errors" if k == "overlay_decoded_err" else k for k in SINK_ZERO)
+OVERLAY_SUMMARY = {
+    "overlay_decoded_ok": "overlay_decoded_ok",
+    "overlay_decoded_err": "overlay_decode_errors",
+    "overlay_raw_or_skip": "overlay_raw_skip",
+    "overlay_not_in_table": "overlay_not_in_table",
+    "overlay_no_field_name": "overlay_no_field_name",
+}
+OVERLAY_PARTITION = tuple(OVERLAY_SUMMARY.values())
+SUMMARY_SINK_ZERO = tuple(OVERLAY_SUMMARY.get(k, k) for k in SINK_ZERO)
 SUMMARY_NET_ZERO = (*NET_ZERO, "rpc_payloads_lost")
 
 

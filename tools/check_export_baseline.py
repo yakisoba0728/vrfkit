@@ -379,10 +379,12 @@ def _compare_guids(entries, main_rows, duplicates):
 
 def _sink(*keys):
     """A MANIFEST_CHECKS pick for `quality.sink[key]` and its checkpoint twin."""
+    summary = {key: sc.OVERLAY_SUMMARY.get(key, key) for key in keys}
+
     def pick(quality, checkpoints):
-        values = {key: quality["sink"][key] for key in keys}
+        values = {name: quality["sink"][key] for key, name in summary.items()}
         if checkpoints:
-            values.update({"cp_" + key: quality["checkpoints"]["sink"][key] for key in keys})
+            values.update({"cp_" + name: quality["checkpoints"]["sink"][key] for key, name in summary.items()})
         return values
     return pick
 
@@ -404,6 +406,7 @@ MANIFEST_CHECKS = (
     ("tracked rewards opaque-empty", _sink("tracked_rewards_opaque_empty_variants")),
     ("targeting world-location", _sink("targeting_world_locations_decoded")),
     ("sink component/opaque tally", _sink(*SINK_TALLY_KEYS)),
+    ("overlay bucket", _sink(*sc.OVERLAY_SUMMARY)),
     ("frame-skip", _frames),
     ("checkpoint trailing-bytes", lambda quality, checkpoints: {
         "cp_trailing_bytes": quality["checkpoints"]["checkpoint_trailing_bytes"]}
@@ -484,7 +487,9 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     if code != 0:
         raise SystemExit(f"export failed (exit {code}): {sc.tail(text, 5, 400)}")
     pinned = COUNTERS + (CHECKPOINT_COUNTERS if checkpoints else ())
-    counters = sc.read(text, pinned)
+    # Compare the checkpoint buckets without adding keys to the stored baseline.
+    extra = tuple("cp_" + k for k in sc.OVERLAY_PARTITION) if checkpoints else ()
+    counters = sc.read(text, (*pinned, *extra))
     try:
         parquet = parquet_shape(
             out_dir, PARQUET_FILES + (CHECKPOINT_PARQUET_FILES if checkpoints else ()), sha=True)

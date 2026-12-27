@@ -604,7 +604,10 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         misreports, and on dropped checkpoint actor rows."""
         literals = sum(isinstance(d[3], str) for d in DECLARATIONS)
         indices = len(DECLARATIONS) - literals
-        summary = (f"Reward opaque: 0 empty variants\nCheckpoint reward opaque: 0 empty variants\n"
+        summary = ("Decoded OK: 0\nDecode errors: 0\nRaw/Skip: 0\nNot in table: 0\nNo field name: 0\n"
+                   "Overlay: 0 decoded / 0 errors / 0 raw-skip / 0 not-in-table / 0 unnamed / "
+                   "0 conflicts / 0 effect blobs\n"
+                   "Reward opaque: 0 empty variants\nCheckpoint reward opaque: 0 empty variants\n"
                    f"Target locations: 0 array children\nCheckpoint targets: 0 array children\n"
                    "  Frame skips:      0 external blobs / 0 external bytes / 0 game-specific bytes\n"
                    "  Checkpoint frame skips: 0 external blobs / 0 external bytes"
@@ -648,7 +651,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    f"GUID entries: {len(DECLARATIONS)}\n"
                    f"GUID paths: {literals} literals / {indices} indices / {indices} resolved\n")
         sink = {"tracked_rewards_opaque_empty_variants": 0, "targeting_world_locations_decoded": 0,
-                "movement_rpc_errors": 0, **dict.fromkeys(guard.SINK_TALLY_KEYS, 0)}
+                "movement_rpc_errors": 0, **dict.fromkeys((*guard.SINK_TALLY_KEYS, *OVERLAYS), 0)}
         frames = {f"frame_{key}": 0 for key in guard.FRAME_SKIP_KEYS}
         manifest = {"quality": {"sink": sink, **frames, "checkpoints": dict(
             sink=sink, checkpoint_actor_rows_dropped=0, checkpoint_trailing_bytes=0,
@@ -731,16 +734,24 @@ CP_FRAMES = {"external_data_blobs": 1, "external_data_bytes": 4, "game_specific_
              "non_finite_times": 8}
 
 
+OVERLAYS = ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
+            "overlay_not_in_table", "overlay_no_field_name")
+PRINTED = ("overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
+           "overlay_not_in_table", "overlay_no_field_name")
+
+
 def manifest_quality():
-    return {"sink": dict(MAIN_SINK, movement_rpc_errors=0),
+    return {"sink": dict(MAIN_SINK, **dict(zip(OVERLAYS, (70, 0, 3, 18, 9))), movement_rpc_errors=0),
             **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
-            "checkpoints": {"sink": dict(CP_SINK, movement_rpc_errors=0),
+            "checkpoints": {"sink": dict(CP_SINK, **dict(zip(OVERLAYS, (11, 1, 8, 5, 0))), movement_rpc_errors=0),
                             **checkpoint_quality(),
                             "checkpoint_trailing_bytes": 14,
                             **{f"checkpoint_frame_{k}": v for k, v in CP_FRAMES.items()}}}
 
 
 AGREEING_COUNTERS = {**MAIN_SINK, **{"cp_" + k: v for k, v in CP_SINK.items()},
+                     **dict(zip(PRINTED, (70, 0, 3, 18, 9))),
+                     **{"cp_" + k: n for k, n in zip(PRINTED, (11, 1, 8, 5, 0))},
                      **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
                      **{f"cp_frame_{k}": v for k, v in CP_FRAMES.items()},
                      "cp_trailing_bytes": 14}
@@ -749,6 +760,22 @@ AGREEING_COUNTERS = {**MAIN_SINK, **{"cp_" + k: v for k, v in CP_SINK.items()},
 class ManifestCheckTests(TempDirTestCase):
     """Each MANIFEST_CHECKS count must equal the summary's in both passes,
     zeros included, and be a count the manifest actually holds."""
+
+    def test_each_overlay_bucket_is_checked_even_when_the_total_agrees(self):
+        for prefix in ("", "cp_"):
+            for key, printed in zip(OVERLAYS, PRINTED, strict=True):
+                with self.subTest(scope=prefix, key=key):
+                    quality = manifest_quality()
+                    scope = quality["checkpoints"] if prefix else quality
+                    scope["sink"][key] += 1
+                    self.assertIn(f"manifest {prefix}{printed}=", self.errors(quality, AGREEING_COUNTERS))
+            quality = manifest_quality()
+            sink = (quality["checkpoints"] if prefix else quality)["sink"]
+            sink["overlay_not_in_table"] -= 1
+            sink["overlay_raw_or_skip"] += 1
+            errors = self.errors(quality, AGREEING_COUNTERS)
+            self.assertIn(f"manifest {prefix}overlay_not_in_table=", errors)
+            self.assertIn(f"manifest {prefix}overlay_raw_skip=", errors)
 
     def test_focus_manifest_counts_cannot_be_missing_or_disagree_with_the_summary(self):
         for checkpoint in (False, True):
@@ -845,6 +872,8 @@ class ManifestCheckTests(TempDirTestCase):
                  ("checkpoints", "sink", "targeting_world_locations_decoded")),
                 ("sink component/opaque tally",
                  ("checkpoints", "sink", "movement_component_unused_bits")),
+                ("overlay bucket", ("sink", "overlay_decoded_err")),
+                ("overlay bucket", ("checkpoints", "sink", "overlay_no_field_name")),
                 ("frame-skip", ("frame_external_data_bytes",)),
                 ("checkpoint trailing-bytes", ("checkpoints", "checkpoint_trailing_bytes"))):
             for value in (None, True, -1, "0", 0.0, "absent", guard.sc.U64_MAX + 1):
@@ -1257,6 +1286,11 @@ Event rows: 1
 NetGUID rows: 1
 Actor opens: 1
 Actor closes: 0
+Decoded OK: 0
+Decode errors: 0
+Raw/Skip: 0
+Not in table: 0
+No field name: 0
 Reward opaque: 0 empty variants
 Target locations: 0 array children
 Frame skips: 0 external blobs / 0 external bytes / 0 game-specific bytes
@@ -1309,7 +1343,7 @@ Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effe
                 "stage.mkdir()\n"
                 "for name in ('actors', 'fields', 'movement', 'net_guids', 'events', 'partials'):\n"
                 "    pq.write_table(pa.table({'value': [1]}), stage / (name + '.parquet'))\n"
-                f"sink = {dict.fromkeys(guard.SINK_TALLY_KEYS, 0)!r}\n"
+                f"sink = {dict.fromkeys((*guard.SINK_TALLY_KEYS, *OVERLAYS), 0)!r}\n"
                 "sink.update(tracked_rewards_opaque_empty_variants=0, targeting_world_locations_decoded=0, movement_rpc_errors=0)\n"
                 f"quality = {dict.fromkeys(('frame_' + k for k in guard.FRAME_SKIP_KEYS), 0)!r}\n"
                 "quality['sink'] = sink\n"
