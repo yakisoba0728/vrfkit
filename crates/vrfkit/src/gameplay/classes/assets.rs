@@ -23,6 +23,7 @@ impl Asset {
             "/Game/Characters/_Core/Equippable_Unarmed.Equippable_Unarmed_C" => Other("Unarmed"),
             "/Game/Equippables/Melee/Ability_Melee_Base.Ability_Melee_Base_C" => Other("Melee"),
             "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C" => Other("Spike"),
+            "/Game/Equippables/Bomb/Bomb_Defuser.Bomb_Defuser_C" => Other("Defuser"),
             "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C" => Sidearm("Classic"),
             "/Game/Equippables/Guns/Sidearms/Slim/SawedOffShotgun.SawedOffShotgun_C" => Sidearm("Shorty"),
             "/Game/Equippables/Guns/Sidearms/AutoPistol/AutomaticPistol.AutomaticPistol_C" => Sidearm("Frenzy"),
@@ -149,5 +150,13 @@ mod tests {
         assert_eq!(Asset::identify("DMR_C"), None);
         assert_eq!(Asset::Armor("Heavy").weapon(), None);
         assert_eq!(Asset::Other("Spike").firearm(), None);
+        let defuser =
+            Asset::identify("/Game/Equippables/Bomb/Bomb_Defuser.Bomb_Defuser_C").unwrap();
+        assert_eq!(defuser.weapon(), Some("Defuser"));
+        assert_eq!(defuser.firearm(), None);
+        assert_eq!(
+            Asset::identify("/Game/Other/Bomb_Defuser.Bomb_Defuser_C"),
+            None
+        );
     }
 }

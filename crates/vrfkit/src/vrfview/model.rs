@@ -110,6 +110,12 @@ pub(super) enum Change {
     Weapon(Option<&'static str>),
     Ult(i32),
     Assists(i32),
+    #[serde(untagged)]
+    HeldAbility {
+        weapon: Option<&'static str>,
+        #[serde(rename = "equippedSlot")]
+        slot: u8,
+    },
 }
 
 #[derive(Serialize)]
@@ -241,6 +247,12 @@ impl Timeline {
                 Change::Armor(Some(_)) => "armor",
                 Change::ArmorType(Some(_)) => "armorType",
                 Change::Weapon(Some(_)) => "weapon",
+                Change::HeldAbility { weapon, .. } => {
+                    if weapon.is_some() {
+                        count(&mut counts, "weapon", 1);
+                    }
+                    "equippedSlot"
+                }
                 Change::Credits(_) => "credits",
                 Change::Ult(_) => "ult",
                 Change::Assists(_) => "assists",
@@ -333,7 +345,7 @@ impl Timeline {
                 "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
                 "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
                 "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon"
-                | "regenPool" => "partial",
+                | "regenPool" | "equippedSlot" => "partial",
                 _ => "present",
             };
             layers.insert(key, status);

@@ -9,13 +9,14 @@ use crate::{
     ActorRecord, FieldRecord, PacketSchema,
     gameplay::{
         actors::Actors,
-        classes::{self, Agent, Asset},
+        classes::{self, Agent, Asset, Category},
     },
     groups::ARES_INVENTORY,
     wire::health::field_guid,
 };
 use std::collections::BTreeMap;
 
+const ARMOR: usize = 11;
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
 
 #[derive(Default)]
@@ -83,7 +84,7 @@ pub(super) struct Gear {
 
 #[derive(Default)]
 struct Inventory {
-    bindings: [Option<u32>; 3],
+    bindings: [Option<u32>; ARMOR + 1],
     observed_binding: bool,
     modern: bool,
     contents: BTreeMap<u32, Option<u32>>,
@@ -92,9 +93,7 @@ struct Inventory {
 
 impl Inventory {
     fn loadout(&self, p: u32, classes: &Classes, live: u32) -> Option<Loadout> {
-        let [Some(a), Some(b), Some(c)] = self.bindings else {
-            return None;
-        };
+        let (a, b, c) = (self.bindings[0]?, self.bindings[1]?, self.bindings[ARMOR]?);
         if a == b || a == c || b == c || [a, b, c].contains(&0) {
             return None;
         }
@@ -124,9 +123,13 @@ impl Gear {
     pub fn observe(&mut self, schema: PacketSchema<'_>, row: &FieldRecord, ordinal: u64) {
         self.vitals.pool(schema, row, ordinal);
         let (key, name, crc) = match (row.group_path.as_ref(), row.handle) {
-            (ARES_INVENTORY, 2) => (Key::Binding(0), "ItemSlots", 3_092_365_079),
-            (ARES_INVENTORY, 3) => (Key::Binding(1), "ItemSlots", 15_587_442),
-            (ARES_INVENTORY, 13) => (Key::Binding(2), "ItemSlots", 1_867_528_214),
+            (ARES_INVENTORY, h @ (2 | 3 | 5 | 6 | 7 | 11 | 13)) => {
+                let index = (h - 2) as usize;
+                let Some(crc) = crate::gameplay::Inventory::slot_checksum(index) else {
+                    return;
+                };
+                (Key::Binding(index), "ItemSlots", crc)
+            }
             (ARES_INVENTORY, 28..=30) if row.field_name.as_deref() == Some("CurrentEquippable") => {
                 (
                     Key::Equipped { legacy: true },
@@ -222,8 +225,22 @@ impl Gear {
 }
 
 impl Inventory {
+    fn held_slot(&self, w: Entry, item: u32, classes: &Classes) -> Option<u8> {
+        let class = classes::lookup(classes.path(item, w.t, None)?)?;
+        if class.category != Category::Ability
+            || classes.get(w.body, w.t) != Some(Asset::Body(class.ability?.agent))
+        {
+            return None;
+        }
+        let mut matches = [3_u8, 4, 5, 9].into_iter().filter(|&i| {
+            self.bindings[usize::from(i)].and_then(|s| self.contents.get(&s)) == Some(&Some(item))
+        });
+        let slot = matches.next()?;
+        matches.next().is_none().then_some(slot)
+    }
+
     fn armor(&self) -> Option<u32> {
-        *self.contents.get(&self.bindings[2]?)?
+        *self.contents.get(&self.bindings[ARMOR]?)?
     }
 
     fn apply(
@@ -244,11 +261,16 @@ impl Inventory {
                 }
                 if let Some(id) = w.value {
                     self.modern |= !legacy;
-                    let name = classes.weapon(id, w.t);
-                    if id != 0 && name.is_none() {
-                        count(&mut out.diagnostics, "unlabelledItem", 1);
-                    }
-                    out.state(w.t, w.ordinal, p, Change::Weapon(name));
+                    let weapon = classes.weapon(id, w.t);
+                    let change = if let Some(slot) = self.held_slot(w, id, classes) {
+                        Change::HeldAbility { weapon, slot }
+                    } else {
+                        if id != 0 && weapon.is_none() {
+                            count(&mut out.diagnostics, "unlabelledItem", 1);
+                        }
+                        Change::Weapon(weapon)
+                    };
+                    out.state(w.t, w.ordinal, p, change);
                 }
                 return;
             }
@@ -259,7 +281,7 @@ impl Inventory {
                     return;
                 }
                 self.bindings[i] = slot;
-                if i != 2 {
+                if i != ARMOR {
                     return;
                 }
             }
@@ -268,7 +290,7 @@ impl Inventory {
                     self.touched = Some(w.t);
                 }
                 self.contents.insert(id, w.value);
-                if self.bindings[2] != Some(id) {
+                if self.bindings[ARMOR] != Some(id) {
                     return;
                 }
             }
@@ -355,10 +377,10 @@ mod tests {
             actor(26, "/Game/Gear/LightArmorItem.LightArmorItem_C"),
         ]);
         for (key, value) in [
-            (Key::Binding(2), Some(0)),
-            (Key::Binding(2), Some(18)),
+            (Key::Binding(ARMOR), Some(0)),
+            (Key::Binding(ARMOR), Some(18)),
             (Key::Contents(16), Some(0)),
-            (Key::Binding(2), None),
+            (Key::Binding(ARMOR), None),
             (Key::Contents(16), None),
         ] {
             let mut bag = Inventory::default();
@@ -379,7 +401,7 @@ mod tests {
                     out,
                 );
             };
-            apply(1, Key::Binding(2), Some(16), &mut out);
+            apply(1, Key::Binding(ARMOR), Some(16), &mut out);
             apply(2, Key::Contents(16), Some(24), &mut out);
             out.state(7, 3, 1, Change::Armor(Some(50.)));
             apply(4, key, value, &mut out);

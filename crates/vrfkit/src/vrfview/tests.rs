@@ -225,6 +225,91 @@ fn timers_require_exact_declared_finite_nonnegative_doubles() {
 }
 
 #[test]
+fn equipped_ability_uses_one_exact_slot_on_the_matching_agent() {
+    let mut cache = NetGuidCache::new();
+    cache
+        .set_net_guid_path(10, "InventoryComponent", Some(NetworkGuid(2)))
+        .unwrap();
+    let slots = [
+        (5, 2_867_073_273),
+        (6, 926_099_520),
+        (7, 2_408_533_797),
+        (11, 3_311_005_853),
+    ];
+    let mut declared = slots.map(|(h, crc)| (h, "ItemSlots", crc)).to_vec();
+    declared.push((21, "NewCurrentEquippable", 3_387_035_138));
+    group(&mut cache, 1, ARES_INVENTORY, &declared);
+    let slot = "/Script/ShooterGame.ItemSlot";
+    group(&mut cache, 2, slot, &[(0, "Contents", 914_122_246)]);
+    let players = Players {
+        bodies: BTreeMap::from([(2, 1)]),
+        ..Default::default()
+    };
+    for (h, _) in slots {
+        for case in [
+            "exact",
+            "other agent",
+            "two matches",
+            "no item",
+            "bad slot",
+            "late item",
+        ] {
+            let mut gear = Gear::default();
+            let mut classes = Classes::default();
+            let agent = if case == "other agent" {
+                Agent::Deadeye
+            } else {
+                Agent::Clay
+            };
+            classes.observe(&[
+                actor(2,agent.character_class()),
+                actor(8,"/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C")
+            ]);
+            let mut set = |ordinal, handle, object, id| {
+                let path = if handle == 0 { slot } else { ARES_INVENTORY };
+                let schema = PacketSchema(&cache);
+                let (name, crc) = schema.field(path, handle).unwrap();
+                let row = FieldRecord {
+                    handle,
+                    object_net_guid: Some(object),
+                    group_path: path.into(),
+                    field_name: Some(name.into()),
+                    compatible_checksum: Some(crc + u32::from(handle == h && case == "bad slot")),
+                    ..declaration(1, 2, id)
+                };
+                gear.observe(schema, &row, ordinal);
+            };
+            set(0, h, 10, 12);
+            if case == "two matches" {
+                set(1, if h == 5 { 6 } else { 5 }, 10, 14);
+                set(2, 0, 14, 8);
+            }
+            if case != "late item" {
+                set(3, 0, 12, if case == "no item" { 0 } else { 8 });
+            }
+            set(4, 21, 10, 8);
+            if case == "late item" {
+                set(5, 0, 12, 8);
+            }
+            let mut out = Timeline::default();
+            gear.finish(&players, &classes, &mut out);
+            let mut expected = json!({"t":999,"p":1,"weapon":"Paint Shells"});
+            if case == "exact" {
+                expected["equippedSlot"] = json!(h - 2);
+            }
+            assert_eq!(
+                to_value(&out.states).unwrap(),
+                json!([expected]),
+                "{h} {case}"
+            );
+            let b = out.finish(vec![], vec![], &summary(), 0);
+            assert_eq!(b.counts()["equippedSlot"], u64::from(case == "exact"));
+            assert_eq!(b.counts()["weapon"], 1);
+        }
+    }
+}
+
+#[test]
 fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
     const SLOT: &str = "/Script/ShooterGame.ItemSlot";
     let mut cache = NetGuidCache::new();
