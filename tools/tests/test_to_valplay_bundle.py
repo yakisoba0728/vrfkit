@@ -117,30 +117,37 @@ def write_table(path: Path, rows, spec: dict) -> None:
     pq.write_table(rows if isinstance(rows, pa.Table) else make_table(rows, spec), path)
 
 
-#: One innocuous replicated property, so a case about another table still
-#: has a fields.parquet to read.
-MINIMAL_FIELD_ROWS = [
-    {
-        "time_ms": 10,
-        "packet_id": 1,
-        "actor": 101,
-        "group_path": "PlayerState",
-        "field_name": "Health",
-        "bit_count": 32,
-        "value_i64": 100,
-    },
-]
-
-#: A PlayerState row the parser could not name, beside MINIMAL_FIELD_ROWS'
-#: one: a dropped row the loss tally must count.
-UNNAMED_PROPERTY_ROW = {
-    "time_ms": 10, "packet_id": 1, "actor": 101, "group_path": "PlayerState",
-    "field_name": None, "bit_count": 3, "raw_bits": b"\x05",
-}
-
 MANIFEST = {"replay_version": "5.3.2"}
 RPC_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
 SHOT_RPC = "/Script/ShooterGame.ShooterCharacter_ClassNetCache"
+
+
+def field_row(name, *, group_path=RPC_GROUP, time_ms=20, packet_id=2, actor=7, **cells):
+    return dict(time_ms=time_ms, packet_id=packet_id, actor=actor,
+                group_path=group_path, field_name=name, **cells)
+
+
+def shot_field(param, **overrides):
+    return field_row("ReplayPlayContinuousEffectAtLocation." + param, group_path=SHOT_RPC,
+                     time_ms=30, packet_id=3, actor=2, object=22, channel_index=1,
+                     handle=9) | overrides
+
+
+def health(time_ms, packet, actor, value):
+    return field_row("Health", time_ms=time_ms, packet_id=packet, actor=actor,
+                     group_path="PlayerState", bit_count=32, value_i64=value)
+
+
+def ammo_manifest(handle):
+    return {"net_field_export_groups": [{
+        "path": "NetworkGameplayTagNodeIndex",
+        "fields": [{"handle": handle, "name": "FiringState.AmmoRemaining"}],
+    }]}
+
+
+MINIMAL_FIELD_ROWS = [health(10, 1, 101, 100)]
+UNNAMED_PROPERTY_ROW = field_row(None, time_ms=10, packet_id=1, actor=101,
+                                 group_path="PlayerState", bit_count=3, raw_bits=b"\x05")
 
 
 def write_export(path: Path, fields=MINIMAL_FIELD_ROWS, *, actors=(), movement=(),
@@ -598,7 +605,7 @@ class TransactionalConversionTests(TempDirTestCase):
 
     def assert_preserved(self, output, before):
         self.assertEqual(snapshot(output), before)
-        self.assertFalse(list(output.parent.glob(".bundle.*")))
+        self.assertEqual(list(output.parent.glob(".bundle.*")), [])
 
     def test_overlapping_trees_are_rejected_before_writing(self):
         for export, output in (("export", "export"), ("export", "export/bundle"),
@@ -1305,15 +1312,12 @@ class EffectBlobBitLengthTests(unittest.TestCase):
                 self.assertEqual(reader.tell(), 11)
 
     def test_a_shot_row_is_decoded_to_its_declared_length(self):
-        tags = {"path": "NetworkGameplayTagNodeIndex",
-                "fields": [{"handle": 285, "name": "FiringState.AmmoRemaining"}]}
-        row = {"time_ms": 1, "packet_id": 1, "actor": 2, "group_path": SHOT_RPC,
-               "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues",
-               "raw_bits": self.BLOB}
+        row = field_row("ReplayPlayContinuousEffectAtLocation.FloatValues",
+                        time_ms=1, packet_id=1, actor=2, group_path=SHOT_RPC, raw_bits=self.BLOB)
         for bits, ammo in ((400, -1509722752), (350, None)):
             with self.subTest(bits=bits):
                 (shot,) = run([{**row, "bit_count": bits}],
-                              manifest={"net_field_export_groups": [tags]},
+                              manifest=ammo_manifest(285),
                               ).events("valorant_shot_received")
                 self.assertEqual(shot["shot"]["ammo_remaining"], ammo)
 
@@ -1533,18 +1537,11 @@ class EffectPayloadWindowTests(unittest.TestCase):
     def test_malformed_shot_keeps_scalar_parameters_and_raw_rpc_evidence(self):
         # Given: malformed ammo plus an independent scalar on the same shot.
         data = bytes.fromhex("020210100212020000803f0000")
-        common = {"time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
-                  "group_path": SHOT_RPC, "handle": 9}
         rows = [
-            {**common, "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues",
-             "raw_bits": data, "bit_count": 96},
-            {**common, "field_name": "ReplayPlayContinuousEffectAtLocation.EffectID",
-             "value_i64": 42, "bit_count": 8},
+            shot_field("FloatValues", channel_index=7, raw_bits=data, bit_count=96),
+            shot_field("EffectID", channel_index=7, value_i64=42, bit_count=8),
         ]
-        manifest = {"net_field_export_groups": [{
-            "path": "NetworkGameplayTagNodeIndex",
-            "fields": [{"handle": 1, "name": "FiringState.AmmoRemaining"}],
-        }]}
+        manifest = ammo_manifest(1)
 
         # When
         result = run(rows, manifest=manifest)
@@ -1568,13 +1565,9 @@ class ShotEffectRawSourceTests(unittest.TestCase):
             ("ObjectValues", b"\x00"),
             ("VectorValues", b"\x00"),
         )
-        return [{
-            "time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
-            "channel_index": 1, "group_path": SHOT_RPC, "handle": 9,
-            "field_name": f"ReplayPlayContinuousEffectAtLocation.{name}",
-            "bit_count": len(raw) * 8, "raw_bits": raw,
-            **({"value_str": "[]"} if typed_json else {}), **typed,
-        } for name, raw in values]
+        cells = {"value_str": "[]"} if typed_json else {}
+        return [shot_field(name, bit_count=len(raw) * 8, raw_bits=raw) | cells | typed
+                for name, raw in values]
 
     def shot_and_rpc(self, rows: list[dict]) -> tuple[dict, dict, dict]:
         result = run(rows)
@@ -1618,24 +1611,17 @@ class DeathMontageBlobTests(unittest.TestCase):
     CONTEXT = (b"\x00", 8, 0)
 
     def payload(self, typed: bool) -> dict:
+        common = dict(time_ms=40, packet_id=4, actor=2, object=22, handle=2)
         rows = []
         for param, (raw, bits, guid) in (
             ("DeathMontageEffectOverride", self.OVERRIDE),
             ("DeathMontageEffectOverrideContext", self.CONTEXT),
         ):
-            rows.append({
-                "time_ms": 40, "packet_id": 4, "actor": 2, "object": 22,
-                "group_path": RPC_GROUP, "handle": 2,
-                "field_name": f"MulticastNotifyDamage_Point.{param}",
-                "bit_count": bits, "raw_bits": raw,
-                **({"value_i64": guid} if typed else {}),
-            })
-        rows.append({
-            "time_ms": 40, "packet_id": 4, "actor": 2, "object": 22,
-            "group_path": RPC_GROUP, "handle": 2,
-            "field_name": "MulticastNotifyDamage_Point.bDeathMontageEffectOverrideIsQueued",
-            "bit_count": 1, "raw_bits": b"\x00", "value_bool": False,
-        })
+            value = {"value_i64": guid} if typed else {}
+            rows.append(field_row(f"MulticastNotifyDamage_Point.{param}",
+                                  bit_count=bits, raw_bits=raw, **common, **value))
+        rows.append(field_row("MulticastNotifyDamage_Point.bDeathMontageEffectOverrideIsQueued",
+                              bit_count=1, raw_bits=b"\x00", value_bool=False, **common))
         (rpc,) = run(rows).events("rpc_received")
         return rpc["payload"]
 
@@ -1661,26 +1647,11 @@ class BlockPayloadExclusionTests(unittest.TestCase):
     def test_block_payload_row_is_excluded_before_grouping(self):
         ordinary = [
             *MINIMAL_FIELD_ROWS,
-            {
-                "time_ms": 20,
-                "packet_id": 2,
-                "actor": 202,
-                "group_path": "UnknownComponent",
-                "field_name": None,
-                "bit_count": 3,
-                "raw_bits": b"\x05",
-            },
+            field_row(None, actor=202, group_path="UnknownComponent", bit_count=3, raw_bits=b"\x05"),
         ]
-        marker_row = {
-            "time_ms": 30,
-            "packet_id": 3,
-            "actor": 303,
-            "group_path": "AbilitiesAndBuffsComponent",
-            "handle": (1 << 32) - 1,
-            "field_name": self.marker,
-            "bit_count": 5,
-            "raw_bits": b"\x15",
-        }
+        marker_row = field_row(self.marker, time_ms=30, packet_id=3, actor=303,
+                               group_path="AbilitiesAndBuffsComponent",
+                               handle=(1 << 32) - 1, bit_count=5, raw_bits=b"\x15")
         base, marked = run(ordinary), run(ordinary + [marker_row])
 
         self.assertEqual(marked.summary, base.summary)
@@ -1799,9 +1770,7 @@ class CombatReportLayoutTests(unittest.TestCase):
         self.assertEqual(interaction["ReceivedInteractions"][0]["DamageIcon"], 800)
 
     def convert_rows(self, members, *, manifest=MANIFEST):
-        rows = [{"time_ms": 20, "packet_id": 2, "actor": 2,
-                 "group_path": self.GROUP, "handle": handle,
-                 "field_name": name, column: value}
+        rows = [field_row(name, actor=2, group_path=self.GROUP, handle=handle, **{column: value})
                 for handle, name, column, value in members]
         converted = run(rows, manifest=manifest)
         event, = converted.events("export_group_received")
@@ -1912,16 +1881,8 @@ class UnnamedRowTallyTests(unittest.TestCase):
 
     def test_an_rpc_of_only_unnamed_rows_counts_the_rows_and_the_invocation(self):
         rows = [
-            {
-                "time_ms": 20, "packet_id": 2, "actor": 202,
-                "group_path": RPC_GROUP, "handle": 5,
-                "field_name": None, "bit_count": 3, "raw_bits": b"\x05",
-            },
-            {
-                "time_ms": 20, "packet_id": 2, "actor": 202,
-                "group_path": RPC_GROUP, "handle": 5,
-                "field_name": None, "bit_count": 4, "raw_bits": b"\x06",
-            },
+            field_row(None, actor=202, handle=5, bit_count=3, raw_bits=b"\x05"),
+            field_row(None, actor=202, handle=5, bit_count=4, raw_bits=b"\x06"),
         ]
         result = run(rows)
         # The invocation really is gone -- the count is its only trace.
@@ -1933,29 +1894,14 @@ class UnnamedRowTallyTests(unittest.TestCase):
 class TagTableTallyTests(unittest.TestCase):
     """Shots decoded without the manifest's gameplay-tag table are counted."""
 
-    SHOT_ROWS = [
-        {
-            "time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
-            "channel_index": 1, "group_path": SHOT_RPC, "handle": 9,
-            "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues",
-            "bit_count": len(EffectBlobBitLengthTests.BLOB) * 8,
-            "raw_bits": EffectBlobBitLengthTests.BLOB,
-        },
-    ]
+    SHOT_ROWS = [shot_field("FloatValues", raw_bits=EffectBlobBitLengthTests.BLOB,
+                            bit_count=len(EffectBlobBitLengthTests.BLOB) * 8)]
 
     def test_shots_decoded_with_no_tag_table_are_counted(self):
         self.assertEqual(run(self.SHOT_ROWS).tally["empty_gameplay_tag_table"], 1)
 
     def test_a_tag_table_from_the_manifest_clears_the_count(self):
-        manifest = {
-            "net_field_export_groups": [
-                {
-                    "path": "NetworkGameplayTagNodeIndex",
-                    "fields": [{"handle": 263, "name": "FiringState.AmmoRemaining"}],
-                }
-            ]
-        }
-        tally = run(self.SHOT_ROWS, manifest=manifest).tally
+        tally = run(self.SHOT_ROWS, manifest=ammo_manifest(263)).tally
         self.assertEqual(tally["empty_gameplay_tag_table"], 0)
 
 
@@ -2033,15 +1979,10 @@ class RpcCollisionTallyTests(unittest.TestCase):
                          [None, None, {"A": 1}, {"B": 2}, {"C": 3}])
 
     def test_distinct_parameters_in_one_group_are_not_counted(self):
-        common = {
-            "time_ms": 40, "packet_id": 4, "actor": 404,
-            "group_path": RPC_GROUP, "handle": 12, "bit_count": 8,
-        }
+        common = dict(time_ms=40, packet_id=4, actor=404, handle=12, bit_count=8)
         rows = [
-            {**common, "field_name": "MulticastNotifyKilledEnemy.KillerCharacter",
-             "value_i64": 1},
-            {**common, "field_name": "MulticastNotifyKilledEnemy.KilledCharacter",
-             "value_i64": 2},
+            field_row("MulticastNotifyKilledEnemy.KillerCharacter", value_i64=1, **common),
+            field_row("MulticastNotifyKilledEnemy.KilledCharacter", value_i64=2, **common),
         ]
         self.assertEqual(run(rows).tally["rpc_param_collisions"], 0)
 
@@ -2075,12 +2016,9 @@ class RpcObjectIdentityTests(unittest.TestCase):
     def test_shots_preserve_actor_rows_and_each_real_object_identity(self):
         # Given: None is an actor row, not object 0 or the actor's own GUID.
         objects = (None, 0, 3, 20, 30)
-        rows = [{
-            "time_ms": 40, "packet_id": 5, "actor": 3, "object": obj,
-            "group_path": SHOT_RPC, "handle": 7, "bit_count": 8,
-            "field_name": "ReplayPlayContinuousEffectAtLocation.EffectID",
-            "value_i64": index,
-        } for index, obj in enumerate(objects)]
+        rows = [shot_field("EffectID", time_ms=40, packet_id=5, actor=3, object=obj,
+                           channel_index=7, handle=7, bit_count=8, value_i64=index)
+                for index, obj in enumerate(objects)]
 
         # When
         result = run(rows)
@@ -2169,27 +2107,18 @@ class MultiRowRpcGroupTests(unittest.TestCase):
     def test_bracketed_and_shot_multi_row_groups_keep_order_and_counts(self):
         bracket = {"time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
                    "group_path": RPC_GROUP, "handle": 8}
-        shot = {**bracket, "group_path": SHOT_RPC, "handle": 9, "channel_index": 1}
-
-        def shot_row(name, **values):
-            return {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation." + name, **values}
-
         rows = [
             {**bracket, "field_name": "Notify.Items[0].Id",
              "bit_count": 16, "value_i64": 700},
             {**bracket, "field_name": "Notify.Items",
              "bit_count": 16, "raw_bits": b"\x02\xbc"},
-            shot_row("FloatValues", bit_count=8, raw_bits=b"\x00"),
-            shot_row("EffectID", bit_count=8, value_i64=0),
-            shot_row("bLocalEffect", bit_count=1, value_bool=False),
-            shot_row("248", bit_count=0, value_str="(1,2,3)"),
-            shot_row("249", bit_count=0, value_str="rot(0,0,0)"),
+            shot_field("FloatValues", bit_count=8, raw_bits=b"\x00"),
+            shot_field("EffectID", bit_count=8, value_i64=0),
+            shot_field("bLocalEffect", bit_count=1, value_bool=False),
+            shot_field("248", bit_count=0, value_str="(1,2,3)"),
+            shot_field("249", bit_count=0, value_str="rot(0,0,0)"),
         ]
-        manifest = {"net_field_export_groups": [{
-            "path": "NetworkGameplayTagNodeIndex",
-            "fields": [{"handle": 1, "name": "FiringState.AmmoRemaining"}],
-        }]}
-        result = run(rows, manifest=manifest)
+        result = run(rows, manifest=ammo_manifest(1))
         events = result.events()
         self.assertEqual(
             [(e["type"], e.get("function_name")) for e in events],
@@ -2222,9 +2151,8 @@ class PropertyKeyCollisionTallyTests(unittest.TestCase):
     GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 
     def row(self, name, handle, value, column="value_f64", **extra):
-        return {"time_ms": 25, "packet_id": 25, "actor": 7, "group_path": self.GROUP,
-                "handle": handle, "field_name": name, "bit_count": 32,
-                column: value, **extra}
+        return field_row(name, time_ms=25, packet_id=25, group_path=self.GROUP,
+                         handle=handle, bit_count=32) | {column: value} | extra
 
     @staticmethod
     def convert(rows) -> tuple[dict, dict]:
@@ -2298,10 +2226,10 @@ class PropertyKeyCollisionTallyTests(unittest.TestCase):
                                        self.row("Arr[0].X", 2, 1.0), last],
              [3.0, 5.0], 0, 1),
         )
-        for label, rows, array, collisions, conflicts in cases:
+        for label, rows, expected, collisions, conflicts in cases:
             with self.subTest(label):
                 payload, tally = self.convert(rows)
-                self.assertEqual(payload, {"Arr": array})
+                self.assertEqual(payload, {"Arr": expected})
                 self.assertEqual(tally["property_key_collisions"], collisions)
                 self.assertEqual(tally["payload_shape_conflicts"], conflicts)
 
@@ -2642,10 +2570,7 @@ class FabricatedShotGeometryTests(unittest.TestCase):
         )
         for handle, field, expected, windows in cases:
             result = run([
-                {"time_ms": 30 + i, "packet_id": 3 + i, "actor": 2, "object": 22,
-                 "channel_index": 1, "group_path": SHOT_RPC, "handle": 9,
-                 "field_name": "ReplayPlayContinuousEffectAtLocation." + handle,
-                 "bit_count": bits, "raw_bits": raw}
+                shot_field(handle, time_ms=30 + i, packet_id=3 + i, bit_count=bits, raw_bits=raw)
                 for i, (bits, raw) in enumerate(windows)])
             shots = result.events("valorant_shot_received")
             rpcs = result.events("rpc_received")
@@ -2688,21 +2613,12 @@ class RawSourcedFieldTests(unittest.TestCase):
     }
 
     def roundinfos(self, **overrides) -> dict:
-        row = {
-            "time_ms": 10, "packet_id": 1, "actor": 5, "object": 5,
-            "group_path": self.OEPI, "handle": 39, "field_name": "RoundInfos",
-            "bit_count": 40, "raw_bits": self.RI_RAW,
-        }
-        row.update(overrides)
-        return row
+        return field_row("RoundInfos", time_ms=10, packet_id=1, actor=5, object=5,
+                         group_path=self.OEPI, handle=39, bit_count=40, raw_bits=self.RI_RAW) | overrides
 
     def roundinfos_child(self) -> dict:
-        return {
-            "time_ms": 10, "packet_id": 1, "actor": 5, "object": 5,
-            "group_path": self.OEPI, "handle": 43,
-            "field_name": "RoundInfos[0].EndOfRoundMoney",
-            "bit_count": 32, "value_i64": 900,
-        }
+        return field_row("RoundInfos[0].EndOfRoundMoney", time_ms=10, packet_id=1, actor=5,
+                         object=5, group_path=self.OEPI, handle=43, bit_count=32, value_i64=900)
 
     @staticmethod
     def payload(rows, event_type="export_group_received") -> tuple[dict, dict]:
@@ -2794,13 +2710,8 @@ class RawSourcedFieldTests(unittest.TestCase):
 
     def test_shot_arrays_without_raw_bits_are_counted(self):
         """Their consumer is this file's own effect decoder; it gets nothing."""
-        rows = [{
-            "time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
-            "channel_index": 1, "group_path": SHOT_RPC,
-            "handle": 9,
-            "field_name": f"ReplayPlayContinuousEffectAtLocation.{name}",
-            "value_str": "[]",
-        } for name in ("FloatValues", "ObjectValues", "VectorValues")]
+        rows = [shot_field(name, value_str="[]")
+                for name in ("FloatValues", "ObjectValues", "VectorValues")]
         self.assertEqual(run(rows).tally["raw_blobs_unavailable"], 3)
 
 
@@ -2845,12 +2756,9 @@ class RpcArrayChildTests(unittest.TestCase):
         self.assertEqual(result.tally["raw_blobs_unavailable"], 0)
 
     def test_children_without_the_parent_blob_are_counted(self):
-        row = {
-            "time_ms": 20, "packet_id": 2, "actor": 7, "channel_index": 1,
-            "group_path": self.GROUP, "handle": 4,
-            "field_name": "SoundTheAlarm.SpottedCharactersOnDeath[0].SpottedCharacter",
-            "bit_count": 16, "value_i64": 700,
-        }
+        row = field_row("SoundTheAlarm.SpottedCharactersOnDeath[0].SpottedCharacter",
+                        channel_index=1, group_path=self.GROUP, handle=4,
+                        bit_count=16, value_i64=700)
         result = run([row])
         (event,) = result.events("rpc_received")
         self.assertIsNone(event["payload"])
@@ -2866,10 +2774,8 @@ class DamagedBoneTests(unittest.TestCase):
     HEAD_RAW = bytes.fromhex("0a00000090cac2c8aa00000000")
 
     def bone_payload(self, **row) -> tuple[dict, dict]:
-        return RawSourcedFieldTests.payload([{
-            "time_ms": 20, "packet_id": 2, "actor": 7, "group_path": RPC_GROUP,
-            "handle": 1, "field_name": self.FIELD, "bit_count": 105,
-            "raw_bits": self.HEAD_RAW, **row}], "rpc_received")
+        parent = field_row(self.FIELD, handle=1, bit_count=105, raw_bits=self.HEAD_RAW)
+        return RawSourcedFieldTests.payload([parent | row], "rpc_received")
 
     def test_a_decoded_bone_is_passed_through(self):
         payload, tally = self.bone_payload(value_str="Head")
@@ -2900,10 +2806,8 @@ class RawGateHardeningTests(unittest.TestCase):
 
     def test_a_typed_function_row_is_carried(self):
         """A row that IS the function carries its value, typed or raw."""
-        payload, _ = RawSourcedFieldTests.payload([{
-            "time_ms": 20, "packet_id": 2, "actor": 7, "group_path": RPC_GROUP,
-            "handle": 4, "field_name": "MulticastSomething", "bit_count": 8,
-            "value_i64": 5}], "rpc_received")
+        row = field_row("MulticastSomething", handle=4, bit_count=8, value_i64=5)
+        payload, _ = RawSourcedFieldTests.payload([row], "rpc_received")
         self.assertEqual(payload, {"MulticastSomething": 5})
 
 
@@ -3614,19 +3518,7 @@ class ServerTimelineEventTests(unittest.TestCase):
 class EventOrderingContractTests(unittest.TestCase):
     """events.ndjson's order (see `write_events`), pinned where it is set."""
 
-    #: Two actors, three packets, deliberately supplied out of packet order in
-    #: the parquet so a test that merely echoed input order would pass by luck.
-    SHUFFLED = [
-        {"time_ms": 30, "packet_id": 3, "actor": 303,
-         "group_path": "PlayerState", "field_name": "Health",
-         "bit_count": 32, "value_i64": 3},
-        {"time_ms": 10, "packet_id": 1, "actor": 101,
-         "group_path": "PlayerState", "field_name": "Health",
-         "bit_count": 32, "value_i64": 1},
-        {"time_ms": 20, "packet_id": 2, "actor": 202,
-         "group_path": "PlayerState", "field_name": "Health",
-         "bit_count": 32, "value_i64": 2},
-    ]
+    SHUFFLED = [health(30, 3, 303, 3), health(10, 1, 101, 1), health(20, 2, 202, 2)]
     #: Each actor opens in the packet and millisecond of its property row.
     SPAWNS = [{**row, "event": "open", "class_path": "/Game/Test/Test_C"}
               for row in SHUFFLED]
@@ -3786,14 +3678,7 @@ class EventOrderingContractTests(unittest.TestCase):
     def test_a_time_ms_regression_is_counted_and_published(self):
         """A non-finite frame time exports as 0: packet order is kept and the
         regression reported, not sorted away."""
-        rows = [
-            {"time_ms": 10, "packet_id": 1, "actor": 101,
-             "group_path": "PlayerState", "field_name": "Health",
-             "bit_count": 32, "value_i64": 1},
-            {"time_ms": 0, "packet_id": 2, "actor": 101,
-             "group_path": "PlayerState", "field_name": "Health",
-             "bit_count": 32, "value_i64": 2},
-        ]
+        rows = [health(10, 1, 101, 1), health(0, 2, 101, 2)]
         result = run(rows)
         self.assertGreater(result.manifest["adapter"]["events_time_ms_regressions"], 0)
         self.assertGreater(result.tally["events_time_ms_regressions"], 0)
