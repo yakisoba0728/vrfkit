@@ -773,6 +773,33 @@ fn matching_requires_mutual_uniqueness_without_greedy_consumption() {
 }
 
 #[test]
+fn a_player_cannot_own_itself_as_its_kill_data_component() {
+    let mut rows = kill(0, 7, false);
+    mapped().kills(&rows, 46).unwrap();
+    for row in &mut rows {
+        row.object_net_guid = Some(row.actor_net_guid);
+    }
+    assert_eq!(mapped().kills(&rows, 46), Err(MatchError::KillData));
+}
+
+#[test]
+fn a_character_cannot_supply_itself_as_its_player_state() {
+    let mut b = mapped();
+    b.mapping(&mapping(KILLER, 3, 0), 4).unwrap();
+    b.death(7, 4, KILLER, VICTIM);
+    let book = b.finish(&[], false).unwrap();
+    assert_eq!(
+        book.deaths[0].killer.status,
+        IdentityStatus::NullPlayerState
+    );
+    let bad = mapping(KILLER, 3, KILLER.net_guid as u8);
+    assert_eq!(
+        mapped().mapping(&bad, 4),
+        Err(MatchError::Field("character PlayerState"))
+    );
+}
+
+#[test]
 fn refuse_invalid_components_nonfinite_values_and_incomplete_updates() {
     let invalid = Err(MatchError::KillData);
     let mut b = mapped();

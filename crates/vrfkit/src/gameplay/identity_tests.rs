@@ -119,6 +119,24 @@ fn body_projection_preserves_complete_borrowed_evidence_and_null() {
 }
 
 #[test]
+fn a_player_state_cannot_declare_itself_as_its_spawned_body() {
+    let mut timeline = known();
+    let field = declaration(2, STATE, STATE);
+    assert_eq!(
+        spawned_character_observation(&field).unwrap_err(),
+        IdentityError::FieldIdentity
+    );
+    assert_eq!(
+        timeline.observe_packet(2, &[], &[field]),
+        Err(IdentityError::FieldIdentity)
+    );
+    assert_eq!(status(&timeline, BODY, 3), "invalid");
+    let mut fresh = known();
+    fresh.step(2, &[], &[(STATE, 0)]);
+    assert_eq!(status(&fresh, BODY, 3), "no reference");
+}
+
+#[test]
 fn identity_and_overlay_mutations_are_rejected_without_changing_raw() {
     let original = declaration(1, STATE, BODY);
     for case in 0..5 {
