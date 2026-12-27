@@ -287,6 +287,13 @@ class MainTests(TempDirTestCase):
         self.assertNotIn("orphan", out)
         self.assertNotIn("declaration", out)
 
+    def test_filtered_out_row_breaks_physical_child_adjacency(self):
+        rows = export_rows(path_point())
+        rows.insert(1, dict(rows[0], field_name="Unrelated"))
+        code, out = run_main(rows, flags=["--compare-typed"])
+        self.assertEqual(code, 1)
+        self.assertIn("noncontiguous array children", out)
+
     def test_bad_checksum_beside_a_good_parent_cannot_disappear(self):
         parent = export_rows(path_point())[-1]
         for checksum in (None, 0, PATH_KEY[2] - 1):

@@ -5,6 +5,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, read_parquet, run_cli
+import blind_fixtures as blind
 import extract_player_effects as effects
 from wire_fixtures import FIELD_SCHEMA, array
 
@@ -124,6 +125,68 @@ class PlayerEffectTests(TempDirTestCase):
                 self.assertEqual(sum(counts.values()), len(parents))
                 self.assertIn("extract_blinds.py", stderr)
                 self.assertNotIn("Re-export", stderr)
+
+    def indexed(self, build, rows, *, owner=200):
+        player = {"character_net_guid": 200, "subject": "target"}
+        self.export(rows, [player])
+        fields = [{"handle": h, "name": n, "compatible_checksum": crc}
+                  for h, (n, crc) in blind.declarations(build)[blind.GROUP].items()]
+        (self.root / "manifest.json").write_text(json.dumps({
+            "players": [player], "replay_build": build,
+            "net_field_export_groups": [{"path": blind.GROUP, "fields": fields}]}), encoding="utf8")
+        pq.write_table(pa.Table.from_pylist([blind.actor()]), self.root / "actors.parquet")
+        pq.write_table(pa.table({"net_guid": [208], "path": ["BlindManagerComponent"],
+                                 "outer_net_guid": [owner]}), self.root / "net_guids.parquet")
+        return effects.build(self.root)
+
+    def test_both_indexed_orders_keep_the_sparse_mask_and_explicit_zero_causer(self):
+        for build in (blind.OLD, blind.MIDDLE):
+            item = blind.item(build=build, source=0)
+            sparse = {h: item[h] for h in (3, 4, 9)}
+            rows = [blind.delta(build=build, updates=[(0, patch)])[-1][1] for patch in (item, sparse)]
+            rows.append(blind.delta(0, [], build=build)[0][1])
+            doc = self.indexed(build, rows)
+            first, second = doc["records"]
+            self.assertEqual(first["values"]["CausingActor"], 0)
+            self.assertEqual(first["values"]["SourceID"], "0")
+            self.assertEqual(first["target_subject"], "target")
+            self.assertEqual(second["blind_parent_row_ordinal"], 1)
+            self.assertEqual(set(second["values"]), {"BlindId", "StartNetMovementTime",
+                                                    "SourceID" if build == blind.OLD else "EffectID"})
+            self.assertEqual(doc["totals"]["blind_updates_from_parent"], 2)
+            self.assertEqual(doc["totals"]["blind_coverage_counts"]["empty_delta"], 1)
+
+    def test_indexed_children_are_checked_once_and_never_patched_over(self):
+        for build in (blind.OLD, blind.MIDDLE):
+            values = blind.item(build=build)
+            names = blind.declarations(build)[blind.GROUP]
+            children = [blind.parent(field_name=f"ActiveBlinds[0].{names[h][0]}", handle=h,
+                                     compatible_checksum=None, bit_count=width, raw_bits=raw, **{key: value})
+                        for h, (raw, width, key, value) in values.items()]
+            parent = blind.delta(build=build)[0][1]
+            gap = {"group_path": "Other", "field_name": "Other"}
+            for rows, outcome in ((children, "verified"), (children[:-1], "missing_or_partial"),
+                                  ([*children, gap], "missing_or_partial")):
+                doc = self.indexed(build, [*rows, parent])
+                self.assertEqual(doc["totals"]["blind_coverage_counts"][outcome], 1)
+                self.assertEqual(doc["totals"]["blind_updates_from_parent"], 0)
+                self.assertEqual(len(doc["records"]), 1)
+
+    def test_indexed_parent_requires_the_manager_outer_and_source_form(self):
+        old = blind.delta(build=blind.OLD)[0][1]
+        for build, owner in ((blind.OLD, 202), (blind.MIDDLE, 200)):
+            doc = self.indexed(build, [old], owner=owner)
+            self.assertEqual(doc["totals"]["blind_parent_decode_rejections"], 1)
+            self.assertEqual(doc["records"], [])
+
+    def test_indexed_parent_needs_both_lifetime_and_outer_columns(self):
+        for table, columns in (("actors", {"actor_net_guid": [200]}),
+                               ("net_guids", {"net_guid": [208], "path": ["BlindManagerComponent"]})):
+            self.indexed(blind.OLD, [blind.delta(build=blind.OLD)[0][1]])
+            pq.write_table(pa.table(columns), self.root / f"{table}.parquet")
+            doc = effects.build(self.root)
+            self.assertEqual(doc["totals"]["blind_coverage"], "unsupported_build")
+            self.assertEqual(doc["records"], [])
 
     def test_cli_warns_on_missing_children_and_preserves_json_stdout(self):
         parent = self.wire_blind()[-1]

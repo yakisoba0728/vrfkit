@@ -198,7 +198,7 @@ def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
             raise ValueError(f"{name}: multiple typed columns")
 
 
-def relevant_rows(export: Path, compare_typed: bool):
+def relevant_rows(export: Path, compare_typed: bool, *, with_ordinals=False):
     columns = ["group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits"]
     if compare_typed:
         columns += [*OBJECT_COORDINATES, "handle", *VALUE_COLUMNS]
@@ -215,8 +215,8 @@ def relevant_rows(export: Path, compare_typed: bool):
     def select(batch):
         return text_mask(batch, "field_name", selected_names)
 
-    for _, row in iter_selected(export / "fields.parquet", columns, select, text_columns=FIELD_LABELS):
-        yield row
+    for i, row in iter_selected(export / "fields.parquet", columns, select, text_columns=FIELD_LABELS):
+        yield (i, row) if with_ordinals else row
 
 
 def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
@@ -230,7 +230,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
     specs, problems = declared_specs(export)
     routes = {key[:2]: key for key in ROUTES}
     seen = set()
-    for row in relevant_rows(export, compare_typed):
+    for i, row in relevant_rows(export, compare_typed, with_ordinals=True):
         if compare_typed:
             child_route = next(
                 (key[1] for key in ROUTES if row["group_path"] == key[0] and row["field_name"] is not None
@@ -238,7 +238,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
                 None,
             )
             if child_route:
-                pending[child_route].append(row)
+                pending[child_route].append((i, row))
                 continue
         key = routes.get((row["group_path"], row["field_name"]))
         if key is None:
@@ -256,7 +256,10 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
         try:
             count, observed, expected_children = inspect(row, specs[key])
             if compare_typed:
-                compare_children(row, expected_children, pending[key[1]])
+                emitted = pending[key[1]]
+                compare_children(row, expected_children, [r for _, r in emitted])
+                if any(j != i - len(emitted) + k for k, (j, _) in enumerate(emitted)):
+                    raise ValueError("noncontiguous array children")
                 typed[key[1]] += len(expected_children)
         except ValueError as exc:
             failed = True

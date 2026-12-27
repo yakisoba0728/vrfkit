@@ -137,7 +137,9 @@ class Decoder:
                 raw = bits.take_bytes(width)
                 key, value = _member(name, raw, width, self.indexed)
                 ordinal = None
-                if not self.indexed:
+                # Older indexed sources may carry only the parent. When
+                # children exist they must cover the complete delta.
+                if not self.indexed or len(rows) > 1:
                     child = next(children, None)
                     if child is None:
                         raise WireError("blind_missing_child")
