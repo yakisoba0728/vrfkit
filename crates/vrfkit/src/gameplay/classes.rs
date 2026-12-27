@@ -26,7 +26,9 @@ macro_rules! directory {
     };
 }
 
+mod assets;
 mod catalog;
+pub use assets::Asset;
 pub use catalog::CLASSES;
 
 macro_rules! character {

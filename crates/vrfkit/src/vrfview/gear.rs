@@ -5,60 +5,14 @@ use super::{
     model::{Change, Loadout, Timeline},
 };
 use crate::{
-    ActorRecord, FieldRecord, PacketSchema, gameplay::classes::Agent, groups::ARES_INVENTORY,
+    ActorRecord, FieldRecord, PacketSchema,
+    gameplay::classes::{Agent, Asset},
+    groups::ARES_INVENTORY,
     wire::health::field_guid,
 };
 use std::collections::BTreeMap;
 
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Asset {
-    Body(Agent),
-    Primary(&'static str),
-    Sidearm(&'static str),
-    Armor(&'static str),
-    Other(&'static str),
-}
-
-impl Asset {
-    #[rustfmt::skip]
-    fn identify(path: &str) -> Option<Self> {
-        use Asset::*;
-        Some(match path {
-            "/Game/Characters/_Core/Equippable_Unarmed.Equippable_Unarmed_C" => Other("Unarmed"),
-            "/Game/Equippables/Melee/Ability_Melee_Base.Ability_Melee_Base_C" => Other("Melee"),
-            "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C" => Other("Spike"),
-            "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C" => Sidearm("Classic"),
-            "/Game/Equippables/Guns/Sidearms/Slim/SawedOffShotgun.SawedOffShotgun_C" => Sidearm("Shorty"),
-            "/Game/Equippables/Guns/Sidearms/AutoPistol/AutomaticPistol.AutomaticPistol_C" => Sidearm("Frenzy"),
-            "/Game/Equippables/Guns/Sidearms/Luger/LugerPistol.LugerPistol_C" => Sidearm("Ghost"),
-            "/Game/Equippables/Guns/Sidearms/Compact/CompactPistol.CompactPistol_C" => Sidearm("Compact Pistol"),
-            "/Game/Equippables/Guns/Sidearms/Revolver/RevolverPistol.RevolverPistol_C" => Sidearm("Sheriff"),
-            "/Game/Equippables/Guns/SubMachineGuns/Vector/Vector.Vector_C" => Primary("Stinger"),
-            "/Game/Equippables/Guns/SubMachineGuns/MP5/SubMachineGun_MP5.SubMachineGun_MP5_C" => Primary("Spectre"),
-            "/Game/Equippables/Guns/Shotguns/PumpShotgun/PumpShotgun.PumpShotgun_C" => Primary("Bucky"),
-            "/Game/Equippables/Guns/Shotguns/AutoShotgun/AutomaticShotgun.AutomaticShotgun_C" => Primary("Judge"),
-            "/Game/Equippables/Guns/Rifles/Burst/AssaultRifle_Burst.AssaultRifle_Burst_C" => Primary("Bulldog"),
-            "/Game/Equippables/Guns/Rifles/BattleRifle/BattleRifle.BattleRifle_C" => Primary("Warden"),
-            "/Game/Equippables/Guns/SniperRifles/Dmr/DMR.DMR_C" |
-            "/Game/Equippables/Guns/SniperRifles/DMR/DMR.DMR_C" => Primary("Guardian"),
-            "/Game/Equippables/Guns/Rifles/Carbine/AssaultRifle_ACR.AssaultRifle_ACR_C" => Primary("Phantom"),
-            "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C" => Primary("Vandal"),
-            "/Game/Equippables/Guns/SniperRifles/Leversniper/LeverSniperRifle.LeverSniperRifle_C" => Primary("Marshal"),
-            "/Game/Equippables/Guns/SniperRifles/Boltsniper/BoltSniper.BoltSniper_C" => Primary("Operator"),
-            "/Game/Equippables/Guns/SniperRifles/Doublesniper/DS_Gun.DS_Gun_C" => Primary("Outlaw"),
-            "/Game/Equippables/Guns/HvyMachineGuns/LMG/LightMachineGun.LightMachineGun_C" => Primary("Ares"),
-            "/Game/Equippables/Guns/HvyMachineGuns/HMG/HeavyMachineGun.HeavyMachineGun_C" => Primary("Odin"),
-            "/Game/Characters/Deadeye/S0/Ability_Q/Gun/Gun_Deadeye_Q_Pistol.Gun_Deadeye_Q_Pistol_C" => Other("Headhunter"),
-            "/Game/Characters/Deadeye/S0/Ability_X/Gun_Giantslayer/Gun_Deadeye_X_Giantslayer_Prototype_FIreRatePrototype.Gun_Deadeye_X_Giantslayer_Prototype_FireRatePrototype_C" => Other("Tour de Force"),
-            "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C" => Armor("Heavy"),
-            "/Game/Gear/LightArmorItem.LightArmorItem_C" => Armor("Light"),
-            "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C" => Armor("Plasma"),
-            _ => Body(Agent::from_character_class(path)?),
-        })
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Classes(BTreeMap<u32, Option<Asset>>);
@@ -94,10 +48,7 @@ impl Classes {
     }
 
     pub fn weapon(&self, item: u32) -> Option<&'static str> {
-        match self.get(item)? {
-            Asset::Primary(n) | Asset::Sidearm(n) | Asset::Other(n) => Some(n),
-            _ => None,
-        }
+        self.get(item)?.weapon()
     }
 
     pub fn armor(&self, item: u32) -> Option<&'static str> {
