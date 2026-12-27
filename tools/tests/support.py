@@ -393,6 +393,10 @@ class ExportTestCase(TempDirTestCase):
                 self.assertEqual(target.read_bytes(), before)
 
 
+def write_manifest(directory, manifest):
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def read_parquet(path):
     """Materialize one fixture file and close its input before returning."""
     import pyarrow.parquet as pq

@@ -1,5 +1,4 @@
-"""`extract_damage_events.py`: one row per invocation, the victim from the row's
-actor, sentinels as null, and a kill feed that pairs with characterDeath."""
+"""Check damage invocation grouping, sentinels and the character-death join."""
 from __future__ import annotations
 
 import json
@@ -7,7 +6,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, read_parquet, retained_parquet_readers, run_cli, write_rows
+from support import ExportTestCase, read_parquet, retained_parquet_readers, run_cli, write_manifest, write_rows
 from wire_fixtures import field_row
 from ability_classes import ABILITY_CLASSES
 import extract_damage_events as damage
@@ -31,9 +30,11 @@ def invocation(t, actor, *, killed=False, sentinel=False, character=None):
         ("RespawnNumber", -1 if sentinel else 0, None, None, None))]
 
 
+CLASSES = {PAWN: "/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C", WALL: "/Game/X/Wall.Wall_C", GUN: VANDAL}
+
+
 class DamageFixture(ExportTestCase):
-    def write(self, rows, deaths, *, shared_pawn=False):
-        """`shared_pawn`: a second PlayerState names the same pawn, a conflict."""
+    def write(self, rows, deaths=(), *, shared_pawn=False, actors=CLASSES):
         states = [STATE, STATE + 1] if shared_pawn else [STATE]
         rows = [(0, 1, state, "SpawnedCharacter", PAWN, None, None, None, STATE_GROUP) for state in states] + [
             (t, 9, actor, name, i, f, b, s, CLASS_NET_CACHE)
@@ -44,17 +45,15 @@ class DamageFixture(ExportTestCase):
         table["object_net_guid"] = [None] * len(rows)
         table["channel_index"] = [3] * len(rows)
         pq.write_table(pa.table(table), self.export / "fields.parquet")
-        pq.write_table(pa.table({"actor_net_guid": [PAWN, WALL, GUN],
-                                 "class_path": ["/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C",
-                                                "/Game/X/Wall.Wall_C", VANDAL]}),
+        pq.write_table(pa.table({"actor_net_guid": list(actors), "class_path": list(actors.values())}),
                        self.export / "actors.parquet")
         pq.write_table(pa.table({"group": ["characterDeath"] * len(deaths),
                                  "time1": pa.array([d[0] for d in deaths], pa.uint32()),
                                  "word1": pa.array([d[1] for d in deaths], pa.uint32())}),
                        self.export / "events.parquet")
-        (self.export / "manifest.json").write_text(json.dumps({"players": [
-            {"actor_net_guid": state, "subject": f"subject-{state}", "character_net_guid": PAWN}
-            for state in states]}), encoding="utf-8")
+        players = [{"actor_net_guid": state, "subject": f"subject-{state}", "character_net_guid": PAWN}
+                   for state in states]
+        write_manifest(self.export, {"players": players})
         return self.export
 
     def run_main(self):
@@ -67,24 +66,24 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assert_shared_bodies(damage.build, self.write(invocation(100, PAWN, killed=True), [(100, PAWN)]))
 
     def test_bad_roster_is_refused_before_publishing(self):
-        self.assert_rejects_bad_roster(damage.main, self.write(invocation(100, WALL), []))
+        self.assert_rejects_bad_roster(damage.main, self.write(invocation(100, WALL)))
 
     def test_ambiguous_manifest_is_refused_before_publishing(self):
-        path = self.write(invocation(100, WALL), []) / "manifest.json"
+        path = self.write(invocation(100, WALL)) / "manifest.json"
         path.write_text('{"players": [], "players": []}', encoding="utf-8")
         code, _, out = self.run_main()
         self.assertEqual(code, 1)
         self.assertFalse(out.exists())
 
     def test_two_invocations_in_one_bunch_split_on_the_repeated_parameter(self):
-        rows, counts, problems = damage.build(self.write(invocation(100, PAWN) + invocation(100, PAWN), []))
+        rows, counts, problems = damage.build(self.write(invocation(100, PAWN) + invocation(100, PAWN)))
         self.assertEqual((len(rows), counts["repeated-parameter splits"], problems), (2, 1, []))
 
     def test_unknown_functions_and_clock_or_ordinal_gaps_split_invocations(self):
         rows = invocation(100, WALL)
         for gap in ("OtherRPC", "MulticastNotifyDamage_Unknown.Value"):
             fields = rows[:3] + [(100, WALL, gap, None, None, None, None)] + rows[3:]
-            result, counts, problems = damage.build(self.write(fields, []))
+            result, counts, problems = damage.build(self.write(fields))
             self.assertEqual(len(result), 2)
             self.assertFalse(problems)
             self.assertEqual(counts["unrecognised damage function rows"], int(gap != "OtherRPC"))
@@ -93,20 +92,20 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assertEqual([r["time_ms"] for r in result], [100, 110])
 
     def test_the_victim_is_the_rows_actor_and_names_resolve(self):
-        rows, _, _ = damage.build(self.write(invocation(100, WALL, character=0), []))
+        rows, _, _ = damage.build(self.write(invocation(100, WALL, character=0)))
         row = rows[0]
         self.assertEqual((row["victim_actor_net_guid"], row["victim_class_path"], row["victim_subject"]),
                          (WALL, "/Game/X/Wall.Wall_C", None))
         self.assertEqual((row["damager_subject"], row["weapon_name"], row["origin_z"]),
                          (f"subject-{STATE}", "Vandal", 3.0))
-        self.assertEqual(damage.build(self.write(invocation(100, PAWN), []))[0][0]["victim_subject"],
+        self.assertEqual(damage.build(self.write(invocation(100, PAWN)))[0][0]["victim_subject"],
                          f"subject-{STATE}")
 
     def test_sentinels_become_null_and_are_counted(self):
-        rows, counts, _ = damage.build(self.write(invocation(100, WALL, sentinel=True), []))
+        rows, counts, _ = damage.build(self.write(invocation(100, WALL, sentinel=True)))
         self.assertEqual((rows[0]["net_timestamp"], rows[0]["respawn_number"]), (None, None))
         self.assertEqual(counts["sentinels nulled"], 2)
-        rows, _, _ = damage.build(self.write(invocation(100, WALL), []))
+        rows, _, _ = damage.build(self.write(invocation(100, WALL)))
         self.assertEqual((rows[0]["net_timestamp"], rows[0]["respawn_number"]), (4.5, 0))
 
     def test_the_kill_feed_pairs_body_kills_with_characterdeath(self):
@@ -118,7 +117,7 @@ class ExtractDamageEventsTests(DamageFixture):
             invocation(1010, PAWN, killed=True), [(100, PAWN), (1000, PAWN)]))
         self.assertEqual((counts["kill feed pairs"], counts["deaths without a killing blow"]), (1, 1))
         self.assertTrue(problems)
-        _, counts, problems = damage.build(self.write(kills, []))
+        _, counts, problems = damage.build(self.write(kills))
         self.assertEqual(counts["killing blows without a death"], 1)
         self.assertEqual(problems, ["the kill feed does not pair one to one with characterDeath"])
         self.assertEqual(self.run_main()[0], 1)
@@ -180,7 +179,7 @@ class ExtractDamageEventsTests(DamageFixture):
                                              "EquippableUsed": (GUN + 1,) + (None,) * 3})
         rows += patch(invocation(200, WALL), {"EquippableUsed": (0,) + (None,) * 3,
                                               "DamagerPlayerState": (0,) + (None,) * 3})
-        self.write(rows, [])
+        self.write(rows)
         pq.write_table(pa.table({"actor_net_guid": [WALL, WALL],
                                  "class_path": ["/Game/X/Wall.Wall_C", "/Game/X/Door.Door_C"]}),
                        self.export / "actors.parquet")
@@ -192,7 +191,7 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assertEqual((rows[1]["weapon_net_guid"], rows[1]["damager_player_state"]), (None, None))
 
     def test_the_cli_writes_the_table_and_prints_every_count(self):
-        self.write(invocation(100, WALL), [])
+        self.write(invocation(100, WALL))
         code, stdout, out = self.run_main()
         self.assertEqual(code, 0)
         self.assertEqual(read_parquet(out).schema, damage.SCHEMA)
@@ -203,10 +202,10 @@ class ExtractDamageEventsTests(DamageFixture):
     def test_a_manifest_player_without_an_actor_guid_does_not_claim_a_null_damager(self):
         rows = [(t, a, n, *((0,) + tuple(v[1:]) if n.endswith(".DamagerPlayerState") else v))
                 for t, a, n, *v in invocation(100, WALL)]
-        self.write(rows, [])
+        self.write(rows)
         manifest = json.loads((self.export / "manifest.json").read_text(encoding="utf-8"))
         manifest["players"].append({"subject": "ghost"})
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(self.export, manifest)
         built, _, _ = damage.build(self.export)
         self.assertIsNone(built[0]["damager_player_state"])
         self.assertIsNone(built[0]["damager_subject"])
@@ -221,7 +220,7 @@ class ExtractDamageEventsTests(DamageFixture):
         self.assertTrue(problems)
 
     def test_invalid_death_keys_cannot_pair_with_a_killing_blow(self):
-        self.write(invocation(50, PAWN, killed=True), [])
+        self.write(invocation(50, PAWN, killed=True))
         for time, victim in ((50, float(PAWN)), (-1, PAWN)):
             with self.subTest(time=time, victim=victim):
                 pq.write_table(pa.table({"group": ["characterDeath"], "time1": [time], "word1": [victim]}),
@@ -256,13 +255,10 @@ def extras(t, actor, **values):
 
 class AppendedColumnsTests(DamageFixture):
     def write_tables(self, rows, *, actors=None, net_guids=None):
-        self.write(rows, [])
-        classes = {PAWN: "/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C", WALL: "/Game/X/Wall.Wall_C",
-                   GUN: VANDAL, SALVO_GUID: SALVO, CAUSER: EXPLOSION,
-                   KILLER_PC: "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"}
-        classes = classes if actors is None else actors
-        pq.write_table(pa.table({"actor_net_guid": list(classes), "class_path": list(classes.values())}),
-                       self.export / "actors.parquet")
+        if actors is None:
+            actors = {**CLASSES, SALVO_GUID: SALVO, CAUSER: EXPLOSION,
+                      KILLER_PC: "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"}
+        self.write(rows, actors=actors)
         paths = {DMG_TYPE: "DmgType_Cashew_E_Missile_C"} if net_guids is None else net_guids
         pq.write_table(pa.table({"net_guid": pa.array(list(paths), pa.uint32()),
                                  "path": pa.array(list(paths.values()), pa.string())}),

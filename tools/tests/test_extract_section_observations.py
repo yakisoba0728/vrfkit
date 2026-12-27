@@ -6,7 +6,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import support  # puts tools/ on sys.path
+import support
 import extract_section_observations as tool
 import section_timeline
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
@@ -99,7 +99,7 @@ class SectionObservationTests(support.TempDirTestCase):
 
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
-        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        support.write_manifest(export, manifest)
         pq.write_table(pa.table({"net_guid": [1], "path": [tool.HEALTH_SECTION_PATH]}),
                        export / "net_guids.parquet")
         for table, items, schema in (("fields", rows, FIELD_SCHEMA),
@@ -107,8 +107,7 @@ class SectionObservationTests(support.TempDirTestCase):
             physical = [field_row(packet_id=2, field_name="Unrelated")] * (items[-1][0] + 1 if items else 0)
             for ordinal, record in items:
                 physical[ordinal] = record
-            pq.write_table(pa.Table.from_pylist(physical, schema=schema),
-                           export / f"{table}.parquet", row_group_size=2)
+            support.write_rows(export / f"{table}.parquet", physical, schema, row_group_size=2)
         return export
 
     def test_both_section_clis_write_the_library_document_across_array_batches(self):

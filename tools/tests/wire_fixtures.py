@@ -117,6 +117,11 @@ EMPTY_TABLE_SCHEMAS = {
 }
 
 
+def actor_row(guid, path, ch, *, time_ms=5, packet_id=1, event="open"):
+    return dict(actor_net_guid=guid, class_path=path, event=event, time_ms=time_ms,
+                packet_id=packet_id, channel_index=ch)
+
+
 def write_player_fields(root, players, rows, **manifest):
     """Start a player export in stable time and packet order."""
     roster = [{"actor_net_guid": p["ps"], "subject": p["subject"], "character_net_guid": p["pawn"],

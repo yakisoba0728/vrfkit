@@ -1,19 +1,36 @@
-import collections, contextlib, copy, io, json, struct, unittest
-import pyarrow as pa, pyarrow.parquet as pq
+import collections
+import contextlib
+import copy
+import io
+import json
+import struct
+import unittest
 
-from support import TempDirTestCase, run_cli
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli, write_manifest, write_rows
 import extract_healing_observations as tool
 from wire_fixtures import (
     CHECKPOINT_FIELD_SCHEMA as CHECKPOINT_SCHEMA,
     FIELD_SCHEMA as SCHEMA,
+    actor_row,
     array,
     field_row,
     packed,
 )
 
 
+ABILITY = "/Game/Characters/X/Abilities/A.A_C"
+OTHER = "/Game/Abilities/Other.Other_C"
+ACTOR_SCHEMA = pa.schema([("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
+                          ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
+                          ("event", pa.string()), ("class_path", pa.string())])
+
+
 def ref(v):
-    return packed(v), 8 * len(packed(v))
+    raw = packed(v)
+    return raw, 8 * len(raw)
 
 
 def row(name, crc=None, raw=b"", bits=0, **kw):
@@ -22,128 +39,70 @@ def row(name, crc=None, raw=b"", bits=0, **kw):
                           bit_count=bits, raw_bits=raw), **kw)
 
 
+def causer(t=100, packet=1, event="open", *, path=ABILITY):
+    return actor_row(70, path, 9, time_ms=t, packet_id=packet, event=event)
+
+
+def owner_row(t=900, packet=3, value=50, *, raw_value=None, path=ABILITY, channel=9, obj=None):
+    return row("Owner", None, *ref(value if raw_value is None else raw_value),
+               time_ms=t, packet_id=packet, channel_index=channel, actor_net_guid=70,
+               object_net_guid=obj, group_path=path, handle=0, value_i64=value)
+
+
 def fixture(value=-0.0, causer=True):
     f = struct.pack("<f", value)
     cr, cw = ref(60)
     fields = [(2, cw, cr), (3, 32, f), (4, 32, f), (5, 1, b"\1")]
     parent, pw = array([(0, fields)])
+    child = "MulticastNotifyHeal.LifeChangeBySection[0]."
     rows = [
         row("MulticastNotifyHeal.HealTaken", 1894010429, f, 32, value_f64=value),
-        row(
-            "MulticastNotifyHeal.LifeChangeBySection[0].ChangedComponent",
-            None,
-            cr,
-            cw,
-            value_i64=60,
-        ),
-        row(
-            "MulticastNotifyHeal.LifeChangeBySection[0].LifeResult",
-            None,
-            f,
-            32,
-            value_f64=value,
-        ),
-        row(
-            "MulticastNotifyHeal.LifeChangeBySection[0].DeltaLife",
-            None,
-            f,
-            32,
-            value_f64=value,
-        ),
-        row(
-            "MulticastNotifyHeal.LifeChangeBySection[0].bAliveAfterChange",
-            None,
-            b"\1",
-            1,
-            value_bool=True,
-        ),
+        row(child + "ChangedComponent", None, cr, cw, value_i64=60),
+        row(child + "LifeResult", None, f, 32, value_f64=value),
+        row(child + "DeltaLife", None, f, 32, value_f64=value),
+        row(child + "bAliveAfterChange", None, b"\1", 1, value_bool=True),
         row("MulticastNotifyHeal.LifeChangeBySection", 163390906, parent, pw),
     ]
-    # Typed as the parser types them: the packed ObjectNetGuid in value_i64.
-    for n, h, c, v in [
-        ("EventInstigator", 7, 3087885251, 12),
-        ("EventInstigatorPawn", 8, 3901949544, 50),
-    ]:
-        z, w = ref(v)
-        rows.append(row("MulticastNotifyHeal." + n, c, z, w, value_i64=v))
+    for name, checksum, guid in (("EventInstigator", 3087885251, 12),
+                                 ("EventInstigatorPawn", 3901949544, 50)):
+        rows.append(row("MulticastNotifyHeal." + name, checksum, *ref(guid), value_i64=guid))
     if causer:
-        z, w = ref(70)
-        rows.append(
-            row("MulticastNotifyHeal.HealCauser", 546618027, z, w, value_i64=70)
-        )
+        rows.append(row("MulticastNotifyHeal.HealCauser", 546618027, *ref(70), value_i64=70))
     return rows
 
 
 def manifest():
-    return {
-        "net_field_export_groups": [
-            {
-                "path": tool.OUTER_GROUP,
-                "fields": [
-                    {
-                        "handle": 6,
-                        "name": "MulticastNotifyHeal",
-                        "compatible_checksum": 791426194,
-                    }
-                ],
-            },
-            {
-                "path": tool.PARAM_GROUP,
-                "fields": [
-                    {"handle": h, "name": n, "compatible_checksum": c}
-                    for h, (n, c) in tool.DECL.items()
-                ],
-            },
-        ],
-        "players": [
-            {"character_net_guid": 40, "subject": "recipient"},
-            {"character_net_guid": 50, "subject": "source"},
-        ],
-    }
+    declarations = (
+        (1, "LifeChangeBySection", 163390906), (0, "HealTaken", 1894010429),
+        (2, "ChangedComponent", 432306714), (3, "LifeResult", 1180204994),
+        (4, "DeltaLife", 3211876783), (5, "bAliveAfterChange", 2136162893),
+        (7, "EventInstigator", 3087885251), (8, "EventInstigatorPawn", 3901949544),
+        (9, "HealCauser", 546618027),
+    )
+    fields = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in declarations]
+    outer = {"handle": 6, "name": "MulticastNotifyHeal", "compatible_checksum": 791426194}
+    return {"net_field_export_groups": [{"path": tool.OUTER_GROUP, "fields": [outer]},
+                                        {"path": tool.PARAM_GROUP, "fields": fields}],
+            "players": [{"character_net_guid": 40, "subject": "recipient"},
+                        {"character_net_guid": 50, "subject": "source"}]}
 
 
 class Tests(TempDirTestCase):
     def make(self, rows=None, actors=None, checkpoint=None):
         p = self.tmp()
-        (p / "manifest.json").write_text(json.dumps(manifest()), encoding="utf-8")
-        pq.write_table(
-            pa.Table.from_pylist(fixture() if rows is None else rows, schema=SCHEMA), p / "fields.parquet"
-        )
-        checkpoint_rows = [
-            {"checkpoint_index": 0, "checkpoint_id": "cp-0", **item}
-            for item in (checkpoint or [])
-        ]
-        pq.write_table(
-            pa.Table.from_pylist(checkpoint_rows, schema=CHECKPOINT_SCHEMA),
-            p / "checkpoint_fields.parquet",
-        )
-        actor_schema = pa.schema(
-            [
-                ("time_ms", pa.uint32()),
-                ("packet_id", pa.uint32()),
-                ("channel_index", pa.uint32()),
-                ("actor_net_guid", pa.uint32()),
-                ("event", pa.string()),
-                ("class_path", pa.string()),
-            ]
-        )
-        pq.write_table(
-            pa.Table.from_pylist(actors or [], schema=actor_schema),
-            p / "actors.parquet",
-        )
-        guid_schema = pa.schema([("net_guid", pa.uint32()), ("path", pa.string())])
-        pq.write_table(
-            pa.Table.from_pylist(
-                [{"net_guid": 60, "path": "HealthDamageSection"}], schema=guid_schema
-            ),
-            p / "net_guids.parquet",
-        )
+        write_manifest(p, manifest())
+        write_rows(p / "fields.parquet", fixture() if rows is None else rows, SCHEMA)
+        saved = [{"checkpoint_index": 0, "checkpoint_id": "cp-0", **item} for item in checkpoint or ()]
+        write_rows(p / "checkpoint_fields.parquet", saved, CHECKPOINT_SCHEMA)
+        write_rows(p / "actors.parquet", actors or [], ACTOR_SCHEMA)
+        write_rows(p / "net_guids.parquet", [{"net_guid": 60, "path": "HealthDamageSection"}],
+                   pa.schema([("net_guid", pa.uint32()), ("path", pa.string())]))
         return p
 
     def set_quality(self, p, enabled):
         data = manifest()
         data["quality"] = {"checkpoints_enabled": enabled, "checkpoints": None}
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
 
     def test_section_reports_refuse_a_snapshot_table_that_appears_before_publication(self):
         from unittest.mock import patch
@@ -272,17 +231,7 @@ class Tests(TempDirTestCase):
         self.assertEqual(d["summaries"]["validated_observations"], 0)
 
     def test_same_time_lifecycle_is_unresolved_and_direct_edges_remain(self):
-        actors = [
-            {
-                "time_ms": 1000,
-                "packet_id": 1,
-                "channel_index": 9,
-                "actor_net_guid": 70,
-                "event": "open",
-                "class_path": "/Game/Characters/X/Abilities/A.A_C",
-            }
-        ]
-        p = self.make(actors=actors)
+        p = self.make(actors=[causer(1000)])
         s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "lifecycle_boundary_same_time")
         self.assertEqual(s["event_instigator"]["value"], 12)
@@ -325,7 +274,7 @@ class Tests(TempDirTestCase):
         data["net_field_export_groups"][1]["fields"] = [
             x for x in data["net_field_export_groups"][1]["fields"] if x["handle"] <= 5
         ]
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         result = tool.extract(p)
         self.assertEqual(result["counts"]["amount_validated"], 1)
         self.assertEqual(
@@ -338,14 +287,14 @@ class Tests(TempDirTestCase):
         data["net_field_export_groups"][1]["fields"] = [
             x for x in data["net_field_export_groups"][1]["fields"] if x["handle"] != 9
         ]
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         with self.assertRaisesRegex(tool.IntegrityError, "lacks its declaration"):
             tool.extract(p)
         data = manifest()
         next(
             x for x in data["net_field_export_groups"][1]["fields"] if x["handle"] == 7
         )["compatible_checksum"] = 1
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         with self.assertRaisesRegex(tool.InputError, "optional heal parameter"):
             tool.extract(p)
 
@@ -354,7 +303,7 @@ class Tests(TempDirTestCase):
         data = manifest()
         data["net_field_export_groups"][1]["fields"].append(
             {"handle": 6, "name": "HealSource", "compatible_checksum": 12345})
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         o = tool.extract(p)["observations"][0]
         self.assertEqual(o["amount"]["status"], "invalid")
         self.assertIn("foreign_or_invalid_schema", o["ambiguity_reasons"])
@@ -367,7 +316,7 @@ class Tests(TempDirTestCase):
         data["net_field_export_groups"].append({
             "path": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Point",
             "fields": [field, field]})
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         self.assertEqual(tool.extract(p)["counts"]["amount_validated"], 1)
 
     def test_malformed_declaration_objects_fail_controlled(self):
@@ -380,7 +329,7 @@ class Tests(TempDirTestCase):
                 p = self.make()
                 data = manifest()
                 mutate(data)
-                (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                write_manifest(p, data)
                 out = p / "out.json"
                 self.assert_export_refused(tool.main, p, out)
 
@@ -427,7 +376,7 @@ class Tests(TempDirTestCase):
             g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
         data["net_field_export_groups"][0]["fields"] = [
             f for f in data["net_field_export_groups"][0]["fields"] if f["name"] != tool.ROUTE]
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         document = tool.extract(p)
         self.assertEqual(document["observations"], [])
         self.assertEqual(document["counts"]["amount_validated"], 0)
@@ -437,7 +386,7 @@ class Tests(TempDirTestCase):
         p = self.make(rows=[])
         data = manifest()
         data["net_field_export_groups"] = []
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         document = tool.extract(p)
         self.assertEqual(document["observations"], [])
         self.assertEqual(document["counts"]["amount_validated"], 0)
@@ -470,7 +419,7 @@ class Tests(TempDirTestCase):
             doc = manifest()
             fields = doc["net_field_export_groups"][1]["fields"]
             fields.remove(next(f for f in fields if f["handle"] == handle))
-            (path / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+            write_manifest(path, doc)
             with self.subTest(handle=handle):
                 item, = tool.extract(path)["checkpoint_observations"]
                 self.assertEqual(item["schema_status"], "foreign_or_invalid")
@@ -478,29 +427,21 @@ class Tests(TempDirTestCase):
                 self.assertEqual(item["field_name"], edge["field_name"])
 
     def test_selected_owner_reference_cannot_cross_a_packet_boundary_out_of_order(self):
-        cls = "/Game/Abilities/Other.Other_C"
-        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
-                 "channel_index": 9, "class_path": cls}
+        actor = causer(path=OTHER)
         for t, packet in ((900, 4), (900, 0), (1001, 1)):
-            owner = row("Owner", None, *ref(50), time_ms=t, packet_id=packet, channel_index=9,
-                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            owner = owner_row(t, packet, path=OTHER)
             with self.subTest(t=t, packet=packet), self.assertRaisesRegex(tool.IntegrityError, "clock"):
                 tool.extract(self.make([owner, *fixture()], [actor]))
 
     def test_owner_history_cannot_select_one_of_two_incomparable_updates(self):
-        cls = "/Game/Abilities/Other.Other_C"
-        actor = dict(event="open", actor_net_guid=70, time_ms=50, packet_id=1,
-                     channel_index=9, class_path=cls)
-        refs = [row("Owner", None, *ref(guid), time_ms=t, packet_id=p, channel_index=9,
-                    actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=guid)
-                for guid, t, p in ((40, 300, 5), (50, 700, 3))]
+        actor = causer(50, path=OTHER)
+        refs = [owner_row(300, 5, 40, path=OTHER), owner_row(700, 3, 50, path=OTHER)]
         for order in (refs, refs[::-1]):
             with self.subTest(time=order[0]["time_ms"]), self.assertRaisesRegex(tool.IntegrityError, "clock"):
                 tool.extract(self.make(order + [dict(r, packet_id=6) for r in fixture()], [actor]))
 
     def test_actor_lookup_requires_both_sides_of_the_event_to_be_consistent(self):
-        opened = dict(event="open", actor_net_guid=70, time_ms=80, packet_id=2,
-                      channel_index=9, class_path="/Game/Abilities/Other.Other_C")
+        opened = causer(80, 2, path=OTHER)
         closed = dict(opened, time_ms=150, packet_id=4, event="close")
         for event in ((90, 1), (120, 5)):
             with self.subTest(event=event):
@@ -508,19 +449,15 @@ class Tests(TempDirTestCase):
                                  (None, "lifecycle_time_regression"))
 
     def test_a_missing_owner_clock_cannot_supply_a_manifest_source(self):
-        cls = "/Game/Abilities/Other.Other_C"
-        actor = {"event": "open", "actor_net_guid": 70, "time_ms": 100, "packet_id": 1,
-                 "channel_index": 9, "class_path": cls}
+        actor = causer(path=OTHER)
         for key in ("time_ms", "packet_id"):
-            owner = row("Owner", None, *ref(50), time_ms=900, packet_id=1, channel_index=9,
-                        actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+            owner = owner_row(packet=1, path=OTHER)
             owner[key] = None
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 tool.extract(self.make([owner, *fixture()], [actor]))
 
     def test_a_wake_cannot_change_a_causers_class(self):
-        cls = "/Game/Test.Original_C"
-        opened = dict(actor_net_guid=70, time_ms=10, packet_id=1, channel_index=9, event="open", class_path=cls)
+        opened = causer(10, path="/Game/Test.Original_C")
         actors = [opened, dict(opened, event="dormant", time_ms=11, packet_id=2),
                   dict(opened, time_ms=12, packet_id=3, class_path="/Game/Test.Different_C")]
         source = tool.extract(self.make(actors=actors))["observations"][0]["source_corroboration"]
@@ -533,7 +470,7 @@ class Tests(TempDirTestCase):
         data["net_field_export_groups"] = [
             g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
         data["net_field_export_groups"][0]["fields"][0]["compatible_checksum"] = 1
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         with self.assertRaisesRegex(tool.InputError, "outer heal declaration differs"):
             tool.extract(p)
 
@@ -541,11 +478,9 @@ class Tests(TempDirTestCase):
         p = self.make(rows=[])
         data = manifest()
         data["net_field_export_groups"] = []
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         checkpoint = [{"checkpoint_index": 0, "checkpoint_id": "cp-0", **fixture()[0]}]
-        pq.write_table(
-            pa.Table.from_pylist(checkpoint, schema=CHECKPOINT_SCHEMA),
-            p / "checkpoint_fields.parquet")
+        write_rows(p / "checkpoint_fields.parquet", checkpoint, CHECKPOINT_SCHEMA)
         with self.assertRaisesRegex(tool.IntegrityError, "lacks its declaration"):
             tool.extract(p)
 
@@ -556,7 +491,7 @@ class Tests(TempDirTestCase):
             g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
         data["net_field_export_groups"][0]["fields"] = [
             f for f in data["net_field_export_groups"][0]["fields"] if f["name"] != tool.ROUTE]
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         with self.assertRaisesRegex(tool.IntegrityError, "lacks its declaration"):
             tool.extract(p)
 
@@ -568,7 +503,7 @@ class Tests(TempDirTestCase):
         p = self.make(rows=rows)
         data = manifest()
         data["net_field_export_groups"][0]["fields"][0]["handle"] = 3
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         document = tool.extract(p)
         self.assertEqual(document["counts"]["amount_validated"], 1)
         self.assertEqual(document["observations"][0]["amount"]["status"], "validated")
@@ -583,40 +518,8 @@ class Tests(TempDirTestCase):
         self.assertEqual(o["source_rows"][0]["group_path"], "/Script/Foreign")
 
     def test_owner_evidence_is_raw_validated_and_reopen_is_rejected(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [
-            {
-                "time_ms": 100,
-                "packet_id": 1,
-                "channel_index": 9,
-                "actor_net_guid": 70,
-                "event": "open",
-                "class_path": cls,
-            },
-            {
-                "time_ms": 200,
-                "packet_id": 2,
-                "channel_index": 9,
-                "actor_net_guid": 70,
-                "event": "open",
-                "class_path": cls,
-            },
-        ]
-        z, w = ref(50)
-        owner = row(
-            "Owner",
-            None,
-            z,
-            w,
-            time_ms=300,
-            packet_id=3,
-            channel_index=9,
-            actor_net_guid=70,
-            object_net_guid=None,
-            group_path=cls,
-            handle=0,
-            value_i64=50,
-        )
+        actors = [causer(), causer(200, 2)]
+        owner = owner_row(300)
         p = self.make(fixture() + [owner], actors)
         s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "actor_reopened_without_unique_active_instance")
@@ -627,84 +530,46 @@ class Tests(TempDirTestCase):
             tool.extract(p2)
 
     def test_a_dormant_wake_in_the_actor_table_keeps_the_source_active(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [
-            {"time_ms": t, "packet_id": p, "channel_index": 9, "actor_net_guid": 70,
-             "event": event, "class_path": cls}
-            for t, p, event in ((100, 1, "open"), (200, 2, "dormant"), (300, 3, "open"))
-        ]
-        p = self.make(actors=actors)
+        p = self.make(actors=[causer(), causer(200, 2, "dormant"), causer(300, 3)])
         s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertNotEqual(s["status"], "actor_reopened_without_unique_active_instance")
         self.assertIsNotNone(s["actor"])
 
     def test_heal_histories_share_only_the_same_physical_reference(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
-                   "event": "open", "class_path": cls}]
-
-        def owner(t, value):
-            raw, width = ref(value)
-            return row("Owner", None, raw, width, time_ms=t, packet_id=2 if t < 1000 else 4, channel_index=9,
-                       actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=value)
+        actors = [causer()]
 
         later = [dict(r, time_ms=1200, packet_id=1200) for r in fixture()]
-        rows = [owner(900, 50), *fixture(), owner(1100, 40), *later]
+        rows = [owner_row(900, 2, 50), *fixture(), owner_row(1100, 4, 40), *later]
         observations = tool.extract(self.make(rows, actors))["observations"]
         first, second = [o["source_corroboration"] for o in observations]
         self.assertEqual([o["value_i64"] for o in second["reference_history"]], [50, 40])
         self.assertEqual((first["owner"]["value"], second["owner"]["value"]), (50, 40))
         self.assertIs(first["reference_history"][0], second["reference_history"][0])
         self.assertIs(second["reference_history"][1], second["owner"]["source_rows"][0])
-        other = tool.extract(self.make([owner(900, 40), *fixture()], actors))["observations"][0]
+        other = tool.extract(self.make([owner_row(900, 2, 40), *fixture()], actors))["observations"][0]
         self.assertEqual(other["source_corroboration"]["reference_history"][0]["value_i64"], 40)
 
     def test_a_nested_owner_row_is_not_the_actor_reference(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
-                   "event": "open", "class_path": cls}]
-        z, w = ref(50)
-        nested = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
-                     actor_net_guid=70, object_net_guid=99, group_path=cls, handle=0, value_i64=50)
-        s = tool.extract(self.make(fixture() + [nested], actors))["observations"][0]["source_corroboration"]
+        rows = [*fixture(), owner_row(obj=99)]
+        s = tool.extract(self.make(rows, [causer()]))["observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "no_manifest_character_reference")
         self.assertEqual(s["owner"]["status"], "absent")
 
     def test_an_unrelated_same_time_reference_does_not_suppress_corroboration(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
-                   "event": "open", "class_path": cls}]
-        z, w = ref(50)
-        scoped = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
-                     actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
-        unrelated = row("Owner", None, z, w, time_ms=1000, packet_id=4, channel_index=5,
-                        actor_net_guid=70, object_net_guid=None, group_path="/Game/Other.O_C",
-                        handle=0, value_i64=40)
-        s = tool.extract(self.make(fixture() + [scoped, unrelated], actors))[
-            "observations"][0]["source_corroboration"]
+        unrelated = owner_row(1000, 4, 40, raw_value=50, path="/Game/Other.O_C", channel=5)
+        p = self.make([*fixture(), owner_row(), unrelated], [causer()])
+        s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "corroborated_static_manifest_character")
 
     def test_a_later_same_time_reference_in_the_same_instance_does_not_suppress(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
-                   "event": "open", "class_path": cls}]
-        z, w = ref(50)
-        scoped = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
-                     actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
-        later = row("Owner", None, z, w, time_ms=1000, packet_id=4, channel_index=9,
-                    actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=40)
-        s = tool.extract(self.make(fixture() + [scoped, later], actors))[
-            "observations"][0]["source_corroboration"]
+        later = owner_row(1000, 4, 40, raw_value=50)
+        p = self.make([*fixture(), owner_row(), later], [causer()])
+        s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "corroborated_static_manifest_character")
 
     def test_a_zero_owner_reference_is_null_not_present(self):
-        cls = "/Game/Characters/X/Abilities/A.A_C"
-        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
-                   "event": "open", "class_path": cls}]
-        z, w = ref(0)
-        cleared = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
-                      actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=0)
-        s = tool.extract(self.make(fixture() + [cleared], actors))["observations"][0]["source_corroboration"]
+        p = self.make([*fixture(), owner_row(value=0)], [causer()])
+        s = tool.extract(p)["observations"][0]["source_corroboration"]
         self.assertEqual((s["owner"]["status"], s["owner"]["value"]), ("null", 0))
 
     def test_output_may_not_alias_an_input(self):
@@ -880,6 +745,7 @@ class Tests(TempDirTestCase):
                 self.assertEqual(source["status"], "missing_lifecycle_clock")
                 self.assertEqual(source["lifecycle_evidence"], [])
 
+
 class EarlierPawnTests(TempDirTestCase):
     """The recipient pawn 40 is the one a player had before reconnecting:
     SpawnedCharacter goes 40 -> 0 -> 45 and the manifest keeps 45."""
@@ -899,7 +765,7 @@ class EarlierPawnTests(TempDirTestCase):
             {"actor_net_guid": 7, "subject": "recipient", "character_net_guid": 45},
             {"actor_net_guid": 8, "subject": "source", "character_net_guid": 50},
         ]
-        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        write_manifest(p, data)
         d = tool.extract(p)
         recipient = d["observations"][0]["recipient_corroboration"]
         self.assertTrue(recipient["static_manifest_character"])
