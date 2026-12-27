@@ -4,8 +4,8 @@
 use super::{
     Actors, Builder, Call, Clock, Error, History, RecordProvenance, Update, clocks::Tick, health,
 };
+use crate::gameplay::counters::player;
 use crate::gameplay::identity::SPAWNED_CHARACTER_CHECKSUM;
-use crate::groups::BOMB_PLAYER_STATE;
 use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -141,10 +141,6 @@ pub struct Links {
     pub clock: Clock,
 }
 
-fn player(class: &str) -> bool {
-    vrf_decode::canonical_group(class) == BOMB_PLAYER_STATE
-}
-
 impl EvidenceKind {
     fn identify(name: &str) -> Option<Self> {
         Some(match name {
@@ -246,6 +242,21 @@ impl Builder {
 }
 
 impl Evidence {
+    pub(in crate::gameplay) fn binding(
+        actors: &Actors,
+        spawn: u32,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        ordinal: u64,
+    ) -> Option<Self> {
+        Self::capture(actors, spawn, row, schema, ordinal, |kind, class| {
+            matches!(
+                kind,
+                EvidenceKind::PlayerState | EvidenceKind::SpawnedCharacter
+            ) && kind.relevant(class)
+        })
+    }
+
     pub(in crate::gameplay) fn capture(
         actors: &Actors,
         spawn: u32,

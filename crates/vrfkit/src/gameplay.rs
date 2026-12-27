@@ -123,9 +123,7 @@ fn checked_location(field: &FieldRecord) -> Option<vrf_decode::FVector> {
 }
 
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
-const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
-const PHASE_SWIFT_PLAY_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
-Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
+use crate::groups::{BOMB_STATE_CNC as PHASE_GROUP, SWIFT_STATE_CNC as PHASE_SWIFT_PLAY_GROUP};
 const PHASE_CHECKSUM: u32 = 3_954_716_686;
 
 /// The boundary of the evidence, not a numeric confidence estimate.

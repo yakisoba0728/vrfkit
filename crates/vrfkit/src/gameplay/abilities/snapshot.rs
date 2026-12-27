@@ -4,7 +4,7 @@
 
 use super::{
     ArrayPresence, Error, Player, RecordProvenance, Result, Update, Values,
-    health::{Body, Evidence, EvidenceKind, Prior},
+    health::{Body, Evidence, Prior},
     sources::{self, Accounts},
     window::{self, Input},
 };
@@ -163,19 +163,9 @@ impl SnapshotBuilder {
                 sources::Account::First => self.clock(RecordProvenance::of(row))?,
                 sources::Account::Unrelated => {}
             }
-            if let Some(e) = Evidence::capture(
-                &self.stream.actors,
-                self.spawn,
-                row,
-                batch.schema,
-                ordinal,
-                |k, class| {
-                    matches!(
-                        k,
-                        EvidenceKind::PlayerState | EvidenceKind::SpawnedCharacter
-                    ) && k.relevant(class)
-                },
-            ) {
+            if let Some(e) =
+                Evidence::binding(&self.stream.actors, self.spawn, row, batch.schema, ordinal)
+            {
                 if e.value.is_none() {
                     return Err(Error::Actor);
                 }

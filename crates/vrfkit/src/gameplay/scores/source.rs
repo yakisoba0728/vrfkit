@@ -122,19 +122,7 @@ impl Builder {
         let state = f.actor_net_guid;
         let at = || Position::new(f, row);
         let invalid = Error::Binding { row };
-        if let Some(e) = Evidence::capture(
-            &self.stream.actors,
-            self.layout.spawn,
-            f,
-            schema,
-            row,
-            |k, class| {
-                matches!(
-                    k,
-                    EvidenceKind::PlayerState | EvidenceKind::SpawnedCharacter
-                ) && k.relevant(class)
-            },
-        ) {
+        if let Some(e) = Evidence::binding(&self.stream.actors, self.layout.spawn, f, schema, row) {
             let Some(EvidenceValue::Reference(id)) = e.value else {
                 return Err(invalid);
             };
