@@ -94,6 +94,7 @@ impl Layout {
     }
 
     /// Member names and handles for live declaration checks.
+    #[cfg(feature = "array")]
     #[must_use]
     pub fn schema(self) -> &'static crate::ArrayFieldSchema {
         if self.parent == 11 {

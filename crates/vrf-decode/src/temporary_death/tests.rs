@@ -154,6 +154,7 @@ fn downed_uses_its_own_scope_and_zero_results_even_when_flagged_alive() {
         let branch = format!("++Ares-Core+release-{version}");
         let layout = Layout::downed_for_branch(&branch, route).unwrap();
         assert_eq!(layout.parent() as u32, parent);
+        #[cfg(feature = "array")]
         assert_eq!(
             layout.schema().field_names[0],
             (parent + 1, "ChangedComponent")
