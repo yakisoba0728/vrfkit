@@ -123,57 +123,19 @@ fn read_far(core: &mut Core, streams: &mut Streams, offset: usize) -> Res<[Vec<u
     Ok(offsets)
 }
 
-/// Mermaid/Selkie decompression also happens in two phases, just like in Kraken,
-/// but the match copier works differently.
-/// Both Mermaid and Selkie use the same on-disk format, only the compressor
-/// differs.
+/// Mermaid and Selkie share the same command format. Commands 0, 1 and 2
+/// extend a literal, near match or far match via read_length. Commands
+/// 3..=23 use a segment-relative far distance and a length of cmd + 5.
+/// Larger bytes encode a 3-bit literal length, a 4-bit match length and
+/// a high bit selecting the previous distance instead of a new near one.
 #[derive(Default)]
 struct MermaidLzTable {
-    // Flag stream. Format of flags:
-    // Read flagbyte from |cmd_stream|
-    // If flagbyte >= 24:
-    //   flagbyte & 0x80 == 0 : Read from |off16_stream| into |recent_offs|.
-    //                   != 0 : Don't read offset.
-    //   flagbyte & 7 = Number of literals to copy first from |lit_stream|.
-    //   (flagbyte >> 3) & 0xF = Number of bytes to copy from |recent_offs|.
-    //
-    //  If flagbyte == 0 :
-    //    Read byte L from |length_stream|
-    //    If L > 251: L += 4 * Read word from |length_stream|
-    //    L += 64
-    //    Copy L bytes from |lit_stream|.
-    //
-    //  If flagbyte == 1 :
-    //    Read byte L from |length_stream|
-    //    If L > 251: L += 4 * Read word from |length_stream|
-    //    L += 91
-    //    Copy L bytes from match pointed by next offset from |off16_stream|
-    //
-    //  If flagbyte == 2 :
-    //    Read byte L from |length_stream|
-    //    If L > 251: L += 4 * Read word from |length_stream|
-    //    L += 29
-    //    Copy L bytes from match pointed by next offset from |off32_stream|,
-    //    relative to start of block.
-    //
-    //  If flagbyte > 2:
-    //    L = flagbyte + 5
-    //    Copy L bytes from match pointed by next offset from |off32_stream|,
-    //    relative to start of block.
     cmd_stream: Temp,
     cmd_stream_end: Temp,
-
-    /// Length stream
     length_stream: Input,
-
-    /// Literal stream
     lit_stream: Temp,
     lit_stream_end: Temp,
-
-    /// Near offsets
     off16_stream: std::vec::IntoIter<u16>,
-
-    /// Far offsets for the two 64 KiB segments.
     off32_stream: [Vec<u32>; 2],
 }
 

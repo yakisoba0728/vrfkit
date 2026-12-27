@@ -191,7 +191,7 @@ impl<T, E: Error + 'static + Send + Sync, C: ErrorContext> WithContext<T, E, C> 
 }
 
 pub(crate) trait ErrorContext {
-    #[allow(dead_code)]
+    #[cfg(feature = "verbose_errors")]
     fn describe(&self) -> Option<String> {
         None
     }
