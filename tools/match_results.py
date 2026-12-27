@@ -14,10 +14,11 @@ from combat_reports import array_children
 from continuous_values import name, small
 from export_scan import is_u32, release_builds
 from inventory_slots import BUILDS, SHIFTED, reference
+import match_votes
 from movement_evidence import Actors, snapshot_evidence
 from replication_schema import main_declarations
 from team_history import ROLES
-from team_state import Decoder, EARLY, GAME, INLINE, PREFIX, TRANSITION
+from team_state import Decoder, EARLY, GAME, INLINE, PREFIX, TEAM, TRANSITION
 from wire_bits import (CP_FIELDS, WireError, check_typed_column, event_rows, iter_selected, parse_array,
                        same_coordinates, text_mask, valid_window)
 
@@ -288,10 +289,10 @@ def _snapshots(export, manifest, main):
     return comparisons
 
 
-def report(export, records, registry, actors=None, *, with_checkpoints=False):
+def report(export, records, registry, actors=None, *, vote_rows=(), with_checkpoints=False):
     """Reduced projections without a game-state witness leave the disposition unknown."""
-    result = {"round_results": [], "completion": None}
-    if not records and not with_checkpoints:
+    result = {"round_results": [], "completion": None, "voting": None}
+    if not records and not with_checkpoints and not any(r["group_path"] != TEAM for _, r in vote_rows):
         return result
     if not is_file(export / "manifest.json") or not is_file(export / "actors.parquet"):
         if with_checkpoints:
@@ -303,7 +304,8 @@ def report(export, records, registry, actors=None, *, with_checkpoints=False):
         if with_checkpoints:
             raise WireError("result_snapshot_build")
         return result
-    decoder = Decoder(build, main_declarations(manifest, paths=GAME), registry, actors or Actors.read(export))
+    paths = (*GAME, TEAM, *match_votes.GROUPS, match_votes.CACHE)
+    decoder = Decoder(build, main_declarations(manifest, paths=paths), registry, actors or Actors.read(export))
     main, terminal = ledger(decoder, records)
     starts = Rounds(event_rows(export)).starts if main or terminal else []
     for row in main:
@@ -311,6 +313,7 @@ def report(export, records, registry, actors=None, *, with_checkpoints=False):
         row["start"] = starts[index] if index < len(starts) else None
     result["round_results"] = main
     result["completion"] = completion(main, terminal, len(starts))
+    result["voting"] = match_votes.compare(decoder, vote_rows, result["completion"], main)
     if with_checkpoints:
         result["result_snapshots"] = _snapshots(export, manifest, main)
     return result

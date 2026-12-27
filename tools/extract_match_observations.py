@@ -36,6 +36,7 @@ from domain_report import CHECKPOINTS, source_files
 from export_scan import is_u32
 import gun_requests
 import match_results
+import match_votes
 import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
@@ -199,8 +200,8 @@ def _event_times(path):
 
 def _observation_fields(path):
     scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD,
-                       "SpawnedCharacter", "PlayerState", *match_results.ROOTS])
-    groups = pa.array([gun_requests.CACHE, gun_requests.TEAM])
+                       "SpawnedCharacter", "PlayerState", *match_results.ROOTS, *match_votes.CLOCKS])
+    groups = pa.array([gun_requests.CACHE, gun_requests.TEAM, *match_votes.GROUPS])
     arrays = (r"^(?:RoundInfos\[.*\]\.(?:StartOfRoundMoney|EndOfRoundMoney)"
               r"|TeamEconomy\[.*\]\.(?:LoadoutValue|AverageLoadoutValue))$")
 
@@ -278,6 +279,7 @@ class _Streams:
         self.links = []
         self.request_evidence = []
         self.result_rows = []
+        self.vote_rows = []
         self.team_samples = defaultdict(list)
         self.purchase_updates = defaultdict(list)
         self.owner_info_controllers = defaultdict(list)
@@ -340,6 +342,11 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
         if field in match_results.TERMINAL or field.startswith(match_results.ARRAY):
             streams.result_rows.append((ordinal, row))
             continue
+        if row["group_path"] in match_votes.GROUPS or field in match_votes.CLOCKS:
+            streams.vote_rows.append((ordinal, row))
+            continue
+        if row["group_path"] == gun_requests.TEAM:
+            streams.vote_rows.append((ordinal, row))
         if gun_requests.relevant(row):
             streams.request_evidence.append((ordinal, row))
         if row["group_path"] in (gun_requests.CACHE, gun_requests.TEAM) or row["field_name"] in (
@@ -841,7 +848,7 @@ def build(export_dir: Path, *, with_checkpoints=False) -> dict:
         "transaction_snapshots": _stable_rows(snapshots),
         "gun_requests": gun_requests.build(export_dir, streams.request_evidence, net, bindings.actors),
         **match_results.report(export_dir, streams.result_rows, net, bindings.actors,
-                               with_checkpoints=with_checkpoints),
+                               vote_rows=streams.vote_rows, with_checkpoints=with_checkpoints),
         "attribution_coverage": _attribution_coverage(equip_intervals, round_balances),
         "equip_end_boundary_counts": {
             boundary: sum(row["end_boundary"] == boundary for row in equip_intervals)
