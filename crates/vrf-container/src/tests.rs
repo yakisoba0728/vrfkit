@@ -11,21 +11,44 @@ macro_rules! assert_err {
     };
 }
 
+#[track_caller]
+fn truncated(
+    result: Result<impl std::fmt::Debug, ContainerError>,
+    field: &str,
+    required: usize,
+    present: usize,
+) {
+    match result {
+        Err(ContainerError::Truncated {
+            context,
+            needed,
+            available,
+        }) => {
+            assert_eq!((context, needed, available), (field, required, present));
+        }
+        other => panic!("expected truncated {field}, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn parse_info(change: impl FnOnce(&mut Info)) -> Result<ReplayInfo, ContainerError> {
+    let mut info = Info::default();
+    change(&mut info);
+    let data = replay_info(&info);
+    let (parsed, end) = info::parse_replay_info(&data)?;
+    assert_eq!(end, data.len());
+    Ok(parsed)
+}
+
 #[test]
 fn info_empty_input_rejected() {
-    let result = info::parse_replay_info(&[]);
-    assert_err!(result, ContainerError::Truncated { .. });
+    truncated(info::parse_replay_info(&[]), "file magic", 4, 0);
 }
 
 #[test]
 fn info_bad_magic_rejected() {
-    let data = replay_info(&Info {
-        magic: 0xDEAD_BEEF,
-        ..Default::default()
-    });
-    let result = info::parse_replay_info(&data);
     assert_err!(
-        result,
+        parse_info(|i| i.magic = 0xDEAD_BEEF),
         ContainerError::FileMagicMismatch {
             actual: 0xDEAD_BEEF
         }
@@ -44,54 +67,36 @@ fn info_bad_file_version_rejected() {
 
 #[test]
 fn info_missing_custom_version_rejected() {
-    let data = replay_info(&Info {
-        custom_versions: Vec::new(),
-        ..Default::default()
-    });
-    let result = info::parse_replay_info(&data);
-    assert_err!(result, ContainerError::MissingLocalReplayVersion);
+    assert_err!(
+        parse_info(|i| i.custom_versions.clear()),
+        ContainerError::MissingLocalReplayVersion
+    );
 }
 
 #[test]
 fn info_newer_or_older_custom_version_rejected() {
     for version in [8, 6] {
-        let data = replay_info(&Info {
-            custom_versions: vec![(LOCAL_REPLAY, version)],
-            ..Default::default()
-        });
-        let result = info::parse_replay_info(&data);
-        assert_err!(
-            result,
-            ContainerError::UnsupportedLocalReplayVersion { actual } if actual == version
-        );
+        assert_err!(parse_info(|i|i.custom_versions[0].1=version), ContainerError::UnsupportedLocalReplayVersion{actual} if actual==version);
     }
 }
 
-/// An unknown custom-version GUID, whose version must not be validated, leaves
-/// the replay readable; the reason is on the custom-version loop in `info.rs`.
 #[test]
 fn info_accepts_unknown_custom_version_guids() {
-    let data = replay_info(&Info {
-        custom_versions: vec![
-            ([0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444], 999),
-            (LOCAL_REPLAY, 7),
-        ],
-        ..Default::default()
-    });
-    let (info, _offset) = info::parse_replay_info(&data).unwrap();
+    let unknown = ([0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444], 999);
+    let info = parse_info(|i| i.custom_versions.insert(0, unknown)).unwrap();
+    assert_eq!(info.custom_versions, [unknown, (LOCAL_REPLAY, 7)]);
     assert_eq!(info.length_in_ms, 60000);
     assert_eq!(info.friendly_name, "Match");
 }
 
 #[test]
 fn info_valid_parses_summary() {
-    let data = replay_info(&Info {
-        friendly_name: "Match  ",
-        network_version: 7,
-        timestamp: 0x0123_4567_89AB_CDEF,
-        ..Default::default()
-    });
-    let (info, _offset) = info::parse_replay_info(&data).unwrap();
+    let info = parse_info(|i| {
+        i.friendly_name = "Match  ";
+        i.network_version = 7;
+        i.timestamp = 0x0123_4567_89AB_CDEF;
+    })
+    .unwrap();
     assert_eq!(info.length_in_ms, 60000);
     assert_eq!(info.network_version, 7);
     assert_eq!(info.changelist, 1234);
@@ -105,26 +110,17 @@ fn info_valid_parses_summary() {
 
 #[test]
 fn info_completed_encrypted_without_key_rejected() {
-    let data = replay_info(&Info {
-        encrypted: true,
-        ..Default::default()
-    });
-    let result = info::parse_replay_info(&data);
-    assert_err!(result, ContainerError::EncryptedWithoutKey);
+    assert_err!(
+        parse_info(|i| i.encrypted = true),
+        ContainerError::EncryptedWithoutKey
+    );
 }
 
 #[test]
 fn info_truncated_input_rejected() {
     let data = 0x43F4_EFDDu32.to_le_bytes();
     let result = info::parse_replay_info(&data);
-    assert_err!(
-        result,
-        ContainerError::Truncated {
-            context: "file version",
-            needed: 4,
-            available: 0
-        }
-    );
+    truncated(result, "file version", 4, 0);
 
     // A 4-byte key cut after two bytes, which must not read as [9, 8, 0, 0].
     let mut data = replay_info(&Info::default());
@@ -171,7 +167,6 @@ fn header_valid_parses_all_fields() {
     assert_eq!(header.platform, "Windows");
     assert_eq!(header.build_config, 7);
     assert_eq!(header.build_target_type, 3);
-    // Ends exactly where the layout does, so no residual is reported.
     assert_eq!(header.trailing_bytes, 0);
 }
 
@@ -277,29 +272,28 @@ fn header_keeps_every_custom_version_entry_in_wire_order() {
     );
 }
 
+fn changed_header(offset: usize, value: u32) -> Result<ReplayHeader, ContainerError> {
+    let mut payload = header_payload();
+    payload[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    header::parse_replay_header(&payload)
+}
+
 #[test]
 fn header_requires_both_supported_network_versions() {
-    let mut payload = header_payload();
-    payload[4..8].copy_from_slice(&20u32.to_le_bytes());
     assert_err!(
-        header::parse_replay_header(&payload),
+        changed_header(4, 20),
         ContainerError::UnexpectedNetworkVersion { actual: 20 }
     );
-    let mut payload = header_payload();
-    payload[16..20].copy_from_slice(&33u32.to_le_bytes());
     assert_err!(
-        header::parse_replay_header(&payload),
+        changed_header(16, 33),
         ContainerError::UnexpectedEngineNetProtoVersion { actual: 33 }
     );
 }
 
 #[test]
 fn header_bad_network_magic_rejected() {
-    let mut payload = header_payload();
-    payload[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-    let result = header::parse_replay_header(&payload);
     assert_err!(
-        result,
+        changed_header(0, 0xDEAD_BEEF),
         ContainerError::NetworkMagicMismatch {
             actual: 0xDEAD_BEEF
         }
@@ -308,50 +302,40 @@ fn header_bad_network_magic_rejected() {
 
 #[test]
 fn header_negative_custom_version_count_rejected() {
-    let mut payload = header_payload();
-    payload[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-    let result = header::parse_replay_header(&payload);
-    assert_err!(result, ContainerError::CountOverflow { .. });
-}
-
-#[test]
-fn header_truncated_rejected() {
-    let result = header::parse_replay_header(&[0x3D, 0xA1, 0xF5, 0x2C]);
     assert_err!(
-        result,
-        ContainerError::Truncated {
-            context: "network version",
-            needed: 4,
-            available: 0
+        changed_header(8, u32::MAX),
+        ContainerError::CountOverflow {
+            field: "header custom version count",
+            count: -1,
+            max: 1024
         }
     );
 }
 
 #[test]
+fn header_truncated_rejected() {
+    let result = header::parse_replay_header(&[0x3D, 0xA1, 0xF5, 0x2C]);
+    truncated(result, "network version", 4, 0);
+}
+
+#[test]
 fn chunk_iter_multiple_chunks() {
-    let mut data = Vec::new();
-    data.extend_from_slice(&chunk(0, &[0x11])); // Header
-    data.extend_from_slice(&chunk(1, &[0x22, 0x33])); // ReplayData
-    data.extend_from_slice(&chunk(3, &[])); // Event (empty)
-
+    let data = [chunk(0, &[0x11]), chunk(1, &[0x22, 0x33]), chunk(3, &[])].concat();
     let mut iter = ChunkIterator::new(&data, 0);
-
-    let c0 = iter.next_chunk().unwrap().unwrap();
-    assert_eq!(c0.chunk_type, ChunkType::Header);
-    assert_eq!(c0.size_in_bytes, 1);
-    assert_eq!(c0.data_offset, 8);
-
-    let c1 = iter.next_chunk().unwrap().unwrap();
-    assert_eq!(c1.chunk_type, ChunkType::ReplayData);
-    assert_eq!(c1.size_in_bytes, 2);
-    assert_eq!(c1.data_offset, 17);
-
-    let c2 = iter.next_chunk().unwrap().unwrap();
-    assert_eq!(c2.chunk_type, ChunkType::Event);
-    assert_eq!(c2.size_in_bytes, 0);
-    assert_eq!(c2.data_offset, 27);
-
+    for (kind, size, offset) in [
+        (ChunkType::Header, 1, 8),
+        (ChunkType::ReplayData, 2, 17),
+        (ChunkType::Event, 0, 27),
+    ] {
+        let row = iter.next_chunk().unwrap().unwrap();
+        assert_eq!(
+            (row.chunk_type, row.size_in_bytes, row.data_offset),
+            (kind, size, offset)
+        );
+        assert_eq!(iter.position(), offset + size as usize);
+    }
     assert!(iter.next_chunk().unwrap().is_none());
+    assert!(iter.at_end());
 }
 
 #[test]
@@ -387,13 +371,8 @@ fn stream_headers_check_the_extent_and_stop_before_the_payload() {
 fn chunk_iter_truncated_header_rejected() {
     let data = [0u8; 6];
     let mut iter = ChunkIterator::new(&data, 0);
-    assert_err!(
-        iter.next_chunk(),
-        ContainerError::Truncated {
-            context: "chunk header",
-            ..
-        }
-    );
+    truncated(iter.next_chunk(), "chunk header", 8, 6);
+    assert_eq!(iter.position(), 0);
 }
 
 #[test]
@@ -403,13 +382,8 @@ fn chunk_iter_truncated_payload_rejected() {
     add_i32(&mut data, 100); // size
     data.extend_from_slice(&[0u8; 2]);
     let mut iter = ChunkIterator::new(&data, 0);
-    assert_err!(
-        iter.next_chunk(),
-        ContainerError::Truncated {
-            context: "chunk payload",
-            ..
-        }
-    );
+    truncated(iter.next_chunk(), "chunk payload", 100, 2);
+    assert_eq!(iter.position(), 0);
 }
 
 #[test]
@@ -422,6 +396,7 @@ fn chunk_iter_negative_size_rejected() {
         iter.next_chunk(),
         ContainerError::InvalidChunkSize { size: -1 }
     );
+    assert_eq!(iter.position(), 0);
 }
 
 #[test]
@@ -713,7 +688,6 @@ fn streaming_preserves_codec_io_errors_and_the_archive_limit() {
     assert!(input.is_empty());
 }
 
-/// Without the decoder a compressed archive is refused by name, not emptied.
 #[cfg(not(feature = "oodle"))]
 #[test]
 fn a_compressed_archive_without_the_decoder_is_refused() {
@@ -724,7 +698,6 @@ fn a_compressed_archive_without_the_decoder_is_refused() {
     );
 }
 
-/// With the decoder the same archive reaches the codec, which rejects it.
 #[cfg(feature = "oodle")]
 #[test]
 fn a_compressed_archive_with_the_decoder_reaches_the_codec() {
@@ -735,10 +708,6 @@ fn a_compressed_archive_with_the_decoder_reaches_the_codec() {
     );
 }
 
-/// An archive that panicked upstream is a clean decompression error on
-/// both archive paths. Whether the codec panics or returns `Err` on it is the
-/// codec's choice, so only the variant is asserted; the boundary itself is
-/// pinned by `the_codec_panic_boundary_turns_a_panic_into_an_error`.
 #[cfg(feature = "oodle")]
 #[test]
 fn a_corrupt_archive_is_reported_as_a_decompression_error() {
@@ -770,10 +739,7 @@ fn archive_claiming(decompressed: i32, body: &[u8]) -> Vec<u8> {
     archive
 }
 
-/// A tiny chunk declaring the largest allowed output is refused on its framing
-/// before any buffer is sized: its 4 input bytes cannot hold the 2048 block
-/// headers 256 MiB needs. The message names the framing check, which a codec
-/// failure after a 256 MiB zero-fill could not.
+// Four input bytes cannot hold the 2048 bytes of block headers this output needs.
 #[cfg(feature = "oodle")]
 #[test]
 fn a_tiny_archive_declaring_the_maximum_output_is_refused_before_allocation() {
@@ -797,9 +763,6 @@ fn a_tiny_archive_declaring_the_maximum_output_is_refused_before_allocation() {
     }
 }
 
-/// Enough input but a first block header no decoder accepts is refused by the
-/// same check, for each way the header can be wrong, and a valid header is
-/// not (the codec then decodes it).
 #[cfg(feature = "oodle")]
 #[test]
 fn an_archive_opening_with_an_invalid_block_header_is_refused_before_allocation() {
@@ -822,8 +785,7 @@ fn an_archive_opening_with_an_invalid_block_header_is_refused_before_allocation(
         );
         assert_eq!(out.capacity(), 0);
     }
-    // Every decoder type the codec knows passes the check; it is the codec
-    // that then rejects this body, not the framing.
+    // Known decoder tags must reach the codec.
     for decoder in [0x05, 0x06, 0x0A, 0x0B, 0x0C, 0x86] {
         let archive = archive_claiming(64, &[0x4C, decoder, 0, 0]);
         let payload = replay_data(archive.len() as i32, 64, &archive);
@@ -836,9 +798,6 @@ fn an_archive_opening_with_an_invalid_block_header_is_refused_before_allocation(
     }
 }
 
-/// The `_into` forms reuse the caller's buffer: the plaintext equals the
-/// allocating form's, a failure leaves the buffer empty, and capacity beyond
-/// 16 MiB retained from an earlier call is dropped.
 #[cfg(feature = "oodle")]
 #[test]
 fn decompress_into_reuses_and_bounds_the_callers_buffer() {
@@ -860,7 +819,13 @@ fn decompress_into_reuses_and_bounds_the_callers_buffer() {
     }
 
     let bad = replay_data(archive.len() as i32, 6, &archive);
-    assert!(decompress_replay_data_into(&bad, true, false, &mut out).is_err());
+    assert_err!(
+        decompress_replay_data_into(&bad, true, false, &mut out),
+        ContainerError::OodleDecompressedSizeMismatch {
+            archive_size: 5,
+            memory_size: 6
+        }
+    );
     assert!(out.is_empty(), "an error leaves nothing behind");
 
     let mut huge = Vec::with_capacity(64 * 1024 * 1024);
@@ -869,7 +834,6 @@ fn decompress_into_reuses_and_bounds_the_callers_buffer() {
     assert_eq!(huge, [1, 2, 3, 4, 5]);
     assert!(huge.capacity() <= 16 * 1024 * 1024, "{}", huge.capacity());
 
-    // The uncompressed form shares the same contract.
     let plain = replay_data(3, 3, &[7, 8, 9]);
     decompress_replay_data_into(&plain, false, false, &mut out).unwrap();
     assert_eq!(out, [7, 8, 9]);
@@ -886,8 +850,6 @@ fn decompress_into_reuses_and_bounds_the_callers_buffer() {
     }
 }
 
-/// The uncompressed checkpoint form replaces a reused buffer instead of
-/// appending to it, and an error still leaves the buffer empty.
 #[cfg(feature = "checkpoint")]
 #[test]
 fn decompress_checkpoint_into_replaces_a_nonempty_buffer_when_uncompressed() {
@@ -896,13 +858,14 @@ fn decompress_checkpoint_into_replaces_a_nonempty_buffer_when_uncompressed() {
     assert_eq!((unread, out.as_slice()), (0, &[1, 2, 3][..]));
 
     let mut stale = vec![4, 5, 6];
-    assert!(decompress_checkpoint_into(&[1, 2, 3], false, true, &mut stale).is_err());
+    assert_err!(
+        decompress_checkpoint_into(&[1, 2, 3], false, true, &mut stale),
+        ContainerError::EncryptedNotSupported
+    );
     assert!(stale.is_empty(), "an error leaves nothing behind");
 }
 
-/// An LZNA memset quantum (0x4000 x 0x11) followed by a whole match of
-/// distance one. Every copied byte becomes the source for the next byte,
-/// regardless of the caller's initial buffer contents.
+// After an LZNA memset quantum, distance one copies the preceding byte repeatedly.
 #[cfg(feature = "oodle")]
 #[test]
 fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
@@ -924,7 +887,6 @@ fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
             decompress_checkpoint_into(input, true, false, out).unwrap();
         }),
     ];
-    // Collected, so one failing entry point does not hide the others.
     let mut wrong = Vec::new();
     for &(name, input, decode) in entry_points {
         for mut out in [Vec::new(), vec![0xEE; 0x4010]] {
@@ -943,11 +905,6 @@ fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The boundary `inflate` runs the codec behind, driven by closures that are
-/// known to panic, so it stays tested whatever the codec does with a given
-/// stream: a `&str` or `String` panic becomes `OodleDecompression` carrying its
-/// message, any other payload is still an error, and an `Err` or `Ok` from the
-/// closure passes through untouched.
 #[cfg(feature = "oodle")]
 #[test]
 fn the_codec_panic_boundary_turns_a_panic_into_an_error() {
@@ -963,18 +920,13 @@ fn the_codec_panic_boundary_turns_a_panic_into_an_error() {
     let Ok((literal, formatted, opaque)) = caught else {
         panic!("a panic escaped the codec boundary");
     };
-    assert!(
-        matches!(&literal, Err(ContainerError::OodleDecompression(m)) if m == "decoder panicked: static message"),
-        "{literal:?}"
-    );
-    assert!(
-        matches!(&formatted, Err(ContainerError::OodleDecompression(m)) if m == "decoder panicked: formatted 7"),
-        "{formatted:?}"
-    );
-    assert!(
-        matches!(&opaque, Err(ContainerError::OodleDecompression(m)) if m == "decoder panicked: non-string panic payload"),
-        "{opaque:?}"
-    );
+    for (result, message) in [
+        (literal, "static message"),
+        (formatted, "formatted 7"),
+        (opaque, "non-string panic payload"),
+    ] {
+        assert_err!(result, ContainerError::OodleDecompression(actual) if actual == format!("decoder panicked: {message}"));
+    }
 
     assert_err!(
         catch_codec_panic::<()>(|| Err(ContainerError::OodleDecompression("rejected".into()))),
@@ -1009,8 +961,7 @@ fn replay_data_meta_valid() {
 #[test]
 fn replay_data_meta_truncated() {
     let payload = [0u8; 12]; // needs 16
-    let result = parse_replay_data_meta(&payload);
-    assert_err!(result, ContainerError::Truncated { .. });
+    truncated(parse_replay_data_meta(&payload), "replay data meta", 16, 12);
 }
 
 #[test]
@@ -1023,14 +974,17 @@ fn replay_data_meta_negative_memory_size_rejected() {
 fn decompress_uncompressed_size_mismatch_rejected() {
     let payload = replay_data(10, 20, &[0; 20]);
     let result = decompress_replay_data(&payload, false, false);
-    assert_err!(result, ContainerError::SizeMismatch { .. });
+    assert_err!(
+        result,
+        ContainerError::SizeMismatch {
+            size: 10,
+            memory_size: 20
+        }
+    );
 }
 
-/// Payload bytes past `SizeInBytes` are counted, not cut away with the slice:
-/// the uncompressed path here, the Oodle path in the codec-unread test below.
 #[test]
 fn replay_data_trailing_bytes_are_reported_not_discarded() {
-    // Three bytes past the declared archive.
     let payload = replay_data(4, 4, &[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33]);
 
     let meta = parse_replay_data_meta(&payload).unwrap();
@@ -1041,8 +995,6 @@ fn replay_data_trailing_bytes_are_reported_not_discarded() {
     assert_eq!(trailing, 3, "the excess must be counted, not discarded");
 }
 
-/// An exactly-sized payload reports zero, so the counter cannot be confused
-/// with ordinary framing.
 #[test]
 fn replay_data_exact_payload_reports_no_trailing_bytes() {
     let payload = replay_data(4, 4, &[1, 2, 3, 4]);
@@ -1054,20 +1006,18 @@ fn replay_data_exact_payload_reports_no_trailing_bytes() {
     assert_eq!(wrapped, plain, "the public wrapper returns the same bytes");
 }
 
-/// A `SizeInBytes` larger than the payload is truncation, not a negative
-/// residual: the count must saturate at zero rather than wrap.
 #[test]
 fn replay_data_short_payload_reports_no_trailing_bytes() {
     let payload = replay_data(64, 64, &[1, 2, 3, 4]);
     assert_eq!(parse_replay_data_meta(&payload).unwrap().trailing_bytes, 0);
-    assert_err!(
+    truncated(
         decompress_replay_data(&payload, false, false),
-        ContainerError::Truncated { .. }
+        "uncompressed replay data",
+        64,
+        4,
     );
 }
 
-/// Archive bytes no block reads are counted together with the framing residual
-/// past `SizeInBytes`, and an archive read to the end reports zero.
 #[cfg(feature = "oodle")]
 #[test]
 fn replay_data_input_the_codec_never_reads_is_counted() {
@@ -1086,8 +1036,6 @@ fn replay_data_input_the_codec_never_reads_is_counted() {
     }
 }
 
-/// The same residual in a checkpoint archive, which has no framing residual
-/// of its own: the archive slice is exactly its declared size.
 #[cfg(all(feature = "oodle", feature = "checkpoint"))]
 #[test]
 fn checkpoint_input_the_codec_never_reads_is_counted() {
@@ -1107,7 +1055,6 @@ fn decompress_encrypted_rejected() {
     assert_err!(result, ContainerError::EncryptedNotSupported);
 }
 
-// Gated with the parser it exercises, so a build without `event` still compiles.
 #[cfg(feature = "event")]
 mod event_chunks {
     use super::*;
@@ -1122,7 +1069,6 @@ mod event_chunks {
         0x22, 0xC0, 0x7F, 0x3D, // f32 seconds
     ];
 
-    /// Build an Event chunk payload from its six header fields.
     fn build_event_chunk(
         id: &str,
         group: &str,
@@ -1227,10 +1173,7 @@ mod event_chunks {
         assert!(parse_known_event_payload("roundStarted", &retagged).is_none());
     }
 
-    /// The reference chunk, parsed back, then altered by `change`.
-    fn reference_event(
-        change: impl FnOnce(&mut EventChunk<'_>),
-    ) -> (Vec<u8>, EventValidationInputs) {
+    fn reference_event(change: impl FnOnce(&mut EventValidationInputs)) -> EventValidationInputs {
         let bytes = build_event_chunk(
             "id",
             "roundStarted",
@@ -1239,20 +1182,18 @@ mod event_chunks {
             62,
             &REFERENCE_ROUND_START_PAYLOAD,
         );
-        let mut inputs = EventValidationInputs::default();
-        {
-            let mut event = parse_event_chunk(&bytes).unwrap();
-            change(&mut event);
-            inputs.group = event.group.clone();
-            inputs.time1 = event.time1;
-            inputs.size = event.size_in_bytes;
-            inputs.trailing = event.trailing_bytes;
-            inputs.payload = event.payload.to_vec();
-        }
-        (bytes, inputs)
+        let event = parse_event_chunk(&bytes).unwrap();
+        let mut inputs = EventValidationInputs {
+            group: event.group,
+            time1: event.time1,
+            size: event.size_in_bytes,
+            trailing: event.trailing_bytes,
+            payload: event.payload.to_vec(),
+        };
+        change(&mut inputs);
+        inputs
     }
 
-    #[derive(Default)]
     struct EventValidationInputs {
         group: String,
         time1: u32,
@@ -1279,9 +1220,6 @@ mod event_chunks {
         validate_known_event(&event, mode).map(|payload| payload.tag)
     }
 
-    /// `Layout` is exactly what the export did before the helper existed
-    /// (`parse_known_event_payload` then the seconds check); `Strict` adds the
-    /// framing and the first failing check is the one reported.
     #[test]
     fn validate_known_event_layout_mode_is_the_exports_composition_and_strict_adds_framing() {
         let reference = |inputs: &EventValidationInputs| {
@@ -1300,84 +1238,56 @@ mod event_chunks {
                 Some(payload) => Ok(payload.tag),
             }
         };
-        let mut retagged = REFERENCE_ROUND_START_PAYLOAD.to_vec();
-        retagged[..4].copy_from_slice(&99u32.to_le_bytes());
-        let mut extra_byte = REFERENCE_ROUND_START_PAYLOAD.to_vec();
-        extra_byte.push(0);
-        type Verdict = Result<u32, EventValidationError>;
-        let cases: Vec<(&str, EventValidationInputs, Verdict, Verdict)> = vec![
-            ("reference", reference_event(|_| {}).1, Ok(2), Ok(2)),
+        use EventValidationError::{Layout, PayloadSize, Time, TrailingBytes, UnknownGroup};
+        let cases = [
+            ("reference", reference_event(|_| {}), Ok(2), Ok(2)),
             (
                 "wrong size",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.size += 1;
-                    i
-                },
+                reference_event(|i| i.size += 1),
                 Ok(2),
-                Err(EventValidationError::PayloadSize),
+                Err(PayloadSize),
             ),
             (
                 "trailing bytes",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.trailing = 1;
-                    i
-                },
+                reference_event(|i| i.trailing = 1),
                 Ok(2),
-                Err(EventValidationError::TrailingBytes),
+                Err(TrailingBytes),
             ),
             (
                 "unknown group",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.group = "futureGroup".into();
-                    i
-                },
-                Err(EventValidationError::UnknownGroup),
-                Err(EventValidationError::UnknownGroup),
+                reference_event(|i| i.group = "futureGroup".into()),
+                Err(UnknownGroup),
+                Err(UnknownGroup),
             ),
             (
                 "time off",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.time1 = 70;
-                    i
-                },
-                Err(EventValidationError::Time),
-                Err(EventValidationError::Time),
+                reference_event(|i| i.time1 = 70),
+                Err(Time),
+                Err(Time),
             ),
             (
                 "retagged",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.payload = retagged;
-                    i
-                },
-                Err(EventValidationError::Layout),
-                Err(EventValidationError::Layout),
+                reference_event(|i| i.payload[..4].copy_from_slice(&99u32.to_le_bytes())),
+                Err(Layout),
+                Err(Layout),
             ),
             (
                 "extra payload byte",
-                {
-                    let mut i = reference_event(|_| {}).1;
-                    i.payload = extra_byte;
+                reference_event(|i| {
+                    i.payload.push(0);
                     i.size = 47;
-                    i
-                },
-                Err(EventValidationError::Layout),
-                Err(EventValidationError::Layout),
+                }),
+                Err(Layout),
+                Err(Layout),
             ),
             (
                 "size and layout",
-                {
-                    let mut i = reference_event(|_| {}).1;
+                reference_event(|i| {
                     i.size = 0;
                     i.payload.truncate(10);
-                    i
-                },
-                Err(EventValidationError::Layout),
-                Err(EventValidationError::PayloadSize),
+                }),
+                Err(Layout),
+                Err(PayloadSize),
             ),
         ];
         for (case, inputs, layout, strict) in cases {
@@ -1422,9 +1332,7 @@ mod event_chunks {
         }
     }
 
-    /// Every entry must come back out of all three accessors, and a group listed
-    /// twice would leave the second unreachable. The values themselves are
-    /// pinned against the adapter's allowlists in vrfkit's adapter_contract.
+    // The adapter contract checks the entries against independent allowlists.
     #[test]
     fn every_known_event_group_round_trips_through_its_accessors() {
         let mut seen = std::collections::BTreeSet::new();
@@ -1442,8 +1350,6 @@ mod event_chunks {
         }
     }
 
-    /// The const lookup compares bytes by hand; a prefix, an extension or a
-    /// case change must not match.
     #[test]
     fn known_event_lookup_matches_only_the_whole_group_name() {
         for near_miss in [
@@ -1481,14 +1387,9 @@ mod event_chunks {
 
     #[test]
     fn event_chunk_negative_payload_size_rejected() {
-        let mut payload = Vec::new();
-        add_fstring(&mut payload, "id");
-        add_fstring(&mut payload, "group");
-        add_fstring(&mut payload, "");
-        add_u32(&mut payload, 1);
-        add_u32(&mut payload, 1);
-        add_i32(&mut payload, -1);
-
+        let mut payload = build_event_chunk("id", "group", "", 1, 1, &[]);
+        let size_at = payload.len() - 4;
+        payload[size_at..].copy_from_slice(&(-1_i32).to_le_bytes());
         assert_err!(
             parse_event_chunk(&payload),
             ContainerError::InvalidEventPayloadSize { size: -1 }
@@ -1497,28 +1398,14 @@ mod event_chunks {
 
     #[test]
     fn event_chunk_payload_shorter_than_declared_rejected() {
-        // Reading the short slice as the whole payload is the silent truncation
-        // this must not do.
         let mut payload = build_event_chunk("id", "group", "", 1, 1, &[0u8; 64]);
         payload.truncate(payload.len() - 60);
 
-        let err = parse_event_chunk(&payload).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ContainerError::Truncated {
-                    context: "event payload",
-                    needed: 64,
-                    available: 4
-                }
-            ),
-            "expected a truncated-payload error, got: {err}"
-        );
+        truncated(parse_event_chunk(&payload), "event payload", 64, 4);
     }
 
     #[test]
     fn event_chunk_truncated_header_rejected() {
-        // The header itself runs off the end: an id, then nothing.
         let mut payload = Vec::new();
         add_fstring(&mut payload, "id");
         assert_err!(
@@ -1554,8 +1441,6 @@ mod event_chunks {
         out
     }
 
-    /// A measured zero-word group is still checked through its tag, FString
-    /// and trailing f32: zero is an established arity, not an absent claim.
     #[test]
     fn event_payload_accepts_a_zero_word_layout_that_consumes_exactly() {
         let payload = event_payload(4, &[], "EReplayEventGroup::SpikePlanted");
@@ -1566,9 +1451,6 @@ mod event_chunks {
         assert_eq!(parsed.seconds, 1.5);
     }
 
-    /// characterDeath is the only multi-word group. The one-word reference's
-    /// word is 0, so only distinct nonzero words show a word swapped, dropped
-    /// or zeroed on its way to `events.parquet`'s word0 and word1.
     #[test]
     fn event_payload_yields_multi_word_values_in_order() {
         let payload = event_payload(
@@ -1583,8 +1465,6 @@ mod event_chunks {
         assert_eq!(parsed.seconds, 1.5);
     }
 
-    /// A payload shorter than the layout's fixed parts cannot be verified, so
-    /// it yields nothing rather than whatever a partial read returns.
     #[test]
     fn event_payload_refuses_a_payload_shorter_than_its_fixed_parts() {
         assert!(parse_event_payload(&[0xAB; 3], 0).is_none());
