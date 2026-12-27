@@ -30,6 +30,11 @@ fn two_and_three_unaligned_changes() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].component_net_guid, 160);
     assert_eq!(records[1].life_result, 100.);
+    let w = array(12, false, 100.);
+    assert_eq!(read(&w, "13.11", Route::Point).unwrap(), records);
+    for version in ["13.10", "china-13.11"] {
+        assert_eq!(read(&w, version, Route::Point), Err(Error::Layout));
+    }
     let w = array(12, true, 0.);
     assert_eq!(w.len(), 507);
     for v in ["13.10", "13.11", "china-13.11"] {

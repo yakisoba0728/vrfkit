@@ -225,7 +225,9 @@ fn swift_and_bomb_enable_only_observed_branch_and_function_pairs() {
         let args = &[0, 1, 2, 3];
         assert!(call("13.09", r, args, "swift").is_ok());
         assert_eq!(call("13.09", r, args, ""), Err(Error::Unmeasured));
-        assert_eq!(call("13.11", r, args, "swift"), Err(Error::Unmeasured));
+        let swift = call("13.11", r, args, "swift").unwrap();
+        assert_eq!(swift, call("13.11", r, args, "").unwrap());
+        assert_eq!(call("13.08", r, args, "swift"), Err(Error::Unmeasured));
         let swift = call("11.06", r, args, "swift");
         if r == Route::ResetForRespawn {
             assert!(matches!(swift, Ok(Value::ResetForRespawn(_))));

@@ -44,7 +44,10 @@ impl Layout {
             point: Sections::for_branch(branch, Point),
             downed_base: Sections::downed_for_branch(branch, Base),
             downed_point: Sections::downed_for_branch(branch, Point),
-            swift: matches!(version, "13.01" | "13.02" | "13.04" | "13.05" | "13.10"),
+            swift: matches!(
+                version,
+                "13.01" | "13.02" | "13.04" | "13.05" | "13.10" | "13.11"
+            ),
         }
     }
 

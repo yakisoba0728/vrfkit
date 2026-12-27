@@ -102,8 +102,9 @@ impl Fixture {
         };
         assert_eq!(obs.fields, 1..2);
         let counts = capture.counts.get(obs.route);
-        if obs.value.is_ok() {
-            assert_eq!((counts.elements, counts.leaves), (3, 12));
+        if let Ok(Value::LifeNotification(changes)) = &obs.value {
+            let n = changes.len() as u64;
+            assert_eq!((counts.elements, counts.leaves), (n, 4 * n));
             assert_eq!(counts.consumed_bits, u64::from(self.row.bit_count));
         }
         obs.value.clone()
@@ -133,10 +134,45 @@ fn compare_each_notification_to_its_own_function_and_local_members() {
 }
 
 #[test]
+fn shifted_point_without_an_attachment_still_requires_shield_and_health() {
+    let mut f = Fixture::new(Route::TemporaryDeathPoint, 12, false);
+    let mut bits = BitWriter::new();
+    bits.int_packed(2);
+    vrf_testkit::life_change(&mut bits, 12, 0, 162, 0., 0., true);
+    vrf_testkit::life_change(&mut bits, 12, 1, 164, 100., -10., true);
+    let (raw, n) = bits.int_packed(0).finish();
+    f.row.bit_count = n;
+    f.row.raw_bits = Some(raw.into());
+    let Ok(Value::LifeNotification(changes)) = f.observe("13.11", false) else {
+        panic!()
+    };
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[1].life_result, 100.);
+    assert_eq!(changes[1].delta_life, -10.);
+    assert_eq!(
+        f.observe("13.10", false),
+        Err(Error::LifeNotification(
+            vrf_decode::temporary_death::Error::Layout,
+        ))
+    );
+    f.cache
+        .set_net_guid_path(162, "AttachedDamageSection", Some(NetworkGuid(12)))
+        .unwrap();
+    assert_eq!(f.observe("13.11", false), Err(Error::Declaration));
+}
+
+#[test]
 fn inherited_function_component_and_reference_are_not_interchangeable() {
     let mut f = Fixture::new(Route::TemporaryDeathPoint, 12, true);
-    assert!(f.observe("13.10", false).is_ok());
-    assert!(f.observe("13.11", false).is_err());
+    let Ok(Value::LifeNotification(changes)) = f.observe("13.10", false) else {
+        panic!()
+    };
+    assert_eq!(changes.len(), 3);
+    assert_eq!(
+        f.observe("13.11", false),
+        Ok(Value::LifeNotification(changes))
+    );
+    assert_eq!(f.observe("china-13.11", false), Err(Error::Declaration));
     f.group = DOWNED_POINT;
     assert_eq!(f.observe("13.10", false), Err(Error::Declaration));
     let mut f = Fixture::new(Route::DownedPoint, 11, false);

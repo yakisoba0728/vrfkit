@@ -75,7 +75,7 @@ impl Layout {
     pub(super) fn new(branch: &str, version: &str) -> Option<Self> {
         let swift_raise = matches!(
             version,
-            "13.01" | "13.02" | "13.04" | "13.05" | "13.09" | "13.10"
+            "13.01" | "13.02" | "13.04" | "13.05" | "13.09" | "13.10" | "13.11"
         );
         Some(Self {
             reset: reset_pose::Layout::for_branch(branch)?,
