@@ -589,26 +589,71 @@ fn generated_enum_checksums_use_complete_live_member_names() {
 
 #[test]
 fn statistic_identity_requires_the_code_full_table_and_wire_key() {
-    let known: Vec<_> = (0..=u8::MAX).filter_map(Statistic::from_code).collect();
-    assert_eq!(known.len(), 33);
-    assert_eq!(known, Statistic::ALL);
-    for statistic in known {
-        let mut label = Label {
-            table: statistic.table(),
-            key: statistic.key().into(),
-        };
-        let code = statistic.code();
-        assert_eq!(Statistic::resolve(code, &label), Some(statistic));
-        assert_eq!(Statistic::resolve(code ^ 1, &label), None);
-        label.table = statistic.table().rsplit('.').next().unwrap();
-        assert_eq!(Statistic::resolve(code, &label), None);
-        label.table = statistic.table();
-        label.key = statistic.key().to_ascii_lowercase().into();
-        assert_eq!(Statistic::resolve(code, &label), None);
+    use Statistic as S;
+    const GLOBAL: &str =
+        "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings";
+    const REPORT: &str =
+        "/Game/UI/InGame/CombatReport/AbilityEffects_Strings.AbilityEffects_Strings";
+    const MATCH: &str =
+        "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings";
+    #[rustfmt::skip]
+    let expected = [
+        (0, S::EnemiesBlinded, GLOBAL, "EnemiesBlinded"),
+        (1, S::DamageDealt, REPORT, "DamageDealt"),
+        (2, S::Kills, REPORT, "Kills"),
+        (3, S::Assists, MATCH, "Assists"),
+        (4, S::EnemiesDazed, REPORT, "EnemiesDazed"),
+        (5, S::EnemiesDisplaced, REPORT, "EnemiesDisplaced"),
+        (6, S::EnemiesRevealed, REPORT, "EnemiesRevealed"),
+        (7, S::EnemiesBlocked, REPORT, "EnemiesBlocked"),
+        (8, S::EnemiesNearsighted, GLOBAL, "EnemiesNearsighted"),
+        (9, S::HealingDone, REPORT, "HealingDone"),
+        (10, S::AlliesStimmed, REPORT, "AlliesStimmed"),
+        (12, S::EnemiesSlowed, REPORT, "EnemiesSlowed"),
+        (13, S::DamageReceived, MATCH, "DamageReceived"),
+        (14, S::BoostKills, REPORT, "BoostKills"),
+        (15, S::EnemiesSpotted, REPORT, "EnemiesSpotted"),
+        (16, S::EnemiesVulnerabled, GLOBAL, "EnemiesVulnerabled"),
+        (17, S::AlliesBlinded, GLOBAL, "AlliesBlinded"),
+        (18, S::EnemiesDetained, REPORT, "EnemiesDetained"),
+        (19, S::EnemiesSuppressed, GLOBAL, "EnemiesSuppressed"),
+        (25, S::ShotsFired, GLOBAL, "AbilityStat_ShotsFired"),
+        (27, S::TimeSprinting, REPORT, "TimeSprinting"),
+        (35, S::EnemiesMarked, REPORT, "EnemiesMarked"),
+        (36, S::EnemiesSeized, REPORT, "EnemiesSeized"),
+        (50, S::AlliesConcussed, REPORT, "AlliesConcussed"),
+        (51, S::AlliesSeized, REPORT, "AlliesSeized"),
+        (53, S::AlliesMarked, REPORT, "AlliesMarked"),
+        (56, S::AlliesSlowed, GLOBAL, "AlliesSlowed"),
+        (57, S::EnemiesJammed, GLOBAL, "EnemiesJammed"),
+        (62, S::UtilDestroyed, GLOBAL, "UtilDestroyed"),
+        (65, S::DebuffResisted, GLOBAL, "DebuffResisted"),
+        (67, S::AlliesHealed, GLOBAL, "AlliesHealed"),
+        (68, S::EnemiesHealed, GLOBAL, "EnemiesHealed"),
+        (73, S::AlliesDetained, GLOBAL, "AlliesDetained"),
+    ];
+    assert_eq!(expected.len(), 33);
+    assert_eq!(S::ALL, expected.map(|(_, kind, _, _)| kind));
+    for code in 0..=u8::MAX {
+        let kind = expected.iter().find(|e| e.0 == code).map(|e| e.1);
+        assert_eq!(S::from_code(code), kind, "code {code}");
     }
-    assert_eq!(Statistic::ShotsFired.key(), "AbilityStat_ShotsFired");
-    assert_eq!(Statistic::EnemiesVulnerabled.key(), "EnemiesVulnerabled");
-    assert_eq!(Statistic::DamageReceived.table(), window::MATCH);
+    for (code, kind, table, key) in expected {
+        assert_eq!((kind.code(), kind.table(), kind.key()), (code, table, key));
+        let mut label = Label {
+            table,
+            key: key.into(),
+        };
+        assert_eq!(S::resolve(code, &label), Some(kind));
+        assert_eq!(S::resolve(code ^ 1, &label), None);
+        label.table = if table == GLOBAL { REPORT } else { GLOBAL };
+        assert_eq!(S::resolve(code, &label), None);
+        label.table = table.rsplit('.').next().unwrap();
+        assert_eq!(S::resolve(code, &label), None);
+        label.table = table;
+        label.key = key.to_ascii_lowercase().into();
+        assert_eq!(S::resolve(code, &label), None);
+    }
 }
 
 #[test]
@@ -741,6 +786,17 @@ fn cast_estimates_keep_phases_separate_and_round_only_the_sum() {
         assert_eq!(estimate.time_ms, f64::from(origin) + 62.5);
         assert_eq!(estimate.observation_lag_ms, 937.5 - f64::from(origin));
         assert_eq!(clock.agreed_ms(), (phase == 4).then_some(264));
+    }
+    for (origin, offset, expected) in [
+        (200, 0.0625, Some(262)),
+        (201, 0.0625, Some(264)),
+        (u32::MAX - 125, 0.125, Some(u32::MAX)),
+        (u32::MAX - 124, 0.125, None),
+    ] {
+        let (h, mut table) = example_cast(4, offset);
+        table.played[0].buy_end_ms = Some(origin);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert_eq!(clock.agreed_ms(), expected, "{origin} {offset}");
     }
 }
 
