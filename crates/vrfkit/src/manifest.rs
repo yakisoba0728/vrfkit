@@ -1,11 +1,5 @@
-//! Hand-rolled output for manifest.json, one member per line, written
-//! straight into one buffer by [`Object`] and [`crate::json::write_array`].
-//!
-//! The header's game-specific data entries are JSON documents themselves (entry
-//! 1 is a match roster of ~200 KB). They are emitted as
-//! JSON strings, never parsed and re-serialised, which could silently alter
-//! number formatting, key order or duplicate keys; a consumer recovers the
-//! object with one nested parse.
+//! Write `manifest.json` with one member per line. Keep embedded game JSON as
+//! strings to preserve key order, duplicates and number text.
 
 use std::fmt::Write;
 use std::fs;
@@ -24,8 +18,7 @@ use crate::error::{CliError, io_at};
 use crate::json::{Object, Optional, verbatim};
 use crate::sink::{ExportStats, PlayerIdentity};
 
-/// Every run-level value needed to judge whether the published tables are
-/// complete and how much typed decoding fell back to preserved raw data.
+/// Counters for the main pass and optional checkpoint pass.
 pub(crate) struct ManifestQuality<'a> {
     pub run: &'a RunTotals,
     pub net: &'a NetStats,
@@ -46,15 +39,12 @@ pub fn write_manifest(
     let mut doc = Object::begin(&mut text, 0);
     write_source(&mut doc, source_file, file_size, preamble, quality.run);
     write_counts(&mut doc, quality);
-    // Every loss and fallback counter, checkpoint pass included; `stats` and
-    // `counts` above stay unchanged for the readers they already have.
+    // Keep the existing `stats` and `counts` keys alongside detailed quality data.
     doc.object("quality", |out| write_quality(out, quality));
 
     doc.array("players", players, |out, _, (guid, id)| {
         write_player(out, *guid, id)
     });
-    // Net-field exports the cache could not place (an out-of-range handle), and
-    // declarations that renamed what later rows mean. Expected zero.
     doc.add("dropped_field_exports", cache.dropped_field_exports())
         .add("replaced_export_groups", cache.replaced_export_groups())
         .add("renamed_field_exports", cache.renamed_field_exports());
@@ -101,8 +91,7 @@ fn write_source(
     let ver = &header.replay_version;
     let info = &preamble.info;
 
-    // The first six keys are read by tools/to_valplay_bundle.py; keep their
-    // names and types stable.
+    // `tools/to_valplay_bundle.py` reads the first six keys.
     doc.add("source_file", verbatim(source_file))
         .add("source_size_bytes", file_size)
         .add("replay_build", verbatim(&ver.branch))
@@ -117,13 +106,10 @@ fn write_source(
         .add("is_live", info.is_live)
         .add("compressed", info.compressed)
         .add("encrypted", info.encrypted)
-        // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
-        // 1601), raw: the wire records no timezone.
+        // Unreal FDateTime uses 100 ns ticks since 0001-01-01, with no timezone.
         .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy.
         .add("info_network_version", info.network_version)
-        // The header's own, validated copies (19 and 32): the unvalidated
-        // `info_network_version` above is the one that differs between builds.
+        // Only the header's two version words are validated.
         .add("header_network_version", header.network_version)
         .add(
             "engine_network_protocol_version",
@@ -134,12 +120,9 @@ fn write_source(
             "game_network_protocol_version",
             header.game_network_protocol_version,
         )
-        // Entries in the two custom-version tables; the entries themselves
-        // are `vrfkit inspect --json`'s.
         .add("custom_version_count", header.custom_versions.len())
         .add("info_custom_version_count", info.custom_versions.len())
-        // The 12.06+ extension text; null for the legacy layout, and for an
-        // extension that is not exactly one NUL-terminated string.
+        // Null for legacy headers and extensions without one terminated string.
         .add(
             "valorant_header_extension",
             Optional(header.valorant_header_extension.as_deref().map(verbatim)),
@@ -147,7 +130,6 @@ fn write_source(
         .guid(Some(header.guid));
     doc.build_settings(header, verbatim, "header_trailing_bytes");
     doc.levels(header, verbatim);
-    // After the scalars, so the readable metadata precedes the large blob.
     doc.array(
         "game_specific_data",
         header.game_specific_data.iter(),
@@ -184,12 +166,9 @@ fn write_counts(doc: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     });
 }
 
-/// Recognise output written by vrfkit before replacing an existing directory.
-/// Parse the identifying keys and their types, ignoring the large bodies of
-/// the group declarations and any new keys a different version may add.
+/// Require a prior vrfkit manifest while allowing future keys and skipping group contents.
 pub(crate) fn check_prior(path: &Path) -> io::Result<()> {
-    // A derived struct alone also accepts a positional JSON array. Require
-    // objects so these named keys really were present in the document.
+    // Serde also accepts positional arrays for structs. Require named keys.
     struct Named<T>(T);
     impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Named<T> {
         fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
@@ -253,11 +232,7 @@ pub(crate) fn check_prior(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// One BombPlayerState actor's account `subject` and `SpawnedCharacter`
-/// (== movement.character_net_guid): the join from actor-keyed tables to
-/// playerLoadouts identities, even when two players share an agent. The last
-/// body is `character_net_guid`; `character_net_guids` keeps the pawns a
-/// reconnect replaced.
+/// Join a PlayerState actor to its subject and all observed bodies, latest last.
 fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
     let bodies = &id.character_net_guids;
     let _ = write!(
@@ -278,9 +253,7 @@ fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
 
 fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     let run = quality.run;
-    // First: the verdict on whether anything is missing from the main pass's
-    // tables, from the function `validate` prints. The snapshot pass's own
-    // failures are only in `checkpoints.net`. Everything after it is evidence.
+    // `content_blocks_lost` covers the main pass. Snapshots have their own `net`.
     out.add("content_blocks_lost", quality.net.lost_content_blocks())
         .add("chunks_processed", run.chunks_processed)
         .add("unknown_chunks", run.unknown_chunks)
@@ -335,8 +308,6 @@ fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     .add("checkpoint_indexed_paths", cp.indexed_paths)
     .add("checkpoint_resolved_path_indices", cp.resolved_path_indices)
     .add("checkpoint_chunks", cp.chunks)
-    // The summary's `Trailing bytes:`; its ReplayData twin is
-    // `replay_data_trailing_bytes`.
     .add("checkpoint_trailing_bytes", cp.trailing_bytes)
     .add("checkpoint_guid_entries", cp.guid_entries)
     .add("checkpoint_group_records", cp.group_records)
@@ -378,7 +349,6 @@ fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     .object("sink", |sink| write_sink(sink, &cp.sink));
 }
 
-/// The three [`FrameSkips`] tallies, each key after `prefix`.
 fn add_frame_skips(out: &mut Object<'_>, prefix: &str, skips: &FrameSkips) {
     out.add(
         format_args!("{prefix}external_data_blobs"),
@@ -401,9 +371,7 @@ fn write_net(out: &mut Object<'_>, stats: &NetStats) {
     out.add("diagnostics_retained", stats.diagnostics.len());
 }
 
-/// A sink counter's manifest key: `sink_` on the four that must equal the
-/// `net` block's same-named counter (tools/verify_build_corpus.py), so the
-/// two sources stay apart.
+/// Prefix counters paired with a net counter for `tools/verify_build_corpus.py`.
 fn write_sink(out: &mut Object<'_>, sink: &ExportStats) {
     for (key, value) in sink.counters() {
         let prefix = match key {
@@ -429,7 +397,6 @@ mod tests {
     use super::*;
     use vrf_decode::{DecodeErrorKind, FieldType};
 
-    /// `write_quality` as the standalone level-1 object it nests as.
     fn quality_json(quality: &ManifestQuality<'_>) -> String {
         let mut text = String::new();
         let mut object = Object::begin(&mut text, 1);
@@ -560,7 +527,6 @@ mod tests {
         }
     }
 
-    /// The path says which export could not be finished.
     #[test]
     fn a_manifest_that_cannot_be_written_names_its_path() {
         let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
@@ -605,12 +571,7 @@ mod tests {
         assert!(json.contains("\"replay_data_trailing_bytes\": 7,"));
     }
 
-    /// Every scalar member of `quality`, both passes included, against the
-    /// values the test put in: each counter of both passes' `NetStats` and
-    /// `ExportStats` (named by their own lists) and each `RunTotals` and
-    /// `CheckpointStats` field (named here) gets a distinct number, so a key
-    /// that is missing, duplicated, misspelled or wired to another field or
-    /// pass changes the multiset.
+    /// Give each counter a distinct value to expose dropped, repeated and swapped keys.
     #[test]
     fn quality_json_publishes_every_member_once_with_its_own_value() {
         let mut expected: Vec<(String, String)> = Vec::new();
@@ -735,6 +696,27 @@ mod tests {
             error_report: &errors,
             checkpoints: Some(&cp),
         });
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for (section, network, output) in [
+            (&parsed, &net, &run.sink),
+            (&parsed["checkpoints"], &cp.net, &cp.sink),
+        ] {
+            for (name, count) in network.counters() {
+                assert_eq!(section["net"][name], count, "{name}");
+            }
+            for (name, count) in output.counters() {
+                let prefix = if paired.contains(&name) { "sink_" } else { "" };
+                assert_eq!(section["sink"][format!("{prefix}{name}")], count, "{name}");
+            }
+            assert_eq!(
+                section["sink"]["struct_blob_first_error"].as_str(),
+                output.struct_blob_first_error.as_deref()
+            );
+            assert_eq!(
+                section["sink"]["movement_first_error"].as_str(),
+                output.movement_first_error.as_deref()
+            );
+        }
         let mut published: Vec<(String, String)> = (json.lines())
             .filter_map(|line| line.trim().split_once("\": "))
             .filter(|(_, value)| !value.starts_with(['{', '[']))
@@ -745,9 +727,6 @@ mod tests {
         assert_eq!(published, expected);
     }
 
-    /// The number a consumer reads before any coverage claim, checked with all
-    /// five failure depths non-zero and unequal: a constant would read as
-    /// nothing lost.
     #[test]
     fn content_blocks_lost_publishes_the_measured_number() {
         let mut net = NetStats::default();
@@ -795,14 +774,11 @@ mod tests {
         assert_eq!(json_str("a\"b"), "\"a\\\"b\"");
         assert_eq!(json_str("a\\b"), "\"a\\\\b\"");
         assert_eq!(json_str("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
-        // Control characters without a short form take the \u escape.
         assert_eq!(json_str("\u{0}\u{1}\u{1f}"), "\"\\u0000\\u0001\\u001f\"");
     }
 
     #[test]
     fn json_str_passes_non_ascii_through_verbatim() {
-        // ASCII source (check_ascii.py), non-ASCII values. DEL and the C1
-        // range sit above U+001F, so escaping them would be wrong.
         for s in [
             "\u{7f}",           // DEL
             "\u{80}\u{9f}",     // C1 controls
@@ -830,8 +806,6 @@ mod tests {
         );
     }
 
-    /// A nested object closes at its own indentation and an empty one keeps
-    /// the blank line the buffered writer produced.
     #[test]
     fn nested_objects_close_at_their_own_level() {
         let mut text = String::new();
