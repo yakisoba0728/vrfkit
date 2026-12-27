@@ -1,9 +1,9 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
+from contextlib import contextmanager
 import errno
 import os
 import stat
-import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,42 +128,79 @@ class DiscoverTests(TempDirTestCase):
         if not try_symlink(link, target, directory=directory):
             self._simulate_link(link, directory=directory)
 
-    def _junction(self, link):
-        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
-                                cwd=self.root, capture_output=True)
-        if result.returncode == 0 and link.is_dir():
-            self.addCleanup(link.rmdir)
-            return
-        self._simulate_link(link, directory=True, mount=True)
+    def _junction(self, link, create):
+        try:
+            create(str(self.root / "old"), str(link))
+        except OSError as exc:
+            code = getattr(exc, "winerror", None)
+            if code not in (1, 5, 50, 1314):
+                self.fail(f"unexpected CreateJunction failure ({code})")
+            # The API can leave its empty directory on an unsupported volume.
+            if os.path.lexists(link):
+                link.rmdir()
+            return False
+        self.addCleanup(link.rmdir)
+        self.assertTrue((link / "c.vrf").samefile(self.root / "old/c.vrf"))
+        return True
+
+    def test_junction_fallback_requires_a_capability_error(self):
+        link = self.root / "linked"
+        for code in (1, 5, 50, 1314, 2, 3, 87, None):
+            error = OSError("unavailable")
+            error.winerror = code
+            create = mock.Mock(side_effect=error)
+            with self.subTest(code=code):
+                if code in (1, 5, 50, 1314):
+                    link.mkdir()
+                    self.assertFalse(self._junction(link, create))
+                    self.assertFalse(link.exists())
+                else:
+                    with self.assertRaisesRegex(AssertionError, "unexpected CreateJunction"):
+                        self._junction(link, create)
 
     def _simulate_link(self, link, *, directory, mount=False):
+        info = (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
+                if mount else SimpleNamespace(st_mode=stat.S_IFLNK))
         if directory:
             link.mkdir()
             (link / "excluded.vrf").touch()
-            junction = atomic_io._junction
-            self.enterContext(mock.patch.object(atomic_io, "_junction",
-                                                lambda entry: Path(entry.path) == link or junction(entry)))
+            entry = SimpleNamespace(path=str(link), is_dir=lambda **kwargs: mount, stat=lambda **kwargs: info)
+            if hasattr(os.DirEntry, "is_junction"):
+                entry.is_junction = lambda: mount
+            scan = os.scandir
+
+            @contextmanager
+            def entries(path):
+                if Path(path) == link:
+                    self.fail("traversed a linked directory")
+                with scan(path) as items:
+                    yield (entry if Path(item.path) == link else item for item in items)
+
+            self.enterContext(mock.patch.object(os, "scandir", entries))
         else:
             link.touch(exist_ok=False)
-        info = (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
-                if mount else SimpleNamespace(st_mode=stat.S_IFLNK))
         lstat = Path.lstat
         self.enterContext(mock.patch.object(Path, "lstat", lambda p: info if p == link else lstat(p)))
 
     def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
         link = self.root / "linked"
         if os.name == "nt":
-            self._junction(link)
+            from _winapi import CreateJunction
+            native = self._junction(link, CreateJunction)
         else:
             link.symlink_to("old", target_is_directory=True)
-        self.assertTrue(atomic_io.is_link(link))
-        for recursive in (False, True):
-            scan = corpus_scan.discover(self.root, recursive)
-            self.assertEqual(scan.linked_dirs, 1)
-            self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
-        with self.assertRaisesRegex(ValueError, "linked directory"):
-            atomic_io.remove_tree(link, self.root)
-        self.assertTrue((self.root / "old/c.vrf").is_file())
+            native = True
+        with self.subTest(capability="native" if native else "simulated mount point"):
+            if not native:
+                self._simulate_link(link, directory=True, mount=True)
+            self.assertTrue(atomic_io.is_link(link))
+            for recursive in (False, True):
+                scan = corpus_scan.discover(self.root, recursive)
+                self.assertEqual(scan.linked_dirs, 1)
+                self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
+            with self.assertRaisesRegex(ValueError, "linked directory"):
+                atomic_io.remove_tree(link, self.root)
+            self.assertTrue((self.root / "old/c.vrf").is_file())
 
     def test_windows_junctions_are_not_traversed_including_on_python_311(self):
         for modern in (False, True):
