@@ -280,7 +280,7 @@ TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|pa
 
 
 def suite_platform(name: str) -> str:
-    """Two CLI tests use Linux's /dev/full in addition to the Unix tests."""
+    """Map a Python platform name to a documented Rust test-scope label."""
     if name == "win32":
         return "Windows"
     return "Linux" if name.startswith("linux") else "other Unix"

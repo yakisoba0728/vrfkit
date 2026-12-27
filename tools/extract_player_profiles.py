@@ -13,8 +13,9 @@ through net_guids (the end-of-life cleanup lists are only counted), and the serv
 distribution from BombGameState (and Swiftplay's game state)
 `MulticastUpdateServerPerformanceInfo`.
 
-Missing values are null. An ultimate activation is a True that follows a False,
-ignoring writes that could not be read. A typed value must occupy its expected column alone
+Missing values are null. Each run of readable true `bUltimateActive` writes
+counts once, including an initial true. Unreadable writes do not break a run.
+A typed value must occupy its expected column alone
 and agree with any independently decodable raw window. Missing or malformed
 raw evidence leaves a valid typed value usable. Untyped frame times use a
 32-bit little-endian float and untyped flags such as `bUseCustomColor` use a

@@ -207,6 +207,27 @@ class CrateRowTests(unittest.TestCase):
         self.assertEqual(guard.check_crates(usage, {"vrf-bitio", "vrfkit"}),
                          ["crate vrf-bitio has no row in the docs/USAGE.md layer table"])
 
+    def test_only_the_unfenced_crate_column_counts(self):
+        title = "| Layer | Crate | Flags |\n| :--- | ---: | --- |\n"
+        good = "| CLI | `vrfkit` | none |"
+        for text in ("| Tool | Description |\n|---|---|\n| main | `vrfkit` |",
+                     title + "| `vrfkit` | `vrf-bitio` | `vrfkit` |",
+                     title + "| CLI | `vrfkit-tools` | none |",
+                     title + "Outside the table\n" + good,
+                     title + "\n" + good,
+                     title + "```md\n" + good + "\n```\n" + good,
+                     "~~~\n" + title + good + "\n~~~",
+                     "| Layer | Crate | Flags |\n" + good):
+            with self.subTest(text=text):
+                self.assertEqual(len(guard.check_crates(text, ["vrfkit"])), 1)
+        self.assertEqual(guard.check_crates(title + good, ["vrfkit"]), [])
+
+    def test_the_header_identifies_the_column_including_when_the_order_changes(self):
+        usage = "Crate | Layer\n:---: | ---\n`vrfkit` | CLI"
+        self.assertEqual(guard.check_crates(usage, ["vrfkit"]), [])
+        escaped = "| Layer | Crate |\n|---|---|\n| CLI \\| Reader | `vrfkit` |"
+        self.assertEqual(guard.check_crates(escaped, ["vrfkit"]), [])
+
 
 class RouteCountTests(unittest.TestCase):
     def test_each_doc_states_the_live_route_count(self):

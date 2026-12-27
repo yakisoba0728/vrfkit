@@ -10,7 +10,7 @@ from atomic_io import is_file, report_hashes, write_line
 
 TOOLS = Path(__file__).parent
 _IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\w+)[ \t]+import\b|import[ \t]+([^\n#]+))", re.MULTILINE)
-#: The tables `vrfkit export --checkpoints` adds, for the readers that compare snapshots.
+# Snapshot tables shared by these readers. See atomic_io.CHECKPOINT_PARQUET_FILES for all tables.
 CHECKPOINTS = tuple(f"checkpoint_{table}.parquet" for table in
                     ("fields", "actors", "net_guids", "export_groups", "export_fields"))
 
