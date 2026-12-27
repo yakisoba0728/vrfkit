@@ -27,6 +27,12 @@ pub(super) struct Action {
     actor: u32,
 }
 
+impl Action {
+    pub fn return_ms(&self) -> Option<u32> {
+        (self.event.kind == "revive").then_some(self.event.t)
+    }
+}
+
 impl Timeline {
     pub fn observe(
         &mut self,

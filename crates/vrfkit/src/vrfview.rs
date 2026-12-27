@@ -69,8 +69,8 @@ pub enum Error {
     Ultimates(#[from] ultimates::Error),
 }
 
-/// Default sampling retains the first observation in each 12 Hz bin, both
-/// sides of gaps over one second and the final observation of every track.
+/// Default sampling keeps the first observation per 12 Hz bin and the last
+/// sample. Jumps, gaps, body changes and lifecycle boundaries retain both neighbors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     hz: u16,
@@ -318,7 +318,18 @@ impl Source {
         let scores = self.scores.finish(r, scores::Origin::FirstWrite)?;
         let mut out = self.timeline;
         let players = Players::new(&game.roster, &scores, &self.classes, &mut out.diagnostics)?;
-        let tracks = self.movement.tracks(&players, hz, &mut out.diagnostics);
+        let boundaries: Vec<_> = game
+            .rounds
+            .transitions
+            .iter()
+            .map(|v| v.time_ms)
+            .chain(game.rounds.starts.iter().map(|v| v.time_ms))
+            .chain(game.ledger.deaths.iter().map(|v| v.time_ms))
+            .chain(self.actions.iter().filter_map(timeline::Action::return_ms))
+            .collect();
+        let tracks = self
+            .movement
+            .tracks(&players, hz, &boundaries, &mut out.diagnostics);
         let Some(first) = tracks.iter().map(motion::Track::first).min() else {
             return Err(Error::Movement);
         };
