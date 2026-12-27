@@ -1,7 +1,8 @@
 //! Magic numbers, version pins and bounds. None may be adjusted to make a file
 //! parse: a bound that has to move is a format discovery.
 
-pub(crate) const FILE_MAGIC: u32 = 0x43F4_EFDD;
+/// Little-endian prefix of a local replay file. This alone does not validate a replay.
+pub const FILE_MAGIC: u32 = 0x43F4_EFDD;
 pub(crate) const NETWORK_MAGIC: u32 = 0x2CF5_A13D;
 /// Older legacy file versions have another layout.
 pub(crate) const EXPECTED_FILE_VERSION: u32 = 7;
