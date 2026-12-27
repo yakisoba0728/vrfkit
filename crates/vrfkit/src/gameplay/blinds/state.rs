@@ -101,6 +101,9 @@ impl Component {
                     return Err(Error::Baseline);
                 }
                 let entry = &mut history.lifetimes[slot.lifetime];
+                if slot.values.causing_actor_net_guid != values.causing_actor_net_guid {
+                    entry.causer_clear = Some(position);
+                }
                 let last = entry.last_index;
                 entry.moves += u64::from(last != index);
                 entry.last_index = index;
@@ -127,6 +130,7 @@ impl Component {
                     last: position,
                     last_index: index,
                     moves: 0,
+                    causer_clear: None,
                     end: None,
                 });
                 (i, None)

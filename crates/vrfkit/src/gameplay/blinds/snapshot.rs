@@ -34,14 +34,16 @@ impl Snapshot {
 #[non_exhaustive]
 pub struct Comparison<'a> {
     pub main: &'a Lifetime,
-    /// Only the causer differs and the snapshot explicitly records zero.
+    /// The snapshot records zero in place of the original nonzero causer.
     pub causer_cleared: bool,
+    /// All saved values agree with the current state through the saved time.
+    pub current_agrees: bool,
 }
 
 impl History {
     /// Compare one entry with active main intervals from the same replay.
-    /// Requires a unique match on actor, component and values. A cleared
-    /// causer is reported separately. The checkpoint channel can differ.
+    /// Match the actor, component and original values, allowing a cleared
+    /// causer. Check `current_agrees` for equality at the saved millisecond.
     #[must_use]
     pub fn compare(&self, snapshot: &Snapshot, entry: usize) -> Option<Comparison<'_>> {
         let saved = snapshot.entries().get(entry)?;
@@ -55,6 +57,7 @@ impl History {
         let main = candidates.next()?;
         candidates.next().is_none().then_some(Comparison {
             main,
+            current_agrees: main.values_at(at.time_ms) == Some(saved.values),
             causer_cleared: main.values.causing_actor_net_guid
                 != saved.values.causing_actor_net_guid,
         })

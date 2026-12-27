@@ -102,8 +102,31 @@ pub struct Lifetime {
     pub last: Position,
     pub last_index: u8,
     pub moves: u64,
+    /// First update changing a nonzero causer to zero, even on a slot move.
+    pub causer_clear: Option<Position>,
     /// First subsequent array without this ID. Absent at an open boundary.
     pub end: Option<Position>,
+}
+
+impl Lifetime {
+    /// Current values through the last update at this millisecond. A removal
+    /// at the cutoff leaves no active value.
+    #[must_use]
+    pub fn values_at(&self, time_ms: u32) -> Option<Values> {
+        if self.first.source.time_ms > time_ms
+            || self.end.is_some_and(|p| p.source.time_ms <= time_ms)
+        {
+            return None;
+        }
+        let mut values = self.values;
+        if self
+            .causer_clear
+            .is_some_and(|p| p.source.time_ms <= time_ms)
+        {
+            values.causing_actor_net_guid = 0;
+        }
+        Some(values)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -128,9 +151,9 @@ impl History {
     /// Observed intervals are half-open at removal. An open interval has
     /// no known end, even beyond the last observation in the recording.
     pub fn active_at(&self, time_ms: u32) -> impl Iterator<Item = &Lifetime> {
-        self.lifetimes.iter().filter(move |e| {
-            e.first.source.time_ms <= time_ms && e.end.is_none_or(|p| time_ms < p.source.time_ms)
-        })
+        self.lifetimes
+            .iter()
+            .filter(move |e| e.values_at(time_ms).is_some())
     }
 }
 

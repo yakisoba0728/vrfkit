@@ -313,3 +313,56 @@ fn snapshot_comparison_preserves_cleared_causer_and_excludes_removal_time() {
     );
     assert_eq!(mixed.finish(&summary), Err(Error::Incomplete));
 }
+
+#[test]
+fn snapshot_distinguishes_current_causer_from_original_through_same_time_moves() {
+    let mut main = History::default();
+    let mut component = Component::default();
+    for (i, (ms, items)) in [
+        (10, &[(8, 2), (9, 8)][..]),
+        (20, &[(9, 8)]),
+        (20, &[(9, 0)]),
+        (30, &[(9, 0)]),
+        (40, &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut at = position(i as u32 + 1);
+        at.source.time_ms = ms;
+        component
+            .apply(&mut main, at, &delta(items), false)
+            .unwrap();
+    }
+    let entry = main.lifetimes()[1];
+    assert_eq!(entry.causer_clear, Some(main.updates()[2].position));
+    assert_eq!(entry.values_at(9), None);
+    assert_eq!(entry.values_at(19).unwrap().causing_actor_net_guid, 8);
+    assert_eq!(entry.values_at(20).unwrap().causing_actor_net_guid, 0);
+    assert_eq!(entry.values_at(40), None);
+    for time in [10, 19, 20, 30, 40] {
+        for actor in [8, 0] {
+            let mut cp = SnapshotBuilder::new(BRANCH, 2).unwrap();
+            let mut summary = empty_snapshot(2);
+            summary.actor_rows = 1;
+            summary.field_rows = 2;
+            summary.packets = 1;
+            summary.frame_times = Some(crate::FrameTimeRange::at(time));
+            let mut rows = fields(actor);
+            for row in &mut rows {
+                row.time_ms = time;
+            }
+            summary.wire_counts =
+                Some(consume(&rows, true, |r| cp.observe(&summary.metadata, r)).unwrap());
+            let snapshot = cp.finish(&summary).unwrap();
+            let comparison = main.compare(&snapshot, 0);
+            if time == 40 {
+                assert_eq!(comparison, None);
+            } else {
+                let c = comparison.unwrap();
+                assert_eq!(c.causer_cleared, actor == 0);
+                assert_eq!(c.current_agrees, (actor == 0) == (time >= 20));
+            }
+        }
+    }
+}
