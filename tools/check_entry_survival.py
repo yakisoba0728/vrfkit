@@ -534,9 +534,8 @@ def _span(builds: list[str]) -> str:
 
 
 def summary_lines(tally_: Tally, judgement: Judgement) -> list[str]:
-    lines = ["states per build: declared / field-missing / not observed"]
     head = f"{'build':<6} {'replays':>7}  " + "  ".join(f"{k:>16}" for k in KINDS)
-    lines.append(head)
+    lines = ["states per build: declared / field-missing / not observed", head]
     for b in tally_.builds:
         c = judgement.per_build[b]
         cells = []
@@ -595,8 +594,7 @@ def _by_group(findings):
     return groups
 
 
-def _move_lines(lines, evidenced):
-    moved = [f for f in evidenced if f.category == "moved"]
+def _move_lines(lines, moved):
     groups = _by_group(moved)
     lost = sum(f.coverage != "covered" for f in moved)
     lines.append("")
@@ -617,8 +615,7 @@ def _move_lines(lines, evidenced):
                          f"{f.entry.name or '-'}: {f.coverage_detail}")
 
 
-def _vanished_lines(lines, evidenced):
-    vanished = [f for f in evidenced if f.category == "vanished"]
+def _vanished_lines(lines, vanished):
     vgroups = _by_group(vanished)
     lines.append("")
     lines.append(f"vanished with evidence, no successor found (reported, never failed): "
@@ -629,10 +626,12 @@ def _vanished_lines(lines, evidenced):
 
 
 def finding_lines(judgement: Judgement, verbose: bool) -> list[str]:
-    lines = []
-    evidenced = [f for f in judgement.findings if f.evidenced]
-    missing = [f for f in evidenced if f.category == "field-missing"]
-    lines.append(f"structural findings (field-missing with evidence): {len(missing)}")
+    evidenced, weak = collections.defaultdict(list), []
+    for finding in judgement.findings:
+        target = evidenced[finding.category] if finding.evidenced else weak
+        target.append(finding)
+    missing = evidenced["field-missing"]
+    lines = [f"structural findings (field-missing with evidence): {len(missing)}"]
     for f in missing:
         lines.append(f"  {short(f.build)}  {_verdict(f):<8} {f.entry.label}")
         lines.append(f"         {_counts(f)}; new in the group this build: "
@@ -641,10 +640,9 @@ def finding_lines(judgement: Judgement, verbose: bool) -> list[str]:
         if f.expected is not None:
             lines.append(f"         listed: {f.expected['reason']}")
 
-    _move_lines(lines, evidenced)
-    _vanished_lines(lines, evidenced)
+    _move_lines(lines, evidenced["moved"])
+    _vanished_lines(lines, evidenced["vanished"])
 
-    weak = [f for f in judgement.findings if not f.evidenced]
     wc = collections.Counter(f.category for f in weak)
     lines.append("")
     lines.append(f"weak findings (too few replays, or p > {ALPHA:g}; never failed): "
@@ -744,9 +742,7 @@ def _print_results(t, catalog, stats, judgement, judgeable, verbose, show):
         console(line)
     dead = never_declared(t, catalog)
     dc = collections.Counter(e.kind for e in dead)
-    print()
-    print("never declared in any build of the input: "
-          + ", ".join(f"{dc[k]} {k}" for k in KINDS))
+    print("\nnever declared in any build of the input: " + ", ".join(f"{dc[k]} {k}" for k in KINDS))
     if verbose:
         for e in dead:
             console(f"  {e.label}")
