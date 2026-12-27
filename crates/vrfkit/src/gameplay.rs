@@ -18,7 +18,8 @@
 //! [`abilities`] follows sparse cast statistics and checks reported target
 //! increments against independently bound heals. [`classes`] maps exact
 //! class paths to catalog labels. [`arenas`] checks Sequoia cover attachments.
-//! [`weapons`] follows Deadeye's ability weapon bindings.
+//! [`weapons`] follows Deadeye's ability weapon bindings. [`blinds`]
+//! tracks overlapping blind effects across slot changes and checkpoints.
 //! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order.
@@ -36,6 +37,7 @@ macro_rules! checked_observation {
 pub mod abilities;
 mod actors;
 pub mod arenas;
+pub mod blinds;
 pub mod classes;
 pub mod connections;
 mod counters;
