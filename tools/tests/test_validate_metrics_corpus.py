@@ -324,7 +324,9 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(self.run_calls, [])
         exact = guard.VRF_DIR / "b.vrf"
         exact.write_bytes(b"canonical")
-        self.assertEqual(guard.replay_path("b"), exact)
+        with mock.patch.object(guard, "find_replays") as discover:
+            self.assertEqual(guard.replay_path("b").name, "b.vrf")
+            discover.assert_not_called()
 
     def test_discovery_uses_the_same_case_rule_as_requested_ids(self):
         (guard.VRF_DIR / "B.VRF").write_bytes(b"replay")

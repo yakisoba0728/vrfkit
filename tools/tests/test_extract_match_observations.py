@@ -393,7 +393,13 @@ class MatchObservationTests(TempDirTestCase):
             (14, 1, 0, 300, STATE_MACHINE, "CurrentState", 400, None),
         ])
         rows = observations.build(root)["reload_intervals"]
-        self.assertTrue(rows[-1]["left_censored"])
+        first, second = rows
+        self.assert_fields(first, from_ms=12, to_ms=13, observed_span_ms=1, duration_ms=None,
+                           start_boundary="after_round_reset", end_boundary="unknown_state_path",
+                           left_censored=True, right_censored=True, closed_by_state_change=False)
+        self.assert_fields(second, from_ms=14, to_ms=25, observed_span_ms=11, duration_ms=None,
+                           start_boundary="after_unknown_state_path", end_boundary="state_change",
+                           left_censored=True, right_censored=False, closed_by_state_change=True)
 
     def test_empty_fields_still_requires_the_observation_columns(self):
         root = write_export(self.tmp())
@@ -486,7 +492,10 @@ class MatchObservationTests(TempDirTestCase):
         root = write_export(self.tmp())
         replace_column_value(root / "fields.parquet", "object_net_guid", None)
         replace_column_value(root / "net_guids.parquet", "outer_net_guid", None)
-        observations.build(root)
+        report = observations.build(root)
+        self.assert_fields(report, schema_version=1, reload_intervals=[], equip_intervals=[], ammo_changes=[])
+        self.assertEqual(report["defuse_completions"],
+                         [{"time_ms": 55, "source": "events.spikeDefused", "authoritative": True}])
 
     def test_nontext_labels_and_wrong_numeric_types_never_publish(self):
         root = self.tmp()

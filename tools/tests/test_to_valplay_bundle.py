@@ -904,19 +904,35 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertIn(str(old), stderr.getvalue())
         self.assertEqual(snapshot(old), before)
 
-    def test_publish_does_not_need_a_backup_placeholder_rmdir(self):
-        root, export, output, before = self.published()
-        real_rmdir = Path.rmdir
+    def test_publish_moves_old_bundle_to_an_absent_backup_before_installing_the_changed_stage(self):
+        root, export, output, before = self.existing_bundle()
+        replace = os.replace
+        steps = []
 
-        def refuse_backup_rmdir(path):
-            if path.name.startswith(".bundle.backup."):
-                raise OSError("busy")
-            return real_rmdir(path)
+        def publish(src, dst):
+            src, dst = Path(src), Path(dst)
+            if src == output:
+                self.assertEqual(dst.name, "old")
+                self.assertFalse(os.path.lexists(dst))
+                self.assertEqual(snapshot(src), before)
+                steps.append((src, dst))
+            elif dst == output:
+                self.assertEqual(steps, [(output, src.parent / "old")])
+                self.assertEqual(src.name, "new")
+                self.assertEqual(snapshot(src.parent / "old"), before)
+                self.assertFalse(os.path.lexists(dst))
+                steps.append((src, dst))
+            return replace(src, dst)
 
-        with mock.patch.object(Path, "rmdir", refuse_backup_rmdir):
-            bundle.convert(export, output)
-        self.assertEqual((snapshot(output), sorted(p.name for p in root.iterdir())),
-                         (before, ["bundle", "export"]))
+        with mock.patch.object(os, "replace", publish):
+            after = Converted.publish(export, output).files
+        transaction = steps[0][1].parent
+        self.assertEqual(steps, [(output, transaction / "old"), (transaction / "new", output)])
+        expected = json.loads(before["manifest.json"])
+        expected["replay_version"] = "changed"
+        self.assertEqual(json.loads(after["manifest.json"]), expected)
+        self.assertEqual(after, {**before, "manifest.json": after["manifest.json"]})
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["bundle", "export"])
 
     def test_failed_rollback_keeps_old_bundle_and_names_its_path(self):
         root, export, output, before = self.existing_bundle()

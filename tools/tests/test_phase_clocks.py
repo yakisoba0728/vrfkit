@@ -170,7 +170,12 @@ class TimelineTests(unittest.TestCase):
         self.assertTrue(between["round_event_agrees"])
         self.assertFalse(q.observation(20, 430, 22, 0, 5)["round_event_agrees"])
         early = q.observation(1, 1, 1, 0, 7)
-        self.assertTrue(all(v is None for v in early.values()))
+        self.assertEqual(early, {
+            "prior_phase": None, "prior_state_row_ordinal": None,
+            "through_ms_phase": None, "through_ms_state_row_ordinal": None,
+            "round_event_index": None, "round_event_ordinal": None,
+            "round_event_agrees": None, "in_reported_interval": None,
+        })
 
     def test_only_complete_transitions_reset_the_clock(self):
         q = timeline()

@@ -1,6 +1,7 @@
 """A request is distinct from delivery, a debit, and the current inventory."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import struct
 import unittest
@@ -174,12 +175,25 @@ class DeliveryTests(unittest.TestCase):
                 group_path=gun.MONEY, field_name="Money", channel_index=9, handle=2,
                 compatible_checksum=2437143533, raw_bits=struct.pack("<i", value), bit_count=32))
         result = ledger.results()
-        a, b = result["calls"][-2:]
-        self.assertEqual([c["purchase"]["actor_net_guid"] for c in (a, b)], [400, 402])
-        self.assertEqual((a["make_row_ordinal"], a["cancel_row_ordinal"]), (20, 24))
-        self.assertEqual(a["same_time_debits"], [{"row_ordinal": 60, "prior_row_ordinal": 18, "amount": 1800}])
-        self.assertEqual(result["counts"]["exact_purchase"], 2)
-        self.assertEqual(result, ledger.results())
+        first = deepcopy(result)
+        second = ledger.results()
+        self.assertEqual(result, first)
+        self.assertEqual(second, first)
+        self.assertEqual([c["function"] for c in first["calls"]], [MAKE, MAKE, CANCEL, CANCEL, FULFILL, FULFILL])
+        self.assertEqual(first["counts"]["exact_purchase"], 2)
+        self.assertEqual(first["counts"]["no_debit"], 0)
+        for row, (state, pawn, make, cancel, item, delivered) in zip(
+                first["calls"][-2:], [(30, 20, 20, 24, 400, 50), (90, 80, 22, 26, 402, 40)], strict=True):
+            with self.subTest(requester=state):
+                self.assertEqual(row["requester_player_state_net_guid"], state)
+                self.assertEqual(row["body"]["character_net_guid"], pawn)
+                self.assertEqual(row["payer_player_state_net_guid"], 200)
+                self.assertEqual((row["make_row_ordinal"], row["cancel_row_ordinal"]), (make, cancel))
+                self.assertEqual(row["purchase_status"], "exact_purchase")
+                self.assertEqual(row["purchase"]["actor_net_guid"], item)
+                self.assertEqual(row["purchase"]["first_row_ordinal"], delivered)
+                self.assertEqual(row["same_time_debits"], [{"row_ordinal": 60, "prior_row_ordinal": 18,
+                                                            "amount": 1800}])
 
     def test_a_cancellation_can_end_without_a_delivery(self):
         ledger = prepared()
