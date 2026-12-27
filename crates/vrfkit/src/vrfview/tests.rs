@@ -276,6 +276,46 @@ fn timers_require_exact_declared_finite_nonnegative_doubles() {
 }
 
 #[test]
+fn progress_sections_separate_reset_half_completion_and_invalid_readings() {
+    let path = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
+    let name = "CurrentDefuseSection";
+    let crc = 899_085_191;
+    let mut cache = NetGuidCache::new();
+    group(&mut cache, 1, path, &[(22, name, crc)]);
+    let mut out = Timeline::default();
+    for (i, (n, v)) in [(1_i32, 1), (2, 2), (0, 0), (1, 0), (3, 3), (-1, -1)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = FieldRecord {
+            handle: 22,
+            group_path: path.into(),
+            field_name: Some(name.into()),
+            compatible_checksum: Some(crc),
+            raw_bits: Some(n.to_le_bytes().to_vec().into()),
+            bit_count: 32,
+            value: FieldValue::I64(v),
+            ..declaration(1, 2, 4)
+        };
+        out.observe(PacketSchema(&cache), &row, i as u64, &mut vec![]);
+        row.object_net_guid = Some(8);
+        out.observe(PacketSchema(&cache), &row, i as u64, &mut vec![]);
+        row.object_net_guid = None;
+        row.compatible_checksum = Some(crc + 1);
+        out.observe(PacketSchema(&cache), &row, i as u64, &mut vec![]);
+    }
+    assert_eq!(out.diagnostics["invalidDefuseSection"], 3);
+    let rows = to_value(out.events).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 6);
+    for (i, s) in [Some(1), Some(2), Some(0), None, None, None]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(rows[i], json!({"kind":"progress","t":999,"section":s}));
+    }
+}
+
+#[test]
 fn equipped_ability_uses_one_exact_slot_on_the_matching_agent() {
     let mut cache = NetGuidCache::new();
     cache
@@ -783,6 +823,9 @@ fn refused_layers_are_partial_even_without_a_single_emitted_event() {
     for (layer, reason) in [
         ("ability", "unplacedCast"),
         ("carry", "unresolvedCarrier"),
+        ("progress", "invalidDefuseSection"),
+        ("progress", "invalidProgress"),
+        ("fuse", "invalidFuse"),
         ("damage", "unresolvedVictim"),
         ("damage", "damageWithoutPlayer"),
         ("revive", "unknownRevive"),

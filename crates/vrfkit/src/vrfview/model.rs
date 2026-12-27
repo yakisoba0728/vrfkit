@@ -186,6 +186,8 @@ pub(super) struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<Option<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
 }
 
@@ -362,6 +364,8 @@ impl Timeline {
                 "ability" if has("missingCastClock") => "unavailable",
                 "ability" if has("unplacedCast") => "partial",
                 "carry" if has("unresolvedCarrier") => "partial",
+                "fuse" if has("invalidFuse") => "partial",
+                "progress" if has("invalidProgress") || has("invalidDefuseSection") => "partial",
                 "kill" if has("unmatchedKillDamage") || counts["identifiedDeaths"] < n => "partial",
                 "damage" if has("unresolvedVictim") || has("damageWithoutPlayer") => "partial",
                 "revive" if has("unknownRevive") || has("unknownReviver") => "partial",

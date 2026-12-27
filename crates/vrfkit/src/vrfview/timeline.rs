@@ -12,7 +12,7 @@ use crate::{
         AresRoundOutcome, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team, abilities,
         blinds, economy, firing, lives, scores, ultimates,
     },
-    wire::health::field_guid,
+    wire::health::{field_guid, field_int},
 };
 
 const BOMB: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
@@ -75,7 +75,36 @@ impl Timeline {
                     });
                 } else {
                     count(&mut self.diagnostics, "invalidTimer", 1);
+                    let reason = if kind == "fuse" {
+                        "invalidFuse"
+                    } else {
+                        "invalidProgress"
+                    };
+                    count(&mut self.diagnostics, reason, 1);
                 }
+                return;
+            }
+            (899_085_191, BOMB, 22)
+                if row.actor_net_guid != 0
+                    && row.actor_net_guid & 1 == 0
+                    && row.object_net_guid.is_none()
+                    && row.field_name.as_deref() == Some("CurrentDefuseSection")
+                    && schema.field(BOMB, 22) == Some(("CurrentDefuseSection", crc)) =>
+            {
+                let section = field_int(row)
+                    .ok()
+                    .filter(|&v| (0..=2).contains(&v) && row.value_i64() == Some(v.into()))
+                    .map(|v| v as u8);
+                if section.is_none() {
+                    count(&mut self.diagnostics, "invalidDefuseSection", 1);
+                }
+                self.events.push(Event {
+                    kind: "progress",
+                    t,
+                    ordinal,
+                    section: Some(section),
+                    ..Default::default()
+                });
                 return;
             }
             (199_454_979, BOMB, 19)
