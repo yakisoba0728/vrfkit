@@ -1,35 +1,16 @@
 #!/usr/bin/env python3
-"""Derive map_targeting.json from an export: where each player aimed the tactical
-map cursor and where each confirmed map click landed.
+"""Read tactical map cursor samples and confirmed clicks by caster.
 
-Three things are read from `MapTargetingStateComponent`, a sub-object of the
-ability actor that opens the map (`actor_net_guid` the ability, `object_net_guid`
-the component):
+Read unnamed handle 2 cursor writes as three doubles only at 192 bits.
+Count that fallback separately. Compare each multi-point click's children
+with its raw array, retaining the children and counting any disagreement.
+Resolve the ability's Owner in file order. Missing locations and unproven
+players remain null.
 
-* `CursorWorldLocation`: one `(x, y, z)` sample per replicated write. Builds
-  12.03, 13.01, 13.05, 13.11 and china-13.11 export the component's group
-  without its name (`MapTargetingState`, no field names): its 192-bit rows on
-  handle 2 are read as three little-endian doubles, an FVector, and counted as
-  `cursor rows from an unnamed group` so the reading is visible. 12.03 sends
-  only unresolved RPC payloads there. By default unresolved RPCs are counted
-  and left in the source export.
-* `MulticastRespondToValidSingleMapClick.ClickedLocation`: one confirmed click.
-* `MulticastRespondToValidMapClick.WorldLocation`: a confirmed multi-point
-  click, an array of locations. The exporter writes each element as a child row
-  `WorldLocation[i].WorldLocation` before the raw window; each call is read from
-  its child rows and, independently, from its window (`parse_array`), and the
-  two must agree: a call that does not is counted and keeps the child rows.
-
-The caster is the ability actor's own `Owner` as written at or before the row's
-packet (in file order within a packet), joined to a player through
-`player_identity.py`; an owner that is unwritten, null, zero or no player body
-is counted and the row keeps a null subject.
-A location that is not on the wire is null, never 0.
-
---recover-unresolved requires a checkpoint export. It adds confirmed map
-and teleport clicks from strictly framed ClassNetCache records, uses only
-preceding owner writes within each packet, and preserves all selected raw
-records under recovery (schema version 2). See docs/RECOVERED_RPCS.md.
+By default only count unresolved RPCs. With a checkpoint export,
+--recover-unresolved adds strictly framed map and teleport clicks, requires
+preceding owner writes and preserves selected raw records in the version 2
+recovery section. See docs/RECOVERED_RPCS.md.
 """
 
 from __future__ import annotations

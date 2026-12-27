@@ -207,17 +207,9 @@ def _json_scalar_column(arr, *, shorten=False, grid=None):
     return arrow_json.float64_tokens(pa.array(arr), _JSON.encode)
 
 
-# Conversion phases
-#
-# A window ends only between packets. Its stable sort keeps events tying on
-# (packet_id, time_ms) in phase order (actors, properties, RPCs, server
-# timeline) and in the original append order inside each phase.
-#: The bundle manifest's shape version. valplay's gate is an equality check
-#: (scripts/parse_replays.py ADAPTER_SCHEMA_VERSION), so a bump refuses every
-#: existing bundle until valplay re-pins VRFKIT_REF: bump only when a consumer
-#: that ignores the change would MISREAD a bundle. A new event type or key is
-#: not that (valplay matches exact types and ignores unknown keys), nor is a
-#: removed `losses` key (valplay forwards `losses` without reading its keys).
+# End windows only between packets. Stable sorting keeps ties in append
+# order across actors, properties, RPCs and the server timeline.
+# valplay checks equality. Bump only when existing readers would misread data.
 BUNDLE_SCHEMA_VERSION = 2
 BUNDLE_CONVERTER = "vrfkit/tools/to_valplay_bundle.py"
 BUNDLE_FILES = ("manifest.json", "events.ndjson", "movement.ndjson")

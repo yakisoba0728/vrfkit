@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
-"""Pin the export path's own numbers and fail when they drift.
+"""Compare export counters, manifest totals and Parquet tables with a baseline.
 
-The export summary's counters and the six main Parquet files (the checkpoint
-tables too, under `--checkpoints`), checked three ways:
+Check summary counters against observed row counts, using the sink tally for
+fields. Check all five overlay buckets in each enabled stream and compare
+checkpoint GUID paths with main declarations. Pin selected counters plus
+each table's row count, byte size and SHA-256.
 
-  1. CROSS-CHECK: the counters that are Parquet row counts
-     (`cross_check_identities`) must equal them, baseline or not; a counter
-     the summary did not print fails too. fields.parquet's is the sink's
-     `Sink tally` fields (NetStats' `Fields:` counts framed properties only).
-  2. MANIFEST: the counts the manifest publishes beside the summary
-     (`MANIFEST_CHECKS`) must agree with it, and under `--checkpoints` every
-     checkpoint GUID path must match the main stream's own declaration
-     (`checkpoint_guid_crosscheck`).
-  3. BASELINE: every `P` counter of `summary_counters.LINES` and each file's rows, bytes and SHA-256 against
-     a pinned JSON -- the data moving while the summary faithfully reports
-     it. Bytes moving with every counter equal means the values moved, or
-     the parquet crate did (Cargo.lock pins it).
+Resolve the baseline replay under VRFKIT_CORPUS_DIR. A missing input skips
+the check unless --require-input or VRFKIT_REQUIRE_CORPUS is set.
 
-The baseline names its replay by bare filename, resolved against
-VRFKIT_CORPUS_DIR; a missing replay is SKIPPED unless --require-input or
-VRFKIT_REQUIRE_CORPUS is set.
-
-Usage:
-    python tools/check_export_baseline.py --baseline tools/baselines/export_02d4d478.json
-    python tools/check_export_baseline.py --baseline <path> --update
+    python tools/check_export_baseline.py --baseline FILE [--checkpoints] [--update]
 """
 
 from __future__ import annotations

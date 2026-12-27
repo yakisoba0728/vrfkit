@@ -1,40 +1,19 @@
 #!/usr/bin/env python3
-"""Derive ability_stats.json from an export: Riot's own per-cast utility table.
+"""Reconstruct per-cast utility statistics from AbilityCastsThisRound updates.
 
-`Comp_AbilityStatisticsReplicator_C.AbilityCastsThisRound` is an array of casts
-(Player, Slot, Round, RoundPhase, CastTime, CastLocation, DestroyedCount,
-EffectLocations[], Effects[] of (Statistic, LocalizedStat, Value, Time,
-AffectedTargetsArray[] of (AffectedPlayer, Value))). The game sends only what
-changed: the exporter writes each changed scalar as a child row
-`AbilityCastsThisRound[i].Effects[j].<member>_<n>_<GUID>`, keeps the array
-windows raw, and an element's index is not an identity (the array
-shifts when casts are removed). This tool replays the writes into per-actor array state and
-reads the nested array lengths (so a shrinking array drops its stale
-elements) from each raw window with the member handles the export declares.
-An empty AffectedTargetsArray update can carry a second zero byte after
-the capacity. Its length still bounds the previously observed targets.
-On a complete cast initializer an occupied index can still hold the
-previous round's effects and locations. An omitted array starts empty,
-including a target list omitted from a newly supplied effect.
-`EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
-decoded from its window. Newer exports also type each element as a child row
-`...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
-so each is counted and checked against the window's element, never replayed.
+Replay sparse writes by actor. Trim nested arrays to each raw window's length,
+including an empty target update with an extra zero byte. A complete cast
+initializer resets omitted arrays. Check typed EffectLocations against the
+raw FVector array and apply each location once.
 
-After each packet every element that has its Player, Slot, Round and CastTime
-becomes a cast keyed by those, its CastLocation and its position (counted from
-the end of the array) among elements sharing them: two casts of one slot at one
-instant stay two. A later state of the same cast replaces an
-earlier one, so effects added after the cast are kept. An element missing an
-identity member is counted, not emitted.
+Indices shift as casts expire. At each packet, identify a cast by player,
+slot, round, time, location and its rank from the end among identical casts.
+Retain later effects on that cast. Count incomplete identities separately.
+A malformed window clears the actor's array until identities are supplied
+again. Already emitted casts retain their last observations.
 
-An array window that does not parse drops the component's replayed array: a
-later sparse write has an unknown predecessor, so its element lacks an identity
-until the game sends one again. Casts already emitted keep their last state.
-
-Three short 13.01 recordings declare no target array. Two of those also
-declare no effects array. For those two exact declaration layouts the
-output lists undeclared_arrays, and a write to an absent array is an error.
+Two short-recording layouts omit targets or both effects and targets.
+Report undeclared_arrays and reject writes to absent arrays.
 """
 
 from __future__ import annotations

@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
-"""Derive rounds.parquet with one row for each round start.
+"""Emit one rounds.parquet row per observed round start.
 
-Rows come from the game state's `MulticastSetPhase.NewPhase` RPC: 2 reset,
-3 round start, 4 buy phase end, 5 an unnamed post-round phase (no RPC names
-it), 6 side switch (on the round before the switch). Each phase but 5 is
-checked against the named RPC sent in the same frame; any difference fails
-the run. `buy_end_ms` is the epoch of `AbilityCastsThisRound[].CastTime`. A
-phase the replay lacks stays null.
+Check MulticastSetPhase against the named reset, start, buy-end and switch
+RPCs in each frame. Phase 5 has no named RPC. The buy end anchors cast times.
+Join RoundResults by round number. A surrender award can share the final
+start's index. Keep that start distinct from played results and score awards.
 
-Join `RoundResults` by `RoundNumber` without manufacturing extra starts.
-The first surrender award can occupy the final start's index. Keep that
-start distinct from both a played result and the remaining score awards.
+Use the two transmitted site fields for observed_site_index. A missing site
+can default to A in plant_site unless an unreadable or truncated write blocks
+it. Reject conflicting values and keep the destination letter diagnostic.
 
-`observed_site_index` uses only PlantedAtSite and BombPlantedRPC.PlantSite.
-`plant_site` also applies the omitted default A (0). Truncated or unreadable
-writes prevent that default. The destination letter is diagnostic. Two
-disagreeing site values fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
-`defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps`) are
-filed into a round by time like the plant; a count is null, not 0, when the
-replay never replicates its field. `defuse_taps` counts every `BombDefuseState`
-= 1 write (including the one that ends in a completed defuse) and unmatched
-start/stop pairs on the same component within one frame. A lone unpaired
-RPC is counted separately. `ceremony` is the class of the actor
-`BombGameState.ChosenCeremonyForRound` names, written after the round ends.
+Leave absent phases and unobserved bomb counters null. Count each defuse
+start write, including the successful one, plus otherwise unrepresented
+same-frame start/stop pairs on the same component. Track lone RPCs separately.
+Read the chosen ceremony after the round ends.
 """
 
 from __future__ import annotations

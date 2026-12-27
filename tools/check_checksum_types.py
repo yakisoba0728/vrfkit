@@ -1,38 +1,17 @@
 #!/usr/bin/env python3
-"""Check vrfkit's overlay types against the replay's own `compatible_checksum`.
+"""Compare overlay types with Unreal property declarations.
 
-Unreal hashes each replicated property's NAME and C++ TYPE into its
-declaration (UE 5.3 `GetRepLayoutCmdCompatibleChecksum`); `StrCrc32` and
-`MemCrc32` are zlib's CRC-32, each TCHAR fed as four little-endian bytes:
+Recompute compatible_checksum for each C++ spelling of a resolved type.
+Check known parent chains and independent seeds from sibling properties.
+A matching alternative under the same seeds flags a mismatch. Entries
+without a matching spelling remain untestable. Check each declared name
+for checksum-based entries and report expected chance matches.
 
-    crc = StrCrc32(lower(name), parent)       # 0, or the containing struct's
-    crc = StrCrc32(lower(cpp_type), crc)      # e.g. "int32", "fvector", "aactor*"
-    crc = MemCrc32(<u32 LE static index>, crc)
+Exit 1 for an unlisted mismatch, a stale expected difference, a contradicted
+parent seed or an empty check. Exit 2 for incomplete inputs. See
+docs/CHECKSUM_TYPES.md for the model and its limits.
 
-Every declared identity vrfkit types (resolved as `overlay::resolve_entry`
-does, through overlay_mirror) is recomputed from the C++ spellings its
-`FieldType` stands for (`CPP_TYPES`): tier 1 under seed 0 and `PARENT_CHAINS`,
-tier 2 under the parent seeds a group's own members agree on (`SiblingSeeds`),
-which never sees the chains and so cross-checks them. Each lands in one bucket:
-
-    match       vrfkit's type reproduces the declared checksum
-    mismatch    it does not, but another spelling (`ALTERNATIVE_TYPES` or an
-                object pointer) does under the same seeds
-    untestable  nothing reproduces it; never counted as a match
-
-`checksum_table.rs` entries are checked under every name that declares their
-checksum. Every counter prints with its zeros, beside the chance
-reproductions to expect (trials / 2^32). A mismatch kept on purpose is listed
-by its exact shape in `tools/fixtures/checksum_types_expected.json`; an item
-whose checksum the input declares but that covers no mismatch is STALE.
-
-Exit status: 0 when every mismatch is listed and no item is STALE; 1 on an
-unlisted mismatch, a STALE item, nothing checked, or a chain seed the sibling
-tier contradicts; 2 when an input, an overlay table or the expected list
-cannot be read whole. Design, limits and corpus figures: docs/CHECKSUM_TYPES.md.
-
-Usage:
-    python tools/check_checksum_types.py --export out/probe [--export ...]
+    python tools/check_checksum_types.py --export DIR [--export DIR ...]
     python tools/check_checksum_types.py --corpus DIR [--json report.json] [--expected other.json]
 """
 from __future__ import annotations

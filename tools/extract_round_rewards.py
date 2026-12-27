@@ -1,29 +1,16 @@
 #!/usr/bin/env python3
-"""Derive round_rewards.parquet from an export: one row per TrackedRewards element.
+"""Reconstruct per-player TrackedRewards lifetimes from sparse array updates.
 
-`OwnerExclusivePlayerInfo.TrackedRewards` is the per-player list of economy
-rewards of the current round. Its `Rewards` member is nine 32-bit windows the
-overlay leaves raw; this view reads them from the parent array window
-(`wire_bits.array_window`), so it does not depend on the child rows the export
-splits out (11.06 emits none). Each window is read as a little-endian int32.
-Index 1 is credits; what the other indices mean is in docs/DATA.md.
+Read nine little-endian int32 windows per element from the raw parent.
+Verify any emitted children against it. Slot 1 holds credits. See docs/DATA.md
+for the other slots. A RewardName change or array truncation ends a lifetime.
+first_ms and last_ms bound the observed writes to that element.
 
-A row is one element's life: it starts when a slot appears or its RewardName
-changes, and ends when the array is truncated below it, the name changes, or
-the export ends. `first_ms` is the time of the window the life starts in and
-`last_ms` of the last window that carries a leaf of it; no end time is
-published. Slots are kept per index, and each window updates only the
-leaves it carries, as Unreal sends only changed properties.
-
-The credits are checked, not assumed: at each `EndOfRoundBeforeRewardsMoney`
-write E, compare the player's Money with min(9000, E + the element credits
-paid at round end), allowing the explicit reset and grant cases below.
-Money can precede E at the same timestamp. Every round end is
-counted into exactly one category below, zeros included (an E or a next Money
-without a value is its own category, never skipped over). The player is joined
-through the `Owner` value the two actors share; a run whose round ends could not
-join a player and checked none fails. A child `Rewards` row that
-differs from its parent window's leaf fails the run.
+At EndOfRoundBeforeRewardsMoney compare Money with the pre-grant balance plus
+round-end credits capped at 9000, accounting for resets and explicit grants.
+Money can arrive first at the same time. Join players by shared Owner and
+classify each round end once, including missing amounts. Fail on a child
+mismatch or when round ends lack a player join and none can be checked.
 """
 
 from __future__ import annotations

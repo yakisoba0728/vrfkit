@@ -1,79 +1,26 @@
 #!/usr/bin/env python3
-"""Report, per game build, whether each name-keyed overlay entry is still declared.
+"""Check which overlay entries remain declared in each build of one region.
 
-Almost every typed value vrfkit emits is keyed on something the replay
-declares. A patch that moves, renames or stops replicating it breaks nothing
-loudly: the key stops matching, the rows arrive untyped and `Decode errors: 0`
-holds (Cypher's tripwire moved from `.../Gumshoe/S0/Ability_E/` to
-`.../Ability_4/` between 13.00 and 13.01). Only declarations are read: the
-manifest's `net_field_export_groups` and, when present, the checkpoint
-`checkpoint_export_groups` / `checkpoint_export_fields` tables joined on
-(`checkpoint_index`, `group_ordinal`). Nothing is decoded; no game install is
-read.
+Read main and checkpoint declarations. Resolve table entries in Rust order,
+including handle aliases for Role and RemoteRole. Check the overlay's name,
+handle, checksum, scoped, remap and alias tables plus measured route roots.
+Nested member tables, RPC-specific schemas and blob decoders are out of scope.
 
-Entries, parsed from the Rust sources on every run (a count that disagrees
-with the array length its source declares fails):
+Compare each build with preceding builds back to REFERENCE_REPLAYS. When a
+group disappears, look for a successor of the same kind with a related name
+or a shared rare declaration. A move is covered if the successor resolves to
+the same type. Report vanished groups, checksum drift and conflicts separately.
 
-  table     `OVERLAY_TABLE` (table.rs): (group, field name) -> type
-  handle    `OVERLAY_HANDLE_TABLE` (table.rs): (group, handle) -> field name
-  scoped    `SCOPED_TYPES` (scoped_types.rs): (name, group, checksum) -> type
-  checksum  `CHECKSUM_TYPES` (checksum_table.rs): checksum -> type
-  route     measured property, RPC parameter and nested array declarations
-            in `measured_routes!` (sink/measured_routes.rs)
-  remap     the class groups `KNOWN_SUBOBJECT_CLASS_PATHS` (sink/paths.rs)
-            routes components to, read through `check_component_remaps`
-  alias     the source groups of `GROUP_ALIASES` (overlay.rs)
+Among c reference replays with k declaring an entry, the chance of seeing
+no declarations in m more is C(c+m-k, m) / C(c+m, m). Require p <= ALPHA
+and at least MIN_CONTEXT replays before treating an absence as evidence.
 
-Not covered: the handle-keyed member tables of the array routes, the
-`MulticastRespondToValidMapClick` gate and the life-change schemas in
-sink/rpc.rs, the `struct_blob_kind` names, and the effect-blob parameter names
-(vrf-decode/src/effect.rs).
+Exit 1 for an unexpected evidenced field loss or uncovered move, a stale
+exception in a judgeable build, invalid declarations or a source parse error.
+Exit 2 for insufficient evidence. Include older exports in the same roots.
+The default region is global. The report counts exports from other regions.
 
-`table` entries match in `resolve_entry`'s order (overlay_mirror), so `Role` /
-`RemoteRole`, declared as `215` / `216`, count only through a handle entry; a
-real name at a mapped handle the table does not know is a conflict, as in
-overlay.rs. Per (entry, build) an entry is declared, field-missing (its group
-is; for a checksum, a group carrying it anywhere in the input) or not observed.
-
-Each build is compared with its REFERENCE WINDOW: the builds before it, newest
-first, until they hold `REFERENCE_REPLAYS` replays (13.00 alone is one replay
-without the old tripwire groups). An entry declared there and not in the build
-is field-missing (its group still is), moved (the group is gone and a
-SUCCESSOR appears: a new group of the same kind whose class name is the same,
-differs in one `_` token of at most `SHORT_TOKEN` characters, or declares one
-of the old group's (name, checksum) pairs that at most `RARE_PAIR_GROUPS`
-reference groups declare), or vanished. A move is `covered` when the
-successor's field resolves to the entry's own type, `lost` otherwise. `drift`
-(a table or handle entry declared under a checksum its single-checksum
-reference never carried) and `conflicts` are reported, never failed.
-
-An absence is EVIDENCE when p <= `ALPHA` -- the chance that the build's `m`
-replays all miss the `k` of `c` reference replays declaring it, C(c+m-k, m) /
-C(c+m, m) -- and the build has `MIN_CONTEXT` such replays; otherwise it is
-weak and never fails. On the 1,018-replay corpus (24 builds) the largest
-evidenced p was 1.9e-4 and the smallest weak one 0.0165.
-
-Exit 1 on an evidenced field-missing entry or lost move not listed with its
-reason in `tools/fixtures/entry_survival_expected.json`, on a listed item for a
-judgeable build that matches nothing (STALE), a checkpoint field joining no one
-group, a main-stream field without a name or checksum, and a Rust table that
-does not parse. A build is judgeable when it is after the first and has
-`MIN_CONTEXT` replays; a listed item naming any other build is not applicable,
-and one naming a build of another region is filtered out and counted.
-Exit 2 when there is nothing to judge: no export, no declarations, a build with
-no version, fewer than two builds, no judgeable build, or no (entry, build)
-pair judged. A new build is judged
-against the builds before it, so export it into the same --root as they are.
-
-A regional build (`release-china-13.11`) is a separate lineage: it is not
-judged against the global builds, and the two cannot be ordered together. A run
-judges one region (`--region`, default `global`); exports of any other region
-are skipped, counted and listed per build in the report, never dropped quietly.
-
-Usage:
-    python tools/check_entry_survival.py --root <exports-root> [--root ...]
-    python tools/check_entry_survival.py --root <root> --show 'Gumshoe'
-    python tools/check_entry_survival.py --root <root> --json report.json
+    python tools/check_entry_survival.py --root DIR [--root DIR ...] [--show Gumshoe] [--json report.json]
 """
 
 from __future__ import annotations

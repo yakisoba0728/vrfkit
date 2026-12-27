@@ -1,28 +1,11 @@
-"""Assert that each BUILD's preserved replay still produces sane MATCH METRICS.
+"""Check each preserved build through export, bundle conversion and valplay metrics.
 
-Framing counters cannot see a decoder that stops producing values: 13.02
-moved `RoundResults` from handle 93 to 81, the match score stopped being
-written, and every framing guard stayed green. This runs the layer where rows
-become a scoreboard:
+Test scoreboard invariants independently of pinned values, then compare all
+builds with the same baseline. A missing build fails. Kills and deaths may
+differ because a second death after resurrection can produce two death
+reports with only one kill flag for that round and subject.
 
-    vrfkit export -> tools/to_valplay_bundle.py -> valplay compute_metrics.py
-
-**Invariants** (`invariants`) hold for any replay of any build and need no
-baseline; they survive legitimate changes that move counts. **Pinned values**
-catch drift in everything else, all builds in ONE file, so a build leaving the
-set is itself a failure.
-
-`kills == deaths` is NOT an invariant: a resurrected player who dies again in
-the same round is two `bDied` reports but one DidKill per (round, subject).
-Across five Swiftplay replays the gap was exactly 1 in each of the two with a
-resurrection, 0 otherwise.
-
-The slowest check here: five full 44-65 MB matches plus three sub-MB public
-fixtures. Run it after a non-trivial change, not in a fast sweep.
-
-Usage:
-    python tools/check_metrics_baseline.py
-    python tools/check_metrics_baseline.py --update
+    python tools/check_metrics_baseline.py [--update]
     python tools/check_metrics_baseline.py --only 13.02 --jobs 1
 """
 from __future__ import annotations

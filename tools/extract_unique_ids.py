@@ -1,28 +1,14 @@
 #!/usr/bin/env python3
-"""Derive unique_ids.json from an export: the decoded FUniqueNetIdRepl evidence
-of `UniqueId` and `*SubjectUniqueId` rows, checked against typed values and the
-manifest.
+"""Check UniqueId and SubjectUniqueId writes against typed values and the manifest.
 
-Each selected row (main `fields.parquet` and optional `checkpoint_fields.parquet`,
-streamed in batches) is decoded independently from its raw bits at its own
-`bit_count`. A measured `FUniqueNetIdRepl` window is exactly 408 bits: one u8
-prefix byte, then two FStrings (the type and the id). Each FString is an i32
-length whose sign chooses UTF-8 bytes or UTF-16-LE units, a null terminator and
-exact consumption. Every malformed shape is counted by reason (wrong width,
-invalid window, truncated, missing terminator, residual bits, bad UTF-8), with
-zeros printed.
+Independently read each 408-bit FUniqueNetIdRepl as a prefix and two
+terminated FStrings. A signed length selects UTF-8 bytes or UTF-16LE units.
+Count invalid windows, residual bits, encoding errors and malformed JSON,
+including duplicate keys and non-finite numbers.
 
-When the exporter typed the row, its compact JSON object
-`{"prefix":248,"type":"Riot","id":"<uuid>"}` is parsed and compared with the
-decoded value. Malformed JSON, including duplicate keys and non-finite
-numbers, is counted. The decoded id is compared with `manifest.players.subject`: matched rows, unmatched rows, distinct
-ids and duplicate counts are reported. No player name or team is inferred; the
-decoded ids are identity evidence only.
-
-The document holds one aggregate entry per decoded `(prefix, type, id)`, the
-tallies of prefix bytes, type strings, group paths, field names and main versus
-checkpoint rows, and every counter including zeros. A readable export exits 0;
-an unusable input fails with InputError and exits 1.
+Aggregate main and optional checkpoint observations by prefix, type and ID.
+Compare IDs with manifest player subjects. The report contains identity data.
+Exit 1 for unusable input. A readable export exits 0 even with discrepancies.
 """
 
 from __future__ import annotations

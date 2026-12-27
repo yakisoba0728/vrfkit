@@ -1315,9 +1315,7 @@ class EffectBlobBitLengthTests(unittest.TestCase):
 
     SPEC = bundle_shots._EFFECT_FLOATS
 
-    # A real FloatValues payload lifted from 02d4d478's fields.parquet: 50
-    # bytes, declared 400 bits, four complete tag/value pairs. It is also the
-    # first of the vectors pinned in crates/vrf-decode/src/effect/tests.rs.
+    # Four tag/value pairs shared with the first Rust effect test.
     BLOB = bytes.fromhex(
         "08021020390412400000803f000410200f0412400000a040"
         "000610203d0412400000803f000810203b04124015f9b3ce0000"
@@ -2303,9 +2301,7 @@ class PropertyKeyCollisionTallyTests(unittest.TestCase):
         self.assertEqual(tally["property_key_collisions"], 0)
 
     def test_a_repeated_blob_is_a_key_collision_not_a_shape_conflict(self):
-        """Handles 23/24 of TrackedRewards[i].Rewards and 25/29 of A on
-        02d4d478: two raw blobs under one name, nested or not, are one value
-        overwriting another."""
+        """Blobs under one key overwrite each other even inside a nested array."""
         payload, tally = self.convert([
             self.row("TrackedRewards[0].Rewards", 23, b"\x01", "raw_bits", bit_count=8),
             self.row("TrackedRewards[0].Rewards", 24, b"\x02", "raw_bits", bit_count=8),
@@ -3111,7 +3107,7 @@ UPSTREAM_PLAYERS = [
 
 def full_manifest(**overrides) -> dict:
     manifest = {
-        "source_file": "02d4d478.vrf",
+        "source_file": "match.vrf",
         "source_size_bytes": 55297993,
         "replay_version": "5.3.2",
         "replay_build": "++Ares-Core+release-13.02",

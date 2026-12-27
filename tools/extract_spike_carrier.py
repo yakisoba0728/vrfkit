@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""Derive a spike (bomb) custody timeline from an export.
+"""Reconstruct spike custody from typed Owner and Instigator updates.
 
-`BombEquippable_C.Owner` is re-replicated on every custody change, so a round
-reads as a sequence of owner intervals (ground pickup, player, dropped
-projectile, ...). This pairs consecutive `Owner` writes into intervals,
-splitting proxy custody when its replicated Instigator changes or clears,
-resolves each owner NetGUID to a class and joins players to their manifest
-`subject`, from fields.parquet, actors.parquet and manifest.json alone. The
-export must type `Owner`/`Instigator` (value_i64); older ones do not.
+Split intervals when a proxy changes or clears its instigator. Ground pickups
+and dropped projectiles are loose. Resolve other non-player owners through
+their Instigator and retain unknowns. Keep the proxy class and the provenance
+of each player link, including pawns observed before reconnects.
 
-A player is every pawn a `SpawnedCharacter` value names (player_identity.py),
-including one from before a reconnect; `carrier_identity_provenance` says which.
-
-`Owner` includes backpack custody. `in_hand` requires a matching inventory
-selection during custody or one still set from earlier in its opening frame.
-The pickup RPC `MulticastPlayBombPickedUpAudio` agreed with `Owner` in
-the measured sample and is not read.
-
-An EquippableGroundPickup_C (on the floor) or EquippablePickupProjectile_C
-(mid-air after a drop) owner means loose. Any other non-player owner, such as
-Gekko's Wingman (Pawn_Aggrobot_SeekerNade_C, which really carries and plants
-it), is asked for its own `Instigator`, with no allowlist, and reported as
-`carrier_pawn_guid` with `via_proxy_class`; otherwise it stays `unknown`.
+Ownership includes backpack custody. Require a matching inventory selection
+during custody or one still active from earlier in the opening frame for
+in_hand. Pickup audio alone supplies no custody evidence.
 """
 
 from __future__ import annotations

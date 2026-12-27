@@ -81,15 +81,8 @@ REGIONAL_DAMAGE_MAP = {
 _PATH_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?')
 
 
-# Combat report leaf labels
-#
-# The parser labels each flattened array leaf with the name the replay
-# declares, wrong for this bundle twice over: compute_metrics.py reads the
-# reference's names (the wire spells six differently, e.g. bDidKill and
-# Riot's DamageRecieved), and declared names repeat within one element
-# (HUDConfig at eight positions: keyed by name, 3,405 of 02d4d478's 20,298
-# payload paths would merge). Resolve handles through this replay's declarations
-# to the reference's member names; unknown members remain `_h{handle}`.
+# Repeated names such as HUDConfig collide within an element. Resolve handles
+# to the reference spellings and keep unknown members distinct by handle.
 COMBAT_REPORT_GROUP = "CombatReportComponent"
 TAG_GROUP = "NetworkGameplayTagNodeIndex"
 

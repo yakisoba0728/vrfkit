@@ -1,32 +1,15 @@
-"""Assert that the type overlay and the struct-blob decoders decode cleanly
-across a whole corpus.
+"""Check export and network counters across a replay corpus.
 
-`vrfkit validate` does not print the overlay counters -- only `export` does --
-so validate_corpus.py cannot see a decode error. The overlay is strict both
-ways (Err(BitIo) past the end, Err(NotFullyConsumed) on leftover bits), so
-`Decode errors: 0` over a corpus is a statement about every (group, field)
-type in the table; only a corpus catches a type whose two readings consume the
-same bits on the reference replay.
+Export each replay into a temporary directory. Peak storage scales with
+--jobs. Use --recursive for nested directories and --checkpoints for both
+streams. Each summary must be complete and its overlay buckets must add up.
 
-Each replay exports into a temporary directory deleted once its counters are
-read, so peak disk is jobs x one replay's output. Discovery is corpus_scan.py's
-(top level unless `--recursive`).
+Require zero loss and decode errors per replay plus nonzero work across the
+corpus for the corresponding readers. UNBACKED lists gates without work
+counters. Checkpoint conflicts count refused handle matches and are reported
+separately.
 
-Usage:
-    python tools/check_decode_errors_corpus.py <vrfkit.exe> <corpus dir>
-    python tools/check_decode_errors_corpus.py <vrfkit.exe> <corpus dir> --jobs 8
-    python tools/check_decode_errors_corpus.py <vrfkit.exe> <corpus dir> --recursive
-    python tools/check_decode_errors_corpus.py <vrfkit.exe> <corpus dir> --checkpoints
-
-Every G line of summary_counters.py must print on every replay; `--checkpoints`
-adds the checkpoint block's. Exit 0 only when every `FAILURES` and
-`NET_FAILURES` counter is zero on every replay, every `MUST_MOVE` and
-`NET_MUST_MOVE` work counter moved across the corpus, and the overlay buckets
-reconcile. Every failure gate is backed in a must-move table by
-the work counter whose movement makes its zero evidence, or listed in
-`UNBACKED` with the reason none exists and printed as unbacked on every run.
-Checkpoint `conflicts` is printed, never gated: a conflict is the overlay
-refusing to type a renamed handle, the protection working.
+    python tools/check_decode_errors_corpus.py EXE CORPUS [--jobs 8] [--recursive] [--checkpoints]
 """
 from __future__ import annotations
 
@@ -55,17 +38,8 @@ NET_FAILURES = sc.SUMMARY_NET_ZERO
 CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES + sc.CHECKPOINT_SINK_ZERO)
 CHECKPOINT_NET_FAILURES = tuple("cp_" + key for key in NET_FAILURES)
 
-#: `(work counter, the FAILURES it backs)`: corpus totals that cannot stay at
-#: zero, or every gate they back reads 0 vacuously. The array walker, leaf
-#: decoders and movement decoder are additive like the struct blobs: stopped,
-#: they move nothing else. Minimum per replay: 4,654 decoded rows, 16 struct
-#: blobs, 32 array elements, 182 array fields, 3,001 movement rows and 441 RPC
-#: parameter walks, so a one-replay corpus passes. A corpus total cannot catch
-#: a walker stopped on one build. The
-#: per-route child counts print but gate nothing: routes are admitted per build
-#: (six on the 12.10-13.00 fixtures, 13 on 11.06), so a one-build corpus
-#: can total 0 on a route; check_export_baseline.py pins each on the reference
-#: replay.
+# A zero error count needs evidence that its reader ran. Require work across
+# the corpus since individual builds can omit entire routes.
 MUST_MOVE = (
     ("overlay_decoded_ok", ("overlay_decode_errors",)),
     ("struct_blobs_decoded", ("struct_blobs_failed",)),

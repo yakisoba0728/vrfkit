@@ -1,48 +1,19 @@
 #!/usr/bin/env python3
-"""Check that the Blueprint-component remaps still match a build's replays.
+"""Check Blueprint instance remaps in KNOWN_SUBOBJECT_CLASS_PATHS against a replay.
 
-`KNOWN_SUBOBJECT_CLASS_PATHS` in `crates/vrfkit/src/sink/paths.rs` maps bare
-component instance names to the class groups a replay declares -- usually a
-native `/Script/...` class, sometimes a Blueprint `/Game/..._C` class.
-A later build can break a pair without any test failing, and the export
-baseline covers one replay; this works on any export, so run it on a replay
-from a new build before trusting the output.
+Judge RepLayout and ClassNetCache rows separately. A pair breaks if any
+matching rows retain a bare instance name. RepLayout traffic under a
+ClassNetCache-only leaf is informational. Some ClassNetCache pairs also
+resolve by instance name, so either route can cover the same rows.
 
-Each pair is judged on the kind of block it remaps. A RepLayout pair counts
-RepLayout rows only. It drops `CNC_MARKERS` rows even when the same leaf
-also has its own ClassNetCache mapping. A ClassNetCache pair
-counts the leaf's ClassNetCache rows against the class's `_ClassNetCache`
-group:
+A renamed leaf can leave the old pair absent or apparently healthy. Compare
+the two lists of unclaimed bare groups with a previous build. Use --verbose
+to include every group.
 
-    RepLayout pair, no RepLayout row left bare           -> ok      (the remap is doing work)
-    RepLayout pair, any RepLayout row left bare          -> broken  (it did not fire for them)
-    ClassNetCache pair, no ClassNetCache row left bare   -> ok
-    ClassNetCache pair, any ClassNetCache row left bare  -> broken
-    neither present                                      -> absent  (not in this replay; says nothing)
+Exit 1 for a broken pair, a malformed table or no observed pairs.
+Exit 2 if the export lacks fields.parquet.
 
-Healthy is exactly zero bare rows, so nothing is tolerated. RepLayout rows
-under a ClassNetCache-only leaf are not the pair's to route: they are counted
-and printed on every run, never failed on.
-
-`DamageHandlerComponent` and `AttachedDamageSection` rely on the table.
-The other three ClassNetCache pairs are also routed by instance name
-(`resolve_cnc_for_instance_name`), so their verdict fires only when a build
-renames the class out from under both routes.
-
-A renamed component cannot produce `broken`: the replay stops declaring the
-old leaf, so the pair reads `ok` (other leaves keep the target busy) or
-`absent`. The rename appears under its NEW name as a bare group no pair
-claims. RepLayout and ClassNetCache have separate rankings so a renamed
-component that carries only RPCs still appears. A replay can legitimately
-carry unmapped Blueprint components. Compare both lists with the previous
-build and use --verbose to see every group.
-
-Exit 2 when `--export` holds no fields.parquet; exit 1 on a broken pair, a
-table entry that did not parse, or an export in which not one pair appears
-(a real match exercises many, so that is an empty or wrong export).
-
-Usage:
-    python tools/check_component_remaps.py --export out/probe
+    python tools/check_component_remaps.py --export DIR
 """
 
 from __future__ import annotations

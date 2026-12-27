@@ -1,32 +1,15 @@
-"""Compare RPC parameter values between our Rust Parquet and the C# NDJSON export.
+"""Compare RPC parameter values and complete records in Parquet and C# NDJSON.
 
-For the parameters in `RPCS_TO_CHECK`, a run passes only if both checks do:
+Check multiplicities for each parameter and for the full record keyed by
+packet, actor, subobject, channel and function. The second comparison catches
+values moved between calls. Keep the reference and its adjacent manifest
+local. See docs/USAGE.md for export instructions.
 
-  - per parameter, the multiset of values -- the table this prints; and
-  - per record, its identity (packet, actor, subobject, channel, function)
-    together with every value above, as a multiset of records. Only this one
-    tells a missing record from one the other side has at another packet with
-    the same values, and an expected difference is keyed on it.
+Apply expected differences only when the manifest digest, record identity
+and values match. Exit 1 for a mismatch or stale exception. Exit 2 for an
+incomplete comparison, including an unknown replay or a parameter absent
+from both sources.
 
-The C# side is the C# reference parser's `export` of the 13.01 reference
-replay, kept machine-local because it carries per-player values; docs/USAGE.md
-section 6 has the commands that produce it.
-
-`EXPECTED_DIFFERENCES` lists records whose absence from the C# export is
-explained, keyed by the replay's SHA-256 (from the `manifest.json` the export
-writes beside the reference, which must stay there), the record's identity and
-its values; an entry is excluded from both checks only when all of that holds
-exactly. On its replay, an entry that does not occur exactly as listed is
-STALE and fails the run. Without a readable manifest the replay is unknown:
-nothing is applied or checked for staleness, and the run is incomplete.
-
-Exit status:
-  0  every parameter and every record matched, after the expected differences
-  1  a value or a record differs, or an expected difference is STALE
-  2  an input is missing, a parameter carried no value on either side, or the
-     replay is unknown so the expected differences could not be checked
-
-Usage:
     python tools/compare_rpc_params.py [--reference EVENTS] [--ours PARQUET]
 """
 

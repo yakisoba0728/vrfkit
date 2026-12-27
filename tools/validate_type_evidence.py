@@ -1,32 +1,19 @@
-"""Validate proposed overlay types directly against exported raw field bits.
+"""Test proposed overlay types against raw field windows.
 
-An evidence tool, not type inference. Usage:
     python tools/validate_type_evidence.py EXPORT_OR_PARENT EVIDENCE.json [--compare-typed]
 
-EVIDENCE is ``[{"group": ..., "field": ..., "type": ...[, "checksum": u32]}]``
-or ``scoped_type_evidence.json`` (see `load_specifications`). Every matching
-payload must be consumed exactly, carry zero padding above ``bit_count`` and
-hold finite floats; the report gives widths and value ranges so a reviewer
-can reject a decodable but implausible type. UInt32 is read unsigned: an
-Int32 reading of the same bits passes the width check and is still wrong.
-EnumByte takes its 1..8-bit width from the payload. A ReplicatedMovement
-location's scale is not on the wire, so ``--compare-typed`` accepts it at /100
-or /1 and reports which (``location_scales``); the level each class must have
-is pinned by the Rust test
-``every_rep_movement_entry_carries_its_measured_location_level``.
+Supply group, field, type and optional checksum per entry, or use the scoped
+type evidence format. Directory scans require completed exports. Explicit
+tables and --export-id inputs are read as given.
 
-The decoders follow Unreal's wire layouts, not the Rust readers, so the two
-can disagree. A directory is searched recursively, skipping the leftovers of
-an interrupted ``vrfkit export`` (see export_scan.py) and refusing a table
-with no ``manifest.json`` beside it; a table file or ``--export-id`` is read
-as given.
+Check exact consumption, zero padding, finite floats and value ranges.
+Int32 and UInt32 share a width. EnumByte uses the observed 1..8 bits.
+Movement scale requires separate evidence, so --compare-typed reports both
+whole-unit and hundredth-unit matches under location_scales.
 
-The report's ``status`` is ``pass`` or ``fail``, matching the exit code. With
-``--output``, a run that does not finish leaves ``incomplete`` or ``error``
-there, with no counts. An existing ``--output`` is replaced only if it parses
-as one of this tool's reports. Input that cannot be used -- a missing export
-root, no finished field table, an unreadable or malformed specification --
-is one ``error:`` line on stderr and exit 2, like the argument refusals.
+Exit 0 on pass, 1 on failed evidence or 2 on unusable input. Only replace
+an existing --output if it is a report from this tool. Interrupted runs
+leave incomplete or error status without counts.
 """
 
 from __future__ import annotations
