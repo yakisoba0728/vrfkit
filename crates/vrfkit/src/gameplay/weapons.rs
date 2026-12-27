@@ -123,22 +123,10 @@ fn class(path: &str) -> Option<&'static Class> {
 
 impl Builder {
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        checked_observation!(self, self.add(event))
-    }
-
-    fn add(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        match (&self.stream.branch, event) {
-            (None, ReplayEvent::Metadata(metadata)) => {
-                let branch = &metadata.header.replay_version.branch;
-                let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
-                self.spawn = super::identity::spawn_slot(version);
-                self.stream.branch = Some(branch.clone());
-                Ok(())
-            }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        }
+        main_observation!(self, event, self.stream.branch, |branch| {
+            let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
+            self.spawn = super::identity::spawn_slot(version);
+        })
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {

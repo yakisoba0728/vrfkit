@@ -176,6 +176,36 @@ fn failed_observations_survive_later_callbacks_and_completion() {
 }
 
 #[test]
+fn main_histories_require_one_supported_branch_before_snapshots() {
+    use super::*;
+    let snapshot = empty_snapshot(0);
+    let event = ReplayEvent::Checkpoint(crate::CheckpointEvent::Summary(&snapshot));
+    let metadata = |branch: &str| {
+        let mut m = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        m.header.replay_version.branch = branch.into();
+        m
+    };
+    let unsupported = metadata("unknown");
+    let measured = metadata("++Ares-Core+release-13.11");
+    let bad = ReplayEvent::Metadata(&unsupported);
+    let valid = ReplayEvent::Metadata(&measured);
+    macro_rules! check {
+        ($($domain:ident),+) => {$({
+            use $domain::{Builder, Error::*};
+            assert_eq!(Builder::default().observe(&event), Err(Incomplete));
+            let mut b = Builder::default();
+            assert_eq!(b.observe(&bad), Err(Unsupported));
+            assert_eq!(b.observe(&valid), Err(Unsupported));
+            let mut b = Builder::default();
+            b.observe(&valid).unwrap();
+            b.observe(&event).unwrap();
+            assert_eq!(b.observe(&bad), Err(Incomplete));
+        })+};
+    }
+    check!(health, lives, ultimates, weapons, firing, scores, blinds);
+}
+
+#[test]
 fn invalid_frame_clocks_never_supply_gameplay_timestamps() {
     use super::*;
     let mut replay = ReplayReader

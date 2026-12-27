@@ -118,22 +118,11 @@ impl Builder {
     pub const WIRE_ROUTES: &'static [Route] = &[Route::ResetForRespawn, Route::Resurrect];
 
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        checked_observation!(
-            self,
-            match (&self.stream.branch, event) {
-                (None, ReplayEvent::Metadata(m)) => {
-                    let branch = &m.header.replay_version.branch;
-                    self.spawn =
-                        spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
-                    self.stream.branch = Some(branch.clone());
-                    self.history.wire.routes = Routes::only(Self::WIRE_ROUTES);
-                    Ok(())
-                }
-                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-                (Some(_), ReplayEvent::Checkpoint(_) | ReplayEvent::ContainerEvent(_)) => Ok(()),
-                _ => Err(Error::Incomplete),
-            }
-        )
+        main_observation!(self, event, self.stream.branch, |branch| {
+            self.spawn =
+                spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
+            self.history.wire.routes = Routes::only(Self::WIRE_ROUTES);
+        })
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {

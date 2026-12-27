@@ -242,23 +242,11 @@ impl Builder {
     ///
     /// A callback failure poisons subsequent observations and completion.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        checked_observation!(self, self.add(event))
-    }
-
-    fn add(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        match (&self.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                let branch = &m.header.replay_version.branch;
-                self.spawn =
-                    spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
-                self.branch = Some(branch.clone());
-                self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
-                Ok(())
-            }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        }
+        main_observation!(self, event, self.branch, |branch| {
+            self.spawn =
+                spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
+            self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
+        })
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {

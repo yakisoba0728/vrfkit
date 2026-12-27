@@ -36,6 +36,27 @@ macro_rules! checked_observation {
     }};
 }
 
+// Main-only histories accept metadata exactly once, before any other event.
+macro_rules! main_observation {
+    ($builder:ident, $event:expr, $slot:expr, |$branch:ident| $setup:block $(, $native:ident)?) => {
+        checked_observation!($builder, match (&$slot, $event) {
+            (None, ReplayEvent::Metadata(metadata)) => {
+                let $branch = &metadata.header.replay_version.branch;
+                $setup
+                $slot = Some($branch.clone());
+                Ok(())
+            }
+            (Some(_), ReplayEvent::Records(batch)) => $builder.records(*batch),
+            (Some(_), ReplayEvent::ContainerEvent(_chunk)) => {
+                $($builder.$native(_chunk)?;)?
+                Ok(())
+            }
+            (Some(_), ReplayEvent::Checkpoint(_)) => Ok(()),
+            _ => Err(Error::Incomplete),
+        })
+    };
+}
+
 fn check_clock<E>(first: Option<E>, non_finite_times: u64, clock_error: E) -> Result<(), E> {
     match first {
         Some(error) => Err(error),

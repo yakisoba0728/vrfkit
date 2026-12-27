@@ -404,25 +404,10 @@ impl Builder {
 
     /// Record metadata and main-stream evidence. Checkpoints are independent.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        checked_observation!(
-            self,
-            match (&self.stream.branch, event) {
-                (None, ReplayEvent::Metadata(m)) => {
-                    let branch = &m.header.replay_version.branch;
-                    if let Some(layout) = source::Layout::new(branch) {
-                        self.layout = layout;
-                        self.stream.branch = Some(branch.clone());
-                        self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
-                        Ok(())
-                    } else {
-                        Err(Error::Unsupported)
-                    }
-                }
-                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-                (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-                _ => Err(Error::Incomplete),
-            }
-        )
+        main_observation!(self, event, self.stream.branch, |branch| {
+            self.layout = source::Layout::new(branch).ok_or(Error::Unsupported)?;
+            self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
+        })
     }
 
     /// Compare against the counters in this read's own main stream. The
@@ -458,8 +443,6 @@ pub fn read_path(
     path: impl AsRef<std::path::Path>,
     origin: Origin,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let options = ReadOptions::default()
-        .with_movement_rows(false)
-        .with_wire_routes(Builder::WIRE_ROUTES);
+    let options = ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES);
     super::read_history(path, options, Builder::observe, |b, r| b.finish(r, origin))
 }

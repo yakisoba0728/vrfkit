@@ -218,24 +218,15 @@ pub struct Builder {
 
 impl Builder {
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        checked_observation!(
+        main_observation!(
             self,
-            match (&self.stream.branch, event) {
-                (None, ReplayEvent::Metadata(m)) => {
-                    let branch = &m.header.replay_version.branch;
-                    if let Some(version) = vrf_decode::measured_version(branch) {
-                        self.spawn = super::identity::spawn_slot(version);
-                        self.stream.branch = Some(branch.clone());
-                        Ok(())
-                    } else {
-                        Err(Error::Unsupported)
-                    }
-                }
-                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-                (Some(_), ReplayEvent::ContainerEvent(chunk)) => self.event(chunk),
-                (Some(_), ReplayEvent::Checkpoint(_)) => Ok(()),
-                _ => Err(Error::Incomplete),
-            }
+            event,
+            self.stream.branch,
+            |branch| {
+                let version = vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?;
+                self.spawn = super::identity::spawn_slot(version);
+            },
+            event
         )
     }
 
