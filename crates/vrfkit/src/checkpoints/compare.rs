@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use vrf_schema::FxHashMap;
 
-use super::{CheckpointEvent, CheckpointMetadata};
 use crate::{FieldRecord, FieldValue, ReplayEvent, ReplaySummary};
 
 /// Counts for one checkpoint. Matching numeric references do not establish
@@ -46,6 +45,8 @@ pub enum ComparisonError {
     NonFiniteTime,
     #[error("invalid short property payload or padding")]
     InvalidWindow,
+    #[error("invalid actor list or reference history")]
+    ActorList,
 }
 
 /// Collect short properties during one read with checkpoints enabled.
@@ -70,26 +71,8 @@ pub enum ComparisonError {
 #[derive(Default)]
 pub struct CheckpointComparator {
     streams: FxHashMap<Identity, Stream>,
-    headers: Vec<u32>,
-    pending: Option<Snapshot>,
-    branch: Option<String>,
-    fields: u64,
-    checkpoint_fields: u64,
+    inputs: super::sequence::Inputs,
     error: Option<ComparisonError>,
-}
-
-struct Snapshot {
-    id: Arc<str>,
-    header: u32,
-    fields: u64,
-}
-
-impl Snapshot {
-    fn matches(&self, metadata: &CheckpointMetadata, index: usize) -> bool {
-        metadata.identity.checkpoint_index as usize == index
-            && metadata.identity.checkpoint_id == self.id
-            && metadata.time1 == self.header
-    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -123,9 +106,7 @@ impl Sample {
 
     fn read(field: &FieldRecord, raw: &[u8]) -> Result<Self, ComparisonError> {
         let bits = field.bit_count;
-        if raw.len() != (bits as usize).div_ceil(8)
-            || (bits % 8 != 0 && raw[raw.len() - 1] >> (bits % 8) != 0)
-        {
+        if !vrf_decode::is_zero_padded(raw, bits) {
             return Err(ComparisonError::InvalidWindow);
         }
         let mut bytes = [0; 8];
@@ -188,61 +169,10 @@ impl CheckpointComparator {
     }
 
     fn record(&mut self, event: &ReplayEvent<'_>) -> Result<(), ComparisonError> {
-        use ComparisonError::Incomplete;
-        match event {
-            ReplayEvent::Metadata(meta) if self.branch.is_none() => {
-                self.branch = Some(meta.header.replay_version.branch.clone());
-                Ok(())
-            }
-            ReplayEvent::Metadata(_) => Err(Incomplete),
-            _ if self.branch.is_none() => Err(Incomplete),
-            ReplayEvent::Records(_) if self.pending.is_some() => Err(Incomplete),
-            ReplayEvent::Records(batch) => {
-                self.fields += batch.fields.len() as u64;
-                self.collect(batch.fields, None)
-            }
-            ReplayEvent::Checkpoint(CheckpointEvent::Metadata(meta)) => {
-                if self.pending.is_some()
-                    || meta.identity.checkpoint_index as usize != self.headers.len()
-                {
-                    return Err(Incomplete);
-                }
-                self.pending = Some(Snapshot {
-                    id: meta.identity.checkpoint_id.clone(),
-                    header: meta.time1,
-                    fields: 0,
-                });
-                Ok(())
-            }
-            ReplayEvent::Checkpoint(CheckpointEvent::Records {
-                checkpoint,
-                records,
-                ..
-            }) => {
-                let i = self.headers.len();
-                let pending = self.pending.as_mut().ok_or(Incomplete)?;
-                if !pending.matches(checkpoint, i) {
-                    return Err(Incomplete);
-                }
-                pending.fields += records.fields.len() as u64;
-                self.collect(records.fields, Some(i))
-            }
-            ReplayEvent::Checkpoint(CheckpointEvent::Summary(summary)) => {
-                let pending = self.pending.take().ok_or(Incomplete)?;
-                if !pending.matches(&summary.metadata, self.headers.len())
-                    || pending.fields != summary.field_rows
-                {
-                    return Err(Incomplete);
-                }
-                if summary.non_finite_frame_times != 0 {
-                    return Err(ComparisonError::NonFiniteTime);
-                }
-                self.checkpoint_fields += pending.fields;
-                self.headers.push(pending.header);
-                Ok(())
-            }
-            _ => Ok(()),
+        if let Some(batch) = self.inputs.observe(event)? {
+            self.collect(batch.records.fields, batch.checkpoint)?;
         }
+        Ok(())
     }
 
     fn collect(
@@ -298,21 +228,10 @@ impl CheckpointComparator {
         if let Some(error) = self.error {
             return Err(error);
         }
-        if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
-            || self.pending.is_some()
-            || replay.skipped_checkpoint_chunks != 0
-            || self.headers.len() as u64 != replay.checkpoints.chunks
-            || self.fields != replay.field_rows
-            || self.checkpoint_fields != replay.checkpoints.field_rows
-        {
-            return Err(ComparisonError::Incomplete);
-        }
-        if replay.non_finite_frame_times != 0 {
-            return Err(ComparisonError::NonFiniteTime);
-        }
-        let mut out = vec![CheckpointComparison::default(); self.headers.len()];
+        let headers = self.inputs.finish(replay)?;
+        let mut out = vec![CheckpointComparison::default(); headers.len()];
         for mut stream in self.streams.into_values() {
-            stream.compare(&self.headers, &mut out);
+            stream.compare(&headers, &mut out);
         }
         Ok(out)
     }

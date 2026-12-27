@@ -1,7 +1,10 @@
 //! The snapshot decoder shared by the optional Reader and CLI adapters.
 
 mod compare;
+mod lists;
+mod sequence;
 pub use compare::{CheckpointComparator, CheckpointComparison, ComparisonError};
+pub use lists::{ActorListComparator, ActorListComparison, ActorListHistory, ActorListState};
 
 use std::collections::BTreeMap;
 

@@ -62,39 +62,21 @@ pub(super) fn declared(
 pub(super) struct Stream {
     pub branch: Option<String>,
     pub actors: Actors,
-    packet: Option<u32>,
-    fields: u64,
+    order: crate::reader::RecordOrder,
 }
 
 impl Stream {
     /// Count all fields, including projections. Return the first ordinal.
     pub fn record(&mut self, batch: ReplayRecords<'_>) -> Option<u64> {
-        if let Some(packet) = batch
-            .fields
-            .first()
-            .map(|f| f.packet_id)
-            .or_else(|| batch.actors.first().map(|a| a.packet_id))
-        {
-            if self.packet.is_some_and(|last| last >= packet)
-                || batch.actors.iter().any(|a| a.packet_id != packet)
-                || batch.fields.iter().any(|f| f.packet_id != packet)
-            {
-                return None;
-            }
-            self.packet = Some(packet);
-        }
+        let start = self.order.record(batch)?;
         for actor in batch.actors {
             self.actors.observe(actor, |_| true);
         }
-        let start = self.fields;
-        self.fields = start.checked_add(batch.fields.len() as u64)?;
         Some(start)
     }
 
     pub fn covers(&self, fields: u64, actors: u64, packets: u32) -> bool {
-        self.fields == fields
-            && self.actors.rows == actors
-            && self.packet.is_none_or(|p| p < packets)
+        self.order.covers(fields, actors, packets)
     }
 
     pub fn complete(&self, replay: &ReplaySummary, origin: Origin) -> bool {

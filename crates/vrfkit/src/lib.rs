@@ -56,6 +56,7 @@ mod terminal;
 pub mod wire;
 
 pub use checkpoints::{
+    ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
     CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,
     CheckpointSummary, CheckpointTotals, ComparisonError,
 };

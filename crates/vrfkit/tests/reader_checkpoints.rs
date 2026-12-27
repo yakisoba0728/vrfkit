@@ -722,3 +722,28 @@ fn frame_time_is_independent_of_headers_and_includes_packetless_frames() {
         Err(ReadError::Consumer(ComparisonError::NonFiniteTime))
     ));
 }
+
+#[test]
+fn actor_list_comparison_requires_the_route_even_for_empty_snapshots() {
+    use vrfkit::{ActorListComparator, ActorListComparison, ComparisonError, wire::Route};
+    let data = input_with_checkpoint(&checkpoint_tables(&[]));
+    for enabled in [true, false] {
+        let mut index = ActorListComparator::default();
+        let options = if enabled {
+            options().with_wire_routes(&[Route::ActorList])
+        } else {
+            options()
+        };
+        let result = ReplayReader.read_with_options(&data, options, |event| index.observe(&event));
+        if enabled {
+            let h = index.finish(&result.unwrap()).unwrap();
+            assert_eq!(h.comparisons(), &[ActorListComparison::default()]);
+            assert!(h.updates(2, 4).is_empty());
+        } else {
+            assert!(matches!(
+                result,
+                Err(ReadError::Consumer(ComparisonError::Incomplete))
+            ));
+        }
+    }
+}

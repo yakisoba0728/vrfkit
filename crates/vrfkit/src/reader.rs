@@ -177,6 +177,41 @@ pub struct ReplayRecords<'a> {
     pub partials: &'a [PartialRecord],
 }
 
+/// Shared order and coverage checks for field and actor consumers.
+#[derive(Default)]
+pub(crate) struct RecordOrder {
+    pub fields: u64,
+    pub actors: u64,
+    packet: Option<u32>,
+}
+
+impl RecordOrder {
+    pub fn record(&mut self, records: ReplayRecords<'_>) -> Option<u64> {
+        if let Some(id) = records
+            .fields
+            .first()
+            .map(|f| f.packet_id)
+            .or_else(|| records.actors.first().map(|a| a.packet_id))
+        {
+            if self.packet.is_some_and(|p| p >= id)
+                || records.fields.iter().any(|f| f.packet_id != id)
+                || records.actors.iter().any(|a| a.packet_id != id)
+            {
+                return None;
+            }
+            self.packet = Some(id);
+        }
+        let start = self.fields;
+        self.fields = start.checked_add(records.fields.len() as u64)?;
+        self.actors = self.actors.checked_add(records.actors.len() as u64)?;
+        Some(start)
+    }
+
+    pub fn covers(&self, fields: u64, actors: u64, packets: u32) -> bool {
+        self.fields == fields && self.actors == actors && self.packet.is_none_or(|p| p < packets)
+    }
+}
+
 impl<'a> ReplayRecords<'a> {
     /// Find the companion observation covering a packet-local field index,
     /// including any refusal. A multi-field call owns its whole source range.
