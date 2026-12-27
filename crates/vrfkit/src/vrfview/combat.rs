@@ -46,6 +46,8 @@ impl Candidates {
             event.weapon = damage.weapon;
             event.at = damage.at;
             event.head = damage.head;
+            event.hit_region = damage.hit_region;
+            event.zoomed = damage.zoomed;
             event.wallbang = damage.wallbang;
             matched += 1;
         }
@@ -116,22 +118,33 @@ impl Timeline {
                         .push((t, self.events.len()));
                 }
             }
+            let p = players.state(d.damager_player_state);
+            let credit = d
+                .kill_credit_player_state
+                .and_then(|s| players.state(s))
+                .filter(|&who| d.killed_target && Some(who) != p);
+            // Regional damage distinguishes head and normal hits even on the same bone.
+            let hit_region = ["normal", "head", "legs"]
+                .get(usize::from(d.regional_damage))
+                .copied();
             self.events.push(Event {
                 kind: "damage",
-                p: players.state(d.damager_player_state),
+                p,
+                credit,
                 target: Some(target),
                 ordinal: hit.fields.start,
                 t,
                 weapon: classes.weapon(d.equippable_used, t),
                 amount: Some(d.damage_dealt.into()),
+                taken: (d.damage_taken >= 0.).then_some(d.damage_taken.into()),
+                zoomed: Some(d.equippable_used_zoomed),
                 lethal: Some(d.killed_target),
                 at: point
                     .map(|p| p.impact_location.to_array())
                     .filter(|a| a.iter().copied().all(spatial)),
                 wallbang: point.map(|p| p.wall_penetration),
-                head: point
-                    .and_then(|p| p.damaged_bone.as_deref())
-                    .map(|s| s.eq_ignore_ascii_case("head")),
+                head: hit_region.map(|label| label == "head"),
+                hit_region,
                 ..Default::default()
             });
         }

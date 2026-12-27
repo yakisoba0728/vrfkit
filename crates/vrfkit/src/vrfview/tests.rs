@@ -145,6 +145,56 @@ fn native_round_boundaries_win_and_missing_or_reversed_phases_are_not_filled() {
 }
 
 #[test]
+fn a_started_surrender_has_score_credit_and_no_played_result() {
+    use gameplay::{AresRoundOutcome, AresTeamRole, RecordProvenance, RoundWin};
+    let mut table = RoundTable::default();
+    for (i, result) in [AresRoundOutcome::Defuse, AresRoundOutcome::Surrendered]
+        .into_iter()
+        .enumerate()
+    {
+        let t = (i as u32 + 1) * 10;
+        let win = RoundWin {
+            round_number: i as u32,
+            source: RecordProvenance {
+                time_ms: t + 1,
+                packet_id: 1,
+                channel_index: 2,
+                actor_net_guid: 4,
+                object_net_guid: None,
+            },
+            previous_sources: Vec::new(),
+            winning_team: Team::Blue,
+            winning_role: AresTeamRole::Defender,
+            result,
+            winning_team_mode: None,
+            teams: Vec::new(),
+            eliminated_teams: None,
+        };
+        if result == AresRoundOutcome::Surrendered {
+            table.awarded.push(RoundWin {
+                round_number: 2,
+                ..win.clone()
+            });
+        }
+        table.played.push(PlayedRound {
+            open_ms: t,
+            win: Some(win),
+            ..Default::default()
+        });
+    }
+    let mut out = Timeline::default();
+    out.rounds(&table, 0, 30, &Players::default()).unwrap();
+    assert_eq!(out.diagnostics["unplayedAwards"], 1);
+    assert_eq!(
+        to_value(out.rounds).unwrap(),
+        json!([
+            {"number":1,"start":10,"end":20,"winner":"Blue","attack":"Red","result":"defuse","scoreAward":false,"hasPlayedResult":true},
+            {"number":2,"start":20,"end":30,"winner":"Blue","attack":"Red","result":"surrendered","scoreAward":true,"hasPlayedResult":false}
+        ])
+    );
+}
+
+#[test]
 fn equal_times_use_physical_order_and_untrusted_metadata_is_absent() {
     let mut r = summary();
     r.metadata.header.level_names_and_times = vec![("/Game/Maps/Jam/Jam?private".into(), 0)];
@@ -527,7 +577,7 @@ fn lethal(t: u32) -> scores::Hit {
 
 fn combat(hits: Vec<scores::Hit>, deaths: Vec<gameplay::Death>) -> Timeline {
     let p = Players {
-        states: BTreeMap::from([(2, 1), (4, 2)]),
+        states: BTreeMap::from([(2, 1), (4, 2), (6, 3)]),
         bodies: BTreeMap::from([(202, 1), (204, 2), (302, 1), (304, 2)]),
         ..Default::default()
     };
@@ -561,6 +611,63 @@ fn combat(hits: Vec<scores::Hit>, deaths: Vec<gameplay::Death>) -> Timeline {
         },
     );
     out
+}
+
+#[test]
+fn damage_region_beats_bone_names_and_a_linked_kill_gets_only_hit_flags() {
+    use crate::wire::health::Point;
+    for (code, region, head) in [
+        (0, Some("normal"), Some(false)),
+        (1, Some("head"), Some(true)),
+        (2, Some("legs"), Some(false)),
+        (5, None, None),
+    ] {
+        let mut h = lethal(240);
+        let d = &mut h.damage;
+        d.regional_damage = code;
+        d.equippable_used_zoomed = code == 1;
+        d.kill_credit_player_state = Some(6);
+        let zero = d.damage_origin;
+        d.point = Some(Point {
+            damaged_component: 0,
+            damaged_bone: Some(if code == 0 { "Head" } else { "Neck" }.into()),
+            wall_penetration: true,
+            falloff_multiplier: 1.,
+            direction: zero,
+            impact_location: zero,
+            impact_normal: zero,
+            impact_bone_relative_location: zero,
+        });
+        let out = combat(vec![h], vec![death(245)]);
+        let [damage, kill] = out.events.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (damage.amount, damage.taken, damage.credit),
+            (Some(8.), Some(5.), Some(3))
+        );
+        assert_eq!((kill.p, kill.credit, kill.taken), (Some(1), None, None));
+        for e in [damage, kill] {
+            assert_eq!(
+                (e.hit_region, e.head, e.zoomed),
+                (region, head, Some(code == 1))
+            );
+            assert_eq!(to_value(e).unwrap()["hitRegion"], json!(region));
+        }
+    }
+    for (killed, credit) in [
+        (true, None),
+        (true, Some(0)),
+        (true, Some(18)),
+        (true, Some(2)),
+        (false, Some(6)),
+    ] {
+        let mut h = lethal(210);
+        h.damage.killed_target = killed;
+        h.damage.kill_credit_player_state = credit;
+        let out = combat(vec![h], vec![]);
+        assert_eq!(out.events[0].credit, None);
+    }
 }
 
 #[test]

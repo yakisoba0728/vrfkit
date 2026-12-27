@@ -173,6 +173,7 @@ impl Timeline {
                 count(&mut self.diagnostics, "invalidPhaseOrder", 1);
             }
             let win = r.win.as_ref();
+            let score_award = win.map(|w| w.result == AresRoundOutcome::Surrendered);
             self.rounds.push(Round {
                 number: i + 1,
                 source_number: r.round_number(),
@@ -187,6 +188,8 @@ impl Timeline {
                     AresRoundOutcome::Detonate => "detonation",
                     n => n.as_str(),
                 }),
+                score_award,
+                has_played_result: score_award.map(|award| !award),
                 loadouts: Vec::new(),
             });
             let s = &r.spike;

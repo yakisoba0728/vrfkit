@@ -94,6 +94,10 @@ pub(super) struct Round {
     pub winner: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_award: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_played_result: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loadouts: Vec<Loadout>,
 }
@@ -161,6 +165,14 @@ pub(super) struct Event {
     pub weapon: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taken: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_region: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoomed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lethal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
