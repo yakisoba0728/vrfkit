@@ -1,11 +1,12 @@
 """Scoreboard writes and event payloads supply separate, fallible witnesses."""
 from __future__ import annotations
 
+from collections import Counter
 import struct
 import unittest
 
 import support  # noqa: F401  (puts tools/ on sys.path)
-from test_combat_kills import damage
+from test_combat_kills import damage, index
 import combat_scores as scores
 
 SPIKE = "DmgType_ObjectiveBombPlantExplosion"
@@ -153,6 +154,46 @@ class CounterTests(unittest.TestCase):
 
 
 class EventTests(unittest.TestCase):
+    @staticmethod
+    def lethal(i, *, time=508, pawn=80, instigator=20, source=30, kind=115):
+        hit = damage(i, tm=time, killer=source)
+        hit.update(actor_net_guid=pawn, packet_id=16)
+        hit["parameters"].update(EventInstigatorPawn=instigator, DamageType=kind)
+        return hit
+
+    def test_event_instigator_is_independent_of_credit_and_damage_source(self):
+        events, counts = scores.Deaths(), Counter()
+        events.add(1, death(killer=80))
+        events.add(2, death(killer=0, target=82))
+        events.add(3, death(killer=20, target=84))
+        calls = [self.lethal(50, instigator=80), self.lethal(90, pawn=82, instigator=0),
+                 self.lethal(130, pawn=84, instigator=80)]
+        links = events.match(calls, index(), counts)
+        self.assertTrue(links[50]["death_events"][0]["instigator_agrees"])
+        self.assertFalse(links[50]["instigator_state_matches_damager"])
+        self.assertEqual(links[50]["instigator_player_state_net_guid"], 90)
+        self.assertIsNone(links[90]["instigator_state_matches_damager"])
+        self.assertFalse(links[130]["death_events"][0]["instigator_agrees"])
+        self.assertTrue(links[130]["instigator_state_matches_damager"])
+        self.assertEqual(counts["unique_event_matches"], 3)
+        for key in ("null_instigator", "same_pawn", "instigator_state_disagrees", "instigator_disagrees"):
+            self.assertEqual(counts[key], 1, key)
+
+    def test_full_candidate_sets_expose_reuse_and_an_unused_event(self):
+        events, counts = scores.Deaths(), Counter()
+        events.add(1, death())
+        events.add(2, death(seconds=.53125))
+        events.add(3, death(target=82))
+        calls = [self.lethal(60), self.lethal(100, time=536), self.lethal(140, pawn=86),
+                 self.lethal(180, pawn=82, kind=0)]
+        links = events.match(calls, index(), counts)
+        self.assertEqual([r["death_event_status"] for r in links.values()],
+                         ["shared", "ambiguous", "missing", "ineligible"])
+        self.assertEqual(counts["death_eligible"], 3)
+        self.assertEqual(counts["unique_event_matches"], 0)
+        for key in ("no_time_candidate", "multiple_time_candidates", "event_reused", "event_unused"):
+            self.assertEqual(counts[key], 1, key)
+
     def test_only_time_and_victim_match_then_compare_instigator(self):
         events = scores.Deaths()
         for i, row in enumerate((death(), death(killer=92), death(target=82), death(seconds=2.5))):

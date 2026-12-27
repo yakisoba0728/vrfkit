@@ -31,7 +31,7 @@ from combat_compare import COUNTS as COMPARISON_COUNTS, Reports, SelfBooked
 from combat_history import History
 import combat_kills as kills
 import combat_reports as reports
-from combat_scores import Deaths, Totals
+from combat_scores import EVENT_COUNTS, Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
 from domain_report import Report, source_files
@@ -50,7 +50,7 @@ COUNTS = (
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
     "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
     "side_agrees", "side_disagrees", "side_unknown", "side_after_last_score",
-    "null_type_lethals", "credit_conflicts", "lethals_without_death_event",
+    "null_type_lethals", "credit_conflicts", *EVENT_COUNTS,
 )
 
 
@@ -182,20 +182,20 @@ class Combat(Report):
     def ledger(self):
         """Link damage to kill, assist, event and scoreboard witnesses in physical order."""
         count, totals = self.counts, Totals(self.roster.registry)
+        by_hit = self.events.match(self.hits, self.roster, count)
         for hit in self.hits:
             # Even nonfatal hits can supply evidence for a later assist.
             links = self.links.observe(hit)
             if not hit["parameters"]["bDamageKilledTarget"] and not links["assists"]:
                 continue
             totals.mark(hit, links)
-            events = self.events.for_hit(hit)
+            events = by_hit[hit["first_row_ordinal"]]
             self.emit("deaths", {"first_row_ordinal": hit["first_row_ordinal"], "time_ms": hit["time_ms"],
                                  "victim": hit["victim"], **events, **links})
             count["fatal_body"] += bool(hit["victim"] and hit["parameters"]["bDamageKilledTarget"])
             if hit["victim"] and hit["parameters"]["bDamageKilledTarget"]:
                 count["null_type_lethals"] += not hit["parameters"]["DamageType"]
                 count["credit_conflicts"] += links["credit_matches_damager"] is False
-                count["lethals_without_death_event"] += not events["death_events"]
             count["with_kill_data"] += bool(links["kill_data"])
             count["with_death_event"] += bool(events["death_events"])
             count["plus_2s_kill_data"] += bool(links["plus_2s_kill_data"])

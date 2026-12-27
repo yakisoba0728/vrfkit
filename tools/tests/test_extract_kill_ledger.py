@@ -161,6 +161,17 @@ class JoinTests(unittest.TestCase):
         k['members']['victim_ref']=22
         self.assertEqual(match_deaths([d],[k])[0],[])
 
+    def test_victim_time_view_does_not_use_instigator_to_resolve_ties(self):
+        missing, known = self.death(), self.death(105)
+        missing["killer_identity"] = {"status": "null_reference", "player_state_ref": None}
+        call = self.observation()
+        self.assertEqual(match_deaths([missing], [call])[0], [])
+        self.assertEqual(match_deaths([missing], [call], require_instigator=False)[0], [(0, 0)])
+        self.assertEqual(match_deaths([missing, known], [call])[0], [(0, 1)])
+        self.assertEqual(match_deaths([missing, known], [call], require_instigator=False)[0], [])
+        missing["victim_identity"]["status"] = "ambiguous"
+        self.assertEqual(match_deaths([missing], [call], require_instigator=False)[0], [])
+
     def test_both_sides_must_be_unique_without_greedy_consumption(self):
         self.assertEqual(match_deaths([self.death()],[self.observation(),self.observation()])[0],[])
         self.assertEqual(match_deaths([self.death(),self.death(105)],[self.observation()])[0],[])
@@ -436,6 +447,12 @@ class IntegrationTests(TempDirTestCase):
         got=tool.extract(export)
         self.assertEqual(got['counts']['matched_pairs'],0)
         self.assertEqual(got['counts']['unmatched_with_different_killer_context'],1)
+        self.assertEqual(got["counts"]["victim_time_pairs"], 1)
+        self.assertEqual(got["counts"]["victim_time_instigator_disagreements"], 1)
+        self.assertEqual(got["death_events"][0]["killdata_join"]["status"], "no_candidate")
+        witness = got["death_events"][0]["victim_time_join"]
+        self.assertEqual((witness["status"], witness["replication_lag_ms"]), ("matched", 9))
+        self.assertFalse(witness["instigator_matches_owner"])
         context=got['unmatched_main_observations'][0]['different_killer_same_victim_context']
         self.assertEqual(context,[{'event_row_ordinal':1,'event_killer_player_state_ref':21,'replication_lag_ms':9}])
 

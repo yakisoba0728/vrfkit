@@ -143,6 +143,13 @@ class Roster:
                     "player_state_row_ordinal": prior, "spawned_row_ordinal": spawn}
         return None
 
+    def pawn_state(self, pawn, hit):
+        """An instigator can have a PlayerState without being its current body."""
+        state, ordinal = self._prior(pawn, "PlayerState", hit, hit["first_row_ordinal"])
+        if state in self.states and self.actors.at(state, hit):
+            return state, ordinal
+        return None, None
+
     def reporter(self, actor, row, i):
         controller, owner = self._prior(actor, "Owner", row, i)
         state, prior = self._one("Owner", controller, row, i)

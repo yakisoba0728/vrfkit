@@ -108,6 +108,7 @@ class Links:
         if source and target:
             self.damage[*life, source].append((hit["first_row_ordinal"], data["DamageDealt"], data["DamageTaken"]))
         return {"credit_player_state_net_guid": credit, "has_kill_credit_parameter": "KillCreditPlayerState" in data,
+                "damager_player_state_net_guid": source,
                 "credit_matches_damager": credit == source if "KillCreditPlayerState" in data else None,
                 "damager_team": damager_team, "victim_team": victim_team, "credit_team": credit_team,
                 "damager_opposes_victim": _opposes(damager_team, victim_team),

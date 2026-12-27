@@ -4,7 +4,7 @@ Keep raw, candidate and team-based counts for each write and any later marks.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from operator import attrgetter, itemgetter
 from typing import NamedTuple
 
@@ -13,16 +13,21 @@ from wire_bits import raw_hex
 
 BOMB = "DmgType_ObjectiveBombPlantExplosion"
 PACKAGES = {"/Game/" + BOMB, "/Game/GameModes/Bomb/" + BOMB}
+EVENT_COUNTS = ("death_eligible", "no_time_candidate", "multiple_time_candidates", "event_reused",
+                "event_unused", "unique_event_matches", "instigator_disagrees", "null_instigator",
+                "same_pawn", "instigator_state_disagrees", "instigator_state_unknown")
 
 
 class Deaths:
     def __init__(self):
         self.events = defaultdict(list)
+        self.instigators = {}
 
     def add(self, i, row):
         issue = event_issue(row, "characterDeath", "group")
         if issue is None:
             self.events[row["word1"]].append((i, row["time1"], row["word0"]))
+            self.instigators[i] = row["word0"]
         return {"event_row_ordinal": i, "status": issue or "decoded",
                 "raw_payload_hex": raw_hex(row["raw_payload"]),
                 **{key: row[key] for key in ("time1", "word0", "word1")}}
@@ -31,7 +36,7 @@ class Deaths:
         data = hit["parameters"]
 
         def candidates(time):
-            if not hit["victim"] or not data["bDamageKilledTarget"]:
+            if not hit["victim"] or not data["bDamageKilledTarget"] or not data["DamageType"]:
                 return []
             # Match the victim only. The instigator is independent evidence.
             return [{"event_row_ordinal": i, "lag_ms": time - t, "instigator_agrees": data["EventInstigatorPawn"] == a}
@@ -39,6 +44,47 @@ class Deaths:
                     if 0 <= time - t <= MAX_REPLICATION_LAG_MS]
 
         return {"death_events": candidates(hit["time_ms"]), "plus_2s_death_events": candidates(hit["time_ms"] + 2000)}
+
+    def match(self, hits, roster, counts):
+        """Check all claims before comparing the two independent instigator references."""
+        rows, claims, singles = {}, Counter(), []
+        for hit in hits:
+            data = hit["parameters"]
+            if not data["bDamageKilledTarget"] and not data.get("AssistsList"):
+                continue
+            row = self.for_hit(hit)
+            rows[hit["first_row_ordinal"]] = row
+            row.update(death_event_status="ineligible", instigator_player_state_net_guid=None,
+                       instigator_state_row_ordinal=None, instigator_state_matches_damager=None)
+            if hit["victim"] and data["bDamageKilledTarget"] and data["DamageType"]:
+                counts["death_eligible"] += 1
+                claims.update(e["event_row_ordinal"] for e in row["death_events"])
+                n = len(row["death_events"])
+                if n == 1:
+                    singles.append((row, hit))
+                else:
+                    row["death_event_status"] = "ambiguous" if n else "missing"
+                    counts["multiple_time_candidates" if n else "no_time_candidate"] += 1
+        counts["event_reused"] += sum(n > 1 for n in claims.values())
+        counts["event_unused"] += len(self.instigators.keys() - claims.keys())
+        for row, hit in singles:
+            event, = row["death_events"]
+            i = event["event_row_ordinal"]
+            if claims[i] != 1:
+                row["death_event_status"] = "shared"
+                continue
+            pawn = self.instigators[i]
+            state, ordinal = roster.pawn_state(pawn, hit) if pawn else (None, None)
+            agrees = state == hit["parameters"]["DamagerPlayerState"] if state is not None else None
+            row.update(death_event_status="unique", instigator_player_state_net_guid=state,
+                       instigator_state_row_ordinal=ordinal, instigator_state_matches_damager=agrees)
+            counts["unique_event_matches"] += 1
+            counts["instigator_disagrees"] += not event["instigator_agrees"]
+            counts["null_instigator"] += not pawn
+            counts["same_pawn"] += pawn == hit["actor_net_guid"]
+            counts["instigator_state_disagrees"] += agrees is False
+            counts["instigator_state_unknown"] += agrees is None
+        return rows
 
 
 def _bomb(registry, guid):
