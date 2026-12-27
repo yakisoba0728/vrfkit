@@ -6,9 +6,9 @@ RPCs in each frame. Phase 5 has no named RPC. The buy end anchors cast times.
 Join RoundResults by round number. A surrender award can share the final
 start's index. Keep that start distinct from played results and score awards.
 
-Use the two transmitted site fields for observed_site_index. A missing site
-can default to A in plant_site unless an unreadable or truncated write blocks
-it. Reject conflicting values and keep the destination letter diagnostic.
+Use the two transmitted site fields for observed_site_index. Only a complete
+plant invocation can omit the site and default to A. Keep destination names
+separate from the transmitted values.
 
 Leave absent phases and unobserved bomb counters null. Count each defuse
 start write, including the successful one, plus otherwise unrepresented
@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli
 from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named, plant_site_evidence
+from spike_calls import BOMB, call_key, scoped_call
 from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
                        require_projection, require_text_columns, require_u32_keys, text_mask)
 
@@ -66,7 +67,8 @@ _NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLA
                    PLANT_START, PLANT_START + ".Planter", PLANT_START + ".PlantSite",
                    DEFUSE_START, DEFUSE_STOP,
                    *PHASE_RPCS.values()])
-_FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "value_i64", "value_str")
+_FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "channel_index", "group_path",
+                  "field_name", "value_i64", "value_str")
 
 SITE_FIELDS = {"observed_site_index": pa.int32(), "site_source": pa.string(),
                "destination_site": pa.string(), "site_agrees_with_destination": pa.bool_()}
@@ -102,6 +104,7 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "BombDestination name disagrees with plant_site",
               "plant location sources disagree", "BombLocation rows on an unnamed actor",
               "BombDestination GUIDs named two sites", "truncated BombPlantedRPC rows",
+              "TimedBomb rows outside the actor scope",
               "BombPlantStartRPC invocations", "BombDefuseStartRPC invocations",
               "defuse start RPCs without a defusing write", "defusing writes without a start RPC",
               "defuse taps recovered from paired RPCs",
@@ -141,6 +144,7 @@ class _Fields:
         self.observed = []  # (what, time, value) of every value filed into a round by time
         self.attempts, self.plant_calls, self.fields_seen = [], {}, set()
         self.taps, self.sections, self.defusers, self.truncated = [], [], [], []
+        self.location = None
         self.rpc_times = {rpc: [] for rpc in PHASE_RPCS.values()}
         self.starts, self.stops = Counter(), Counter()
 
@@ -148,7 +152,7 @@ class _Fields:
 def _checked(ordinal: int, row: dict) -> tuple:
     """`(name, time_ms, value_i64)` of a selected row whose ids and value are in range."""
     require_u32_keys(ordinal, row, "fields", "time_ms")
-    for key in ("packet_id", "actor_net_guid", "object_net_guid"):
+    for key in ("packet_id", "actor_net_guid", "object_net_guid", "channel_index"):
         if row.get(key) is not None:
             require_u32_keys(ordinal, row, "fields", key)
     name, value = row["field_name"], row["value_i64"]
@@ -174,7 +178,7 @@ def _add_phase(rounds: list, t: int, value, counts: Counter) -> None:
         counts["phase repeated in a round (first kept)"] += 1
 
 
-def _add_plant_source(seen: _Fields, row: dict, value, site_of: dict, counts: Counter) -> bool:
+def _add_plant_source(seen: _Fields, ordinal: int, row: dict, value, site_of: dict, counts: Counter) -> bool:
     """File a plant or ceremony value by time; False when the row is neither."""
     name, t = row["field_name"], row["time_ms"]
     if name == PLANTED_AT_SITE:
@@ -192,9 +196,12 @@ def _add_plant_source(seen: _Fields, row: dict, value, site_of: dict, counts: Co
         counts["truncated BombPlantedRPC rows"] += 1
         seen.truncated.append(t)
     elif name == PLANT_LOCATION:
+        seen.location = ordinal, call_key(row)
         seen.observed.append(("rpc_location", t, finite_vector_text(row["value_str"])))
     elif name == PLANTER:
-        seen.observed.append(("planter", t, value))
+        key = call_key(row)
+        adjacent = scoped_call(key) and seen.location == (ordinal - 1, key)
+        seen.observed.append(("planter", t, (value, adjacent)))
     elif name == CEREMONY:
         if value:  # 0 clears it when the next round resets
             seen.observed.append(("ceremony", t, value))
@@ -249,9 +256,12 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
     seen = _Fields()
     for ordinal, row in iter_selected(fields, [c for c in _FIELD_COLUMNS if c in have], _mask):
         name, t, value = _checked(ordinal, row)
-        if name == SET_PHASE:
+        if (name in (PLANTED_AT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION)
+                and (row.get("object_net_guid") is not None or row.get("group_path", BOMB) != BOMB)):
+            counts["TimedBomb rows outside the actor scope"] += 1
+        elif name == SET_PHASE:
             _add_phase(seen.rounds, t, value, counts)
-        elif not _add_plant_source(seen, row, value, site_of, counts):
+        elif not _add_plant_source(seen, ordinal, row, value, site_of, counts):
             _add_activity(seen, row, value, counts)
     counts["BombPlantStartRPC invocations"] = len(seen.attempts)
     # A start has exactly one Defuser parameter. Its presence identifies
@@ -495,9 +505,11 @@ def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
     """Resolve site and location, then discard the per-round join keys."""
     destination = r.pop("_site_effects", None)
     prop, rpc = r["plant_site"], r.pop("_rpc_site", None)
-    planted = r["plant_ms"] is not None or r.get("_effects_location") is not None or r.get("_rpc_location") is not None
+    planter, adjacent = r.pop("_planter", (None, False))
+    planted = r["plant_ms"] is not None or "_effects_location" in r or "_rpc_location" in r or bool(planter)
     r["plant_site"], evidence = plant_site_evidence(
         prop, rpc, destination, planted=planted, unreadable=r.pop("_site_unusable", False),
+        complete=adjacent and bool(planter) and r.get("_rpc_location") is not None,
         ambiguous=r.pop("_site_ambiguous", False))
     r.update(evidence)
     source = r["site_source"]
@@ -518,7 +530,7 @@ def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
         problems.append(f"plant location sources disagree in round {r['round_number']}: {where}")
     elif where:
         r["plant_x"], r["plant_y"], r["plant_z"] = next(iter(where))
-    r["planter_guid"] = r.pop("_planter", None) or None
+    r["planter_guid"] = planter or None
 
 
 def _check_team_results(entry: dict, team, role, counts: Counter, problems: list) -> None:

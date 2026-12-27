@@ -378,14 +378,20 @@ class BombColumnsTests(ExportTestCase):
     SITE_A, SITE_B, CEREMONY_ACTOR = 1573, 1591, 54
 
     def write(self, fields, events=(), *, net_guids=None, actors=None):
-        """`fields` are (time, packet, actor, name, value_i64, value_str)."""
+        """Rows contain time, packet, actor, name, int, text and optional component."""
         phases = [(t, 1, 1, name, value, text) for t, name, value, text in
                   [*phase_rows(1000), *phase_rows(2000)]]
         rows = sorted([*phases, *fields], key=lambda r: r[0])
+        rpc = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache"
+        bomb = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
+        groups = [rpc if r[3].startswith("Bomb") and "RPC" in r[3] else bomb for r in rows]
+        components = [r[6] if len(r) > 6 else 3074 if g == rpc else None for r, g in zip(rows, groups)]
         pq.write_table(pa.table({
             "time_ms": pa.array([r[0] for r in rows], pa.uint32()),
             "packet_id": pa.array([r[1] for r in rows], pa.uint32()),
             "actor_net_guid": pa.array([r[2] for r in rows], pa.uint32()),
+            "object_net_guid": pa.array(components, pa.uint32()),
+            "group_path": pa.array(groups, pa.string()).dictionary_encode(),
             "field_name": pa.array([r[3] for r in rows], pa.string()).dictionary_encode(),
             "value_i64": pa.array([r[4] for r in rows], pa.int64()),
             "value_str": pa.array([r[5] for r in rows], pa.string())}),
@@ -533,13 +539,30 @@ class BombColumnsTests(ExportTestCase):
                 self.assertEqual(problems, [])
                 self.assertEqual(str(rows[0]["plant_x"]), value + ".0")
 
-    def test_a_second_plant_in_a_round_leaves_its_site_default_and_location_null(self):
+    def test_a_second_plant_in_a_round_leaves_its_site_and_location_null(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     *self.plant(1400, self.SITE_B, (4.0, 5.0, 6.0), packet=200)], self.EVENTS[:2])
         rows, counts, _ = rounds.build(self.export)
-        self.assertEqual((rows[0]["plant_site"], rows[0]["plant_x"]), (0, None))
+        self.assertEqual((rows[0]["plant_site"], rows[0]["plant_x"]), (None, None))
         self.assertEqual(counts["site_effects repeated in a round (left null)"], 1)
-        self.assertEqual(counts["plant_site from default A"], 1)
+        self.assertEqual(counts["plant_site from default A"], 0)
+
+    def test_omission_needs_one_complete_adjacent_call_on_a_known_component(self):
+        effect, location, planter = self.plant(1300, self.SITE_A, (1., 2., 3.))
+        gap = (*location[:3], "Unrelated", None, None)
+        for fields in ([], [effect], [location], [planter], [planter, location], [location, gap, planter],
+                       [location, (*planter[:4], 0, None)], [location, (*planter, 3076)],
+                       [location, (1300, 106, *planter[2:])], [location, (1300, 105, 48, *planter[3:])],
+                       [(*location, None), (*planter, None)], [(*location, 0), (*planter, 0)],
+                       [location, planter, location, planter]):
+            with self.subTest(fields=fields):
+                self.write(fields, self.EVENTS[:2])
+                rows, counts, problems = rounds.build(self.export)
+                self.assertEqual((rows[0]["plant_site"], rows[0]["site_source"]), (None, "incomplete"))
+                self.assertEqual((counts["plant_site from default A"], problems), (0, []))
+        self.write([location, planter], self.EVENTS[:1])
+        rows, _, _ = rounds.build(self.export)
+        self.assertEqual((rows[0]["plant_site"], rows[0]["site_source"]), (0, "omitted"))
 
     def test_repeated_planted_at_site_stays_null_even_with_the_rpc_site(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=0),
@@ -782,7 +805,7 @@ class BombColumnsTests(ExportTestCase):
         self.assertEqual((code, stderr), (0, ""))
         rows = read_parquet(out).to_pylist()
         self.assertEqual([(r["round_number"], r["plant_x"], r["plant_site"], r["plant_attempts"])
-                          for r in rows], [(None, 1.0, 0, 1), (None, None, None, 0)])
+                          for r in rows], [(None, 1.0, None, 1), (None, None, None, 0)])
 
     def test_unverified_team_pairs_cannot_pass_the_winner_check(self):
         winner = {"TeamName": "Blue", "TeamRole": "defender"}

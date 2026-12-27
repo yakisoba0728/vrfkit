@@ -67,6 +67,17 @@ def relevant(row):
     return group in SLOTS and (h in SLOTS[group] or name in NAMES)
 
 
+def call_key(row):
+    """Coordinates shared by adjacent parameters of a BombEvents invocation."""
+    return (row.get("actor_net_guid"), row.get("object_net_guid"), row.get("packet_id"),
+            row["time_ms"], row.get("channel_index"), row.get("group_path"))
+
+
+def scoped_call(key):
+    actor, component, packet, _, _, path = key
+    return bool(actor and component and actor != component and packet is not None and path == CACHE)
+
+
 def grouped(rows):
     return effects.split_calls(rows, HEADS)
 

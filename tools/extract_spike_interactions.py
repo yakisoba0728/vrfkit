@@ -38,7 +38,7 @@ from player_identity import load_player_bodies, pending_bodies
 import spike_clock
 from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFUSER_KILLED,
                          DONE as DEFUSED, EXPLODE, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
-                         START as DEFUSE_START, STOP as DEFUSE_STOP)
+                         START as DEFUSE_START, STOP as DEFUSE_STOP, call_key, scoped_call)
 from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector,
                        empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes,
                        text_mask, valid_window)
@@ -392,7 +392,7 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
     if base not in RPC_MEMBERS:
         counts["bomb RPC unrecognised calls"] += 1
         return
-    key = (row["actor_net_guid"], row["object_net_guid"], row["packet_id"], row["time_ms"])
+    key = call_key(row)
     current = open_calls.get(base)
     if member and member not in RPC_MEMBERS[base]:
         counts["bomb RPC unrecognised members"] += 1
@@ -654,8 +654,8 @@ def _pair_plants(calls, counts) -> list:
             current.update(bomb_planter_net_guid=params.get("BombPlanter"), plant_x=location[0],
                            plant_y=location[1], plant_z=location[2],
                            plant_site_param=params.get("PlantSite"), end_site_param=params.get("PlantSite"))
-            # A bare function-name row is the exporter's fallback for a call it cut short, so
-            # a missing PlantSite there, like an unreadable one, is not the omitted default.
+            current["_complete"] = (scoped_call(call["key"]) and list(params) == ["PlantLocation", "BombPlanter"]
+                                    and params["PlantLocation"] is not None and bool(params["BombPlanter"]))
             counts["truncated BombPlantedRPC calls"] += "" in params
             if "" in params or ("PlantSite" in params and params["PlantSite"] is None):
                 current["site_unreadable"] = True
@@ -673,6 +673,7 @@ def _site_index(plant, prop_values, unreadable, letter, counts):
         plant["planted_at_site_property"] = usable[0]
     index, evidence = plant_site_evidence(
         plant["planted_at_site_property"], plant["plant_site_param"], letter, planted=True,
+        complete=plant.pop("_complete"),
         unreadable=unreadable or None in prop_values, ambiguous=len(usable) > 1)
     plant.update(evidence)
     counts["plant site sources disagree"] += evidence["site_source"] in ("ambiguous", "conflict")
@@ -719,6 +720,7 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
             plant["_lifetime"] = spawned[0]
         else:
             counts["plants without a bomb actor"] += 1
+            plant["_complete"] &= times[plant["end_time_ms"]] == 1
             # An explicit write on an unassignable candidate is not an omitted enum.
             unreadable |= any(actor in planted_at_site for actor in spawned)
         plant["site_index"] = _site_index(plant, prop_values, unreadable, letter, counts)

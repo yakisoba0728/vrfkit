@@ -96,7 +96,8 @@ class MatchTests(TempDirTestCase):
         self.assertIsNone(row["attackers_at_plant"])
         self.assertIsNone(row["defenders_at_plant"])
         self.assertEqual(row["plant_lineup_gap"], "lineup")
-        self.assertEqual((row["plant_site"], row["observed_site_index"], row["site_source"]), (0, None, "omitted"))
+        self.assertEqual((row["plant_site"], row["observed_site_index"], row["site_source"]),
+                         (None, None, "incomplete"))
         self.assertEqual((rows[0]["first_damager_openings"], rows[1]["first_contacts_received"]), (1, 1))
 
     def test_plant_disadvantage_is_only_counted_with_a_complete_snapshot(self):

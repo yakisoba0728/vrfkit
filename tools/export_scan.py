@@ -387,7 +387,7 @@ def bomb_destinations(export, counts, key, *, optional=False):
             for guid, path in names.items() if path}
 
 
-def plant_site_evidence(prop, rpc, destination, *, planted, unreadable, ambiguous=False):
+def plant_site_evidence(prop, rpc, destination, *, planted, complete, unreadable, ambiguous=False):
     """Keep omission distinct from an observed zero. Destination names are diagnostic."""
     observed = None
     if ambiguous:
@@ -400,8 +400,10 @@ def plant_site_evidence(prop, rpc, destination, *, planted, unreadable, ambiguou
         observed, source = rpc, "rpc"
     elif unreadable:
         source = "unreadable"
+    elif complete:
+        source = "omitted"
     else:
-        source = "omitted" if planted else None
+        source = "incomplete" if planted else None
     index = 0 if source == "omitted" else observed
     agreement = SITE_LETTERS[index] == destination if index is not None and destination else None
     return index, {"observed_site_index": observed, "site_source": source,

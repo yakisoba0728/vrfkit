@@ -12,7 +12,7 @@ from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_interactions as spike
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
-EVENTS = "/Game/GameModes/Bomb/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache"
+EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache"
 DEST = "/Game/GameModes/Bomb/BombDestination.BombDestination_C_ClassNetCache"
 BOMB_GROUP = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
 TIMED_CLASS = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
@@ -1102,6 +1102,18 @@ class UnreadPlantSiteTests(SpikeFixture):
     def test_a_whole_plant_call_without_a_site_is_the_default_a(self):
         site, counts = self.site(planted(6000, 31, A["pawn"]))
         self.assertEqual((site, counts["truncated BombPlantedRPC calls"]), ("A", 0))
+
+    def test_incomplete_plant_calls_never_supply_an_omitted_site(self):
+        location, planter = planted(6000, 31, A["pawn"])
+        for parts in ([location], [planter], [planter, location], [location, dict(planter, value_i64=0)],
+                      [location, dict(planter, channel_index=2)], [location, dict(planter, object_net_guid=400)],
+                      [dict(location, object_net_guid=None), dict(planter, object_net_guid=None)],
+                      [location, effect(6000, 31), planter], [location, planter, location, planter]):
+            with self.subTest(parts=parts):
+                doc = self.build(*parts)
+                self.assertTrue(doc["plant_attempts"])
+                self.assertTrue(all(a["site_index"] is None for a in doc["plant_attempts"]))
+                self.assertEqual(doc["counts"]["plant sites from default A"], 0)
 
 
 class DefuseRpcTests(SpikeFixture):
