@@ -95,6 +95,10 @@ def _property(roster, row):
         raise WireError("purchase_member")
     check_typed_column(row, "value_i64", "purchase_projection")
     if name != "Money":
+        label, outer = roster.registry.get(obj, (None, None))
+        if (obj & 1 or obj in roster.actors.opens or label not in (None, "PurchasedItemComponent")
+                or outer not in (None, actor)):
+            raise WireError("purchase_component")
         return row_reference(row)
     if (actor not in roster.states or obj & 1
             or roster.registry.get(obj) != ("MoneyManagementComponent", actor)):
@@ -131,10 +135,12 @@ class Evidence:
             if set(writes) != PURCHASE_NAMES or any(len(entries) != 1 for entries in writes.values()):
                 continue
             owner, item, buyer = (writes[k][0] for k in ("Owner", "Purchaseable", "PurchasingPlayerState"))
-            if not owner[3] or not item[3] or not buyer[3] or item[2] != buyer[2]:
+            if (not owner[3] or not item[3] or not buyer[3] or item[2] != buyer[2]
+                    or item[2] in (owner[3], item[3], buyer[3])):
                 continue
             index[t, item[3], buyer[3], owner[3]].append({
-                "actor_net_guid": actor, "owner_row_ordinal": owner[0], "purchaseable_row_ordinal": item[0],
+                "actor_net_guid": actor, "item_component_net_guid": item[2],
+                "owner_row_ordinal": owner[0], "purchaseable_row_ordinal": item[0],
                 "buyer_row_ordinal": buyer[0], "first_row_ordinal": min(owner[0], item[0], buyer[0]),
                 "first_packet_id": min(owner[1], item[1], buyer[1])})
         return index
@@ -227,6 +233,11 @@ class Ledger:
                 status = "used_purchase" if claims[candidates[0]["actor_net_guid"]] > 1 else "exact_purchase"
             rec["purchase_status"] = status
             rec["purchase"] = candidates[0] if status == "exact_purchase" else None
+            if rec["purchase"]:
+                obj = rec["purchase"]["item_component_net_guid"]
+                entry = self.roster.registry.get(obj)
+                rec["purchase"]["component_registry"] = (
+                    "unregistered" if entry is None else "partial" if None in entry else "verified")
             counts[status] += 1
         counts["pending_at_end"] = len(self.pending)
         counts["live_at_end"] = sum(len(v) == 1 for v in self.pending.values())

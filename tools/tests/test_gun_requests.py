@@ -126,6 +126,38 @@ class DecodeTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_known_contradictions_disqualify_the_item_but_leave_the_request_and_debit(self):
+        for obj, entry in ((206, None), (401, None), (400, None), (402, None), (30, None),
+                           (410, ("PurchasedItemComponent", 402)), (410, ("Other", 400)),
+                           (410, ("MoneyManagementComponent", None)), (410, (None, 200))):
+            with self.subTest(obj=obj, entry=entry):
+                ledger = prepared()
+                if entry:
+                    ledger.roster.registry[obj] = entry
+                sequence(ledger)
+                ledger.evidence.debits[120, 200].append({"amount": 850})
+                delivery(ledger, 40, component=obj)
+                result = ledger.results()
+                self.assertEqual(result["counts"]["fulfill"], 1)
+                self.assertEqual(result["counts"]["exact_purchase"], 0)
+                self.assertEqual(result["calls"][-1]["same_time_debits"], [{"amount": 850}])
+                self.assertIsNone(result["calls"][-1]["purchase"])
+
+    def test_absent_partial_and_matching_dynamic_component_evidence_remain_distinct(self):
+        for entry, expected in ((None, "unregistered"), ((None, 400), "partial"),
+                                (("PurchasedItemComponent", None), "partial"),
+                                (("PurchasedItemComponent", 400), "verified")):
+            with self.subTest(entry=entry):
+                ledger = prepared()
+                if entry:
+                    ledger.roster.registry[410] = entry
+                sequence(ledger)
+                delivery(ledger, 40)
+                received = ledger.results()["calls"][-1]
+                self.assertEqual(received["purchase_status"], "exact_purchase")
+                self.assertEqual(received["purchase"]["item_component_net_guid"], 410)
+                self.assertEqual(received["purchase"]["component_registry"], expected)
+
     def test_same_gun_two_recipients_one_payer_and_an_independent_debit(self):
         ledger = prepared()
         ledger.call(request(MAKE, 20, time=90))
