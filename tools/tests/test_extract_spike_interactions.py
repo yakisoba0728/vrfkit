@@ -814,6 +814,12 @@ class BombCloseTests(SpikeFixture):
         self.assert_fields(clock, terminal="exploded", initialized=True, terminal_ms=51000,
                            delay_after_last_sample_ms=30)
         self.assertAlmostEqual(clock["explosion_clock_error_ms"], 2)
+        for delay, error, excess in ((109, -16, 0), (141, 16, 0), (108, -17, 1), (142, 17, 1)):
+            with self.subTest(delay=delay):
+                observed, evidence = self.timed(init, self.reading(51000 - delay, 59, .125), end)
+                self.assert_fields(observed, terminal="exploded", terminal_ms=51000,
+                                   delay_after_last_sample_ms=delay, explosion_clock_error_ms=error)
+                self.assertEqual(evidence["explosion clock errors above 16 ms"], excess)
         self.assertEqual(counts["explosion calls without a matching plant"], 0)
         for calls in ([end, end], [dict(end, packet_id=61)], [dict(end, object_net_guid=12)],
                       [dict(end, time_ms=50999)], [dict(end, bit_count=8)], [dict(end, value_i64=0)]):

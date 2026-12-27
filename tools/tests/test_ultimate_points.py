@@ -106,6 +106,37 @@ class EvidenceTests(unittest.TestCase):
                      dict(status="invalid_operand")):
             self.assertEqual(History([before, dict(after, **edit)], []).compare(saved)["result"], "cp_gap")
 
+    def test_next_frame_collisions_cannot_replace_primary_evidence_or_cross_owners(self):
+        saved = write(HELD, 4, 2000, 20)
+        for pair_values in ((3, 4), (4, 3)):
+            for exact in (True, False):
+                with self.subTest(order=pair_values, exact=exact):
+                    rows = [write(HELD, 4 if exact else 2, 1999, 4),
+                            write(HELD, pair_values[0], 2001, 5), write(HELD, 4, 2001, 6, actor=90),
+                            write(HELD, pair_values[1], 2001, 7)]
+                    history = History(rows, [])
+                    self.assertEqual(history.compare(saved), {
+                        "result": "cp_exact" if exact else "cp_gap", "through_row_ordinal": 4,
+                        "through_equal": exact, "next_one_row_ordinal": 7, "next_one_equal": False,
+                        "overshoot": exact})
+                    self.assertEqual(history.compare(dict(saved, actor_net_guid=90)), {
+                        "result": "cp_next_one", "through_row_ordinal": None, "through_equal": False,
+                        "next_one_row_ordinal": 6, "next_one_equal": True, "overshoot": False})
+
+    def test_out_of_order_acquired_counter_disqualifies_only_its_owners_decrease(self):
+        rows = [*pair(4, 4), *pair(4, 4, i=3, actor=90), write(HELD, 0, 200, 5),
+                write(HELD, 0, 200, 6, actor=90), write(ACTIVE, True, 201, 7)]
+        def evidence(history, actor):
+            proof = history.corroborate(actor, 180)
+            return proof["held_decrease_row_ordinals"], proof["true_row_ordinals"], proof["corroborated"]
+
+        baseline = History(rows, steps(rows))
+        self.assertEqual(evidence(baseline, 30), ([5], [7], True))
+        rows.append(write(ACQUIRED, 5, 210, 8, packet_id=99))
+        history = History(rows, steps(rows))
+        self.assertEqual(evidence(history, 30), ([], [7], True))
+        self.assertEqual(evidence(history, 90), ([6], [], False))
+
     def test_ambiguous_or_disordered_flags_cannot_confirm_events_or_saved_values(self):
         a = write(ACTIVE, True, 100, 10)
         for edit in (dict(packet_id=99), dict(physical_row_ordinal=10), dict(time_ms=99), dict(time_ms=100)):

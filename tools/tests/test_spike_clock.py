@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 import unittest
 
@@ -53,6 +54,30 @@ def timeline(rows, declared=DECL, actors=(ACTOR,)):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_bands_use_prior_sample_at_each_inclusive_cutoff_even_if_the_next_is_nearer(self):
+        for code, limit in enumerate((20., 10., 5., .9), 1):
+            above = math.nextafter(limit, math.inf)
+            for prior, later, miss in ((limit, above, False), (above, limit, True)):
+                with self.subTest(code=code, miss=miss):
+                    doc = timeline([timer(95, prior), call(100, code), timer(101, later)])
+                    row, = doc["beeps"]
+                    self.assertEqual(row["prior_clock"]["physical_row_ordinal"], 0)
+                    self.assertEqual(row["nearest_clock"]["physical_row_ordinal"], 2)
+                    self.assertIs(row["band_miss"], miss)
+                    self.assertEqual(doc["beep_counts"]["band_miss"], int(miss))
+
+    def test_nearest_ties_prefer_prior_and_packet_agreement_is_independent_of_time(self):
+        for t, packet, nearest, same_time, same_packet in (
+                (102, 35, 0, 0, 0), (100, 35, 2, 1, 0), (100, 34, 2, 1, 1)):
+            with self.subTest(time=t, packet=packet):
+                doc = timeline([timer(98, 19., packet_id=33), call(100, 1, packet_id=34),
+                                timer(t, 18., packet_id=packet)])
+                row, = doc["beeps"]
+                self.assertEqual(row["prior_clock"]["physical_row_ordinal"], 0)
+                self.assertEqual(row["nearest_clock"]["physical_row_ordinal"], nearest)
+                counts = doc["beep_counts"]
+                self.assertEqual((counts["nearest_same_ms"], counts["nearest_same_packet"]), (same_time, same_packet))
+
     def test_first_omitted_then_repeated_or_advancing_states(self):
         data = []
         for t, (code, value) in enumerate(((None, 30.), (1, 18.), (1, 12.), (2, 8.), (3, 4.), (4, .7)), 1):
