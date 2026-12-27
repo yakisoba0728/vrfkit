@@ -10,6 +10,10 @@ use vrf_schema::{NetworkGuid, property_checksum};
 use vrf_testkit::{BitWrite, BitWriter};
 
 fn cache() -> NetGuidCache {
+    fixture(0, STATE)
+}
+
+fn fixture(first: u32, params: &[Signature]) -> NetGuidCache {
     let mut cache = NetGuidCache::new();
     declare(
         &mut cache,
@@ -19,7 +23,7 @@ fn cache() -> NetGuidCache {
         &SPECS.iter().map(|s| s.signature).collect::<Vec<_>>(),
     );
     declare(&mut cache, 2, SET, 0, OWNER);
-    declare(&mut cache, 3, LIFE, 0, STATE);
+    declare(&mut cache, 3, LIFE, first, params);
     cache
         .set_net_guid_path(6, "AttachedDamageSection", Some(NetworkGuid(4)))
         .unwrap();
@@ -154,4 +158,30 @@ fn owner_needs_a_registered_handler_and_no_native_function_table() {
     ] {
         assert_eq!(property_checksum(name, cpp, 0), Some(crc));
     }
+}
+
+#[test]
+fn omitted_life_may_be_undeclared_but_never_contradicted() {
+    let mut capture = Capture::new(BRANCH, Routes::ALL);
+    let mut fields = Vec::new();
+    let cache = fixture(1, &STATE[1..]);
+    append(&mut capture, &cache, &mut fields, 2, &[(1, 1, 1)]);
+    assert_eq!(
+        capture.rows[0].value,
+        Ok(Value::Armor(ArmorUpdate::SetLife {
+            life: None,
+            alive: true
+        }))
+    );
+    append(
+        &mut capture,
+        &cache,
+        &mut fields,
+        2,
+        &[(0, 32, u64::from(1f32.to_bits())), (1, 1, 1)],
+    );
+    assert_eq!(capture.rows[1].value, Err(Error::Declaration));
+    let conflict = fixture(0, &[("Other", STATE[0].1), STATE[1]]);
+    append(&mut capture, &conflict, &mut fields, 2, &[(1, 1, 1)]);
+    assert_eq!(capture.rows[2].value, Err(Error::Declaration));
 }

@@ -124,8 +124,14 @@ impl Spec {
         };
         let start = members.len().checked_sub(rows.len()).ok_or(Error::Health)?;
         let args = call_group(cache, parameters, GROUP, slot, self.signature, path)?;
+        // A first alive-only call can precede the NewLife declaration.
+        let offset = if start == 1 && args.get_field(0).is_none() {
+            1
+        } else {
+            0
+        };
         require(
-            declares(args, 0, members)
+            declares(args, offset as u32, &members[offset..])
                 && rows
                     .iter()
                     .zip(&members[start..])
