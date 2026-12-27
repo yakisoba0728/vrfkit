@@ -399,12 +399,12 @@ def decode_exact(raw: bytes | None, bit_count: int, type_name: str):
 LOCATION_SCALES = (100, 1)
 
 
-def rep_movement_location_scale(decoded: dict, exported) -> str | None:
+def rep_movement_location_scale(decoded: dict, exported, *, scales=LOCATION_SCALES) -> str | None:
     """How `exported` renders `decoded`'s location, or None if it does not.
 
     Every other member must be equal exactly; the location may be the packed
-    integers divided by one scale in LOCATION_SCALES, the same on all three
-    components. A float fallback or an unscaled packing has one rendering.
+    integers divided by a single scale on all three axes. Pass only the
+    declared class scale to check that rendering, including at the origin.
     """
     if not isinstance(exported, dict) or exported.keys() != decoded.keys():
         return None
@@ -415,7 +415,7 @@ def rep_movement_location_scale(decoded: dict, exported) -> str | None:
         return "raw floats" if location["floats"] == got else None
     if not location["scaled"]:
         return "unscaled" if tuple(float(p) for p in location["packed"]) == got else None
-    for scale in LOCATION_SCALES:
+    for scale in scales:
         if tuple(p / scale for p in location["packed"]) == got:
             return f"/{scale}"
     return None

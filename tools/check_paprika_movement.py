@@ -36,13 +36,14 @@ PICKUP = "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPic
 INDICATOR = "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C_ClassNetCache"
 CNC = "_ClassNetCache"
 MOVEMENT = "ReplicatedMovement"
+MOVEMENT_ID = (10, 2749104612)
 PARENT = "AttachParent"
 POINT = "Selected Point"
 STOP = "MulticastStopProjectile"
 HIT = "MulticastTriggerExplodeIndicator.IndicatorLocation"
 PROJECTILES = (PULL, FLASH)
 CLASSES = (*PROJECTILES, PROXY)
-FIELDS = {MOVEMENT: (10, 2749104612), PARENT: (4, 3846863854), POINT: (15, 2469525580),
+FIELDS = {MOVEMENT: MOVEMENT_ID, PARENT: (4, 3846863854), POINT: (15, 2469525580),
           STOP: (9, None), HIT: (0, 2537364069)}
 COLUMNS = [*FIELD_IDENTITY, "raw_bits", "value_str"]
 SCALES = (1, 10, 100)
