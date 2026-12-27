@@ -27,7 +27,6 @@ def spawned(state, value, time_ms, packet_id=None, group=BOMB, obj=None,
             "field_name": name, "value_i64": value}
 
 
-#: 39c2bb2c (13.05), PlayerState 256: the pawn, the disconnect 0, the new pawn.
 RECONNECT = [spawned(256, 1510, 66), spawned(256, 0, 1851838), spawned(256, 45530, 1948245)]
 MANIFEST = {"players": [{"actor_net_guid": 256, "subject": "reconnected",
                          "character_net_guid": 45530},
