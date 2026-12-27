@@ -101,6 +101,9 @@ fn group_by_all_references_and_word_without_using_the_word_as_a_cast_index() {
         let link = g.direct.result(Final).unwrap();
         assert_eq!(link.cast, 0);
         assert_eq!(link.inventory.item_net_guid, ITEM);
+        let (active, point) = g.direct.unique_active_position(Final).unwrap();
+        assert_eq!(active, link);
+        assert_eq!((point.cast, point.location), (0, 0));
         assert_eq!(g.opening.unwrap().actor_row_ordinal, 3);
         let row = &h.abilities().frames()[0].values.locations[0];
         assert_eq!(
@@ -129,6 +132,7 @@ fn the_same_quantized_location_can_identify_one_cast_without_selecting_a_positio
             if second_cast { 3 } else { 2 }
         );
         assert_eq!(h.coverage.final_positions.unique_position, 0);
+        assert!(group.direct.unique_active_position(Final).is_none());
         if second_cast {
             assert_eq!(group.direct.result(Final), Err(Reason::MultipleCasts));
             assert_eq!(h.unresolved(Final, Reason::MultipleCasts), 1);
@@ -155,6 +159,10 @@ fn same_time_joins_report_later_actor_and_cast_writes_separately() {
         let h = collect(f).unwrap();
         let link = h.groups()[0].direct.result(Final).unwrap();
         assert_eq!(link.active_by_packet, !later_actor);
+        assert_eq!(
+            h.groups()[0].direct.unique_active_position(Final).is_some(),
+            !later_actor
+        );
         assert_eq!(link.cast_preceding, later_actor);
         assert_eq!(link.location_preceding, later_actor);
         assert!(!link.observed_before());

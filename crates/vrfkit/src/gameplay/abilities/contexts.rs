@@ -203,6 +203,17 @@ impl Comparison {
         compare::candidates(&self.positions, self.opened_ms, view)
     }
 
+    /// Require exactly one matching position and a causer active by
+    /// packet as well as time at every update. The cast can be reported
+    /// later. Use [`Link::observed_before`] to check preceding observations.
+    #[must_use]
+    pub fn unique_active_position(&self, view: View) -> Option<(Link, &Candidate)> {
+        let link = self.result(view).ok().filter(|l| l.active_by_packet)?;
+        let mut matches = self.candidates(view);
+        let first = matches.next()?;
+        matches.next().is_none().then_some((link, first))
+    }
+
     /// One distinct cast must satisfy the actor, round, owner and slot
     /// checks. Several matching positions may agree on this cast.
     ///
