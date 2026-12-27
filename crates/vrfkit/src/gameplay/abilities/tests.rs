@@ -578,3 +578,52 @@ fn generated_enum_checksums_use_complete_live_member_names() {
         assert!(!signature.verifies(signature.property));
     }
 }
+
+#[test]
+fn statistic_identity_requires_the_code_full_table_and_wire_key() {
+    let known: Vec<_> = (0..=u8::MAX).filter_map(Statistic::from_code).collect();
+    assert_eq!(known.len(), 33);
+    assert_eq!(known, Statistic::ALL);
+    for statistic in known {
+        let mut label = Label {
+            table: statistic.table(),
+            key: statistic.key().into(),
+        };
+        let code = statistic.code();
+        assert_eq!(Statistic::resolve(code, &label), Some(statistic));
+        assert_eq!(Statistic::resolve(code ^ 1, &label), None);
+        label.table = statistic.table().rsplit('.').next().unwrap();
+        assert_eq!(Statistic::resolve(code, &label), None);
+        label.table = statistic.table();
+        label.key = statistic.key().to_ascii_lowercase().into();
+        assert_eq!(Statistic::resolve(code, &label), None);
+    }
+    assert_eq!(Statistic::ShotsFired.key(), "AbilityStat_ShotsFired");
+    assert_eq!(Statistic::EnemiesVulnerabled.key(), "EnemiesVulnerabled");
+    assert_eq!(Statistic::DamageReceived.table(), window::MATCH);
+}
+
+#[test]
+fn statistics_queries_retain_unknown_labels_and_sparse_changes() {
+    let mut f = Fixture::bound();
+    f.add(array(1, [(0, cast(2.))]));
+    f.add(target(3.));
+    f.add(one(13, one(15, text(window::GLOBAL, "HealingDone"))));
+    let h = f.collect().unwrap();
+    assert_eq!(h.changes().len(), 3);
+    let results = h
+        .changes_for(Statistic::HealingDone)
+        .map(|(change, effect)| (change.frame, effect.targets[0].value.value))
+        .collect::<Vec<_>>();
+    assert_eq!(results, [(0, 2.), (1, 3.)]);
+    assert_eq!(h.changes_for(Statistic::EnemiesHealed).count(), 0);
+    let mut change = h.changes()[2].clone();
+    let effect = h.effect(&change).unwrap();
+    assert_eq!(effect.statistic_kind(), None);
+    assert_eq!(effect.statistic.value, 9);
+    assert_eq!(effect.label.value.table, window::GLOBAL);
+    change.effect = u8::MAX;
+    assert_eq!(h.effect(&change), None);
+    change.frame = usize::MAX;
+    assert_eq!(h.effect(&change), None);
+}

@@ -26,6 +26,7 @@ mod healing;
 mod loadout;
 mod snapshot;
 mod sources;
+mod statistic;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -34,6 +35,7 @@ pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
 pub use loadout::Slot;
 pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, SnapshotBuilder, read_checkpoint};
 pub use sources::Possession;
+pub use statistic::Statistic;
 pub use vrf_decode::FVector;
 
 use std::{ops::Range, sync::Arc};

@@ -18,11 +18,11 @@ pub(super) const ROOT: &str = "AbilityCastsThisRound";
 const COMPONENT: &str = "Comp_AbilityStatisticsReplicator";
 pub(super) const REPORT: &str =
     "/Game/UI/InGame/CombatReport/AbilityEffects_Strings.AbilityEffects_Strings";
-const TABLES: &[&str] = &[
-    REPORT,
-    "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings",
-    "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings",
-];
+pub(super) const GLOBAL: &str =
+    "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings";
+pub(super) const MATCH: &str =
+    "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings";
+const TABLES: &[&str] = &[REPORT, GLOBAL, MATCH];
 
 pub(super) fn legacy(branch: &str) -> bool {
     use vrf_decode::replicated::ModifierLayout;

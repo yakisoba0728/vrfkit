@@ -39,9 +39,9 @@ mod roster;
 pub mod scores;
 mod summary;
 pub mod targets;
-pub mod ultimates;
 #[cfg(test)]
 mod tests;
+pub mod ultimates;
 
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
