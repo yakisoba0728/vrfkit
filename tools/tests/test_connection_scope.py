@@ -190,6 +190,17 @@ class TestScope(unittest.TestCase):
         with self.assertRaises(WireError):
             context().reference(row(OWNER, 16, 11, packed(1 << 22)))
 
+    def test_controller_overlap_depends_on_contributing_writes_in_this_population(self):
+        owned = row(PLAYER, 8, 11, packed(20))
+        for index in (None, 1):
+            for writes in ([owned, parent()], [parent(), owned]):
+                with self.assertRaisesRegex(WireError, "connection_controller"):
+                    context(index=index, fields=identities() + writes)
+            state = context(index=index, fields=identities() + [owned])
+            self.assertEqual(state.controllers, {20: 8})
+            with self.assertRaisesRegex(WireError, "connection_controller"):
+                state.decode(dict(parent(), checkpoint_index=index))
+
     def test_observer_requires_its_own_actor_and_the_same_checkpoint(self):
         branch = "++Ares-Core+release-13.04"
         third = ONE.replace("a", "d")
