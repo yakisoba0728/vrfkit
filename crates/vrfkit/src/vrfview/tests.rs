@@ -687,3 +687,25 @@ fn verified_resets_precede_native_boundaries_without_changing_death_evidence() {
         Err(Error::Rounds)
     ));
 }
+
+#[test]
+fn revival_uses_the_whole_call_and_requires_both_prior_and_roster_evidence() {
+    let mut players = Players {
+        states: BTreeMap::from([(6, 1)]),
+        bodies: BTreeMap::from([(8, 1)]),
+        ..Default::default()
+    };
+    let mut out = Timeline::default();
+    for case in ["refused", "late", ""] {
+        let h = lives::tests::collect(crate::wire::Route::Resurrect, case).unwrap();
+        out.lives(&players, &h);
+    }
+    let h = lives::tests::collect(crate::wire::Route::Resurrect, "").unwrap();
+    players.bodies.insert(8, 2);
+    out.lives(&players, &h);
+    assert_eq!(out.diagnostics["unknownRevive"], 3);
+    assert_eq!(
+        to_value(out.events).unwrap(),
+        json!([{"kind":"revive","t":1,"p":1,"caster":1}])
+    );
+}

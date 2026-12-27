@@ -16,7 +16,7 @@ use crate::{
 use std::ops::Range;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]

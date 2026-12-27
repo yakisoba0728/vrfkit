@@ -10,9 +10,8 @@ use crate::{
     FieldRecord, PacketSchema,
     gameplay::{
         AresRoundOutcome, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team, abilities,
-        blinds, economy, firing, scores, ultimates,
+        blinds, economy, firing, lives, scores, ultimates,
     },
-    groups::{BOMB_STATE_CNC, SWIFT_STATE_CNC},
     wire::health::field_guid,
 };
 
@@ -20,17 +19,10 @@ const BOMB: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
 const EVENTS: &str = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache";
 const START: &str =
     "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C:BombPlantStartRPC";
-const REVIVE: &str = "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerResurrectEvent";
 
 pub(super) struct Action {
     event: Event,
     actor: u32,
-}
-
-impl Action {
-    pub fn return_ms(&self) -> Option<u32> {
-        (self.event.kind == "revive").then_some(self.event.t)
-    }
 }
 
 impl Timeline {
@@ -96,16 +88,6 @@ impl Timeline {
                     }) =>
             {
                 "planting"
-            }
-            (2_839_967_083, BOMB_STATE_CNC | SWIFT_STATE_CNC, 19)
-                if row.object_net_guid.is_none()
-                    && schema.field(path, 19)
-                        == Some(("MulticastReceivePlayerResurrectEvent", 677_580_070))
-                    && schema.declaration(row).is_some_and(|d| {
-                        d.group_path == REVIVE && d.handle == 1 && d.name == "ResurrectedPlayer"
-                    }) =>
-            {
-                "revive"
             }
             _ => return,
         };
@@ -242,19 +224,46 @@ impl Timeline {
         Ok(())
     }
 
+    pub fn lives(&mut self, players: &Players, history: &lives::History) {
+        for &route in lives::Builder::WIRE_ROUTES {
+            let n = history.wire.get(route);
+            if n.decoded < n.observed {
+                let key = if route == crate::wire::Route::Resurrect {
+                    "unknownRevive"
+                } else {
+                    "unknownReset"
+                };
+                count(&mut self.diagnostics, key, n.observed - n.decoded);
+            }
+        }
+        for call in history.calls() {
+            let lives::Event::Resurrect { caster, .. } = call.event else {
+                continue;
+            };
+            let Some(p) = call.target.and_then(|b| players.bound(b)) else {
+                count(&mut self.diagnostics, "unknownRevive", 1);
+                continue;
+            };
+            let caster = caster.and_then(|b| players.bound(b));
+            if caster.is_none() {
+                count(&mut self.diagnostics, "unknownReviver", 1);
+            }
+            self.events.push(Event {
+                kind: "revive",
+                t: call.position.source.time_ms,
+                ordinal: call.position.field_row_ordinal,
+                p: Some(p),
+                caster,
+                ..Default::default()
+            });
+        }
+    }
+
     pub fn objective(&mut self, players: &Players, custody: &SpikeCustody, actions: Vec<Action>) {
         for Action { mut event, actor } in actions {
-            if event.kind == "revive" {
-                event.p = players.state(actor);
-                if event.p.is_none() {
-                    count(&mut self.diagnostics, "unknownRevive", 1);
-                    continue;
-                }
-            } else {
-                event.p = players.body(actor);
-                if event.kind == "defusing" {
-                    event.active = Some(actor != 0);
-                }
+            event.p = players.body(actor);
+            if event.kind == "defusing" {
+                event.active = Some(actor != 0);
             }
             self.events.push(event);
         }

@@ -25,8 +25,8 @@ mod timeline;
 use crate::{
     ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
     gameplay::{
-        self, BodyClaim, MatchBuilder, Roster, Team, abilities, blinds, economy, firing, scores,
-        ultimates,
+        self, BodyClaim, MatchBuilder, Roster, Team, abilities, blinds, economy, firing, lives,
+        scores, ultimates,
     },
     wire::{Value, health::Update},
 };
@@ -63,6 +63,8 @@ pub enum Error {
     Credits(#[from] economy::Error),
     #[error(transparent)]
     Firing(#[from] firing::Error),
+    #[error(transparent)]
+    Lives(#[from] lives::Error),
     #[error(transparent)]
     Scores(#[from] scores::Error),
     #[error(transparent)]
@@ -133,6 +135,7 @@ fn read_options() -> ReadOptions {
         .with_additional_wire_routes(scores::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(blinds::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(firing::Builder::WIRE_ROUTES)
+        .with_additional_wire_routes(lives::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(&[crate::wire::Route::RoundResults])
 }
 
@@ -203,6 +206,10 @@ impl Players {
     fn body(&self, id: u32) -> Option<u32> {
         self.bodies.get(&id).copied()
     }
+    fn bound(&self, b: gameplay::health::Body) -> Option<u32> {
+        self.state(b.player_state_net_guid)
+            .filter(|&p| self.body(b.character_net_guid) == Some(p))
+    }
 }
 
 fn end_exclusive(replay: &ReplaySummary, last: u32) -> u64 {
@@ -222,6 +229,7 @@ struct Source {
     abilities: abilities::Builder,
     blinds: blinds::Builder,
     firing: firing::Builder,
+    lives: lives::Builder,
     movement: Movement,
     classes: Classes,
     gear: Gear,
@@ -249,6 +257,7 @@ impl Source {
         self.abilities.observe(event)?;
         self.blinds.observe(event)?;
         self.firing.observe(event)?;
+        self.lives.observe(event)?;
         match event {
             ReplayEvent::ContainerEvent(chunk) => {
                 self.last_time = self.last_time.max(chunk.time1);
@@ -318,6 +327,8 @@ impl Source {
         let scores = self.scores.finish(r, scores::Origin::FirstWrite)?;
         let mut out = self.timeline;
         let players = Players::new(&game.roster, &scores, &self.classes, &mut out.diagnostics)?;
+        let lives = self.lives.finish(r)?;
+        out.lives(&players, &lives);
         let boundaries: Vec<_> = game
             .rounds
             .transitions
@@ -325,11 +336,15 @@ impl Source {
             .map(|v| v.time_ms)
             .chain(game.rounds.starts.iter().map(|v| v.time_ms))
             .chain(game.ledger.deaths.iter().map(|v| v.time_ms))
-            .chain(self.actions.iter().filter_map(timeline::Action::return_ms))
+            .chain(lives.calls().iter().map(|c| c.position.source.time_ms))
             .collect();
-        let tracks = self
-            .movement
-            .tracks(&players, hz, &boundaries, &mut out.diagnostics);
+        let tracks = self.movement.tracks(
+            &players,
+            hz,
+            &boundaries,
+            lives.calls(),
+            &mut out.diagnostics,
+        );
         let Some(first) = tracks.iter().map(motion::Track::first).min() else {
             return Err(Error::Movement);
         };

@@ -7,7 +7,7 @@ use crate::{
 };
 use vrf_schema::NetGuidCache;
 
-fn collect(route: Route, case: &str) -> Result<History, Error> {
+pub(crate) fn collect(route: Route, case: &str) -> Result<History, Error> {
     let mut summary = ReplayReader
         .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
         .unwrap();

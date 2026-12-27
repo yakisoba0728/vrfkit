@@ -130,6 +130,8 @@ pub(super) struct Event {
     pub p: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caster: Option<u32>,
     #[serde(rename = "effectAgent", skip_serializing_if = "Option::is_none")]
     pub effect_agent: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
