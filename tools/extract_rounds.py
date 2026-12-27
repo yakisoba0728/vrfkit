@@ -299,7 +299,9 @@ def _read_fields(export: Path, site_of: dict, counts: Counter) -> _Fields:
              if actor and component and actor != component and starts[t] == 1 and not writes[t]}
     if pairs:
         from extract_spike_interactions import recovered_starts
-        recovered = recovered_starts(export, set(pq.read_schema(fields).names))
+        with pq.ParquetFile(fields, pre_buffer=False) as reader:
+            available = set(reader.schema_arrow.names)
+        recovered = recovered_starts(export, available)
         for t in sorted(pairs):
             if t not in recovered:
                 counts["uncorroborated defuse RPC pairs"] += 1

@@ -653,7 +653,12 @@ class BombColumnsTests(ExportTestCase):
                   (1650, 37, 46, "BombDefuseStartRPC.Defuser", None, None),
                   (1650, 38, 47, "BombDefuseStopRPC", None, None),
                   (1700, 39, 88, "BombDefuseState", 1, None)]
-        rows, counts, problems = self.build(fields, self.EVENTS[:2])
+        self.write(fields, self.EVENTS[:2])
+        with retained_parquet_readers() as readers:
+            rows, counts, problems = rounds.build(self.export)
+            fields_read = [r for r in readers if r.test_path == str(self.export / "fields.parquet")]
+            self.assertEqual(len(fields_read), 2)
+            self.assertTrue(all(r.closed for r in readers))
         self.assertEqual(problems, [])
         self.assertEqual(rows[0]["defuse_taps"], 2)
         self.assertEqual(counts["BombDefuseStartRPC invocations"], 4)
