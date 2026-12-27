@@ -7,6 +7,7 @@ from contextlib import closing, nullcontext
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ability_classes import CHARACTER_CLASSES
 from combat_reports import _typed
 from continuous_values import scalar
 from effect_links import witness
@@ -21,12 +22,7 @@ ITEM = ("/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/"
         "Ability_Smonk_E_MapTargetSmokeV2.Ability_Smonk_E_MapTargetSmokeV2_C")
 LIFE = ("RespawnNumber", 1835148649)
 OBSERVED = BUILDS - {"++Ares-Core+release-" + version for version in ("12.10", "12.11", "13.00")}
-DIRECT = frozenset(f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C" for agent in (
-    "AggroBot", "BountyHunter", "Breach", "Cable", "Cashew", "Clay", "Deadeye", "Grenadier",
-    "Guide", "Gumshoe", "Hunter", "Iris", "Killjoy", "Mage", "Nox", "Pandemic", "Paprika",
-    "Phoenix", "Pine", "Rift", "Sarge", "Sequoia", "Smonk", "Sprinter", "Stealth", "Terra",
-    "Thorne", "Vampire", "Wraith", "Wushu",
-))
+DIRECT = frozenset(CHARACTER_CLASSES)
 
 
 class BodySignals:

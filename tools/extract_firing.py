@@ -32,6 +32,7 @@ SOURCES = source_files(__file__)
 OUTPUTS = ("history", "commands", "buttons", "damage", "points", "shots")
 COUNTS = (
     *OUTPUTS, "rejected", "command_rows", "damage_rows", "location_plays", "location_stops", "other_plays",
+    "parsed_commands", "measured_commands", "verified_commands",
     "input_calls", "input_state_errors", "button_edges", "body_edges", "points_with_candidates", "unique_direct",
     "ambiguous_direct",
     "zero_direction", "saturated_direction", "unique_intersecting", "airburst", "airburst_type_agrees",
@@ -96,11 +97,17 @@ class Firing(Report):
         counts = self.counts
         counts["command_rows"] += len(rows)
         try:
-            event, status = self.location.decode(rows), "decoded"
+            event, profile, actors = self.location.inspect(rows)
+            counts["parsed_commands"] += 1
+            counts["measured_commands"] += profile == "measured"
+            counts["verified_commands"] += actors == "verified"
+            status = "decoded" if actors == "verified" else actors or profile
         except WireError as error:
-            event, status = None, str(error)
-        self.emit("commands", dict(key, status=status, event=event, windows=stream.windows(rows, {"status": status})))
-        if not event:
+            event = profile = actors = None
+            status = str(error)
+        self.emit("commands", dict(key, status=status, event=event, profile_status=profile,
+                                   actor_status=actors, windows=stream.windows(rows, {"status": status})))
+        if status != "decoded":
             return
         if event["function"] == location.STOP:
             counts["location_stops"] += 1

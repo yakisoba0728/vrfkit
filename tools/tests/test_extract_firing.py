@@ -67,7 +67,12 @@ def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False, sm
         registry.update({41: ("FXC_PumpShotgun_Alternate_Fire_C", 43), 43: (path + "FXC_PumpShotgun_Alternate_Fire", None),
                          62: ("FiringStateAirBurst", 60), 115: ("DmgType_PumpShotgun_C", 117),
                          117: (path + "DmgType_PumpShotgun", None)})
-    src = export(root, records() if fields is None else fields, extra=lives, registry=registry, declarations=profiles)
+    classes = {a.PC: loc.PC, e.GUN: lives[1]["class_path"]}
+    actors = [dict(r, class_path=classes.get(r["class_path"], r["class_path"])) for r in a.ACTORS]
+    fields = [dict(r, group_path=classes.get(r["group_path"], r["group_path"]))
+              for r in (records() if fields is None else fields)]
+    src = export(root, fields, extra=lives, registry=registry, actors=actors,
+                 declarations={classes.get(k, k): v for k, v in profiles.items()})
     if smoke:
         meta = src / "manifest.json"
         meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), replay_build=d.BUILD)), encoding="utf-8")
@@ -155,6 +160,16 @@ class ExportTests(TempDirTestCase):
         self.assertEqual((c["location_plays"], c["other_plays"], c["damage"], c["points"], c["shots"]), (1, 1, 1, 0, 0))
         self.assertEqual(load(out, "damage")[0]["function"], d.DIRECT)
         self.assertIsNone(load(out, "commands")[0]["event"]["firing"])
+
+    def test_unmeasured_numeric_tag_is_retained_without_a_shot_or_damage_join(self):
+        out, c = self.run_export([*begin(), *call(), *shot(amount=100), *end()], code=1)
+        self.assertEqual((c["parsed_commands"], c["measured_commands"], c["verified_commands"]), (2, 1, 1))
+        self.assertEqual((c["shots"], c["location_plays"], c["location_stops"], c["unique_direct"]), (0, 0, 1, 0))
+        command, stop = load(out, "commands")
+        self.assertEqual(command["event"]["floats"]["FiringState.AmmoRemaining"], 100)
+        self.assertEqual(command["profile_status"], "location_firing_range")
+        self.assertIsNone(command["actor_status"])
+        self.assertEqual(stop["actor_status"], "verified")
 
     def test_separate_launch_and_impact_direction(self):
         hit = call()

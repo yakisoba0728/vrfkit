@@ -40,7 +40,7 @@ def records():
             a.row(90, "AggregateDeaths", 1, 120, 18)]
 
 
-def fixture(root, fields=None, event=None, *, extra=(), declarations=None, registry=None):
+def fixture(root, fields=None, event=None, *, extra=(), declarations=None, registry=None, actors=a.ACTORS):
     src = root / "export"
     src.mkdir()
 
@@ -54,7 +54,7 @@ def fixture(root, fields=None, event=None, *, extra=(), declarations=None, regis
     (src / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
     references = a.REGISTRY | REGISTRY | d.REG | (registry or {})
     table("net_guids", [dict(net_guid=i, path=n, outer_net_guid=o) for i, (n, o) in references.items()])
-    table("actors", [*a.ACTORS, r.actor(50, 12), r.actor(52, 13), *extra])
+    table("actors", [*actors, r.actor(50, 12), r.actor(52, 13), *extra])
     table("fields", records() if fields is None else fields, FIELD_SCHEMA)
     other = dict.fromkeys(death()) | {"group": "other"}
     table("events", [other, event if event is not None else death(seconds=.09375)])

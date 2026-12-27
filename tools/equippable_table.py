@@ -64,5 +64,7 @@ def _build_lookup():
 
 
 EQUIPPABLE_BY_PATH = _build_lookup()
+FIREARM_CLASSES = frozenset(path for path in EQUIPPABLE_BY_PATH
+                            if path.startswith("/Game/Equippables/Guns/") and "." in path and path.endswith("_C"))
 
 # fmt: on

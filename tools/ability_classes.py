@@ -77,6 +77,9 @@ _REFERENCE = {
 }
 
 
+CHARACTER_CLASSES = MappingProxyType({character_asset(f"{agent}/{agent}_PC"): agent for agent in _REFERENCE})
+
+
 def _label(asset, slot, role, effect_type=None):
     name = getattr(_REFERENCE[asset.partition("/")[0]], slot)
     if name is None:

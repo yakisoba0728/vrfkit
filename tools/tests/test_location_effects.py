@@ -21,9 +21,9 @@ TAGS = "NetworkGameplayTagNodeIndex"
 SOURCE = "DedicatedServerWorldSourceID"
 PREFIX = "++Ares-Core+release-"
 FIRST, MIDDLE, LAST = (PREFIX + k for k in ("12.04", "12.05", "13.01"))
-PC = "/Game/Characters/Test/Test_PC.Test_PC_C"
+PC = "/Game/Characters/Breach/Breach_PC.Breach_PC_C"
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
-GUN = "/Game/Equippables/Guns/Test/Test.Test_C"
+GUN = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C"
 REPLAY = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C"
 JANUS = "/Game/Characters/_Core/BaseJanusController.BaseJanusController_C"
 REGISTRY = {
@@ -52,7 +52,7 @@ TITLES = {
 
 def declared(build=LAST):
     play, stop = PARAMS.copy(), END.copy()
-    if build == FIRST:
+    if build == FIRST or build == PREFIX + "11.11":
         play[1], play[2], stop[0], stop[1] = play[2], play[1], stop[1], stop[0]
     tags = {i: ("FiringState." + name, 0) for i, name in TITLES.items()}
     tags.update({300: ("FXC.EffectContext", 0), 301: ("Gameplay.PlayPingChatMsg", 0), 302: ("248", 0)})
@@ -62,7 +62,8 @@ def declared(build=LAST):
 
 def actors(build=LAST):
     return [dict(actor_net_guid=a, event="open", class_path=path, channel_index=ch, time_ms=10, packet_id=1)
-            for a, ch, path in ((10, 2, REPLAY if build == LAST else JANUS), (20, 3, PC), (30, 4, PS), (60, 5, GUN))]
+            for a, ch, path in ((10, 2, JANUS if build in (FIRST, MIDDLE, PREFIX + "11.11") else REPLAY),
+                                (20, 3, PC), (30, 4, PS), (60, 5, GUN))]
 
 
 def values(head, pairs):
@@ -128,13 +129,92 @@ def put(source, key, pair):
     return source
 
 
-def decode(source=None, build=LAST, *, registry=REGISTRY, events=None, decl=None):
+def decode(source=None, build=LAST, *, registry=REGISTRY, events=None, decl=None, inspect=False):
     reader = loc.Decoder(build, declared(build) if decl is None else decl, registry,
                          Actors(actors(build) if events is None else events))
-    return reader.decode(list(enumerate(rows(build) if source is None else source, 11)))
+    read = reader.inspect if inspect else reader.decode
+    return read(list(enumerate(rows(build) if source is None else source, 11)))
 
 
 class LocationTests(unittest.TestCase):
+    def test_play_and_stop_support_is_independent_of_syntax_and_source_order(self):
+        for version in ("11.11", "12.04", "12.09", "12.10", "12.11", "13.00", "13.01"):
+            build = PREFIX + version
+            for stop in (False, True):
+                with self.subTest(version=version, stop=stop):
+                    src = rows(build, stop=stop, noise=False)
+                    event, profile, actors_status = decode(src, build, inspect=True)
+                    self.assertEqual(event["function"], STOP if stop else PLAY)
+                    if version == "13.00" or (stop and version in ("12.10", "12.11")):
+                        self.assertEqual((profile, actors_status), ("location_unmeasured_build", None))
+                        with self.assertRaisesRegex(WireError, profile):
+                            decode(src, build)
+                    else:
+                        self.assertEqual((profile, actors_status), ("measured", "verified"))
+        with self.assertRaisesRegex(WireError, "list_shape"):
+            decode(build=PREFIX + "11.11")
+
+    def test_stop_requires_minus_one_even_with_a_matching_projection(self):
+        src = put(rows(stop=True), "StopMovementTime", (struct.pack("<f", -2), 32))
+        get(src, "StopMovementTime")["value_f64"] = -2.
+        event, profile, status = decode(src, inspect=True)
+        self.assertEqual((event["movement_time"], profile, status), (-2., "location_stop_clock", None))
+        with self.assertRaisesRegex(WireError, "location_stop_clock"):
+            decode(src)
+
+    def test_measured_firing_ranges_do_not_silently_drop_or_clamp_new_values(self):
+        tags = {200: 1, 205: 99, 201: 99, 203: 1, 202: 1 << 31, 204: 31}
+        for tag, changed in ((205, 100), (201, 100), (203, 2), (204, 32), (202, (1 << 31) + 256)):
+            with self.subTest(tag=tag):
+                src = put(rows(), "FloatValues", values(7, (tags | {tag: changed}).items()))
+                event, profile, status = decode(src, inspect=True)
+                self.assertEqual(event["floats"]["FiringState." + TITLES[tag]], changed)
+                self.assertEqual((profile, status), ("location_firing_range", None))
+                with self.assertRaisesRegex(WireError, profile):
+                    decode(src)
+        shot = decode(put(rows(), "FloatValues", values(7, tags.items())))["firing"]
+        self.assertEqual((shot["burst_shot_number"], shot["ammo_remaining"]), (99, 99))
+        self.assertEqual(len(loc.ABILITY_GUNS), 3)
+
+    def test_wire_references_are_separate_from_live_class_and_ability_agent_evidence(self):
+        for gun in loc.ABILITY_GUNS:
+            lives = actors()
+            lives[3]["class_path"] = gun
+            event, profile, status = decode(events=lives, inspect=True)
+            self.assertEqual((profile, status), ("measured", "location_weapon"))
+            self.assertEqual(event["firing_references"]["weapon_net_guid"], 60)
+            agent = "Deadeye" if "Deadeye" in gun else "Sprinter"
+            lives[1]["class_path"] = f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C"
+            self.assertEqual(decode(events=lives)["firing"]["weapon_class"], gun)
+        for k in (1, 3):
+            lives = actors()
+            lives[k]["class_path"] = (PC if k == 1 else GUN).replace(
+                "Breach" if k == 1 else "AssaultRifle_AK", "Unlisted")
+            with self.assertRaises(WireError):
+                decode(events=lives)
+        event, profile, status = decode(events=actors()[:-1], inspect=True)
+        self.assertEqual((profile, status), ("measured", "location_firing_actor"))
+        self.assertNotIn("firing", event)
+        for outer in (10, 12, 20, 30, 62):
+            with self.assertRaisesRegex(WireError, "location_firing_state"):
+                decode(registry=REGISTRY | {62: ("FiringState", outer)})
+
+    def test_non_firing_list_shapes_and_opaque_tags_require_separate_admission(self):
+        for drop, accepted in ((("ObjectValues",), False), (("FloatValues", "ObjectValues"), True),
+                               (("AllianceFilter", "ObjectValues"), True),
+                               (("AllianceFilter", "FloatValues", "ObjectValues"), False)):
+            src = rows(fire=False)
+            for field in drop:
+                src.remove(get(src, field))
+            self.assertEqual(decode(src, inspect=True)[1] == "measured", accepted)
+        for obj in (0, 1, 10, 12):
+            with self.assertRaisesRegex(WireError, "location_object"):
+                decode(put(rows(fire=False), "ObjectValues", values(15, [(300, obj)])))
+        decl = declared()
+        decl[TAGS][301] = ("FXC.Unmeasured", 0)
+        event, status, _ = decode(rows(fire=False), decl=decl, inspect=True)
+        self.assertEqual((status, event["floats"]["FXC.Unmeasured"]), ("location_unmeasured_tag", 1))
+
     def test_controller_cannot_double_as_its_component(self):
         for stop in (False, True):
             source = [row | {"object_net_guid": 10} for row in rows(stop=stop)]
