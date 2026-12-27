@@ -14,13 +14,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, denied_stat, linked_output, read_parquet, refused_symlink, run_cli
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_carrier as spike
 
 
 PAWNS = {576: "gekko-uuid", 870: "other-uuid"}
-GROUND = "/Game/Equippables/EquippableGroundPickup.EquippableGroundPickup_C"
-PROJECTILE = "/Game/Equippables/EquippablePickupProjectile.EquippablePickupProjectile_C"
-WINGMAN = "/Game/Characters/AggroBot/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C"
+GROUND = "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C"
+PROJECTILE = "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C"
+WINGMAN = "/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C"
 
 
 class ClassifyOwnerTests(unittest.TestCase):
@@ -54,6 +55,12 @@ class ClassifyOwnerTests(unittest.TestCase):
         self.assertEqual(
             spike.classify_owner(5924, WINGMAN, PAWNS, {5924: 4242}),
             ("unknown", None, ""))
+
+    def test_neither_a_matching_suffix_nor_an_instigator_establishes_a_proxy(self):
+        for path in (None, "/Game/Other.Other_C", "/Other/" + GROUND.split("/")[-1],
+                     "/Other/" + PROJECTILE.split("/")[-1], "/Other/" + WINGMAN.split("/")[-1]):
+            with self.subTest(path=path):
+                self.assertEqual(spike.classify_owner(950, path, PAWNS, {950: 576}), ("unknown", None, ""))
 
     def test_an_owner_with_no_class_and_no_instigator_stays_unknown(self):
         self.assertEqual(
@@ -154,10 +161,7 @@ WRAITH = "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C"
 
 
 class ReconnectedCarrierTests(TempDirTestCase):
-    """39c2bb2c (13.05): PlayerState 256's SpawnedCharacter goes 1510 -> 0 ->
-    45530 and the manifest keeps 45530. Pawn 1510 carried and planted the
-    spike in round 5; a join on the manifest's last pawn alone reads that
-    custody as `unknown` and the plant as `NO CARRIER`."""
+    """A later SpawnedCharacter replaces the pawn that planted the spike."""
 
     def export(self):
         root = self.tmp()
@@ -209,9 +213,6 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertEqual(spike.unresolved(rows, events), [])
 
     def test_a_loose_spike_has_no_carrier_subject(self):
-        """The manifest-only map held a None key for a player with no
-        character, so `pawn_subject.get(None)` gave every loose interval that
-        player's subject: 86 and 46 intervals on 4b8191e8 and 8cda0666."""
         loose = spike.build(self.export())[0][1]
         self.assertEqual((loose["holder_kind"], loose["carrier_pawn_guid"]), ("loose", None))
         self.assertIsNone(loose["carrier_subject"])
@@ -731,6 +732,82 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 self.assertEqual([r["owner_net_guid"] for r in rows],
                                  [1510, 1510, 45530] if final_owner == 45530
                                  else [1510, 45530, 1510])
+
+
+class MeasuredCarrierTests(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        inv = "/Script/ShooterGame.AresInventory"
+        routes = [(BOMB, "Owner", 11, 1022089157), (WINGMAN, "Instigator", 13, 220456479),
+                  (inv, "NewCurrentEquippable", 22, 3387035138)]
+        groups = [dict(path=group, fields=[dict(name=name, handle=h, compatible_checksum=crc)])
+                  for group, name, h, crc in routes]
+        manifest = dict(replay_build="++Ares-Core+release-13.11", net_field_export_groups=groups,
+                        players=[dict(actor_net_guid=256, subject="p", character_net_guid=1510)])
+        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.actors = [dict(actor_net_guid=a, class_path=path, event="open", channel_index=ch,
+                            time_ms=1, packet_id=1) for a, ch, path in
+                       [(900, 2, BOMB), (950, 3, WINGMAN), (1510, 4, WRAITH)]]
+        self.fields = []
+        for t, key, a, ch, obj, value in [(2, 0, 900, 2, None, 1510), (3, 2, 1510, 4, 1700, 900),
+                                         (4, 1, 950, 3, None, 1510), (5, 0, 900, 2, None, 950)]:
+            group, name, h, crc = routes[key]
+            raw = packed(value)
+            self.fields.append(field_row(time_ms=t, packet_id=t, channel_index=ch, actor_net_guid=a,
+                                         object_net_guid=obj, group_path=group, field_name=name, value_i64=value,
+                                         handle=h, compatible_checksum=crc, raw_bits=raw, bit_count=8 * len(raw)))
+
+    def rows(self, *, actors=None, fields=None, outer=1510, label="InventoryComponent", strict=True):
+        pq.write_table(pa.Table.from_pylist(self.actors if actors is None else actors), self.root / "actors.parquet")
+        pq.write_table(pa.Table.from_pylist(self.fields if fields is None else fields, schema=FIELD_SCHEMA),
+                       self.root / "fields.parquet")
+        pq.write_table(pa.table({"net_guid": [1700], "path": [label], "outer_net_guid": [outer]}),
+                       self.root / "net_guids.parquet")
+        return spike.build(self.root, strict=strict)[0]
+
+    def test_strict_and_candidate_intervals_are_labeled_separately(self):
+        for strict, mode in [(False, "candidate"), (True, "measured")]:
+            rows = self.rows(strict=strict)
+            self.assertEqual([(r["holder_kind"], r["carrier_pawn_guid"], r["in_hand"], r["custody_evidence"])
+                              for r in rows], [("player", 1510, True, mode), ("proxy", 1510, False, mode)])
+        out = self.root / "strict.parquet"
+        code, _, stderr = run_cli(spike.main, "--export", self.root, "--out", out, "--strict",
+                                  prog="extract_spike_carrier.py")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(read_parquet(out).to_pylist(), rows)
+
+    def test_every_strict_witness_requires_the_measured_member_and_channel(self):
+        for i, row in enumerate(self.fields):
+            for change in [dict(handle=1), dict(compatible_checksum=0), dict(channel_index=7),
+                           dict(object_net_guid=None if i == 1 else 1700), dict(raw_bits=None)]:
+                with self.subTest(i=i, change=change), self.assertRaises(ValueError):
+                    self.rows(fields=[*self.fields[:i], dict(row, **change), *self.fields[i + 1:]])
+        for case in [dict(label="MoneyComponent"), dict(outer=950)]:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.rows(**case)
+
+    def test_only_a_wake_can_continue_a_measured_lifetime(self):
+        first = self.actors[0]
+        asleep = dict(first, time_ms=3, packet_id=3, event="dormant")
+        wake = dict(first, time_ms=4, packet_id=4, channel_index=7)
+        fields = [*self.fields[:-1], dict(self.fields[-1], channel_index=7)]
+        self.assertEqual(self.rows(actors=[*self.actors, asleep, wake], fields=fields)[1]["holder_kind"], "proxy")
+        for actors in [self.actors[1:], [*self.actors, asleep], [*self.actors, dict(asleep, event="close"), wake],
+                       [*self.actors, dict(asleep, class_path="/Other"), wake]]:
+            with self.subTest(actors=actors), self.assertRaises(ValueError):
+                self.rows(actors=actors, fields=fields)
+
+    def test_a_generic_instigator_and_alternate_bomb_path_cannot_create_custody(self):
+        path = "/Game/Objects/A.A_C"
+        actors = [self.actors[0], dict(self.actors[1], class_path=path), self.actors[2]]
+        fields = [*self.fields[:2], dict(self.fields[2], group_path=path), self.fields[3]]
+        for strict in (False, True):
+            rows = self.rows(actors=actors, fields=fields, strict=strict)
+            self.assertEqual((rows[1]["holder_kind"], rows[1]["carrier_pawn_guid"]), ("unknown", None))
+        bad = [dict(self.fields[0], group_path="/Other/" + BOMB.split("/")[-1])]
+        self.assertEqual(self.rows(fields=bad, strict=False), [])
+        with self.assertRaisesRegex(ValueError, "Owner group"):
+            self.rows(fields=bad)
 
 
 class LeafTests(unittest.TestCase):
