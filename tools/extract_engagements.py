@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 
-from atomic_io import report_hashes, run_report_cli, staged_output, write_streams
+from atomic_io import report_hashes, report_tool, write_streams
 from domain_report import closed_counts, source_files
 from engagement_evidence import COUNTS as DAMAGE_COUNTS, Evidence
 from extract_rounds import SPIKE_COLUMNS
@@ -263,13 +263,11 @@ def write(stage, data, script):
             **report_hashes(stage, source_files(script))}
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(stage, Analysis(Match(export)), __file__),
-                         prefix=".engagements-")
+def _write(export, stage):
+    return write(stage, Analysis(Match(export)), __file__)
 
 
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "engagements", argv)
+extract, main = report_tool(__doc__, "engagements", INPUTS, _write, prefix=".engagements-")
 
 
 if __name__ == "__main__":

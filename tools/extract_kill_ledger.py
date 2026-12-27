@@ -14,7 +14,7 @@ import struct
 import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
-from atomic_io import count_lines, run_json_cli, sha256_file as file_sha
+from atomic_io import count_lines, run_json_cli, sha256_file as file_sha, source_hashes
 from domain_lifetimes import Dormancy
 from domain_report import source_files
 from export_scan import is_u32
@@ -368,7 +368,7 @@ def _events(events, identity, counts):
 def extract(export):
     """Return all death events, validated state, and explicit unmatched records."""
     export = Path(export)
-    sources = {name:file_sha(Path(__file__).parent/name) for name in SOURCE_NAMES}
+    sources = source_hashes(SOURCE_NAMES)
     inputs, manifest_hash = observation_extractor.input_hashes(export, file_sha, 'events')
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)

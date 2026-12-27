@@ -24,7 +24,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import is_file, run_json_cli, sha256_file
+from atomic_io import is_file, run_json_cli, sha256_file, source_hashes
 from domain_report import CHECKPOINTS, source_files
 from export_scan import is_u32
 import gun_requests
@@ -898,7 +898,7 @@ def _input_hashes(export_dir, with_checkpoints):
 def extract(export_dir, *, with_checkpoints=False):
     """Bracket the CLI's inputs, including the optional actor lifecycle table."""
     before = _input_hashes(export_dir, with_checkpoints)
-    sources = {name: sha256_file(Path(__file__).with_name(name)) for name in source_files(__file__)}
+    sources = source_hashes(source_files(__file__))
     result = build(export_dir, with_checkpoints=True) if with_checkpoints else build(export_dir)
     if _input_hashes(export_dir, with_checkpoints) != before:
         raise InputError("match observation inputs changed during extraction")
