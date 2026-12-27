@@ -33,7 +33,7 @@ impl Classes {
         }
     }
 
-    fn path(&self, id: u32, t: u32, packet: Option<u32>) -> Option<&str> {
+    pub(super) fn path(&self, id: u32, t: u32, packet: Option<u32>) -> Option<&str> {
         let actor = self.0.get(id)?;
         let opened = actor.opened.time <= t && packet.is_none_or(|p| p >= actor.opened.packet);
         let closed = actor

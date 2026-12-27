@@ -290,7 +290,10 @@ impl Timeline {
         ];
         let mut layers = BTreeMap::new();
         let has = |key| self.diagnostics.get(key).is_some_and(|&n| n != 0);
-        let reset_loss = has("unknownReset") || has("resetWithoutTrack") || has("invalidReset");
+        let reset_loss = has("unknownReset")
+            || has("resetWithoutTrack")
+            || has("invalidReset")
+            || has("resetGaps");
         for key in [
             "players",
             "rounds",

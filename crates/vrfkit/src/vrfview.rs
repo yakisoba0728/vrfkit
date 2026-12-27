@@ -312,6 +312,7 @@ impl Source {
             .collect();
         let tracks = self.movement.tracks(
             &players,
+            &self.classes,
             hz,
             &boundaries,
             lives.calls(),

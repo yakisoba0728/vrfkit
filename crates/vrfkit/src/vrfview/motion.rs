@@ -1,6 +1,6 @@
 //! Retain the last correction at each timestamp across all player bodies.
 
-use super::{Counters, Players, count};
+use super::{Classes, Counters, Players, count};
 use crate::{MovementRecord, gameplay::lives};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::collections::BTreeMap;
@@ -29,36 +29,62 @@ struct Sample {
     pose: Pose,
 }
 
+struct Move {
+    t: u32,
+    body: u32,
+    packet: Option<u32>,
+    pose: Option<[f32; 5]>,
+}
+
+struct Reset {
+    t: u32,
+    body: u32,
+    packet: u32,
+    pose: Option<[f64; 5]>,
+}
+
 #[derive(Default)]
-pub(super) struct Movement(Vec<Sample>);
+struct History {
+    moves: Vec<Move>,
+    resets: Vec<Reset>,
+}
+
+#[derive(Default)]
+pub(super) struct Movement(Vec<Move>);
 
 impl Movement {
     pub fn observe(&mut self, moves: &[MovementRecord], diag: &mut Counters) {
         for m in moves {
             let pose = [m.pos_x, m.pos_y, m.pos_z, m.yaw, m.pitch];
-            if !pose.iter().all(|&v| spatial(v.into())) {
+            let pose = if !pose.iter().all(|&v| spatial(v.into())) {
                 count(diag, "invalidPose", 1);
+                None
             } else if parked(m.pos_x.into(), m.pos_z.into()) {
                 count(diag, "parked", 1);
+                None
             } else {
-                self.0.push(Sample {
-                    body: m.character_net_guid,
-                    t: m.time_ms,
-                    pose: Pose::Move(pose),
-                });
-            }
+                Some(pose)
+            };
+            // A rejected first observation still consumes a pending reset.
+            self.0.push(Move {
+                t: m.time_ms,
+                body: m.character_net_guid,
+                packet: Some(m.packet_id),
+                pose,
+            });
         }
     }
 
     pub fn tracks(
         self,
         players: &Players,
+        classes: &Classes,
         hz: u16,
         boundaries: &[u32],
         calls: &[lives::Call],
         diag: &mut Counters,
     ) -> Vec<Track> {
-        let mut by_player = BTreeMap::<u32, Vec<Sample>>::new();
+        let mut history = BTreeMap::<u32, History>::new();
         for call in calls {
             let lives::Event::Reset(pose) = call.event else {
                 continue;
@@ -68,38 +94,108 @@ impl Movement {
                 continue;
             };
             let [x, y, z] = pose.translation;
-            if parked(x, z) {
+            let at = [x, y, z, pose.yaw_degrees, 0.];
+            let transform = if parked(x, z) {
                 count(diag, "parkedReset", 1);
-                continue;
-            }
-            if !pose.translation.into_iter().all(spatial) {
+                None
+            } else if !at.into_iter().all(spatial) {
                 count(diag, "invalidReset", 1);
-                continue;
-            }
-            by_player.entry(p).or_default().push(Sample {
-                t: call.position.source.time_ms,
+                None
+            } else {
+                Some(at)
+            };
+            let source = call.position.source;
+            history.entry(p).or_default().resets.push(Reset {
+                t: source.time_ms,
+                packet: source.packet_id,
                 body: pose.character_net_guid,
-                pose: Pose::AtReset(Box::new([x, y, z, pose.yaw_degrees, 0.])),
+                pose: transform,
             });
         }
-        for sample in self.0 {
-            if let Some(p) = players.body(sample.body) {
-                by_player.entry(p).or_default().push(sample);
-            } else {
+        for m in self.0 {
+            if let Some(p) = players.body(m.body) {
+                history.entry(p).or_default().moves.push(m);
+            } else if m.pose.is_some() {
                 count(diag, "unknownPawn", 1);
             }
         }
-        by_player
+        history
             .into_iter()
-            .filter_map(|(p, mut samples)| {
-                if !matches!(samples.last()?.pose, Pose::Move(_)) {
-                    count(diag, "resetWithoutTrack", samples.len() as u64);
-                    return None;
-                }
-                let cuts = sample(&mut samples, hz, boundaries, diag);
-                Some(Track { p, samples, cuts })
-            })
+            .filter_map(|(p, h)| h.track(p, classes, hz, boundaries, diag))
             .collect()
+    }
+}
+
+impl History {
+    fn track(
+        mut self,
+        p: u32,
+        classes: &Classes,
+        hz: u16,
+        boundaries: &[u32],
+        diag: &mut Counters,
+    ) -> Option<Track> {
+        self.moves.sort_by_key(|m| (m.t, m.packet));
+        self.resets.sort_by_key(|r| (r.t, r.packet));
+        let mut times: Vec<_> = self.resets.iter().map(|r| r.t).collect();
+        times.dedup();
+        let mut resets = self.resets.into_iter().peekable();
+        let mut samples = Vec::with_capacity(self.moves.len() + times.len());
+        for m in self.moves {
+            let mut pending = None;
+            while let Some(r) = resets
+                .next_if(|r| r.t < m.t || r.t == m.t && m.packet.is_some_and(|p| p >= r.packet))
+            {
+                pending = Some(r);
+            }
+            if resets.peek().is_some_and(|r| r.t == m.t) {
+                let reason = if m.packet.is_some() {
+                    "previousLifeSamples"
+                } else {
+                    "unorderedResetSamples"
+                };
+                count(diag, reason, 1);
+                continue;
+            }
+            let Some(values) = m.pose else { continue };
+            if let Some(r) = pending {
+                if r.t == m.t {
+                    count(diag, "resetCorrections", 1);
+                } else if let Some(pose) = r.pose.filter(|_| {
+                    r.body == m.body
+                        && m.t - r.t <= 480
+                        && classes.path(r.body, r.t, Some(r.packet)).is_some()
+                        && classes.path(m.body, m.t, m.packet).is_some()
+                }) {
+                    samples.push(Sample {
+                        t: r.t,
+                        body: r.body,
+                        pose: Pose::AtReset(Box::new(pose)),
+                    });
+                }
+            }
+            samples.push(Sample {
+                t: m.t,
+                body: m.body,
+                pose: Pose::Move(values),
+            });
+        }
+        if samples.is_empty() {
+            count(diag, "resetWithoutTrack", times.len() as u64);
+            return None;
+        }
+        let cuts = sample(&mut samples, hz, boundaries, &times, diag);
+        let gaps: Vec<_> = times
+            .into_iter()
+            .filter(|&t| t > samples[0].t && cuts.binary_search(&t).is_err())
+            .collect();
+        count(diag, "resetGaps", gaps.len() as u64);
+        Some(Track {
+            p,
+            samples,
+            cuts,
+            gaps,
+        })
     }
 }
 
@@ -112,29 +208,30 @@ fn jump(a: &Sample, b: &Sample) -> bool {
     (0..3).map(|i| (x[i] - y[i]).powi(2)).sum::<f64>() >= 500. * 500.
 }
 
-fn sample(rows: &mut Vec<Sample>, hz: u16, boundaries: &[u32], diag: &mut Counters) -> Vec<u32> {
-    rows.sort_by_key(|s| s.t);
+fn sample(
+    rows: &mut Vec<Sample>,
+    hz: u16,
+    boundaries: &[u32],
+    resets: &[u32],
+    diag: &mut Counters,
+) -> Vec<u32> {
     let all = rows.len();
     rows.dedup_by(|later, first| {
         if first.t != later.t {
             return false;
         }
-        // A movement correction replaces the pose but keeps the reset cut.
-        if let Pose::AtReset(values) = &mut first.pose {
-            **values = later.pose.values();
-            first.body = later.body;
-        } else {
-            std::mem::swap(first, later);
-        }
+        std::mem::swap(first, later);
         true
     });
     count(diag, "duplicateTimes", (all - rows.len()) as u64);
     let mut cuts = Vec::new();
     let mut keep = vec![false; rows.len()];
     let bin = |t: u32| u64::from(t) * u64::from(hz) / 1000;
+    let mut pending = resets.iter().copied().peekable();
     for (i, pair) in rows.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
-        let cut = a.body != b.body || matches!(b.pose, Pose::AtReset(_));
+        while pending.next_if(|&t| t < b.t).is_some() {}
+        let cut = pending.next_if_eq(&b.t).is_some() || a.body != b.body;
         if cut {
             cuts.push(b.t);
         }
@@ -150,7 +247,7 @@ fn sample(rows: &mut Vec<Sample>, hz: u16, boundaries: &[u32], diag: &mut Counte
     if hz > 0 && !rows.is_empty() {
         keep[0] = true;
         keep[rows.len() - 1] = true;
-        for &t in boundaries {
+        for &t in boundaries.iter().chain(resets) {
             let i = rows.partition_point(|s| s.t < t);
             if i > 0 && i < rows.len() {
                 keep[i - 1] = true;
@@ -171,6 +268,8 @@ pub(super) struct Track {
     samples: Vec<Sample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cuts: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gaps: Vec<u32>,
 }
 
 impl Track {
@@ -226,13 +325,14 @@ mod tests {
             (10, &[0, 30, 1031, 1100, 1101][..]),
         ] {
             let mut samples = rows(&[20, 30, 0, 1031, 1032, 1100, 1101, 0, 0]);
-            sample(&mut samples, hz, &[], &mut d);
+            samples.sort_by_key(|s| s.t);
+            sample(&mut samples, hz, &[], &[], &mut d);
             assert_eq!(samples[0].pose.values(), [8.; 5]);
             assert!(samples.iter().map(|s| s.t).eq(expected.iter().copied()));
         }
         assert_eq!(d["duplicateTimes"], 4);
         let mut samples = rows(&[u32::MAX - 2, u32::MAX]);
-        sample(&mut samples, 1000, &[], &mut d);
+        sample(&mut samples, 1000, &[], &[], &mut d);
         assert_eq!(samples.len(), 2);
     }
 
@@ -246,12 +346,13 @@ mod tests {
             (0, &[0, 10, 20, 30, 40, 50, 60][..]),
             (12, &[0, 20, 30, 50, 60][..]),
         ] {
-            let mut samples = rows(&[0, 10, 20, 30, 40, 50, 60, 10, 30]);
+            let mut samples = moves(&[0, 10, 20, 30, 40, 50, 60, 10, 30], 2);
             for i in [1, 4, 5, 8] {
                 samples[i].body = 4;
             }
             let mut diag = Counters::new();
-            let tracks = Movement(samples).tracks(&players, hz, &[], &[], &mut diag);
+            let tracks =
+                Movement(samples).tracks(&players, &Classes::default(), hz, &[], &[], &mut diag);
             let [track] = tracks.as_slice() else { panic!() };
             assert_eq!(diag["duplicateTimes"], 2);
             assert!(
@@ -287,28 +388,63 @@ mod tests {
                     [300., 0., distance, 0., 0.]
                 });
             }
-            assert!(sample(&mut samples, 1, &[40, 69, 0, 95, 69], &mut d).is_empty());
+            assert!(sample(&mut samples, 1, &[40, 69, 0, 95, 69], &[], &mut d).is_empty());
             assert!(samples.iter().map(|s| s.t).eq(expected.iter().copied()));
         }
     }
 
-    #[test]
-    fn exact_reset_and_tied_correction_keep_cuts_without_inventing_a_track() {
+    fn moves(times: &[u32], body: u32) -> Vec<Move> {
+        times
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| Move {
+                t,
+                body,
+                packet: Some(10 + i as u32),
+                pose: Some([i as f32; 5]),
+            })
+            .collect()
+    }
+    fn fixture() -> (Players, Classes, lives::Call) {
         let history = lives::tests::collect(crate::wire::Route::ResetForRespawn, "").unwrap();
+        let mut call = history.calls()[0];
+        call.position.source.time_ms = 100;
+        call.position.source.packet_id = 10;
+        let lives::Event::Reset(v) = &mut call.event else {
+            panic!()
+        };
+        v.translation = [1. + f64::EPSILON, 2., 3.];
         let players = Players {
             states: BTreeMap::from([(8, 1)]),
             bodies: BTreeMap::from([(6, 1), (2, 1)]),
             ..Default::default()
         };
+        let mut classes = Classes::default();
+        classes.observe(&[crate::ActorRecord {
+            actor_net_guid: 6,
+            event: "open",
+            class_path: Some(
+                crate::gameplay::classes::Agent::Grenadier
+                    .character_class()
+                    .into(),
+            ),
+            ..Default::default()
+        }]);
+        (players, classes, call)
+    }
+
+    #[test]
+    fn exact_reset_and_tied_correction_keep_cuts_without_inventing_a_track() {
+        let (players, classes, reset) = fixture();
         let mut d = Counters::new();
         assert!(
             Movement::default()
-                .tracks(&players, 12, &[], history.calls(), &mut d)
+                .tracks(&players, &classes, 12, &[], &[reset], &mut d)
                 .is_empty()
         );
         assert_eq!(d["resetWithoutTrack"], 1);
         let make = |time_ms, translation| {
-            let mut call = history.calls()[0];
+            let mut call = reset;
             call.position.source.time_ms = time_ms;
             let lives::Event::Reset(v) = &mut call.event else {
                 panic!()
@@ -325,18 +461,140 @@ mod tests {
             unknown,
             make(40, [-50000., 3., -49900.]),
         ];
-        let mut moves = rows(&[0, 20, 20, 30, 50]);
-        moves[0].body = 6;
-        let tracks = Movement(moves).tracks(&players, 1, &[], &calls, &mut d);
+        let m = moves(&[0, 15, 20, 20, 30, 50], 6);
+        let tracks = Movement(m).tracks(&players, &classes, 1, &[], &calls, &mut d);
         let [track] = tracks.as_slice() else { panic!() };
         assert_eq!(track.cuts, [10, 20]);
-        assert_eq!(track.respawn_poses(), 2);
+        assert_eq!(track.gaps, [40]);
+        assert_eq!(track.respawn_poses(), 1);
         assert_eq!(track.samples[1].pose.values()[0], exact);
-        assert_eq!(track.samples[2].pose.values(), [2.; 5]);
-        assert_eq!(track.samples[2].body, 2);
-        assert_eq!(d["duplicateTimes"], 2);
+        assert_eq!(track.samples[3].pose.values(), [3.; 5]);
+        assert_eq!(track.samples[3].body, 6);
+        assert_eq!(d["duplicateTimes"], 1);
+        assert_eq!(d["resetCorrections"], 1);
         assert_eq!(d["parkedReset"], 1);
         assert_eq!(d["unknownReset"], 1);
+    }
+
+    #[test]
+    fn same_tick_move_is_a_cut_but_never_an_inserted_transform() {
+        let (players, classes, reset) = fixture();
+        for hz in [0, 1, 12] {
+            let mut d = Counters::new();
+            let m = moves(&[0, 100, 100, 130], 6);
+            let tracks = Movement(m).tracks(&players, &classes, hz, &[], &[reset], &mut d);
+            let [track] = tracks.as_slice() else { panic!() };
+            assert_eq!(track.cuts, [100]);
+            assert!(track.gaps.is_empty());
+            assert_eq!(track.respawn_poses(), 0);
+            assert_eq!(track.samples[1].pose.values(), [2.; 5]);
+            assert_eq!(d["duplicateTimes"], 1);
+            assert_eq!(d["resetCorrections"], 1);
+        }
+    }
+
+    #[test]
+    fn first_move_in_the_same_life_confirms_only_through_480_ms() {
+        for (case, time, insert) in [
+            ("limit", 580, true),
+            ("late", 581, false),
+            ("no move", 0, false),
+            ("other body", 150, false),
+            ("parked first", 150, false),
+            ("new reset", 150, false),
+            ("before close", 150, true),
+            ("at close", 150, false),
+            ("after close", 150, false),
+            ("reopened", 150, false),
+        ] {
+            for hz in [0, 1] {
+                let (players, mut classes, r) = fixture();
+                let mut calls = vec![r];
+                let mut m = moves(&[0, time, 700], 6);
+                match case {
+                    "no move" => m.truncate(1),
+                    "other body" => m[1].body = 2,
+                    "parked first" => m[1].pose = None,
+                    "new reset" => {
+                        let mut r = r;
+                        r.position.source.time_ms = time;
+                        calls.push(r);
+                    }
+                    "before close" | "at close" | "after close" | "reopened" => {
+                        let close = crate::ActorRecord {
+                            actor_net_guid: 6,
+                            event: "close",
+                            time_ms: if case == "reopened" { 130 } else { time },
+                            packet_id: match case {
+                                "before close" => 12,
+                                "at close" => 11,
+                                _ => 10,
+                            },
+                            ..Default::default()
+                        };
+                        classes.observe(&[close]);
+                        if case == "reopened" {
+                            classes.observe(&[crate::ActorRecord {
+                                actor_net_guid: 6,
+                                event: "open",
+                                time_ms: 140,
+                                packet_id: 11,
+                                class_path: Some(
+                                    crate::gameplay::classes::Agent::Grenadier
+                                        .character_class()
+                                        .into(),
+                                ),
+                                ..Default::default()
+                            }]);
+                        }
+                    }
+                    _ => (),
+                }
+                let mut d = Counters::new();
+                let tracks = Movement(m).tracks(&players, &classes, hz, &[], &calls, &mut d);
+                let [track] = tracks.as_slice() else { panic!() };
+                assert_eq!(track.respawn_poses(), u64::from(insert), "{case} {hz}");
+                assert_eq!(track.cuts.contains(&100), insert, "{case} {hz}");
+                let json = serde_json::to_value(track).unwrap();
+                if insert {
+                    assert_eq!(track.samples[1].t, 100);
+                    assert_eq!(track.samples[1].pose.values()[0], 1. + f64::EPSILON);
+                    assert!(json.get("gaps").is_none());
+                } else {
+                    assert_eq!(json["gaps"], serde_json::json!([100]));
+                    assert!(!track.samples.iter().any(|s| s.t == 100));
+                    assert_eq!(d["resetGaps"], 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_or_unordered_ties_cannot_supply_or_block_later_corroboration() {
+        let (players, classes, r) = fixture();
+        for (packet, reason) in [
+            (None, "unorderedResetSamples"),
+            (Some(9), "previousLifeSamples"),
+        ] {
+            for later in [false, true] {
+                let mut m = moves(&[0, 100, 101], 6);
+                m[1].packet = packet;
+                if !later {
+                    m.pop();
+                }
+                let mut d = Counters::new();
+                let tracks = Movement(m).tracks(&players, &classes, 1, &[], &[r], &mut d);
+                let [track] = tracks.as_slice() else { panic!() };
+                assert_eq!(track.respawn_poses(), u64::from(later));
+                assert_eq!(track.gaps.contains(&100), !later);
+                assert_eq!(d[reason], 1);
+                if later {
+                    assert_eq!(track.samples[1].pose.values()[0], 1. + f64::EPSILON);
+                } else {
+                    assert_eq!(track.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]
@@ -387,7 +645,7 @@ mod tests {
             bodies: BTreeMap::from([(2, 1)]),
             ..Default::default()
         };
-        let tracks = m.tracks(&players, 0, &[], &[], &mut d);
+        let tracks = m.tracks(&players, &Classes::default(), 0, &[], &[], &mut d);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].len(), 2);
         assert_eq!(d["parked"], 1);
@@ -400,6 +658,7 @@ mod tests {
         let t = Track {
             p: 1,
             cuts: Vec::new(),
+            gaps: Vec::new(),
             samples: vec![Sample {
                 t: 7,
                 body: 2,
@@ -411,6 +670,7 @@ mod tests {
         assert_eq!(json["samples"][0].as_u64(), Some(7));
         assert_eq!(json["samples"][1].as_f64(), Some(f64::from(0.1_f32)));
         assert!(json.get("cuts").is_none());
+        assert!(json.get("gaps").is_none());
         assert!(!spatial(f64::NAN));
         assert!(!spatial(f64::INFINITY));
         assert!(!spatial(9_007_199_254_740_992.));
