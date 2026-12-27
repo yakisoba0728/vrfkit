@@ -5,6 +5,8 @@ the raw parent can contain an account identifier, even on a failed decode.
 """
 from __future__ import annotations
 
+from contextlib import closing
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -97,10 +99,19 @@ class Stream:
             return "body"
         return None
 
+    def publish(self, export, emit, *collect):
+        with closing(self.records(export, *collect)) as records:
+            for name, row in records:
+                emit(name, row)
+
     def records(self, export, *collect):
         routes = self.phase_decoder.routes.keys() | self.samples.routes.keys()
         mask = _mask(routes, self.people is not None)
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
+        with closing(iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect)) as rows:
+            yield from self._records(rows)
+
+    def _records(self, rows):
+        for i, row in rows:
             role = self._role(row)
             if role == "cast":
                 self.casts.append((i, row))

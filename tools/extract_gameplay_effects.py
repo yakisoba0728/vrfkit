@@ -290,10 +290,6 @@ def main_changes(directory):
                for item in w["delta"]["changed_items"])
 
 
-def write(export, stage):
-    return _write(export, stage, None)
-
-
 def _write(export, stage, pending):
     manifest = load_manifest(export)
     build = manifest["replay_build"]

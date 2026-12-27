@@ -107,8 +107,7 @@ class Outcomes(Report):
         for event in rounds.starts:
             self.emit("rounds", event)
         pending = health.pending_calls(self.stream.roster, PENDING_LIMIT)
-        for name, record in self.stream.records(export, pending):
-            self.emit(name, record)
+        self.stream.publish(export, self.emit, pending)
         timeline, game = self._phase(rounds)
         changes = self._casts(timeline, game)
         root = stage / "health"

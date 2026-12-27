@@ -450,10 +450,6 @@ def _extract(export_dir: Path, out_dir: Path, collect) -> dict:
                          prefix=".ground-volumes-")
 
 
-def write(export_dir: Path, stage: Path) -> dict:
-    return _write(export_dir, stage, None)
-
-
 def _write(export_dir: Path, stage: Path, collect) -> dict:
     """Write items and windows into `stage`; return the receipt."""
     manifest = load_manifest(export_dir)

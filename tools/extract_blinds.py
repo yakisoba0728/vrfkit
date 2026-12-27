@@ -56,8 +56,7 @@ class Report(StreamReport):
             self.emit("rounds", start)
         signals = BodySignals(stream.roster)
         respawns = PendingRows(signals.life_mask())
-        for name, row in stream.records(export, respawns, *collect):
-            self.emit(name, row)
+        stream.publish(export, self.emit, respawns, *collect)
         timeline = None
         if all(r["status"] == "decoded" for r in stream.phase_rows):
             try:
