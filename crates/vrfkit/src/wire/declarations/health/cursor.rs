@@ -1,7 +1,7 @@
 //! Match the retained rows against the original, possibly unaligned RPC.
 //! A permissively emitted prefix is never a complete health observation.
 
-use super::super::{argument, code, declares, matches_payload, payload, same_source};
+use super::super::{argument, code, declares, payload, same_source};
 use super::{Call, Change, Error, FVector, FieldRecord, Signature, Update, require};
 use std::fmt::Write;
 use vrf_bitio::BitReader;
@@ -79,7 +79,7 @@ impl<'a, 'p> Cursor<'a, 'p> {
             || !self
                 .reader
                 .sub_reader(u64::from(width))
-                .is_ok_and(|p| matches_payload(p, raw, width))
+                .is_ok_and(|p| p.matches_remaining(raw, width.into()))
         {
             return Err(Error::Health);
         }

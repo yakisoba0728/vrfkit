@@ -6,7 +6,7 @@ use super::{
     Target, Update, Values, Write, sources::Accounts,
 };
 use crate::gameplay::{actors::Actors, roster};
-use crate::wire::{health, matches_payload};
+use crate::wire::health;
 use crate::{FieldRecord, PacketSchema};
 use std::sync::Arc;
 use vrf_bitio::BitReader;
@@ -360,7 +360,7 @@ impl<'a> Decoder<'a> {
         let bytes = raw(parent)?;
         let r =
             BitReader::with_bit_len(bytes, parent.bit_count.into()).map_err(|_| Error::Window)?;
-        if !matches_payload(r.clone(), bytes, parent.bit_count) {
+        if !r.matches_remaining(bytes, parent.bit_count.into()) {
             return Err(Error::Window);
         }
         let mut cursor = Cursor {
@@ -507,7 +507,7 @@ impl<'a> Cursor<'a, '_> {
         if !named
             || row.handle != h as u32
             || row.compatible_checksum.is_some()
-            || !matches_payload(window, raw(row)?, row.bit_count)
+            || !window.matches_remaining(raw(row)?, row.bit_count.into())
             || row.value.is_none() != (h == 9)
         {
             return Err(Error::Window);

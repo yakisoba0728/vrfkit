@@ -30,7 +30,7 @@ pub use declarations::health;
 pub(crate) use declarations::location::tests::example_location;
 pub use declarations::location::{FiringParameters, LocationPlay};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
-pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
+pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows};
 use declarations::{Plan, armor, asset, gameplay, hits, location, parameter, property, rift};
 
 use vrf_decode::continuous_effects::SnapshotScope;

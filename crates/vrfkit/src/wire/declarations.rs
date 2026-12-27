@@ -274,19 +274,6 @@ fn argument(
     same_source(first, row) && row.handle == handle && matches_parameter(row, function, signature)
 }
 
-// Compare without allocating another unaligned copy of a potentially
-// large array. The last byte of a retained child is always zero padded.
-pub(crate) fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
-    if body.bits_remaining() != u64::from(bits) || raw.len() != (bits as usize).div_ceil(8) {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    raw.chunks(buf.len()).all(|part| {
-        let n = body.bits_remaining().min(part.len() as u64 * 8);
-        body.copy_bits_to(&mut buf, n).is_ok() && &buf[..part.len()] == part
-    })
-}
-
 fn matches_call(payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
     matches_from(payload, rows, 0)
 }
@@ -311,7 +298,7 @@ fn matches_arguments<'a>(
             || payload.read_minimal_int_packed() != Ok(Some(row.bit_count))
             || !payload
                 .sub_reader(row.bit_count.into())
-                .is_ok_and(|p| matches_payload(p, raw, row.bit_count))
+                .is_ok_and(|p| p.matches_remaining(raw, row.bit_count.into()))
         {
             return false;
         }
