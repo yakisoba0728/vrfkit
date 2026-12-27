@@ -3,10 +3,10 @@ use crate::gameplay::{
     RecordProvenance,
     actors::Actors,
     counters::Reference,
-    tests::{batch, declaration, group},
+    tests::{declaration, group, open as actor_open, packet},
 };
 use crate::groups::{BOMB_PLAYER_STATE, GRENADIER};
-use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 use vrf_schema::NetGuidCache;
 
 fn write(ms: u32, index: u64, value: i32) -> Write {
@@ -119,11 +119,7 @@ fn duplicate_regressing_reordered_or_split_pairs_are_refused() {
 fn open(actor: u32, class: &str) -> ActorRecord {
     ActorRecord {
         packet_id: 1,
-        actor_net_guid: actor,
-        channel_index: actor,
-        event: "open",
-        class_path: Some(class.into()),
-        ..Default::default()
+        ..actor_open(actor, class)
     }
 }
 
@@ -247,12 +243,11 @@ fn use_keeps_the_exact_positions_of_each_declared_binding() {
         spawn: 198,
         ..Default::default()
     };
-    b.records(ReplayRecords {
-        fields: &[state, spawn],
-        actors: &[open(2, GRENADIER), open(4, BOMB_PLAYER_STATE)],
-        schema: PacketSchema(&cache),
-        ..batch(&[], &[])
-    })
+    b.records(packet(
+        &cache,
+        &[open(2, GRENADIER), open(4, BOMB_PLAYER_STATE)],
+        &[state, spawn],
+    ))
     .unwrap();
     assert_eq!(b.links.resolve(&b.stream.actors, 2, 999), None);
     let link = b.links.resolve(&b.stream.actors, 2, 1000).unwrap();
@@ -306,12 +301,7 @@ fn three_declared_slot_bands_validate_actor_property_and_raw_value() {
                 spawn: crate::gameplay::identity::spawn_slot(version),
                 ..Default::default()
             };
-            let result = b.records(ReplayRecords {
-                fields: &rows,
-                schema: PacketSchema(&cache),
-                actors: &[open(2, BOMB_PLAYER_STATE)],
-                ..batch(&[], &[])
-            });
+            let result = b.records(packet(&cache, &[open(2, BOMB_PLAYER_STATE)], &rows));
             assert_eq!(result.is_ok(), mutation == 0);
             if result.is_ok() {
                 let p = &b.history.players[&2];

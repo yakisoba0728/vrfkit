@@ -1,11 +1,10 @@
 use super::source::MEMBERS;
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group, packed, subject};
+use crate::gameplay::tests::{declaration, group, open, packed, packet, sample, subject, unique};
 use crate::groups::{BOMB_PLAYER_STATE as PLAYER, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
-use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 use vrf_schema::{NetFieldExport, NetGuidCache, NetworkGuid};
-use vrf_testkit::{BitWrite, BitWriter, pack, replay_preamble};
+use vrf_testkit::{BitWrite, BitWriter, pack};
 
 const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
 const A: u32 = 2;
@@ -17,13 +16,6 @@ const SECOND: u32 = 300;
 const RED: (Option<&str>, Option<bool>, Option<u8>) = (Some("a"), Some(false), Some(4));
 const OTHER: (Option<&str>, Option<bool>, Option<u8>) = (Some("b"), Some(false), Some(2));
 
-fn unique(digit: &str) -> Vec<u8> {
-    let mut raw = vec![248, 5, 0, 0, 0];
-    raw.extend(b"Riot\0");
-    raw.extend(subject(0, digit).raw_bits.unwrap());
-    raw
-}
-
 struct Fixture {
     cache: NetGuidCache,
     summary: ReplaySummary,
@@ -34,12 +26,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(version: &str) -> Self {
-        let mut summary = ReplayReader
-            .read(&replay_preamble(), |_| Ok::<_, ()>(()))
-            .unwrap();
-        let branch = format!("++Ares-Core+release-{version}");
-        let handle = crate::sink::ArrayRoutePlan::connection_parent(&branch).unwrap();
-        summary.metadata.header.replay_version.branch = branch;
+        let summary = sample(version, &[]);
+        let branch = &summary.metadata.header.replay_version.branch;
+        let handle = crate::sink::ArrayRoutePlan::connection_parent(branch).unwrap();
         let mut cache = NetGuidCache::new();
         group(
             &mut cache,
@@ -60,18 +49,16 @@ impl Fixture {
                 .map(|(i, &(name, crc))| (handle + i as u32, name, crc)),
         );
         group(&mut cache, 3, VIEW, &view);
-        let actors =
-            [(A, PLAYER), (B, PLAYER), (X, VIEW), (Y, VIEW)].map(|(guid, class)| ActorRecord {
-                actor_net_guid: guid,
-                channel_index: guid,
-                class_path: Some(class.into()),
-                event: "open",
-                ..ActorRecord::default()
-            });
+        let actors = vec![
+            open(A, PLAYER),
+            open(B, PLAYER),
+            open(X, VIEW),
+            open(Y, VIEW),
+        ];
         let mut data = Self {
             cache,
             summary,
-            actors: actors.into(),
+            actors,
             rows: Vec::new(),
             handle,
         };
@@ -194,18 +181,13 @@ impl Fixture {
     fn collect(mut self) -> Result<History, Error> {
         let mut builder = Builder::default();
         builder.observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
-        let schema = PacketSchema(&self.cache);
-        builder.observe(&ReplayEvent::Records(ReplayRecords {
-            schema,
-            actors: &self.actors,
-            ..batch(&[], &[])
-        }))?;
+        builder.observe(&ReplayEvent::Records(packet(
+            &self.cache,
+            &self.actors,
+            &[],
+        )))?;
         for fields in self.rows.chunk_by(|a, b| a.packet_id == b.packet_id) {
-            let event = ReplayEvent::Records(ReplayRecords {
-                schema,
-                fields,
-                ..batch(&[], &[])
-            });
+            let event = ReplayEvent::Records(packet(&self.cache, &[], fields));
             if let Err(e) = builder.observe(&event) {
                 assert_eq!(builder.observe(&event), Err(e));
                 assert_eq!(builder.finish(&self.summary), Err(e));
@@ -614,13 +596,7 @@ fn extra_state(f: &mut Fixture, actor: u32, digit: &str, observer: bool) {
     const OBSERVER: &str =
         "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C";
     let class = if observer { OBSERVER } else { PLAYER };
-    f.actors.push(ActorRecord {
-        actor_net_guid: actor,
-        channel_index: actor,
-        class_path: Some(class.into()),
-        event: "open",
-        ..ActorRecord::default()
-    });
+    f.actors.push(open(actor, class));
     f.add_player(actor, digit);
     if observer {
         group(

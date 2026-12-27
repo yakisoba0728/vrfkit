@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    ActorRecord, FieldValue, ReplayReader,
-    gameplay::tests::{batch, empty_snapshot, group_sized},
+    ActorRecord, FieldValue,
+    gameplay::tests::{batch, empty_snapshot, group_sized, sample},
     wire::{ActiveBlinds, Capture},
 };
 use vrf_decode::continuous_effects::Layout;
@@ -359,10 +359,7 @@ fn guide_refresh_needs_both_ids_the_previous_tick_config_class_and_duration() {
 }
 
 fn main_history(rows: &[FieldRecord]) -> Result<History, Error> {
-    let mut summary = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
-    summary.metadata.header.replay_version.branch = BRANCH.into();
+    let mut summary = sample("12.04", &[]);
     let mut b = Builder::default();
     b.observe(&ReplayEvent::Metadata(&summary.metadata))?;
     summary.wire_counts = Some(consume(rows, false, |r| {

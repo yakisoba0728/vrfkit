@@ -1,8 +1,97 @@
 //! Synthetic packet and roster evidence shared across gameplay tests.
 
 use crate::groups::BOMB_PLAYER_STATE;
-use crate::{FieldRecord, FieldValue, MovementProvenance, MovementRecord, ReplayRecords};
+use crate::{
+    ActorRecord, CheckpointIdentity, CheckpointMetadata, FieldRecord, FieldValue,
+    MovementProvenance, MovementRecord, PacketSchema, ReadOptions, ReplayEvent, ReplayReader,
+    ReplayRecords, ReplaySummary,
+    wire::{Observation, Route},
+};
 use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache};
+
+pub(super) fn observed_replay<E: std::fmt::Debug>(
+    routes: &[Route],
+    observe: impl FnMut(ReplayEvent<'_>) -> Result<(), E>,
+) -> ReplaySummary {
+    ReplayReader
+        .read_with_options(
+            &vrf_testkit::replay_preamble(),
+            ReadOptions::default().with_wire_routes(routes),
+            observe,
+        )
+        .unwrap()
+}
+
+pub(super) fn sample(version: &str, routes: &[Route]) -> ReplaySummary {
+    let mut replay = observed_replay(routes, |_| Ok::<_, ()>(()));
+    replay.metadata.header.replay_version.branch = format!("++Ares-Core+release-{version}");
+    replay
+}
+
+pub(super) fn open(id: u32, class: &str) -> ActorRecord {
+    ActorRecord {
+        actor_net_guid: id,
+        channel_index: id,
+        class_path: Some(class.into()),
+        event: "open",
+        ..Default::default()
+    }
+}
+
+pub(super) fn packet<'a>(
+    cache: &'a NetGuidCache,
+    actors: &'a [ActorRecord],
+    fields: &'a [FieldRecord],
+) -> ReplayRecords<'a> {
+    ReplayRecords {
+        schema: PacketSchema(cache),
+        actors,
+        fields,
+        ..batch(&[], &[])
+    }
+}
+
+pub(super) fn count_wire(replay: &mut ReplaySummary, fields: &[FieldRecord], obs: &Observation) {
+    replay
+        .wire_counts
+        .as_mut()
+        .unwrap()
+        .get_mut(obs.route)
+        .observe(&fields[obs.fields.clone()], &obs.value);
+}
+
+pub(super) fn checkpoint() -> CheckpointMetadata {
+    CheckpointMetadata {
+        identity: CheckpointIdentity::new(0, "test"),
+        group: String::new(),
+        metadata: String::new(),
+        time1: 0,
+        time2: 0,
+        archive_size_bytes: 0,
+        trailing_bytes: 0,
+    }
+}
+
+pub(super) fn unique(digit: &str) -> Vec<u8> {
+    let mut raw = vec![0xf8, 5, 0, 0, 0];
+    raw.extend(b"Riot\0");
+    raw.extend(subject(0, digit).raw_bits.unwrap());
+    raw
+}
+
+#[track_caller]
+pub(super) fn refused<E: Copy + std::fmt::Debug + PartialEq>(
+    mut observe: impl FnMut(&ReplayEvent<'_>) -> Result<(), E>,
+    records: ReplayRecords<'_>,
+    summary: &ReplaySummary,
+    expected: E,
+) {
+    assert_eq!(observe(&ReplayEvent::Records(records)), Err(expected));
+    assert_eq!(
+        observe(&ReplayEvent::Metadata(&summary.metadata)),
+        Err(expected)
+    );
+}
 
 pub(crate) fn group(
     cache: &mut NetGuidCache,
@@ -109,7 +198,7 @@ pub(crate) fn subject(guid: u32, digit: &str) -> FieldRecord {
 }
 
 pub(super) fn empty_snapshot(index: u32) -> crate::CheckpointSummary {
-    use crate::{CheckpointEvent, ReadOptions, ReplayEvent, ReplayReader};
+    use crate::CheckpointEvent;
     use vrf_testkit::{
         chunk,
         replay::{checkpoint, checkpoint_tables},
@@ -142,11 +231,7 @@ fn failed_observations_survive_later_callbacks_and_completion() {
         InputTimeline, MatchBuilder, abilities, blinds, connections, economy, effects, firing,
         health, lives, scores, targets, ultimates, weapons,
     };
-    use crate::{ReplayEvent, ReplayReader};
-
-    let mut replay = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
+    let mut replay = observed_replay(&[], |_| Ok::<_, ()>(()));
     replay.non_finite_frame_times = 1;
     let premature = ReplayEvent::Records(batch(&[], &[]));
     let valid = ReplayEvent::Metadata(&replay.metadata);
@@ -208,14 +293,7 @@ fn main_histories_require_one_supported_branch_before_snapshots() {
 #[test]
 fn invalid_frame_clocks_never_supply_gameplay_timestamps() {
     use super::*;
-    let mut replay = ReplayReader
-        .read_with_options(
-            &vrf_testkit::replay_preamble(),
-            ReadOptions::default().with_wire_routes(crate::wire::Route::SUPPORTED),
-            |_| Ok::<_, ()>(()),
-        )
-        .unwrap();
-    replay.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+    let mut replay = sample("13.11", Route::SUPPORTED);
     replay.non_finite_frame_times = 1;
     let metadata = ReplayEvent::Metadata(&replay.metadata);
     macro_rules! check {

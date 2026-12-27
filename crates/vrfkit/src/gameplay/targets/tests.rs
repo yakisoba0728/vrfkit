@@ -1,15 +1,11 @@
 use super::source::{CHILD, CHILDREN, FLAG, ID, PARENT, POINT, POINTS, SEEKER, SKELETAL};
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group, packed};
+use crate::gameplay::tests::{declaration, group, open, packed, packet, sample};
 use crate::{
-    ActorRecord, CheckpointSummary, FieldRecord, FieldValue, NetGuidRecord, PacketSchema,
-    ReplayRecords,
+    ActorRecord, CheckpointSummary, FieldRecord, FieldValue, NetGuidRecord, ReplayRecords,
 };
 use vrf_schema::{NetGuidCache, NetworkGuid};
-use vrf_testkit::replay_preamble;
 
-const BRANCH: &str = "++Ares-Core+release-13.05";
 const POINT_KIND: Kind = Kind::Points {
     point_net_guid: 20_000,
 };
@@ -23,10 +19,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(kind: Kind, actor: u32, id: u8, packet: u32) -> Self {
-        let mut summary = ReplayReader
-            .read(&replay_preamble(), |_| Ok::<_, ()>(()))
-            .unwrap();
-        summary.metadata.header.replay_version.branch = BRANCH.into();
+        let mut summary = sample("13.05", &[]);
         summary.packets = packet + 5;
         let (class, path) = match kind {
             Kind::Skeletal => ("/Game/Characters/Test_PC.Test_PC_C", SKELETAL),
@@ -35,13 +28,10 @@ impl Fixture {
         };
         let channel = 7;
         let open = ActorRecord {
-            actor_net_guid: actor,
             channel_index: channel,
             time_ms: packet * 100,
             packet_id: packet,
-            event: "open",
-            class_path: Some(class.into()),
-            ..ActorRecord::default()
+            ..open(actor, class)
         };
         let mut cache = NetGuidCache::new();
         group(&mut cache, 1, path, &[PARENT, CHILDREN, CHILD, FLAG, ID]);
@@ -117,12 +107,7 @@ impl Fixture {
     }
 
     fn packet(&self) -> ReplayRecords<'_> {
-        ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            fields: &self.fields,
-            actors: &self.actors,
-            ..batch(&[], &[])
-        }
+        packet(&self.cache, &self.actors, &self.fields)
     }
 
     fn observe(&self) -> Result<Builder, Error> {

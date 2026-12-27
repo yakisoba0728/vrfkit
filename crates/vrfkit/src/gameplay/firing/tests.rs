@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
-    ActorRecord, ReplayReader,
+    ActorRecord,
     gameplay::{
         RosterBuilder,
         classes::Category,
-        tests::{batch, declaration, subject},
+        tests::{batch, declaration, open, sample, subject},
     },
     groups::{BOMB_PLAYER_STATE, JANUS_CONTROLLER, REPLAY_CONTROLLER},
     wire::{Counts, Routes, example_location},
@@ -21,17 +21,12 @@ pub(crate) fn recorded(case: &str) -> Result<History, Error> {
 }
 
 fn build(mut builder: Builder, case: &str) -> Result<History, Error> {
-    let mut summary = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
-    summary.metadata.header.replay_version.branch = format!(
-        "++Ares-Core+release-{}",
-        match case {
-            "branch" => "12.99",
-            "unsupported" => "13.00",
-            _ => "12.06",
-        }
-    );
+    let version = match case {
+        "branch" => "12.99",
+        "unsupported" => "13.00",
+        _ => "12.06",
+    };
+    let mut summary = sample(version, &[]);
     builder.observe(&ReplayEvent::Metadata(&summary.metadata))?;
     let mut actors = Vec::new();
     let gun = Agent::Deadeye
@@ -54,15 +49,12 @@ fn build(mut builder: Builder, case: &str) -> Result<History, Error> {
             _ => path,
         };
         actors.push(ActorRecord {
-            actor_net_guid: id,
             channel_index: if case == "channel" && id == 4 {
                 8
             } else {
                 channel
             },
-            class_path: Some(class.into()),
-            event: "open",
-            ..Default::default()
+            ..open(id, class)
         });
     }
     let (mut fields, mut obs) = example_location(

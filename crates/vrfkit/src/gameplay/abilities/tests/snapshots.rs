@@ -18,15 +18,7 @@ fn snapshot_with(
         (f.actors.as_slice(), &f.fields[..split]),
         (&[][..], &f.fields[split..]),
     ] {
-        reader.observe(
-            &summary.metadata,
-            ReplayRecords {
-                schema: PacketSchema(&f.cache),
-                fields,
-                actors,
-                ..batch(&[], &[])
-            },
-        )?;
+        reader.observe(&summary.metadata, packet(&f.cache, actors, fields))?;
     }
     adjust(&mut summary);
     reader.finish(&summary)

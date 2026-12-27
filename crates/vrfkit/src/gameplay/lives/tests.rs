@@ -1,17 +1,14 @@
 use super::*;
 use crate::{
-    ActorRecord, FieldRecord, PacketSchema, ReplayReader,
-    gameplay::tests::{batch, declaration, group},
+    ActorRecord, FieldRecord,
+    gameplay::tests::{declaration, group, open, packet, sample},
     groups::{BOMB_GAME_STATE, BOMB_PLAYER_STATE},
     wire::example_spawn,
 };
 use vrf_schema::NetGuidCache;
 
 pub(crate) fn collect(route: Route, case: &str) -> Result<History, Error> {
-    let mut summary = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
-    summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+    let mut summary = sample("13.11", &[]);
     let mut builder = Builder::default();
     builder.observe(&ReplayEvent::Metadata(&summary.metadata))?;
     let (mut args, mut obs) = example_spawn(
@@ -42,11 +39,8 @@ pub(crate) fn collect(route: Route, case: &str) -> Result<History, Error> {
         (10, BOMB_PLAYER_STATE),
     ]
     .map(|(id, path)| ActorRecord {
-        actor_net_guid: id,
         channel_index: if id == 4 { 3 } else { id },
-        class_path: Some(path.into()),
-        event: "open",
-        ..Default::default()
+        ..open(id, path)
     });
     let spawn = |id, body| FieldRecord {
         handle: 198,
@@ -89,11 +83,9 @@ pub(crate) fn collect(route: Route, case: &str) -> Result<History, Error> {
         _ => (),
     }
     let records = ReplayRecords {
-        schema: PacketSchema(&cache),
         wire_routes: counts.routes,
         wire_values: Some(&[]),
-        actors: &actors,
-        ..batch(&[], &[])
+        ..packet(&cache, &actors, &[])
     };
     builder.observe(&ReplayEvent::Records(records))?;
     builder.observe(&ReplayEvent::Records(ReplayRecords {

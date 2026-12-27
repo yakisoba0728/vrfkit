@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayReader,
-    gameplay::tests::{batch, group, packed},
+    ActorRecord, FieldRecord, FieldValue,
+    gameplay::tests::{group, open as actor_open, packed, packet as records, sample},
 };
 use vrf_schema::{NetGuidCache, NetworkGuid};
 
@@ -23,11 +23,7 @@ fn open(packet_id: u32, actor: u32, path: &str) -> ActorRecord {
     ActorRecord {
         time_ms: 300,
         packet_id,
-        event: "open",
-        actor_net_guid: actor,
-        channel_index: actor,
-        class_path: Some(path.into()),
-        ..Default::default()
+        ..actor_open(actor, path)
     }
 }
 
@@ -55,10 +51,7 @@ fn row(actor: &ActorRecord, prop: (u32, &str, u32), guid: u32) -> FieldRecord {
 }
 
 fn read(slot: Slot, change: &str) -> Result<History, Error> {
-    let mut summary = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
-    summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+    let mut summary = sample("13.11", &[]);
     let ability = path(slot, Category::Ability);
     let weapon = path(slot, Category::AbilityWeapon);
     let mut cache = NetGuidCache::new();
@@ -78,12 +71,7 @@ fn read(slot: Slot, change: &str) -> Result<History, Error> {
         summary.actor_rows += actors.len() as u64;
         summary.field_rows += fields.len() as u64;
         summary.packets += 1;
-        builder.observe(&ReplayEvent::Records(ReplayRecords {
-            schema: PacketSchema(&cache),
-            actors,
-            fields,
-            ..batch(&[], &[])
-        }))
+        builder.observe(&ReplayEvent::Records(records(&cache, actors, fields)))
     };
     let a = open(0, 4, ability);
     let other = open(0, 160, weapon);

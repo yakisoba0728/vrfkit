@@ -165,11 +165,12 @@ fn require_a_complete_read_with_ordered_rounds_and_all_selected_routes() {
         wire_values: Some(&[]),
         ..batch(&[], &[])
     };
-    assert_eq!(
-        builder.observe(&ReplayEvent::Records(records)),
-        Err(Error::Incomplete)
+    refused(
+        |event| builder.observe(event),
+        records,
+        &f.summary,
+        Error::Incomplete,
     );
-    assert_eq!(builder.observe(&metadata), Err(Error::Incomplete));
     assert_eq!(builder.finish(&f.summary), Err(Error::Incomplete));
     let h = Fixture::new().collect().unwrap();
     assert_eq!(h.coverage, Coverage::default());

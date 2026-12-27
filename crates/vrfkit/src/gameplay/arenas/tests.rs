@@ -1,6 +1,6 @@
 use super::*;
-use crate::gameplay::tests::{batch, group};
-use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema};
+use crate::gameplay::tests::{batch, group, open, packet};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 use source::{ALIASES, ARENA, COMPONENT, COVER, NAMES};
 use vrf_schema::{NetGuidCache, NetworkGuid};
 use vrf_testkit::{BitWrite, BitWriter};
@@ -11,13 +11,9 @@ const PARENT: u32 = 200;
 
 fn actor(id: u32, path: &str, p: u32) -> ActorRecord {
     ActorRecord {
-        event: "open",
-        class_path: Some(path.into()),
         packet_id: p,
         time_ms: p,
-        actor_net_guid: id,
-        channel_index: id,
-        ..Default::default()
+        ..open(id, path)
     }
 }
 
@@ -175,12 +171,7 @@ fn collect(change: &str) -> Result<Vec<Arena>, Error> {
         (&child_actors, &child_rows),
         (&[][..], &later),
     ] {
-        let records = ReplayRecords {
-            schema: PacketSchema(&cache),
-            actors,
-            fields,
-            ..batch(&[], &[])
-        };
+        let records = packet(&cache, actors, fields);
         n += fields.len() as u64;
         if let Err(e) = builder.observe(records) {
             assert_eq!(builder.observe(batch(&[], &[])), Err(e));

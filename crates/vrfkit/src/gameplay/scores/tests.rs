@@ -1,7 +1,10 @@
 //! Synthetic witnesses use the same clock for independent calls and writes.
 
 use super::*;
-use crate::gameplay::RecordProvenance;
+use crate::gameplay::{
+    RecordProvenance,
+    tests::{batch, declaration, group, observed_replay, open, packet, refused},
+};
 use crate::wire::health::{Assist, AssistValues, FVector};
 
 fn at(actor: u32, field_row_ordinal: u64) -> Position {
@@ -339,11 +342,8 @@ fn class_and_outer_disambiguate_the_two_damage_exceptions() {
 
 #[test]
 fn loss_of_either_damage_route_and_repeated_metadata_poison_the_builder() {
-    use crate::gameplay::tests::batch;
-    use crate::{ReplayReader, ReplayRecords};
-    let summary = ReplayReader
-        .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
-        .unwrap();
+    use crate::ReplayRecords;
+    let summary = observed_replay(&[], |_| Ok::<_, ()>(()));
     let metadata = ReplayEvent::Metadata(&summary.metadata);
     let mut b = Builder::default();
     b.observe(&metadata).unwrap();
@@ -360,11 +360,12 @@ fn loss_of_either_damage_route_and_repeated_metadata_poison_the_builder() {
             wire_values: Some(&[]),
             ..batch(&[], &[])
         };
-        assert_eq!(
-            b.observe(&ReplayEvent::Records(records)),
-            Err(Error::MissingWire)
+        refused(
+            |event| b.observe(event),
+            records,
+            &summary,
+            Error::MissingWire,
         );
-        assert_eq!(b.observe(&metadata), Err(Error::MissingWire));
         assert_eq!(b.finish(&summary, Origin::Zero), Err(Error::MissingWire));
     }
 }
@@ -373,13 +374,7 @@ fn loss_of_either_damage_route_and_repeated_metadata_poison_the_builder() {
 fn route_coverage_must_match_even_with_both_routes_selected() {
     for drift in [None, Some(Route::DamageBase), Some(Route::DamagePoint)] {
         let mut builder = Builder::default();
-        let mut summary = crate::ReplayReader
-            .read_with_options(
-                &vrf_testkit::replay_preamble(),
-                ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
-                |event| builder.observe(&event),
-            )
-            .unwrap();
+        let mut summary = observed_replay(Builder::WIRE_ROUTES, |event| builder.observe(&event));
         if let Some(route) = drift {
             summary
                 .wire_counts
@@ -443,9 +438,8 @@ fn each_credit_must_fall_strictly_between_the_adjacent_writes() {
 
 #[test]
 fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() {
-    use crate::gameplay::tests::{batch, declaration, group};
     use crate::groups::BOMB_PLAYER_STATE;
-    use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+    use crate::{ActorRecord, FieldRecord, FieldValue, ReplayRecords};
     use vrf_schema::{NetGuidCache, NetworkGuid};
 
     const SCORE: &str = "/Script/ShooterGame.PlayerScoreComponent";
@@ -472,11 +466,7 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
             }
             let actor = ActorRecord {
                 packet_id: 1,
-                actor_net_guid: 4,
-                channel_index: 4,
-                event: "open",
-                class_path: Some(BOMB_PLAYER_STATE.into()),
-                ..ActorRecord::default()
+                ..open(4, BOMB_PLAYER_STATE)
             };
             let pointer = FieldRecord {
                 handle: slot,
@@ -505,12 +495,9 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
                 ..Default::default()
             };
             let result = b.records(ReplayRecords {
-                schema: PacketSchema(&cache),
-                fields: &fields,
-                actors: &[actor],
                 wire_routes: Routes::only(Builder::WIRE_ROUTES),
                 wire_values: Some(&[]),
-                ..batch(&[], &[])
+                ..packet(&cache, &[actor], &fields)
             });
             let expected = match mutation {
                 0 => Ok(()),
@@ -537,13 +524,12 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
 
 #[test]
 fn prior_opposition_needs_reciprocal_victim_and_two_earlier_owned_teams() {
-    use crate::gameplay::tests::{batch, declaration, group};
     use crate::groups::{BOMB_PLAYER_STATE as STATE, GRENADIER};
     use crate::wire::{
         Observation, Value,
         health::{Call, Update},
     };
-    use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+    use crate::{ActorRecord, FieldRecord, FieldValue, ReplayRecords};
     use vrf_schema::{NetGuidCache, NetworkGuid};
 
     const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
@@ -557,12 +543,8 @@ fn prior_opposition_needs_reciprocal_victim_and_two_earlier_owned_teams() {
     group(&mut cache, 2, GRENADIER, &[(14, "PlayerState", 3964024390)]);
     group(&mut cache, 3, TEAM, &[(2, "241", 965928656)]);
     let actors = [(2, STATE), (10, STATE), (210, GRENADIER)].map(|(id, class)| ActorRecord {
-        event: "open",
-        actor_net_guid: id,
-        channel_index: id,
         packet_id: 1,
-        class_path: Some(class.into()),
-        ..Default::default()
+        ..open(id, class)
     });
     let team = |state, code| FieldRecord {
         handle: 2,
@@ -657,12 +639,9 @@ fn prior_opposition_needs_reciprocal_victim_and_two_earlier_owned_teams() {
             ..Default::default()
         };
         let result = b.records(ReplayRecords {
-            schema: PacketSchema(&cache),
-            fields: &fields,
-            actors: &actors,
             wire_routes: Routes::only(Builder::WIRE_ROUTES),
             wire_values: Some(&[call]),
-            ..batch(&[], &[])
+            ..packet(&cache, &actors, &fields)
         });
         if case == "foreign" {
             assert_eq!(result, Err(Error::Binding { row: 2 }));

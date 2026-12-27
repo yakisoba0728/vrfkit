@@ -1,12 +1,10 @@
 use super::*;
-use crate::gameplay::tests::{batch, declaration, group, subject};
+use crate::gameplay::tests::{batch, declaration, group, packet, refused, sample, subject};
 use crate::groups::{BOMB_PLAYER_STATE as PLAYER, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
-use crate::{
-    ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema, ReplayReader, ReplayRecords,
-};
+use crate::{ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema};
 use vrf_container::parse_event_chunk;
 use vrf_schema::NetGuidCache;
-use vrf_testkit::{BitWrite, BitWriter, add_f32, add_fstring, add_u32, replay_preamble};
+use vrf_testkit::{BitWrite, BitWriter, add_f32, add_fstring, add_u32};
 
 const MONEY: &str = "/Script/ShooterGame.MoneyManagementComponent";
 const PURCHASE: &str = "/Script/ShooterGame.PurchasedItemComponent";
@@ -56,10 +54,7 @@ fn owner(actor: u32, controller: u32, time_ms: u32) -> FieldRecord {
 
 impl Fixture {
     fn new(version: &str, parent: u32) -> Self {
-        let mut replay = ReplayReader
-            .read(&replay_preamble(), |_| Ok::<_, ()>(()))
-            .unwrap();
-        replay.metadata.header.replay_version.branch = format!("++Ares-Core+release-{version}");
+        let replay = sample(version, &[]);
         let mut cache = NetGuidCache::new();
         group(&mut cache, 1, PLAYER, &[OWNER]);
         group(&mut cache, 2, EQUIPMENT, &[OWNER]);
@@ -211,12 +206,11 @@ impl Fixture {
         self.replay.field_rows = self.rows.len() as u64;
         self.replay.actor_rows = self.actors.len() as u64;
         b.observe(&ReplayEvent::Metadata(&self.replay.metadata))?;
-        b.observe(&ReplayEvent::Records(ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            fields: &self.rows,
-            actors: &self.actors,
-            ..batch(&[], &[])
-        }))?;
+        b.observe(&ReplayEvent::Records(packet(
+            &self.cache,
+            &self.actors,
+            &self.rows,
+        )))?;
         for body in &self.events {
             b.observe(&ReplayEvent::ContainerEvent(
                 parse_event_chunk(body).unwrap(),
@@ -439,11 +433,12 @@ fn an_unknown_branch_or_mismatched_summary_cannot_publish_a_partial_history() {
     let f = Fixture::recent();
     let metadata = ReplayEvent::Metadata(&f.replay.metadata);
     let mut b = Builder::default();
-    assert_eq!(
-        b.observe(&ReplayEvent::Records(batch(&[], &[]))),
-        Err(Error::Incomplete)
+    refused(
+        |event| b.observe(event),
+        batch(&[], &[]),
+        &f.replay,
+        Error::Incomplete,
     );
-    assert_eq!(b.observe(&metadata), Err(Error::Incomplete));
     assert_eq!(b.finish(&f.replay), Err(Error::Incomplete));
     let mut b = Builder::default();
     b.observe(&metadata).unwrap();

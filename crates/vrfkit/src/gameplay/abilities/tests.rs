@@ -7,17 +7,18 @@ mod snapshots;
 mod windows;
 
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group, subject};
+use crate::gameplay::tests::{
+    batch, count_wire, declaration, group, open as actor, packet, refused, sample, subject, unique,
+};
 use crate::groups::{ARES_INVENTORY, BOMB_PLAYER_STATE as STATE};
 use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 use crate::wire::{self, Observation, Routes, Value};
-use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 use vrf_bitio::BitReader;
 use vrf_container::parse_event_chunk;
 use vrf_net::field::FieldSink;
 use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache, NetworkGuid};
-use vrf_testkit::{BitWrite, BitWriter, pack, replay_preamble, unpack};
+use vrf_testkit::{BitWrite, BitWriter, pack, unpack};
 
 const HERO: &str = "/Game/Characters/Vampire/Vampire_PC.Vampire_PC_C";
 const ABILITY: &str =
@@ -116,16 +117,6 @@ fn target(n: f32) -> BitWriter {
     one(13, one(18, one(20, amount(n))))
 }
 
-fn actor(id: u32, class: &str) -> ActorRecord {
-    ActorRecord {
-        actor_net_guid: id,
-        channel_index: id,
-        class_path: Some(class.into()),
-        event: "open",
-        ..Default::default()
-    }
-}
-
 fn field(actor: u32, class: &str, (h, name, crc): (u32, &str, u32), value: u32) -> FieldRecord {
     FieldRecord {
         group_path: class.into(),
@@ -137,12 +128,8 @@ fn field(actor: u32, class: &str, (h, name, crc): (u32, &str, u32), value: u32) 
 }
 
 fn account(state: u32, digit: &str) -> FieldRecord {
-    let row = subject(state, digit);
-    let mut raw = vec![0xf8, 5, 0, 0, 0];
-    raw.extend(b"Riot\0");
-    raw.extend(row.raw_bits.unwrap());
     FieldRecord {
-        raw_bits: Some(raw.into()),
+        raw_bits: Some(unique(digit).into()),
         value: FieldValue::None,
         bit_count: 408,
         ..field(state, STATE, (20, "UniqueId", 1496955607), 0)
@@ -181,14 +168,7 @@ impl Fixture {
         Self::schema(|_| {})
     }
     fn schema(edit: impl FnOnce(&mut NetFieldExportGroup)) -> Self {
-        let mut summary = ReplayReader
-            .read_with_options(
-                &replay_preamble(),
-                ReadOptions::default().with_wire_routes(contexts::Builder::WIRE_ROUTES),
-                |_| Ok::<_, ()>(()),
-            )
-            .unwrap();
-        summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+        let summary = sample("13.11", contexts::Builder::WIRE_ROUTES);
         let mut cache = NetGuidCache::new();
         let mut stats = NetFieldExportGroup::new(window::GROUP.into(), 1, 25);
         for handle in 2..=20 {
@@ -276,12 +256,9 @@ impl Fixture {
         observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
         let first = self.actors.partition_point(|a| a.packet_id == 0);
         let records = ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            actors: &self.actors[..first],
-            fields: &self.fields,
             wire_routes: Routes::only(contexts::Builder::WIRE_ROUTES),
             wire_values: Some(&self.calls),
-            ..batch(&[], &[])
+            ..packet(&self.cache, &self.actors[..first], &self.fields)
         };
         let event = ReplayEvent::Records(records);
         if let Err(e) = observe(&event) {
@@ -303,12 +280,7 @@ impl Fixture {
             ))?;
         }
         for obs in &self.calls {
-            self.summary
-                .wire_counts
-                .as_mut()
-                .unwrap()
-                .get_mut(obs.route)
-                .observe(&self.fields[obs.fields.clone()], &obs.value);
+            count_wire(&mut self.summary, &self.fields, obs);
         }
         self.summary.field_rows = self.fields.len() as u64;
         self.summary.actor_rows = self.actors.len() as u64;
