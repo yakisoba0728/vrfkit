@@ -1,7 +1,10 @@
-import shutil
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from unittest import mock
 from support import REPO, TempDirTestCase, run_cli
 import check_ascii
@@ -16,7 +19,35 @@ def isolated_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"PYTHONIOENCODING": "utf-8"}
 
 
+def remove_repository(directory):
+    # A Windows console can briefly retain its child's working directory.
+    for delay in (0.02, 0.1, 0.5, 1.0):
+        try:
+            directory.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32):
+                raise
+        time.sleep(delay)
+    directory.cleanup()
+
+
+def stage_fixture(repository, *files):
+    git = ["git", "-C", str(repository), "-c", "core.autocrlf=false"]
+    for args in (["init", "--quiet"], ["add", "--", *files]):
+        subprocess.run([*git, *args], env=isolated_env(), check=True)
+
+
 class CheckAsciiTests(TempDirTestCase):
+    def repository(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(remove_repository, temp)
+        root = Path(temp.name).resolve()
+        (root / "tools").mkdir()
+        checker = root / "tools" / "check_ascii.py"
+        shutil.copyfile(SCRIPT, checker)
+        return root, checker
+
     def run_checker(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(SCRIPT), *arguments],
@@ -31,6 +62,22 @@ class CheckAsciiTests(TempDirTestCase):
     def test_inherited_repository_settings_do_not_redirect_a_temporary_git_index(self):
         with mock.patch.dict(os.environ, GIT_DIR="unrelated", GIT_INDEX_FILE="other"):
             self.assertFalse(any(key.startswith("GIT_") for key in isolated_env()))
+
+    def test_repository_cleanup_retries_transient_locks_and_propagates_persistent_errors(self):
+        for code, permanent in ((5, False), (32, False), (32, True), (None, True)):
+            with self.subTest(code=code, permanent=permanent), mock.patch.object(time, "sleep") as wait:
+                failure = PermissionError("locked repository")
+                failure.winerror = code
+                directory = mock.Mock()
+                directory.cleanup.side_effect = failure if permanent else [failure, None]
+                if permanent:
+                    with self.assertRaises(PermissionError) as error:
+                        remove_repository(directory)
+                    self.assertIs(error.exception, failure)
+                else:
+                    remove_repository(directory)
+                self.assertEqual(wait.called, code is not None)
+                self.assertEqual(directory.cleanup.call_count, wait.call_count + 1)
 
     def test_failed_enumeration_and_reads_are_check_errors(self):
         missing = self.tmp() / "absent.rs"
@@ -49,9 +96,7 @@ class CheckAsciiTests(TempDirTestCase):
             self.assertIn("cannot read Rust source", err)
 
     def test_default_check_uses_full_repository_from_nested_directory(self):
-        """Run from a nested crate, the checker must still scan the whole repo.
-        The count is derived from `git ls-files`, not a literal: a test edited
-        whenever the codebase grows is edited without being read."""
+        """Check the entire tracked Rust set from inside a crate."""
         tracked = subprocess.run(
             ["git", "-C", str(REPO), "ls-files", "-z", "*.rs"], env=isolated_env(),
             capture_output=True, text=True, encoding="utf-8", errors="strict", check=True,
@@ -89,20 +134,14 @@ class CheckAsciiTests(TempDirTestCase):
         )
 
     def test_an_empty_tracked_list_is_a_broken_measurement_not_a_clean_sweep(self):
-        """`git ls-files` succeeding with no output scanned nothing: a sweep
-        that covers nothing must not read like one that found nothing wrong."""
-        repository = self.tmp()
-        (repository / "tools").mkdir()
-        copied_script = repository / "tools" / "check_ascii.py"
-        shutil.copyfile(SCRIPT, copied_script)
+        """An empty selection cannot establish that the repository is ASCII."""
+        repository, copied_script = self.repository()
         (repository / "notes.md").write_bytes(b"no Rust here\n")
-        subprocess.run(["git", "init", "--quiet"], cwd=repository, env=isolated_env(), check=True)
-        subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--", "notes.md"],
-                       cwd=repository, env=isolated_env(), check=True)
+        stage_fixture(repository, "notes.md")
 
         result = subprocess.run(
             [sys.executable, str(copied_script), "--check"],
-            cwd=repository, capture_output=True, text=True, check=False,
+            cwd=NESTED_WORKING_DIRECTORY, capture_output=True, text=True, check=False,
             encoding="utf-8", errors="strict", env=isolated_env(),
         )
 
@@ -111,17 +150,12 @@ class CheckAsciiTests(TempDirTestCase):
         self.assertIn("no tracked Rust files", result.stderr)
 
     def test_default_check_detects_tracked_fixture_outside_nested_directory(self):
-        repository = self.tmp()
+        repository, copied_script = self.repository()
         nested_directory = repository / "nested"
         nested_directory.mkdir()
-        (repository / "tools").mkdir()
-        copied_script = repository / "tools" / "check_ascii.py"
-        shutil.copyfile(SCRIPT, copied_script)
         (nested_directory / "local.rs").write_bytes(b"// ASCII\n")
         (repository / "planted.rs").write_bytes(b"// planted: \xc3\xa9\n")
-        subprocess.run(["git", "init", "--quiet"], cwd=repository, env=isolated_env(), check=True)
-        subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--", "nested/local.rs", "planted.rs"],
-                       cwd=repository, env=isolated_env(), check=True)
+        stage_fixture(repository, "nested/local.rs", "planted.rs")
 
         result = subprocess.run(
             [sys.executable, str(copied_script), "--check"],
