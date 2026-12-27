@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Queue {
     last: Option<Write>,
     terms: Vec<Term>,
+    suppressed_damage: u64,
+    unresolved_sections: u64,
 }
 
 #[derive(Default)]
@@ -70,15 +72,16 @@ impl Ledger {
             kind,
         };
         if opposing {
-            if !(0.0..4_294_967_296.0).contains(&d.damage_taken) {
-                return Err(Error::Damage { row });
+            let mut points = entry
+                .unsuppressed_damage_points()
+                .ok_or(Error::Damage { row })?;
+            let queue = self.queues.entry((damager, Counter::Score)).or_default();
+            if entry.suppression.is_some() {
+                queue.suppressed_damage += u64::from(points);
+                queue.unresolved_sections += u64::from(entry.unresolved_section().is_some());
+                points = 0;
             }
-            let points = if entry.suppression.is_some() {
-                0
-            } else {
-                d.damage_taken.floor() as u32
-            };
-            self.credit(damager, term(Kind::Damage { points }));
+            queue.terms.push(term(Kind::Damage { points }));
         }
         if !d.killed_target || d.damage_type == 0 {
             counts.null_type_lethals += u64::from(d.killed_target);
@@ -159,6 +162,8 @@ impl Ledger {
             write,
             previous,
             observed_delta,
+            suppressed_damage: std::mem::take(&mut q.suppressed_damage),
+            unresolved_sections: std::mem::take(&mut q.unresolved_sections),
             terms,
         })
     }
@@ -190,8 +195,10 @@ impl History {
                     if let Some(matched) = interval.matches() {
                         self.coverage.compared += 1;
                         self.coverage.mismatched += u64::from(!matched);
-                    } else {
+                    } else if interval.observed_delta.is_none() {
                         self.coverage.no_baseline += 1;
+                    } else {
+                        self.coverage.inconclusive += 1;
                     }
                     self.intervals.push(interval);
                 }

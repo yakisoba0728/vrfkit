@@ -688,3 +688,89 @@ fn prior_opposition_needs_reciprocal_victim_and_two_earlier_owned_teams() {
         );
     }
 }
+
+#[test]
+fn unknown_sections_keep_both_damage_totals_and_cannot_certify_a_score() {
+    use crate::{PacketSchema, groups::GRENADIER, wire::health::Change};
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+
+    let mut cache = NetGuidCache::new();
+    cache
+        .set_net_guid_path(90, "HealthDamageSection", Some(NetworkGuid(210)))
+        .unwrap();
+    let change = |component_net_guid| Change {
+        component_net_guid,
+        life_result: 2.,
+        delta_life: -1.,
+        alive_after_change: true,
+    };
+    let (mut h, mut actions) = setup();
+    for (i, (section, registered, score)) in [
+        (0, false, 0),
+        (94, false, 0),
+        (94, false, 12),
+        (94, true, 24),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if registered {
+            cache
+                .set_net_guid_path(94, "OrdinarySection", Some(NetworkGuid(210)))
+                .unwrap();
+        }
+        let row = 30 + 40 * i as u64;
+        let mut source = hit(10, 12.75, 0, row);
+        source.damage.damage_type = 0;
+        source.damage.killed_target = false;
+        source.damage.life_changes = Some(vec![change(80), change(90), change(section)]);
+        source.suppression = source::exceptions(PacketSchema(&cache), GRENADIER, &source.damage)
+            .unwrap()
+            .0;
+        assert_eq!(source.unsuppressed_damage_points(), Some(12));
+        assert_eq!(
+            source.unresolved_section(),
+            (section != 0 && !registered).then_some(section)
+        );
+        h.hits.push(source);
+        actions.extend([Action::Hit(i), write(2, Counter::Score, score, row + 30)]);
+    }
+    h.compare(actions).unwrap();
+    assert_eq!(h.coverage.compared, 2);
+    assert_eq!(h.coverage.inconclusive, 2);
+    assert_eq!(h.coverage.mismatched, 0);
+    let [null, unknown, late, known] = &h.intervals[..] else {
+        panic!()
+    };
+    assert_eq!(null.matches(), Some(true));
+    assert_eq!(unknown.measured_matches(), Some(true));
+    assert_eq!(late.measured_matches(), Some(false));
+    assert_eq!(known.matches(), Some(true));
+    for i in [unknown, late] {
+        assert_eq!(i.unresolved_sections, 1);
+        assert_eq!(i.matches(), None);
+        assert_eq!(i.expected_delta(), 0);
+        assert_eq!(i.unsuppressed_delta(), 12);
+    }
+    assert_eq!(known.suppressed_damage, 0);
+    assert_eq!(known.unsuppressed_delta(), 12);
+    assert_eq!(known.expected_delta(), 12);
+}
+
+#[test]
+fn unsuppressed_damage_rejects_nonfinite_negative_and_out_of_range_values() {
+    for amount in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -1.,
+        4_294_967_296.,
+    ] {
+        let (mut h, mut actions) = setup();
+        let item = hit(10, amount, 0, 30);
+        assert_eq!(item.unsuppressed_damage_points(), None);
+        h.hits.push(item);
+        actions.push(Action::Hit(0));
+        assert_eq!(h.compare(actions), Err(Error::Damage { row: 48 }));
+    }
+}

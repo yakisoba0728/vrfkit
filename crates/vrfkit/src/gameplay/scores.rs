@@ -75,6 +75,8 @@ impl Reason {
 #[non_exhaustive]
 pub enum Suppression {
     FallDamage,
+    /// A negative final change after HealthDamageSection with a null or
+    /// unregistered section. A nonzero reference leaves its identity open.
     GrenadierAuxiliarySection,
 }
 
@@ -97,6 +99,29 @@ pub struct Hit {
     pub suppression: Option<Suppression>,
     /// Exact class and package check for the death-counter exclusion.
     pub bomb_explosion: bool,
+}
+
+impl Hit {
+    /// Damage term before measured exceptions, independently of team eligibility.
+    #[must_use]
+    pub fn unsuppressed_damage_points(&self) -> Option<u32> {
+        let damage = self.damage.damage_taken;
+        (0.0..4_294_967_296.0)
+            .contains(&damage)
+            .then(|| damage.floor() as u32)
+    }
+
+    /// Unregistered, nonzero final section at the time of the call.
+    #[must_use]
+    pub fn unresolved_section(&self) -> Option<u32> {
+        let id = self
+            .damage
+            .life_changes
+            .as_ref()?
+            .last()?
+            .component_net_guid;
+        (self.suppression == Some(Suppression::GrenadierAuxiliarySection) && id != 0).then_some(id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,6 +225,10 @@ pub struct Interval {
     pub previous: Option<Write>,
     /// None at the first write under [`Origin::FirstWrite`].
     pub observed_delta: Option<i64>,
+    /// Damage points omitted by the measured exceptions.
+    pub suppressed_damage: u64,
+    /// Number of suppressed damage terms with an unresolved nonzero section.
+    pub unresolved_sections: u64,
     pub terms: Vec<Term>,
 }
 
@@ -221,9 +250,23 @@ impl Interval {
         }
     }
 
-    /// A negative observed delta is a mismatch.
+    /// Expected delta if no damage points had been suppressed.
+    #[must_use]
+    pub fn unsuppressed_delta(&self) -> u64 {
+        self.expected_delta() + self.suppressed_damage
+    }
+
+    /// No verdict without a baseline or with unresolved section evidence.
     #[must_use]
     pub fn matches(&self) -> Option<bool> {
+        self.measured_matches()
+            .filter(|_| self.unresolved_sections == 0)
+    }
+
+    /// Compare the observed delta to the measured model, including tentative
+    /// suppression. Agreement cannot establish a section's identity.
+    #[must_use]
+    pub fn measured_matches(&self) -> Option<bool> {
         self.observed_delta
             .map(|delta| u64::try_from(delta) == Ok(self.expected_delta()))
     }
@@ -261,6 +304,8 @@ pub struct Coverage {
     pub compared: u64,
     pub mismatched: u64,
     pub no_baseline: u64,
+    /// Intervals with a baseline but unresolved section evidence.
+    pub inconclusive: u64,
 }
 
 /// Main-stream evidence in physical order. Sides are pre-bound from the

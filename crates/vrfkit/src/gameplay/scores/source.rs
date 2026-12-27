@@ -422,7 +422,7 @@ pub(super) fn exceptions(
             bomb = true;
         }
     }
-    if class == crate::groups::GRENADIER {
+    if suppression.is_none() && class == crate::groups::GRENADIER {
         if let Some([_, .., health, last]) = d.life_changes.as_deref() {
             if schema.guid(last.component_net_guid).is_none() && last.delta_life < 0. {
                 if !owned(
