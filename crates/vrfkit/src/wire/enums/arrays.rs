@@ -147,7 +147,7 @@ impl Walk<'_> {
             });
         } else if let Some(name) = container(crc) {
             let valid = if name.ends_with('_') {
-                super::signatures::generated_name(&field.name, name)
+                super::super::generated_name(&field.name, name)
             } else {
                 field.name == name
             };

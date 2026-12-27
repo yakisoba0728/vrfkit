@@ -2,7 +2,7 @@
 
 use super::{
     Error, FieldRecord, NetFieldExportGroup, NetGuidCache, Route, Signature, SnapshotScope, Value,
-    argument, call_group, declares, matches_payload, physical_material, require,
+    argument, call_group, declares, matches_call, physical_material, require,
 };
 use vrf_bitio::BitReader;
 use vrf_decode::hit_result::{self, HitResult, Kind};
@@ -171,27 +171,6 @@ pub(super) fn references(cache: &NetGuidCache, hit: &HitResult) -> bool {
         && (hit.component_net_guid == 0
             || cache.get_outer_guid(hit.component_net_guid).map(|g| g.0)
                 == Some(hit.actor_net_guid))
-}
-
-// Both calls use consecutive parameter handles starting at zero.
-pub(super) fn matches_call(mut payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
-    if payload.read_bit() != Ok(false) {
-        return false;
-    }
-    for (h, row) in rows.iter().enumerate() {
-        let Some(raw) = row.raw_bits.as_deref() else {
-            return false;
-        };
-        if payload.read_minimal_int_packed() != Ok(Some(h as u32 + 1))
-            || payload.read_minimal_int_packed() != Ok(Some(row.bit_count))
-            || !payload
-                .sub_reader(row.bit_count.into())
-                .is_ok_and(|p| matches_payload(p, raw, row.bit_count))
-        {
-            return false;
-        }
-    }
-    payload.read_u8() == Ok(0) && payload.at_end()
 }
 
 #[cfg(test)]

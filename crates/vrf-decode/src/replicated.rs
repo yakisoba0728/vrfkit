@@ -10,9 +10,11 @@ use vrf_bitio::{BitError, BitReader};
 
 mod references;
 mod rewards;
+mod rift;
 mod selection;
 pub use references::ReferenceList;
 pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};
+pub use rift::{RiftTimer, RiftUpdate};
 pub use selection::{Selection, SelectionAttachment, SelectionLayout};
 
 #[cfg(test)]

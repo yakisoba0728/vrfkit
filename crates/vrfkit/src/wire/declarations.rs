@@ -19,6 +19,7 @@ pub(super) mod hits;
 mod life;
 pub(super) mod notifications;
 mod references;
+pub(super) mod rift;
 mod rounds;
 pub(super) mod voice;
 mod zoom;
@@ -102,6 +103,7 @@ pub(super) struct Plan {
     selection: decode::SelectionLayout,
     rounds: vrf_decode::structs::RoundResultLayout,
     references: references::Layout,
+    pub(super) rift: bool,
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
@@ -131,6 +133,7 @@ impl Plan {
             selection: decode::SelectionLayout::for_branch(branch)?,
             rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
             references: references::Layout::new(version),
+            rift: rift::measured(version),
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
@@ -196,6 +199,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "RoundResults" => Some(Route::RoundResults),
         "Actors" if row.group_path.as_ref() == references::CONTEXT => Some(Route::ActorList),
         "RequestedIgnoreActors" => Some(Route::RequestedIgnoreActors),
+        "RiftReplenishTimesWithCD" => Some(Route::RiftReplenishTimes),
         "EntranceResults" => Some(Route::EntranceResults),
         "ExitResults" => Some(Route::ExitResults),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
@@ -281,6 +285,27 @@ pub(crate) fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) ->
     })
 }
 
+// The full call has consecutive handles starting at zero and a single terminator.
+fn matches_call(mut payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
+    if payload.read_bit() != Ok(false) {
+        return false;
+    }
+    for (h, row) in rows.iter().enumerate() {
+        let Some(raw) = row.raw_bits.as_deref() else {
+            return false;
+        };
+        if payload.read_minimal_int_packed() != Ok(Some(h as u32 + 1))
+            || payload.read_minimal_int_packed() != Ok(Some(row.bit_count))
+            || !payload
+                .sub_reader(row.bit_count.into())
+                .is_ok_and(|p| matches_payload(p, raw, row.bit_count))
+        {
+            return false;
+        }
+    }
+    payload.read_u8() == Ok(0) && payload.at_end()
+}
+
 fn matches_parameter(row: &FieldRecord, function: &str, (name, crc): Signature) -> bool {
     row.field_name.as_deref().and_then(|s| s.split_once('.')) == Some((function, name))
         && row.compatible_checksum == Some(crc)
@@ -345,6 +370,7 @@ impl Plan {
             Route::ActorList | Route::RequestedIgnoreActors if self.characters => {
                 self.references.decode(cache, group, row, scope, raw)
             }
+            Route::RiftReplenishTimes if self.rift => rift::property(cache, group, row, scope, raw),
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
@@ -487,7 +513,7 @@ impl Plan {
             || rows
                 .get(1)
                 .is_some_and(|r| r.value_bool() != impact.was_backstab)
-            || !hits::matches_call(payload, rows)
+            || !matches_call(payload, rows)
         {
             return Err(MeleeError::Framing.into());
         }

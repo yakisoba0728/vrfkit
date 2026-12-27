@@ -16,12 +16,6 @@ pub struct Signature {
     pub nested: bool,
 }
 
-pub(super) fn generated_name(rendered: &str, prefix: &str) -> bool {
-    rendered
-        .strip_prefix(prefix)
-        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 impl Signature {
     /// Recompute the checksum from the complete live name. The three
     /// hardcoded FNames are rendered numerically by the schema reader.
@@ -35,7 +29,7 @@ impl Signature {
         };
         (if self.generated() {
             name.strip_prefix(self.property)
-                .is_some_and(|s| generated_name(s, "_"))
+                .is_some_and(|s| super::super::generated_name(s, "_"))
         } else {
             self.property == name
         }) && enum_checksum(name, self.cpp_type, self.parent, self.width)

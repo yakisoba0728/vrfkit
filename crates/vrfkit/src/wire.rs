@@ -26,7 +26,7 @@ pub(crate) use declarations::gameplay::{
 pub use declarations::health;
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
-use declarations::{Plan, asset, gameplay, hits, parameter, property};
+use declarations::{Plan, asset, gameplay, hits, parameter, property, rift};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
@@ -42,11 +42,17 @@ pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::notifications::Error as NotificationError;
 pub use vrf_decode::replicated::{
     AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
-    PredictedForceModule, ReferenceList, RewardWrite, Selection, SelectionAttachment, SlotModifier,
-    SlotModifiers, TrackedRewards, VoiceSwitch,
+    PredictedForceModule, ReferenceList, RewardWrite, RiftTimer, RiftUpdate, Selection,
+    SelectionAttachment, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
 };
 pub use vrf_decode::structs::{EliminatedTeam, RoundResultUpdate};
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
+
+fn generated_name(rendered: &str, prefix: &str) -> bool {
+    rendered
+        .strip_prefix(prefix)
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 macro_rules! routes {
     ($($variant:ident,)+) => {
@@ -113,6 +119,8 @@ routes! {
     TemporaryDeathPoint,
     DownedBase,
     DownedPoint,
+    RiftReplenishTimes,
+    RiftStartTimer,
 }
 
 impl Route {
@@ -222,6 +230,11 @@ pub enum Value {
     ActorList(ReferenceList),
     /// A projectile's ordered ignore list. Includes repetitions and unresolved IDs.
     RequestedIgnoreActors(ReferenceList),
+    /// The array update, including explicit clears. A preceding timer
+    /// call can describe the same event at higher precision.
+    RiftReplenishTimes(RiftUpdate),
+    /// Both arguments of one complete MultiCastStartTimer call.
+    RiftStartTimer(RiftTimer<f64>),
     Attachments(Vec<AssetId>),
     /// One explicit empty pair or two group/state pairs, in wire order.
     VoiceSwitches(Vec<VoiceSwitch>),
@@ -302,7 +315,11 @@ impl Value {
             Self::PredictedForceModule(module) => (usize::from(module.is_some()), 7),
             Self::ForceCleanup(handles) => (handles.len(), 2),
             Self::Asset(_) => (1, 4),
-            Self::InputCapture(_) | Self::TripWire(_) => (1, 2),
+            Self::RiftReplenishTimes(RiftUpdate::Clear) => (0, 0),
+            Self::RiftReplenishTimes(_)
+            | Self::RiftStartTimer(_)
+            | Self::InputCapture(_)
+            | Self::TripWire(_) => (1, 2),
             Self::Hit(_) => (1, 1),
             Self::Health(call) => (1, usize::from(call.parameter_count)),
             Self::LifeNotification(changes) => (changes.len(), 4),
@@ -507,6 +524,7 @@ pub(crate) enum Call<'a> {
     Stop(BitReader<'a>),
     Melee(BitReader<'a>),
     TripWire(BitReader<'a>),
+    Rift(BitReader<'a>),
     Notification(&'static notifications::Spec, BitReader<'a>),
 }
 
@@ -562,6 +580,9 @@ impl Capture {
             MELEE_RPC if routes.contains(Route::MeleeImpact) => Some(Call::Melee(payload.clone())),
             hits::TRIP_RPC if routes.contains(Route::TripWire) => {
                 Some(Call::TripWire(payload.clone()))
+            }
+            rift::RPC if routes.contains(Route::RiftStartTimer) => {
+                Some(Call::Rift(payload.clone()))
             }
             BEEP_RPC if routes.contains(Route::BombBeep) => {
                 Some(Call::Notification(&notifications::BEEP, payload.clone()))
@@ -714,6 +735,10 @@ impl Capture {
             Call::TripWire(bits) => (
                 Route::TripWire,
                 plan.and_then(|p| p.hits.trip_wire(cache, rows, parameters, bits)),
+            ),
+            Call::Rift(bits) => (
+                Route::RiftStartTimer,
+                plan.and_then(|p| p.rift_timer(cache, rows, parameters, bits)),
             ),
             Call::Stop(bits) => (
                 Route::EffectStop,
