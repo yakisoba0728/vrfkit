@@ -417,7 +417,7 @@ class MainWiringTests(TempDirTestCase):
         with refused_symlink(bundle, other, "lstat", directory=True):
             result = guard.process("a")
         self.assertEqual(result["stage"], "input")
-        self.assertIn("linked or repeated work directory", result["error"])
+        self.assertIn("linked work directory", result["error"])
         self.assertEqual(previous.read_bytes(), b"previous")
         self.assertEqual(self.run_calls, [])
 

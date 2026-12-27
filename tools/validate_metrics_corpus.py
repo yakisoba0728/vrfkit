@@ -112,9 +112,11 @@ def _protect_work(ids, sources):
     for replay_id in ids:
         inputs.add(EXPORTS / replay_id / "metrics.json")
         for path in work_dirs(replay_id):
+            if is_link(path):
+                raise ValueError(f"linked work directory: {path}")
             resolved = require_descendant(path, path.parent)
-            if is_link(path) or resolved in targets:
-                raise ValueError(f"linked or repeated work directory: {path}")
+            if resolved in targets:
+                raise ValueError(f"repeated work directory: {path}")
             targets.add(resolved)
     for path in targets:
         if not targets.isdisjoint(path.parents) or any(path.is_relative_to(root) for root in roots):
