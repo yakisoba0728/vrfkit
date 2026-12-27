@@ -139,3 +139,45 @@ fn reject_duplicate_null_static_invalid_life_or_positive_loss() {
         assert!(read(&w, "13.01", Route::Point).is_err());
     }
 }
+
+#[test]
+fn downed_uses_its_own_scope_and_zero_results_even_when_flagged_alive() {
+    for (version, route, parent, two) in [
+        ("13.02", Route::Base, 11, false),
+        ("13.02", Route::Point, 11, true),
+        ("13.04", Route::Point, 11, false),
+        ("13.05", Route::Point, 11, true),
+        ("13.06", Route::Point, 11, true),
+        ("13.10", Route::Point, 12, true),
+        ("13.11", Route::Point, 12, false),
+    ] {
+        let branch = format!("++Ares-Core+release-{version}");
+        let layout = Layout::downed_for_branch(&branch, route).unwrap();
+        assert_eq!(layout.parent() as u32, parent);
+        assert_eq!(
+            layout.schema().field_names[0],
+            (parent + 1, "ChangedComponent")
+        );
+        for extra in [true, false] {
+            let (raw, bits) = array(parent, extra, 0.).finish();
+            assert_eq!(layout.decode(&raw, bits).is_ok(), extra || two);
+        }
+        let (raw, bits) = array(parent, true, 100.).finish();
+        assert_eq!(layout.decode(&raw, bits), Err(Error::Value));
+        for shifted in [parent - 2, parent - 1, parent + 1] {
+            let (raw, bits) = array(shifted, true, 0.).finish();
+            assert!(layout.decode(&raw, bits).is_err());
+        }
+    }
+    for (version, route) in [
+        ("13.01", Route::Point),
+        ("13.08", Route::Point),
+        ("china-13.11", Route::Point),
+        ("13.11", Route::Base),
+        ("13.05", Route::Base),
+    ] {
+        assert!(
+            Layout::downed_for_branch(&format!("++Ares-Core+release-{version}"), route).is_none()
+        );
+    }
+}

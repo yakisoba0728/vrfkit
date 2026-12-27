@@ -16,6 +16,7 @@ mod active;
 pub(super) mod gameplay;
 pub mod health;
 pub(super) mod hits;
+mod life;
 pub(super) mod notifications;
 mod references;
 mod rounds;
@@ -107,6 +108,7 @@ pub(super) struct Plan {
     pub(super) gameplay: gameplay::Layout,
     pub(super) health: health::Layout,
     pub(super) hits: hits::Layout,
+    life: life::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
@@ -135,6 +137,7 @@ impl Plan {
             gameplay: gameplay::Layout::new(version, characters),
             health: health::Layout::new(branch, version),
             hits: hits::Layout::new(version),
+            life: life::Layout::new(branch, version),
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
@@ -211,7 +214,7 @@ pub(super) fn parameter(row: &FieldRecord) -> Option<Route> {
         "TriggerVOLineToAll.AkSwitchArray" => Some(Route::AllSwitches),
         "TriggerVOLineToTeam.SpecificAllies" => Some(Route::SpecificAllies),
         "NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer" => Some(Route::ForceCleanup),
-        _ => None,
+        name => life::parameter(name),
     }
 }
 
@@ -524,6 +527,9 @@ impl Plan {
         path: &str,
         h: u32,
     ) -> Result<Value, Error> {
+        if route.is_life_notification() {
+            return self.life.decode(cache, route, row, path, h);
+        }
         if route != Route::ForceCleanup {
             return self.voice(cache, route, row, path, h);
         }

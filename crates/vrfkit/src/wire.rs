@@ -109,6 +109,22 @@ routes! {
     ExitResults,
     ActorList,
     RequestedIgnoreActors,
+    TemporaryDeathBase,
+    TemporaryDeathPoint,
+    DownedBase,
+    DownedPoint,
+}
+
+impl Route {
+    const fn is_life_notification(self) -> bool {
+        matches!(
+            self,
+            Self::TemporaryDeathBase
+                | Self::TemporaryDeathPoint
+                | Self::DownedBase
+                | Self::DownedPoint
+        )
+    }
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -237,6 +253,9 @@ pub enum Value {
     /// One complete damage, heal, decay or section call. The source
     /// range includes the original parameters and any expanded children.
     Health(health::Call),
+    /// One present LifeChangeEvents array from a temporary-death or downed
+    /// notification. An accompanying damage call can repeat these changes.
+    LifeNotification(Vec<health::Change>),
     /// One entire ServerActiveEffects array, including empty arrays and
     /// sparse checkpoint observations. The source range covers the parent.
     ActiveEffects(Vec<ActiveEffect>),
@@ -286,6 +305,7 @@ impl Value {
             Self::InputCapture(_) | Self::TripWire(_) => (1, 2),
             Self::Hit(_) => (1, 1),
             Self::Health(call) => (1, usize::from(call.parameter_count)),
+            Self::LifeNotification(changes) => (changes.len(), 4),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
             Self::EffectStop(stop) => (
                 1,
@@ -360,6 +380,8 @@ pub enum Error {
     #[error(transparent)]
     LifeChange(#[from] vrf_decode::life_changes::Error),
     #[error(transparent)]
+    LifeNotification(#[from] vrf_decode::temporary_death::Error),
+    #[error(transparent)]
     DamageAssists(#[from] vrf_decode::damage_assists::Error),
     #[error(transparent)]
     Notification(#[from] NotificationError),
@@ -427,6 +449,7 @@ impl RouteCounts {
                 | Error::GameplayEffect(_)
                 | Error::Health
                 | Error::LifeChange(_)
+                | Error::LifeNotification(_)
                 | Error::DamageAssists(_)
                 | Error::Melee(_)
                 | Error::Hit(_)
@@ -714,7 +737,8 @@ impl Capture {
             .plan
             .filter(|_| {
                 self.scope == SnapshotScope::Main
-                    || !matches!(route, Route::VoiceEvent | Route::VoicePriority)
+                    || !(route.is_life_notification()
+                        || matches!(route, Route::VoiceEvent | Route::VoicePriority))
             })
             .ok_or(Error::Unmeasured)
             .and_then(|plan| plan.rpc(cache, route, row, group, handle));

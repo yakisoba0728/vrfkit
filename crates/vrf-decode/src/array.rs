@@ -20,6 +20,7 @@
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
 
 mod schema;
+pub(crate) use schema::TEMPORARY;
 
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;

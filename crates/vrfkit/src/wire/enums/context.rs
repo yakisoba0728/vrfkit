@@ -2,7 +2,10 @@
 //! group. Inherited functions share a declaration across receiver classes.
 
 use super::{Decoder, Scope};
-use crate::groups::{BOMB_COMBAT_REPORT, BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
+use crate::groups::{
+    BOMB_COMBAT_REPORT, BOMB_GAME_STATE, DOWNED_BASE, DOWNED_POINT, OWNER_EXCLUSIVE_PLAYER_INFO,
+    TEMPORARY_BASE, TEMPORARY_POINT,
+};
 use crate::wire::declarations;
 use crate::{FieldDeclaration, FieldRecord, PacketSchema};
 
@@ -268,13 +271,13 @@ fn rpc(crc: u32, slot: u32, path: &str, function: u32, handle: u32) -> bool {
         (2305320373, 1, "/Script/ShooterGame.GunRequestComponent:NetMulticastCancelGunRequest", 4271824674, 0) |
         (2305320373, 1, "/Script/ShooterGame.GunRequestComponent:NetMulticastFulfillGunRequest", 1564672233, 1) |
         (2305320373, 1, "/Script/ShooterGame.GunRequestComponent:NetMulticastMakeGunRequest", 1542813171, 2) |
-        (1114084337, 20, "/Script/ShooterGame.LifeStateEventsComponent:MulticastReceivePlayerDownedEvent_Base", 1184978359, 0) |
-        (603356211, 20 | 21, "/Script/ShooterGame.LifeStateEventsComponent:MulticastReceivePlayerDownedEvent_Point", 2458579694, 1) |
+        (1114084337, 20, DOWNED_BASE, 1184978359, 0) |
+        (603356211, 20 | 21, DOWNED_POINT, 2458579694, 1) |
         (2270825073, 28, "/Script/ShooterGame.ReplayEffectComponent:ReplayPlayContinuousEffectAtLocation", 351127592, 0) |
         (2270825073, 24, "/Script/ShooterGame.ReplayEffectComponent:ReplayPlayOneShotEffectAtLocation", 4190414042, 1) |
         (3239582843, 1, "/Script/ShooterGame.ShooterGameState:MulticastEndRound", 838897005, 14) |
-        (1114084337, 19..=21, "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base", 3867273617, 21) |
-        (603356211, 19..=21, "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point", 2563080754, 22) |
+        (1114084337, 19..=21, TEMPORARY_BASE, 3867273617, 21) |
+        (603356211, 19..=21, TEMPORARY_POINT, 2563080754, 22) |
         (3954716686, 0, "/Script/ShooterGame.ShooterGameState:MulticastSetPhase", 1520891497, 23 | 25) |
         (1194457553, 0, "/Script/ShooterGame.TrapComponent:MulticastTransitionToState", 1108685700, 0)
     )

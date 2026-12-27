@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 use vrf_testkit::{BitWrite, BitWriter};
 
+mod life;
 mod notification_calls;
 mod references;
 mod voice;

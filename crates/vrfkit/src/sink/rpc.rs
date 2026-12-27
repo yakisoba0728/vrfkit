@@ -16,6 +16,9 @@ use vrf_decode::{
 };
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
+use crate::groups::{
+    BOMB_STATE_CNC, DOWNED_BASE, DOWNED_POINT, SWIFT_STATE_CNC, TEMPORARY_BASE, TEMPORARY_POINT,
+};
 use vrf_export::FieldValue;
 
 use super::field_names::ParamInfo;
@@ -122,9 +125,6 @@ const PROJECTILE_PATH_BLOCK_GROUP: &str =
     "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache";
 /// The spike-alarm RPC whose `SpottedCharactersOnDeath` struct array is expanded.
 const ALARM_FUNCTION: &str = "SoundTheAlarm";
-const ALARM_BLOCK_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
-const ALARM_SWIFT_BLOCK_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
-/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
 
 /// Which life-change struct array an RPC parameter is, before the branch picks
 /// its member layout.
@@ -167,15 +167,17 @@ pub(crate) fn declares_life_change(
     const BASE: [u32; 5] = [771135212, 1477578271, 1537455328, 4098809706, 3883502598];
     const SECTION: [u32; 5] = [785272984, 1916404200, 2548634715, 1295195562, 68895389];
     const HEAL: [u32; 5] = [163390906, 432306714, 1180204994, 3211876783, 2136162893];
-    const DOWN: [u32; 5] = [1586954979, 2985638132, 2384793873, 1890135745, 592661714];
     let checksums = match group.path.as_str() {
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Point" => POINT,
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base" => BASE,
         "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange" => SECTION,
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyHeal"
         | "/Script/ShooterGame.DamageableComponent:MulticastNotifyOverhealDecay" => HEAL,
-        "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point" => {
-            DOWN
+        TEMPORARY_POINT | DOWNED_POINT => {
+            [1586954979, 2985638132, 2384793873, 1890135745, 592661714]
+        }
+        TEMPORARY_BASE | DOWNED_BASE => {
+            [3810534704, 3104845624, 3993067715, 3252486140, 3294617829]
         }
         _ => return false,
     };
@@ -680,8 +682,8 @@ impl ExportSink<'_> {
         // Swiftplay's game state under the same parameter group.
         let spotted_characters_array = route.spotted_characters
             && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
-            && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
-                || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
+            && (self.current_group_path.as_ref() == BOMB_STATE_CNC
+                || self.current_group_path.as_ref() == SWIFT_STATE_CNC)
             && self.declares_spotted_members(call);
         if spotted_characters_array {
             let emitted = self.emit_strict_array_leaves(
@@ -1023,8 +1025,8 @@ pub(super) fn copy_raw_bits(
 /// members sit at 10-13, 1-4 or 2-5. The damage RPCs on 13.10 shift their
 /// four members to 11-14 ([`LifeChangeKind::schema`]). `MulticastNotifyHeal`
 /// and `MulticastNotifyOverhealDecay` name theirs `LifeChangeBySection`.
-/// Temporary-death Point is admitted on 13.10 and 13.11 only; earlier
-/// temporary-death and Downed routes stay raw.
+/// Only late temporary-death Point calls gain exported children. The
+/// opt-in wire decoder reads the other layouts from the original parent.
 fn life_change_kind_for_param(
     function_name: &str,
     param_name: Option<&str>,
@@ -1044,11 +1046,7 @@ fn life_change_kind_for_param(
     }
 }
 
-/// The member type of a life-change leaf, matched on the schema's name (handles
-/// move between functions, names do not). `ChangedComponent` resolves through
-/// `net_guids` to a `*DamageSection` actor on >99.98% of rows, `sum(DeltaLife)`
-/// matches the RPC's own scalar total on every call, and `bAliveAfterChange`
-/// is one bit on every row and agrees with the sibling `bAliveAfterDamage`.
+/// The four section names are stable across RPC-specific handle shifts.
 fn life_change_member_type(path: &str) -> Option<FieldType> {
     if path.ends_with("ChangedComponent") {
         Some(FieldType::ObjectNetGuid)
