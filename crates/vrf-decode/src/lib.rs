@@ -131,6 +131,14 @@ pub(crate) mod test_bits {
         w
     }
 
+    pub(crate) fn overlong(bits: &[bool], start: usize) -> BitWriter {
+        assert!(!bits[start]);
+        let mut bad = bits.to_vec();
+        bad[start] = true;
+        bad.splice(start + 8..start + 8, [false; 8]);
+        bad
+    }
+
     pub(crate) fn field(w: &mut BitWriter, handle: u32, bits: &[bool]) {
         w.int_packed(handle + 1)
             .int_packed(bits.len() as u32)

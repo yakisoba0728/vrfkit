@@ -8,6 +8,10 @@
 //! the declaring function. Use [`scan_element_handles`] for an unknown
 //! pair, or decode with the handles verified from the local declaration.
 //!
+//! Give each decoder a reader bounded to the array. The typed readers skip
+//! unknown handles and can leave residual bits. Check the final cursor or use
+//! [`validate_effect_blob_reader`] for strict framing and finite JSON values.
+//!
 //! [`decode_effect_blob_json`] preserves sparse indices. A failed JSON
 //! projection leaves the replay's raw field available.
 
@@ -26,7 +30,7 @@ pub use framing::scan_element_handles;
 pub use json::{decode_effect_blob_json, validate_effect_blob_reader};
 
 /// Errors that can occur while decoding an effect array blob.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectBlobError {
     #[error("bit read: {0}")]
     BitIo(#[from] vrf_bitio::BitError),

@@ -1,7 +1,8 @@
 use super::*;
+use crate::test_bits::{array, field, overlong};
 use vrf_testkit::{BitWrite, BitWriter, replay::effect_stop};
 
-fn layout(version: &str) -> Layout {
+pub(super) fn layout(version: &str) -> Layout {
     Layout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
 }
 
@@ -79,16 +80,24 @@ fn every_cut_and_appended_zero_is_refused_at_every_alignment() {
 #[test]
 fn unmeasured_codes_bad_source_flags_and_clocks_never_form_a_stop() {
     for code in [0, 2, 3] {
-        assert!(read("13.11", &effect_stop(false, false, Some(code), Some(-1.0))).is_err());
+        let call = effect_stop(false, false, Some(code), Some(-1.0));
+        assert_eq!(read("13.11", &call), Err(Error::Value));
     }
     for v in ["12.10", "13.00"] {
         assert!(read(v, &effect_stop(false, true, None, Some(1.0))).is_ok());
-        assert!(read(v, &effect_stop(false, true, Some(1), Some(1.0))).is_err());
+        assert_eq!(
+            read(v, &effect_stop(false, true, Some(1), Some(1.0))),
+            Err(Error::Value)
+        );
     }
     for clock in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, -2.0, -0.5] {
-        assert!(read("13.11", &effect_stop(false, false, None, Some(clock))).is_err());
+        let call = effect_stop(false, false, None, Some(clock));
+        assert_eq!(read("13.11", &call), Err(Error::Value));
     }
-    assert!(read("13.11", &effect_stop(false, false, Some(1), None)).is_err());
+    assert_eq!(
+        read("13.11", &effect_stop(false, false, Some(1), None)),
+        Err(Error::Framing)
+    );
     let mut wire = effect_stop(false, false, Some(1), Some(-1.0));
     // All header bits, the sign of EffectID, every FName bit, the local
     // flag and the terminator have fixed values in this complete call.
@@ -102,7 +111,7 @@ fn unmeasured_codes_bad_source_flags_and_clocks_never_form_a_stop() {
         wire[i] = !wire[i];
     }
     wire[17..81].fill(false);
-    assert!(read("13.11", &wire).is_err());
+    assert_eq!(read("13.11", &wire), Err(Error::Value));
 }
 
 #[test]
@@ -111,10 +120,11 @@ fn a_redundant_group_in_any_header_is_not_a_second_spelling() {
     let bits = effect_stop(false, true, Some(1), Some(1.0));
     for start in [1, 81, 106, 123, 140, 158] {
         for h in [start, start + 8] {
-            let mut longer = bits.clone();
-            longer[h] = true;
-            longer.splice(h + 8..h + 8, [false; 8]);
-            assert!(read("12.05", &longer).is_err(), "offset {h}");
+            assert_eq!(
+                read("12.05", &overlong(&bits, h)),
+                Err(Error::Framing),
+                "offset {h}"
+            );
         }
     }
 }
@@ -125,44 +135,47 @@ fn blind(first: bool, indexed: bool) -> BitWriter {
 
 fn blind_delta(first: bool, indexed: bool, capacity: u32, index: u32, causer: u32) -> BitWriter {
     let mut w = BitWriter::new();
-    w.int_packed(capacity).int_packed(index + 1);
-    w.int_packed(4).int_packed(32).u32(u32::MAX);
-    for h in [4, 5] {
-        w.int_packed(h + 1);
-        if (h == 4) != first {
-            w.int_packed(64).bits(9, 64);
-        } else if indexed {
-            w.int_packed(9).bit(true).int_packed(0);
-        } else {
-            w.int_packed(297)
-                .bit(false)
-                .fstring("DedicatedServerWorldSourceID")
-                .i32(0);
-        }
+    field(&mut w, 3, BitWriter::new().u32(u32::MAX));
+    let mut source = BitWriter::new();
+    if indexed {
+        source.bit(true).int_packed(0);
+    } else {
+        source
+            .bit(false)
+            .fstring("DedicatedServerWorldSourceID")
+            .i32(0);
     }
-    for slot in [7, 8] {
-        w.int_packed(slot).int_packed(1).bit(false);
+    let mut id = BitWriter::new();
+    id.bits(9, 64);
+    let ordered = if first {
+        [&source, &id]
+    } else {
+        [&id, &source]
+    };
+    for (h, value) in (4..).zip(ordered) {
+        field(&mut w, h, value);
     }
-    w.int_packed(9).int_packed(32).f32(2.);
-    w.int_packed(10).int_packed(32).f32(3.125);
-    w.int_packed(11).int_packed(16).int_packed(129);
-    let mut reference = BitWriter::new();
-    reference.int_packed(causer);
-    w.int_packed(12)
-        .int_packed(reference.bit_len())
-        .extend_bits(&reference);
-    w.int_packed(0).int_packed(0);
-    w
+    for h in [6, 7] {
+        field(&mut w, h, &[false]);
+    }
+    field(&mut w, 8, BitWriter::new().f32(2.));
+    field(&mut w, 9, BitWriter::new().f32(3.125));
+    field(&mut w, 10, BitWriter::new().int_packed(129));
+    field(&mut w, 11, BitWriter::new().int_packed(causer));
+    array(capacity, [(index, w)])
+}
+
+fn blinds(version: &str, w: &BitWriter) -> Result<ActiveBlinds, Error> {
+    let (raw, n) = w.finish();
+    layout(version).decode_blinds(&raw, n)
 }
 
 #[test]
 fn only_a_complete_fourth_slot_append_is_measured_on_13_11() {
-    let read = |version, w: &BitWriter| {
-        let (raw, n) = w.finish();
-        layout(version).decode_blinds(&raw, n)
-    };
+    let mut partial = BitWriter::new();
+    field(&mut partial, 3, BitWriter::new().u32(1));
     let append = blind_delta(false, false, 4, 3, 20_000);
-    let delta = read("13.11", &append).unwrap();
+    let delta = blinds("13.11", &append).unwrap();
     assert_eq!(delta.capacity, 4);
     let [w] = delta.writes.as_slice() else {
         panic!()
@@ -172,28 +185,16 @@ fn only_a_complete_fourth_slot_append_is_measured_on_13_11() {
         (3, 9, Some(20_000))
     );
     for v in ["13.10", "china-13.11"] {
-        assert_eq!(read(v, &append), Err(Error::Framing));
+        assert_eq!(blinds(v, &append), Err(Error::Framing));
     }
     for w in [
         blind_delta(false, false, 5, 4, 20_000),
         blind_delta(false, false, 4, 2, 20_000),
         blind_delta(false, false, 4, 3, 0),
-        BitWriter::new()
-            .int_packed(4)
-            .int_packed(0)
-            .int_packed(0)
-            .clone(),
-        BitWriter::new()
-            .int_packed(4)
-            .int_packed(4)
-            .int_packed(4)
-            .int_packed(32)
-            .u32(1)
-            .int_packed(0)
-            .int_packed(0)
-            .clone(),
+        array(4, []).int_packed(0).clone(),
+        array(4, [(3, partial)]),
     ] {
-        assert_eq!(read("13.11", &w), Err(Error::Framing));
+        assert_eq!(blinds("13.11", &w), Err(Error::Framing));
     }
 }
 
@@ -208,10 +209,7 @@ fn blind_layout_preserves_sparse_slots_and_explicit_nulls() {
         ("china-13.11", false, false),
     ] {
         let decoder = layout(version);
-        let read = |w: &BitWriter| {
-            let (bytes, n) = w.finish();
-            decoder.decode_blinds(&bytes, n)
-        };
+        let read = |w: &BitWriter| blinds(version, w);
         let w = blind(first, indexed);
         let update = read(&w).unwrap();
         assert_eq!(update.capacity, 3);
@@ -236,7 +234,7 @@ fn blind_layout_preserves_sparse_slots_and_explicit_nulls() {
         }
         let (mut bad, bits) = w.finish();
         *bad.last_mut().unwrap() |= 0x80;
-        assert!(decoder.decode_blinds(&bad, bits).is_err());
+        assert_eq!(decoder.decode_blinds(&bad, bits), Err(Error::Framing));
         assert!(read(w.clone().bit(false)).is_err());
     }
 }
@@ -262,17 +260,11 @@ fn blind_delta_distinguishes_omitted_members_clears_and_empty_updates() {
         assert!(read(raw).is_err());
     }
     let delta = |ids: &[u32], source, clock| {
-        let mut w = BitWriter::new();
-        w.int_packed(3);
-        for id in ids {
-            w.int_packed(*id);
-            w.int_packed(4).int_packed(32).u32(42);
-            w.int_packed(5).int_packed(9).bits(source, 9);
-            w.int_packed(10).int_packed(32).f32(clock);
-            w.int_packed(0);
-        }
-        let (raw, n) = w.int_packed(0).finish();
-        layout("11.09").decode_blinds(&raw, n)
+        let mut row = BitWriter::new();
+        field(&mut row, 3, BitWriter::new().u32(42));
+        field(&mut row, 4, BitWriter::new().bits(source, 9));
+        field(&mut row, 9, BitWriter::new().f32(clock));
+        blinds("11.09", &array(3, ids.iter().map(|i| (i - 1, row.clone()))))
     };
     let result = delta(&[1, 3], 1, 0.25).unwrap();
     assert_eq!(result.writes.len(), 2);
@@ -280,10 +272,10 @@ fn blind_delta_distinguishes_omitted_members_clears_and_empty_updates() {
     assert!(result.writes[1].handles().eq([3, 4, 9]));
     assert_eq!(result.writes[1].causing_actor_net_guid, None);
     for indices in [[1, 1], [2, 1], [1, 4]] {
-        assert!(delta(&indices, 1, 0.25).is_err());
+        assert_eq!(delta(&indices, 1, 0.25), Err(Error::Framing));
     }
-    assert!(delta(&[1], 3, 0.25).is_err());
+    assert_eq!(delta(&[1], 3, 0.25), Err(Error::Value));
     for clock in [-1., f32::NAN, f32::INFINITY, 0.1] {
-        assert!(delta(&[1], 1, clock).is_err());
+        assert_eq!(delta(&[1], 1, clock), Err(Error::Value));
     }
 }

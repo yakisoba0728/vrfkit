@@ -1,4 +1,6 @@
 use super::*;
+use Error::{AttributePath, Header as InvalidHeader, Unsupported, Window as InvalidWindow};
+use Window::{Body, ClassNetCache};
 use vrf_testkit::gameplay_effects::{attributes, body, context, fields, header, modifiers, tail};
 use vrf_testkit::{BitWrite, BitWriter};
 
@@ -10,8 +12,8 @@ fn read(b: &BitWriter, window: Window) -> Result<Delta, Error> {
 #[test]
 fn reader_decodes_only_the_remaining_window_at_every_alignment() {
     let b = body(&fields());
-    let expected = read(&b, Window::Body).unwrap();
-    for (bits, kind) in [(&b, Window::Body), (&tail(1, &b), Window::ClassNetCache)] {
+    let expected = read(&b, Body).unwrap();
+    for (bits, kind) in [(&b, Body), (&tail(1, &b), ClassNetCache)] {
         for offset in 0..8 {
             let (data, end) = BitWriter::new()
                 .repeat(true, offset)
@@ -22,10 +24,10 @@ fn reader_decodes_only_the_remaining_window_at_every_alignment() {
                 let len = (i64::from(end) - 1 + extra) as u64;
                 let mut r = BitReader::with_bit_len(&data, len).unwrap();
                 r.skip_bits(offset as u64).unwrap();
-                if extra == 0 && kind == Window::ClassNetCache {
+                if extra == 0 && kind == ClassNetCache {
                     let checked = class_net_cache_body(r.clone()).unwrap();
                     assert_eq!(checked.bits_remaining(), u64::from(b.bit_len()));
-                    assert_eq!(decode_reader(checked, Window::Body).unwrap(), expected);
+                    assert_eq!(decode_reader(checked, Body).unwrap(), expected);
                 }
                 let value = decode_reader(r, kind);
                 if extra == 0 {
@@ -41,8 +43,8 @@ fn reader_decodes_only_the_remaining_window_at_every_alignment() {
 #[test]
 fn both_framings_return_every_value_and_keep_signed_bookkeeping() {
     let b = body(&fields());
-    let d = read(&b, Window::Body).unwrap();
-    assert_eq!(read(&tail(1, &b), Window::ClassNetCache).unwrap(), d);
+    let d = read(&b, Body).unwrap();
+    assert_eq!(read(&tail(1, &b), ClassNetCache).unwrap(), d);
     assert_eq!(d.header.array_replication_key, 9);
     assert_eq!(d.header.base_replication_key, 7);
     assert_eq!(d.deleted_replication_ids, [55]);
@@ -76,16 +78,16 @@ fn both_framings_return_every_value_and_keep_signed_bookkeeping() {
 
     let mut deletes = BitWriter::new();
     deletes.bit(true).i32(1).i32(-1).i32(1).i32(0).i32(99);
-    let only = read(&deletes, Window::Body).unwrap();
+    let only = read(&deletes, Body).unwrap();
     assert!(only.changed_items.is_empty());
     assert_eq!(only.header.base_replication_key, -1);
     assert_eq!(only.deleted_replication_ids, [99]);
 
     let (mut bytes, bits) = deletes.finish();
     *bytes.last_mut().unwrap() |= 0x80;
-    assert_eq!(decode(&bytes, bits, Window::Body), Err(Error::Window));
+    assert_eq!(decode(&bytes, bits, Body), Err(Error::Window));
     let borrowed = BitReader::with_bit_len(&bytes, bits.into()).unwrap();
-    assert_eq!(decode_reader(borrowed, Window::Body).unwrap(), only);
+    assert_eq!(decode_reader(borrowed, Body).unwrap(), only);
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn optional_references_and_empty_arrays_are_not_fabricated() {
                 _ => (),
             }
         }
-        let d = read(&body(&members), Window::Body).unwrap();
+        let d = read(&body(&members), Body).unwrap();
         let e = &d.changed_items[0];
         assert!(e.evaluated_magnitudes.is_empty() && e.modified_attributes.is_empty());
         assert_eq!(e.context.source_net_guid, (mask & 1 != 0).then_some(1234));
@@ -117,71 +119,74 @@ fn every_member_is_required_in_order_and_must_close_its_own_window() {
     for index in 0..fields().len() {
         let mut m = fields();
         m.remove(index);
-        assert!(read(&body(&m), Window::Body).is_err(), "missing {index}");
+        assert!(read(&body(&m), Body).is_err(), "missing {index}");
         let mut m = fields();
         m.insert(index, m[index].clone());
-        assert!(read(&body(&m), Window::Body).is_err(), "duplicate {index}");
+        assert!(read(&body(&m), Body).is_err(), "duplicate {index}");
         let mut m = fields();
         m[index].1.push(false);
-        assert!(read(&body(&m), Window::Body).is_err(), "suffix {index}");
+        assert!(read(&body(&m), Body).is_err(), "suffix {index}");
         let mut m = fields();
         m[index].1.pop();
-        assert!(read(&body(&m), Window::Body).is_err(), "short {index}");
+        assert!(read(&body(&m), Body).is_err(), "short {index}");
     }
     let mut m = fields();
     m.swap(2, 3);
-    assert!(read(&body(&m), Window::Body).is_err());
+    assert!(read(&body(&m), Body).is_err());
 }
 
 #[test]
 fn nested_redundancy_and_unmeasured_variants_fail_closed() {
-    let reject = |handle, payload: BitWriter| {
+    let check = |handle, payload: &[bool], expected| {
         let mut m = fields();
-        m.iter_mut().find(|(h, _)| *h == handle).unwrap().1 = payload;
-        assert!(read(&body(&m), Window::Body).is_err(), "handle {handle}");
+        m.iter_mut().find(|(h, _)| *h == handle).unwrap().1 = payload.to_vec();
+        assert_eq!(read(&body(&m), Body), Err(expected), "handle {handle}");
     };
-    reject(27, attributes("Another", 191));
-    reject(27, attributes("Example", 193));
+    check(27, &attributes("Another", 191), AttributePath);
+    check(27, &attributes("Example", 193), AttributePath);
     for def in [0, 200] {
-        let mut value = BitWriter::new();
-        value.int_packed(def);
-        reject(26, value);
+        check(26, BitWriter::new().int_packed(def), Unsupported);
     }
     let mut path = attributes("Example", 191);
     // Corrupt the terminator in the first string; the path copy stays intact.
     path[16 + 16 + 32 + 7 * 8] = true;
-    reject(27, path);
+    check(27, &path, AttributePath);
     for h in [33, 34, 35, 46, 51] {
-        let mut nan = BitWriter::new();
-        nan.f32(f32::NAN);
-        reject(h, nan);
+        check(h, BitWriter::new().f32(f32::NAN), Error::NonFinite);
     }
     for h in [36, 37] {
-        reject(h, vec![false]);
+        check(h, &[false], Unsupported);
     }
     for h in [42, 48] {
-        let mut count = BitWriter::new();
-        count.int_packed(1).int_packed(0);
-        reject(h, count);
+        check(h, BitWriter::new().int_packed(1).int_packed(0), Unsupported);
     }
-    reject(47, vec![true, false]);
-    reject(45, context(4, 0));
-    reject(45, context(0, 2));
+    check(47, &[true, false], Unsupported);
+    check(45, &context(4, 0), Unsupported);
+    check(45, &context(0, 2), Unsupported);
     let mut null_source = BitWriter::new();
     null_source.bits(3, 9).bits(1, 7).int_packed(0).bits(0, 2);
-    reject(45, null_source);
+    check(45, &null_source, Unsupported);
     let mut prefix = context(3, 3);
     prefix[8] = true;
-    reject(45, prefix);
-    let mut m = modifiers();
-    m[8] = true; // IntPacked continues into the first element.
-    reject(38, m);
-    let mut m = modifiers();
-    m[8 + 64 + 2] = false; // Second element index becomes 0.
-    reject(38, m);
+    check(45, &prefix, Unsupported);
+    // A continuing first index consumes the implicit packed handle.
+    for (bit, value, expected, actual) in [(8, true, 1, 1 + (40 << 7)), (8 + 64 + 2, false, 2, 0)] {
+        let mut m = modifiers();
+        m[bit] = value;
+        check(38, &m, Error::Layout { expected, actual });
+    }
     let mut m = modifiers();
     m.truncate(m.len() - 8);
-    reject(38, m);
+    let n = m.len() as u64;
+    check(
+        38,
+        &m,
+        Error::Bits(BitError::Eof {
+            position: n,
+            length: n,
+            requested: 8,
+        }),
+    );
 }
 
 #[test]
@@ -206,14 +211,16 @@ fn one_id_cannot_be_updated_twice_or_also_deleted_in_a_window() {
         // All updates, a duplicate across lists, and all deletions.
         for split in [0, total / 2, total] {
             let mut ids: Vec<i32> = (0..total as i32).collect();
-            let d = read(&build(&ids, split), Window::Body).unwrap();
+            let d = read(&build(&ids, split), Body).unwrap();
             assert_eq!(d.deleted_replication_ids, &ids[..split]);
-            assert_eq!(d.changed_items.len(), total - split);
+            let changed = d
+                .changed_items
+                .iter()
+                .map(|i| i.replication_id)
+                .collect::<Vec<_>>();
+            assert_eq!(changed, &ids[split..]);
             ids[total - 1] = ids[0];
-            assert_eq!(
-                read(&build(&ids, split), Window::Body).unwrap_err(),
-                Error::DuplicateId
-            );
+            assert_eq!(read(&build(&ids, split), Body), Err(Error::DuplicateId));
         }
     }
 }
@@ -222,26 +229,29 @@ fn one_id_cannot_be_updated_twice_or_also_deleted_in_a_window() {
 fn reject_every_truncation_trailer_wrong_handle_and_extra_frame() {
     let b = body(&fields());
     let t = tail(1, &b);
-    for (bits, window) in [(&b, Window::Body), (&t, Window::ClassNetCache)] {
+    for (bits, window, suffix) in [
+        (&b, Body, Error::Residual),
+        (&t, ClassNetCache, InvalidWindow),
+    ] {
         let (mut data, full) = bits.finish();
         for n in 0..full {
             let cut = &data[..(n as usize).div_ceil(8)];
             assert!(decode(cut, n, window).is_err(), "{window:?} {n}");
         }
         data.push(0);
-        assert!(decode(&data, full, window).is_err());
+        assert_eq!(decode(&data, full, window), Err(InvalidWindow));
         let mut more = bits.clone();
         more.push(false);
-        assert!(read(&more, window).is_err());
+        assert_eq!(read(&more, window), Err(suffix));
     }
-    assert!(read(&tail(0, &b), Window::ClassNetCache).is_err());
+    assert_eq!(read(&tail(0, &b), ClassNetCache), Err(InvalidWindow));
     let mut more = t.clone();
     more.extend_bits(&t);
-    assert!(read(&more, Window::ClassNetCache).is_err());
+    assert_eq!(read(&more, ClassNetCache), Err(InvalidWindow));
     let mut unsupported = b.clone();
     unsupported[0] = false;
-    assert!(read(&unsupported, Window::Body).is_err());
+    assert_eq!(read(&unsupported, Body), Err(InvalidHeader));
     let mut negative = b;
     negative[65..97].fill(true);
-    assert!(read(&negative, Window::Body).is_err());
+    assert_eq!(read(&negative, Body), Err(InvalidHeader));
 }

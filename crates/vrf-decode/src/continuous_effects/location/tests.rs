@@ -2,9 +2,7 @@ use super::*;
 use crate::continuous_effects::EffectSource;
 use vrf_testkit::{BitWrite, BitWriter};
 
-fn layout(version: &str) -> Layout {
-    Layout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
-}
+use super::super::tests::layout;
 
 fn prefix(play: bool, first: bool, inline: bool, transient: bool) -> BitWriter {
     let mut w = BitWriter::new();
