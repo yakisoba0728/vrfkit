@@ -136,13 +136,10 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
         counts["main declarations"] += len(main_declared)
         for group, name, handle, checksum in main_declared:
             add(build, group, name, handle, checksum)
-        groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
-        has_groups = is_file(groups_pq)
-        if has_groups != is_file(fields_pq):
-            raise TableError(f"{d}: incomplete checkpoint declaration table pair")
-        if has_groups:
+        error = TableError(f"{d}: incomplete checkpoint declaration table pair")
+        if pair := export_scan.checkpoint_pair(d, error):
             counts["exports with checkpoint declarations"] += 1
-            declared, orphans, unique = checkpoint_declarations(groups_pq, fields_pq)
+            declared, orphans, unique = checkpoint_declarations(*pair)
             counts["checkpoint declarations"] += declared
             counts["checkpoint declarations without a group"] += orphans
             for group, name, handle, checksum in unique:

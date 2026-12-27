@@ -504,6 +504,23 @@ class CastTests(AbilityFixture):
         with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
             ability.build(export)
 
+    def test_missing_or_null_checksums_cannot_confirm_a_cast_layout(self):
+        export = self.write(self.full_cast())
+        path = export / "manifest.json"
+        original = path.read_bytes()
+        for absent in (True, False):
+            manifest = json.loads(original)
+            field = manifest["net_field_export_groups"][0]["fields"][0]
+            if absent:
+                del field["compatible_checksum"]
+            else:
+                field["compatible_checksum"] = None
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.subTest(absent=absent), self.assertRaisesRegex(ValueError, "checksums"):
+                ability.build(export)
+        path.write_bytes(original)
+        self.assertEqual(ability.build(export)["summary"]["casts"], 1)
+
     def test_a_partial_declaration_fails_the_run(self):
         export = self.write(self.full_cast())
         manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))

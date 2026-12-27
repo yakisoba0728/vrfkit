@@ -27,7 +27,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, parquet_cli
 from check_unique_ids import decode as subject_unique_id
-from export_scan import declaration_groups, is_u32
+from export_scan import is_u32, property_groups
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member,
@@ -147,19 +147,13 @@ def _label(raw):
 
 
 def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
-    if "net_field_export_groups" not in manifest:
-        return {}
     declared = None
-    for path, fields in declaration_groups(manifest):
-        if path != OEPI:
-            continue
+    for fields in property_groups(manifest, OEPI):
         if declared is not None:
             raise ValueError("repeated OwnerExclusivePlayerInfo declaration")
         declared = {}
-        for field in fields:
-            handle, name = field.get("handle"), field.get("name")
-            if (not is_u32(handle)
-                    or not isinstance(name, str) or not name):
+        for handle, name, _ in fields:
+            if not is_u32(handle) or not isinstance(name, str) or not name:
                 raise ValueError("invalid OwnerExclusivePlayerInfo field")
             if handle in declared:
                 problems.append(f"repeated OwnerExclusivePlayerInfo handle {handle}")

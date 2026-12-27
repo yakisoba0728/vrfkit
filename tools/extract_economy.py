@@ -26,16 +26,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ability_classes import ABILITY_CLASSES
-from atomic_io import count_lines, non_null_line, load_manifest, path_exists, run_json_cli
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts
 from equippable_table import ARMOR_BY_PATH, EQUIPPABLE_BY_PATH
-from export_scan import declaration_groups, is_u32, read_round_starts
+from export_scan import is_u32, read_round_starts
 import player_info
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
-from wire_bits import (PROPERTY_SUFFIX, PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
-                       checkpoint_groups, event_table, indexed_member, iter_selected, optional_scalar,
-                       owner_reference, parse_array, remember_component, require_field_keys, selected_guid_names,
-                       text_mask, unique_names)
+from replication_schema import resolved_members
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, event_table,
+                       indexed_member, iter_selected, optional_scalar, owner_reference, parse_array,
+                       remember_component, require_field_keys, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = player_info.GROUP
@@ -88,51 +88,8 @@ COUNT_KEYS = (
 def declared_members(export: Path, manifest: dict, group_suffix: str, names=None, *, fallback=None) -> dict:
     """Use one exact group. A checkpoint can supply a missing declaration, never rename a handle."""
     path = OEPI_GROUP if group_suffix == "OwnerExclusivePlayerInfo" else group_suffix
-    scopes = {}
-
-    def add(scope, fields):
-        if scope in scopes:
-            raise InputError(f"{path} occurs twice in one declaration scope")
-        local = scopes[scope] = {}
-        for handle, name, *rest in fields:
-            checksum = rest[0] if rest else None
-            if not is_u32(handle) or (checksum is not None and not is_u32(checksum)):
-                raise InputError(f"{path} declaration has an invalid handle or checksum")
-            if not isinstance(name, str) or not name or handle in local:
-                raise InputError(f"{path} declaration has no name or repeats a handle")
-            local[handle] = PROPERTY_SUFFIX.sub("", name), checksum
-
-    if "net_field_export_groups" in manifest:
-        for group, fields in declaration_groups(manifest):
-            if group == path:
-                add(None, ((f.get("handle"), f.get("name"), f.get("compatible_checksum")) for f in fields))
-    has_groups = path_exists(export / "checkpoint_export_groups.parquet")
-    if has_groups != path_exists(export / "checkpoint_export_fields.parquet"):
-        raise ValueError(f"{path} checkpoint declaration tables are incomplete: "
-                         "checkpoint_export_groups.parquet and checkpoint_export_fields.parquet must exist together")
-    if has_groups:
-        groups, conflicts = checkpoint_groups(export, lambda group: group == path,
-                                              checksum=None, optional_key="path_name_index")
-        if conflicts:
-            raise InputError(f"{path} checkpoint declarations conflict")
-        for group in groups:
-            add(group.scope, group.fields)
-
-    selected = {h for fields in scopes.values() for h, (n, _) in fields.items() if names is None or n in names}
-    main = scopes.get(None)
-    result = {}
-    for h in sorted(selected):
-        spellings = {fields[h] for fields in scopes.values() if h in fields}
-        labels = {name for name, _ in spellings}
-        checksums = {crc for _, crc in spellings if crc is not None}
-        if len(labels) != 1 or len(checksums) > 1:
-            raise InputError(f"{path} handle {h} is declared as conflicting names or checksums")
-        if main and h not in main:
-            continue
-        result[h], = labels
-        if not main and fallback is not None:
-            fallback.append(h)
-    return result
+    labels, _ = resolved_members(export, manifest, path, names=names, fallback=fallback)
+    return labels
 
 
 def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:

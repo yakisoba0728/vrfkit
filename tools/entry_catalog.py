@@ -10,8 +10,9 @@ from pathlib import Path
 import overlay_mirror as mirror
 from atomic_io import is_dir, is_file, load_manifest
 from check_component_remaps import PATHS_RS as PATHS_RS, checked_remaps, table_source
-from export_scan import (RELEASE_LABEL, child_exports, declaration_groups, is_u32, join_checkpoint_declarations,
-                         read_checkpoint_declarations, unfinished_exports, unique_exports)
+from export_scan import (RELEASE_LABEL, checkpoint_pair, child_exports, declaration_groups, is_u32,
+                         join_checkpoint_declarations, read_checkpoint_declarations, unfinished_exports,
+                         unique_exports)
 from overlay_mirror import CHECKSUM_RS, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
 
 ROUTES_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "measured_routes.rs"
@@ -328,13 +329,9 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
                 raise InputError(f"{directory}: invalid checksum or handle for {path}.{name}")
             fields.add((path, sys.intern(name), checksum, handle))
 
-    group_file = directory / "checkpoint_export_groups.parquet"
-    field_file = directory / "checkpoint_export_fields.parquet"
-    has_groups = is_file(group_file)
-    if has_groups != is_file(field_file):
-        raise InputError(f"{directory}: only one of the two checkpoint declaration tables")
-    if has_groups:
-        _read_checkpoint(group_file, field_file, stats, groups, fields)
+    error = InputError(f"{directory}: only one of the two checkpoint declaration tables")
+    if pair := checkpoint_pair(directory, error):
+        _read_checkpoint(*pair, stats, groups, fields)
     stats.exports += 1
     return Replay(str(directory), build, frozenset(groups), frozenset(fields))
 

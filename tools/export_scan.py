@@ -194,6 +194,16 @@ def scan_field_exports(scan, jobs, exports, *extra):
 CHECKPOINT_KEYS = ["checkpoint_index", "group_ordinal"]
 
 
+def checkpoint_pair(directory, incomplete, *, present=is_file):
+    """Return the declaration table pair or None. A single table is never a source."""
+    groups = directory / "checkpoint_export_groups.parquet"
+    fields = directory / "checkpoint_export_fields.parquet"
+    found = present(groups)
+    if found != present(fields):
+        raise incomplete
+    return (groups, fields) if found else None
+
+
 def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index: bool = False):
     """`(groups, fields)` Arrow tables of the two checkpoint declaration files,
     with the group's `ordinal` renamed `group_ordinal` so both join on
@@ -299,6 +309,14 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
         if not isinstance(fields, list) or any(not isinstance(f, dict) for f in fields):
             raise ValueError(f"{path}: expected a list of field declarations")
         yield path, fields
+
+
+def property_groups(manifest, path):
+    """Yield raw identities for one optional path, preserving empty and repeated groups."""
+    if "net_field_export_groups" in manifest:
+        for group, fields in declaration_groups(manifest):
+            if group == path:
+                yield ((f.get("handle"), f.get("name"), f.get("compatible_checksum")) for f in fields)
 
 
 def character_asset(package: str) -> str:

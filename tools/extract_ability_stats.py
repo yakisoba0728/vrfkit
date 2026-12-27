@@ -28,9 +28,9 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
-from extract_economy import declared_members
-from player_identity import manifest_subjects
 from export_scan import is_u32
+from player_identity import manifest_subjects
+from replication_schema import resolved_members
 from wire_bits import (InputError, VALUE_COLUMNS, array_window, check_typed_column, iter_selected,
                        parse_array, require_field_keys, text_mask, valid_array_index, vector_double)
 
@@ -110,38 +110,25 @@ class ActorState:
         return items[index]
 
 
-def _short_declaration(manifest, members):
-    """Allow only an exact measured prefix, with no extra checkpoint members."""
-    if manifest.get("replay_build") != "++Ares-Core+release-13.01":
-        return False
-    groups = [g for g in manifest["net_field_export_groups"] if g["path"] == GROUP]
-    if len(groups) != 1:
-        return False
-    fields = groups[0]["fields"]
-    if len(fields) != len(members) or {f["handle"] for f in fields} != set(members):
-        return False
-    actual = {f["handle"]: (members[f["handle"]], f["compatible_checksum"]) for f in fields}
-    return actual == CAST_SIGNATURE or actual == CAST_SIGNATURE | EFFECT_SIGNATURE
-
-
-def _handles(export: Path, manifest: dict) -> dict:
-    members = declared_members(export, manifest, GROUP)
+def _handles(export: Path, manifest: dict) -> dict | None:
+    members, main = resolved_members(export, manifest, GROUP)
     if not members:
-        return None  # the build has no such component: no casts, counted
+        return None
+    if "net_field_export_groups" not in manifest or any(crc is None for _, crc in main.values()):
+        raise InputError("missing ability statistics declarations or checksums")
     wanted = {"Effects", "AffectedTargetsArray", "EffectLocations"}
     by_name = defaultdict(list)
     for handle, name in sorted(members.items()):
         if name in wanted:
             by_name[name].append(handle)
-    if not by_name["AffectedTargetsArray"] and _short_declaration(manifest, members):
+    if (manifest.get("replay_build") == "++Ares-Core+release-13.01"
+            and main in (CAST_SIGNATURE, CAST_SIGNATURE | EFFECT_SIGNATURE)):
         return {"effects": 13 if by_name["Effects"] else None, "targets": None, "locations": 9, "location": 10}
     for name in ("Effects", "AffectedTargetsArray"):
         if len(by_name[name]) != 1:
             raise ValueError(f"the export declares {len(by_name[name])} {name} handles, not 1")
     if len(by_name["EffectLocations"]) != 2:
         raise ValueError("the export does not declare EffectLocations as an array and its element")
-    main = {f["handle"]: (members.get(f["handle"]), f["compatible_checksum"])
-            for group in manifest["net_field_export_groups"] if group["path"] == GROUP for f in group["fields"]}
     initial = all(main.get(h) == pair for h, pair in (CAST_SIGNATURE | {13: EFFECT_SIGNATURE[13]}).items())
     return {"effects": by_name["Effects"][0], "targets": by_name["AffectedTargetsArray"][0], "initial": initial,
             "locations": by_name["EffectLocations"][0],
