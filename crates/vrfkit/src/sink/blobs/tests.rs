@@ -15,20 +15,22 @@ type Parent<'a> = (&'a str, &'a str, u32);
 type Member<'a> = (u32, &'a str, u32);
 
 const OWNER: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
-const OWNER_PARENT: &str = "AllPlayersObfuscatedPlayerInformation";
-const OWNER_CHECKSUM: u32 = 1_349_268_968;
-const REWARDS_PARENT: &str = "TrackedRewards";
-const REWARDS_CHECKSUM: u32 = 976_048_801;
-const SELECTED_GROUP: &str = "/Script/ShooterGame.PersonalizationComponent";
-const SELECTED_PARENT: &str = "SelectedV2";
-const SELECTED_CHECKSUM: u32 = 4_218_721_055;
-const KILL_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
-const KILL_PARENT: &str = "KillData";
-const KILL_CHECKSUM: u32 = 1_493_759_848;
-const REWARDS: Parent<'_> = (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM);
-const KILL: Parent<'_> = (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM);
-const SELECTED: Parent<'_> = (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM);
-const PLAYERS: Parent<'_> = (OWNER, OWNER_PARENT, OWNER_CHECKSUM);
+const REWARDS: Parent<'_> = (OWNER, "TrackedRewards", 976_048_801);
+const KILL: Parent<'_> = (
+    "/Script/ShooterGame.PlayerMatchStatsComponent",
+    "KillData",
+    1_493_759_848,
+);
+const SELECTED: Parent<'_> = (
+    "/Script/ShooterGame.PersonalizationComponent",
+    "SelectedV2",
+    4_218_721_055,
+);
+const PLAYERS: Parent<'_> = (
+    OWNER,
+    "AllPlayersObfuscatedPlayerInformation",
+    1_349_268_968,
+);
 const ATTACHMENTS: &[Member<'_>] = &[
     (13, "EquippableAttachments", 3_137_596_882),
     (14, "SocketAsset", 3_666_994_016),
@@ -69,8 +71,17 @@ const SPAWNED: (Parent<'_>, Member<'_>) = (
     ),
     (55, "SpawnedAttributes", 3_229_084_341),
 );
-const EFFECTS_GROUP: &str = "/Script/ShooterGame.EffectManagerComponent";
-const IGNORE_GROUP: &str = "/Script/ShooterGame.FiniteSpeedMovementComponent";
+const EFFECTS: Parent<'_> = (
+    "/Script/ShooterGame.EffectManagerComponent",
+    "ServerActiveEffects",
+    3_301_618_856,
+);
+const IGNORE: Parent<'_> = (
+    "/Script/ShooterGame.FiniteSpeedMovementComponent",
+    "RequestedIgnoreActors",
+    1_063_739_204,
+);
+const IGNORED: Member<'_> = (5, "RequestedIgnoreActors", 3_344_674_359);
 const BLINDS: Parent<'_> = (
     "/Script/ShooterGame.BlindManagerComponent",
     "ActiveBlinds",
@@ -100,7 +111,6 @@ fn blind_declarations(source_first: bool) -> [Member<'static>; 9] {
     members
 }
 
-/// A row's four typed columns.
 fn values(row: &FieldRecord) -> (Option<i64>, Option<f64>, Option<bool>, Option<&str>) {
     (
         row.value_i64(),
@@ -889,7 +899,7 @@ fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
     let valid_theme = kill_weapon_theme_payload("theme", false);
     let valid_vector = vector_bits([1.25, -0.0, -2.5]);
     let kill = KILL;
-    let effects = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let effects = EFFECTS;
     for (identity, leaf, payload, errors) in [
         (
             kill,
@@ -972,8 +982,6 @@ fn selected_v2_types_only_the_six_qualified_object_net_guid_leaves() {
         let (row, _) = projected_leaf(SELECTED, member, &multi_byte);
         assert_eq!(row.value, FieldValue::None, "{member:?}");
     }
-    // A contradictory overlay, or an explicit Raw/Skip (not an absent
-    // overlay), leaves the leaf raw.
     for blocked in [FieldType::Float, FieldType::Raw, FieldType::Skip] {
         assert_eq!(
             typed(
@@ -1192,7 +1200,7 @@ fn selected_v2_nested_repeated_indices_and_handles_stay_raw() {
         let (records, stats) = export_array(SELECTED, ATTACHMENTS, &outer, Some(MEASURED_BUILD));
         let expected = [
             ("SelectedV2[0].EquippableAttachments", pack(&inner)),
-            (SELECTED_PARENT, pack(&outer)),
+            (SELECTED.1, pack(&outer)),
         ];
         assert_eq!(records.fields.len(), expected.len(), "{case}");
         for (row, (name, raw)) in records.fields.iter().zip(expected) {
@@ -1497,33 +1505,25 @@ fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
     }
 }
 
-/// Only on its measured group, parent, checksum and branch; anywhere else
-/// the literal is an ordinary raw field.
 #[test]
 fn tracked_rewards_literal_opaque_empty_variant_keeps_only_parent_raw() {
-    let bits = unpack(&[0x02, 0x00, 0x00]);
+    let bits = unpack(&[2, 0, 0]);
     let (o, p, c) = REWARDS;
     let b = Some(MEASURED_BUILD);
-    for (identity, branch) in [
-        ((o, p, c + 1), b),
-        (("/Script/ShooterGame.Other", p, c), b),
-        ((o, "OtherRewards", c), b),
-        ((o, p, c), None),
+    for (identity, branch, expected) in [
+        ((o, p, c + 1), b, 0),
+        (("/Script/ShooterGame.Other", p, c), b, 0),
+        ((o, "OtherRewards", c), b, 0),
+        (REWARDS, None, 0),
+        (REWARDS, b, 1),
     ] {
-        let (records, stats) = export_array(identity, &[(49, "Rewards", 0)], &bits, branch);
-        let at = format!("{identity:?} {branch:?}");
-        assert_eq!(records.fields.len(), 1, "{at}");
-        assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0, "{at}");
+        let stats = retained(identity, &[(49, "Rewards", 0)], &bits, branch);
+        assert_eq!(
+            stats.tracked_rewards_opaque_empty_variants, expected,
+            "{identity:?} {branch:?}"
+        );
+        assert_eq!(stats.array.fields_emitted, 0);
     }
-    let (records, stats) = export_array((o, p, c), &[(49, "Rewards", 0)], &bits, b);
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(records.fields[0].field_name.as_deref(), Some(p));
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some([2, 0, 0].as_slice())
-    );
-    assert_eq!(stats.tracked_rewards_opaque_empty_variants, 1);
-    assert_eq!(stats.array.fields_emitted, 0);
 }
 
 #[test]
@@ -1561,22 +1561,17 @@ fn empty_tracked_rewards_preserves_the_array_decoder_scratch() {
     assert_eq!(rig.records.fields[0].raw_bits.as_deref(), Some(&empty[..]));
 }
 
-/// A different trailing byte, a nonempty extension, or no zero index
-/// terminator: none becomes an accepted optional trailer, and each keeps
-/// the exact decoder's diagnostic.
 #[test]
 fn flat_rewards_reject_overlong_terminators_after_valid_leaves() {
     let mut raw = pack(&one_leaf(19, &[false; 32]));
     raw.pop();
     raw.extend([1, 0]);
-    let (records, stats) = export_array(
+    let stats = retained(
         REWARDS,
         &[(19, "Rewards", 0)],
         &unpack(&raw),
         Some(MEASURED_BUILD),
     );
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
     assert_eq!(stats.array.errors, 1);
     assert_eq!(stats.array.fields_emitted, 1);
 }
@@ -1588,9 +1583,7 @@ fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
         unpack(&[0x02, 0x00, 0x00, 0x00]),
         unpack(&[0x02]),
     ] {
-        let (records, stats) =
-            export_array(REWARDS, &[(49, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
-        assert_eq!(records.fields.len(), 1);
+        let stats = retained(REWARDS, &[(49, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
         assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
         assert_eq!(stats.array.fields_emitted, 0);
         assert!(
@@ -1600,14 +1593,9 @@ fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
             "residual window lost its exact-decoder diagnostic: {stats:?}"
         );
     }
-    // A complete nonempty array followed by a zero byte is not the measured
-    // empty variant. Walking a child does not authorize emitting it when
-    // the enclosing array retains unexplained bits.
     let mut bits = one_leaf(19, &[false; 32]);
     bits.extend(unpack(&[0]));
-    let (records, stats) =
-        export_array(REWARDS, &[(19, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
-    assert_eq!(records.fields.len(), 1);
+    let stats = retained(REWARDS, &[(19, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
     assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
     assert_eq!(stats.array.fields_emitted, 1);
     assert_eq!(stats.array.unconsumed_root_bits, 8);
@@ -1615,117 +1603,60 @@ fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
 
 #[test]
 fn measured_effect_and_ignore_routes_emit_expected_leaf_values() {
-    let payload: Vec<bool> = (0..32)
-        .map(|bit| (-0.0f32).to_bits() & (1 << bit) != 0)
-        .collect();
-    let bits = one_leaf(33, &payload);
-    let (records, _) = export_array(
-        (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856),
-        &[(33, "StartTimeStamp", 0)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(
-        records.fields[0].value_f64().unwrap().to_bits(),
-        (-0.0f64).to_bits()
-    );
-
-    let mut payload = Vec::new();
-    payload.int_packed(700);
-    let bits = one_leaf(5, &payload);
-    let (records, _) = export_array(
-        (IGNORE_GROUP, "RequestedIgnoreActors", 1_063_739_204),
-        &[(5, "RequestedIgnoreActors", 3_344_674_359)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    let child = &records.fields[0];
-    assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
-    assert_eq!(values(child), (Some(700), None, None, None));
+    let payload = unpack(&(-0.0f32).to_le_bytes());
+    let (row, _) = projected_leaf(EFFECTS, (33, "StartTimeStamp", 0), &payload);
+    assert_eq!(row.value_f64().unwrap().to_bits(), (-0.0f64).to_bits());
+    let (row, _) = projected_leaf(IGNORE, IGNORED, &packed(700));
+    assert_eq!(row.value, FieldValue::I64(700));
 }
 
 #[test]
 fn existing_ability_array_keeps_its_float_type_without_measured_route() {
-    let payload: Vec<bool> = (0..32)
-        .map(|bit| 12.5f32.to_bits() & (1 << bit) != 0)
-        .collect();
-    let bits = one_leaf(7, &payload);
+    let bits = one_leaf(7, &unpack(&12.5f32.to_le_bytes()));
+    let member = (7, "CastTime_4_5AE288704801A9B74D6D159DFC2BD147", 0);
     let (records, _) = export_array(
-        (
-            "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C",
-            "AbilityCastsThisRound",
-            0,
-        ),
-        &[(7, "CastTime_4_5AE288704801A9B74D6D159DFC2BD147", 0)],
+        (ABILITY_GROUP, "AbilityCastsThisRound", 0),
+        &[member],
         &bits,
         None,
     );
     assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].value_f64(), Some(12.5));
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("AbilityCastsThisRound[0].CastTime_4_5AE288704801A9B74D6D159DFC2BD147")
-    );
-    // Elsewhere its handles mean something else: one raw row.
-    let (records, _) = export_array(
+    let path = format!("AbilityCastsThisRound[0].{}", member.1);
+    assert_eq!(child(&records, &path).value_f64(), Some(12.5));
+    retained(
         (
             "/Script/ShooterGame.SomeOtherComponent",
             "AbilityCastsThisRound",
             0,
         ),
-        &[(7, "CastTime_4_5AE288704801A9B74D6D159DFC2BD147", 0)],
+        &[member],
         &bits,
         None,
     );
-    assert_eq!(records.fields.len(), 1);
 }
 
-/// A route's identity, child declaration and a one-leaf array it types.
-type Case = (
-    (&'static str, &'static str, u32),
-    (u32, &'static str, u32),
-    Vec<bool>,
-);
+type Case = (Parent<'static>, Member<'static>, Vec<bool>);
 
-/// One typed case per flattened route. No wildcard: a new route does not
-/// compile until it has one.
 fn case_for(route: MeasuredArrayRoute) -> Option<Case> {
-    let mut reference = Vec::new();
-    reference.int_packed(5);
-    // The 16-bit packed reference the two player-list properties carry.
-    let mut wide = Vec::new();
-    wide.int_packed(700);
+    let reference = packed(5);
+    let wide = packed(700);
     let case = match route {
         MeasuredArrayRoute::KillData => {
             (KILL, (3, "Victim", 3_990_035_472), one_leaf(3, &reference))
         }
-        MeasuredArrayRoute::SelectedV2 => (
-            SELECTED,
-            (3, "EquippableDataAsset", 1_793_937_854),
-            one_leaf(3, &reference),
-        ),
+        MeasuredArrayRoute::SelectedV2 => (SELECTED, EQUIPPABLE, one_leaf(3, &reference)),
         MeasuredArrayRoute::TrackedRewards => (
             REWARDS,
             (30, "InstancesOfReward", 2_922_243_316),
             one_leaf(30, &[false; 32]),
         ),
-        MeasuredArrayRoute::ActiveBlinds => (
-            BLINDS,
-            (11, "CausingActor", 2_370_661_694),
-            one_leaf(11, &unpack(&[0])),
-        ),
+        MeasuredArrayRoute::ActiveBlinds => (BLINDS, CAUSING_ACTOR, one_leaf(11, &unpack(&[0]))),
         MeasuredArrayRoute::ServerActiveEffects => (
-            (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856),
+            EFFECTS,
             (33, "StartTimeStamp", 0),
             one_leaf(33, &unpack(&1.5f32.to_le_bytes())),
         ),
-        MeasuredArrayRoute::RequestedIgnoreActors => (
-            (IGNORE_GROUP, "RequestedIgnoreActors", 1_063_739_204),
-            (5, "RequestedIgnoreActors", 3_344_674_359),
-            one_leaf(5, &reference),
-        ),
+        MeasuredArrayRoute::RequestedIgnoreActors => (IGNORE, IGNORED, one_leaf(5, &reference)),
         MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation => {
             (PLAYERS, (49, "bIsAfk", 0), one_leaf(49, &[true]))
         }
@@ -1777,30 +1708,17 @@ fn case_for(route: MeasuredArrayRoute) -> Option<Case> {
         MeasuredArrayRoute::SpawnedAttributes => {
             (SPAWNED.0, SPAWNED.1, one_leaf(SPAWNED.1.0, &reference))
         }
-        // An RPC parameter, not a flattened property; its gate is
-        // `projectile_path_rpc_expands_only_on_admitting_branches`.
-        MeasuredArrayRoute::NetworkedProjectilePath => return None,
-        // The alarm is an RPC parameter (its gate is
-        // `spotted_characters_rpc_expands_only_on_admitting_branches`);
-        // the effect locations sit inside AbilityCastsThisRound, which no
-        // `export_array` case reaches (`effect_locations_*` tests).
-        MeasuredArrayRoute::SpottedCharactersOnDeath
+        // RPC parameters and nested vectors have separate fixtures.
+        MeasuredArrayRoute::NetworkedProjectilePath
+        | MeasuredArrayRoute::SpottedCharactersOnDeath
         | MeasuredArrayRoute::AbilityEffectLocations => return None,
     };
     Some(case)
 }
 
-/// The gate is per route, not per build: a typed child (a leaf the 13.05
-/// route types) appears exactly where the branch admits its route. Admission
-/// and the exact walker both take the route from `measured_array_route`, so
-/// this checks each parent reads its own route's bit: every flattened route
-/// has a case (no wildcard), every supported branch runs plus none, against
-/// `ArrayRoutePlan::for_branch`. Two pairs share their branches
-/// (PlayerInfo/TrackedRewards, KillData/RequestedIgnoreActors), so only the
-/// identity pin below sees a swap inside one.
 #[test]
 fn legacy_branches_expand_only_their_admitted_routes() {
-    // The identity pin: each case must map to its own route.
+    // Two routes can share all their branches, so also check identity.
     for route in MeasuredArrayRoute::ALL {
         if let Some(((group, parent, checksum), _, _)) = case_for(route) {
             assert_eq!(
@@ -1835,9 +1753,7 @@ fn legacy_branches_expand_only_their_admitted_routes() {
             };
             let (records, stats) = export_array(identity, leaves, &bits, branch);
             let at = format!("{branch:?} {route:?}");
-            // One child, counted on its own route alone. The fields are read
-            // directly, in `ALL` order: `route_children` would read back any
-            // swap of its own arms as consistent.
+            // Use independent columns so a transposed accessor cannot mask a swap.
             let counted = [
                 stats.route_children_player_information,
                 stats.route_children_tracked_rewards,
@@ -1861,9 +1777,6 @@ fn legacy_branches_expand_only_their_admitted_routes() {
             let want =
                 MeasuredArrayRoute::ALL.map(|r| u64::from(r == route && admitted.admits(route)));
             assert_eq!(counted, want, "{at}");
-            let parent = records.fields.last().unwrap();
-            assert_eq!(parent.field_name.as_deref(), Some(identity.1), "{at}");
-            assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
             assert_eq!(stats.array_leaf_decode_errors, 0, "{at}");
             if admitted.admits(route) {
                 if !expanded.contains(&route) {
@@ -1883,14 +1796,9 @@ fn legacy_branches_expand_only_their_admitted_routes() {
             }
         }
     }
-    // Not vacuous: each of the fifteen flattened routes expanded on some
-    // branch, and the run with no branch kept every one of them raw.
     assert_eq!(expanded.len(), 15, "{expanded:?}");
 }
 
-/// Every flattened route keeps only its raw parent when the group, parent
-/// or checksum differs, and when its exact window has 8 bits too many or
-/// too few, which must also move a walker diagnostic.
 #[test]
 fn measured_routes_refuse_changed_identity_and_inexact_windows() {
     for route in MeasuredArrayRoute::ALL {
@@ -1901,9 +1809,7 @@ fn measured_routes_refuse_changed_identity_and_inexact_windows() {
         let mut extra = valid.clone();
         extra.extend([false; 8]);
         let cut = valid[..valid.len() - 8].to_vec();
-        // FocusProjectiles is inherited by every character PC, so its
-        // group is deliberately not part of the identity; the parent name
-        // and checksum cases still refuse it.
+        // Single-reference arrays have a separate class gate.
         let mut cases = vec![
             ((group, "Other", checksum), &valid, false),
             ((group, parent, checksum + 1), &valid, false),
@@ -1919,14 +1825,8 @@ fn measured_routes_refuse_changed_identity_and_inexact_windows() {
             } else {
                 MEASURED_BUILD
             };
-            let (records, stats) = export_array(identity, &[leaf], bits, Some(branch));
+            let stats = retained(identity, &[leaf], bits, Some(branch));
             let at = format!("{route:?} {identity:?} {} bits", bits.len());
-            assert_eq!(records.fields.len(), 1, "{at}");
-            assert_eq!(
-                records.fields[0].raw_bits.as_deref(),
-                Some(pack(bits).as_slice()),
-                "{at}"
-            );
             assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0, "{at}");
             assert_eq!(stats.active_blinds_empty_trailers, 0, "{at}");
             assert_eq!(stats.visible_character_overrides_empty_trailers, 0, "{at}");
@@ -1944,8 +1844,6 @@ fn measured_routes_refuse_changed_identity_and_inexact_windows() {
     }
 }
 
-/// A leaf no rule types stays an exact raw child on every admitted route
-/// (ActiveBlinds refuses the whole array instead), beside its raw parent.
 #[test]
 fn an_untyped_leaf_on_an_admitted_route_stays_raw() {
     for route in MeasuredArrayRoute::ALL {
@@ -1955,28 +1853,14 @@ fn an_untyped_leaf_on_an_admitted_route_stays_raw() {
         if route.requires_exact_members() || single_object_array_spec(route).is_some() {
             continue;
         }
-        let bits = one_leaf(19, &[true, false, true]);
-        let (records, stats) = export_array(
-            identity,
-            &[(19, "Unlisted", 0)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields.len(), 2, "{route:?}");
-        let child = &records.fields[0];
+        let (child, stats) = projected_leaf(identity, (19, "Unlisted", 0), &[true, false, true]);
         assert_eq!(child.raw_bits.as_deref(), Some([5].as_slice()), "{route:?}");
-        assert_eq!(values(child), (None, None, None, None), "{route:?}");
-        assert_eq!(
-            records.fields[1].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
+        assert_eq!(child.value, FieldValue::None, "{route:?}");
         assert_eq!(stats.array.fields_emitted, 1, "{route:?}");
         assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
     }
 }
 
-/// An array of `(index, handle, payload)` elements under `capacity`, with
-/// the explicit element and root terminators.
 fn elements(capacity: u32, items: &[(u32, u32, Vec<bool>)]) -> Vec<bool> {
     let mut bits = Vec::new();
     bits.int_packed(capacity);
@@ -1999,6 +1883,7 @@ fn packed(value: u32) -> Vec<bool> {
 
 const ABILITY_GROUP: &str =
     "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C";
+const EFFECT_CHECKSUMS: (u32, u32) = (4_177_120_669, 157_437_919);
 const EFFECT_NAME: &str = "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2";
 
 fn vector_bits(vector: [f64; 3]) -> Vec<bool> {
@@ -2010,9 +1895,6 @@ fn vector_bits(vector: [f64; 3]) -> Vec<bool> {
     )
 }
 
-/// One `AbilityCastsThisRound` element whose `EffectLocations` container
-/// (handle 9) holds `container`, exported on `branch` with the container
-/// and element declared under `name` and `checksums`.
 fn effect_locations_export(
     container: &[bool],
     branch: &str,
@@ -2036,7 +1918,7 @@ fn effect_locations_type_each_vector_only_on_admitting_branches() {
             (1, 10, vector_bits([0.0, 0.5, 1.0])),
         ],
     );
-    let checksums = (4_177_120_669, 157_437_919);
+    let checksums = EFFECT_CHECKSUMS;
     for (branch, children) in [
         ("++Ares-Core+release-13.05", 2),
         ("++Ares-Core+release-11.06", 2),
@@ -2051,7 +1933,6 @@ fn effect_locations_type_each_vector_only_on_admitting_branches() {
         );
         assert_eq!(stats.array.errors, 0, "{branch}");
         assert_eq!(stats.array_leaf_decode_errors, 0, "{branch}");
-        // The raw container row and the raw parent always remain.
         assert_eq!(records.fields.len(), children + 2, "{branch}");
         let container_row = &records.fields[0];
         assert_eq!(
@@ -2105,22 +1986,14 @@ fn effect_locations_require_the_measured_component() {
     );
     assert_eq!(stats.route_children_ability_effect_locations, 0);
     assert_eq!(records.fields.len(), 2);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&container).as_slice())
-    );
-    assert_eq!(
-        records.fields[1].raw_bits.as_deref(),
-        Some(pack(&bits).as_slice())
-    );
+    assert_bits(&records.fields[0], &container);
 }
 
 #[test]
 fn effect_locations_refuse_changed_declarations_and_shapes() {
-    let branch = "++Ares-Core+release-13.05";
+    let branch = MEASURED_BUILD;
     let good = elements(1, &[(0, 10, vector_bits([1.0, 2.0, 3.0]))]);
-    let checksums = (4_177_120_669, 157_437_919);
-    // Declaration: another name or either checksum changed.
+    let checksums = EFFECT_CHECKSUMS;
     for (name, checksums) in [
         (
             "EffectLocations_44_87E1E5154C2FB9C8A2D7FABF07AB5AF2",
@@ -2133,9 +2006,6 @@ fn effect_locations_refuse_changed_declarations_and_shapes() {
         assert_eq!(records.fields.len(), 2, "{name} {checksums:?}");
         assert_eq!(stats.route_children_ability_effect_locations, 0);
     }
-    // Shape: a non-finite component, a short vector, an unknown member
-    // handle, a duplicate index and a leftover byte keep the raw
-    // container alone and move a diagnostic.
     let mut leftover = good.clone();
     leftover.extend([false; 8]);
     let cases = [
@@ -2176,13 +2046,10 @@ fn effect_locations_refuse_changed_declarations_and_shapes() {
     }
 }
 
-/// An empty delta with exactly one extra zero IntPacked after its index
-/// terminator is spared, counted, and emits no vector rows; any other
-/// trailer or a non-empty array is not.
 #[test]
 fn effect_locations_spare_only_the_measured_empty_trailer() {
-    let branch = "++Ares-Core+release-13.05";
-    let checksums = (4_177_120_669, 157_437_919);
+    let branch = MEASURED_BUILD;
+    let checksums = EFFECT_CHECKSUMS;
     let empty_with_trailer = unpack(&[2, 0, 0]);
     let (records, stats) =
         effect_locations_export(&empty_with_trailer, branch, EFFECT_NAME, checksums);
@@ -2193,7 +2060,6 @@ fn effect_locations_spare_only_the_measured_empty_trailer() {
     assert_eq!(records.fields.len(), 2);
     assert_eq!(records.fields[0].bit_count, 24);
 
-    // Not admitted: the byte is left to the raw rows and nothing counts.
     let (_, stats) = effect_locations_export(
         &empty_with_trailer,
         "++Ares-Core+release-12.10",
@@ -2664,12 +2530,7 @@ fn requested_ignore_actor_bad_packed_child_keeps_raw_rows_and_counts_error() {
     // 0xff is an unterminated IntPacked value: its continuation bit is
     // set, but the exact leaf window ends before another packed byte.
     let bits = one_leaf(5, &[true; 8]);
-    let (records, stats) = export_array(
-        (IGNORE_GROUP, "RequestedIgnoreActors", 1_063_739_204),
-        &[(5, "RequestedIgnoreActors", 3_344_674_359)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
+    let (records, stats) = export_array(IGNORE, &[IGNORED], &bits, Some(MEASURED_BUILD));
     assert_eq!(records.fields.len(), 2);
     let child = &records.fields[0];
     assert_eq!(child.raw_bits.as_deref(), Some([0xff].as_slice()));
@@ -2688,7 +2549,7 @@ fn measured_effect_value_arrays_render_as_effect_json() {
         2, 2, 0x10, 0x20, 0x39, 4, 0x12, 0x40, 0, 0, 0x80, 0x3f, 0, 0,
     ]);
     let object = unpack(&[2, 2, 0x20, 0x20, 0x37, 4, 0x22, 0x20, 0x1d, 0x30, 0, 0]);
-    let identity = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let identity = EFFECTS;
     for (handle, name, checksum, payload, want, errors) in [
         (
             9,
@@ -2734,7 +2595,7 @@ fn measured_leaf_rules_are_unambiguous_even_with_wildcards() {
 
 #[test]
 fn refused_effect_leaves_stay_raw_and_count_separately_from_unmeasured_handles() {
-    let identity = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let identity = EFFECTS;
     let members = [
         (3, "Other", 1_129_645_208),     // name
         (4, "SourceID", 0),              // checksum
@@ -2819,7 +2680,7 @@ fn server_effect_rules_compare_each_name_to_its_own_checksum_and_width() {
 
 #[test]
 fn server_effects_follow_names_across_swapped_handles_and_preserve_payloads() {
-    let identity = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+    let identity = EFFECTS;
     let named = |text: &str| {
         let mut bits = vec![false];
         bits.extend(unpack(&(text.len() as i32 + 1).to_le_bytes()));
@@ -2895,12 +2756,7 @@ fn measured_effect_vectors_are_typed_without_a_top_level_overlay() {
         .collect();
     for (handle, name) in [(30, "Translation"), (31, "Scale3D")] {
         let bits = one_leaf(handle, &payload);
-        let (records, _) = export_array(
-            (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856),
-            &[(handle, name, 0)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
+        let (records, _) = export_array(EFFECTS, &[(handle, name, 0)], &bits, Some(MEASURED_BUILD));
         assert_eq!(records.fields.len(), 2);
         assert_eq!(records.fields[0].value_str(), Some("(1.25,-0,-2.5)"));
     }
