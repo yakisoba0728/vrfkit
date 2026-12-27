@@ -57,6 +57,11 @@ macro_rules! main_observation {
     };
 }
 
+// Binary searches require one final registry entry per GUID, in increasing order.
+fn ordered_registry(entries: &[crate::NetGuidRecord]) -> bool {
+    entries.is_sorted_by(|a, b| a.net_guid < b.net_guid)
+}
+
 fn check_clock<E>(first: Option<E>, non_finite_times: u64, clock_error: E) -> Result<(), E> {
     match first {
         Some(error) => Err(error),

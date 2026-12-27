@@ -340,6 +340,7 @@ impl Builder {
         if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
             || self.fields != replay.field_rows
             || self.actors.rows != replay.actor_rows
+            || (!self.history.calls.is_empty() && !super::ordered_registry(&replay.net_guids))
             || self.packet.is_some_and(|p| p >= replay.packets)
             || Self::WIRE_ROUTES.iter().any(|&r| {
                 !counts.routes.contains(r) || counts.get(r) != self.history.coverage.wire.get(r)

@@ -276,6 +276,16 @@ fn checkpoint_batches_do_not_vote_and_empty_streams_have_explicit_zeroes() {
 }
 
 #[test]
+fn a_conflicting_definition_cannot_hide_behind_a_matching_registry_entry() {
+    let mut f = Fixture::new();
+    f.write((2, 4), Chained, Ok(delta(0, 3, &[(8, 301, 1.0)], &[])));
+    let mut conflict = f.replay.net_guids[0].clone();
+    conflict.path = "Other".into();
+    f.replay.net_guids.insert(0, conflict);
+    assert_eq!(f.finish(), Err(Error::Definition));
+}
+
+#[test]
 fn missing_observations_incomplete_summaries_and_definition_rebindings_are_refused() {
     for mutation in 0..8 {
         let mut f = Fixture::new();

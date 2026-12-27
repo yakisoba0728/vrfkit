@@ -319,6 +319,38 @@ fn unmeasured_widths_and_contradictory_actor_roles_are_refused() {
 }
 
 #[test]
+fn registry_duplicates_cannot_compensate_for_an_unregistered_replacement() {
+    for duplicate in [false, true] {
+        let mut a = Fixture::new(Kind::Skeletal, 2, 1, 1);
+        a.close(2);
+        let mut b = Fixture::new(Kind::Skeletal, 4, 1, 3);
+        if duplicate {
+            b.summary.net_guids[0] = a.summary.net_guids[0].clone();
+            assert_eq!(a.replacement(&b).unwrap_err(), Error::Component);
+        } else {
+            let history = a.replacement(&b).unwrap();
+            assert_eq!(history.registrations().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn registry_order_and_uniqueness_apply_to_snapshots_too() {
+    let f = Fixture::new(Kind::Skeletal, 2, 0, 1);
+    for duplicate in [true, false] {
+        let mut b = f.observe().unwrap();
+        let mut cp = snapshot(&f, 0);
+        if duplicate {
+            cp.net_guids.push(cp.net_guids[1].clone());
+        } else {
+            cp.net_guids.swap(0, 1);
+        }
+        assert_eq!(observe_snapshot(&mut b, &f, &cp), Err(Error::Component));
+        assert_eq!(b.finish(&f.summary).unwrap_err(), Error::Component);
+    }
+}
+
+#[test]
 fn a_component_cannot_also_identify_an_actor_in_the_population() {
     for i in 0..3 {
         let mut f = Fixture::new(POINT_KIND, 2, 23, 1);

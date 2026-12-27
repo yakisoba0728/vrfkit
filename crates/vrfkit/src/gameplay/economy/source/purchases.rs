@@ -104,6 +104,9 @@ impl Items {
         guids: &[NetGuidRecord],
         counts: &mut Coverage,
     ) -> Result<Vec<Purchase>, Error> {
+        if !self.actors.is_empty() && !crate::gameplay::ordered_registry(guids) {
+            return Err(Error::Reference);
+        }
         let mut items = Vec::with_capacity(self.actors.len());
         for (actor, mut item) in self.actors {
             item.round = schedule.at(item.source.time_ms);

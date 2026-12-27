@@ -274,6 +274,9 @@ impl Builder {
         {
             return Err(Error::Incomplete);
         }
+        if !self.history.lifetimes.is_empty() && !super::ordered_registry(&replay.net_guids) {
+            return Err(Error::Definition);
+        }
         for item in &self.history.lifetimes {
             let index = replay
                 .net_guids

@@ -592,6 +592,20 @@ fn a_shared_controller_cannot_join_an_info_actor_to_itself() {
 }
 
 #[test]
+fn a_purchase_cannot_select_one_of_two_definitions_for_the_same_guid() {
+    let mut f = Fixture::recent();
+    f.item(12, 2, 35);
+    f.replay
+        .net_guids
+        .extend(["A", "B"].map(|name| NetGuidRecord {
+            net_guid: 35,
+            path: name.into(),
+            outer_net_guid: None,
+        }));
+    assert_eq!(f.collect(), Err(Error::Reference));
+}
+
+#[test]
 fn purchase_references_are_distinct_from_both_source_ids() {
     for id in [12, 30, 31] {
         for handle in [2, 4, 11] {

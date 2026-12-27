@@ -381,7 +381,7 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
         &[(198, "SpawnedCharacter", 1413303948)],
     );
     let actors = [open(2, HERO), open(12, BOMB_PLAYER_STATE)];
-    for case in 0..5 {
+    for case in 0..6 {
         let mut fields = [
             evidence_row(2, HERO, "PlayerState", 14, 3964024390, 12),
             evidence_row(
@@ -432,6 +432,17 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
         summary.actor_rows = 2;
         summary.packets = 1;
         count_wire(&mut summary, &fields, &obs);
+        if case == 5 {
+            summary
+                .net_guids
+                .extend(["Health", "Shield"].map(|name| NetGuidRecord {
+                    net_guid: 10,
+                    path: name.into(),
+                    outer_net_guid: Some(2),
+                }));
+            assert_eq!(builder.finish(&summary), Err(Error::Incomplete));
+            continue;
+        }
         let history = builder.finish(&summary).unwrap();
         let link = &history.links()[0];
         assert_eq!(history.calls()[0].fields, 2..3);
