@@ -1,5 +1,4 @@
-"""Guards for the doc guard: nothing else catches a wrong number in prose, so
-its detection logic must not rot into something that passes everything."""
+"""Exercise link resolution, measured claims and documentation CLI failures."""
 import json
 import os
 import re
@@ -242,8 +241,7 @@ class RouteCountTests(unittest.TestCase):
 
 
 class AnchorTests(TempDirTestCase):
-    """`check_links` checks only that a linked file exists; these check that a
-    linked or cited heading exists by GitHub's slug rules."""
+    """Check heading targets after resolving document links."""
 
     TARGET = guard.REPO / "docs" / "TARGET.md"
     SOURCE = guard.REPO / "docs" / "SOURCE.md"
@@ -327,26 +325,23 @@ class AnchorTests(TempDirTestCase):
         problems = guard.broken_markdown_anchors(self.SOURCE, bad, lookup)
         self.assertEqual(len(problems), 2, problems)
 
-    def test_links_in_inline_code_spans_are_not_anchor_links(self):
-        lookup = self.lookup("## Only\n")
-        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+    def assert_no_anchor_links(self, text):
         checked = []
-        self.assertEqual(
-            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
+        lookup = self.lookup("## Only\n")
+        self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
         self.assertEqual(checked, [])
+
+    def test_links_in_inline_code_spans_are_not_anchor_links(self):
+        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+        self.assert_no_anchor_links(text)
 
     def test_links_in_fenced_code_and_line_anchors_are_not_heading_links(self):
-        lookup = self.lookup("## Only\n")
         text = ("```\n[a](TARGET.md#nothing)\n```\n"
                 "[b](../tools/check_docs.py#L10)\n[c](https://example.com/x.md#y)\n")
-        checked = []
-        self.assertEqual(
-            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
-        self.assertEqual(checked, [])
+        self.assert_no_anchor_links(text)
 
     def test_a_code_reference_to_a_missing_heading_or_doc_is_reported(self):
-        # Two literals, so the repository scan does not read this file as
-        # citing the headings it tests.
+        # Avoid treating these synthetic anchors as repository references.
         lookup = self.lookup("## Name interning\n")
         target = "docs/TARGET" ".md"
         text = (f"//! {target}#name-interning.\n"
@@ -800,13 +795,10 @@ class TestCountTests(unittest.TestCase):
         self.assertEqual(guard.stale_test_counts("387 passing\n120 tests", self.LIVE), [])
 
     def test_a_number_that_is_not_a_count_claim_is_ignored(self):
-        """Only "N tests" / "N passing" is a claim about the suites; README's
-        "2,387 intermediate moves" is not."""
         self.assertEqual(
             guard.stale_test_counts("we recover 2,387 intermediate moves", self.LIVE), [])
 
     def test_a_count_that_names_its_suite_is_read(self):
-        """README's highlight puts the suite between the number and the noun."""
         text = "- **355 Rust tests** plus a layered validation suite"
         self.assertEqual(guard.stale_test_counts(text, self.LIVE), [(1, "355")])
         self.assertEqual(guard.stale_test_counts("**387 Rust tests**", self.LIVE), [])
@@ -937,9 +929,6 @@ class PlatformTestCountTests(unittest.TestCase):
 
 
 class TableSizeClaimTests(unittest.TestCase):
-    """Every number that claims to BE a table size must be the live one, even
-    one line from the correct one."""
-
     LENGTHS = ("1255", "84")
 
     def test_bad_grouping_cannot_match_and_build_ranges_are_prose(self):
@@ -980,8 +969,7 @@ class TableSizeClaimTests(unittest.TestCase):
 
 
 class MeasurementFailureTests(unittest.TestCase):
-    """A measurement that could not be taken is reported, not left to skip
-    every claim that depends on it."""
+    """Unavailable measurements must surface as failures."""
 
     def test_a_working_measurement_covers_every_measured_phrase(self):
         problems = []
@@ -1006,8 +994,7 @@ class MeasurementFailureTests(unittest.TestCase):
 
 
 class ContradictingCountTests(unittest.TestCase):
-    """The half of the count check that survives `--fast`: with exactly two
-    suites, a third distinct value is a contradiction."""
+    """Fast mode can still reject mutually inconsistent suite counts."""
 
     def test_a_third_distinct_count_is_reported(self):
         docs = {"README.md": "- **394 tests**\nverified: **355 passing**",
@@ -1261,8 +1248,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
 
 class MojibakeTests(unittest.TestCase):
-    """A CP949 byte read as something else leaves Hangul or U+FFFD in a doc
-    written in English; the check names the line and always runs."""
+    """Catch Hangul and replacement characters in English documentation."""
 
     BAD = "ok\ninside [0,1]\uc9fc here\nalso \ufffd\n"
 
@@ -1283,16 +1269,22 @@ class MojibakeTests(unittest.TestCase):
         self.assertEqual(guard.check_mojibake({"a.md": clean, "b.md": ""}), [])
 
     def test_a_mis_decoded_byte_in_a_checked_doc_fails_every_run(self):
-        # The check runs over every link-checked doc without any flag; the
-        # legacy flag changes nothing.
-        broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
+        read = guard.read
+
+        def damaged(path):
+            return ("\ufffd\n" if path == guard.README else "") + read(path)
+
         with patch.object(guard, "anchor_problems", return_value=[]):
             for argv in (("--fast",), ("--fast", "--check-mojibake")):
-                code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
-                self.assertEqual("mis-decoded byte" in err, broken, err)
-                if broken:
+                with self.subTest(argv=argv):
+                    _, _, clean = run_cli(guard.main, *argv, prog="check_docs.py")
+                    self.assertNotIn("mis-decoded byte", clean)
+                    with patch.object(guard, "read", damaged):
+                        code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
                     self.assertEqual(code, 1, err)
-        self.assertFalse(broken, "a checked doc holds Hangul or U+FFFD")
+                    self.assertIn("README.md:1: contains '\ufffd', likely a mis-decoded byte", err)
+        for path in guard.link_checked_docs():
+            self.assertEqual(guard.mojibake_lines(read(path)), [], path.name)
 
     def test_the_check_is_wired_into_main_without_a_flag(self):
         with patch.object(guard, "link_checked_docs", return_value=[]), \
