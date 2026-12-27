@@ -59,6 +59,10 @@ pub enum CliError {
     #[error("gameplay evidence error: {0}")]
     Gameplay(#[from] crate::gameplay::MatchError),
 
+    #[cfg(feature = "export")]
+    #[error("vrfview error: {0}")]
+    Viewer(#[from] crate::vrfview::Error),
+
     #[error("export error: {0}")]
     Export(#[from] vrf_export::ExportError),
 
@@ -72,6 +76,17 @@ fn checkpoint_label(index: u32, id: Option<&str>) -> String {
 }
 
 impl CliError {
+    pub(crate) fn from_read<E>(error: crate::ReadError<E>) -> Self
+    where
+        E: Into<Self> + std::error::Error + Send + Sync + 'static,
+    {
+        match error {
+            crate::ReadError::Replay(e) => e,
+            crate::ReadError::Consumer(e) => e.into(),
+            crate::ReadError::InputLimit { .. } => io::Error::other(error).into(),
+        }
+    }
+
     /// Attach a snapshot's identity to a container or frame failure raised
     /// inside it. Other errors (consumer stops, export writes, schema errors
     /// that already name the checkpoint) pass through unchanged.

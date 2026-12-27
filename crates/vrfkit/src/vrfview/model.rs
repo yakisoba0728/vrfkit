@@ -1,0 +1,354 @@
+//! Only bundle-local player numbers and allowlisted labels reach these types.
+
+use super::{Counters, count, motion::Track};
+use crate::ReplaySummary;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// Redacted vrfview v1 document. Serialize with serde or [`Self::write_json`].
+#[derive(Serialize)]
+pub struct Bundle {
+    format: &'static str,
+    version: u8,
+    map: Map,
+    players: Vec<Player>,
+    rounds: Vec<Round>,
+    tracks: Vec<Track>,
+    states: Vec<State>,
+    events: Vec<Event>,
+    provenance: Provenance,
+}
+
+#[derive(Serialize)]
+struct Map {
+    name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'static str>,
+}
+
+impl Map {
+    fn from_replay(r: &ReplaySummary) -> Self {
+        // Never forward arbitrary level names, paths or session URL options.
+        const LEVELS: &[&str] = &[
+            "/Game/Maps/Ascent/Ascent",
+            "/Game/Maps/Bonsai/Bonsai",
+            "/Game/Maps/Canyon/Canyon",
+            "/Game/Maps/Duality/Duality",
+            "/Game/Maps/Foxtrot/Foxtrot",
+            "/Game/Maps/Infinity/Infinity",
+            "/Game/Maps/Jam/Jam",
+            "/Game/Maps/Juliett/Juliett",
+            "/Game/Maps/Pitt/Pitt",
+            "/Game/Maps/Plummet/Plummet",
+            "/Game/Maps/Port/Port",
+            "/Game/Maps/Rook/Rook",
+            "/Game/Maps/Triad/Triad",
+        ];
+        let url = r
+            .metadata
+            .header
+            .level_names_and_times
+            .iter()
+            .find_map(|(name, _)| LEVELS.iter().copied().find(|&s| s == name));
+        let name = url
+            .and_then(|s| s.rsplit('/').next())
+            .unwrap_or("Unknown map");
+        Self { name, url }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Player {
+    pub id: u32,
+    pub team: Option<&'static str>,
+    pub label: String,
+    pub agent: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Loadout {
+    pub p: u32,
+    pub primary: Option<&'static str>,
+    pub sidearm: Option<&'static str>,
+    pub armor_type: Option<&'static str>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Round {
+    pub number: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_number: Option<u32>,
+    pub start: u32,
+    pub end: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attack: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loadouts: Vec<Loadout>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Change {
+    Hp(f64),
+    Armor(Option<f64>),
+    ArmorType(Option<&'static str>),
+    Credits(i32),
+    Weapon(Option<&'static str>),
+    Ult(i32),
+    Assists(i32),
+}
+
+#[derive(Serialize)]
+pub(super) struct State {
+    #[serde(skip)]
+    pub ordinal: u64,
+    pub t: u32,
+    pub p: u32,
+    #[serde(flatten)]
+    pub change: Change,
+}
+
+#[derive(Serialize, Default)]
+pub(super) struct Event {
+    #[serde(skip)]
+    pub ordinal: u64,
+    pub t: u32,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lethal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallbang: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Provenance {
+    source: &'static str,
+    build: Option<String>,
+    vrfkit_version: &'static str,
+    redacted: bool,
+    sample_hz: u16,
+    notes: &'static [&'static str],
+    counts: Counters,
+    tables: Counters,
+    diagnostics: Counters,
+    layers: BTreeMap<&'static str, &'static str>,
+    manifest: Counters,
+}
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    pub states: Vec<State>,
+    pub events: Vec<Event>,
+    pub rounds: Vec<Round>,
+    pub diagnostics: Counters,
+}
+
+impl Timeline {
+    pub fn state(&mut self, t: u32, ordinal: u64, p: u32, change: Change) {
+        self.states.push(State {
+            t,
+            ordinal,
+            p,
+            change,
+        });
+    }
+
+    pub fn finish(
+        mut self,
+        players: Vec<Player>,
+        tracks: Vec<Track>,
+        r: &ReplaySummary,
+        hz: u16,
+    ) -> Bundle {
+        self.states.sort_by_key(|s| (s.t, s.ordinal));
+        self.events.sort_by_key(|e| (e.t, e.ordinal));
+        let mut counts = Counters::from([
+            ("players", players.len() as u64),
+            ("rounds", self.rounds.len() as u64),
+            (
+                "teams",
+                players.iter().filter(|p| p.team.is_some()).count() as u64,
+            ),
+            ("movement", tracks.iter().map(Track::len).sum()),
+            (
+                "loadouts",
+                self.rounds.iter().map(|r| r.loadouts.len() as u64).sum(),
+            ),
+        ]);
+        for e in &self.events {
+            count(&mut counts, e.kind, 1);
+        }
+        for state in &self.states {
+            let key = match state.change {
+                Change::Hp(_) => "hp",
+                Change::Armor(Some(_)) => "armor",
+                Change::ArmorType(Some(_)) => "armorType",
+                Change::Weapon(Some(_)) => "weapon",
+                Change::Credits(_) => "credits",
+                Change::Ult(_) => "ult",
+                Change::Assists(_) => "assists",
+                _ => continue,
+            };
+            count(&mut counts, key, 1);
+        }
+        let mut layers = BTreeMap::new();
+        for key in [
+            "players",
+            "rounds",
+            "teams",
+            "movement",
+            "loadouts",
+            "kill",
+            "damage",
+            "revive",
+            "shot",
+            "plant",
+            "planting",
+            "defuse",
+            "defusing",
+            "explode",
+            "carry",
+            "drop",
+            "switch",
+            "progress",
+            "fuse",
+            "ability",
+            "ultimate",
+            "blind",
+            "smoke",
+            "ground",
+            "wall",
+            "trap",
+            "patch",
+            "cells",
+            "hp",
+            "armor",
+            "armorType",
+            "credits",
+            "weapon",
+            "ult",
+            "assists",
+        ] {
+            let n = *counts.entry(key).or_default();
+            let status = match key {
+                "blind" | "shot" | "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => {
+                    "unavailable"
+                }
+                "teams" | "loadouts" if n == 0 => "unavailable",
+                "ability" if self.diagnostics.contains_key("missingCastClock") => "unavailable",
+                _ if n == 0 => "empty",
+                "movement" if tracks.len() != players.len() => "partial",
+                "teams" if n < players.len() as u64 => "partial",
+                "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
+                "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
+                "ability" if self.diagnostics.contains_key("unplacedCast") => "partial",
+                "carry" if self.diagnostics.contains_key("unresolvedCarrier") => "partial",
+                "kill" if self.diagnostics.contains_key("unmatchedKillDamage") => "partial",
+                "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon" => "partial",
+                _ => "present",
+            };
+            layers.insert(key, status);
+        }
+        let branch = &r.metadata.header.replay_version.branch;
+        let mut manifest = Counters::from([
+            ("packets", r.packets.into()),
+            ("frames", r.frames.into()),
+            ("replay_data_chunks", r.replay_data_chunks),
+            ("decode_errors", r.decode_error_count),
+        ]);
+        if let Ok(duration) = u64::try_from(r.metadata.info.length_in_ms) {
+            manifest.insert("duration_ms", duration);
+        }
+        let provenance = Provenance {
+            source: "vrfkit",
+            redacted: true,
+            build: vrf_decode::measured_version(branch).map(|_| branch.clone()),
+            vrfkit_version: env!("CARGO_PKG_VERSION"),
+            sample_hz: hz,
+            counts,
+            layers,
+            manifest,
+            diagnostics: self.diagnostics,
+            tables: Counters::from([
+                ("movement", r.movement_rows),
+                ("fields", r.field_rows),
+                ("actors", r.actor_rows),
+                ("events", r.event_chunks),
+            ]),
+            notes: &[
+                "Main stream only. Player labels and numbers are local to this recording.",
+                "States reflect transmitted changes. A missing observation does not imply a zero balance.",
+            ],
+        };
+        Bundle {
+            format: "vrfview",
+            version: 1,
+            map: Map::from_replay(r),
+            players,
+            rounds: self.rounds,
+            tracks,
+            states: self.states,
+            events: self.events,
+            provenance,
+        }
+    }
+}
+
+impl Bundle {
+    /// Counts of emitted observations by layer.
+    #[must_use]
+    pub fn counts(&self) -> &BTreeMap<&'static str, u64> {
+        &self.provenance.counts
+    }
+
+    /// Per-layer availability as recorded in the bundle's provenance.
+    /// A partial layer has observations with missing dimensions or references.
+    #[must_use]
+    pub fn layers(&self) -> &BTreeMap<&'static str, &'static str> {
+        &self.provenance.layers
+    }
+
+    /// Quality and omission counters. Absent counters have no observed occurrences.
+    #[must_use]
+    pub fn diagnostics(&self) -> &BTreeMap<&'static str, u64> {
+        &self.provenance.diagnostics
+    }
+
+    /// Write one uncompressed UTF-8 JSON document. The caller owns and flushes the writer.
+    pub fn write_json(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, self)
+    }
+}

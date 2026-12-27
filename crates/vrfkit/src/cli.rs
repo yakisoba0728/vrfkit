@@ -14,6 +14,7 @@ USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics]
     vrfkit gameplay <file.vrf> [--json]
+    vrfkit vrfview  <file.vrf> [--sample-hz <rate>]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
                     [--progress] [--cancel-file <path>]
@@ -32,6 +33,9 @@ SUBCOMMANDS:
     gameplay  Summarize the roster, rounds, spike, deaths and reward updates
               --json  Print a main-stream report with replay-local references.
                       Account identifiers and player names are omitted.
+    vrfview   Write a redacted vrfview v1 JSON bundle to stdout (export feature)
+              --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
+                           or 0 for all distinct timestamps
     diag      Walk ReplayData and every Checkpoint chunk and aggregate every
               stream failure (kind, cause, group, function count, handle)
               into one bounded JSON document. Writes no table.
@@ -102,7 +106,14 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             )?;
             crate::diagnose::run(file, json, include_payloads).map(|()| 0)
         }
+        #[cfg(feature = "export")]
         "export" => export(args).map(|()| 0),
+        #[cfg(feature = "export")]
+        "vrfview" => vrfview(args).map(|()| 0),
+        #[cfg(not(feature = "export"))]
+        "export" | "vrfview" => Err(CliError::Usage(format!(
+            "{subcommand} is not available: this binary was built without the `export` feature"
+        ))),
         "help" | "--help" | "-h" => {
             writeln!(io::stdout(), "{USAGE}")?;
             Ok(0)
@@ -118,12 +129,16 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
     }
 }
 
-const SUBCOMMANDS: [&str; 5] = ["inspect", "validate", "gameplay", "diag", "export"];
+const SUBCOMMANDS: &[&str] = &[
+    "inspect", "validate", "gameplay", "diag", "export", "vrfview",
+];
 
 /// Every option that takes the next argument as its value, whatever it looks
 /// like. `--json` is one for `diag` (a path) and a flag for `inspect` and `gameplay`.
 fn valued_options(subcommand: &str) -> &'static [&'static str] {
-    if matches!(subcommand, "inspect" | "gameplay") {
+    if subcommand == "vrfview" {
+        &["--sample-hz"]
+    } else if matches!(subcommand, "inspect" | "gameplay") {
         &["--out", "--cancel-file"]
     } else {
         &["--json", "--out", "--cancel-file"]
@@ -260,13 +275,24 @@ fn export(args: &[String]) -> Result<(), CliError> {
     )
 }
 
-/// Refusal, not silence: without the `export` feature there are no writers,
-/// and printing nothing with exit 0 would look like the files were written.
-#[cfg(not(feature = "export"))]
-fn export(_args: &[String]) -> Result<(), CliError> {
-    Err(CliError::Usage(
-        "export is not available: this binary was built without the `export` feature".to_string(),
-    ))
+#[cfg(feature = "export")]
+fn vrfview(args: &[String]) -> Result<(), CliError> {
+    const RATE: &str = "--sample-hz requires an integer in 0..=1000";
+    let (file, [], [rate]) = parse(args, [], [("--sample-hz", RATE)])?;
+    let mut options = crate::vrfview::Options::default();
+    if let Some(rate) = rate {
+        options = rate
+            .parse()
+            .ok()
+            .and_then(|hz| options.with_sample_hz(hz).ok())
+            .ok_or_else(|| CliError::Usage(RATE.to_owned()))?;
+    }
+    let (bundle, _) = options.read_path(file).map_err(CliError::from_read)?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    bundle.write_json(&mut out).map_err(io::Error::from)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]

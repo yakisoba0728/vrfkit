@@ -13,7 +13,7 @@ use vrfkit::{
 };
 
 const ACTOR: u32 = 3;
-const CHARACTER: u32 = 53;
+const CHARACTER: u32 = 54;
 const RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
 const CLASS: &str = "/Script/Test.ReaderMovement";
 
@@ -489,4 +489,88 @@ fn count_only_preserves_every_prefix_field_and_checkpoint_total() {
             }
         }
     }
+}
+
+#[cfg(feature = "export")]
+fn with_roster(mut data: Vec<u8>, character: u32, subject: &str) -> Vec<u8> {
+    const STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
+    let mut plain = BitWriter::new();
+    plain
+        .bit(false)
+        .int_packed(24)
+        .int_packed(328)
+        .fstring(subject)
+        .int_packed(199)
+        .int_packed(8)
+        .int_packed(character)
+        .int_packed(0);
+    while plain.len() % 64 != 0 {
+        plain.serialized_int(0, 2).int_packed(0);
+    }
+    let mut block = actor_block(&plain, 12);
+    block[0] = true; // RepLayout before the empty calls
+    let mut open = BitWriter::new();
+    open.int_packed(12)
+        .int_packed(5)
+        .int_packed(0)
+        .repeat(false, 4)
+        .extend_bits(&block);
+    let frames = actor_frame(
+        1.5,
+        &[
+            declare_export_group(9, STATE, 199),
+            export_field_with_checksum(9, 23, "Subject", 739_601_100),
+            export_field_with_checksum(9, 198, "SpawnedCharacter", 1_413_303_948),
+            declare_export_group(10, &format!("{STATE}_ClassNetCache"), 1),
+            export_field(10, 0, "Empty"),
+        ],
+        5,
+        STATE,
+        &[&reliable_packet(4, &open, true, None)],
+    );
+    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    data
+}
+
+#[test]
+#[cfg(feature = "export")]
+fn viewer_joins_a_later_roster_once_and_keeps_the_final_correction() {
+    use vrfkit::vrfview::{Error, Options};
+    let subject = [8, 4, 4, 4, 12].map(|n| "f".repeat(n)).join("-");
+    let data = with_roster(with_snapshots(replay(&[])), CHARACTER, &subject);
+    let (bundle, r) = Options::default().read(&data).unwrap();
+    assert_eq!(r.skipped_checkpoint_chunks, 2);
+    assert_eq!(r.movement_rows, 4);
+    assert_eq!(bundle.counts()["movement"], 1);
+    assert_eq!(bundle.layers()["ability"], "unavailable");
+    assert_eq!(bundle.layers()["movement"], "present");
+    assert_eq!(bundle.diagnostics()["duplicateTimes"], 3);
+    let mut json = Vec::new();
+    bundle.write_json(&mut json).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(parsed["format"], "vrfview");
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(
+        parsed["players"],
+        serde_json::json!([{"agent":null,"label":"Player 1","id":1,"team":null}])
+    );
+    assert_eq!(
+        parsed["tracks"],
+        serde_json::json!([{"p":1,"samples":[1250,2.0,-2.0,3.0,90.0,45.0]}])
+    );
+    assert_eq!(parsed["provenance"]["redacted"], true);
+    let dir = scratch("vrfview", "join");
+    let path = dir.join("input.vrf");
+    std::fs::write(&path, &data).unwrap();
+    let cli = vrfkit(&["vrfview", "--sample-hz=12", path_arg(&path)]);
+    assert_eq!(cli.code, Some(0), "{}", cli.stderr);
+    assert!(cli.stderr.is_empty());
+    assert!(!cli.stdout.contains(&subject));
+    assert!(!cli.stdout.contains(path_arg(&path)));
+    assert_eq!(cli.stdout.trim_end().as_bytes(), &json);
+    let missing = with_roster(replay(&[]), CHARACTER + 2, &subject);
+    assert!(matches!(
+        Options::default().read(&missing),
+        Err(vrfkit::ReadError::Consumer(Error::Movement))
+    ));
 }

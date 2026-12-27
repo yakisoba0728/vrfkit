@@ -28,8 +28,8 @@
 //!
 //! Disable default features to omit Arrow, Parquet and Zstd. The reader still
 //! performs the complete main-stream and optional checkpoint decode. The
-//! optional `export` feature enables the CLI's Parquet writers; it does not
-//! change reader semantics.
+//! optional `export` feature enables the CLI's Parquet writers and the
+//! `vrfview` v1 JSON exporter.
 
 #![forbid(unsafe_code)]
 
@@ -53,6 +53,8 @@ mod reader_input;
 mod report;
 mod sink;
 mod terminal;
+#[cfg(feature = "export")]
+pub mod vrfview;
 pub mod wire;
 
 pub use checkpoints::{

@@ -50,7 +50,7 @@ pub mod scores;
 mod summary;
 pub mod targets;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod ultimates;
 pub mod weapons;
 

@@ -21,7 +21,7 @@ fn replay() -> Vec<u8> {
 fn subcommands() -> Vec<&'static str> {
     let mut all = vec!["inspect", "validate", "gameplay", "diag"];
     if cfg!(feature = "export") {
-        all.push("export");
+        all.extend(["export", "vrfview"]);
     }
     all
 }
@@ -266,4 +266,36 @@ fn a_full_stderr_does_not_fail_a_published_export() {
         .unwrap();
     assert_eq!(status.code(), Some(0));
     assert!(out.join("manifest.json").is_file());
+}
+
+#[test]
+fn viewer_errors_precede_json_and_keep_output_empty() {
+    let dir = scratch("cli-messages", "viewer");
+    let input = dir.join("input.vrf");
+    fs::write(&input, replay()).unwrap();
+    for rate in ["-1", "1001", "", "1.5", "--help", "65536", "0", "1000"] {
+        let run = vrfkit(&["vrfview", path_arg(&input), "--sample-hz", rate]);
+        assert_eq!(run.code, Some(1));
+        assert!(run.stdout.is_empty());
+        let expected = if !cfg!(feature = "export") {
+            "without the `export` feature"
+        } else if matches!(rate, "0" | "1000") {
+            "no players"
+        } else {
+            "--sample-hz requires"
+        };
+        assert!(run.stderr.contains(expected), "{rate} {}", run.stderr);
+    }
+    let run = vrfkit(&[
+        "vrfview",
+        "missing.vrf",
+        "--sample-hz=4",
+        "--sample-hz",
+        "4",
+    ]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stdout.is_empty());
+    if cfg!(feature = "export") {
+        assert!(run.stderr.contains("duplicate option"));
+    }
 }

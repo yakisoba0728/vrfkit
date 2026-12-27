@@ -4,7 +4,7 @@ use crate::groups::BOMB_PLAYER_STATE;
 use crate::{FieldRecord, FieldValue, MovementProvenance, MovementRecord, ReplayRecords};
 use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache};
 
-pub(super) fn group(
+pub(crate) fn group(
     cache: &mut NetGuidCache,
     index: u32,
     path: &str,
@@ -41,7 +41,7 @@ pub(super) fn packed(mut value: u32) -> Vec<u8> {
     }
 }
 
-pub(super) fn declaration(packet: u32, state: u32, body: u32) -> FieldRecord {
+pub(crate) fn declaration(packet: u32, state: u32, body: u32) -> FieldRecord {
     let raw = packed(body);
     FieldRecord {
         time_ms: 1000 - packet,
@@ -59,7 +59,7 @@ pub(super) fn declaration(packet: u32, state: u32, body: u32) -> FieldRecord {
     }
 }
 
-pub(super) fn batch<'a>(
+pub(crate) fn batch<'a>(
     movement: &'a [MovementRecord],
     provenance: &'a [MovementProvenance],
 ) -> ReplayRecords<'a> {
@@ -77,7 +77,7 @@ pub(super) fn batch<'a>(
     }
 }
 
-pub(super) fn subject(guid: u32, digit: &str) -> FieldRecord {
+pub(crate) fn subject(guid: u32, digit: &str) -> FieldRecord {
     let id = [8, 4, 4, 4, 12].map(|n| digit.repeat(n)).join("-");
     let mut raw = 37_i32.to_le_bytes().to_vec();
     raw.extend(id.as_bytes());
