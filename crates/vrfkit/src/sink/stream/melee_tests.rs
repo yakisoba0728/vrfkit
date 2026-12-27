@@ -44,7 +44,7 @@ fn emit(sink: &mut ExportSink<'_>, bits: &BitWriter) {
     sink.set_current_group_path(CNC.into());
     sink.current_actor_guid = 22;
     sink.current_object_guid = Some(42);
-    sink.on_rpc(1, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_rpc(1, &raw, n);
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn markers(sink: &mut ExportSink<'_>, path: &str, one: &BitWriter, two: &BitWrit
         }
     }
     let (raw, bits) = body.int_packed(0).finish();
-    sink.on_rpc(1, bits, BitReader::with_bit_len(&raw, bits.into()).unwrap());
+    sink.test_rpc(1, &raw, bits);
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn breach_properties_follow_projectile_slot_changes_and_live_references() {
         sink.current_actor_guid = 30;
         for (h, flags) in [(slot, 0x79), (slot + 1, 0x78)] {
             let (raw, n) = ability_hit(flags, false, None).finish();
-            sink.on_field(h, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+            sink.test_field(h, &raw, n);
         }
         sink.records.finish_wire_block(sink.cache);
         let wire = sink.records.wire.as_ref().unwrap();

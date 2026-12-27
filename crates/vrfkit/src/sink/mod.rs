@@ -950,6 +950,7 @@ mod test_fixtures {
 
     use vrf_bitio::BitReader;
     use vrf_net::content::ContentBlockHeader;
+    use vrf_net::field::FieldSink;
     use vrf_net::pipeline::ActorChannelState;
     use vrf_net::types::NetworkGuid;
     use vrf_schema::NetGuidCache;
@@ -978,8 +979,28 @@ mod test_fixtures {
             self.set_array_routes(ArrayRoutePlan::for_branch(branch));
         }
 
-        /// [`Self::try_parse_rpc_params_retaining`] with a borrowed function
-        /// name, reporting whether the walk produced a parameter.
+        pub(super) fn test_rpc(&mut self, handle: u32, raw: &[u8], width: u32) {
+            let window = BitReader::with_bit_len(raw, width.into()).unwrap();
+            self.on_rpc(handle, width, window);
+        }
+
+        pub(super) fn test_field(&mut self, handle: u32, raw: &[u8], width: u32) {
+            let window = BitReader::with_bit_len(raw, width.into()).unwrap();
+            self.on_field(handle, width, window);
+        }
+
+        pub(super) fn test_parameter(
+            &mut self,
+            rpc: u32,
+            function: &str,
+            slot: u32,
+            bits: &[bool],
+        ) {
+            let (raw, width) = rpc_parameter(slot, bits);
+            let payload = BitReader::with_bit_len(&raw, width.into()).unwrap();
+            assert!(self.try_parse_rpc_params(rpc, payload, Some(function)));
+        }
+
         pub(in crate::sink) fn try_parse_rpc_params(
             &mut self,
             rpc_handle: u32,

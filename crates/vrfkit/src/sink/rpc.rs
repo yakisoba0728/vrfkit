@@ -1330,7 +1330,7 @@ mod tests {
 
     #[test]
     fn life_change_cannot_relabel_a_shifted_or_retyped_declaration() {
-        use crate::sink::test_fixtures::{Rig, rpc_parameter};
+        use crate::sink::test_fixtures::Rig;
         let function = "MulticastNotifyDamage_Point";
         let mut array = BitWriter::new();
         array.int_packed(1).int_packed(1);
@@ -1358,18 +1358,13 @@ mod tests {
                         (14, "bAliveAfterChange", 3_155_865_075),
                     ],
                 );
-                let (raw, width) = rpc_parameter(10, &array);
                 let mut sink = rig.sink();
                 sink.set_retain_rows(retain);
                 sink.enable_measured_array_routes(&format!("++Ares-Core+release-{branch}"));
                 sink.set_current_group_path(Arc::from(
                     "/Script/ShooterGame.DamageableComponent_ClassNetCache",
                 ));
-                assert!(sink.try_parse_rpc_params(
-                    8,
-                    vrf_bitio::BitReader::with_bit_len(&raw, width.into()).unwrap(),
-                    Some(function)
-                ));
+                sink.test_parameter(8, function, 10, &array);
                 let refused = u64::from(count == 1);
                 assert_eq!(sink.stats.fields_emitted, count);
                 assert_eq!(sink.stats.array_leaf_refusals, refused);
@@ -1418,7 +1413,7 @@ mod tests {
         array: &BitWriter,
         retain: bool,
     ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        use crate::sink::test_fixtures::{Rig, rpc_parameter};
+        use crate::sink::test_fixtures::Rig;
 
         let mut rig = Rig::default();
         rig.declare_group(
@@ -1433,22 +1428,14 @@ mod tests {
                 (16, "bAliveAfterChange", 592_661_714),
             ],
         );
-        let (raw, width) = rpc_parameter(12, array);
-        let stats = {
-            let mut sink = rig.sink();
-            sink.set_retain_rows(retain);
-            sink.enable_measured_array_routes(branch);
-            sink.set_current_group_path(Arc::from(
-                "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",
-            ));
-            assert!(sink.try_parse_rpc_params(
-                8,
-                vrf_bitio::BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
-                Some(function),
-            ));
-            sink.stats.clone()
-        };
-        (rig.records, stats)
+        let mut sink = rig.sink();
+        sink.set_retain_rows(retain);
+        sink.enable_measured_array_routes(branch);
+        sink.set_current_group_path(
+            "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache".into(),
+        );
+        sink.test_parameter(8, function, 12, array);
+        (rig.records, rig.stats)
     }
 
     #[test]

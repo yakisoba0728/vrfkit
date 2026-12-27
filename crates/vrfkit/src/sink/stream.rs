@@ -869,9 +869,13 @@ mod tests {
     use crate::sink::{ExportStats, RecordBuffers};
     use vrf_testkit::{BitWrite, pack, unpack};
 
+    const MOVEMENT_CNC: &str = "/Script/Test.Movement_ClassNetCache";
     impl ExportSink<'_> {
-        /// Capture one `PlayerIdentity` field of the current actor, classifying
-        /// it from the current group.
+        fn test_movement(&mut self, bits: &[bool]) {
+            self.set_current_group_path(MOVEMENT_CNC.into());
+            self.test_rpc(0, &pack(bits), bits.len() as u32);
+        }
+
         fn record_player_identity(
             &mut self,
             field_name: Option<&str>,
@@ -1014,20 +1018,12 @@ mod tests {
         let mut sink = rig.sink();
         let payload = [0b1110_1101];
 
-        sink.on_field(
-            999,
-            5,
-            BitReader::with_bit_len(&payload, 5).expect("bounded field reader"),
-        );
+        sink.test_field(999, &payload, 5);
 
         sink.set_current_group_path(Arc::from(
             "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
         ));
-        sink.on_field(
-            0,
-            5,
-            BitReader::with_bit_len(&payload, 5).expect("bounded field reader"),
-        );
+        sink.test_field(0, &payload, 5);
 
         assert_eq!(sink.records.fields.len(), 2);
         for row in &sink.records.fields {
@@ -1343,16 +1339,15 @@ mod tests {
                 (1, child_name, child_checksum),
             ],
         );
-        let (raw, width) = rpc_parameter(parent_handle, array_bits);
         let mut sink = rig.sink();
         sink.set_retain_rows(retain_rows);
-        assert!(sink.try_parse_rpc_params(
+        sink.test_parameter(
             3,
-            BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
-            Some("MulticastRespondToValidMapClick"),
-        ));
-        let stats = sink.stats.clone();
-        (rig.records, stats)
+            "MulticastRespondToValidMapClick",
+            parent_handle,
+            array_bits,
+        );
+        (rig.records, rig.stats)
     }
 
     const TARGETING_GROUP: &str =
@@ -1786,12 +1781,7 @@ mod tests {
             let packed = pack(&bits);
             let mut rig = movement_test_rig();
             let mut sink = rig.sink();
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-            sink.on_rpc(
-                0,
-                bits.len() as u32,
-                BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
-            );
+            sink.test_movement(&bits);
             assert_eq!(sink.records.movement.len(), 1);
             assert_eq!(
                 sink.records.fields[0].raw_bits.as_deref(),
@@ -1836,12 +1826,7 @@ mod tests {
                     );
                 }
                 let mut sink = rig.sink();
-                sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-                sink.on_rpc(
-                    0,
-                    bits.len() as u32,
-                    BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
-                );
+                sink.test_movement(&bits);
                 assert_eq!(sink.records.movement.len(), usize::from(valid));
                 assert_eq!(sink.stats.movement_rpc_errors, u64::from(!valid));
                 assert_eq!(
@@ -1881,12 +1866,7 @@ mod tests {
                 let mut rig = movement_test_rig();
                 rig.records.movement_capture = capture;
                 let mut sink = rig.sink();
-                sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-                sink.on_rpc(
-                    0,
-                    bits.len() as u32,
-                    BitReader::with_bit_len(&packed, bits.len() as u64).unwrap(),
-                );
+                sink.test_movement(&bits);
                 assert_eq!(
                     sink.records.movement.len(),
                     usize::from(capture != MovementCapture::Counts)
@@ -1920,7 +1900,6 @@ mod tests {
             rig.records.movement_capture = capture;
             let mut sink = rig.sink();
             sink.set_retain_rows(retain);
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
             let mut truncated = movement_rpc_fixture(1, false);
             truncated.pop(); // Short outer terminator after one complete move.
             for bits in [
@@ -1928,11 +1907,7 @@ mod tests {
                 movement_rpc_fixture(3, true),
                 truncated,
             ] {
-                sink.on_rpc(
-                    0,
-                    bits.len() as u32,
-                    BitReader::with_bit_len(&pack(&bits), bits.len() as u64).unwrap(),
-                );
+                sink.test_movement(&bits);
             }
             assert_eq!(sink.stats.movement_rpc_errors, 2);
             assert_eq!(sink.stats.fields_emitted, 3);
@@ -1962,7 +1937,6 @@ mod tests {
     #[test]
     fn movement_provenance_is_opt_in_and_distinguishes_rpcs_in_one_packet() {
         let bits = movement_rpc_fixture(2, false);
-        let bytes = pack(&bits);
         let mut observed = Vec::new();
         for mode in [
             MovementCapture::Rows,
@@ -1985,14 +1959,10 @@ mod tests {
                     block_index: 3,
                 },
             );
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+            sink.set_current_group_path(MOVEMENT_CNC.into());
             sink.on_rpc(9, 0, BitReader::new(&[]));
             for _ in 0..2 {
-                sink.on_rpc(
-                    0,
-                    bits.len() as u32,
-                    BitReader::with_bit_len(&bytes, bits.len() as u64).unwrap(),
-                );
+                sink.test_movement(&bits);
             }
             assert_eq!(sink.stats.movement_rpc_errors, 0);
             assert_eq!(sink.records.movement.len(), 4);
@@ -2053,7 +2023,6 @@ mod tests {
     #[test]
     fn movement_provenance_clears_between_packets_and_does_not_invent_a_source() {
         let bits = movement_rpc_fixture(1, false);
-        let bytes = pack(&bits);
         let mut rig = movement_test_rig();
         rig.records.movement_capture = MovementCapture::Provenance;
         let starting_rpc_total = u64::from(u32::MAX) + 7;
@@ -2079,15 +2048,11 @@ mod tests {
                     },
                 );
             }
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+            sink.set_current_group_path(MOVEMENT_CNC.into());
             for _ in 0..ordinal {
                 sink.on_rpc(9, 0, BitReader::new(&[]));
             }
-            sink.on_rpc(
-                0,
-                bits.len() as u32,
-                BitReader::with_bit_len(&bytes, bits.len() as u64).unwrap(),
-            );
+            sink.test_movement(&bits);
             assert_eq!(sink.records.movement_provenance.len(), 1);
             let source = sink.records.movement_provenance[0].source;
             if packet_id != 47 {
@@ -2104,7 +2069,6 @@ mod tests {
     #[test]
     fn negative_packet_ids_leave_the_movement_source_absent() {
         let bits = movement_rpc_fixture(1, false);
-        let bytes = pack(&bits);
         for (initial, completion) in [(-1, 41), (7, -1), (i32::MIN, i32::MIN)] {
             let mut rig = movement_test_rig();
             rig.records.movement_capture = MovementCapture::Provenance;
@@ -2121,12 +2085,7 @@ mod tests {
                     block_index: 0,
                 },
             );
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-            sink.on_rpc(
-                0,
-                bits.len() as u32,
-                BitReader::with_bit_len(&bytes, bits.len() as u64).unwrap(),
-            );
+            sink.test_movement(&bits);
             assert_eq!(sink.records.movement.len(), 1, "{initial} {completion}");
             assert_eq!(sink.records.movement_provenance.len(), 1);
             assert_eq!(
@@ -2143,12 +2102,7 @@ mod tests {
         let mut rig = movement_test_rig();
         rig.records.movement_capture = MovementCapture::Provenance;
         let mut sink = rig.sink();
-        sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-        sink.on_rpc(
-            0,
-            bits.len() as u32,
-            BitReader::with_bit_len(&bytes, bits.len() as u64).unwrap(),
-        );
+        sink.test_movement(&bits);
         assert_eq!(sink.stats.movement_rpc_errors, 1);
         assert_eq!(sink.records.movement.len(), 2);
         assert_eq!(sink.records.movement_provenance.len(), 2);
@@ -2170,12 +2124,7 @@ mod tests {
             let mut rig = movement_test_rig();
             rig.records.movement_capture = MovementCapture::Provenance;
             let mut sink = rig.sink();
-            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-            sink.on_rpc(
-                0,
-                bits.len() as u32,
-                BitReader::with_bit_len(&bytes, bits.len() as u64).unwrap(),
-            );
+            sink.test_movement(&bits);
             assert_eq!(sink.stats.movement_rpc_errors, 1, "{body}");
             assert_eq!(sink.stats.movement_component_errors, 1, "{body}");
             assert_eq!(sink.stats.movement_component_complete, 0, "{body}");
@@ -2229,14 +2178,9 @@ mod tests {
         bits.int_packed(0);
         let data = pack(&bits);
 
-        let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = movement_test_rig();
         let mut sink = rig.sink();
-        sink.set_current_group_path(Arc::from(path));
-        let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-
-        sink.on_rpc(0, bits.len() as u32, reader);
-
+        sink.test_movement(&bits);
         assert_eq!(sink.stats.movement_rpc_errors, 1);
         assert_eq!(rig.records.fields.len(), 1);
         assert_eq!(rig.records.fields[0].bit_count, bits.len() as u32);
@@ -2281,32 +2225,34 @@ mod tests {
 
     /// Send `array` as `MulticastSetPath`'s only parameter through `on_rpc`,
     /// with the measured routes of `branch` admitted.
-    fn projectile_path_rpc(array: &[bool], branch: &str) -> (RecordBuffers, ExportStats) {
-        let (rpc_raw, width) = rpc_parameter(0, array);
-
+    fn array_rpc(
+        array: &[bool],
+        branch: &str,
+        block: &str,
+        function: (&str, u32),
+        params: &str,
+        members: &[(u32, &str, u32)],
+    ) -> (RecordBuffers, ExportStats) {
         let mut rig = Rig::default();
-        rig.declare_group(
-            7,
-            PROJECTILE_CNC,
-            1,
-            [(0, "MulticastSetPath", 2_336_552_129)],
-        );
-        rig.declare_group(
-            8,
-            PROJECTILE_PARAMS,
-            1,
-            [(0, "NetworkedProjectilePath", 2_930_105_559)],
-        );
+        rig.declare_group(7, block, 1, [(0, function.0, function.1)]);
+        rig.declare_group(8, params, members.len() as u32, members.iter().copied());
         let mut sink = rig.sink();
-        sink.set_current_group_path(Arc::from(PROJECTILE_CNC));
+        sink.set_current_group_path(block.into());
         sink.enable_measured_array_routes(branch);
-        sink.on_rpc(
-            0,
-            width,
-            BitReader::with_bit_len(&rpc_raw, u64::from(width)).unwrap(),
-        );
-        let stats = sink.stats.clone();
-        (rig.records, stats)
+        let (raw, width) = rpc_parameter(0, array);
+        sink.test_rpc(0, &raw, width);
+        (rig.records, rig.stats)
+    }
+
+    fn projectile_path_rpc(array: &[bool], branch: &str) -> (RecordBuffers, ExportStats) {
+        array_rpc(
+            array,
+            branch,
+            PROJECTILE_CNC,
+            ("MulticastSetPath", 2_336_552_129),
+            PROJECTILE_PARAMS,
+            &[(0, "NetworkedProjectilePath", 2_930_105_559)],
+        )
     }
 
     #[test]
@@ -2423,30 +2369,18 @@ mod tests {
         block_group: &str,
         member_names: [&str; 2],
     ) -> (RecordBuffers, ExportStats) {
-        let (rpc_raw, width) = rpc_parameter(0, array);
-
-        let mut rig = Rig::default();
-        rig.declare_group(7, block_group, 1, [(0, "SoundTheAlarm", 1_000_001)]);
-        rig.declare_group(
-            8,
+        array_rpc(
+            array,
+            branch,
+            block_group,
+            ("SoundTheAlarm", 1_000_001),
             ALARM_PARAMS,
-            3,
-            [
+            &[
                 (0, "SpottedCharactersOnDeath", 3_592_556_648),
                 (1, member_names[0], 2_283_422_916),
                 (2, member_names[1], 18_986_202),
             ],
-        );
-        let mut sink = rig.sink();
-        sink.set_current_group_path(Arc::from(block_group));
-        sink.enable_measured_array_routes(branch);
-        sink.on_rpc(
-            0,
-            width,
-            BitReader::with_bit_len(&rpc_raw, u64::from(width)).unwrap(),
-        );
-        let stats = sink.stats.clone();
-        (rig.records, stats)
+        )
     }
 
     const ALARM_MEMBERS: [&str; 2] = [

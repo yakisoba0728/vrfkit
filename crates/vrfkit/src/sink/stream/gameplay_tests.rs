@@ -258,7 +258,7 @@ fn named_parameter_fragments_without_a_parent_interrupt_but_never_become_an_effe
     let mut rig = fixture("13.05", &[]);
     let mut sink = prepare(&mut rig, Named, false);
     let (raw, n) = rpc_parameter(0, &[true, false]);
-    sink.on_rpc(1, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_rpc(1, &raw, n);
     sink.records.finish_wire_block(sink.cache);
     assert_eq!(sink.records.fields.len(), 1);
     assert_eq!(sink.records.fields[0].bit_count, 2);
