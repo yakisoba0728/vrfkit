@@ -1,7 +1,4 @@
-"""Guards for the metrics cross-validation run: one dead replay fails the run
-even when another completes, and a previous run's output is never read as
-this run's (see `fresh_dir`).
-"""
+"""Refuse partial successes and stale outputs from earlier runs."""
 import contextlib
 import importlib.util
 import io
@@ -143,9 +140,7 @@ class FailureTests(unittest.TestCase):
 
 
 class _SyncPool:
-    """Stands in for `ProcessPoolExecutor` and runs `submit()` in-process: the
-    real pool re-imports the module in a fresh interpreter, where this test's
-    patched globals (`guard.VRFKIT`, `guard.REPO`, ...) are invisible."""
+    """A spawned interpreter would lose the patched paths."""
 
     def __init__(self, max_workers=None):
         pass
@@ -184,9 +179,7 @@ class MainWiringTests(TempDirTestCase):
                                     root / "compute_stub.py")
         vrfkit.touch()
 
-        # `a` gets a source replay and a reference bundle -- the stub pipeline
-        # completes it. `b` gets neither, so `process()` dies at the "input"
-        # stage before any subprocess runs at all.
+        # Only a has inputs. The b request must fail before spawning a worker.
         (vrf_dir / "a.vrf").write_bytes(b"replay")
         (exports / "a").mkdir()
         (exports / "a" / "metrics.json").write_text(
@@ -224,6 +217,10 @@ class MainWiringTests(TempDirTestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def assert_summary_ids(self, ids):
+        summary = json.loads((self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in summary["replays"]], ids)
+
     def run_main(self, only=("a", "b"), extra=(), encoding=None):
         only = [arg for r in only for arg in ("--only", r)]
         code, out, _ = run_cli(guard.main, "--jobs", "1", *extra, *only,
@@ -246,9 +243,7 @@ class MainWiringTests(TempDirTestCase):
             code, output = self.run_main(only=("a", "b"))
         self.assertEqual(code, 1, output)
         self.assertIn("b  FAILED at worker", output)
-        summary = json.loads(
-            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
-        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
+        self.assert_summary_ids(["a"])
 
     def test_a_dying_sweep_cancels_the_replays_still_queued(self):
         queued = []
@@ -367,9 +362,7 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("b  FAILED at input", output)
         self.assertIn("a  1/2 exact", output)
-        summary = json.loads(
-            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
-        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
+        self.assert_summary_ids(["a"])
 
     def test_no_sections_to_compare_on_either_side_is_a_failure(self):
         reference = guard.EXPORTS / "a" / "metrics.json"
@@ -468,17 +461,15 @@ class MainWiringTests(TempDirTestCase):
                     code, output = self.run_main((name,))
                     self.assertEqual(code, 2, output)
                     self.assertIn("invalid replay id", output)
-            with self.assertRaises(SystemExit) as raised:
+            with self.assert_cli_rejected():
                 self.run_main(("a",), ["--jobs", "62"])
-            self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.run_calls)
 
     def test_invalid_pool_or_negative_limit_fails_before_work(self):
         for key, value in (("--limit", "-1"), ("--jobs", "-1"), ("--jobs", "0")):
             with self.subTest(key=key, value=value):
-                with self.assertRaises(SystemExit) as raised:
+                with self.assert_cli_rejected():
                     self.run_main(extra=[key, value])
-                self.assertEqual(raised.exception.code, 2)
                 self.assertFalse(self.run_calls)
 
     def test_zero_limit_fails_before_workers_or_summary(self):

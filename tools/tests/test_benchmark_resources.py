@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase, denied_lstat, denied_stat
+from support import TempDirTestCase, denied_lstat, denied_stat, write_manifest
 import benchmark_resources as bench
 import summary_counters as sc
 
@@ -344,7 +344,7 @@ class EquivalenceTests(TempDirTestCase):
         directory = self.tmp()
         for table in bench.MAIN_TABLES + (bench.CHECKPOINT_TABLES if checkpoints else ()):
             (directory / (table + ".parquet")).write_bytes(b"PAR1syntheticPAR1")
-        (directory / "manifest.json").write_text(json.dumps(valid_manifest(checkpoints)), encoding="utf-8")
+        write_manifest(directory, valid_manifest(checkpoints))
         log = self.tmp() / "parser.log"
         log.write_text(valid_log(checkpoints), encoding="utf-8")
         return directory, log
@@ -357,11 +357,11 @@ class EquivalenceTests(TempDirTestCase):
         manifest = valid_manifest()
         manifest["source_file"] = "/another/private/path.vrf"
         manifest["elapsed_ms"] = 200
-        (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(directory, manifest)
         changed = bench.fingerprint(directory, log, False, 6)
         self.assertTrue(bench.same_output(original, changed))
         manifest["players"][0]["subject"] = "changed-private-player"
-        (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(directory, manifest)
         self.assertFalse(bench.same_output(original, bench.fingerprint(directory, log, False, 6)))
         (directory / "fields.parquet").write_bytes(b"PAR1MUTATION!PAR1")
         self.assertNotEqual(original["tables"]["fields.parquet"], bench.fingerprint(directory, log, False, 6)["tables"]["fields.parquet"])
@@ -409,7 +409,7 @@ class EquivalenceTests(TempDirTestCase):
                 manifest = valid_manifest()
                 net, sink = manifest["quality"]["net"], manifest["quality"]["sink"]
                 net["content_blocks"] = sink["sink_content_blocks"] = value
-                (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                write_manifest(directory, manifest)
                 if accepted:
                     bench.fingerprint(directory, log, False, 6)
                 else:
@@ -601,33 +601,29 @@ class MainTests(TempDirTestCase):
                           ("measured", "baseline"), ("measured", "candidate")])
         self.assertEqual(len(report["reference_output"]["tables"]), 13)
 
-    def test_changed_raw_output_invalidates_even_equal_counters(self):
-        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
+    def assert_rejected_candidate(self, mutation, *, exit_code, reason=None):
+        result, report, _ = self.run_benchmark(self.executable("baseline"),
+                                               self.executable("candidate", mutation))
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 0)
-        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
-                         .read_text(encoding="utf-8"), "export outputs or counters differ")
+        self.assertEqual(report["samples"][-1]["exit_code"], exit_code)
+        if reason is not None:
+            log = self.root / "private-work" / "warmup-000-test" / "error.txt"
+            self.assertEqual(log.read_text(encoding="utf-8"), reason)
+        return report
+
+    def test_changed_raw_output_invalidates_even_equal_counters(self):
+        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
+        report = self.assert_rejected_candidate(mutation, exit_code=0, reason="export outputs or counters differ")
         self.assertNotIn("reference_output", report)
 
     def test_real_failed_export_does_not_become_a_fast_sample(self):
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", "raise SystemExit(9)"))
-        self.assertEqual(result, 1)
-        self.assertFalse(report["equivalent"])
-        self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 9)
+        self.assert_rejected_candidate("raise SystemExit(9)", exit_code=9)
 
     def test_missing_summary_counter_prevents_comparison(self):
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", "text='missing summaries'"))
-        self.assertEqual(result, 1)
-        self.assertFalse(report["equivalent"])
-        self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 0)
-        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
-                         .read_text(encoding="utf-8"),
-                         "summary counter is missing, duplicated or out of range")
+        self.assert_rejected_candidate("text='missing summaries'", exit_code=0,
+                                       reason="summary counter is missing, duplicated or out of range")
 
     def test_input_mutation_is_detected_after_measurements(self):
         mutation = "with open(sys.argv[2],'wb') as f: f.write(b'CHANGED')"

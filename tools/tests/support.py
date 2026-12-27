@@ -209,6 +209,14 @@ def refused_symlink(link, target, mode, *, directory=False):
 
 
 class TempDirTestCase(unittest.TestCase):
+    @contextlib.contextmanager
+    def assert_cli_rejected(self):
+        """Require a controlled argument error and expose its diagnostics."""
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            yield errors
+        self.assertEqual(raised.exception.code, 2, errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     def assert_fields(self, record, /, **expected):
         for key, value in expected.items():
             self.assertEqual(record[key], value, key)
