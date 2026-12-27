@@ -186,6 +186,14 @@ pub enum GameplayKind {
     /// This native payload does not identify a defuser.
     SpikeDefused,
     SpikeExploded,
+    /// Native use on a character, independent of any point changes.
+    CharacterUltimateUsed {
+        character: ActorReference,
+    },
+    /// Zero-based completed round, including overtime.
+    SwitchTeams {
+        completed_round: u32,
+    },
     /// One replication observation, not an inferred transition. Repeated
     /// observations stay repeated, and unknown values retain their byte.
     RoundPhaseObserved(RoundPhase),
@@ -259,6 +267,10 @@ pub enum GameplayError {
     PayloadLayout,
     #[error("native Event payload timestamp is non-finite or disagrees with its header")]
     PayloadTime,
+    #[error("native activity event has unequal header times")]
+    ActivityTime,
+    #[error("native activity word conflicts with its group or metadata")]
+    ActivityWord,
     #[error("round-phase field has an unsupported group, subobject or checksum")]
     PhaseIdentity,
     #[error("round-phase field lacks one unambiguous byte-valued integer overlay")]
@@ -283,8 +295,30 @@ pub enum GameplayError {
 pub fn native_event<'a>(
     event: &'a EventChunk<'_>,
 ) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
+    project_event(event, false)
+}
+
+/// Extend [`native_event`] with ultimate uses and team switches. Both require
+/// matching header clocks. A use requires a dynamic pawn reference and a
+/// switch requires the completed round in canonical decimal metadata.
+/// Unrecognized groups remain available through the original chunk.
+pub fn native_event_with_activity<'a>(
+    event: &'a EventChunk<'_>,
+) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
+    project_event(event, true)
+}
+
+fn project_event<'a>(
+    event: &'a EventChunk<'_>,
+    activity: bool,
+) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
     match event.group.as_str() {
         "roundStarted" | "characterDeath" | "spikePlanted" | "spikeDefused" | "spikeExploded" => {}
+        "characterUltimateUsed" | "switchTeams" if activity => {
+            if event.time1 != event.time2 {
+                return Err(GameplayError::ActivityTime);
+            }
+        }
         _ => return Ok(None),
     }
     let payload = checked_payload(event)?;
@@ -303,6 +337,22 @@ pub fn native_event<'a>(
         "spikePlanted" => GameplayKind::SpikePlanted,
         "spikeDefused" => GameplayKind::SpikeDefused,
         "spikeExploded" => GameplayKind::SpikeExploded,
+        "characterUltimateUsed" => {
+            let net_guid = payload.words[0];
+            if net_guid == 0 || net_guid & 1 != 0 {
+                return Err(GameplayError::ActivityWord);
+            }
+            GameplayKind::CharacterUltimateUsed {
+                character: ActorReference { net_guid },
+            }
+        }
+        "switchTeams" => {
+            let completed_round = payload.words[0];
+            if event.metadata != completed_round.to_string() {
+                return Err(GameplayError::ActivityWord);
+            }
+            GameplayKind::SwitchTeams { completed_round }
+        }
         _ => unreachable!("supported groups were selected above"),
     };
     Ok(Some(GameplayEvent {

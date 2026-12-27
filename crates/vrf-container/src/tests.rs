@@ -1181,6 +1181,34 @@ mod event_chunks {
     }
 
     #[test]
+    fn ultimate_and_switch_payloads_carry_one_little_endian_word_and_a_clock() {
+        for (group, tag, value, name) in [
+            (
+                "characterUltimateUsed",
+                11,
+                0x0102_0304,
+                "CharacterUltimateUsed",
+            ),
+            ("switchTeams", 3, 25, "SwitchTeams"),
+        ] {
+            let mut body = Vec::new();
+            add_u32(&mut body, tag);
+            add_u32(&mut body, value);
+            add_fstring(&mut body, &format!("EReplayEventGroup::{name}"));
+            body.extend_from_slice(&1.25_f32.to_le_bytes());
+            let chunk = build_event_chunk("id", group, "25", 1250, 1250, &body);
+            let event = parse_event_chunk(&chunk).unwrap();
+            let payload = validate_known_event(&event, EventValidation::Strict).unwrap();
+            assert_eq!((payload.tag, payload.words), (tag, vec![value]));
+            for end in 0..body.len() {
+                assert!(parse_known_event_payload(group, &body[..end]).is_none());
+            }
+            body.push(0);
+            assert!(parse_known_event_payload(group, &body).is_none());
+        }
+    }
+
+    #[test]
     fn event_payload_refuses_a_word_count_that_does_not_consume_exactly() {
         assert!(parse_event_payload(&REFERENCE_ROUND_START_PAYLOAD, 0).is_none());
         assert!(parse_event_payload(&REFERENCE_ROUND_START_PAYLOAD, 2).is_none());

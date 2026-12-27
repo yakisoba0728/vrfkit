@@ -1719,3 +1719,75 @@ fn a_match_builder_cannot_publish_after_an_ignored_error() {
     other.observe(&meta).unwrap();
     assert_eq!(other.observe(&meta), Err(MatchError::Incomplete));
 }
+
+#[test]
+fn opt_in_activity_events_check_both_clocks_words_names_and_exact_payloads() {
+    use vrfkit::gameplay::native_event_with_activity as project;
+    let uses = "characterUltimateUsed";
+    let switches = "switchTeams";
+    for (group, tag, word, name, expected) in [
+        (
+            uses,
+            11,
+            24,
+            "CharacterUltimateUsed",
+            GameplayKind::CharacterUltimateUsed {
+                character: ActorReference { net_guid: 24 },
+            },
+        ),
+        (
+            switches,
+            3,
+            25,
+            "SwitchTeams",
+            GameplayKind::SwitchTeams {
+                completed_round: 25,
+            },
+        ),
+    ] {
+        let name = format!("EReplayEventGroup::{name}");
+        let bytes = payload(tag, &[word], &name, 1.25, false);
+        let body = event_body(group, &bytes);
+        let mut raw = event(&body);
+        raw.metadata = word.to_string();
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityTime);
+        raw.time2 = raw.time1;
+        assert_eq!(project(&raw).unwrap().unwrap().kind, expected);
+        assert!(native_event(&raw).unwrap().is_none());
+        if group == switches {
+            for invalid in ["", "1", "025", "+25", "25 "] {
+                raw.metadata = invalid.into();
+                assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityWord);
+            }
+            raw.metadata = word.to_string();
+        }
+        for invalid in [
+            payload(tag + 1, &[word], &name, 1.25, false),
+            payload(tag, &[], &name, 1.25, false),
+            payload(tag, &[word], &name[1..], 1.25, false),
+            payload(tag, &[word], &name, f32::NAN, false),
+            payload(tag, &[word], &name, 1.26, false),
+            [&bytes[..], &[0]].concat(),
+        ] {
+            let mut bad = raw.clone();
+            bad.size_in_bytes = invalid.len() as i32;
+            bad.payload = &invalid;
+            assert!(project(&bad).is_err());
+        }
+        raw.trailing_bytes = 1;
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::TrailingBytes);
+    }
+    for bad in [0, 7] {
+        let bytes = payload(
+            11,
+            &[bad],
+            "EReplayEventGroup::CharacterUltimateUsed",
+            1.25,
+            false,
+        );
+        let body = event_body(uses, &bytes);
+        let mut raw = event(&body);
+        raw.time2 = raw.time1;
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityWord);
+    }
+}
