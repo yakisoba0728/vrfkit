@@ -1,12 +1,7 @@
-//! `export` subcommand driver -- full pipeline from .vrf to Parquet.
-//!
-//! One wire-order pass: the frame walk applies a frame's ExportData, then
-//! lends that exact cache state to its packets, so packet-side export
-//! mutations precede the next packet and a later frame's schema cannot leak
-//! backward. [`writers`] runs the large tables off the packet loop,
-//! [`checkpoints`] is the optional snapshot pass on its own thread,
-//! [`publish`] stages and publishes the directory, and [`summary`] prints the
-//! stderr report whose labels the Python harnesses parse.
+//! Export tables in wire order, then publish the complete directory. The main
+//! pass applies each frame and packet export before decoding later rows. An
+//! optional checkpoint pass runs concurrently unless serial mode is selected.
+//! Python tools also consume the stderr labels emitted by [`summary`].
 
 pub(crate) mod checkpoints;
 mod publish;
@@ -40,10 +35,8 @@ use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
 use writers::TableSink;
 
-/// The six tables every export writes. With [`CHECKPOINT_TABLES`] and
-/// [`MANIFEST`], every name `run` creates: `publish` refuses a destination
-/// holding anything else, so a table missing here makes the next export to
-/// that directory refuse it.
+/// Together with [`CHECKPOINT_TABLES`] and [`MANIFEST`], the exact names
+/// accepted for a subsequent export into the same directory.
 const MAIN_TABLES: [&str; 6] = [
     "fields.parquet",
     "movement.parquet",
@@ -52,7 +45,6 @@ const MAIN_TABLES: [&str; 6] = [
     "events.parquet",
     "partials.parquet",
 ];
-/// The tables written only when `--checkpoints` asks for them.
 const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_fields.parquet",
     "checkpoint_actors.parquet",
@@ -62,7 +54,6 @@ const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_export_groups.parquet",
     "checkpoint_export_fields.parquet",
 ];
-/// Written after every table is complete.
 const MANIFEST: &str = "manifest.json";
 
 pub struct Options<'a> {
@@ -90,8 +81,7 @@ impl Options<'_> {
         }
     }
 
-    /// The main walk's progress callback: fails once cancelled and, with
-    /// `progress`, reports at the end and at most every 500 ms before it.
+    /// Check cancellation every chunk. Limit progress messages to one per 500 ms plus EOF.
     fn main_progress(&self, start: Instant) -> impl FnMut(u64, u64) -> Result<(), CliError> + '_ {
         let mut last = start;
         move |position, len| {
@@ -108,8 +98,7 @@ impl Options<'_> {
     }
 }
 
-/// The tables the main pass writes as it walks. `net_guids` is not one: it is
-/// written from the cache once the walk is over.
+/// Main-pass tables streamed during decoding. Net GUIDs need the final cache.
 struct MainTables<W: Write + Send> {
     fields: TableSink<FieldsTable, W>,
     movement: TableSink<MovementTable, W>,
@@ -133,7 +122,6 @@ impl<W: Write + Send + 'static> MainTables<W> {
         })
     }
 
-    /// Decode one chunk of the main stream into the tables.
     fn write_chunk(
         &mut self,
         chunk: Chunk<'_>,
@@ -165,12 +153,8 @@ impl<W: Write + Send + 'static> MainTables<W> {
         Ok(())
     }
 
-    /// End the pass, write its last partial rows and release its decode state,
-    /// so the writers' final row groups do not run beside the reader, channel
-    /// state and record buffers. Then close every table but `partials`, which
-    /// still takes the snapshot pass's rows. The writers are joined here, so
-    /// their files are complete and their results checked before the elapsed
-    /// time is taken and any size is read.
+    /// Release decode buffers before flushing row groups. Keep the partials
+    /// writer open for any checkpoint rows.
     fn finish_main_pass(
         mut self,
         mut pass: Pass<'_>,
@@ -194,8 +178,7 @@ impl<W: Write + Send + 'static> MainTables<W> {
     }
 }
 
-/// Write `net_guids.parquet`. After the pass: a GUID's outer may be declared in
-/// a later chunk than the one that first referenced it.
+/// A GUID can reference an outer declared in a later chunk.
 fn write_net_guids<W: Write + Send + 'static>(
     create: impl FnOnce(&str) -> Result<W, CliError>,
     cache: &mut NetGuidCache,
@@ -211,10 +194,7 @@ fn write_net_guids<W: Write + Send + 'static>(
     Ok(())
 }
 
-/// Fold what the snapshot pass left for this thread into the main pass's and
-/// close `partials.parquet`, which is ordered by pass, then stream position.
-/// Returns both passes' decode errors: the only place a checkpoint-only one
-/// surfaces.
+/// Merge both error reports and append checkpoint partials after main partials.
 fn absorb_checkpoint_pass<W: Write + Send + 'static>(
     checkpoints: Option<&mut checkpoints::CheckpointPass>,
     mut partials: TableSink<PartialsTable, W>,
@@ -234,7 +214,6 @@ fn absorb_checkpoint_pass<W: Write + Send + 'static>(
     Ok(error_report)
 }
 
-/// The abort the main pass raises against a concurrent snapshot pass.
 fn check_not_aborted(abort: &AtomicBool) -> Result<(), CliError> {
     if abort.load(Ordering::Acquire) {
         return Err(CliError::Usage(
@@ -244,9 +223,7 @@ fn check_not_aborted(abort: &AtomicBool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Raises `abort` on drop so an error or panic in the main pass stops a
-/// concurrent snapshot pass at its next chunk instead of waiting for it to
-/// finish an export that will never be published.
+/// Stop the checkpoint pass on main-pass failure, including unwind.
 struct AbortOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for AbortOnDrop<'_> {
@@ -255,8 +232,7 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// A main error takes precedence. Raise `abort` on failure or unwind so
-/// the concurrent snapshot pass stops at its next chunk, then join it.
+/// Join both passes, giving main-pass errors precedence.
 fn run_passes<M, C: Send>(
     abort: &AtomicBool,
     main: impl FnOnce() -> Result<M, CliError>,
@@ -292,8 +268,7 @@ struct WrittenTables {
     error_report: OverlayErrorReport,
 }
 
-/// Decode into staging. Return only after all table handles have synced.
-/// The caller still owns the transaction and decides when to publish it.
+/// Return after all staged tables have been flushed and synced.
 fn write_tables(
     replay: &Replay<'_>,
     input: FileInput,
@@ -319,9 +294,6 @@ fn write_tables(
 
     let mut progress = options.main_progress(start);
     options.stage("main");
-    // Raised when the main pass fails, so a concurrent snapshot pass stops at
-    // its next chunk instead of decoding the rest of a replay whose export
-    // is already lost.
     let abort = AtomicBool::new(false);
     let main = || {
         input.walk(replay, false, options.serial, &mut progress, &mut |chunk| {
@@ -368,7 +340,6 @@ fn write_tables(
     options.check()?;
     let error_report = absorb_checkpoint_pass(checkpoints.as_mut(), partials, &mut totals)?;
 
-    // Even partials and the last checkpoint footer have now been flushed.
     for (path, file) in files {
         file.sync_all().map_err(|error| io_at(&path, error))?;
     }
@@ -408,7 +379,6 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
 
     let destination = PathBuf::from(out_dir);
     let output = OutputTransaction::begin(&destination, Path::new(vrf_path))?;
-    // A linked --out is published at its target; name that directory from here on.
     let destination = output.link_target().map_or(destination, Path::to_path_buf);
     let WrittenTables {
         summary,
@@ -424,7 +394,6 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         start,
     )?;
 
-    // Before the summary, so the path it prints names a file that exists.
     manifest::write_manifest(
         &output.path().join(MANIFEST),
         vrf_path,
@@ -440,11 +409,9 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         },
     )?;
 
-    // Before `publish`: see `summary::stale_checkpoint_note`.
+    // Read the old table set while the destination still names it.
     totals.stale_checkpoint_note = summary::stale_checkpoint_note(&destination, with_checkpoints);
 
-    // Every table and the manifest are complete and closed. A run that failed
-    // before here dropped the guard, removing staging only.
     options.check()?;
     output.publish(with_checkpoints)?;
     options.stage("complete");
@@ -463,12 +430,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     Ok(())
 }
 
-/// The server's own labelled timeline: uncompressed and independent of
-/// replication, so written straight out. Layout [u32 tag][N x u32
-/// words][FString][f32] for groups whose word count, tag and public name are
-/// established; the parse must consume it exactly and its seconds must match
-/// Time1. A mismatch is counted, never guessed at; `raw_payload` keeps every
-/// byte.
+/// Preserve each event payload and project only validated layouts.
 fn write_event<W: Write + Send>(
     payload: &[u8],
     table: &mut TableSink<EventsTable, W>,
@@ -476,8 +438,7 @@ fn write_event<W: Write + Send>(
 ) -> Result<(), CliError> {
     let event = parse_event_chunk(payload)?;
     totals.event_trailing_bytes += event.trailing_bytes as u64;
-    // The layout checks only: the row keeps every byte either way, and the
-    // framing checks `Strict` adds are the gameplay projection's.
+    // Gameplay additionally requires strict event framing.
     let parsed_payload = match validate_known_event(&event, EventValidation::Layout) {
         Ok(payload) => {
             totals.event_payloads_decoded += 1;
@@ -528,9 +489,7 @@ fn write_event<W: Write + Send>(
     Ok(())
 }
 
-/// Write `records`, counting each into `rows` and `bits` as it reaches the
-/// writer. The checkpoint pass labels its own rows; the rest are the main
-/// pass's.
+/// Count each pass's rows and bits separately in the shared partials table.
 fn push_partials<W: Write + Send>(
     table: &mut TableSink<PartialsTable, W>,
     records: impl IntoIterator<Item = PartialRecord>,
@@ -557,7 +516,6 @@ mod tests {
     fn event_writer_interop() {
         use vrf_testkit::{add_f32, add_fstring, add_i32, add_u32};
 
-        // Capture the exact records passed to the events table, in order.
         let (send, receive) = std::sync::mpsc::channel();
         let mut table: TableSink<EventsTable, Vec<u8>> = TableSink::Worker(
             writers::WriterThread::spawn("events", move |batches, _| {
@@ -641,9 +599,7 @@ mod tests {
 
     const CHUNKS: usize = 1_000;
 
-    /// A snapshot pass over `CHUNKS` chunks, gated like the real one. Before
-    /// its second chunk it waits up to `wait` for the abort, so the outcome
-    /// does not depend on how fast the main pass fails.
+    /// Gate the second chunk so the outcome is independent of thread scheduling.
     fn snapshot_pass<'a>(
         abort: &'a AtomicBool,
         processed: &'a AtomicUsize,
@@ -686,11 +642,7 @@ mod tests {
         let processed = AtomicUsize::new(0);
         let (main, ()) = run_passes(
             &abort,
-            || {
-                // The worker may be waiting on an abort that never comes; the
-                // bounded wait in `snapshot_pass` ends it.
-                Ok(7)
-            },
+            || Ok(7),
             snapshot_pass(&abort, &processed, Duration::ZERO),
             || {},
         )

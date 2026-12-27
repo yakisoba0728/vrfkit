@@ -1,16 +1,7 @@
-//! The driver's table writers. Inline, encoding `fields` and `movement` was
-//! 37% of an export. Each table is an independent file, so those (and
-//! `checkpoint_fields`) run on their own threads behind bounded channels
-//! (backpressure); one consumer sees every record once, in stream order, and
-//! row groups close on the same counts, so the bytes are unchanged. The other
-//! tables are written inline; `actors`, `net_guids` and `events` are under 1%
-//! of the write cost.
-//!
-//! No error is dropped. A failed writer drops its receiver, so the next send
-//! fails and `ship` joins the thread and returns the writer's own error: the
-//! packet loop returns from there without reaching `finish`, and `Drop`
-//! discards what it joins. A panic is an error, and a writer that failed never
-//! finishes `Ok`.
+//! Fields, movement and checkpoint fields can use one bounded queue per table.
+//! Serial and parallel writers share the encoder and preserve row order.
+//! A failed send joins the worker to report its own error. Dropping the guard
+//! joins any remaining writer before staging cleanup.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -21,16 +12,13 @@ use vrf_export::{ExportError, Table, TableWriter};
 
 use crate::error::{CliError, io_at};
 
-/// At most one Arrow batch per message. Even packets with many fields are split
-/// at that boundary, so the writer can use the received buffer in place.
+/// Split large packets to fit one Arrow batch per message.
 const WRITER_BATCH_ROWS: usize = vrf_export::writer::MAX_BUFFERED_ROWS;
 
-/// The producer can fill one batch while the writer converts another. One
-/// queued batch absorbs brief stalls without piling up multi-MB messages.
+/// Allow one queued batch while the worker converts the previous one.
 const WRITER_QUEUE_DEPTH: usize = 1;
 
-/// `error` from the writer of `table`, naming its file. It stays
-/// [`CliError::Export`], and an I/O failure keeps its kind.
+/// Name the table while preserving the export error class and I/O kind.
 fn in_table(table: &str, error: ExportError) -> CliError {
     let file = format!("{table}.parquet");
     let file = Path::new(&file);
@@ -41,9 +29,7 @@ fn in_table(table: &str, error: ExportError) -> CliError {
     })
 }
 
-/// Use the same table encoder in both modes. Inline writing needs neither
-/// the worker nor a queue of pending record batches. Each carries its table's
-/// name, the file name without `.parquet`.
+/// Inline and threaded sinks share the table encoder.
 pub(super) enum TableSink<T: Table, W: Write + Send> {
     Inline(&'static str, Box<TableWriter<T, W>>),
     Worker(WriterThread<T::Row>),
@@ -53,7 +39,6 @@ impl<T: Table, W: Write + Send> TableSink<T, W>
 where
     T::Row: Send + 'static,
 {
-    /// The table `name` over the file `create` makes for `{name}.parquet`.
     pub(super) fn open(
         create: impl FnOnce(&str) -> Result<W, CliError>,
         name: &'static str,
@@ -106,8 +91,6 @@ where
     }
 }
 
-/// A writer running on its own thread, plus the handle needed to collect its
-/// result. `T` is the record type of the table it owns.
 pub(super) struct WriterThread<T> {
     tx: Option<SyncSender<Vec<T>>>,
     recycled: Option<Receiver<Vec<T>>>,
@@ -116,24 +99,18 @@ pub(super) struct WriterThread<T> {
     // Apply the table's byte cap before records can accumulate in the
     // producer or the queue. The consumer enforces it across messages.
     batch_bytes: usize,
-    /// Names the failing table in an error message.
     table: &'static str,
-    /// Why the writer stopped, once `ship` joined it. The error went to that
-    /// caller (it is not `Clone`); a later `finish` names the same cause.
+    /// Remember a failed send's cause for a subsequent `finish`.
     failure: Option<String>,
 }
 
 impl<T: Send + 'static> WriterThread<T> {
-    /// Spawn `run`, which consumes every batch in stream order, may hand each
-    /// emptied batch back for reuse, and then finalises the file.
     pub(super) fn spawn<F>(table: &'static str, run: F) -> Result<Self, CliError>
     where
         F: FnOnce(Receiver<Vec<T>>, SyncSender<Vec<T>>) -> Result<(), ExportError> + Send + 'static,
     {
         let (tx, rx) = sync_channel(WRITER_QUEUE_DEPTH);
-        // One emptied batch waits for reuse, so shipping rarely allocates a
-        // fresh multi-MB Vec the OS must zero; a deeper pool only keeps more
-        // idle pages resident.
+        // Recycle at most one emptied batch per worker.
         let (give_back, recycled) = sync_channel(1);
         let handle = thread::Builder::new()
             .name(table.to_owned())
@@ -150,7 +127,6 @@ impl<T: Send + 'static> WriterThread<T> {
         })
     }
 
-    /// A thread pushing every batch into `writer`.
     fn spawn_table<Tb, W>(
         table: &'static str,
         mut writer: TableWriter<Tb, W>,
@@ -168,17 +144,14 @@ impl<T: Send + 'static> WriterThread<T> {
         })
     }
 
-    /// Move `records` into the pending batch, shipping it once it is full.
-    /// Never grows the batch past [`WRITER_BATCH_ROWS`].
     fn append(
         &mut self,
         records: &mut Vec<T>,
         limit: usize,
         bytes: impl Fn(&T) -> usize,
     ) -> Result<(), CliError> {
-        // Keep the table's byte calculation visible to the compiler. Move
-        // the packet once if it fits. Equality can require an earlier split
-        // when the budget is followed by zero-byte rows.
+        // Use strict inequality. Hitting the budget followed by a zero-byte row
+        // requires a split between the two rows.
         if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
             let total = if limit == 0 {
                 0
@@ -194,8 +167,6 @@ impl<T: Send + 'static> WriterThread<T> {
                 return Ok(());
             }
         }
-        // Split only packets crossing a boundary. A single extra row would
-        // otherwise double the allocation of a nearly full message.
         self.extend(records.drain(..), limit, bytes)
     }
 
@@ -232,7 +203,6 @@ impl<T: Send + 'static> WriterThread<T> {
     fn ship_and_recycle(&mut self) -> Result<(), CliError> {
         self.ship()?;
         self.batch_bytes = 0;
-        // A blocked send gives the worker time to return a buffer.
         self.batch = self
             .recycled
             .as_ref()
@@ -250,8 +220,7 @@ impl<T: Send + 'static> WriterThread<T> {
         if tx.send(full).is_ok() {
             return Ok(());
         }
-        // A stopped worker can still have its own more specific failure.
-        // Even an early Ok cannot mean that this batch reached the file.
+        // Even a successful early return leaves this batch unwritten.
         let error = self
             .join()
             .err()
@@ -260,18 +229,14 @@ impl<T: Send + 'static> WriterThread<T> {
         Err(error)
     }
 
-    /// Ship the trailing partial batch, close the channel and return the
-    /// writer's own result; a panic is an error, never a completed file.
+    /// Close the channel after the final batch and propagate any worker failure.
     pub(super) fn finish(mut self) -> Result<(), CliError> {
         let table = self.table;
-        // An earlier `ship` joined the stopped writer and returned its error;
-        // the file is incomplete, so finishing can only fail.
         if let Some(cause) = self.failure.take() {
             return Err(CliError::Usage(format!(
                 "{table} writer had already failed: {cause}"
             )));
         }
-        // A failing `ship` has joined the writer and returns its own error.
         if !self.batch.is_empty() {
             self.ship()?;
         }
@@ -280,8 +245,7 @@ impl<T: Send + 'static> WriterThread<T> {
 }
 
 impl<T> WriterThread<T> {
-    /// End the producer side before joining. Release any queued reuse
-    /// storage while the writer closes its final row group.
+    /// Close both channels before joining the writer.
     fn join(&mut self) -> Result<(), CliError> {
         self.tx = None;
         self.batch = Vec::new();
@@ -395,7 +359,6 @@ mod tests {
         dropper.join().unwrap();
     }
 
-    /// Accepts nothing, like a disk that filled up.
     struct FullDisk;
 
     impl Write for FullDisk {
@@ -408,7 +371,6 @@ mod tests {
         }
     }
 
-    /// Which of the fourteen tables failed is the first thing to know.
     #[test]
     fn a_writers_own_error_names_its_table() {
         let failing = |rx: Receiver<Vec<u8>>, _| {
@@ -428,7 +390,6 @@ mod tests {
         })
         .unwrap();
         let appended = append_until_refused(&mut writer);
-        // Inline writing has no thread to name the table after.
         let inline = |serial| {
             TableSink::<FieldsTable, _>::open(|_| Ok(FullDisk), "actors", serial)
                 .and_then(TableSink::finish)
@@ -446,10 +407,7 @@ mod tests {
         }
     }
 
-    /// The case only `finish` can catch: a writer that drained its channel and
-    /// then failed (a disk full on the footer), so no send fails and the error
-    /// exists only in the join. A mid-stream failure cannot test this arm: a
-    /// send always sees it first.
+    /// A failed footer after draining the channel is observable only at join.
     #[test]
     fn a_writer_that_fails_after_draining_its_channel_fails_finish() {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
@@ -464,10 +422,7 @@ mod tests {
         assert!(error.to_string().contains("footer failed"), "got: {error}");
     }
 
-    /// Append full batches until one is refused. The channel holds
-    /// `WRITER_QUEUE_DEPTH` batches, so once the writer has stopped reading,
-    /// a send fails within that many more plus the one it took: bounded, not
-    /// a race.
+    /// A worker that consumed one batch can accept at most one full queue more.
     fn append_until_refused(writer: &mut WriterThread<u8>) -> CliError {
         for _ in 0..(WRITER_QUEUE_DEPTH + 2) {
             let mut batch = vec![0u8; WRITER_BATCH_ROWS];
@@ -478,7 +433,6 @@ mod tests {
         panic!("the writer stopped reading, so a send must have failed by now");
     }
 
-    /// `append`'s error is the one the export reports (see the module doc).
     #[test]
     fn append_reports_the_writer_threads_own_error() {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
@@ -495,8 +449,6 @@ mod tests {
             error.to_string().contains("writer failed"),
             "append must surface the writer's own error, got: {error}"
         );
-        // Already reported and joined: `finish` must neither panic on the
-        // missing handle nor report a finished file.
         let error = writer
             .finish()
             .expect_err("a writer that failed must not finish successfully");
@@ -506,7 +458,6 @@ mod tests {
         );
     }
 
-    /// The panic message `cargo test` prints here is expected.
     #[test]
     fn append_reports_a_panicking_writer_as_a_panic() {
         let mut writer = WriterThread::<u8>::spawn("test", |rx, _| {
@@ -531,7 +482,6 @@ mod tests {
         assert!(writer.finish().is_err());
     }
 
-    /// The panic message `cargo test` prints here is expected.
     #[test]
     fn a_panicking_writer_thread_is_reported_not_swallowed() {
         let writer = WriterThread::<u8>::spawn("test", |_, _| panic!("writer died")).unwrap();
