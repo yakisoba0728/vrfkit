@@ -5,10 +5,7 @@ import hashlib
 import json
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, expected_source_hashes, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli, write_manifest, write_rows
 import test_combat_actors as a
 import test_continuous_effects as e
 import test_damage_calls as d
@@ -31,8 +28,7 @@ def shot(**kwargs):
 
 
 def begin():
-    # The generic inventory fixture puts the gun on channel 4. Here the
-    # gun actor uses channel 5 and its owner's player state uses channel 4.
+    # Channel 4 belongs to the player's state in this fixture.
     before = [r if r["actor_net_guid"] == 20 else dict(r, channel_index=5) for r in e.begin()]
     return [*source(), a.row(30, "PlayerId", 256), *before, *button(1, False, 70, 7),
             *button(2, True, 75, 8), field_row()]
@@ -75,12 +71,12 @@ def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False, sm
                  declarations={classes.get(k, k): v for k, v in profiles.items()})
     if smoke:
         meta = src / "manifest.json"
-        meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), replay_build=d.BUILD)), encoding="utf-8")
+        write_manifest(src, dict(json.loads(meta.read_bytes()), replay_build=d.BUILD))
     if moves is None:
         moves = motion.records()
         moves[1].update(pos_x=11.25, pos_y=-15.5, pos_z=0.)
         moves[4]["packet_id"] = 17
-    pq.write_table(pa.Table.from_pylist(moves), src / "movement.parquet", row_group_size=2)
+    write_rows(src / "movement.parquet", moves, row_group_size=2)
     return src
 
 

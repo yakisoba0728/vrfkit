@@ -4,7 +4,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest, write_rows
 import blind_fixtures as blind
 import extract_player_effects as effects
 from wire_fixtures import FIELD_SCHEMA, array, field_schema
@@ -18,10 +18,9 @@ class PlayerEffectTests(TempDirTestCase):
         if players is None:
             players = [{"character_net_guid": 20, "subject": "target",
                         "possessed_character": 412}]
-        (self.root / "manifest.json").write_text(json.dumps({"players": players}),
-                                                 encoding="utf-8")
+        write_manifest(self.root, {"players": players})
         schema = field_schema(effects.COLUMNS) if legacy else FIELD_SCHEMA
-        pq.write_table(pa.Table.from_pylist(fields, schema=schema), self.root / "fields.parquet")
+        write_rows(self.root / "fields.parquet", fields, schema)
         pq.write_table(pa.table({"net_guid": [99],
                                 "path": ["FXC_Wraith_Q_NearsightMissile_Nearsight_C"]}),
                        self.root / "net_guids.parquet")
@@ -82,6 +81,14 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual([r["values"] for r in doc["records"]],
                          [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
 
+    def cli_totals(self):
+        out = self.root / "effects.json"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.root, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        totals = json.loads(stdout)
+        self.assertEqual(totals, json.loads(out.read_bytes())["totals"])
+        return totals, stderr
+
     def test_cli_preserves_the_record_indices_and_document_across_batches(self):
         rows = [dict(row, packet_id=packet) for packet in range(1, 74) for row in self.wire_blind()]
         expected = self.export(rows)
@@ -118,11 +125,8 @@ class PlayerEffectTests(TempDirTestCase):
                 path = self.root / "manifest.json"
                 manifest = json.loads(path.read_bytes())
                 manifest["replay_build"] = "++Ares-Core+release-" + build
-                path.write_text(json.dumps(manifest), encoding="utf-8")
-                code, stdout, stderr = run_cli(effects.main, "--export", self.root,
-                                               "--out", self.root / "effects.json")
-                self.assertEqual(code, 0)
-                totals = json.loads(stdout)
+                write_manifest(self.root, manifest)
+                totals, stderr = self.cli_totals()
                 self.assertEqual(totals["blind_coverage"], "unsupported_build")
                 counts = totals["blind_coverage_counts"]
                 self.assertEqual(counts["unsupported_build"], len(parents))
@@ -133,12 +137,9 @@ class PlayerEffectTests(TempDirTestCase):
     def indexed(self, build, rows, *, owner=200):
         player = {"character_net_guid": 200, "subject": "target"}
         self.export(rows, [player])
-        fields = [{"handle": h, "name": n, "compatible_checksum": crc}
-                  for h, (n, crc) in blind.declarations(build)[blind.GROUP].items()]
-        (self.root / "manifest.json").write_text(json.dumps({
-            "players": [player], "replay_build": build,
-            "net_field_export_groups": [{"path": blind.GROUP, "fields": fields}]}), encoding="utf8")
-        pq.write_table(pa.Table.from_pylist([blind.actor()]), self.root / "actors.parquet")
+        write_manifest(self.root, {"players": [player], "replay_build": build,
+                                   "net_field_export_groups": declaration_groups(blind.declarations(build))})
+        write_rows(self.root / "actors.parquet", [blind.actor()])
         pq.write_table(pa.table({"net_guid": [208], "path": ["BlindManagerComponent"],
                                  "outer_net_guid": [owner]}), self.root / "net_guids.parquet")
         return effects.build(self.root)
@@ -172,10 +173,8 @@ class PlayerEffectTests(TempDirTestCase):
                 self.assertEqual(totals["unverified_blind_updates"], int(build == blind.MODERN))
                 self.assertEqual([r["blind_evidence"] for r in doc["records"]],
                                  ["blind_profile_capacity"] if build == blind.MODERN else [])
-                code, stdout, stderr = run_cli(effects.main, "--export", self.root,
-                                               "--out", self.root / "effects.json")
-                self.assertEqual(code, 0)
-                self.assertEqual(json.loads(stdout), totals)
+                actual, stderr = self.cli_totals()
+                self.assertEqual(actual, totals)
                 self.assertIn("unmeasured ActiveBlinds", stderr)
 
     def test_indexed_children_are_checked_once_and_never_patched_over(self):
@@ -215,10 +214,8 @@ class PlayerEffectTests(TempDirTestCase):
         parent = self.wire_blind()[-1]
         for row, warn in ((parent, True), (dict(parent, raw_bits=b"\x02\0", bit_count=16), False)):
             totals = self.export([row])["totals"]
-            code, stdout, stderr = run_cli(effects.main, "--export", self.root,
-                                           "--out", self.root / "effects.json")
-            self.assertEqual(code, 0)
-            self.assertEqual(json.loads(stdout), totals)
+            actual, stderr = self.cli_totals()
+            self.assertEqual(actual, totals)
             self.assertEqual("Re-export" in stderr, warn)
 
     def test_possessed_devices_keep_evidence_without_player_hits(self):

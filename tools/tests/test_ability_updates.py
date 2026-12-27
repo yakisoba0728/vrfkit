@@ -1,15 +1,12 @@
 """One synthetic cast, a location, one outcome and a target update."""
 from __future__ import annotations
 
-import json
 import struct
 import unittest
 from collections import Counter
 from types import SimpleNamespace
 
-import support  # Puts tools/ on sys.path.
-import pyarrow as pa
-import pyarrow.parquet as pq
+import support
 import ability_updates as casts
 import extract_ability_stats as stats
 from movement_evidence import Actors
@@ -316,10 +313,10 @@ class CastReplacementTests(support.TempDirTestCase):
                   for h, (name, crc) in declaration()[GROUP].items()]
         manifest = {"replay_build": BUILD, "net_field_export_groups": [{"path": GROUP, "fields": fields}],
                     "players": [{"actor_net_guid": 82, "subject": SUBJECT}]}
-        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        support.write_manifest(root, manifest)
         rows = list(first or fixture())
         rows.extend(dict(row, time_ms=40000, packet_id=80) for row in following)
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+        support.write_rows(root / "fields.parquet", rows, FIELD_SCHEMA)
         return stats.build(root)["casts"]
 
     def test_full_write_in_a_reused_index_starts_with_no_effects(self):
