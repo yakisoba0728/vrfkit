@@ -5,6 +5,9 @@ PurchasedItemComponent rows are snapshots. Preserve the ordered gun requests,
 deliveries and same-time payer debits as distinct evidence. Money decreases
 between a team switch and the next round start are listed separately.
 
+Validate round results against the game-state arrays and the recorded
+completion code. Keep played scores and terminal awards separate.
+
 RoundInfos start money was populated through 12.03. From 12.04 through
 13.11 every start was zero. Suppress all-zero starts and count them. Keep
 explicit zeros when another start in the export is nonzero.
@@ -29,9 +32,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import is_file, run_json_cli, sha256_file
-from domain_report import source_files
+from domain_report import CHECKPOINTS, source_files
 from export_scan import is_u32
 import gun_requests
+import match_results
 import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
@@ -195,13 +199,14 @@ def _event_times(path):
 
 def _observation_fields(path):
     scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD,
-                       "SpawnedCharacter", "PlayerState"])
+                       "SpawnedCharacter", "PlayerState", *match_results.ROOTS])
     groups = pa.array([gun_requests.CACHE, gun_requests.TEAM])
     arrays = (r"^(?:RoundInfos\[.*\]\.(?:StartOfRoundMoney|EndOfRoundMoney)"
               r"|TeamEconomy\[.*\]\.(?:LoadoutValue|AverageLoadoutValue))$")
 
     def observed(names):
-        return pc.or_kleene(pc.is_in(names, value_set=scalar),
+        return pc.or_kleene(pc.or_kleene(pc.is_in(names, value_set=scalar),
+                                         pc.starts_with(names, match_results.ARRAY)),
                             pc.match_substring_regex(names, arrays))
 
     keys = ("time_ms", "packet_id", "actor_net_guid")
@@ -272,6 +277,7 @@ class _Streams:
         self.balance_rows = {}
         self.links = []
         self.request_evidence = []
+        self.result_rows = []
         self.team_samples = defaultdict(list)
         self.purchase_updates = defaultdict(list)
         self.owner_info_controllers = defaultdict(list)
@@ -330,6 +336,10 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     streams = _Streams()
     owners = {}
     for ordinal, row in _observation_fields(export_dir / "fields.parquet"):
+        field = row["field_name"] or ""
+        if field in match_results.TERMINAL or field.startswith(match_results.ARRAY):
+            streams.result_rows.append((ordinal, row))
+            continue
         if gun_requests.relevant(row):
             streams.request_evidence.append((ordinal, row))
         if row["group_path"] in (gun_requests.CACHE, gun_requests.TEAM) or row["field_name"] in (
@@ -774,7 +784,7 @@ def _attribution_coverage(equip_intervals: list, round_balances: list) -> dict:
     }
 
 
-def build(export_dir: Path) -> dict:
+def build(export_dir: Path, *, with_checkpoints=False) -> dict:
     """Build evidence-labelled observations for one export directory."""
     missing = [name for name in _REQUIRED if not (export_dir / name).is_file()]
     if missing:
@@ -830,6 +840,8 @@ def build(export_dir: Path) -> dict:
         },
         "transaction_snapshots": _stable_rows(snapshots),
         "gun_requests": gun_requests.build(export_dir, streams.request_evidence, net, bindings.actors),
+        **match_results.report(export_dir, streams.result_rows, net, bindings.actors,
+                               with_checkpoints=with_checkpoints),
         "attribution_coverage": _attribution_coverage(equip_intervals, round_balances),
         "equip_end_boundary_counts": {
             boundary: sum(row["end_boundary"] == boundary for row in equip_intervals)
@@ -872,20 +884,22 @@ def summary(result, out):
         yield f"  quality gap: {gap}"
 
 
-def _input_hashes(export_dir):
+def _input_hashes(export_dir, with_checkpoints):
     files = list(_REQUIRED)
+    if with_checkpoints:
+        files.extend(CHECKPOINTS)
     for name in ("actors.parquet", "manifest.json"):
         if is_file(export_dir / name):
             files.append(name)
     return {name: sha256_file(export_dir / name) for name in files}
 
 
-def extract(export_dir):
+def extract(export_dir, *, with_checkpoints=False):
     """Bracket the CLI's inputs, including the optional actor lifecycle table."""
-    before = _input_hashes(export_dir)
+    before = _input_hashes(export_dir, with_checkpoints)
     sources = {name: sha256_file(Path(__file__).with_name(name)) for name in source_files(__file__)}
-    result = build(export_dir)
-    if _input_hashes(export_dir) != before:
+    result = build(export_dir, with_checkpoints=True) if with_checkpoints else build(export_dir)
+    if _input_hashes(export_dir, with_checkpoints) != before:
         raise InputError("match observation inputs changed during extraction")
     result["provenance"] = {"input_sha256": before, "source_sha256": sources}
     return result
@@ -893,7 +907,8 @@ def extract(export_dir):
 
 def main(argv=None) -> int:
     sources = [Path(__file__).with_name(name) for name in source_files(__file__)]
-    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2)
+    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2,
+                        switches={"with_checkpoints": "check saved results against the main history"})
 
 
 if __name__ == "__main__":
