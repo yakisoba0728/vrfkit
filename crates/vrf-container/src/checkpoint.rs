@@ -1,15 +1,6 @@
-//! Checkpoint chunk parser.
-//!
-//! A Checkpoint chunk is a full-state snapshot at one instant: the server's
-//! NetGUID cache, its net-field export map, and one DemoFrame that re-opens
-//! every live actor with its complete replicated state. It is not redundant
-//! with ReplayData: 6-11% of a checkpoint's RepLayout values differ from what
-//! ReplayData carried at the same timestamp, and 1.0-2.2% of its keys were
-//! never sent there.
-//!
-//! The same six-field header as an Event chunk, then an Oodle archive framed
-//! like a ReplayData chunk's but with no `MemorySizeInBytes`. The plaintext is
-//! `vrf_schema::checkpoint`'s concern.
+//! A checkpoint contains a NetGUID cache, field exports and a snapshot frame.
+//! Its chunk timestamps can differ from the frame clock. The archive follows an
+//! Event-style header and carries its own output size without a ReplayData prologue.
 
 use std::io::Read;
 
@@ -21,27 +12,24 @@ use crate::io::{declared_range, le_u32, read_fstring, read_i32, read_u32};
 /// A parsed Checkpoint chunk header plus its still-compressed archive.
 #[derive(Debug, Clone)]
 pub struct CheckpointChunk<'a> {
-    /// Checkpoint id, `checkpoint0`, `checkpoint1`, ... in every corpus file.
+    /// Wire checkpoint identifier.
     pub id: String,
-    /// Chunk group, `checkpoint` in every corpus file.
+    /// Wire group label.
     pub group: String,
-    /// Free-form metadata; a 1-based counter in every corpus file.
+    /// Opaque metadata.
     pub metadata: String,
-    /// Snapshot time in ms: the enclosed DemoFrame's own time in all 4,024 corpus checkpoints.
+    /// First chunk timestamp in milliseconds. The enclosed frame has its own clock.
     pub time1: u32,
     pub time2: u32,
     /// Declared archive size. Validated non-negative and within the chunk.
     pub size_in_bytes: i32,
     /// The Oodle archive, exactly `size_in_bytes` bytes.
     pub archive: &'a [u8],
-    /// Bytes after the archive this layout does not account for; 0 in every
-    /// measured checkpoint.
+    /// Bytes following the declared archive.
     pub trailing_bytes: usize,
 }
 
-/// Parse a Checkpoint chunk: the region `data[chunk.data_offset .. + chunk.size_in_bytes]`
-/// of a [`RawChunk`](crate::RawChunk) of type
-/// [`ChunkType::Checkpoint`](crate::ChunkType::Checkpoint).
+/// Parse a [`Checkpoint`](crate::ChunkType::Checkpoint) chunk payload.
 ///
 /// # Errors
 ///
@@ -81,6 +69,7 @@ pub struct CheckpointHeader {
     pub id: String,
     pub group: String,
     pub metadata: String,
+    /// First chunk timestamp in milliseconds. Reading a header does not decode the frame clock.
     pub time1: u32,
     pub time2: u32,
     /// Byte range relative to the start of the chunk payload. Its length
@@ -171,10 +160,8 @@ fn parse_body(
     })
 }
 
-/// Decompress a checkpoint's Oodle archive ([`CheckpointChunk::archive`]),
-/// **dropping** the count [`decompress_checkpoint_with_trailing`] returns. With
-/// no `MemorySizeInBytes`, the archive's own `decompressed_size` is range-checked
-/// before it sizes the allocation. An uncompressed replay returns the archive.
+/// Return the checkpoint's plaintext. The archive declares its own output size.
+/// Use [`decompress_checkpoint_with_trailing`] to detect unread bytes.
 ///
 /// # Errors
 ///
@@ -190,7 +177,6 @@ pub fn decompress_checkpoint(
 
 /// As [`decompress_checkpoint`], also returning the archive bytes the codec
 /// never read (bytes after the archive are [`CheckpointChunk::trailing_bytes`]).
-/// 0 in every measured checkpoint.
 pub fn decompress_checkpoint_with_trailing(
     archive: &[u8],
     compressed: bool,
@@ -201,10 +187,8 @@ pub fn decompress_checkpoint_with_trailing(
     Ok((plain, unread))
 }
 
-/// As [`decompress_checkpoint_with_trailing`], writing the plaintext into
-/// `out` so a caller can reuse one buffer across checkpoints. `out` holds
-/// exactly the plaintext on success and nothing on error; one that retained
-/// more than 16 MiB is shrunk to that before it is sized.
+/// Like [`decompress_checkpoint_with_trailing`], reusing a buffer and clearing it
+/// on error. Output capacity above 16 MiB is released before resizing.
 pub fn decompress_checkpoint_into(
     archive: &[u8],
     compressed: bool,
@@ -216,12 +200,10 @@ pub fn decompress_checkpoint_into(
         return Err(ContainerError::EncryptedNotSupported);
     }
     if !compressed {
-        // Every corpus replay is compressed: no framing guess could be checked.
         crate::oodle::shrink_retained(out);
         out.extend_from_slice(archive);
         return Ok(0);
     }
-    // A >2 GiB slice is rejected, not truncated by `as i32`.
     let declared_size = match i32::try_from(archive.len()) {
         Ok(size) => size,
         Err(_) => {
@@ -248,7 +230,6 @@ mod tests {
     use super::*;
     use vrf_testkit::add_fstring_utf16;
 
-    /// The strings are UTF-16, as every corpus checkpoint string is.
     fn build(archive: &[u8], trailing: usize) -> Vec<u8> {
         let mut out = Vec::new();
         add_fstring_utf16(&mut out, "checkpoint0");
@@ -295,7 +276,6 @@ mod tests {
         }
     }
 
-    /// Zero across the corpus, so this is the only place the branch runs.
     #[test]
     fn trailing_bytes_are_reported_not_discarded() {
         let chunk = build(&[9; 3], 4);
@@ -326,8 +306,6 @@ mod tests {
         ));
     }
 
-    /// Nothing outside bounds the archive's own output length, so a corrupt
-    /// header must not become a huge allocation.
     #[test]
     fn an_out_of_range_decompressed_size_is_rejected() {
         let mut archive = Vec::new();
