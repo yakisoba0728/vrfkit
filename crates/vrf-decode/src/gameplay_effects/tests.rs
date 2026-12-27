@@ -80,6 +80,12 @@ fn both_framings_return_every_value_and_keep_signed_bookkeeping() {
     assert!(only.changed_items.is_empty());
     assert_eq!(only.header.base_replication_key, -1);
     assert_eq!(only.deleted_replication_ids, [99]);
+
+    let (mut bytes, bits) = deletes.finish();
+    *bytes.last_mut().unwrap() |= 0x80;
+    assert_eq!(decode(&bytes, bits, Window::Body), Err(Error::Window));
+    let borrowed = BitReader::with_bit_len(&bytes, bits.into()).unwrap();
+    assert_eq!(decode_reader(borrowed, Window::Body).unwrap(), only);
 }
 
 #[test]

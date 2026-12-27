@@ -330,12 +330,8 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
     }
 }
 
-/// Legacy framing for the unresolved instance name `AbilitiesAndBuffsComponent`.
-/// The minimum count that framed all 9,274 reference bodies as handle 1 was 34.
-/// Each count from 34 through 65 gives that handle the same six bits, including
-/// the 37 declared slots of AresAbilitySystemComponent_ClassNetCache. Keep
-/// the original parent and framing. The opt-in gameplay-effect decoder checks
-/// the inner FastArray independently (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
+// Preserve the legacy framing. Counts 34..=65, including the declared 37,
+// all spend six bits on handle 1. The typed effect decoder checks 37.
 const ABILITIES_AND_BUFFS_FC: u32 = 34;
 
 impl ExportSink<'_> {
@@ -455,16 +451,10 @@ impl ExportSink<'_> {
         }
     }
 
-    /// Walk an unresolved `AbilitiesAndBuffsComponent` payload's ClassNetCache
-    /// stream at [`ABILITIES_AND_BUFFS_FC`] and emit one `_cnc_h{N}` row per RPC
-    /// beside the preservation row. The framing can carry custom-delta
-    /// properties as well as RPCs, so this legacy name does not establish an
-    /// ability cast; the inner bits are kept, not typed.
+    /// Retain child windows beside the preserved block. A ClassNetCache
+    /// entry can also carry a custom delta.
     fn emit_brute_forced_cnc_rpcs(&mut self, payload: &[u8], bit_count: u32) {
-        if !self
-            .current_group_path
-            .contains(ABILITIES_AND_BUFFS_COMPONENT)
-        {
+        if self.current_group_path.as_ref() != ABILITIES_AND_BUFFS_COMPONENT {
             return;
         }
 
@@ -815,7 +805,6 @@ impl ReplicationSink for ExportSink<'_> {
         });
 
         self.offer_gameplay_effect(None);
-        // Additive: the fc=34 walk adds RPC rows; the row above stays.
         self.emit_brute_forced_cnc_rpcs(payload, failure.bit_count);
     }
 
@@ -2677,35 +2666,33 @@ mod tests {
         assert_eq!(preserved.raw_bits.as_deref(), Some(data.as_slice()));
     }
 
-    /// An unresolved payload for a group OTHER than AbilitiesAndBuffsComponent
-    /// produces no CNC rows: the brute force is gated. The payload walks under
-    /// fc=34 (`unresolved_abilities_and_buffs_emits_cnc_rpc_row`), so only the
-    /// group-path guard can stop it.
     #[test]
     fn unresolved_payload_for_other_group_emits_no_cnc_rows() {
         let bits = one_h1_cnc_tail(&[true; 32]);
         let data = pack(&bits);
-        let bit_count = bits.len() as u32;
-
-        let mut rig = Rig::default();
-        let mut sink = rig.sink();
-
-        let header = subobject_block(200, false);
-        sink.on_content_block(3, NetworkGuid(89), &header);
-        // current_group_path resolves to a bare name that is NOT
-        // AbilitiesAndBuffsComponent.
-
-        let failure = unresolved_failure(89, bit_count);
-        sink.on_unresolved_class_net_cache_payload(failure, &data);
-
-        // Only the preservation row, no CNC rows: the payload walks (proven
-        // above), so only the group-path gate can be what stops it here.
-        assert_eq!(sink.records.fields.len(), 1);
-        assert_eq!(sink.stats.cnc_rpcs_emitted, 0);
-        // Gated out before the walk, so it was never attempted -- and an
-        // attempt that did not walk is not what happened either.
-        assert_eq!(sink.stats.cnc_bruteforce_payloads_attempted, 0);
-        assert_eq!(sink.stats.cnc_bruteforce_payloads_unwalked, 0);
+        for alias in [
+            None,
+            Some("OtherAbilitiesAndBuffsComponent"),
+            Some("AbilitiesAndBuffsComponent_1"),
+        ] {
+            let mut rig = Rig::default();
+            let mut sink = rig.sink();
+            sink.on_content_block(3, NetworkGuid(89), &subobject_block(200, false));
+            if let Some(name) = alias {
+                sink.set_current_group_path(name.into());
+            }
+            sink.on_unresolved_class_net_cache_payload(
+                unresolved_failure(89, bits.len() as u32),
+                &data,
+            );
+            let [raw] = &*sink.records.fields else {
+                panic!("unexpected child for {alias:?}")
+            };
+            assert_eq!(raw.raw_bits.as_deref(), Some(data.as_slice()));
+            assert_eq!(sink.stats.cnc_rpcs_emitted, 0);
+            assert_eq!(sink.stats.cnc_bruteforce_payloads_attempted, 0);
+            assert_eq!(sink.stats.cnc_bruteforce_payloads_unwalked, 0);
+        }
     }
 
     #[test]
