@@ -400,8 +400,18 @@ impl Timeline {
     }
 
     pub fn firing(&mut self, players: &Players, history: &firing::History) {
-        if history.plays.decoded == 0 {
+        if !history.supported || history.plays.observed == 0 {
             count(&mut self.diagnostics, "missingLocationPlays", 1);
+        }
+        for refusal in history.refusals() {
+            let reason = match refusal.reason {
+                firing::Reason::Actor => "unresolvedShooter",
+                firing::Reason::Wire(crate::wire::Error::ContinuousEffect(
+                    crate::wire::EffectError::LocationProfile,
+                )) => "unmeasuredLocationProfile",
+                firing::Reason::Wire(_) => "refusedLocationPlay",
+            };
+            count(&mut self.diagnostics, reason, 1);
         }
         for shot in history.shots() {
             let params = shot.parameters;
@@ -425,8 +435,9 @@ impl Timeline {
                 p: Some(p),
                 at: at.into_iter().all(spatial).then_some(at),
                 weapon: Some(shot.weapon),
-                // v1 displays a single direction even for multi-projectile shots.
                 vector: shot.vectors.first().copied(),
+                extra_vectors: shot.vectors.iter().skip(1).copied().collect(),
+                projectile_count: Some(params.projectile_count),
                 ammo: params.ammo_remaining,
                 burst: params.burst_shot_number,
                 ..Default::default()

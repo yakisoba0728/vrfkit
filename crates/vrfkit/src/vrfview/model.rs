@@ -129,6 +129,7 @@ pub(super) struct State {
 }
 
 #[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Event {
     #[serde(skip)]
     pub ordinal: u64,
@@ -140,7 +141,7 @@ pub(super) struct Event {
     pub target: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caster: Option<u32>,
-    #[serde(rename = "effectAgent", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effect_agent: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
@@ -148,6 +149,10 @@ pub(super) struct Event {
     pub at: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_vectors: Vec<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projectile_count: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ammo: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,7 +337,13 @@ impl Timeline {
                     "partial"
                 }
                 "shot" if has("missingLocationPlays") => "unavailable",
-                "shot" if has("unresolvedShooter") => "partial",
+                "shot"
+                    if has("unresolvedShooter")
+                        || has("refusedLocationPlay")
+                        || has("unmeasuredLocationProfile") =>
+                {
+                    "partial"
+                }
                 "teams" | "loadouts" if n == 0 => "unavailable",
                 "ability" if has("missingCastClock") => "unavailable",
                 "ability" if has("unplacedCast") => "partial",

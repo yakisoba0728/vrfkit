@@ -102,7 +102,7 @@ impl Options {
 
     /// Build a bundle from an in-memory replay.
     pub fn read(self, data: &[u8]) -> Result<(Bundle, ReplaySummary), ReadError<Error>> {
-        let mut source = Source::default();
+        let mut source = Source::new();
         let r = ReplayReader.read_with_options(data, read_options(), |e| source.observe(&e))?;
         self.finish(source, r)
     }
@@ -112,7 +112,7 @@ impl Options {
         self,
         path: impl AsRef<Path>,
     ) -> Result<(Bundle, ReplaySummary), ReadError<Error>> {
-        let mut source = Source::default();
+        let mut source = Source::new();
         let r =
             ReplayReader.read_path_with_options(path, read_options(), |e| source.observe(&e))?;
         self.finish(source, r)
@@ -246,6 +246,13 @@ struct Source {
 }
 
 impl Source {
+    fn new() -> Self {
+        Self {
+            firing: firing::Builder::recording_refusals(),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         self.game.observe(event)?;
         self.economy.observe(event)?;

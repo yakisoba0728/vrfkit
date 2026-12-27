@@ -450,12 +450,46 @@ fn shots_publish_one_direction_and_only_observed_labels_and_tags() {
     assert_eq!(
         to_value(&out.events).unwrap(),
         json!([
-            {"kind":"shot","t":1,"p":1,"weapon":"Vandal","ammo":2,"at":[0.,0.,0.],"vector":[1.,0.,0.]}
+            {"kind":"shot","t":1,"p":1,"weapon":"Vandal","ammo":2,"at":[0.,0.,0.],"vector":[1.,0.,0.],"projectileCount":1}
         ])
     );
     let bundle = out.finish(vec![], vec![], &summary(), 12);
     assert_eq!(bundle.counts()["shot"], 1);
     assert_eq!(bundle.layers()["shot"], "present");
+}
+
+#[test]
+fn multi_projectile_shots_keep_slot_order_and_refused_calls_stay_visible() {
+    let players = Players {
+        bodies: BTreeMap::from([(16, 1)]),
+        states: BTreeMap::from([(14, 1)]),
+        ..Default::default()
+    };
+    for (case, diagnostic, status) in [
+        ("missing", "unresolvedShooter", "partial"),
+        ("refused", "refusedLocationPlay", "partial"),
+        ("ammo100", "unmeasuredLocationProfile", "partial"),
+        ("unsupported", "missingLocationPlays", "unavailable"),
+        ("mixed", "unmeasuredLocationProfile", "partial"),
+    ] {
+        let history = firing::tests::recorded(case).unwrap();
+        let mut out = Timeline::default();
+        out.firing(&players, &history);
+        assert_eq!(out.diagnostics[diagnostic], 1, "{case}");
+        if case == "mixed" {
+            assert_eq!(out.events.len(), 2);
+            let events = to_value(&out.events).unwrap();
+            assert!(events[0].get("extraVectors").is_none());
+            assert_eq!(events[1]["projectileCount"], 2);
+            assert_eq!(events[1]["vector"], json!([1., 0., 0.]));
+            assert_eq!(events[1]["extraVectors"], json!([[0., -1., 0.]]));
+            assert_eq!(out.diagnostics["projectiles"], 3);
+        } else {
+            assert!(out.events.is_empty());
+        }
+        let bundle = out.finish(vec![], vec![], &summary(), 12);
+        assert_eq!(bundle.layers()["shot"], status);
+    }
 }
 
 fn death(t: u32) -> gameplay::Death {
