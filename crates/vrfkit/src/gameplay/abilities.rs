@@ -105,6 +105,27 @@ pub enum Array {
     Targets { cast: u8, effect: u8 },
 }
 
+const MAX_EFFECTS: usize = 3;
+
+/// Array members present after applying one cast position. An explicit
+/// empty list remains present until a replacement drops the member.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArrayPresence {
+    pub locations: bool,
+    pub effects: bool,
+    targets: [bool; MAX_EFFECTS],
+}
+
+impl ArrayPresence {
+    /// Presence of AffectedTargetsArray for this zero-based effect slot.
+    /// An absent effect has no target array.
+    #[must_use]
+    pub fn targets(&self, effect: usize) -> bool {
+        self.targets.get(effect).copied().unwrap_or(false)
+    }
+}
+
 /// One transmitted array, including an unchanged or cleared one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
@@ -225,6 +246,7 @@ pub struct History {
     rounds: Vec<RoundStart>,
     updates: Vec<Update>,
     frames: Vec<Frame>,
+    presence: Vec<ArrayPresence>,
     casts: Vec<Cast>,
     changes: Vec<Change>,
     health: health::History,
@@ -250,6 +272,12 @@ impl History {
         &self.frames
     }
 
+    /// Distinguish an omitted list from an explicitly empty list in this frame.
+    #[must_use]
+    pub fn presence(&self, frame: usize) -> Option<ArrayPresence> {
+        self.presence.get(frame).copied()
+    }
+
     /// Continuous cast identities in order of first observation.
     #[must_use]
     pub fn casts(&self) -> &[Cast] {
@@ -266,7 +294,8 @@ impl History {
             .filter(move |f| f.cast == index)
     }
 
-    /// New and changed effect values, in observation order.
+    /// New and changed effects in observation order, including changes
+    /// in target array presence with an unchanged numeric value.
     #[must_use]
     pub fn changes(&self) -> &[Change] {
         &self.changes
@@ -425,7 +454,10 @@ impl Builder {
         let previous = self.active.previous(&update, &self.history)?;
         let old = previous
             .clone()
-            .map(|j| Arc::clone(&self.history.frames[j].values))
+            .map(|j| window::State {
+                values: Arc::clone(&self.history.frames[j].values),
+                presence: self.history.presence[j],
+            })
             .collect();
         let decoder = window::Decoder {
             schema: batch.schema,

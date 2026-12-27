@@ -2,8 +2,8 @@
 //! positions by the resolved player and transmitted cast properties.
 
 use super::{
-    Cast, Change, Delta, Effect, Error, Frame, History, Result, Target, TargetChange, Update,
-    Values,
+    ArrayPresence, Cast, Change, Delta, Effect, Error, Frame, History, Result, Target,
+    TargetChange, Update, Values, window::State,
 };
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -41,17 +41,16 @@ impl Values {
 }
 
 impl History {
-    pub(super) fn apply(
-        &mut self,
-        mut update: Update,
-        values: Vec<Arc<Values>>,
-        previous: Range<usize>,
-    ) {
+    pub(super) fn apply(&mut self, mut update: Update, values: Vec<State>, previous: Range<usize>) {
         let begin = self.frames.len();
-        for (n, item) in values.iter().enumerate() {
+        for (n, state) in values.iter().enumerate() {
+            let item = &state.values;
             // The count is bounded by a one-group array index. Missing
             // players have ranks too, but cannot identify an earlier cast.
-            let rank = values[n + 1..].iter().filter(|v| item.same_cast(v)).count() as u8;
+            let rank = values[n + 1..]
+                .iter()
+                .filter(|v| item.same_cast(&v.values))
+                .count() as u8;
             let prior = previous.clone().find(|&i| {
                 let frame = &self.frames[i];
                 item.player.value.is_some()
@@ -70,8 +69,9 @@ impl History {
                 });
                 self.casts.len() - 1
             };
-            let old = prior.map_or(&[][..], |i| self.frames[i].values.effects.as_slice());
-            changes(index, old, &item.effects, &mut self.changes);
+            let old = prior.map(|i| (&self.frames[i], self.presence[i]));
+            changes(index, old, state, &mut self.changes);
+            self.presence.push(state.presence);
             self.frames.push(Frame {
                 update: self.updates.len(),
                 cast,
@@ -119,14 +119,25 @@ fn targets_equal(a: &[Target], b: &[Target]) -> bool {
     a.iter().map(values).eq(b.iter().map(values))
 }
 
-fn changes(frame: usize, old: &[Effect], now: &[Effect], out: &mut Vec<Change>) {
+fn changes(
+    frame: usize,
+    prior: Option<(&Frame, ArrayPresence)>,
+    current: &State,
+    out: &mut Vec<Change>,
+) {
+    let (old, present) = prior.map_or((&[][..], ArrayPresence::default()), |(f, p)| {
+        (f.values.effects.as_slice(), p)
+    });
+    let now = &current.values.effects;
     let same = |a: &Effect, b: &Effect| {
         a.statistic.value == b.statistic.value && a.label.value == b.label.value
     };
     pairs(old, now, same, |i, item, prev, ambiguous| {
         let prior = prev.map(|j| &old[j]);
-        if prior.is_some_and(|p| {
-            p.value.value == item.value.value
+        if prev.is_some_and(|j| {
+            let p = &old[j];
+            present.targets(j) == current.presence.targets(i)
+                && p.value.value == item.value.value
                 && p.time.value == item.time.value
                 && targets_equal(&p.targets, &item.targets)
         }) {

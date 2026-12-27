@@ -627,3 +627,50 @@ fn statistics_queries_retain_unknown_labels_and_sparse_changes() {
     change.frame = usize::MAX;
     assert_eq!(h.effect(&change), None);
 }
+
+#[test]
+fn empty_targets_are_a_change_once_and_replacement_drops_presence() {
+    let mut f = Fixture::new();
+    let mut start = initial();
+    start.push((13, array(1, [(0, effect(4.))])));
+    f.add(array(1, [(0, start.clone())]));
+    f.add(one(13, one(18, array(0, []))));
+    f.add(one(13, one(18, array(0, []))));
+    f.add(one(12, unpack(&3_i32.to_le_bytes())));
+    f.add(array(1, [(0, start)]));
+    f.add(one(13, array(0, [])));
+    f.add(array(1, [(0, initial())]));
+    let h = f.collect().unwrap();
+    assert!(h.changes().iter().map(|c| c.frame).eq([0, 1, 4]));
+    for c in &h.changes()[1..] {
+        assert_eq!(c.delta.difference(), Some(0.));
+        assert!(c.targets.is_empty());
+    }
+    for i in 0..7 {
+        let p = h.presence(i).unwrap();
+        assert_eq!(p.effects, i != 6);
+        assert!(!p.locations);
+        assert_eq!(p.targets(0), (1..=3).contains(&i));
+        assert!(!p.targets(usize::MAX));
+    }
+    assert!(h.presence(7).is_none());
+}
+
+#[test]
+fn trimming_an_effect_drops_target_presence_before_an_append() {
+    let mut f = Fixture::new();
+    let mut second = effect(5.);
+    second[0].1 = unpack(&[1])[..7].to_vec();
+    second[1].1 = text(window::REPORT, "DamageDealt");
+    let mut with_targets = second.clone();
+    with_targets.push((18, array(0, [])));
+    let mut start = initial();
+    start.push((13, array(2, [(0, effect(3.)), (1, with_targets)])));
+    f.add(array(1, [(0, start)]));
+    f.add(one(13, one(16, amount(4.))));
+    f.add(one(13, array(2, [(1, second)])));
+    let h = f.collect().unwrap();
+    assert!(h.presence(0).unwrap().targets(1));
+    assert!(!h.presence(1).unwrap().targets(1));
+    assert!(!h.presence(2).unwrap().targets(1));
+}

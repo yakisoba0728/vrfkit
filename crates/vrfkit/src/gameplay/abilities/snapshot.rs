@@ -3,7 +3,7 @@
 //! from the original row.
 
 use super::{
-    Error, Player, RecordProvenance, Result, Update, Values,
+    ArrayPresence, Error, Player, RecordProvenance, Result, Update, Values,
     health::{Body, Evidence, EvidenceKind, Prior},
     sources::{self, Accounts},
     window::{self, Input},
@@ -48,6 +48,7 @@ pub struct Snapshot {
     pub checkpoint_index: u32,
     updates: Vec<SavedUpdate>,
     frames: Vec<SavedFrame>,
+    presence: Vec<ArrayPresence>,
 }
 
 impl Snapshot {
@@ -61,6 +62,12 @@ impl Snapshot {
     #[must_use]
     pub fn frames(&self) -> &[SavedFrame] {
         &self.frames
+    }
+
+    /// Array membership within this snapshot, including explicit empty lists.
+    #[must_use]
+    pub fn presence(&self, frame: usize) -> Option<ArrayPresence> {
+        self.presence.get(frame).copied()
     }
 }
 
@@ -106,6 +113,7 @@ impl SnapshotBuilder {
                 checkpoint_index: index,
                 updates: Vec::new(),
                 frames: Vec::new(),
+                presence: Vec::new(),
             },
         })
     }
@@ -217,7 +225,8 @@ impl SnapshotBuilder {
         let positions = decoder.decode(&mut self.stage, &mut observed, rows, Vec::new())?;
         let frames = &mut self.snapshot.frames;
         let start = frames.len();
-        for (i, values) in positions.into_iter().enumerate() {
+        for (i, window::State { values, presence }) in positions.into_iter().enumerate() {
+            self.snapshot.presence.push(presence);
             let field = rows
                 .get((values.player.ordinal - first) as usize)
                 .ok_or(Error::Window)?;

@@ -57,6 +57,10 @@ fn later_snapshot_evidence_never_becomes_an_earlier_account_or_body() {
         assert_eq!(p.player.unwrap().identity_row_ordinal, end - 2);
         assert_eq!(p.player.unwrap().player_state_net_guid, 12);
     }
+    let present = snapshot.presence(0).unwrap();
+    assert!(present.locations && present.effects && present.targets(0));
+    assert_eq!(snapshot.presence(1), Some(ArrayPresence::default()));
+    assert_eq!(snapshot.presence(2), None);
     assert_eq!(snapshot.frames()[0].values.effects.len(), 1);
     assert!(snapshot.frames()[1].values.effects.is_empty());
     let row = f.fields.iter().find(|r| r.handle == 3).unwrap();
