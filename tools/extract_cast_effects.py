@@ -27,6 +27,9 @@ from wire_bits import OTHER_TYPED, PROPERTY_SUFFIX, WireError, iter_selected, te
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
 COUNTERS = ("main_updates", "candidate_updates", "contexts", "linked_contexts", "linked_updates",
+            "final_candidates", "repeated_positions", "outside_packet_interval", "observed_before",
+            "linked_observed_before", "history_candidates", "history_observed_before",
+            "history_repeated_positions", "history_only", "final_only",
             "casts", "casts_with_contexts", "map_points", "linked_map_points",
             "linked_contexts_with_map_points", "word_agrees", "word_differs", "order_or_word_unknown",
             "invalid_state_writes", "rejected")
@@ -49,7 +52,7 @@ def checked_statistics(export, declared, build, *, collect=()):
         if actual != partial | TARGET_SIGNATURE and not (
                 build == "++Ares-Core+release-13.01" and actual in (stats.CAST_SIGNATURE, partial)):
             raise WireError("cast_declaration")
-    result = stats._build(export, collect=collect)
+    result = stats._build(export, collect=collect, observations=True)
     if result["casts"] and stats.GROUP not in declared:
         raise WireError("cast_missing_declaration")
     if any(result["counts"][key] for key in BAD_STATS):
@@ -167,9 +170,23 @@ def resolve(groups, index, timeline, evidence, counts):
         # The existing public context format stores ordinals and times only.
         for update in record["updates"]:
             del update["packet_id"]
+        candidate = record["final_candidate"]
+        history = record["history_candidate"]
+        if history:
+            counts["history_candidates"] += 1
+            counts["history_observed_before"] += history["observed_before"]
+            counts["history_repeated_positions"] += len(history["location_history_indices"]) > 1
+            counts["history_only"] += candidate is None
+        if candidate:
+            counts["final_candidates"] += 1
+            counts["final_only"] += history is None
+            counts["repeated_positions"] += len(candidate["effect_location_indices"]) > 1
+            counts["outside_packet_interval"] += not candidate["active_by_packet"]
+            counts["observed_before"] += candidate["observed_before"]
         if status != "linked":
             continue
         matched.add(record["cast_index"])
+        counts["linked_observed_before"] += candidate["observed_before"]
         counts["linked_contexts"] += 1
         counts["linked_updates"] += len(record["updates"])
         counts["linked_contexts_with_map_points"] += bool(record["map_point_indices"])
@@ -245,6 +262,9 @@ def write(export, stage):
         **artifact_hashes(stage, __file__, ("state", *reports), "effects"),
         "scope": (f"Same source and round, unique quantized effect location within {SPAWN_MS} ms of spawn, "
                   f"preceding item owner and slot. Map points require exact XY and Z + 65 within {CLICK_MS} ms. "
+                  "A final candidate can match multiple positions on one cast or fall outside packet order. "
+                  "History candidates include replaced positions. "
+                  "Observed-before checks use parent writes. Uniqueness uses the complete replay. "
                   "Order counts observed casts only. The context word never selects the match."),
     }
 
