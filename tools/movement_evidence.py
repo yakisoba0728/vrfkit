@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening
+from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening, class_changed
 from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
@@ -50,6 +50,8 @@ class Actors:
         require_u32_keys(ordinal, row, "actors", *keys)
         if not actor or (actor & 1 and not self._include_static):
             return
+        if event != "open" and actor in self.opens and class_changed(self.opens[actor], row):
+            self.conflicts.add(actor)
         woke = self._dormancy.continues(actor, event)
         if event == "dormant" and actor in self.opens and actor not in self._channel_events:
             opened = self.opens[actor]

@@ -91,6 +91,12 @@ def lifecycle_clocks(rows):
     return ("ambiguous_actor_lifecycle" if duplicate else None), clocks
 
 
+def class_changed(opening, event):
+    """A closing or dormant row may omit the class, but cannot rename it."""
+    name = event.get("class_path")
+    return name is not None and name != opening.get("class_path")
+
+
 def replay_openings(rows):
     """Active open after each boundary, up to the first ambiguous transition.
 
@@ -110,11 +116,11 @@ def replay_openings(rows):
         elif row["event"] == "close":
             if active is None:
                 return states, i, "close_without_open"
-            if not same_pair:
+            if not same_pair or class_changed(active, row):
                 return states, i, "close_identity_mismatch"
             active, dormant = None, False
         elif row["event"] == "dormant" and active is not None:
-            if not same_pair:
+            if not same_pair or class_changed(active, row):
                 return states, i, "dormant_identity_mismatch"
             dormant = True
         states.append(active)
@@ -149,7 +155,8 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False,
             opening, asleep = event, False
             if time <= row["time_ms"] and packet <= row["packet_id"]:
                 active = (ordinal, event)
-        elif not opening or (require_channel and event["channel_index"] != opening["channel_index"]):
+        elif (not opening or class_changed(opening, event)
+              or require_channel and event["channel_index"] != opening["channel_index"]):
             return None
         elif event["event"] == "dormant":
             asleep = True

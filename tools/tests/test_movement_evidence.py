@@ -186,6 +186,20 @@ class DormantActors(unittest.TestCase):
         actors = Actors([*self.ASLEEP, lifecycle("open", 9, 5), lifecycle("close", 4, 8)])
         self.assertIsNone(actors.at(8, moment(6)))
 
+    def test_a_named_close_or_dormant_event_cannot_change_the_class(self):
+        from domain_lifetimes import channel_opening, replay_openings
+
+        write = dict(moment(2), channel_index=4, actor_net_guid=8)
+        for event in ("close", "dormant"):
+            for name, valid in (("/B", False), ("", False), (None, True), ("/A", True)):
+                with self.subTest(event=event, name=name):
+                    rows = [lifecycle("open", 4, 1), lifecycle(event, 4, 3, name)]
+                    actors = Actors(rows)
+                    self.assertEqual(actors.at(8, write) is not None, valid)
+                    self.assertEqual(actors.on_channel(write) is not None, valid)
+                    self.assertEqual(replay_openings(rows)[2] is None, valid)
+                    self.assertEqual(channel_opening(enumerate(rows), write, allow_close=True) is not None, valid)
+
     def test_a_reopen_without_dormancy_or_with_another_class_is_a_conflict(self):
         for rows in ([lifecycle("open", 4, 1), lifecycle("open", 9, 5)],
                      [*self.ASLEEP, lifecycle("open", 9, 5, "/B")],
