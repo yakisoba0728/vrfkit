@@ -517,7 +517,7 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
                 sample.bit_count,
                 sample.abandoned_bits,
                 Optional(sample.record_offset),
-                Optional(sample.payload_hex.as_deref().map(ascii)),
+                ascii(&sample.payload_hex),
                 sample.payload_truncated,
             );
         }

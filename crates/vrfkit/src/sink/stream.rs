@@ -2721,7 +2721,7 @@ mod tests {
             vrf_net::pipeline::StreamFailureCause::UnresolvedFunctionCount
         );
         assert_eq!(cells[0].1.samples.len(), 3, "sample cap, not 40");
-        assert_eq!(cells[0].1.samples[0].payload_hex.as_deref(), Some("dead"));
+        assert_eq!(cells[0].1.samples[0].payload_hex, "dead");
         assert_eq!(cells[1].0.kind, vrf_net::pipeline::StreamKind::RepLayout);
         assert_eq!(
             cells[1].0.group_path.as_ref(),
@@ -2771,12 +2771,12 @@ mod tests {
             samples.iter().map(|s| s.bit_count).collect::<Vec<_>>(),
             [13, 768, 769]
         );
-        assert_eq!(samples[0].payload_hex.as_deref(), Some("ff1f"));
+        assert_eq!(samples[0].payload_hex, "ff1f");
         assert!(!samples[0].payload_truncated);
         let capped = "ff".repeat(96);
-        assert_eq!(samples[1].payload_hex.as_deref(), Some(capped.as_str()));
+        assert_eq!(samples[1].payload_hex, capped);
         assert!(!samples[1].payload_truncated);
-        assert_eq!(samples[2].payload_hex.as_deref(), Some(capped.as_str()));
+        assert_eq!(samples[2].payload_hex, capped);
         assert!(samples[2].payload_truncated);
     }
 
