@@ -718,3 +718,89 @@ fn tuning_layout_refuses_unmeasured_counts_and_contradictory_members() {
         );
     }
 }
+
+fn selection(legacy: bool, charm: u32, maps: Option<u32>, nested: &[(u32, u32)]) -> BitWriter {
+    let mut row = BitWriter::new();
+    for (i, value) in [3, 129, 131, 133, charm, 0].into_iter().enumerate() {
+        field(&mut row, 3 + i as u32, BitWriter::new().int_packed(value));
+    }
+    for (i, word) in [i32::MIN, 1, -1, 0].into_iter().enumerate() {
+        field(&mut row, 9 + i as u32, BitWriter::new().i32(word));
+    }
+    if let Some(width) = maps {
+        field(&mut row, 13, BitWriter::new().bits(0, width));
+    }
+    if !nested.is_empty() {
+        let h = if legacy { 14 } else { 13 };
+        let attached = array(
+            nested.len() as u32,
+            nested.iter().enumerate().map(|(i, &(socket, item))| {
+                let mut pair = BitWriter::new();
+                field(&mut pair, h + 1, BitWriter::new().int_packed(socket));
+                field(&mut pair, h + 2, BitWriter::new().int_packed(item));
+                (i as u32, pair)
+            }),
+        );
+        field(&mut row, h, &attached);
+    }
+    row
+}
+
+#[test]
+fn selection_layout_preserves_zero_width_presence_and_dense_attachment_pairs() {
+    assert!(SelectionLayout::for_branch("11.06").is_none());
+    for (version, legacy) in [
+        ("11.06", true),
+        ("11.08", true),
+        ("11.09", false),
+        ("china-13.11", false),
+    ] {
+        let layout =
+            SelectionLayout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap();
+        let maps = legacy.then_some(0);
+        let present = selection(legacy, 0, maps, &[(135, 137), (139, 141)]);
+        let absent = selection(legacy, 0, maps, &[]);
+        let w = array(2, [(0, present), (1, absent)]);
+        let results = exact(&w, |raw, bits| layout.decode(raw, bits));
+        let item = &results[0];
+        assert_eq!(item.guid, AssetId([i32::MIN, 1, -1, 0]));
+        assert_eq!(item.dynamic_mappings_present, legacy);
+        assert_eq!(item.leaf_count(), 14 + usize::from(legacy));
+        assert!(item.references().eq([3, 129, 131, 133, 135, 137, 139, 141]));
+        assert_eq!(
+            item.attachments[1],
+            SelectionAttachment {
+                socket: 139,
+                attachment: 141
+            }
+        );
+        assert!(results[1].attachments.is_empty());
+        assert_eq!(results[1].charm_level, 0);
+    }
+}
+
+#[test]
+fn selection_layout_rejects_shifted_missing_and_nonempty_mappings() {
+    for legacy in [false, true] {
+        let layout = if legacy {
+            SelectionLayout::WithMappings
+        } else {
+            SelectionLayout::Standard
+        };
+        let maps = legacy.then_some(0);
+        for bad in [
+            selection(legacy, 0, Some(1), &[]),
+            selection(legacy, 0, (!legacy).then_some(0), &[]),
+            selection(legacy, 135, maps, &[]),
+            selection(legacy, 0, maps, &[(135, 0)]),
+            selection(legacy, 0, maps, &[(135, 138)]),
+            selection(!legacy, 0, maps, &[(135, 137)]),
+            selection(legacy, 0, maps, &[(135, 137); 3]),
+        ] {
+            let (raw, bits) = array(1, [(0, bad)]).finish();
+            assert!(layout.decode(&raw, bits).is_err());
+        }
+        let (raw, bits) = array(2, [(1, selection(legacy, 0, maps, &[]))]).finish();
+        assert!(layout.decode(&raw, bits).is_err());
+    }
+}

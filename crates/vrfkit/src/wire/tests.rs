@@ -727,3 +727,64 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
     );
     assert!(run(BUILD, true, 4, true).is_err());
 }
+
+#[test]
+fn selected_v2_checks_legacy_layout_and_local_asset_registrations() {
+    use vrf_net::types::NetworkGuid;
+    const GROUP: &str = "/Script/ShooterGame.PersonalizationComponent";
+    let members = [
+        ("SelectedV2", 4218721055),
+        ("EquippableDataAsset", 1793937854),
+        ("EquippableSkinDataAsset", 3765038216),
+        ("EquippableSkinLevelDataAsset", 603923741),
+        ("EquippableSkinChromaDataAsset", 3166589204),
+        ("EquippableCharmDataAsset", 3345806642),
+        ("EquippableCharmLevelDataAsset", 1087985310),
+        ("A", 3055317389),
+        ("B", 3032643242),
+        ("C", 3044510647),
+        ("D", 2977855716),
+        ("DynamicMappings", 149045687),
+        ("EquippableAttachments", 3137596882),
+        ("SocketAsset", 3666994016),
+        ("AttachmentAsset", 856446005),
+    ];
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, GROUP, 2, &members);
+    cache
+        .set_net_guid_path(6, "PersonalizationComponent", Some(NetworkGuid(4)))
+        .unwrap();
+    let mut table = BitWriter::new();
+    table.int_packed(1).int_packed(1);
+    for (i, guid) in [3, 5, 7, 9, 0, 0].into_iter().enumerate() {
+        table
+            .int_packed(4 + i as u32)
+            .int_packed(8)
+            .int_packed(guid);
+    }
+    for h in 9..=12 {
+        table.int_packed(h + 1).int_packed(32).i32(0);
+    }
+    let (raw, _) = table
+        .int_packed(14)
+        .int_packed(0)
+        .int_packed(0)
+        .int_packed(0)
+        .finish();
+    let fields = [field(GROUP, 2, members[0].0, members[0].1, &raw)];
+    let read = |cache: &NetGuidCache, version: &str| {
+        let mut wire = Capture::new(version, Routes::only(&[Route::SelectedV2]));
+        wire.block(cache, &fields);
+        wire.rows.pop().unwrap().value
+    };
+    let old = "++Ares-Core+release-11.08";
+    assert_eq!(read(&cache, old), Err(Error::Declaration));
+    for id in [3, 5, 7, 9] {
+        cache.set_net_guid_path(id, "StaticAsset", None).unwrap();
+    }
+    let Ok(Value::SelectedV2(items)) = read(&cache, old) else {
+        panic!()
+    };
+    assert!(items[0].dynamic_mappings_present);
+    assert_eq!(read(&cache, BUILD), Err(Error::Declaration));
+}

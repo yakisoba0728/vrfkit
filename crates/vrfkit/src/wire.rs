@@ -40,7 +40,8 @@ pub use vrf_decode::melee::{Error as MeleeError, HitResult, MeleeImpact};
 pub use vrf_decode::notifications::Error as NotificationError;
 pub use vrf_decode::replicated::{
     AbilityTuningValues, AssetId, Error as ArrayError, ForceHandle, MultiContents,
-    PredictedForceModule, RewardWrite, SlotModifier, SlotModifiers, TrackedRewards, VoiceSwitch,
+    PredictedForceModule, RewardWrite, Selection, SelectionAttachment, SlotModifier, SlotModifiers,
+    TrackedRewards, VoiceSwitch,
 };
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
 
@@ -98,6 +99,7 @@ routes! {
     OverhealDecay,
     SectionLifeChange,
     ActiveBlinds,
+    SelectedV2,
 }
 
 /// Set of selected wire identities. Selection only affects companion values.
@@ -222,6 +224,8 @@ pub enum Value {
     /// One sparse BlindManager update. The source range covers the original
     /// array on both the indexed and literal SourceID layouts.
     ActiveBlinds(ActiveBlinds),
+    /// The complete selection table, in zero-based wire order.
+    SelectedV2(Vec<Selection>),
     /// One ActiveGameplayEffects delta on the source component. Each
     /// replication ID belongs to that component, including on deletions.
     GameplayEffects {
@@ -278,6 +282,12 @@ impl Value {
             Self::ActiveEffects(items) => {
                 let leaves = items.iter().map(|i| u64::from(i.leaf_count())).sum();
                 return (items.len() as u64, leaves);
+            }
+            Self::SelectedV2(rows) => {
+                return (
+                    rows.len() as u64,
+                    rows.iter().map(|entry| entry.leaf_count() as u64).sum(),
+                );
             }
             Self::ActiveBlinds(delta) => {
                 let leaves = delta.writes.iter().map(|w| u64::from(w.leaf_count())).sum();

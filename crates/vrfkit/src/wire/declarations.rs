@@ -95,6 +95,7 @@ pub(super) const REWARDS: &[Signature] = &[
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     modifiers: ModifierLayout,
+    selection: decode::SelectionLayout,
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
@@ -119,6 +120,7 @@ impl Plan {
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
             modifiers,
+            selection: decode::SelectionLayout::for_branch(branch)?,
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
@@ -174,6 +176,7 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "ReplicatedAbilityTunings" => Some(Route::AbilityTunings),
         "ServerActiveEffects" => Some(Route::ActiveEffects),
         "ActiveBlinds" => Some(Route::ActiveBlinds),
+        "SelectedV2" => Some(Route::SelectedV2),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -318,6 +321,10 @@ impl Plan {
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
+            }
+            Route::SelectedV2 => {
+                require(check(2, ("SelectedV2", 4_218_721_055)))?;
+                selection(self.selection, cache, group, row, raw)
             }
             Route::ActiveBlinds if self.characters => {
                 require(check(2, ("ActiveBlinds", 3_853_965_310)))?;
@@ -613,6 +620,49 @@ fn tunings(cache: &NetGuidCache, raw: &[u8], bits: u32) -> Result<Value, Error> 
         });
     }
     Ok(Value::AbilityTunings(result))
+}
+
+fn selection(
+    layout: decode::SelectionLayout,
+    cache: &NetGuidCache,
+    group: &NetFieldExportGroup,
+    row: &FieldRecord,
+    raw: &[u8],
+) -> Result<Value, Error> {
+    const PATH: &str = "/Script/ShooterGame.PersonalizationComponent";
+    const MEMBERS: &[Signature] = &[
+        ("EquippableDataAsset", 1_793_937_854),
+        ("EquippableSkinDataAsset", 3_765_038_216),
+        ("EquippableSkinLevelDataAsset", 603_923_741),
+        ("EquippableSkinChromaDataAsset", 3_166_589_204),
+        ("EquippableCharmDataAsset", 3_345_806_642),
+        ("EquippableCharmLevelDataAsset", 1_087_985_310),
+        ("A", 3_055_317_389),
+        ("B", 3_032_643_242),
+        ("C", 3_044_510_647),
+        ("D", 2_977_855_716),
+    ];
+    const ATTACHED: &[Signature] = &[
+        ("EquippableAttachments", 3_137_596_882),
+        ("SocketAsset", 3_666_994_016),
+        ("AttachmentAsset", 856_446_005),
+    ];
+    require(
+        row.actor_net_guid & 1 == 0
+            && row.value.is_none()
+            && source_component(cache, row, PATH, |name| name == "PersonalizationComponent")
+            && declares(group, 3, MEMBERS)
+            && (layout != decode::SelectionLayout::WithMappings
+                || declares(group, 13, &[("DynamicMappings", 149_045_687)]))
+            && declares(group, u32::from(layout.attachments()), ATTACHED),
+    )?;
+    let items = layout.decode(raw, row.bit_count)?;
+    require(items.iter().flat_map(|item| item.references()).all(|id| {
+        cache
+            .get_path_by_guid(id)
+            .is_some_and(|name| !name.is_empty())
+    }))?;
+    Ok(Value::SelectedV2(items))
 }
 
 fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {

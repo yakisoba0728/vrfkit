@@ -10,7 +10,9 @@ use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
 mod rewards;
+mod selection;
 pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};
+pub use selection::{Selection, SelectionAttachment, SelectionLayout};
 
 #[cfg(test)]
 mod tests;
