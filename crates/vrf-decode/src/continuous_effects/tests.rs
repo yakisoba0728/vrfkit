@@ -120,8 +120,12 @@ fn a_redundant_group_in_any_header_is_not_a_second_spelling() {
 }
 
 fn blind(first: bool, indexed: bool) -> BitWriter {
+    blind_delta(first, indexed, 3, 1, 0)
+}
+
+fn blind_delta(first: bool, indexed: bool, capacity: u32, index: u32, causer: u32) -> BitWriter {
     let mut w = BitWriter::new();
-    w.int_packed(3).int_packed(2);
+    w.int_packed(capacity).int_packed(index + 1);
     w.int_packed(4).int_packed(32).u32(u32::MAX);
     for h in [4, 5] {
         w.int_packed(h + 1);
@@ -142,9 +146,55 @@ fn blind(first: bool, indexed: bool) -> BitWriter {
     w.int_packed(9).int_packed(32).f32(2.);
     w.int_packed(10).int_packed(32).f32(3.125);
     w.int_packed(11).int_packed(16).int_packed(129);
-    w.int_packed(12).int_packed(8).int_packed(0);
+    let mut reference = BitWriter::new();
+    reference.int_packed(causer);
+    w.int_packed(12)
+        .int_packed(reference.bit_len())
+        .extend_bits(&reference);
     w.int_packed(0).int_packed(0);
     w
+}
+
+#[test]
+fn only_a_complete_fourth_slot_append_is_measured_on_13_11() {
+    let read = |version, w: &BitWriter| {
+        let (raw, n) = w.finish();
+        layout(version).decode_blinds(&raw, n)
+    };
+    let append = blind_delta(false, false, 4, 3, 20_000);
+    let delta = read("13.11", &append).unwrap();
+    assert_eq!(delta.capacity, 4);
+    let [w] = delta.writes.as_slice() else {
+        panic!()
+    };
+    assert_eq!(
+        (w.index, w.leaf_count(), w.causing_actor_net_guid),
+        (3, 9, Some(20_000))
+    );
+    for v in ["13.10", "china-13.11"] {
+        assert_eq!(read(v, &append), Err(Error::Framing));
+    }
+    for w in [
+        blind_delta(false, false, 5, 4, 20_000),
+        blind_delta(false, false, 4, 2, 20_000),
+        blind_delta(false, false, 4, 3, 0),
+        BitWriter::new()
+            .int_packed(4)
+            .int_packed(0)
+            .int_packed(0)
+            .clone(),
+        BitWriter::new()
+            .int_packed(4)
+            .int_packed(4)
+            .int_packed(4)
+            .int_packed(32)
+            .u32(1)
+            .int_packed(0)
+            .int_packed(0)
+            .clone(),
+    ] {
+        assert_eq!(read("13.11", &w), Err(Error::Framing));
+    }
 }
 
 #[test]

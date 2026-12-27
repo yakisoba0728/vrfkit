@@ -102,6 +102,7 @@ pub struct Layout {
     source: EffectSource,
     has_type: bool,
     sparse_first: bool,
+    fourth_blind: bool,
     location: location::Support,
 }
 
@@ -123,6 +124,7 @@ impl Layout {
             source,
             has_type: !matches!(version, "12.10" | "13.00"),
             sparse_first: version == "13.04",
+            fourth_blind: version == "13.11",
             location: location::Support::new(version),
         })
     }

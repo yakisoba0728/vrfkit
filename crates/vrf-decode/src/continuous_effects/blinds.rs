@@ -45,10 +45,8 @@ impl BlindWrite {
 }
 
 impl Layout {
-    /// Measured ActiveBlinds profile. Capacity is at most three. A trailer is
-    /// required exactly for positive capacity with no edits. Generic array
-    /// syntax can accept other sizes and empty updates without a trailer.
-    /// Check owner, declarations and config references in the current pass.
+    /// A fourth slot is measured only as a full append on 13.11. Check
+    /// owner, declarations and config references in the current pass.
     pub fn decode_blinds(self, raw: &[u8], bits: u32) -> Result<ActiveBlinds> {
         let mut r = wire::window(raw, bits, Error::Framing)?;
         let number = |r: &mut BitReader<'_>| {
@@ -56,7 +54,7 @@ impl Layout {
             (byte & 1 == 0).then_some(byte >> 1).ok_or(Error::Framing)
         };
         let capacity = number(&mut r)?;
-        if capacity > 3 {
+        if capacity > 3 && !(self.fourth_blind && capacity == 4) {
             return Err(Error::Framing);
         }
         let mut writes = Vec::new();
@@ -67,6 +65,11 @@ impl Layout {
             }
             last = slot;
             writes.push(self.blind(&mut r, slot - 1)?);
+        }
+        if capacity == 4
+            && !matches!(writes.as_slice(), [w] if w.index == 3 && w.leaf_count() == 9 && w.causing_actor_net_guid != Some(0))
+        {
+            return Err(Error::Framing);
         }
         let trailing_zero = capacity > 0 && writes.is_empty();
         if trailing_zero {
