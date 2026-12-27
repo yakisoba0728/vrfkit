@@ -149,6 +149,8 @@ class PlantTests(SpikeFixture):
         self.assertEqual((plant["plant_x"], plant["plant_y"], plant["plant_z"]), LOCATION)
         self.assertEqual((plant["bomb_net_guid"], plant["bomb_planter_net_guid"]), (BOMB_1, A["pawn"]))
         self.assertIsNone(plant["plant_site_param"], "an unsent default enum is null, not 0")
+        self.assertEqual((plant["observed_site_index"], plant["site_source"], plant["destination_site"]),
+                         (None, "omitted", "A"))
         self.assertEqual(document["counts"]["plant sites from default A"], 1)
         self.assertEqual(document["summary"]["plants_by_site"], {"A": 1})
 
@@ -168,6 +170,9 @@ class PlantTests(SpikeFixture):
                               planted(6000, 31, A["pawn"], site=1))
         plant = document["plant_attempts"][0]
         self.assertEqual((plant["site"], plant["site_index"]), ("B", 1))
+        self.assertEqual((plant["observed_site_index"], plant["site_source"], plant["destination_site"]),
+                         (1, "rpc", "A"))
+        self.assertFalse(plant["site_agrees_with_destination"])
         self.assertEqual(document["counts"]["plant site sources disagree"], 0)
         self.assertEqual(document["counts"]["BombDestination name disagrees with plant_site"], 1)
 
@@ -363,10 +368,19 @@ class PlantTests(SpikeFixture):
         self.assertEqual(document["counts"]["plant attempts without a player body"], 1)
 
     def test_an_unknown_bomb_rpc_and_an_unknown_member_are_counted_not_dropped(self):
-        document = self.build(rpc(2000, 10, "BombDefuserKilledRPC.ShooterCharacter", bit_count=16),
+        document = self.build(rpc(2000, 10, "BombDefuseFutureRPC.ShooterCharacter", bit_count=16),
                               rpc(2000, 11, "BombPlantStartRPC.Mystery", bit_count=8))
         c = document["counts"]
         self.assertEqual((c["bomb RPC unrecognised calls"], c["bomb RPC unrecognised members"]), (1, 1))
+
+    def test_kill_notifications_are_never_plant_or_defuse_outcomes(self):
+        doc = self.build(start(1500, 9, A["pawn"]), ref(2000, 10, "BombPlanterKilledRPC.Planter", A["pawn"]),
+                         ref(2200, 11, "BombDefuserKilledRPC.ShooterCharacter", B["pawn"]))
+        self.assertEqual(doc["plant_attempts"][0]["outcome"], "open_at_end")
+        self.assertEqual(doc["defuse_attempts"], [])
+        self.assertEqual(doc["counts"]["planter killed notifications"], 1)
+        self.assertEqual(doc["counts"]["defuser killed notifications"], 1)
+        self.assertEqual(doc["counts"]["bomb RPC unrecognised calls"], 0)
 
     def test_an_ambiguous_bomb_property_is_not_evidence_for_the_omitted_default(self):
         for param in (None, 2):
@@ -816,6 +830,30 @@ class ProxyPlanterTests(SpikeFixture):
 
     def instigator(self, t, packet, body):
         return row(t, packet, self.WINGMAN, self.PAWN_CLASS, "Instigator", value_i64=body, bit_count=16)
+
+    def test_defuse_credit_needs_a_matching_start_and_an_earlier_wingman_instigator(self):
+        start_call = ref(7000, 30, "BombDefuseStartRPC.Defuser", self.WINGMAN)
+        origin = dict(self.instigator(6500, 25, B["pawn"]), group_path=spike.BOT)
+        for label, before, after, active, expected in (
+                ("ok", [origin, start_call], [], spike.BOT, "subject-b"),
+                ("no start", [origin], [], spike.BOT, None),
+                ("ambiguous start", [origin, start_call, start_call], [], spike.BOT, None),
+                ("different actor class", [origin, start_call], [], "Other", None),
+                ("different group", [dict(origin, group_path="Other"), start_call], [], spike.BOT, None),
+                ("different object", [dict(origin, object_net_guid=400), start_call], [], spike.BOT, None),
+                ("same-packet future", [start_call], [dict(origin, time_ms=7000, packet_id=30)], spike.BOT, None),
+                ("cleared", [origin, dict(origin, value_i64=0), start_call], [], spike.BOT, None),
+                ("preceding lifetime", [dict(origin, time_ms=5000), start_call], [], spike.BOT, None)):
+            with self.subTest(label=label):
+                self.write([*self.base_rows(), *before, *after, *defuse_state(7000, 31, 1, defuser=self.WINGMAN),
+                            *defuse_state(7200, 32, 0)], spawns={self.WINGMAN: 6000})
+                replace_column_value(self.export / "actors.parquet", "class_path", active)
+                doc = spike.build(self.export)
+                attempt, = doc["defuse_attempts"]
+                self.assertEqual((attempt["defuser_net_guid"], attempt["subject"]), (self.WINGMAN, expected))
+                self.assertEqual(attempt["credited_body_net_guid"], B["pawn"] if expected else None)
+                self.assertEqual(attempt["via_proxy_class"], spike.BOT.rsplit("/", 1)[-1] if expected else None)
+                self.assertEqual(doc["counts"]["defuse attempts credited through a proxy Instigator"], int(bool(expected)))
 
     def test_a_plant_by_a_proxy_is_credited_to_its_instigator(self):
         self.write([*self.base_rows(), *flat(self.instigator(1500, 5, B["pawn"]),

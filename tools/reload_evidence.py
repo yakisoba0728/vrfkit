@@ -33,7 +33,7 @@ def _prior(series, at, *, index=None):
     if not i:
         return None
     prev = series[i - 1]
-    if prev["time_ms"] <= at["time_ms"] and prev["packet_id"] <= at["packet_id"] and prev["value"] is not None:
+    if prev["value"] is not None and prev["time_ms"] <= at["time_ms"] and prev["packet_id"] <= at["packet_id"]:
         return prev
     return None
 

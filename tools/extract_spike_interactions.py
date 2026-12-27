@@ -1,53 +1,19 @@
 #!/usr/bin/env python3
-"""Derive spike_interactions.json from an export: every plant attempt and every
-defuse attempt of the match, each with its outcome and duration.
+"""Derive plant and defuse attempts, outcomes and durations from the main stream.
 
-**Plant attempts** come from the `Comp_BombEvents_C` RPCs. `BombPlantStartRPC`
-opens an attempt; the next `BombPlantCancelRPC` closes it as `cancelled`, a
-`BombPlantedRPC` closes it as `planted` (location, planter, and the site the
-replicated `PlantedAtSite`/`PlantSite` values name, with the omitted enum
-defaulting to site A; the `BombDestination` actor that played
-`MulticastActivateBombSiteEffects` is matched on the same `time_ms` and exact
-`(x, y, z)` for its location and path evidence only, never for its name's
-letter). A start that is followed by another start with no cancel or plant
-between them is `superseded`. An unmatched start is `open_at_end` when the
-round or recording ends. Pair only calls from the same actor and component.
-A cancel with no open start, or a plant with none, is counted
-and kept (a plant keeps its own fields and a null start). A replicated site
-value that differs from the destination name is counted, not used to name the
-site or treated as a failure. Site A is never assumed for a plant call the
-exporter cut short (a bare `BombPlantedRPC` row, counted) or whose `PlantSite`
-could not be read. The same rule applies if candidates for an ambiguous bomb
-join wrote a site. Only a readable, attributable value can then name it.
+Plant starts, cancels and completions must share a component and round. Keep
+unmatched ends and superseded starts. An omitted site retains the legacy A
+default separately from the observed index. A destination's name is independent
+evidence, never a substitute for a missing or contradictory site.
 
-**Defuse attempts** come from `TimedBomb_C` property writes, replayed in packet
-order per bomb lifetime (a dormant wake continues it): `BombDefuseState` 1 opens an attempt, 0 closes it as
-`cancelled`, 2 as `completed` (a start while one is open `supersedes` it). One
-with no closing write ends at the bomb actor's close as `bomb_closed` (the
-spike exploded mid-defuse) and is `open_at_end` only when the actor never closes.
-A stop followed by a restart in one frame can leave the state unchanged.
-Split only when the same component and defuser identify one open attempt
-and its bomb writes usable progress afterwards, without another state write.
-`CurrentDefuser` names the defuser (it follows the state write in the same
-packet). A completion's packet also writes the final `DefuseProgress` and
-section 2 after the state (24 of 24 completions), so both belong to the attempt;
-a cancel's packet writes the reset to the checkpoint, which does not.
-`CurrentDefuseSection` writes (1 half, 2 full) are kept as written, and
-`DefuseProgress` / `TimeRemainingToExplode` are reported as the raw numbers the
-game wrote (first, last and max inside the attempt; the value last written at
-or before the start and the end), with no unit assumed. The `Comp_BombEvents`
-defuse RPCs are matched to the resulting attempts (start and defused on the
-same `time_ms` and defuser, stop on an attempt's end `time_ms`, numbered checkpoints by
-the one attempt with the same defuser whose time span holds them); the agreements and every miss are
-counted. A short cancelled attempt is what players call a tap or a fake; the
-extractor reports duration and the sections written and does not label intent.
+TimedBomb state writes delimit defuses within each actor lifetime. A wake
+continues that lifetime. A completion's final progress and section can follow
+its state in the same packet. A cancellation's reset belongs to no attempt.
+Ordered stop/start calls can reveal a restart without a state transition.
+Durations and progress describe the hold without inferring a player's intent.
 
-Rounds are the `roundStarted` events. A player is the `SpawnedCharacter` body of
-`player_identity.py`. A planter that is no body, such as Gekko's Wingman
-(Pawn_Aggrobot_SeekerNade_C), is asked for its own `Instigator` as of the plant:
-a body there takes the credit and the actor's class is `via_proxy_class`, as in
-`extract_spike_carrier.py`. Any other reference that is no body has a null
-subject and is counted.
+Credit a non-player planter via its preceding actor Instigator. A proxy
+defuse also requires a unique matching start RPC and the Wingman class.
 """
 
 from __future__ import annotations
@@ -67,6 +33,9 @@ from domain_lifetimes import END_OF_PACKET, actor_boundaries, lifetime_index
 from domain_report import closed_counts
 from export_scan import bomb_destinations, read_round_starts
 from player_identity import load_player_bodies, pending_bodies
+from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFUSER_KILLED,
+                         DONE as DEFUSED, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
+                         START as DEFUSE_START, STOP as DEFUSE_STOP)
 from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector, iter_selected,
                        optional_scalar, require_field_keys, string_codes)
 
@@ -78,10 +47,6 @@ SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
 UNRESOLVED = "__vrfkit_unresolved"
 SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 RPC_PREFIXES = ("BombPlant", "BombDefuse")
-PLANT_START, PLANT_CANCEL, PLANTED = "BombPlantStartRPC", "BombPlantCancelRPC", "BombPlantedRPC"
-DEFUSE_START, DEFUSE_STOP = "BombDefuseStartRPC", "BombDefuseStopRPC"
-DEFUSE_CHECKPOINT, DEFUSED = "BombDefuseCheckpointReachedRPC", "BombDefusedRPC"
-#: RPC -> {member: kind}; a member outside it is counted, not read.
 RPC_MEMBERS = {
     PLANT_START: {"Planter": "ref", "PlantSite": "enum"},
     PLANT_CANCEL: {"PlantSite": "enum"},
@@ -90,7 +55,12 @@ RPC_MEMBERS = {
     DEFUSE_STOP: {},
     DEFUSE_CHECKPOINT: {"Defuser": "ref", "CheckpointNumber": "int", "Progress": "float"},
     DEFUSED: {"DefusingCharacter": "ref"},
+    PLANTER_KILLED: {"Planter": "ref"},
+    DEFUSER_KILLED: {"ShooterCharacter": "ref"},
 }
+NOTIFICATIONS = {PLANTER_KILLED: "planter killed notifications", DEFUSER_KILLED: "defuser killed notifications"}
+RPC_COUNTERS = {fn: "plant RPC calls" if fn.startswith("BombPlant") else "defuse RPC calls" for fn in RPC_MEMBERS}
+RPC_COUNTERS.update(NOTIFICATIONS)
 BOMB_FIELDS = {"BombDefuseState": "enum", "CurrentDefuser": "ref", "CurrentDefuseSection": "int",
                "DefuseProgress": "float", "TimeRemainingToExplode": "float",
                "BombHasBeenDefused": "bool", "PlantedAtSite": "enum"}
@@ -127,7 +97,8 @@ COUNT_KEYS = (
     "defuse checkpoint RPCs not matched to one attempt",
     "plant attempts without a player body", "defuse attempts without a player body",
     "attempts before the first round", "rows out of packet order",
-    "plant attempts credited through a proxy Instigator",
+    "plant attempts credited through a proxy Instigator", "defuse attempts credited through a proxy Instigator",
+    *NOTIFICATIONS.values(),
     "Instigator object references read from raw bits", "Instigator rows without a usable value",
     "defuse attempts ended by the bomb actor closing",
 )
@@ -248,9 +219,9 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
     return calls, effects, bombs, defuses, planted_at_site, instigators
 
 
-def _proxy_body(at: tuple, writes: list, events: list, bodies: dict, counts: Counter):
-    """Resolve the last Instigator and its actor lifetime at the planter RPC."""
-    write = max((item for item in writes if item[0] <= at), key=itemgetter(0), default=None)
+def _proxy_body(at, writes, events, bodies, counts, *, require_bot):
+    """Resolve the latest strictly earlier actor-level Instigator in this lifetime."""
+    write = max((item for item in writes if item[0] < at), key=itemgetter(0), default=None)
     if write is None:
         return None
     # Actor opens precede their packet's fields. Closes follow all of them.
@@ -261,6 +232,8 @@ def _proxy_body(at: tuple, writes: list, events: list, bodies: dict, counts: Cou
                 return None
             path = name
             break
+    if require_bot and (path != BOT or write[1]["group_path"] != BOT):
+        return None
     source = _scalar(write[1], "ref", counts, "Instigator")
     if source in bodies:
         return source, path.rsplit("/", 1)[-1] if path else None
@@ -294,20 +267,21 @@ def _anchor(record, what: str):
     return record[f"start_{what}"] if record[f"start_{what}"] is not None else record[f"end_{what}"]
 
 
-def _attribute(plants: list, events: dict, instigators: dict, bodies: dict, counts: Counter) -> None:
-    """Set each plant's `subject` and `via_proxy_class`."""
-    proxies = {guid for guid in map(_planter, plants) if guid and guid not in bodies}
-    for record in plants:
-        guid, via = _planter(record), None
+def _attribute(attempts, events, instigators, bodies, counts, action):
+    for record in attempts:
+        guid = _planter(record) if action == "plant" else record["defuser_net_guid"]
+        via = None
         at = record.pop("_credit_at", None)
-        if guid in proxies and guid in instigators:
-            found = _proxy_body(at, instigators[guid], events.get(guid, []), bodies, counts)
+        if at and guid and guid not in bodies and guid in instigators:
+            found = _proxy_body(at, instigators[guid], events.get(guid, ()), bodies, counts,
+                                require_bot=action == "defuse")
             if found:
                 guid, via = found
-                counts["plant attempts credited through a proxy Instigator"] += 1
+                counts[f"{action} attempts credited through a proxy Instigator"] += 1
         record["subject"] = bodies.get(guid) if guid else None
         record["via_proxy_class"] = via
-        counts["plant attempts without a player body"] += record["subject"] is None
+        record["credited_body_net_guid"] = guid if record["subject"] is not None else None
+        counts[f"{action} attempts without a player body"] += record["subject"] is None
 
 
 def _place(record: dict, starts: list, round_numbers: list, counts: Counter) -> None:
@@ -334,18 +308,15 @@ def build(export: Path) -> dict:
     sites = _site_letters(export, counts)
     streams = defaultdict(list)
     for call in calls:
-        if call["rpc"].startswith("BombPlant"):
+        if call["rpc"] in (PLANT_START, PLANT_CANCEL, PLANTED):
             streams[bisect.bisect_right(starts, call["time_ms"]), *call["key"][:2]].append(call)
     plants = [plant for stream in streams.values() for plant in _pair_plants(stream, counts)]
     _join_sites(plants, effects, sites, spawns, planted_at_site, counts)
     _match_defuse_rpcs(calls, defuses, counts)
 
-    _attribute(plants, events, instigators, bodies, counts)
-    for record in defuses:
-        counts["defuse attempts without a defuser"] += record["defuser_net_guid"] is None
-        record["subject"] = (bodies.get(record["defuser_net_guid"])
-                             if record["defuser_net_guid"] else None)
-        counts["defuse attempts without a player body"] += record["subject"] is None
+    _attribute(plants, events, instigators, bodies, counts, "plant")
+    _attribute(defuses, events, instigators, bodies, counts, "defuse")
+    counts["defuse attempts without a defuser"] = sum(r["defuser_net_guid"] is None for r in defuses)
     for record in (*plants, *defuses):
         if record["duration_ms"] is not None and record["duration_ms"] < 0:
             raise InputError("attempt end precedes its start")
@@ -386,7 +357,8 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
     if member and member not in RPC_MEMBERS[base]:
         counts["bomb RPC unrecognised members"] += 1
         return
-    if current is not None and current["key"] == key and member not in current["params"]:
+    if (current is not None and current["key"] == key and current["last_order"] + 1 == ordinal
+            and member not in current["params"]):
         call = current
     else:
         if member and current is not None and current["key"] == key:
@@ -395,7 +367,8 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
                 "params": {}, "key": key}
         open_calls[base] = call
         calls.append(call)
-        counts["plant RPC calls" if base.startswith("BombPlant") else "defuse RPC calls"] += 1
+        counts[RPC_COUNTERS[base]] += 1
+    call["last_order"] = ordinal
     if not member:  # truncated fallback after parameter rows, or zero-parameter RPC
         call["params"][""] = row
         return
@@ -406,6 +379,7 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
 
 def _restart(calls, writes, bombs, defuses, counts):
     """Recover 1 -> 1 transitions only with unambiguous same-frame evidence."""
+    calls = [c for c in calls if c["rpc"] not in NOTIFICATIONS]
     if [c["rpc"] for c in calls] != [DEFUSE_STOP, DEFUSE_START] or not writes:
         return
     stop, start = calls
@@ -524,7 +498,8 @@ def _blank_plant():
         "start_time_ms", "start_packet_id", "end_time_ms", "end_packet_id", "duration_ms", "outcome",
         "planter_net_guid", "start_site_param", "end_site_param", "bomb_planter_net_guid", "plant_x",
         "plant_y", "plant_z", "plant_site_param", "site", "site_index", "destination_net_guid",
-        "destination_path", "bomb_net_guid", "planted_at_site_property"))
+        "destination_path", "bomb_net_guid", "planted_at_site_property", "observed_site_index",
+        "destination_site", "site_source", "site_agrees_with_destination"))
 
 
 def _close_plant(plant, outcome, call):
@@ -589,11 +564,18 @@ def _site_index(plant, prop_values, unreadable, counts):
         plant["planted_at_site_property"] = usable[0]
     if len(usable) > 1 or (usable and param is not None and usable[0] != param):
         counts["plant site sources disagree"] += 1
+        plant["site_source"] = "conflict"
         return None
     if param is not None or usable:
-        return param if param is not None else usable[0]
+        plant["site_source"] = "rpc" if param is not None else "property"
+        if usable and param is not None:
+            plant["site_source"] = "both"
+        plant["observed_site_index"] = param if param is not None else usable[0]
+        return plant["observed_site_index"]
     if unreadable or prop_values:
+        plant["site_source"] = "unreadable"
         return None
+    plant["site_source"] = "omitted"
     counts["plant sites from default A"] += 1
     return 0
 
@@ -639,8 +621,10 @@ def _join_sites(plants, effects, sites, spawns, planted_at_site, counts) -> None
             unreadable |= any(actor in planted_at_site for actor in spawned)
         plant["site_index"] = _site_index(plant, prop_values, unreadable, counts)
         plant["site"] = SITE_LETTERS.get(plant["site_index"])
-        if letter is not None and plant["site"] is not None and letter != plant["site"]:
-            counts["BombDestination name disagrees with plant_site"] += 1
+        plant["destination_site"] = letter
+        if letter is not None and plant["site"] is not None:
+            plant["site_agrees_with_destination"] = letter == plant["site"]
+            counts["BombDestination name disagrees with plant_site"] += letter != plant["site"]
     counts["site effects not matched to a plant"] = sum(id(e) not in used for e in effects)
 
 
@@ -657,11 +641,18 @@ def _match_defuse_rpcs(calls, defuses, counts):
         return Counter((c["time_ms"], c["params"].get(member)) for c in rpc[name])
 
     starts = pairs(DEFUSE_START, "Defuser")
+    anchors = {(c["time_ms"], c["params"].get("Defuser")): c for c in rpc[DEFUSE_START]}
+    unique = {key for key, n in starts.items() if n == 1}
+    attempts = Counter((a["start_time_ms"], a["defuser_net_guid"]) for a in defuses)
     for attempt in defuses:
         if attempt["start_time_ms"] is None:
             continue
         key = (attempt["start_time_ms"], attempt["defuser_net_guid"])
         if attempt["defuser_net_guid"] and starts[key] > 0:
+            if key in unique and attempts[key] == 1:
+                call = anchors[key]
+                if call["packet_id"] <= attempt["start_packet_id"]:
+                    attempt["_credit_at"] = call["time_ms"], call["packet_id"], call["order"]
             starts[key] -= 1
             counts["defuse starts also sent as an RPC"] += 1
         else:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from controlled_pawns import Possession
+from reload_evidence import ORDER, _prior
+from spike_calls import BOT
 from team_history import History
 
 
@@ -25,6 +27,19 @@ class Participants:
             return None
         assignment = self.teams.player(body["player_state_net_guid"], row, i)
         return {"body": body, "assignment": assignment, "controlled_pawn": pawn}
+
+    def spike(self, event, row, i, origins):
+        actor = event["character_net_guid"]
+        if event["character_class"] != BOT:
+            return self.find(actor, row, i)
+        writes = origins.instigator.get(actor, ())
+        prior = _prior(writes, {**row, "physical_row_ordinal": i})
+        if not prior or not prior["value"]:
+            return None
+        source = self.find(prior["value"], row, i)
+        if not source or source["controlled_pawn"]:
+            return None
+        return {**source, "proxy_instigator_row_ordinal": ORDER(prior)}
 
     def _switch(self, switches, speaker, row, i):
         team = _team(speaker)
