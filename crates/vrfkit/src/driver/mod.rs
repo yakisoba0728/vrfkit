@@ -63,6 +63,10 @@ pub struct Options<'a> {
     pub cancel: Option<&'a Path>,
 }
 
+fn percent(position: u64, len: u64) -> u128 {
+    u128::from(position) * 100 / u128::from(len.max(1))
+}
+
 impl Options<'_> {
     fn check(&self) -> Result<(), CliError> {
         if let Some(path) = self.cancel {
@@ -89,7 +93,7 @@ impl Options<'_> {
             if self.progress && (position == len || last.elapsed().as_millis() >= 500) {
                 status!(
                     "export: main {}% ({position}/{len} bytes)",
-                    position.saturating_mul(100) / len.max(1)
+                    percent(position, len)
                 );
                 last = Instant::now();
             }
@@ -511,6 +515,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn progress_is_exact_for_large_file_offsets() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(2, 3), 66);
+        assert_eq!(percent(u64::MAX / 2, u64::MAX), 49);
+        assert_eq!(percent(u64::MAX - 1, u64::MAX), 99);
+        assert_eq!(percent(u64::MAX, u64::MAX), 100);
+    }
 
     #[test]
     fn event_writer_interop() {

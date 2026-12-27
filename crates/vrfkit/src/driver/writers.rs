@@ -58,10 +58,8 @@ where
     }
 
     pub(super) fn append(&mut self, rows: &mut Vec<T::Row>) -> Result<(), CliError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
         match self {
+            Self::Inline(_, _) if rows.is_empty() => Ok(()),
             Self::Inline(name, writer) => writer
                 .push_buffer(rows)
                 .map_err(|error| in_table(name, error)),
@@ -150,6 +148,7 @@ impl<T: Send + 'static> WriterThread<T> {
         limit: usize,
         bytes: impl Fn(&T) -> usize,
     ) -> Result<(), CliError> {
+        self.check_failure()?;
         // Use strict inequality. Hitting the budget followed by a zero-byte row
         // requires a split between the two rows.
         if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
@@ -176,6 +175,7 @@ impl<T: Send + 'static> WriterThread<T> {
         limit: usize,
         bytes: impl Fn(&T) -> usize,
     ) -> Result<(), CliError> {
+        self.check_failure()?;
         if limit != 0 {
             for row in rows {
                 let charge = bytes(&row);
@@ -229,14 +229,19 @@ impl<T: Send + 'static> WriterThread<T> {
         Err(error)
     }
 
-    /// Close the channel after the final batch and propagate any worker failure.
-    pub(super) fn finish(mut self) -> Result<(), CliError> {
-        let table = self.table;
-        if let Some(cause) = self.failure.take() {
+    fn check_failure(&self) -> Result<(), CliError> {
+        if let Some(cause) = &self.failure {
             return Err(CliError::Usage(format!(
-                "{table} writer had already failed: {cause}"
+                "{} writer had already failed: {cause}",
+                self.table
             )));
         }
+        Ok(())
+    }
+
+    /// Close the channel after the final batch and propagate any worker failure.
+    pub(super) fn finish(mut self) -> Result<(), CliError> {
+        self.check_failure()?;
         if !self.batch.is_empty() {
             self.ship()?;
         }
@@ -449,6 +454,14 @@ mod tests {
             error.to_string().contains("writer failed"),
             "append must surface the writer's own error, got: {error}"
         );
+        let mut retry = vec![7];
+        let error = writer.append(&mut retry, 0, |_| 0).unwrap_err();
+        assert!(error.to_string().contains("writer failed"));
+        assert_eq!(retry, [7]);
+        let mut more = [9].into_iter();
+        let error = writer.extend(&mut more, 1, |_| 1).unwrap_err();
+        assert_eq!(more.next(), Some(9));
+        assert!(error.to_string().contains("writer failed"));
         let error = writer
             .finish()
             .expect_err("a writer that failed must not finish successfully");
