@@ -3,8 +3,8 @@
 
 use super::{Decoder, Scope};
 use crate::groups::{
-    BOMB_COMBAT_REPORT, BOMB_GAME_STATE, DOWNED_BASE, DOWNED_POINT, OWNER_EXCLUSIVE_PLAYER_INFO,
-    TEMPORARY_BASE, TEMPORARY_POINT,
+    BOMB_COMBAT_REPORT, BOMB_GAME_STATE, DOWNED_BASE, DOWNED_POINT, JANUS_CONTROLLER,
+    OWNER_EXCLUSIVE_PLAYER_INFO, REPLAY_CONTROLLER, TEMPORARY_BASE, TEMPORARY_POINT,
 };
 use crate::wire::declarations;
 use crate::{FieldDeclaration, FieldRecord, PacketSchema};
@@ -223,11 +223,9 @@ fn receiver_matches(receiver: &str, class: &str, row: &FieldRecord) -> bool {
                 3
             )
         ),
-        "/Script/ShooterGame.AresPlayerController" => matches!(
-            receiver,
-            "/Game/Characters/_Core/BaseJanusController.BaseJanusController_C"
-                | "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C"
-        ),
+        "/Script/ShooterGame.AresPlayerController" => {
+            matches!(receiver, JANUS_CONTROLLER | REPLAY_CONTROLLER)
+        }
         _ => receiver == class,
     }
 }

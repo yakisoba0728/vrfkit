@@ -18,6 +18,7 @@ pub(super) mod gameplay;
 pub mod health;
 pub(super) mod hits;
 mod life;
+pub(super) mod location;
 pub(super) mod notifications;
 mod recon;
 mod references;
@@ -118,6 +119,7 @@ pub(super) struct Plan {
     rewards: u32,
     skin: u32,
     characters: bool,
+    janus: bool,
     tunings: bool,
     bomb_tick: bool,
     contents: bool,
@@ -157,6 +159,11 @@ impl Plan {
                 _ => 25,
             },
             characters,
+            janus: version.starts_with("11.")
+                || matches!(
+                    version,
+                    "12.00" | "12.01" | "12.02" | "12.03" | "12.04" | "12.05" | "12.06"
+                ),
             bomb_tick: version != "13.09",
             tunings: matches!(
                 version,
@@ -289,11 +296,18 @@ fn matches_call(payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
 }
 
 // Some calls omit the leading default-valued arguments.
-fn matches_from(mut payload: BitReader<'_>, rows: &[FieldRecord], first: u32) -> bool {
+fn matches_from(payload: BitReader<'_>, rows: &[FieldRecord], first: u32) -> bool {
+    matches_arguments(payload, (first..).zip(rows))
+}
+
+fn matches_arguments<'a>(
+    mut payload: BitReader<'_>,
+    args: impl IntoIterator<Item = (u32, &'a FieldRecord)>,
+) -> bool {
     if payload.read_bit() != Ok(false) {
         return false;
     }
-    for (h, row) in (first..).zip(rows) {
+    for (h, row) in args {
         let Some(raw) = row.raw_bits.as_deref() else {
             return false;
         };
@@ -743,6 +757,12 @@ fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {
         }
 }
 
+const STOP_ID: Signature = ("EffectID", 2_340_855_891);
+const STOP_SOURCE: Signature = ("SourceID", 3_091_751_246);
+const STOP_LOCAL: Signature = ("bLocalEffect", 3_706_366_729);
+const STOP_TRANSIENT: Signature = ("bTransient", 2_114_604_817);
+const STOP_CLOCK: Signature = ("StopMovementTime", 244_888_268);
+
 fn check_stop_members(
     group: &NetFieldExportGroup,
     source_first: bool,
@@ -761,17 +781,15 @@ fn check_stop_members(
         }
         Ok::<_, Error>(row)
     };
-    const ID: Signature = ("EffectID", 2_340_855_891);
-    const SOURCE: Signature = ("SourceID", 3_091_751_246);
     let width = stop.source_id.bit_count();
     let (id, source) = if source_first {
-        let source = member(0, SOURCE, width)?;
-        (member(1, ID, 64)?, source)
+        let source = member(0, STOP_SOURCE, width)?;
+        (member(1, STOP_ID, 64)?, source)
     } else {
-        (member(0, ID, 64)?, member(1, SOURCE, width)?)
+        (member(0, STOP_ID, 64)?, member(1, STOP_SOURCE, width)?)
     };
-    let local = member(2, ("bLocalEffect", 3_706_366_729), 1)?;
-    let transient = member(3, ("bTransient", 2_114_604_817), 1)?;
+    let local = member(2, STOP_LOCAL, 1)?;
+    let transient = member(3, STOP_TRANSIENT, 1)?;
     if id.value_i64() != Some(stop.effect_id)
         || source.value_str() != Some(stop.source_id.as_str())
         || local.value_bool() != Some(stop.local)
@@ -788,7 +806,7 @@ fn check_stop_members(
         }
     }
     if let Some(clock) = stop.stop_movement_time {
-        let row = member(6, ("StopMovementTime", 244_888_268), 32)?;
+        let row = member(6, STOP_CLOCK, 32)?;
         if row.value_f64().map(f64::to_bits) != Some(f64::from(clock).to_bits()) {
             return Err(EffectError::Value.into());
         }

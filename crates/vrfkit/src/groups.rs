@@ -8,6 +8,10 @@ pub(crate) const BOMB_COMBAT_REPORT: &str =
 pub(crate) const ARES_INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 pub(crate) const GRENADIER: &str = "/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C";
 
+pub(crate) const JANUS_CONTROLLER: &str =
+    "/Game/Characters/_Core/BaseJanusController.BaseJanusController_C";
+pub(crate) const REPLAY_CONTROLLER: &str =
+    "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C";
 pub(crate) const BOMB_STATE_CNC: &str =
     "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
 pub(crate) const SWIFT_STATE_CNC: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";

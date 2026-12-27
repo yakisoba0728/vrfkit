@@ -26,14 +26,15 @@ pub(crate) use declarations::gameplay::{
     ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
 };
 pub use declarations::health;
+pub use declarations::location::{FiringParameters, LocationPlay};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
-use declarations::{Plan, armor, asset, gameplay, hits, parameter, property, rift};
+use declarations::{Plan, armor, asset, gameplay, hits, location, parameter, property, rift};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
-    ActiveBlinds, ActiveEffect, BlindWrite, EffectSocket, EffectSource, EffectStop,
-    Error as EffectError, Tagged,
+    ActiveBlinds, ActiveEffect, BlindWrite, EffectId, EffectSocket, EffectSource, EffectStop,
+    Error as EffectError, LocationPlay as LocationValues, LocationStop, Tagged,
 };
 pub use vrf_decode::gameplay_effects::{
     ActiveGameplayEffect, Delta as GameplayEffectDelta, EffectContext,
@@ -130,6 +131,8 @@ routes! {
     ArmorClearOwner,
     ArmorSetOwner,
     ArmorSetLife,
+    LocationPlay,
+    LocationStop,
 }
 
 impl Route {
@@ -269,6 +272,10 @@ pub enum Value {
     /// One main-stream EffectManager stop. The parameter rows carry the
     /// manager (object NetGUID) and the target (actor NetGUID).
     EffectStop(EffectStop),
+    /// A complete replay-controller play, including non-firing effects.
+    LocationPlay(Box<LocationPlay>),
+    /// A stop on the controller's ReplayEffect component.
+    LocationStop(LocationStop),
     /// One melee hit result and the optional backstab parameter. The
     /// source actor is the weapon. The hit actor may be null.
     MeleeImpact(Box<MeleeImpact>),
@@ -351,6 +358,8 @@ impl Value {
             Self::Armor(call) => (1, call.parameters()),
             Self::LifeNotification(changes) => (changes.len(), 4),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
+            Self::LocationPlay(call) => (1, call.values.handles().count()),
+            Self::LocationStop(_) => (1, 5),
             Self::EffectStop(stop) => (
                 1,
                 4 + usize::from(stop.stop_effect_type.is_some())
@@ -546,6 +555,11 @@ pub(crate) enum Call<'a> {
         payload: BitReader<'a>,
         actor_class: Option<std::sync::Arc<str>>,
     },
+    Location {
+        route: Route,
+        payload: BitReader<'a>,
+        actor_class: Option<std::sync::Arc<str>>,
+    },
     GameplayEffects,
     Input(BitReader<'a>),
     Stop(BitReader<'a>),
@@ -589,6 +603,13 @@ impl Capture {
         payload: &BitReader<'a>,
     ) -> Option<Call<'a>> {
         let routes = self.counts.routes;
+        if let Some(route) = location::identify(group, handle) {
+            return routes.contains(route).then(|| Call::Location {
+                route,
+                payload: payload.clone(),
+                actor_class: None,
+            });
+        }
         if let Some(spec) = armor::spec(group, handle) {
             return routes
                 .contains(spec.route)
@@ -724,6 +745,23 @@ impl Capture {
                 route,
                 plan.and_then(|p| {
                     p.health.decode(
+                        route,
+                        cache,
+                        rows,
+                        parameters,
+                        payload,
+                        actor_class.as_deref(),
+                    )
+                }),
+            ),
+            Call::Location {
+                route,
+                payload,
+                actor_class,
+            } => (
+                route,
+                plan.and_then(|p| {
+                    p.location(
                         route,
                         cache,
                         rows,
