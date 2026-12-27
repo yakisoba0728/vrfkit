@@ -1331,6 +1331,16 @@ mod tests {
     const TARGETING_GROUP: &str =
         "/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick";
 
+    const TARGETING_PARENT: &str = "MulticastRespondToValidMapClick.WorldLocation";
+
+    #[track_caller]
+    fn check_parent(records: &RecordBuffers, name: &str, bits: &[bool]) {
+        let parent = records.fields.last().unwrap();
+        assert_eq!(parent.field_name.as_deref(), Some(name));
+        assert_eq!(parent.bit_count, bits.len() as u32);
+        assert_eq!(parent.raw_bits.as_deref(), Some(pack(bits).as_slice()));
+    }
+
     fn valid_targeting(array_bits: &[bool]) -> (RecordBuffers, ExportStats) {
         let run = |retain_rows| {
             targeting_rpc(
@@ -1345,6 +1355,7 @@ mod tests {
         let (empty, stats_only) = run(false);
         assert_eq!(stats_only.counters(), stats.counters());
         assert_eq!(empty.fields.capacity(), 0);
+        check_parent(&records, TARGETING_PARENT, array_bits);
         (records, stats)
     }
 
@@ -1378,43 +1389,22 @@ mod tests {
 
     #[test]
     fn guarded_targeting_array_emits_vector_child_and_raw_parent() {
-        let array = one_world_location([12.5, -9.25, 3.0]);
-        let (records, stats) = valid_targeting(&array);
-        assert_eq!(records.fields.len(), 2);
-        assert_eq!(
-            records.fields[0].field_name.as_deref(),
-            Some("MulticastRespondToValidMapClick.WorldLocation[0].WorldLocation")
-        );
-        assert_eq!(records.fields[0].bit_count, 192);
-        assert_eq!(records.fields[0].handle, 3);
-        assert_eq!(records.fields[0].value_str(), Some("(12.5,-9.25,3)"));
-        let expected_raw: Vec<u8> = [12.5f64, -9.25, 3.0]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect();
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(expected_raw.as_slice())
-        );
-        assert_eq!(
-            records.fields[1].raw_bits.as_deref(),
-            Some(pack(&array).as_slice())
-        );
-        assert_eq!(stats.targeting_world_locations_decoded, 1);
-        assert_eq!(stats.fields_emitted, 2, "the child row is counted");
-
-        let signed_zero = one_world_location([-0.0, 0.0, -0.0]);
-        let (records, stats) = valid_targeting(&signed_zero);
-        let expected_raw: Vec<u8> = [-0.0f64, 0.0, -0.0]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect();
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(expected_raw.as_slice())
-        );
-        assert_eq!(records.fields[0].handle, 3);
-        assert_eq!(stats.targeting_world_locations_decoded, 1);
+        for (vector, expected) in [
+            ([12.5, -9.25, 3.0], "(12.5,-9.25,3)"),
+            ([-0.0, 0.0, -0.0], "(-0,0,-0)"),
+        ] {
+            let (records, stats) = valid_targeting(&one_world_location(vector));
+            assert_eq!(records.fields.len(), 2);
+            let row = &records.fields[0];
+            let name = "MulticastRespondToValidMapClick.WorldLocation[0].WorldLocation";
+            assert_eq!(row.field_name.as_deref(), Some(name));
+            assert_eq!((row.bit_count, row.handle), (192, 3));
+            assert_eq!(row.value_str(), Some(expected));
+            let raw: Vec<_> = vector.into_iter().flat_map(f64::to_le_bytes).collect();
+            assert_eq!(row.raw_bits.as_deref(), Some(raw.as_slice()));
+            assert_eq!(stats.targeting_world_locations_decoded, 1);
+            assert_eq!(stats.fields_emitted, 2);
+        }
     }
 
     #[test]
@@ -1473,39 +1463,16 @@ mod tests {
         assert_eq!(records.fields.len(), 1);
         assert!(stats.array.unconsumed_root_bits > 0);
 
-        let wrong_handle = {
+        let malformed_member = |handle, width| {
             let mut bits = Vec::new();
-            for value in [1, 1, 3, 192] {
+            for value in [1, 1, handle, width] {
                 bits.int_packed(value);
             }
-            bits.extend(std::iter::repeat_n(false, 192));
-            bits.int_packed(0);
-            bits.int_packed(0);
+            bits.repeat(false, width as usize)
+                .int_packed(0)
+                .int_packed(0);
             bits
         };
-        let (records, stats) = valid_targeting(&wrong_handle);
-        assert_eq!(records.fields.len(), 1);
-        assert!(stats.array_leaf_decode_errors > 0);
-
-        let wrong_width = {
-            let mut bits = Vec::new();
-            for value in [1, 1, 2, 191] {
-                bits.int_packed(value);
-            }
-            bits.extend(std::iter::repeat_n(false, 191));
-            bits.int_packed(0);
-            bits.int_packed(0);
-            bits
-        };
-        let (records, stats) = valid_targeting(&wrong_width);
-        assert_eq!(records.fields.len(), 1);
-        assert!(stats.array_leaf_decode_errors > 0);
-
-        let nonfinite = one_world_location([f64::NAN, 0.0, -0.0]);
-        let (records, stats) = valid_targeting(&nonfinite);
-        assert_eq!(records.fields.len(), 1);
-        assert!(stats.array_leaf_decode_errors > 0);
-
         let mut duplicate_member = Vec::new();
         duplicate_member.int_packed(1);
         duplicate_member.int_packed(1);
@@ -1513,18 +1480,23 @@ mod tests {
         append_world_location(&mut duplicate_member, [4.0, 5.0, 6.0]);
         duplicate_member.int_packed(0);
         duplicate_member.int_packed(0);
-        let (records, stats) = valid_targeting(&duplicate_member);
-        assert_eq!(records.fields.len(), 1);
-        assert!(stats.array_leaf_decode_errors > 0);
 
-        let mixed = world_locations(&[[1.0, 2.0, 3.0], [f64::NAN, 5.0, 6.0]]);
-        let (records, stats) = valid_targeting(&mixed);
-        assert_eq!(
-            records.fields.len(),
-            1,
-            "children are emitted transactionally"
-        );
-        assert!(stats.array_leaf_decode_errors > 0);
+        for (case, bits) in [
+            ("unknown member", malformed_member(3, 192)),
+            ("short vector", malformed_member(2, 191)),
+            ("nonfinite", one_world_location([f64::NAN, 0.0, -0.0])),
+            ("duplicate member", duplicate_member),
+            (
+                "invalid second element",
+                world_locations(&[[1.0, 2.0, 3.0], [f64::NAN, 5.0, 6.0]]),
+            ),
+        ] {
+            let (records, stats) = valid_targeting(&bits);
+            assert_eq!(records.fields.len(), 1, "{case}");
+            assert_eq!(stats.targeting_world_locations_decoded, 0, "{case}");
+            assert_eq!(stats.array_leaf_decode_errors, 1, "{case}");
+            assert!(stats.array.is_clean(), "{case}");
+        }
     }
 
     #[test]
@@ -1540,7 +1512,6 @@ mod tests {
 
     #[test]
     fn targeting_array_duplicate_index_keeps_only_raw_parent() {
-        const PARENT: &str = "MulticastRespondToValidMapClick.WorldLocation";
         for count in [8usize, 9] {
             let values: Vec<[f64; 3]> = (0..count)
                 .map(|i| [i as f64 + 1.0, i as f64 + 2.0, i as f64 + 3.0])
@@ -1549,16 +1520,13 @@ mod tests {
             let (records, stats) = valid_targeting(&array);
             assert_eq!(records.fields.len(), count + 1);
             for (i, row) in records.fields[..count].iter().enumerate() {
-                let expected = format!("{PARENT}[{i}].WorldLocation");
+                let expected = format!("{TARGETING_PARENT}[{i}].WorldLocation");
                 assert_eq!(row.field_name.as_deref(), Some(expected.as_str()));
                 let vector = format!("({},{},{})", i + 1, i + 2, i + 3);
                 assert_eq!(row.value_str(), Some(vector.as_str()));
             }
             assert_eq!(stats.targeting_world_locations_decoded, count as u64);
             assert_eq!(stats.array_leaf_decode_errors, 0);
-            let parent = records.fields.last().unwrap();
-            assert_eq!(parent.field_name.as_deref(), Some(PARENT));
-            assert_eq!(parent.raw_bits.as_deref(), Some(pack(&array).as_slice()));
 
             let duplicate =
                 indexed_world_locations(&values, |i| if i + 1 == count { 0 } else { i });
@@ -1566,13 +1534,6 @@ mod tests {
             assert_eq!(records.fields.len(), 1, "duplicate index {count}");
             assert_eq!(stats.targeting_world_locations_decoded, 0);
             assert_eq!(stats.array_leaf_decode_errors, 1);
-            let parent = &records.fields[0];
-            assert_eq!(parent.field_name.as_deref(), Some(PARENT));
-            assert_eq!(parent.bit_count, duplicate.len() as u32);
-            assert_eq!(
-                parent.raw_bits.as_deref(),
-                Some(pack(&duplicate).as_slice())
-            );
         }
     }
 
@@ -1693,21 +1654,21 @@ mod tests {
             .i32((component.len() / 8) as i32)
             .extend_bits(&component)
             .u8(unused as u8);
-        let component = native;
-        let mut update = Vec::new();
-        update
-            .int_packed(3)
-            .int_packed(32)
-            .u32(53)
-            .int_packed(4)
-            .int_packed(component.len() as u32)
-            .extend_bits(&component)
-            .int_packed(0);
+        movement_update(8, 5, 53, &native)
+    }
+
+    fn movement_update(count: u32, index_tag: u32, shooter: u32, component: &[bool]) -> Vec<bool> {
         let mut array = Vec::new();
         array
-            .int_packed(8)
-            .int_packed(5)
-            .extend_bits(&update)
+            .int_packed(count)
+            .int_packed(index_tag)
+            .int_packed(3)
+            .int_packed(32)
+            .u32(shooter)
+            .int_packed(4)
+            .int_packed(component.len() as u32)
+            .extend_bits(component)
+            .int_packed(0)
             .int_packed(0);
         let mut rpc = vec![false];
         rpc.int_packed(2)
@@ -2044,58 +2005,45 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn failed_movement(bits: &[bool], expected_moves: usize) -> ExportStats {
+        let mut rig = movement_test_rig();
+        if expected_moves > 0 {
+            rig.records.movement_capture = MovementCapture::Provenance;
+        }
+        rig.sink().test_movement(bits);
+        assert_eq!(rig.stats.movement_rpc_errors, 1);
+        let rows = &rig.records;
+        assert_eq!(rows.movement.len(), expected_moves);
+        assert_eq!(rows.movement_provenance.len(), expected_moves);
+        for (i, record) in rows.movement_provenance.iter().enumerate() {
+            assert_eq!(record.move_index as usize, i);
+        }
+        assert_eq!(rows.fields.len(), 1);
+        assert_eq!(rows.fields[0].bit_count, bits.len() as u32);
+        assert_eq!(
+            rows.fields[0].raw_bits.as_deref(),
+            Some(pack(bits).as_slice())
+        );
+        rig.stats
+    }
+
     #[test]
     fn failed_movement_prefix_keeps_provenance_and_the_whole_raw_rpc() {
-        let bits = movement_rpc_fixture(3, true);
-        let bytes = pack(&bits);
-        let mut rig = movement_test_rig();
-        rig.records.movement_capture = MovementCapture::Provenance;
-        let mut sink = rig.sink();
-        sink.test_movement(&bits);
-        assert_eq!(sink.stats.movement_rpc_errors, 1);
-        assert_eq!(sink.records.movement.len(), 2);
-        assert_eq!(sink.records.movement_provenance.len(), 2);
-        assert_eq!(sink.records.movement_provenance[0].move_index, 0);
-        assert_eq!(sink.records.movement_provenance[1].move_index, 1);
-        assert_eq!(sink.records.fields.len(), 1);
-        assert_eq!(sink.records.fields[0].bit_count, bits.len() as u32);
-        assert_eq!(
-            sink.records.fields[0].raw_bits.as_deref(),
-            Some(bytes.as_slice())
-        );
+        failed_movement(&movement_rpc_fixture(3, true), 2);
     }
 
     #[test]
     fn unknown_native_component_bodies_keep_every_move_and_the_whole_raw_rpc() {
         for body in ["input", "discrepancy"] {
             let bits = movement_rpc_fixture_with_body(2, false, Some(body));
-            let bytes = pack(&bits);
-            let mut rig = movement_test_rig();
-            rig.records.movement_capture = MovementCapture::Provenance;
-            let mut sink = rig.sink();
-            sink.test_movement(&bits);
-            assert_eq!(sink.stats.movement_rpc_errors, 1, "{body}");
-            assert_eq!(sink.stats.movement_component_errors, 1, "{body}");
-            assert_eq!(sink.stats.movement_component_complete, 0, "{body}");
-            assert_eq!(sink.stats.movement_component_input_headers, 1, "{body}");
+            let stats = failed_movement(&bits, 2);
+            assert_eq!(stats.movement_component_errors, 1, "{body}");
+            assert_eq!(stats.movement_component_complete, 0, "{body}");
+            assert_eq!(stats.movement_component_input_headers, 1, "{body}");
             assert_eq!(
-                sink.stats.movement_component_discrepancy_headers,
+                stats.movement_component_discrepancy_headers,
                 u64::from(body == "discrepancy"),
-                "{body}"
-            );
-            assert_eq!(sink.records.movement.len(), 2, "{body}");
-            assert_eq!(sink.records.movement_provenance.len(), 2, "{body}");
-            assert_eq!(sink.records.movement_provenance[0].move_index, 0, "{body}");
-            assert_eq!(sink.records.movement_provenance[1].move_index, 1, "{body}");
-            assert_eq!(sink.records.fields.len(), 1, "{body}");
-            assert_eq!(
-                sink.records.fields[0].bit_count,
-                bits.len() as u32,
-                "{body}"
-            );
-            assert_eq!(
-                sink.records.fields[0].raw_bits.as_deref(),
-                Some(bytes.as_slice()),
                 "{body}"
             );
         }
@@ -2103,40 +2051,8 @@ mod tests {
 
     #[test]
     fn a_failed_movement_decode_retains_the_whole_rpc_payload() {
-        let mut update = Vec::new();
-        update.int_packed(3); // shooter GUID handle 2
-        update.int_packed(32);
-        for bit in 0..32 {
-            update.push((4321u32 & (1 << bit)) != 0);
-        }
-        update.int_packed(4); // component stream handle 3
-        update.int_packed(8);
-        update.extend(std::iter::repeat_n(false, 8)); // short native i32 byte count
-        update.int_packed(0);
-
-        let mut array = Vec::new();
-        array.int_packed(1);
-        array.int_packed(1);
-        array.extend(update);
-        array.int_packed(0);
-
-        let mut bits = vec![false]; // top-level ignored bit
-        bits.int_packed(2); // updates-array handle 1
-        bits.int_packed(array.len() as u32);
-        bits.extend(array);
-        bits.int_packed(0);
-        let data = pack(&bits);
-
-        let mut rig = movement_test_rig();
-        let mut sink = rig.sink();
-        sink.test_movement(&bits);
-        assert_eq!(sink.stats.movement_rpc_errors, 1);
-        assert_eq!(rig.records.fields.len(), 1);
-        assert_eq!(rig.records.fields[0].bit_count, bits.len() as u32);
-        assert_eq!(
-            rig.records.fields[0].raw_bits.as_deref(),
-            Some(data.as_slice())
-        );
+        // Eight bits cannot hold the native i32 byte count.
+        failed_movement(&movement_update(1, 1, 4321, &[false; 8]), 0);
     }
 
     const PROJECTILE_CNC: &str =
@@ -2221,18 +2137,7 @@ mod tests {
             assert_eq!(stats.array.errors, wanted_array_errors, "{case}");
             assert_eq!(stats.array_leaf_decode_errors, wanted_leaf_errors, "{case}");
             assert_eq!(records.fields.len(), wanted_children + 1, "{case}");
-            let parent = records.fields.last().unwrap();
-            assert_eq!(
-                parent.field_name.as_deref(),
-                Some(PROJECTILE_PARENT),
-                "{case}"
-            );
-            assert_eq!(parent.bit_count, array.len() as u32, "{case}");
-            assert_eq!(
-                parent.raw_bits.as_deref(),
-                Some(pack(&array).as_slice()),
-                "{case}"
-            );
+            check_parent(&records, PROJECTILE_PARENT, &array);
             assert!(
                 records.fields[..records.fields.len() - 1]
                     .iter()
@@ -2261,13 +2166,7 @@ mod tests {
             assert_eq!(stats.array.errors, 0, "{branch}");
             assert_eq!(stats.array_leaf_decode_errors, 0, "{branch}");
             assert_eq!(records.fields.len(), want_children + 1, "{branch}");
-            let parent = records.fields.last().unwrap();
-            assert_eq!(
-                parent.field_name.as_deref(),
-                Some(PROJECTILE_PARENT),
-                "{branch}"
-            );
-            assert_eq!(parent.bit_count, array.len() as u32, "{branch}");
+            check_parent(&records, PROJECTILE_PARENT, &array);
             if want_children > 0 {
                 assert_eq!(records.fields[0].value_f64(), Some(2.5), "{branch}");
             }
@@ -2360,9 +2259,7 @@ mod tests {
             assert_eq!(stats.array.errors, 0, "{branch}");
             assert_eq!(stats.array_leaf_decode_errors, 0, "{branch}");
             assert_eq!(records.fields.len(), want_children + 1, "{branch}");
-            let parent = records.fields.last().unwrap();
-            assert_eq!(parent.field_name.as_deref(), Some(ALARM_PARENT), "{branch}");
-            assert_eq!(parent.bit_count, array.len() as u32, "{branch}");
+            check_parent(&records, ALARM_PARENT, &array);
             if want_children > 0 {
                 let names: Vec<_> = records.fields[..4]
                     .iter()
@@ -2392,17 +2289,17 @@ mod tests {
     #[test]
     fn spotted_characters_rpc_refuses_changed_shapes() {
         let branch = "++Ares-Core+release-13.05";
-        let missing = alarm_array(&[(700, [1.0, 2.0, 3.0])], true);
-        let (records, stats) = alarm_rpc(&missing, branch, ALARM_CNC, ALARM_MEMBERS);
-        assert_eq!(records.fields.len(), 1);
-        assert_eq!(stats.route_children_spotted_characters, 0);
-        assert_eq!(stats.array_leaf_decode_errors, 1, "a refused clean walk");
-
-        let nan = alarm_array(&[(700, [f64::NAN, 2.0, 3.0])], false);
-        let (records, stats) = alarm_rpc(&nan, branch, ALARM_CNC, ALARM_MEMBERS);
-        assert_eq!(records.fields.len(), 1);
-        assert_eq!(stats.route_children_spotted_characters, 0);
-        assert_eq!(stats.array_leaf_decode_errors, 1);
+        for array in [
+            alarm_array(&[(700, [1.0, 2.0, 3.0])], true),
+            alarm_array(&[(700, [f64::NAN, 2.0, 3.0])], false),
+        ] {
+            let (records, stats) = alarm_rpc(&array, branch, ALARM_CNC, ALARM_MEMBERS);
+            check_parent(&records, ALARM_PARENT, &array);
+            assert_eq!(records.fields.len(), 1);
+            assert_eq!(stats.route_children_spotted_characters, 0);
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+            assert!(stats.array.is_clean());
+        }
 
         let valid = alarm_array(&[(700, [1.0, 2.0, 3.0])], false);
         for (block, members) in [

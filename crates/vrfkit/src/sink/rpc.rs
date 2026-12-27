@@ -1710,9 +1710,10 @@ mod tests {
             MissingTerminator,
             NonZeroTerminator,
         );
+        use EffectBlobError::*;
         let cases = [
             (
-                EffectBlobError::BitIo(BitError::Eof {
+                BitIo(BitError::Eof {
                     position: 0,
                     length: 8,
                     requested: 8,
@@ -1720,74 +1721,62 @@ mod tests {
                 "EOF",
             ),
             (
-                EffectBlobError::BitIo(BitError::MalformedIntPacked { position: 0 }),
+                BitIo(BitError::MalformedIntPacked { position: 0 }),
                 "Malformed",
             ),
+            (BitIo(BitError::InvalidString { position: 0 }), "Malformed"),
+            (MissingTerminator { context: "array" }, "EOF"),
             (
-                EffectBlobError::BitIo(BitError::InvalidString { position: 0 }),
-                "Malformed",
-            ),
-            (
-                EffectBlobError::MissingTerminator { context: "array" },
-                "EOF",
-            ),
-            (
-                EffectBlobError::PayloadOverread {
+                PayloadOverread {
                     declared: 16,
                     consumed: 32,
                 },
                 "EOF",
             ),
-            (EffectBlobError::ResidualBits { remaining: 16 }, "Residual"),
+            (ResidualBits { remaining: 16 }, "Residual"),
             (
-                EffectBlobError::PayloadUnderread {
+                PayloadUnderread {
                     declared: 32,
                     consumed: 16,
                 },
                 "Residual",
             ),
-            (EffectBlobError::NonFiniteFloat { index: 0 }, "Rejected"),
+            (NonFiniteFloat { index: 0 }, "Rejected"),
             (
-                EffectBlobError::ArrayCountTooLarge {
+                ArrayCountTooLarge {
                     count: 300,
                     max: 256,
                 },
                 "Rejected",
             ),
-            (EffectBlobError::NonZeroTerminator { value: 1 }, "Malformed"),
-            (EffectBlobError::ElementFieldCount { found: 3 }, "Malformed"),
+            (NonZeroTerminator { value: 1 }, "Malformed"),
+            (ElementFieldCount { found: 3 }, "Malformed"),
             // An excessive declared width invalidates the length prefix.
             (
-                EffectBlobError::PayloadTooLarge {
+                PayloadTooLarge {
                     bits: 64,
                     remaining: 32,
                 },
                 "Malformed",
             ),
+            (IndexOutOfBounds { index: 2, count: 2 }, "Malformed"),
             (
-                EffectBlobError::IndexOutOfBounds { index: 2, count: 2 },
-                "Malformed",
-            ),
-            (
-                EffectBlobError::NonAscendingIndex {
+                NonAscendingIndex {
                     index: 0,
                     previous: 0,
                 },
                 "Malformed",
             ),
+            (TooManyFields { context: "element" }, "Malformed"),
             (
-                EffectBlobError::TooManyFields { context: "element" },
-                "Malformed",
-            ),
-            (
-                EffectBlobError::BitLengthExceedsBuffer {
+                BitLengthExceedsBuffer {
                     bits: 64,
                     available: 32,
                 },
                 "Malformed",
             ),
             (
-                EffectBlobError::UnexpectedPayloadWidth {
+                UnexpectedPayloadWidth {
                     context: "float value",
                     expected: 32,
                     found: 16,
@@ -1795,14 +1784,14 @@ mod tests {
                 "Malformed",
             ),
             (
-                EffectBlobError::NonAdjacentHandles {
+                NonAdjacentHandles {
                     first: 1,
                     second: 3,
                 },
                 "Malformed",
             ),
             (
-                EffectBlobError::InconsistentHandleBase {
+                InconsistentHandleBase {
                     expected: 1,
                     found: 3,
                 },
