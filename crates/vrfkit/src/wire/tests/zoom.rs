@@ -33,27 +33,12 @@ fn observe(
     cache: &NetGuidCache,
     row: &FieldRecord,
 ) -> Result<Value, Error> {
-    let mut capture = Capture::new(&format!("++Ares-Core+release-{build}"), Routes::ALL);
-    if checkpoint {
-        capture.set_checkpoint();
-    }
-    capture.block(cache, std::slice::from_ref(row));
-    let obs = capture.rows.pop().unwrap();
-    let c = capture.counts.get(obs.route);
-    assert_eq!(
-        obs.route,
-        if row.field_name.as_deref() == Some("TransitionState") {
-            Route::ZoomTransition
-        } else {
-            Route::ZoomCooldown
-        }
-    );
-    let n = u64::from(obs.value.is_ok());
-    assert_eq!(
-        (c.observed, c.decoded, c.elements, c.leaves, c.consumed_bits),
-        (1, n, n, n, 2 * n)
-    );
-    obs.value
+    let route = if row.field_name.as_deref() == Some("TransitionState") {
+        Route::ZoomTransition
+    } else {
+        Route::ZoomCooldown
+    };
+    Capture::scoped(build, checkpoint).one_property(cache, row, route)
 }
 
 #[test]

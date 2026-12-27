@@ -1,7 +1,7 @@
 use super::*;
 use crate::FieldValue;
+use crate::gameplay::tests::set_field;
 use smallvec::SmallVec;
-use vrf_schema::NetFieldExport;
 use vrf_testkit::{BitWrite, BitWriter};
 
 mod life;
@@ -95,18 +95,7 @@ fn asset_offsets_require_the_exact_branch_and_property_declarations() {
         );
         capture.clear_packet();
         assert!(capture.rows.is_empty());
-        assert!(
-            cache
-                .set_field_on_group(
-                    1,
-                    NetFieldExport {
-                        handle: offset + 2,
-                        name: "C".into(),
-                        compatible_checksum: 1
-                    }
-                )
-                .unwrap()
-        );
+        set_field(&mut cache, 1, offset + 2, "C", 1);
         capture.block(&cache, &fields);
         assert_eq!(capture.rows[0].value, Err(Error::Declaration));
         let totals = capture.counts.get(Route::Skin);
@@ -186,10 +175,9 @@ fn sparse_updates_have_independent_refusals_and_explicit_empty_values() {
         "++Ares-Core+release-12.10",
         "++Ares-Core+release-13.03",
     ] {
-        let mut capture = Capture::new(branch, Routes::ALL);
-        capture.block(&cache, std::slice::from_ref(&valid));
-        assert_eq!(capture.rows[0].value, Err(Error::Unmeasured));
-        assert_eq!(capture.counts.get(Route::MultiContents).unmeasured, 1);
+        let got =
+            Capture::new(branch, Routes::ALL).one_property(&cache, &valid, Route::MultiContents);
+        assert_eq!(got, Err(Error::Unmeasured));
     }
     let mut bad_crc = valid.clone();
     bad_crc.compatible_checksum = None;
@@ -511,10 +499,8 @@ mod tunings {
     fn resolves_tag_and_class_in_the_current_scope() {
         let (mut cache, row) = setup();
         for b in ["12.08", "12.10", "13.00", "13.03", "china-13.10"] {
-            let mut capture = Capture::new(&format!("++Ares-Core+release-{b}"), Routes::ALL);
-            capture.block(&cache, std::slice::from_ref(&row));
-            assert_eq!(capture.rows[0].value, Err(Error::Unmeasured));
-            assert_eq!(capture.counts.get(Route::AbilityTunings).unmeasured, 1);
+            let got = Capture::scoped(b, false).one_property(&cache, &row, Route::AbilityTunings);
+            assert_eq!(got, Err(Error::Unmeasured));
         }
         for b in ["12.09", "12.11", "13.01", "13.11", "china-13.11"] {
             let mut capture = Capture::new(
@@ -563,18 +549,7 @@ mod tunings {
     fn rejects_wrong_live_declarations_and_distinct_indices_naming_one_tag() {
         for (i, &(name, crc)) in MEMBERS.iter().enumerate() {
             let (mut cache, row) = setup();
-            assert!(
-                cache
-                    .set_field_on_group(
-                        1,
-                        NetFieldExport {
-                            handle: 2 + i as u32,
-                            name: name.into(),
-                            compatible_checksum: crc ^ 1,
-                        }
-                    )
-                    .unwrap()
-            );
+            set_field(&mut cache, 1, 2 + i as u32, name, crc ^ 1);
             refused(&cache, row);
         }
         for (name, crc) in [
@@ -585,37 +560,14 @@ mod tunings {
             (SECOND, 1),
         ] {
             let (mut cache, row) = setup();
-            assert!(
-                cache
-                    .set_field_on_group(
-                        2,
-                        NetFieldExport {
-                            handle: 10,
-                            name: name.into(),
-                            compatible_checksum: crc,
-                        }
-                    )
-                    .unwrap()
-            );
+            set_field(&mut cache, 2, 10, name, crc);
             refused(&cache, row);
         }
     }
 
     fn refused(cache: &NetGuidCache, row: FieldRecord) {
-        let mut capture = Capture::new(BUILD, Routes::ALL);
-        capture.block(cache, &[row]);
-        assert_eq!(capture.rows[0].value, Err(Error::Declaration));
-        let n = capture.counts.get(Route::AbilityTunings);
-        assert_eq!(
-            (
-                n.declaration_refusals,
-                n.decoded,
-                n.consumed_bits,
-                n.elements,
-                n.leaves
-            ),
-            (1, 0, 0, 0, 0)
-        );
+        let got = Capture::new(BUILD, Routes::ALL).one_property(cache, &row, Route::AbilityTunings);
+        assert_eq!(got, Err(Error::Declaration));
     }
 
     #[test]
@@ -649,51 +601,84 @@ mod tunings {
         }
         let (cache, mut row) = setup();
         row.bit_count -= 1;
-        let mut capture = Capture::new(BUILD, Routes::ALL);
-        capture.block(&cache, &[row]);
-        assert!(matches!(capture.rows[0].value, Err(Error::Array(_))));
-        assert_eq!(capture.counts.get(Route::AbilityTunings).wire_errors, 1);
+        let got =
+            Capture::new(BUILD, Routes::ALL).one_property(&cache, &row, Route::AbilityTunings);
+        assert!(matches!(got, Err(Error::Array(_))));
     }
 }
 
-#[track_caller]
-fn one_property(
-    cache: &NetGuidCache,
-    build: &str,
-    route: Route,
-    row: &FieldRecord,
-) -> Result<Value, Error> {
-    let mut capture = Capture::new(build, Routes::only(&[route]));
-    let fields = std::slice::from_ref(row);
-    capture.block(cache, fields);
-    assert_eq!(capture.rows.len(), 1);
-    let obs = capture.rows.pop().unwrap();
-    assert_eq!(obs.route, route);
-    assert_eq!(obs.fields, 0..1);
-    assert!(std::ptr::eq(obs.source(fields).unwrap(), fields));
-    let counts = capture.counts.get(route);
-    assert_eq!(counts.observed, 1);
-    assert_eq!(counts.decoded, u64::from(obs.value.is_ok()));
-    assert_eq!(
-        counts.consumed_bits,
-        counts.decoded * u64::from(row.bit_count)
-    );
-    assert_eq!(
-        counts.unmeasured,
-        u64::from(matches!(obs.value, Err(Error::Unmeasured)))
-    );
-    assert_eq!(
-        counts.declaration_refusals,
-        u64::from(matches!(obs.value, Err(Error::Declaration)))
-    );
-    assert_eq!(
-        counts.wire_errors + counts.unmeasured + counts.declaration_refusals + counts.decoded,
-        1
-    );
-    obs.value
+impl Capture {
+    pub(super) fn scoped(build: &str, checkpoint: bool) -> Self {
+        let mut capture = Self::new(&format!("++Ares-Core+release-{build}"), Routes::ALL);
+        if checkpoint {
+            capture.set_checkpoint();
+        }
+        capture
+    }
+
+    #[track_caller]
+    pub(super) fn one_property(
+        mut self,
+        cache: &NetGuidCache,
+        row: &FieldRecord,
+        route: Route,
+    ) -> Result<Value, Error> {
+        let fields = std::slice::from_ref(row);
+        self.block(cache, fields);
+        assert_eq!(self.rows.len(), 1);
+        let obs = self.rows.pop().unwrap();
+        assert_eq!(obs.route, route);
+        assert_eq!(obs.fields, 0..1);
+        assert!(std::ptr::eq(obs.source(fields).unwrap(), fields));
+        let counts = self.counts.get(route);
+        assert_eq!(counts.observed, 1);
+        assert_eq!(counts.decoded, u64::from(obs.value.is_ok()));
+        assert_eq!(
+            counts.consumed_bits,
+            counts.decoded * u64::from(row.bit_count)
+        );
+        assert_eq!(
+            counts.unmeasured,
+            u64::from(matches!(obs.value, Err(Error::Unmeasured)))
+        );
+        assert_eq!(
+            counts.declaration_refusals,
+            u64::from(matches!(obs.value, Err(Error::Declaration)))
+        );
+        assert_eq!(
+            counts.wire_errors + counts.unmeasured + counts.declaration_refusals + counts.decoded,
+            1
+        );
+        let shape = (counts.elements, counts.leaves);
+        match &obs.value {
+            Err(_) => assert_eq!(shape, (0, 0)),
+            Ok(Value::ZoomCode(_) | Value::LastRevealSource(_)) => assert_eq!(shape, (1, 1)),
+            Ok(Value::Revealed(delta)) => {
+                let leaves = delta
+                    .writes()
+                    .iter()
+                    .map(|w| u64::from(w.leaf_count()))
+                    .sum();
+                assert_eq!(shape, (delta.writes().len() as u64, leaves));
+            }
+            Ok(Value::ActorList(_) | Value::RequestedIgnoreActors(_)) => {
+                assert_eq!(shape.0, shape.1)
+            }
+            _ => {}
+        }
+        obs.value
+    }
 }
 
 const BLIND_MANAGER: &str = "/Script/ShooterGame.BlindManagerComponent";
+
+fn blind(cache: &NetGuidCache, build: &str, row: &FieldRecord) -> Result<Value, Error> {
+    Capture::new(build, Routes::only(&[Route::ActiveBlinds])).one_property(
+        cache,
+        row,
+        Route::ActiveBlinds,
+    )
+}
 
 fn blind_cache(
     swap: bool,
@@ -755,7 +740,7 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
     row.bit_count = bits;
     let run = |build: &str, swap, owner, config| {
         let cache = blind_cache(swap, owner, config, None, 15);
-        one_property(&cache, build, Route::ActiveBlinds, &row)
+        blind(&cache, build, &row)
     };
     let old = "++Ares-Core+release-12.04";
     let Ok(Value::ActiveBlinds(update)) = run(old, false, 4, true) else {
@@ -779,14 +764,7 @@ fn blind_capture_checks_the_live_source_order_owner_and_config() {
 #[test]
 fn blind_profile_requires_complete_declarations_even_on_a_clear() {
     let row = field(BLIND_MANAGER, 2, "ActiveBlinds", 3853965310, &[0, 0]);
-    let run = |missing, size| {
-        one_property(
-            &blind_cache(true, 4, false, missing, size),
-            BUILD,
-            Route::ActiveBlinds,
-            &row,
-        )
-    };
+    let run = |missing, size| blind(&blind_cache(true, 4, false, missing, size), BUILD, &row);
     assert!(matches!(run(None, 15), Ok(Value::ActiveBlinds(_))));
     for h in (3..=11).chain([13]) {
         assert_eq!(run(Some(h), 15), Err(Error::Declaration), "missing {h}");
@@ -796,22 +774,8 @@ fn blind_profile_requires_complete_declarations_even_on_a_clear() {
     }
     for handle in [0, 1, 12, 13, 14] {
         let mut cache = blind_cache(true, 4, false, None, 15);
-        assert!(
-            cache
-                .set_field_on_group(
-                    1,
-                    NetFieldExport {
-                        handle,
-                        name: "Extra".into(),
-                        compatible_checksum: 1
-                    }
-                )
-                .unwrap()
-        );
-        assert_eq!(
-            one_property(&cache, BUILD, Route::ActiveBlinds, &row),
-            Err(Error::Declaration)
-        );
+        set_field(&mut cache, 1, handle, "Extra", 1);
+        assert_eq!(blind(&cache, BUILD, &row), Err(Error::Declaration));
     }
 }
 
@@ -858,11 +822,13 @@ fn selected_v2_checks_legacy_layout_and_local_asset_registrations() {
         .int_packed(0)
         .int_packed(0)
         .finish();
-    let fields = [field(GROUP, 2, members[0].0, members[0].1, &raw)];
+    let row = field(GROUP, 2, members[0].0, members[0].1, &raw);
     let read = |cache: &NetGuidCache, version: &str| {
-        let mut wire = Capture::new(version, Routes::only(&[Route::SelectedV2]));
-        wire.block(cache, &fields);
-        wire.rows.pop().unwrap().value
+        Capture::new(version, Routes::only(&[Route::SelectedV2])).one_property(
+            cache,
+            &row,
+            Route::SelectedV2,
+        )
     };
     let old = "++Ares-Core+release-11.08";
     assert_eq!(read(&cache, old), Err(Error::Declaration));

@@ -35,25 +35,12 @@ fn observe(
     build: &str,
     checkpoint: bool,
 ) -> Result<Value, Error> {
-    let mut capture = Capture::new(&format!("++Ares-Core+release-{build}"), Routes::ALL);
-    if checkpoint {
-        capture.set_checkpoint();
-    }
-    capture.block(cache, std::slice::from_ref(row));
-    let [obs] = capture.rows.as_slice() else {
-        panic!()
-    };
-    assert_eq!(obs.fields, 0..1);
-    let count = capture.counts.get(obs.route);
-    if obs.value.is_ok() {
-        assert_eq!(count.decoded, 1);
-        assert_eq!(count.consumed_bits, u64::from(row.bit_count));
-        assert_eq!(count.elements, count.leaves);
+    let route = if row.group_path.as_ref() == CONTEXT {
+        Route::ActorList
     } else {
-        assert_eq!(count.decoded, 0);
-        assert_eq!(count.consumed_bits, 0);
-    }
-    obs.value.clone()
+        Route::RequestedIgnoreActors
+    };
+    Capture::scoped(build, checkpoint).one_property(cache, row, route)
 }
 
 #[test]
@@ -93,16 +80,7 @@ fn context_slot_branch_registry_and_snapshot_shape_must_agree() {
             observe(&cache, &wrong, version, false),
             Err(Error::Declaration)
         );
-        cache
-            .set_field_on_group(
-                1,
-                NetFieldExport {
-                    handle: slot + 1,
-                    name: "Actors".into(),
-                    compatible_checksum: 1,
-                },
-            )
-            .unwrap();
+        set_field(&mut cache, 1, slot + 1, "Actors", 1);
         assert_eq!(
             observe(&cache, &clear, version, false),
             Err(Error::Declaration)

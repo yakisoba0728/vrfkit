@@ -1,6 +1,7 @@
 use super::*;
-use crate::wire::{Capture, Routes, tests::field};
-use vrf_schema::{NetFieldExport, NetworkGuid, property_checksum};
+use crate::gameplay::tests::{group_sized, set_field};
+use crate::wire::{Capture, Route, tests::field};
+use vrf_schema::{NetworkGuid, property_checksum};
 use vrf_testkit::{BitWrite, BitWriter};
 
 #[test]
@@ -24,30 +25,14 @@ fn both_arrays_and_source_reproduce_their_member_checksums() {
     check(SOURCE, "TWeakObjectPtr<AActor>", 0);
 }
 
-fn declare(cache: &mut NetGuidCache, handle: u32, (name, compatible_checksum): Signature) {
-    assert!(
-        cache
-            .set_field_on_group(
-                1,
-                NetFieldExport {
-                    handle,
-                    name: name.into(),
-                    compatible_checksum
-                }
-            )
-            .unwrap()
-    );
-}
-
 fn fixture(members: &[Signature], source: u32) -> NetGuidCache {
     let mut cache = NetGuidCache::new();
-    cache
-        .add_export_group(NetFieldExportGroup::new(GROUP.into(), 1, source + 1))
-        .unwrap();
-    for (i, &sig) in members.iter().enumerate() {
-        declare(&mut cache, i as u32 + 2, sig);
-    }
-    declare(&mut cache, source, SOURCE);
+    let fields = members
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, crc))| (i as u32 + 2, name, crc))
+        .chain([(source, SOURCE.0, SOURCE.1)]);
+    group_sized(&mut cache, 1, GROUP, source + 1, fields);
     cache
         .set_net_guid_path(6, "TeamReconInfoComponent", Some(NetworkGuid(4)))
         .unwrap();
@@ -60,28 +45,13 @@ fn capture(
     row: &FieldRecord,
     cp: bool,
 ) -> Result<Value, Error> {
-    let mut capture = Capture::new(&format!("++Ares-Core+release-{branch}"), Routes::ALL);
-    if cp {
-        capture.set_checkpoint();
-    }
-    capture.block(cache, std::slice::from_ref(row));
-    let [obs] = capture.rows.as_slice() else {
-        panic!()
+    let route = match row.field_name.as_deref().unwrap() {
+        "DebuffRevealedCharacters" => Route::DebuffRevealedCharacters,
+        "DebuffRevealedActors" => Route::DebuffRevealedActors,
+        "LastRevealSource" => Route::LastRevealSource,
+        _ => panic!(),
     };
-    assert_eq!(obs.fields, 0..1);
-    if let Ok(Value::Revealed(delta)) = &obs.value {
-        let counts = capture.counts.get(obs.route);
-        assert_eq!(counts.elements, delta.writes().len() as u64);
-        assert_eq!(
-            counts.leaves,
-            delta
-                .writes()
-                .iter()
-                .map(|w| u64::from(w.leaf_count()))
-                .sum::<u64>()
-        );
-    }
-    obs.value.clone()
+    Capture::scoped(branch, cp).one_property(cache, row, route)
 }
 
 #[test]
@@ -110,7 +80,7 @@ fn branch_and_declarations_are_checked_even_for_empty_lists_and_nulls() {
         for other in ["11.10", "12.02", "china-13.11"] {
             assert_eq!(capture(&cache, other, &empty, false).is_ok(), tag == other);
         }
-        declare(&mut cache, 3, (signatures[1].0, signatures[1].1 ^ 1));
+        set_field(&mut cache, 1, 3, signatures[1].0, signatures[1].1 ^ 1);
         assert_eq!(capture(&cache, tag, &empty, true), Err(Error::Declaration));
         assert_eq!(capture(&cache, tag, &null, false), Err(Error::Declaration));
     }

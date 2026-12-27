@@ -91,10 +91,7 @@ impl Fixture {
     }
 
     fn observe(&self, branch: &str, checkpoint: bool) -> Result<Value, Error> {
-        let mut capture = Capture::new(&format!("++Ares-Core+release-{branch}"), Routes::ALL);
-        if checkpoint {
-            capture.set_checkpoint();
-        }
+        let mut capture = Capture::scoped(branch, checkpoint);
         let fields = [
             field("Other", 2, "LifeChangeEvents[0].LifeResult", 0, &[0]),
             self.row.clone(),
@@ -130,16 +127,7 @@ fn compare_each_notification_to_its_own_function_and_local_members() {
         assert!(changes.iter().all(|v| v.alive_after_change));
         assert_eq!(f.observe(version, true), Err(Error::Unmeasured));
         assert_eq!(f.observe("12.06", false), Err(Error::Unmeasured));
-        f.cache
-            .set_field_on_group(
-                2,
-                NetFieldExport {
-                    handle: parent + 3,
-                    name: "DeltaLife".into(),
-                    compatible_checksum: 1,
-                },
-            )
-            .unwrap();
+        set_field(&mut f.cache, 2, parent + 3, "DeltaLife", 1);
         assert_eq!(f.observe(version, false), Err(Error::Declaration));
     }
 }

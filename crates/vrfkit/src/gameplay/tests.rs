@@ -23,20 +23,25 @@ pub(crate) fn group_sized<'a>(
     cache
         .add_export_group(NetFieldExportGroup::new(path.into(), index, count))
         .unwrap();
-    for (handle, name, compatible_checksum) in handles {
-        assert!(
-            cache
-                .set_field_on_group(
-                    index,
-                    NetFieldExport {
-                        handle,
-                        name: name.into(),
-                        compatible_checksum
-                    }
-                )
-                .unwrap()
-        );
+    for (handle, name, crc) in handles {
+        set_field(cache, index, handle, name, crc);
     }
+}
+
+#[track_caller]
+pub(crate) fn set_field(
+    cache: &mut NetGuidCache,
+    index: u32,
+    handle: u32,
+    name: &str,
+    compatible_checksum: u32,
+) {
+    let field = NetFieldExport {
+        handle,
+        name: name.into(),
+        compatible_checksum,
+    };
+    assert!(cache.set_field_on_group(index, field).unwrap());
 }
 
 pub(super) fn packed(mut value: u32) -> Vec<u8> {
