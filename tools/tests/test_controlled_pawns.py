@@ -120,8 +120,9 @@ class PawnTests(unittest.TestCase):
                 self.assertIsNone(find(delta={i: dict(compatible_checksum=0)}))
         for i, v in ((9, 14), (10, 14), (30, 14), (31, 44), (32, 24), (32, 0)):
             self.assertIsNone(find(delta={i: dict(raw_bits=packed(v))}))
-        self.assertIsNone(find(delta={i: dict(raw_bits=packed(0)) for i in (9, 10, 30)}))
-        self.assertIsNone(find(delta={i: dict(raw_bits=packed(3)) for i in (9, 10, 30)}))
+        for owner in (0, 3, 20, 40, 60):
+            with self.subTest(shared_owner=owner):
+                self.assertIsNone(find(delta={i: dict(raw_bits=packed(owner)) for i in (9, 10, 30)}))
         h = prepare()
         h.roster.observe(41, row(24, BODY, 40, 41))
         self.assertIsNone(h.resolve(60, clock(50), 50))

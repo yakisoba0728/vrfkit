@@ -104,7 +104,7 @@ class Possession:
         if not link or link["player_state_net_guid"] != state["value"]:
             return None
         owner, body, player = (prior(a, "Owner") for a in (pawn, who, state["value"]))
-        if (not owner or not owner["value"] or not body or not player
+        if (not owner or owner["value"] in (0, pawn, who, state["value"]) or not body or not player
                 or body["value"] != owner["value"] or player["value"] != owner["value"]):
             return None
         return {"pawn_net_guid": pawn, "pawn_class": opened["class_path"],
