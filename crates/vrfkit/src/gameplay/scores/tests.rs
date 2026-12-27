@@ -368,6 +368,78 @@ fn loss_of_either_damage_route_and_repeated_metadata_poison_the_builder() {
 }
 
 #[test]
+fn route_coverage_must_match_even_with_both_routes_selected() {
+    for drift in [None, Some(Route::DamageBase), Some(Route::DamagePoint)] {
+        let mut builder = Builder::default();
+        let mut summary = crate::ReplayReader
+            .read_with_options(
+                &vrf_testkit::replay_preamble(),
+                ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
+                |event| builder.observe(&event),
+            )
+            .unwrap();
+        if let Some(route) = drift {
+            summary
+                .wire_counts
+                .as_mut()
+                .unwrap()
+                .get_mut(route)
+                .observed += 1;
+        }
+        let result = builder.finish(&summary, Origin::FirstWrite);
+        if drift.is_some() {
+            assert_eq!(result, Err(Error::Incomplete));
+        } else {
+            assert!(result.unwrap().intervals.is_empty());
+        }
+    }
+}
+
+#[test]
+fn write_delta_widens_before_subtraction_and_requires_one_ordered_component() {
+    for (row, component) in [(61, 102), (60, 102), (59, 102), (61, 104)] {
+        let (mut h, mut actions) = setup();
+        let Action::Write(counter, mut next) = write(2, Counter::Score, i32::MAX, row) else {
+            unreachable!()
+        };
+        next.position.source.object_net_guid = Some(component);
+        actions.push(write(2, counter, i32::MIN, 60));
+        actions.push(Action::Write(counter, next));
+        let result = h.compare(actions);
+        if row == 61 && component == 102 {
+            result.unwrap();
+            assert_eq!(h.intervals[1].observed_delta, Some(4_294_967_295));
+        } else {
+            assert_eq!(result, Err(Error::Incomplete));
+            assert_eq!(h.intervals.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn each_credit_must_fall_strictly_between_the_adjacent_writes() {
+    for rows in [&[40][..], &[39], &[41], &[59], &[60], &[61], &[62, 48]] {
+        let (mut h, mut actions) = setup();
+        actions.push(write(2, Counter::Score, 0, 40));
+        for &row in rows {
+            let mut n = hit(10, 1., 0, row - 18);
+            n.damage.killed_target = false;
+            actions.push(Action::Hit(h.hits.len()));
+            h.hits.push(n);
+        }
+        actions.push(write(2, Counter::Score, 1, 60));
+        let result = h.compare(actions);
+        if rows.iter().all(|row| (41..60).contains(row)) {
+            result.unwrap();
+            assert_eq!(h.intervals[1].matches(), Some(true));
+        } else {
+            assert_eq!(result, Err(Error::Incomplete), "{rows:?}");
+            assert_eq!(h.intervals.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() {
     use crate::gameplay::tests::{batch, declaration, group};
     use crate::groups::BOMB_PLAYER_STATE;
@@ -438,16 +510,24 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
                 wire_values: Some(&[]),
                 ..batch(&[], &[])
             });
-            assert_eq!(
-                result.is_ok(),
-                mutation == 0,
-                "{branch} mutation {mutation}"
-            );
+            let expected = match mutation {
+                0 => Ok(()),
+                1 | 2 => Err(Error::Binding { row: 0 }),
+                4 | 7 => Err(Error::Binding { row: 1 }),
+                3 | 5 | 6 => Err(Error::Field {
+                    row: 1,
+                    field: "Score",
+                }),
+                _ => unreachable!(),
+            };
+            assert_eq!(result, expected, "{branch} mutation {mutation}");
             if mutation == 0 {
                 let [Action::Write(Counter::Score, w)] = &b.actions[..] else {
                     panic!()
                 };
                 assert_eq!((w.position.field_row_ordinal, w.value), (1, 320));
+            } else {
+                assert!(b.actions.is_empty());
             }
         }
     }

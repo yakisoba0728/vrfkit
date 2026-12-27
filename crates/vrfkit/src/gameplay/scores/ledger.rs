@@ -137,16 +137,19 @@ impl Ledger {
     fn write(&mut self, counter: Counter, write: Write, origin: Origin) -> Result<Interval, Error> {
         let owner = write.position.source.actor_net_guid;
         let q = self.queues.entry((owner, counter)).or_default();
-        let previous = q.last.replace(write);
-        let terms = std::mem::take(&mut q.terms);
         let ordinal = write.position.field_row_ordinal;
-        if previous.is_some_and(|p| {
-            p.position.field_row_ordinal >= ordinal
-                || p.position.source.object_net_guid != write.position.source.object_net_guid
-        }) || terms.last().is_some_and(|t| t.field_row_ordinal >= ordinal)
-        {
+        let prior = q.last.map(|p| p.position);
+        if prior.is_some_and(|p| {
+            p.field_row_ordinal >= ordinal
+                || p.source.object_net_guid != write.position.source.object_net_guid
+        }) || q.terms.iter().any(|t| {
+            t.field_row_ordinal >= ordinal
+                || prior.is_some_and(|p| p.field_row_ordinal >= t.field_row_ordinal)
+        }) {
             return Err(Error::Incomplete);
         }
+        let previous = q.last.replace(write);
+        let terms = std::mem::take(&mut q.terms);
         let base = previous
             .map(|p| p.value)
             .or((origin == Origin::Zero).then_some(0));
