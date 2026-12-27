@@ -12,9 +12,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TOOLS, TempDirTestCase, dangling_file, denied_listing, denied_stat,
-                     read_parquet, refused_symlink, run_cli)
+                     read_parquet, refused_symlink, run_cli, write_manifest, write_rows as write_parquet)
 from atomic_io import strict_json_loads
-from wire_fixtures import pack_bits
+from wire_fixtures import FIELD_SCHEMA, pack_bits
 from validate_type_evidence import (
     InputError, check_specifications, decode_exact, exported_matches, exported_value,
     is_own_report, load_specifications, main, spec_rows, validate, values_match)
@@ -26,8 +26,10 @@ def fstring_fields(text: str):
     return [(len(data), 32)] + [(byte, 8) for byte in data]
 
 
-VALUE_TYPES = {"value_str": pa.string(), "value_i64": pa.int64(),
-               "value_f64": pa.float64(), "value_bool": pa.bool_()}
+EVIDENCE_SCHEMA = pa.schema([FIELD_SCHEMA.field(name) for name in (
+    "group_path", "field_name", "handle", "compatible_checksum", "bit_count",
+    "raw_bits", "value_str", "value_i64", "value_f64", "value_bool",
+)])
 
 
 def row(group, field, raw, bits, **columns):
@@ -35,33 +37,21 @@ def row(group, field, raw, bits, **columns):
 
 
 def write_rows(directory: Path, rows: list[dict], *, manifest: bool = True) -> Path:
-    """A finished export: group/field dictionary-encoded as vrfkit writes them,
-    handle 1 and checksum 7 unless a row says otherwise, value columns null."""
+    """Write dictionary labels and default to handle 1 and checksum 7."""
     directory.mkdir(parents=True, exist_ok=True)
     if manifest:
-        (directory / "manifest.json").write_text('{"replay_build": "13.02"}', encoding="utf-8")
-    pq.write_table(pa.table({
-        "group_path": pa.array([r["group_path"] for r in rows]).dictionary_encode(),
-        "field_name": pa.array([r["field_name"] for r in rows]).dictionary_encode(),
-        "handle": pa.array([r.get("handle", 1) for r in rows], pa.uint32()),
-        "compatible_checksum": pa.array([r.get("compatible_checksum", 7) for r in rows], pa.uint32()),
-        "bit_count": pa.array([r["bit_count"] for r in rows], pa.uint32()),
-        "raw_bits": pa.array([r["raw_bits"] for r in rows], pa.binary()),
-        **{name: pa.array([r.get(name) for r in rows], kind) for name, kind in VALUE_TYPES.items()},
-    }), directory / "fields.parquet")
+        write_manifest(directory, {"replay_build": "13.02"})
+    records = [{"handle": 1, "compatible_checksum": 7, **r} for r in rows]
+    write_parquet(directory / "fields.parquet", records, EVIDENCE_SCHEMA,
+                  dictionary=("group_path", "field_name"))
     return directory
 
 
-#: A payload `Int32` cannot decode: three bytes declared as 32 bits.
 MALFORMED = (b"\x01\x02\x03", 32)
 VALID = (struct.pack("<i", 5), 32)
 
 
 class SpecificationScopeTests(TempDirTestCase):
-    """Only (group, field[, checksum]) pairs the specification names are
-    evidence. `validate` narrows rows by group AND field name before handing
-    them to Python, then resolves the exact pair; these pin both halves."""
-
     def test_an_unspecified_field_of_a_specified_group_is_ignored(self):
         directory = self.tmp()
         write_rows(directory, [row("g", "f", *VALID), row("g", "other", *MALFORMED)])
@@ -72,8 +62,7 @@ class SpecificationScopeTests(TempDirTestCase):
         self.assertEqual(report["fields"]["g::f"]["rows"], 1)
 
     def test_a_group_paired_with_another_entrys_field_is_ignored(self):
-        """Rows can pass a group-set x field-set prefilter without being a
-        specified pair; the exact lookup after it must still drop them."""
+        """A cross-product candidate still needs an exact pair."""
         directory = self.tmp()
         write_rows(directory, [
             row("a", "x", *VALID), row("b", "y", *VALID),
@@ -103,9 +92,7 @@ class SpecificationScopeTests(TempDirTestCase):
         self.assertEqual(kept["handle"].to_pylist(), [1, 4])
 
 
-#: Two real `ReplicatedMovement` rows and the JSON the Rust exporter wrote for
-#: them. The Short one is the case a string compare cannot survive: f32 yaw
-#: 283.88671875 is printed as `283.88672`.
+# Rust rounds f32 yaw to its shortest round-trip spelling.
 DIVEBOMB_BYTE = (
     "e0ec4e985d5421c37b4d07e4de1b04", 118,
     '{"linear_velocity":{"x":2062,"y":-530,"z":525},"angular_velocity":null,'
@@ -221,13 +208,10 @@ class BitLevelTypeTests(TempDirTestCase):
         end = [(0, 3), (65, 7), (0, 3)]
         raw, n = pack_bits((0, 4), *loc, *end)
         base = decode_exact(raw, n, t)
-        self.assertEqual(base["location"], {"scaled": True, "packed": (-530, 1538, 370)})
-        self.assertEqual(base["linear_velocity"], (0., 0., 0.))
-        self.assertEqual(base["rotation"], (0., 0., 0.))
+        self.assert_fields(base, location={"scaled": True, "packed": (-530, 1538, 370)},
+                           linear_velocity=(0., 0., 0.), rotation=(0., 0., 0.))
         self.assertEqual(base, decode_exact(raw, n, "RepMovementByte"))
         self.assertEqual(base, decode_exact(raw, n, "RepMovementShort"))
-        # Flip every flag, the scale bit, the presence bits and each bit of
-        # the ten-bit velocity, including repeated zero components.
         for bit in [*range(4), 10, *range(n - 13, n)]:
             data = bytearray(raw)
             data[bit // 8] ^= 1 << (bit % 8)
@@ -247,8 +231,6 @@ class BitLevelTypeTests(TempDirTestCase):
                 decode_exact(*pack_bits(*parts), t)
 
     def test_the_location_scale_is_reported_not_assumed(self):
-        """The same bits exported in world units still match, at "/1"; a
-        scale nobody uses, or two scales in one vector, does not."""
         hex_bits, bits, text = DIVEBOMB_BYTE
         decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
         self.assertEqual(decoded["location"], {"packed": (2525, -4404, 680), "scaled": True})
@@ -261,8 +243,7 @@ class BitLevelTypeTests(TempDirTestCase):
             self.assertEqual(rep_movement_matches(world, decoded), expected, location)
 
     def test_the_wrong_rotator_width_is_caught(self):
-        """A Byte row read as Short runs off the end. The reverse can consume
-        exactly and still be wrong -- which only the value compare sees."""
+        """Short and byte rotations can consume the same width for different values."""
         hex_bits, bits, _text = DIVEBOMB_BYTE
         with self.assertRaisesRegex(ValueError, "past the end"):
             decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementShort")
@@ -318,7 +299,7 @@ class BitLevelTypeTests(TempDirTestCase):
             return validate(write_rows(directory, rows), specs, compare_typed=True)
 
         clean = run(rows)
-        self.assertEqual((clean["failure_count"], clean["typed_mismatch_count"]), (0, 0))
+        self.assert_fields(clean, failure_count=0, typed_mismatch_count=0)
         extra = run([dict(rows[0], value_bool=False), *rows[1:]])
         self.assertEqual(extra["typed_mismatch_count"], 1)
         self.assertEqual(clean["missing"], [])
@@ -336,17 +317,14 @@ class ExportDiscoveryTests(TempDirTestCase):
     SPEC = [{"group": "g", "field": "f", "type": "Int32"}]
 
     def test_a_stranded_prior_output_is_not_counted_a_second_time(self):
-        """`vrfkit export` leaves the prior `--out` as a complete
-        `.X.vrfkit-previous-*` export when it cannot delete it or dies between
-        its two renames; read as a second export it doubles the rows."""
+        """Discovery excludes staging and prior copies even when they look complete."""
         root = self.tmp()
         write_int_export(root / "a")
         write_int_export(root / ".a.vrfkit-previous-4242-7")
         expected = [str((root / ".a.vrfkit-previous-4242-7").resolve())]
         report = validate(root, self.SPEC, compare_typed=True)
         self.assertEqual(report["fields"]["g::f"]["rows"], 1)
-        self.assertEqual(report["typed_mismatch_count"], 0)
-        self.assertEqual(report["skipped_generated_dirs"], expected)
+        self.assert_fields(report, typed_mismatch_count=0, skipped_generated_dirs=expected)
 
     def test_a_killed_batchs_complete_export_is_not_counted_a_second_time(self):
         root = self.tmp()
@@ -625,7 +603,7 @@ class SpecificationFileTests(TempDirTestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(report)]), 0)
         passed = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual((passed["status"], passed["failure_count"]), ("pass", 0))
+        self.assert_fields(passed, status="pass", failure_count=0)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main([str(root / "absent"), str(spec), "--output", str(report)]), 2)
         failed = json.loads(report.read_text(encoding="utf-8"))
@@ -649,8 +627,6 @@ class SpecificationFileTests(TempDirTestCase):
         with mock.patch("validate_type_evidence.validate", interrupted), \
                 self.assertRaises(KeyboardInterrupt):
             main([str(root), str(spec), "--output", str(report)])
-        # Published before any input was read, and not an exception handled
-        # by name: the placeholder itself is what is left.
         self.assertEqual(seen, ["incomplete"])
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "incomplete")
 
@@ -726,9 +702,6 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_unusable_input_is_one_error_line_and_exit_2(self):
-        """A missing export root, an unreadable or malformed specification:
-        one `error:` line, exit 2, nothing on stdout, and `--output` left at
-        `error`, never a traceback."""
         root, spec = self.fixture()
         malformed, no_entries, wrong_shape = root / "malformed.json", root / "object.json", root / "shape.json"
         malformed.write_text("{not json", encoding="utf-8")
@@ -888,8 +861,7 @@ class DecodeExactTests(TempDirTestCase):
             row("g", "B", b"\0\0\0\0", 32, handle=208, compatible_checksum=943211507)])
         spec = {"group": "g", "field": "B", "type": "Byte", "checksum": 379198054}
         report = validate(directory, [spec], compare_typed=True)
-        self.assertEqual(report["failure_count"], 0)
-        self.assertEqual(report["typed_mismatch_count"], 1)
+        self.assert_fields(report, failure_count=0, typed_mismatch_count=1)
         self.assertEqual(report["fields"]["g::B::checksum=379198054"]["rows"], 1)
         with self.assertRaisesRegex(ValueError, "overlapping"):
             validate(directory, [spec, {"group": "g", "field": "B", "type": "Byte"}])
@@ -917,8 +889,7 @@ class DecodeExactTests(TempDirTestCase):
         self.assertEqual(decode_exact(struct.pack("<d", 2.5), 64, "Double"), 2.5)
 
     def test_uint32_keeps_the_high_bit_positive_and_catches_a_sign_flip(self):
-        # 0xe28c69d7 is a real player-state GUID word: an Int32 reading of the
-        # same four bytes is negative, and only an unsigned check can tell.
+        # The high bit distinguishes a GUID word from signed Int32.
         raw = struct.pack("<I", 0xE28C69D7)
         self.assertEqual(decode_exact(raw, 32, "UInt32"), 0xE28C69D7)
         with self.assertRaisesRegex(ValueError, "32 bits"):
@@ -929,8 +900,7 @@ class DecodeExactTests(TempDirTestCase):
             for value in (0xE28C69D7, 0xE28C69D7 - 2**32)])
         spec = {"group": "g", "field": "D", "type": "UInt32", "checksum": 1032080829}
         report = validate(directory, [spec], compare_typed=True)
-        self.assertEqual(report["failure_count"], 0)
-        self.assertEqual(report["typed_mismatch_count"], 1)
+        self.assert_fields(report, failure_count=0, typed_mismatch_count=1)
         self.assertEqual(report["typed_mismatch_examples"][0]["exported"], 0xE28C69D7 - 2**32)
         self.assertEqual(report["typed_mismatch_examples"][0]["decoded"], 0xE28C69D7)
         self.assertEqual(report["fields"]["g::D::checksum=1032080829"]["min"], 0xE28C69D7)
@@ -981,8 +951,6 @@ class DecodeExactTests(TempDirTestCase):
         decoded = self.TRAIL[1]
         exported = "(6856.42333984375,-7836.03076171875,460.15667724609375)"
         self.assertTrue(exported_matches("VectorDouble", exported, decoded))
-        # A spelling that drops digits of the same double, and a different
-        # number, both differ: the comparison is exact, not approximate.
         self.assertFalse(exported_matches(
             "VectorDouble", exported.replace("460.15667724609375", "460.1566772460938"), decoded))
         self.assertFalse(exported_matches(
@@ -1128,12 +1096,7 @@ class DecodeExactTests(TempDirTestCase):
 
 
 class ShapedTypeTests(TempDirTestCase):
-    """The non-primitive decoders scoped entries may use.
-
-    The base64 vectors are payloads an independent parser's tests recorded
-    from a replay outside the local corpus: an independent statement of what
-    those exact bits decode to, and of their exact widths.
-    """
+    """The base64 examples and bit widths come from an independent parser's fixtures."""
 
     def test_recorded_raze_payloads_consume_their_exact_widths(self):
         self.assertEqual(decode_exact(base64.b64decode("4elLQA=="), 32, "Int32"), 1078716897)
@@ -1143,8 +1106,6 @@ class ShapedTypeTests(TempDirTestCase):
         self.assertEqual(location, (-782.71, -1366.59, 5.8))
         rotation = decode_exact(base64.b64decode("AYDuJ/f/Bw=="), 51, "RotationShort")
         self.assertEqual(rotation, (90.0, 284.0350341796875, 359.989013671875))
-        # The recorded truncation case: one byte cannot hold a rotator's flags
-        # and the components they announce.
         with self.assertRaisesRegex(ValueError, "truncated"):
             decode_exact(base64.b64decode("AQ=="), 8, "RotationShort")
 
@@ -1178,10 +1139,9 @@ class ShapedTypeTests(TempDirTestCase):
                   (0, 7), (0, 32), (0, 32), (0, 32)]
         raw, bits = pack_bits(*fields)
         value = decode_exact(raw, bits, "RepMovementByte")
-        # The location stays packed: its scale is not on the wire (see
-        # BitLevelTypeTests.test_the_location_scale_is_reported_not_assumed).
-        self.assertEqual(value["location"], {"packed": (1, 2, 3), "scaled": True})
-        self.assertEqual(value["rotation"], (0.0, 90.0, 0.0))
+        # Location scale is external to the packed value.
+        self.assert_fields(value, location={"packed": (1, 2, 3), "scaled": True},
+                           rotation=(0.0, 90.0, 0.0))
         self.assertIsNone(value["angular_velocity"])
         self.assertIsNone(value["server_frame"])
         with self.assertRaises(ValueError):
@@ -1197,8 +1157,7 @@ class ShapedTypeTests(TempDirTestCase):
                               (8 | 64, 7), (2, 8), (2, 8), (2, 8),
                               (0x59, 8), (0x04, 8))
         value = decode_exact(raw, bits, "RepMovementByte")
-        self.assertEqual(value["angular_velocity"], (2.0, 2.0, 2.0))
-        self.assertEqual(value["server_frame"], 300)
+        self.assert_fields(value, angular_velocity=(2.0, 2.0, 2.0), server_frame=300)
         self.assertIsNone(value["server_physics_handle"])
         self.assertTrue(value["rep_physics"])
 
@@ -1217,8 +1176,7 @@ class ShapedTypeTests(TempDirTestCase):
         self.assertFalse(exported_matches("VectorNetQuantize100", "(1,1,1)", (1.0, 1.0, -1.0)))
         self.assertFalse(exported_matches("VectorNetQuantize100", None, (1.0, 1.0, -1.0)))
         rotation = (90.0, 284.0350341796875, 359.989013671875)
-        # Rust prints f32 in its shortest round-trip spelling: "359.989" is not
-        # the double 359.989013671875, but it is that single-precision value.
+        # Compare the shortest f32 rendering at its original precision.
         self.assertTrue(exported_matches("RotationShort", "rot(90,284.03503,359.989)", rotation))
         self.assertFalse(exported_matches("RotationShort", "rot(90,284.03503,359.98)", rotation))
         decoded = {"location": {"packed": (1, 2, 3), "scaled": True},
@@ -1246,8 +1204,6 @@ class ShapedTypeTests(TempDirTestCase):
         report = validate(directory, [{"group": "g", "field": "RelativeScale3D",
                                              "type": "VectorNetQuantize100",
                                              "checksum": 1992268157}], compare_typed=True)
-        self.assertEqual(report["failure_count"], 0)
-        self.assertEqual(report["typed_mismatch_count"], 0)
+        self.assert_fields(report, failure_count=0, typed_mismatch_count=0)
         field = report["fields"]["g::RelativeScale3D::checksum=1992268157"]
-        self.assertEqual(field["min"], (-0.5, 1.0, 1.0))
-        self.assertEqual(field["max"], (1.0, 1.0, 1.2))
+        self.assert_fields(field, min=(-0.5, 1.0, 1.0), max=(1.0, 1.0, 1.2))

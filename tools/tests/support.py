@@ -393,6 +393,11 @@ class ExportTestCase(TempDirTestCase):
                 self.assertEqual(target.read_bytes(), before)
 
 
+def declaration_fields(triples):
+    """Manifest fields in wire order, including duplicates and gaps."""
+    return [{"handle": h, "name": name, "compatible_checksum": crc} for h, name, crc in triples]
+
+
 def write_manifest(directory, manifest):
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
