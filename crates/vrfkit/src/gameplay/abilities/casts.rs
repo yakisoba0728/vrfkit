@@ -5,19 +5,28 @@ use super::{
     ArrayPresence, Cast, Change, Delta, Effect, Error, Frame, History, Result, Target,
     TargetChange, Update, Values, window::State,
 };
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
-#[derive(Default)]
-pub(super) struct Active(BTreeMap<(u32, u32), usize>);
+impl History {
+    /// Index of the last cast-array update on an actor and component
+    /// through this frame millisecond. Equal timestamps use file order.
+    #[must_use]
+    pub fn update_at(&self, actor: u32, component: u32, time_ms: u32) -> Option<usize> {
+        let updates = self.components.get(&(actor, component))?;
+        let n = updates.partition_point(|&i| self.updates[i].source.time_ms <= time_ms);
+        updates[..n].last().copied()
+    }
 
-impl Active {
-    pub fn previous(&mut self, next: &Update, history: &History) -> Result<Range<usize>> {
+    pub(super) fn previous(&mut self, next: &Update) -> Result<Range<usize>> {
         let at = next.source;
         let key = (at.actor_net_guid, at.object_net_guid.ok_or(Error::Actor)?);
-        let Some(i) = self.0.insert(key, history.updates.len()) else {
+        let entries = self.components.entry(key).or_default();
+        let prior = entries.last().copied();
+        entries.push(self.updates.len());
+        let Some(i) = prior else {
             return Ok(0..0);
         };
-        let prior = &history.updates[i];
+        let prior = &self.updates[i];
         if at.time_ms < prior.source.time_ms
             || at.packet_id < prior.source.packet_id
             || next.fields.start < prior.fields.end
@@ -31,12 +40,14 @@ impl Active {
 impl Values {
     fn same_cast(&self, other: &Self) -> bool {
         let state = |v: &Self| v.player.value.map(|p| p.player_state_net_guid);
-        state(self) == state(other)
-            && (state(self).is_none()
-                || self.round.value == other.round.value
-                    && self.slot.value == other.slot.value
-                    && self.cast_time.value == other.cast_time.value
-                    && self.location.value == other.location.value)
+        state(self) == state(other) && (state(self).is_none() || self.same_properties(other))
+    }
+
+    pub(super) fn same_properties(&self, other: &Self) -> bool {
+        self.round.value == other.round.value
+            && self.slot.value == other.slot.value
+            && self.cast_time.value == other.cast_time.value
+            && self.location.value == other.location.value
     }
 }
 
@@ -114,7 +125,7 @@ fn pairs<T>(
     }
 }
 
-fn targets_equal(a: &[Target], b: &[Target]) -> bool {
+pub(super) fn targets_equal(a: &[Target], b: &[Target]) -> bool {
     let values = |v: &Target| (v.player_state.value, v.value.value);
     a.iter().map(values).eq(b.iter().map(values))
 }

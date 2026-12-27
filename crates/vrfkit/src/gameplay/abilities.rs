@@ -24,6 +24,7 @@ mod casts;
 pub mod contexts;
 mod healing;
 mod loadout;
+mod matching;
 mod snapshot;
 mod sources;
 mod statistic;
@@ -33,6 +34,7 @@ mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
 pub use loadout::Slot;
+pub use matching::{Differences, PositionMatch, SavedComparison};
 pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, SnapshotBuilder, read_checkpoint};
 pub use sources::Possession;
 pub use statistic::Statistic;
@@ -245,6 +247,7 @@ pub struct History {
     pub coverage: Coverage,
     rounds: Vec<RoundStart>,
     updates: Vec<Update>,
+    components: std::collections::BTreeMap<(u32, u32), Vec<usize>>,
     frames: Vec<Frame>,
     presence: Vec<ArrayPresence>,
     casts: Vec<Cast>,
@@ -372,7 +375,6 @@ pub struct Builder {
     accounts: sources::Accounts,
     extra: Vec<health::Evidence>,
     loadout: loadout::Loadout,
-    active: casts::Active,
     history: History,
     error: Option<Error>,
 }
@@ -451,7 +453,7 @@ impl Builder {
         rows: &[crate::FieldRecord],
     ) -> Result<()> {
         let mut update = Update::new(first, rows)?;
-        let previous = self.active.previous(&update, &self.history)?;
+        let previous = self.history.previous(&update)?;
         let old = previous
             .clone()
             .map(|j| window::State {

@@ -169,3 +169,62 @@ fn streaming_snapshot_checks_index_id_counts_and_prior_failure() {
     summary.field_rows += 1;
     assert_eq!(builder().finish(&summary), Err(Error::Incomplete));
 }
+
+#[test]
+fn snapshot_comparison_uses_the_last_same_component_update_and_completed_player() {
+    let snapshot = saved(&snapshot_fixture()).unwrap();
+    let mut f = Fixture::new();
+    f.add(array(2, [(0, cast(1.)), (1, initial())]));
+    f.add(array(2, [(0, cast(5.)), (1, initial())]));
+    let h = f.collect().unwrap();
+    assert_eq!(h.update_at(2, 4, 999), None);
+    assert_eq!(h.update_at(2, 6, 1000), None);
+    assert_eq!(h.update_at(2, 4, 1000), Some(1));
+    let m = h.compare_snapshot(&snapshot).next().unwrap();
+    assert_eq!((m.saved, m.main), (0, Some(1)));
+    assert_eq!(m.positions, [PositionMatch::Equal; 2]);
+    let empty = History::default();
+    let m = empty.compare_snapshot(&snapshot).next().unwrap();
+    assert_eq!(m.main, None);
+    assert_eq!(m.positions, [PositionMatch::MissingMain; 2]);
+}
+
+#[test]
+fn location_destroyed_effect_presence_and_different_identities_are_separate() {
+    let snapshot = saved(&snapshot_fixture()).unwrap();
+    let mut f = Fixture::new();
+    let mut a = cast(5.);
+    a[6].1 = array(0, []);
+    a[7].1 = unpack(&1_i32.to_le_bytes());
+    let mut b = initial();
+    b.push((13, array(0, [])));
+    f.add(array(3, [(0, a), (1, b), (2, initial())]));
+    let h = f.collect().unwrap();
+    let m = h.compare_snapshot(&snapshot).next().unwrap();
+    assert_eq!(
+        m.positions,
+        [
+            PositionMatch::Changed(Differences {
+                locations: true,
+                destroyed: true,
+                ..Default::default()
+            }),
+            PositionMatch::Changed(Differences {
+                effect_presence: true,
+                ..Default::default()
+            }),
+            PositionMatch::MissingSaved,
+        ]
+    );
+
+    let mut f = Fixture::new();
+    let mut a = cast(5.);
+    a[1].1 = unpack(&[3]);
+    f.add(array(1, [(0, a)]));
+    let h = f.collect().unwrap();
+    let m = h.compare_snapshot(&snapshot).next().unwrap();
+    assert_eq!(
+        m.positions,
+        [PositionMatch::DifferentCast, PositionMatch::MissingMain]
+    );
+}

@@ -48,7 +48,7 @@ pub struct Snapshot {
     pub checkpoint_index: u32,
     updates: Vec<SavedUpdate>,
     frames: Vec<SavedFrame>,
-    presence: Vec<ArrayPresence>,
+    pub(super) presence: Vec<ArrayPresence>,
 }
 
 impl Snapshot {
