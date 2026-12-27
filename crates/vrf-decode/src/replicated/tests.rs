@@ -1,21 +1,6 @@
 use super::*;
+use crate::test_bits::{array, field};
 use vrf_testkit::{BitWrite, BitWriter};
-
-fn array(count: u32, rows: impl IntoIterator<Item = (u32, BitWriter)>) -> BitWriter {
-    let mut w = BitWriter::new();
-    w.int_packed(count);
-    for (index, fields) in rows {
-        w.int_packed(index + 1).extend_bits(&fields).int_packed(0);
-    }
-    w.int_packed(0);
-    w
-}
-
-fn field(w: &mut BitWriter, handle: u32, bits: &BitWriter) {
-    w.int_packed(handle + 1)
-        .int_packed(bits.bit_len())
-        .extend_bits(bits);
-}
 
 fn refs(h: u32, cap: u32, rows: &[(u32, u32)]) -> BitWriter {
     array(
@@ -506,54 +491,51 @@ fn tuning(v: AbilityTuningValues) -> BitWriter {
     row
 }
 
-const CLASS: AbilityTuningValues = AbilityTuningValues {
-    tag_index: 130,
-    type_code: 3,
-    bool_value: true,
-    int_value: 0,
-    float_value: 0.,
-    class_net_guid: 129,
-};
+const fn values(
+    tag_index: u32,
+    type_code: u8,
+    bool_value: bool,
+    int_value: i32,
+    float_value: f32,
+    class_net_guid: u32,
+) -> AbilityTuningValues {
+    AbilityTuningValues {
+        tag_index,
+        type_code,
+        bool_value,
+        int_value,
+        float_value,
+        class_net_guid,
+    }
+}
+
+const CLASS: AbilityTuningValues = values(130, 3, true, 0, 0., 129);
+
+fn tuning_rows(items: &[AbilityTuningValues]) -> BitWriter {
+    array(
+        items.len() as u32,
+        (0..).zip(items.iter().copied().map(tuning)),
+    )
+}
+
+fn read_tunings(bits: BitWriter) -> Result<Vec<AbilityTuningValues>> {
+    let (raw, n) = bits.finish();
+    ability_tunings(&raw, n)
+}
 
 #[test]
 fn ability_tunings_preserve_all_six_members_including_explicit_zeroes() {
     let items = [
         CLASS,
-        AbilityTuningValues {
-            tag_index: 3,
-            type_code: 2,
-            bool_value: false,
-            float_value: 1.5,
-            class_net_guid: 0,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            tag_index: 127,
-            type_code: 1,
-            bool_value: false,
-            int_value: 7,
-            class_net_guid: 0,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            tag_index: 128,
-            type_code: 0,
-            bool_value: false,
-            class_net_guid: 0,
-            ..CLASS
-        },
+        values(3, 2, false, 0, 1.5, 0),
+        values(127, 1, false, 7, 0., 0),
+        values(128, 0, false, 0, 0., 0),
     ];
-    let w = array(
-        4,
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i as u32, tuning(*v))),
-    );
+    let w = tuning_rows(&items);
     assert_eq!(exact(&w, ability_tunings), items);
     let one = array(1, [(0, tuning(CLASS))]);
     assert_eq!(one.len(), 228);
-    exact(&one, ability_tunings);
+    assert_eq!(exact(&one, ability_tunings), [CLASS]);
     // Every member handle and width, then both terminators.
     for pos in [16, 48, 67, 84, 132, 180, 212, 220] {
         let mut corrupt = one.clone();
@@ -574,147 +556,91 @@ fn ability_tunings_preserve_all_six_members_including_explicit_zeroes() {
 
 #[test]
 fn ability_tunings_refuse_ambiguous_tags_and_noncanonical_windows() {
-    let read = |w: BitWriter| {
-        let (raw, n) = w.finish();
-        ability_tunings(&raw, n)
-    };
-    let pair = |v| read(array(2, [(0, tuning(CLASS)), (1, tuning(v))]));
-    assert!(pair(CLASS).is_err());
+    let pair = |v| read_tunings(tuning_rows(&[CLASS, v]));
     let second = AbilityTuningValues {
         tag_index: 5,
         ..CLASS
     };
+    assert_eq!(pair(CLASS), Err(Error::Value));
     assert_eq!(pair(second).unwrap(), [CLASS, second]);
+    let reject = |v| assert_eq!(pair(v), Err(Error::Value), "{v:?}");
     for tag_index in [0, 16384, u32::MAX] {
-        assert!(
-            pair(AbilityTuningValues {
-                tag_index,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            tag_index,
+            ..second
+        });
     }
     for class_net_guid in [1, 127, 128, 16385, u32::MAX] {
-        assert!(
-            pair(AbilityTuningValues {
-                class_net_guid,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            class_net_guid,
+            ..second
+        });
     }
     for float_value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-        assert!(
-            pair(AbilityTuningValues {
-                float_value,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            float_value,
+            ..second
+        });
     }
     for type_code in 4..8 {
-        assert!(
-            pair(AbilityTuningValues {
-                type_code,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            type_code,
+            ..second
+        });
     }
-    assert!(read(array(0, [])).is_err());
-    assert!(read(array(1, [(1, tuning(CLASS))])).is_err());
-    assert!(read(array(2, [(0, tuning(CLASS))])).is_err());
+    for w in [
+        array(0, []),
+        array(1, [(1, tuning(CLASS))]),
+        array(2, [(0, tuning(CLASS))]),
+    ] {
+        assert_eq!(read_tunings(w), Err(Error::Layout));
+    }
     for count in [19, 20] {
-        let w = array(
-            count,
-            (0..count).map(|i| {
-                (
-                    i,
-                    tuning(AbilityTuningValues {
-                        tag_index: 1 + i,
-                        ..CLASS
-                    }),
-                )
-            }),
+        let items: Vec<_> = (1..=count)
+            .map(|tag_index| AbilityTuningValues { tag_index, ..CLASS })
+            .collect();
+        assert_eq!(
+            read_tunings(tuning_rows(&items)),
+            if count == 19 {
+                Ok(items)
+            } else {
+                Err(Error::Layout)
+            }
         );
-        assert_eq!(read(w).is_ok(), count == 19);
     }
     for offset in [32, 196] {
         let mut w = array(1, [(0, tuning(CLASS))]);
         w[offset + 8..offset + 16].fill(false);
-        assert!(read(w).is_err());
+        assert!(read_tunings(w).is_err());
     }
 }
 
 #[test]
 fn tuning_layout_refuses_unmeasured_counts_and_contradictory_members() {
-    let base = AbilityTuningValues {
-        type_code: 0,
-        bool_value: false,
-        class_net_guid: 0,
-        ..CLASS
-    };
     for v in [
-        AbilityTuningValues {
-            int_value: 1,
-            ..base
-        },
-        AbilityTuningValues {
-            float_value: 0.5,
-            ..base
-        },
-        AbilityTuningValues {
-            class_net_guid: 129,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 1,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 1,
-            int_value: -1,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 2,
-            bool_value: true,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 2,
-            float_value: -0.,
-            ..base
-        },
-        AbilityTuningValues {
-            int_value: 1,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            class_net_guid: 0,
-            ..CLASS
-        },
+        values(130, 0, false, 1, 0., 0),
+        values(130, 0, false, 0, 0.5, 0),
+        values(130, 0, false, 0, 0., 129),
+        values(130, 1, false, 0, 0., 0),
+        values(130, 1, false, -1, 0., 0),
+        values(130, 2, true, 0, 0., 0),
+        values(130, 2, false, 0, -0., 0),
+        values(130, 3, true, 1, 0., 129),
+        values(130, 3, true, 0, 0., 0),
     ] {
-        let (raw, bits) = array(1, [(0, tuning(v))]).finish();
-        assert!(ability_tunings(&raw, bits).is_err(), "{v:?}");
+        assert_eq!(read_tunings(tuning_rows(&[v])), Err(Error::Value), "{v:?}");
     }
     for count in 1..=19 {
-        let (raw, bits) = array(
-            count,
-            (0..count).map(|i| {
-                (
-                    i,
-                    tuning(AbilityTuningValues {
-                        tag_index: 5 + i,
-                        ..base
-                    }),
-                )
-            }),
-        )
-        .finish();
+        let items: Vec<_> = (5..5 + count)
+            .map(|tag| values(tag, 0, false, 0, 0., 0))
+            .collect();
+        let result = read_tunings(tuning_rows(&items));
         assert_eq!(
-            ability_tunings(&raw, bits).is_ok(),
-            matches!(count, 1..=7 | 9 | 10 | 14 | 19)
+            result,
+            match count {
+                1..=7 | 9 | 10 | 14 | 19 => Ok(items),
+                _ => Err(Error::Layout),
+            }
         );
     }
 }

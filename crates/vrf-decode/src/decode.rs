@@ -103,7 +103,7 @@ impl DecodedValue {
 }
 
 /// Decode failure. Non-fatal: the field stays as raw_bits only.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
     #[error("bit read error: {0}")]
     BitIo(#[from] vrf_bitio::BitError),

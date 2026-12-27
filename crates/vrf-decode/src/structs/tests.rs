@@ -1,37 +1,36 @@
 //! Pinned fixtures with expected values from an independent parser.
 
 use super::*;
-use crate::test_bits::hex;
+use crate::test_bits::{array, field, hex};
+use StructBlobError as E;
 use vrf_bitio::BitReader;
 use vrf_testkit::{BitWrite, BitWriter};
 
-/// `BombGameState_C` on build 13.01: RoundResults members at 93..=96.
-fn bomb_game_state_1301() -> Vec<Option<&'static str>> {
-    let mut d = vec![None; 98];
-    d[92] = Some("RoundResults");
-    d[93] = Some("WinningTeam");
-    d[94] = Some("WinningTeamRole");
-    d[95] = Some("RoundResult");
-    d[96] = Some("EliminatedTeams");
-    d[97] = Some("EliminatedTeams");
-    // Handle 50 is the match-winner scalar, NOT a RoundResults member; it
-    // shares the name, so a search by name could land here.
+fn legacy_results(parent: usize) -> Vec<Option<&'static str>> {
+    let mut d = vec![None; parent + 6];
+    // The match scalar shares the name of a per-round field.
     d[50] = Some("WinningTeam");
+    d[parent..].copy_from_slice(
+        &[
+            "RoundResults",
+            "WinningTeam",
+            "WinningTeamRole",
+            "RoundResult",
+            "EliminatedTeams",
+            "EliminatedTeams",
+        ]
+        .map(Some),
+    );
     d
 }
 
-/// `BombGameState_C` on 13.02 has RoundResults members at 81..=84.
+fn bomb_game_state_1301() -> Vec<Option<&'static str>> {
+    legacy_results(92)
+}
+
 fn bomb_game_state_1302() -> Vec<Option<&'static str>> {
-    let mut d = vec![None; 86];
-    d[80] = Some("RoundResults");
-    d[81] = Some("WinningTeam");
-    d[82] = Some("WinningTeamRole");
-    d[83] = Some("RoundResult");
-    d[84] = Some("EliminatedTeams");
-    d[85] = Some("EliminatedTeams");
-    d[50] = Some("WinningTeam");
-    d[52] = Some("TeamStates");
-    d[53] = Some("TeamStates");
+    let mut d = legacy_results(80);
+    d[52..=53].fill(Some("TeamStates"));
     d
 }
 
@@ -75,13 +74,6 @@ fn owner_exclusive_player_info() -> Vec<Option<&'static str>> {
     d
 }
 
-/// A reader over a whole pinned blob: every one is a whole number of bytes.
-fn reader(data: &[u8]) -> BitReader<'_> {
-    BitReader::with_bit_len(data, data.len() as u64 * 8).unwrap()
-}
-
-// -- RoundResults ---------------------------------------------------------
-
 /// Round zero with the respective 13.01 and 13.02 member declarations.
 const ROUND_RESULTS_1301: &str =
     "0202bcc208000000a4cac800000000007c0d028c00c2800202c420250400000000";
@@ -110,7 +102,7 @@ fn round_results_rows_decode_to_the_pinned_values() {
         ),
     ] {
         let data = hex(digits);
-        let results = decode_round_results(&mut reader(&data), declared).unwrap();
+        let results = decode_round_results(&mut BitReader::new(&data), declared).unwrap();
         let want = RoundResult {
             round_number,
             winning_team: Some(team.to_owned()),
@@ -158,26 +150,19 @@ fn round_results_1309_decodes_nested_team_results_and_rejects_renamed_member() {
     assert_eq!(results, [want]);
     assert_eq!(reader.bits_remaining(), 0);
 
-    // A name drift inside the nested array must not silently emit plausible
-    // team outcomes. The raw parent survives the error in the export sink.
     let mut renamed = bomb_game_state_1309();
     renamed[88] = Some("UnexpectedTeamRole");
     let mut reader = BitReader::with_bit_len(&data, 761).unwrap();
-    assert!(matches!(
+    assert_eq!(
         decode_round_results(&mut reader, &renamed),
-        Err(StructBlobError::UnsupportedMember {
+        Err(E::UnsupportedMember {
+            name: "UnexpectedTeamRole".into(),
             handle: 88,
             context: "TeamResults",
-            ..
         })
-    ));
+    );
 }
 
-/// Bytes under the other build's declaration, or under none, FAIL by the
-/// first member's handle rather than return an empty vector: that is how a
-/// whole build's missing match scores looked like a clean export. The decoder
-/// is keyed on the declaration, and there is no safe fallback set of handle
-/// numbers to guess with.
 #[test]
 fn round_results_under_another_declaration_name_the_undeclared_handle() {
     for (digits, declared, handle) in [
@@ -186,60 +171,53 @@ fn round_results_under_another_declaration_name_the_undeclared_handle() {
         (ROUND_RESULTS_1301, Vec::new(), 93),
     ] {
         let data = hex(digits);
-        let err = decode_round_results(&mut reader(&data), &declared).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                StructBlobError::UndeclaredHandle { handle: h, context: "RoundResults" } if h == handle
-            ),
-            "expected an undeclared-handle error naming handle {handle}, got {err:?}"
+        assert_eq!(
+            decode_round_results(&mut BitReader::new(&data), &declared),
+            Err(E::UndeclaredHandle {
+                handle,
+                context: "RoundResults"
+            })
         );
     }
 }
 
-/// A handle that IS declared, under a name with no arm, names itself in the
-/// error. This is the shape a renamed or added member takes.
 #[test]
 fn round_results_unknown_member_name_is_reported_by_name() {
     let data = hex(ROUND_RESULTS_1301);
     let mut declared = bomb_game_state_1301();
     declared[93] = Some("WinningTeamV2");
-    let err = decode_round_results(&mut reader(&data), &declared).unwrap_err();
-    match err {
-        StructBlobError::UnsupportedMember { name, handle, .. } => {
-            assert_eq!(name, "WinningTeamV2");
-            assert_eq!(handle, 93);
-        }
-        other => panic!("expected UnsupportedMember, got {other:?}"),
-    }
+    assert_eq!(
+        decode_round_results(&mut BitReader::new(&data), &declared),
+        Err(E::UnsupportedMember {
+            name: "WinningTeamV2".into(),
+            handle: 93,
+            context: "RoundResults"
+        })
+    );
 }
 
-/// A 0-bit blob is an error for all three decoders: not even the element
-/// count is there. (The export path never hands a decoder zero bits.)
 #[test]
 fn a_zero_bit_blob_is_an_error_for_every_decoder() {
-    let eof = |err: StructBlobError| {
-        matches!(
-            err,
-            StructBlobError::BitIo(vrf_bitio::BitError::Eof {
-                position: 0,
-                length: 0,
-                requested: 8
-            })
-        )
-    };
-    let err = decode_round_results(&mut reader(&[]), &bomb_game_state_1301()).unwrap_err();
-    assert!(eof(err.clone()), "RoundResults: {err:?}");
-    let err = decode_round_infos(&mut reader(&[]), &owner_exclusive_player_info()).unwrap_err();
-    assert!(eof(err.clone()), "RoundInfos: {err:?}");
-    let err =
-        decode_team_economy_declared(&mut reader(&[]), &bomb_game_state_economy()).unwrap_err();
-    assert!(eof(err.clone()), "TeamEconomy: {err:?}");
+    let eof = E::BitIo(vrf_bitio::BitError::Eof {
+        position: 0,
+        length: 0,
+        requested: 8,
+    });
+    assert_eq!(
+        decode_round_results(&mut BitReader::new(&[]), &bomb_game_state_1301()).unwrap_err(),
+        eof
+    );
+    assert_eq!(
+        decode_round_infos(&mut BitReader::new(&[]), &owner_exclusive_player_info()).unwrap_err(),
+        eof
+    );
+    assert_eq!(
+        decode_team_economy_declared(&mut BitReader::new(&[]), &bomb_game_state_economy())
+            .unwrap_err(),
+        eof
+    );
 }
 
-// -- TeamEconomy and RoundInfos -------------------------------------------
-
-/// Each element carries the team reference and both loadout values.
 #[test]
 fn team_economy_rows_decode_to_the_pinned_values() {
     let spawn = "0402722021047440000000007640000000000004722025047440000000007640000000000000";
@@ -263,15 +241,14 @@ fn team_economy_rows_decode_to_the_pinned_values() {
             .collect();
         let data = hex(digits);
         assert_eq!(
-            decode_team_economy_declared(&mut reader(&data), &bomb_game_state_economy()).unwrap(),
+            decode_team_economy_declared(&mut BitReader::new(&data), &bomb_game_state_economy())
+                .unwrap(),
             want,
             "{digits}"
         );
     }
 }
 
-/// Three players' first RoundInfos row, all at t=91927ms (actors 196, 184 and
-/// 240): round 0, nothing at its start, then end-of-round money and loadout.
 const ROUND_INFOS: [(&str, i32, i32); 3] = [
     (
         "020252400000000054400000000056400000000058406c0700005a40000000000000",
@@ -302,371 +279,280 @@ fn round_infos_rows_decode_to_the_pinned_values() {
             end_of_round_loadout_value: Some(end_loadout),
         };
         let data = hex(digits);
-        let results = decode_round_infos(&mut reader(&data), &owner_exclusive_player_info());
+        let results =
+            decode_round_infos(&mut BitReader::new(&data), &owner_exclusive_player_info());
         assert_eq!(results.unwrap(), [want], "{digits}");
     }
 }
 
-// -- The fields-per-element cap -------------------------------------------
-
-/// The framing module's `MAX_FIELDS_PER_ELEMENT`, repeated rather than
-/// imported on purpose: a changed cap must fail the boundary tests.
-const MAX_FIELDS_PER_ELEMENT: u32 = 8;
-
-/// A declaration naming `n` consecutive handles from 40 `RoundNumber`, so one
-/// element can carry `n` fields without repeating a handle.
-fn round_number_at_n_handles(n: u32) -> Vec<Option<&'static str>> {
-    let mut d = vec![None; 40];
-    d.resize(40 + n as usize, Some("RoundNumber"));
-    d
+fn check<T>(bits: &BitWriter, remaining: u64, read: impl FnOnce(&mut BitReader<'_>) -> T) -> T {
+    let (raw, len) = bits.finish();
+    let mut reader = BitReader::with_bit_len(&raw, len.into()).unwrap();
+    let result = read(&mut reader);
+    assert_eq!(reader.bits_remaining(), remaining);
+    result
 }
 
-/// A `RoundInfos` blob whose single, correctly terminated element carries `n`
-/// 32-bit zero fields at handles 40, 41, ...
-fn round_infos_with_n_fields(n: u32) -> (Vec<u8>, u64) {
-    let mut bits = BitWriter::new();
-    bits.int_packed(1).int_packed(1); // one element, index 0
-    for handle in 40..40 + n {
-        bits.int_packed(handle + 1).int_packed(32).u32(0);
+fn round_info_fields(handles: impl IntoIterator<Item = u32>) -> BitWriter {
+    let mut row = BitWriter::new();
+    for h in handles {
+        field(&mut row, h, BitWriter::new().i32(0));
     }
-    bits.int_packed(0).int_packed(0); // field and element terminators
-    let (data, bit_len) = bits.finish();
-    (data, u64::from(bit_len))
+    row
 }
 
-/// MAX fields in one element must parse: the guard rejects only the MAX+1-th.
+fn repeated_number(n: u32, remaining: u64) -> Result<Vec<PlayerRoundInfo>> {
+    let mut names = vec![None; 40];
+    names.resize(40 + n as usize, Some("RoundNumber"));
+    let bits = array(1, [(0, round_info_fields(40..40 + n))]);
+    check(&bits, remaining, |r| decode_round_infos(r, &names))
+}
+
 #[test]
 fn round_infos_accepts_max_fields_per_element() {
-    let (bytes, bits) = round_infos_with_n_fields(MAX_FIELDS_PER_ELEMENT);
-    let mut r = BitReader::with_bit_len(&bytes, bits).unwrap();
-    let declared = round_number_at_n_handles(MAX_FIELDS_PER_ELEMENT);
-    let results = decode_round_infos(&mut r, &declared).unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].round_number, Some(0));
-}
-
-/// The MAX+1-th field is rejected as `TooManyFields`.
-#[test]
-fn round_infos_rejects_one_more_than_max_fields() {
-    let (bytes, bits) = round_infos_with_n_fields(MAX_FIELDS_PER_ELEMENT + 1);
-    let mut r = BitReader::with_bit_len(&bytes, bits).unwrap();
-    let declared = round_number_at_n_handles(MAX_FIELDS_PER_ELEMENT + 1);
-    let err = decode_round_infos(&mut r, &declared).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            StructBlobError::TooManyFields {
-                context: "RoundInfos"
-            }
-        ),
-        "expected TooManyFields, got {err:?}"
+    assert_eq!(
+        repeated_number(8, 0).unwrap(),
+        [PlayerRoundInfo {
+            round_number: Some(0),
+            ..Default::default()
+        }]
     );
 }
 
-/// A bit left after the array terminator is `NotFullyConsumed`, not dropped;
-/// the same blob without it decodes.
 #[test]
-fn a_bit_after_the_array_terminator_is_not_fully_consumed() {
-    for extra in [false, true] {
-        let mut bits = BitWriter::new();
-        bits.int_packed(1).int_packed(1); // one element, index 0
-        bits.int_packed(41).int_packed(32).u32(0);
-        bits.int_packed(0).int_packed(0); // field and element terminators
-        if extra {
-            bits.bit(false);
-        }
-        let (data, bit_len) = bits.finish();
-        let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
-        let result = decode_round_infos(&mut r, &owner_exclusive_player_info());
-        if extra {
-            let err = result.unwrap_err();
-            assert!(
-                matches!(err, StructBlobError::NotFullyConsumed { remaining: 1 }),
-                "expected NotFullyConsumed, got {err:?}"
-            );
-        } else {
-            assert_eq!(result.unwrap().len(), 1);
-        }
-    }
+fn round_infos_rejects_one_more_than_max_fields() {
+    // The ninth header was consumed, its value and both terminators remain.
+    assert_eq!(
+        repeated_number(9, 48),
+        Err(E::TooManyFields {
+            context: "RoundInfos"
+        })
+    );
 }
 
-/// Each shared framing failure keeps its name and fields (cap 128).
+fn round_infos(bits: &BitWriter, remaining: u64) -> Result<Vec<PlayerRoundInfo>> {
+    check(bits, remaining, |r| {
+        decode_round_infos(r, &owner_exclusive_player_info())
+    })
+}
+
+#[test]
+fn a_bit_after_the_array_terminator_is_not_fully_consumed() {
+    let mut bits = array(1, [(0, round_info_fields([40]))]);
+    assert_eq!(round_infos(&bits, 0).unwrap().len(), 1);
+    bits.bit(false);
+    assert_eq!(
+        round_infos(&bits, 1),
+        Err(E::NotFullyConsumed { remaining: 1 })
+    );
+}
+
 #[test]
 fn framing_failures_reach_the_caller_as_their_own_variant() {
     for (packed, expected) in [
-        (&[129][..], "ArrayCountTooLarge { count: 129, max: 128 }"),
-        (&[1, 4], "IndexOutOfBounds { index: 3, count: 1 }"),
+        (
+            &[129][..],
+            E::ArrayCountTooLarge {
+                count: 129,
+                max: 128,
+            },
+        ),
+        (&[1, 4], E::IndexOutOfBounds { index: 3, count: 1 }),
         (
             &[1, 1, 41, 32],
-            "PayloadTooLarge { bits: 32, remaining: 0 }",
+            E::PayloadTooLarge {
+                bits: 32,
+                remaining: 0,
+            },
         ),
     ] {
         let mut bits = BitWriter::new();
         for &v in packed {
             bits.int_packed(v);
         }
-        let (data, bit_len) = bits.finish();
-        let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
-        let err = decode_round_infos(&mut r, &owner_exclusive_player_info()).unwrap_err();
-        assert_eq!(format!("{err:?}"), expected);
+        assert_eq!(round_infos(&bits, 0), Err(expected));
     }
 }
 
-// -- Repeated elements and members ----------------------------------------
-
-/// One `RoundInfos` element with index `index` whose members are the given
-/// handles, each a 32-bit zero.
-fn round_info_element(bits: &mut BitWriter, index: u32, handles: &[u32]) {
-    bits.int_packed(index + 1);
-    for &handle in handles {
-        bits.int_packed(handle + 1).int_packed(32).u32(0);
-    }
-    bits.int_packed(0);
-}
-
-/// Decode a two-element `RoundInfos` blob with these `(index, handles)`.
 fn decode_two_round_infos(
     elements: [(u32, &[u32]); 2],
-) -> std::result::Result<Vec<PlayerRoundInfo>, StructBlobError> {
-    let mut bits = BitWriter::new();
-    bits.int_packed(2);
-    for (index, handles) in elements {
-        round_info_element(&mut bits, index, handles);
-    }
-    bits.int_packed(0);
-    let (data, bit_len) = bits.finish();
-    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
-    decode_round_infos(&mut r, &owner_exclusive_player_info())
+    remaining: u64,
+) -> Result<Vec<PlayerRoundInfo>> {
+    let rows = elements.map(|(index, handles)| (index, round_info_fields(handles.iter().copied())));
+    round_infos(&array(2, rows), remaining)
 }
 
-/// An index sent twice would export two rows for one round.
 #[test]
 fn a_repeated_element_index_is_an_error() {
-    let err = decode_two_round_infos([(1, &[40]), (1, &[40])])
-        .expect_err("a repeated index must not decode as two rows");
     assert_eq!(
-        format!("{err:?}"),
-        "DuplicateIndex { index: 1, context: \"RoundInfos\" }"
+        decode_two_round_infos([(1, &[40]), (1, &[40])], 64),
+        Err(E::DuplicateIndex {
+            index: 1,
+            context: "RoundInfos"
+        })
     );
 }
 
-/// Indices need not ascend: only a repeat is refused.
 #[test]
 fn descending_element_indices_are_accepted() {
-    let rows = decode_two_round_infos([(1, &[40]), (0, &[40])]).unwrap();
+    let rows = decode_two_round_infos([(1, &[40]), (0, &[40])], 0).unwrap();
     assert_eq!(rows.iter().map(|r| r.index).collect::<Vec<_>>(), [1, 0]);
 }
 
-/// A member sent twice would let the second value overwrite the first.
 #[test]
 fn a_repeated_member_handle_is_an_error() {
-    let err = decode_two_round_infos([(0, &[40, 41, 40]), (1, &[40])])
-        .expect_err("a repeated member must not overwrite the earlier value");
     assert_eq!(
-        format!("{err:?}"),
-        "DuplicateMember { name: \"RoundNumber\", handle: 40, context: \"RoundInfos\" }"
+        decode_two_round_infos([(0, &[40, 41, 40]), (1, &[40])], 80),
+        Err(E::DuplicateMember {
+            name: "RoundNumber".into(),
+            handle: 40,
+            context: "RoundInfos"
+        })
     );
 }
 
-/// The same handle in a later element is a new element's member, not a repeat.
 #[test]
 fn a_member_repeats_across_elements_without_error() {
-    let rows = decode_two_round_infos([(0, &[40, 41]), (1, &[40, 41])]).unwrap();
-    assert_eq!(rows.len(), 2);
+    let rows = decode_two_round_infos([(0, &[40, 41]), (1, &[40, 41])], 0).unwrap();
+    assert_eq!(
+        rows,
+        [0, 1].map(|index| PlayerRoundInfo {
+            index,
+            round_number: Some(0),
+            start_of_round_money: Some(0),
+            ..Default::default()
+        })
+    );
 }
 
-/// `EliminatedTeams` is one name at two handles, so repeats are keyed on the
-/// handle: both may arrive in one element.
 #[test]
 fn both_eliminated_teams_handles_may_arrive_together() {
-    let mut bits = BitWriter::new();
-    bits.int_packed(1).int_packed(1);
-    bits.int_packed(97).int_packed(8).u8(0); // handle 96
-    bits.int_packed(98).int_packed(8).u8(0); // handle 97
-    bits.int_packed(0).int_packed(0);
-    let (data, bit_len) = bits.finish();
-    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
-    assert_eq!(
-        decode_round_results(&mut r, &bomb_game_state_1301())
-            .unwrap()
-            .len(),
-        1
-    );
+    let mut row = BitWriter::new();
+    for h in [96, 97] {
+        field(&mut row, h, BitWriter::new().u8(0));
+    }
+    assert_eq!(result(row, 0).unwrap(), [RoundResult::default()]);
 }
 
-// -- Unknown enum values --------------------------------------------------
-
-/// One element carrying a single member at `handle`, whose payload window is
-/// `payload`.
-fn one_member_bits(handle: u32, payload: &[bool]) -> (Vec<u8>, u64) {
-    let mut bits = BitWriter::new();
-    bits.int_packed(1).int_packed(1); // one element, index 0
-    bits.int_packed(handle + 1).int_packed(payload.len() as u32);
-    bits.extend_bits(payload);
-    bits.int_packed(0).int_packed(0); // end of element, end of array
-    let (data, bit_len) = bits.finish();
-    (data, u64::from(bit_len))
+fn result(row: BitWriter, remaining: u64) -> Result<Vec<RoundResult>> {
+    check(&array(1, [(0, row)]), remaining, |r| {
+        decode_round_results(r, &bomb_game_state_1301())
+    })
 }
 
-/// [`one_member_bits`] with a `width`-bit window holding `value` (zero past its
-/// 32 bits).
-fn one_member(handle: u32, value: u32, width: u32) -> (Vec<u8>, u64) {
-    one_member_bits(handle, BitWriter::new().bits(u64::from(value), width))
+fn one_field(handle: u32, payload: &[bool]) -> BitWriter {
+    let mut row = BitWriter::new();
+    field(&mut row, handle, payload);
+    row
 }
 
-/// An `AresTeamRole` value outside the declared variants is `UnknownEnumValue`,
-/// not an absent field.
+fn invalid_enum(handle: u32, value: u8, width: u32) -> E {
+    result(
+        one_field(handle, BitWriter::new().bits(value.into(), width)),
+        16,
+    )
+    .unwrap_err()
+}
+
 #[test]
 fn round_results_unknown_team_role_is_an_error_not_an_absent_field() {
-    // Handle 94 is WinningTeamRole on 13.01. Role 7 is past RoleCount (5).
-    let (data, bit_len) = one_member(94, 7, 3);
-    let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-    let err = decode_round_results(&mut r, &bomb_game_state_1301())
-        .expect_err("an unknown role must not decode as an absent field");
-    assert!(
-        matches!(
-            err,
-            StructBlobError::UnknownEnumValue {
-                enum_name: "AresTeamRole",
-                value: 7,
-                ..
-            }
-        ),
-        "got {err:?}"
+    assert_eq!(
+        invalid_enum(94, 7, 3),
+        E::UnknownEnumValue {
+            enum_name: "AresTeamRole",
+            value: 7,
+            context: "RoundResults"
+        }
     );
 }
 
-/// The same for `AresRoundOutcome`, whose declared range is 0..=7, so an
-/// unknown value needs a four-bit payload.
 #[test]
 fn round_results_unknown_outcome_is_an_error_not_an_absent_field() {
-    // Handle 95 is RoundResult on 13.01. Outcome 8 is past Invalid (7).
-    let (data, bit_len) = one_member(95, 8, 4);
-    let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-    let err = decode_round_results(&mut r, &bomb_game_state_1301())
-        .expect_err("an unknown outcome must not decode as an absent field");
-    assert!(
-        matches!(
-            err,
-            StructBlobError::UnknownEnumValue {
-                enum_name: "AresRoundOutcome",
-                value: 8,
-                ..
-            }
-        ),
-        "got {err:?}"
+    assert_eq!(
+        invalid_enum(95, 8, 4),
+        E::UnknownEnumValue {
+            enum_name: "AresRoundOutcome",
+            value: 8,
+            context: "RoundResults"
+        }
     );
 }
 
 #[test]
 fn round_results_zero_width_enum_is_an_error_not_an_absent_field() {
-    let (data, bit_len) = one_member(94, 0, 0);
-    let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-    let err = decode_round_results(&mut r, &bomb_game_state_1301())
-        .expect_err("a declared enum field with no payload cannot become absent");
-    assert!(
-        matches!(
-            err,
-            StructBlobError::InvalidEnumWidth {
-                bits: 0,
-                context: "RoundResults",
-                ..
-            }
-        ),
-        "got {err:?}"
+    assert_eq!(
+        invalid_enum(94, 0, 0),
+        E::InvalidEnumWidth {
+            name: "WinningTeamRole".into(),
+            bits: 0,
+            context: "RoundResults"
+        }
     );
 }
 
 #[test]
 fn struct_fname_rejects_a_negative_instance_number() {
-    // WinningTeam (handle 93 on 13.01) as an inline "Blue" with instance -1.
-    let (data, bit_len) = one_member_bits(93, BitWriter::new().bit(false).fstring("Blue").i32(-1));
-    let mut reader = BitReader::with_bit_len(&data, bit_len).unwrap();
-    let err = decode_round_results(&mut reader, &bomb_game_state_1301())
-        .expect_err("the struct decoder must propagate invalid FName numbers");
-    assert!(
-        matches!(
-            err,
-            StructBlobError::Decode(crate::DecodeError::InvalidFNameNumber { number: -1 })
-        ),
-        "got {err:?}"
+    let row = one_field(93, BitWriter::new().bit(false).fstring("Blue").i32(-1));
+    assert_eq!(
+        result(row, 16),
+        Err(E::Decode(crate::DecodeError::InvalidFNameNumber {
+            number: -1
+        }))
     );
 }
 
-// -- Field windows the member did not consume -----------------------------
-
-/// A member that reads less than its declared window fails
-/// (`MemberNotFullyConsumed`) instead of exporting the part it read: the
-/// 64-bit `EndOfRoundMoney` whose first 32 bits say 1900.
 #[test]
 fn round_infos_member_that_underreads_its_window_is_an_error() {
-    // Handle 43 is EndOfRoundMoney; 64 declared bits against a 32-bit Int32.
-    let (data, bit_len) = one_member(43, 1900, 64);
-    let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-    let err = decode_round_infos(&mut r, &owner_exclusive_player_info())
-        .expect_err("half-read money must not export as a value");
-    match &err {
-        StructBlobError::MemberNotFullyConsumed {
-            name,
-            declared,
-            remaining,
-            ..
-        } => {
-            assert_eq!(name, "EndOfRoundMoney");
-            assert_eq!(*declared, 64);
-            assert_eq!(*remaining, 32);
-        }
-        other => panic!("expected MemberNotFullyConsumed, got {other:?}"),
-    }
+    let row = one_field(43, BitWriter::new().bits(1900, 64));
+    assert_eq!(
+        round_infos(&array(1, [(0, row)]), 16),
+        Err(E::MemberNotFullyConsumed {
+            name: "EndOfRoundMoney".into(),
+            handle: 43,
+            declared: 64,
+            remaining: 32,
+            context: "RoundInfos"
+        })
+    );
 }
 
-/// TeamEconomy declares its team pointer as hardcoded FName `241` and
-/// reports a leftover under `ReplicationId`, the name that reaches the
-/// manifest's struct-blob error. Handles as 12.05 declares them (53).
 #[test]
 fn team_economy_replication_id_that_underreads_is_reported_by_its_label() {
     let mut names = [None; 56];
     names[53] = Some("241");
-    // 16 declared bits; the one-byte IntPacked 2 reads 8 of them.
-    let (data, bit_len) = one_member(53, 4, 16);
-    let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-    match decode_team_economy_declared(&mut r, &names).unwrap_err() {
-        StructBlobError::MemberNotFullyConsumed {
-            name,
-            handle,
-            declared,
-            remaining,
-            ..
-        } => assert_eq!(
-            (name.as_str(), handle, declared, remaining),
-            ("ReplicationId", 53, 16, 8)
-        ),
-        other => panic!("expected MemberNotFullyConsumed, got {other:?}"),
-    }
+    let row = one_field(53, BitWriter::new().u16(4));
+    let error = check(&array(1, [(0, row)]), 16, |r| {
+        decode_team_economy_declared(r, &names)
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        E::MemberNotFullyConsumed {
+            name: "ReplicationId".into(),
+            handle: 53,
+            declared: 16,
+            remaining: 8,
+            context: "TeamEconomy"
+        }
+    );
 }
 
 #[test]
 fn distinct_handles_cannot_silently_replace_the_same_typed_slot() {
-    // The outer WinningTeam scalar and the array's member share their name.
-    // Seeing both in one element must not turn a Red result into a Blue one.
-    let mut bits = BitWriter::new();
-    bits.int_packed(1).int_packed(1);
+    let mut row = BitWriter::new();
     for (handle, team) in [(50, "Red"), (93, "Blue")] {
-        let mut value = BitWriter::new();
-        value.bit(false).fstring(team).i32(0);
-        bits.int_packed(handle + 1)
-            .int_packed(value.len() as u32)
-            .extend_bits(&value);
+        field(
+            &mut row,
+            handle,
+            BitWriter::new().bit(false).fstring(team).i32(0),
+        );
     }
-    bits.int_packed(0).int_packed(0);
-    let (data, bit_len) = bits.finish();
-    let mut r = BitReader::with_bit_len(&data, u64::from(bit_len)).unwrap();
-    assert!(matches!(
-        decode_round_results(&mut r, &bomb_game_state_1301()),
-        Err(StructBlobError::DuplicateMember {
+    assert_eq!(
+        result(row, 16),
+        Err(E::DuplicateMember {
+            name: "WinningTeam".into(),
             handle: 93,
-            context: "RoundResults",
-            ..
+            context: "RoundResults"
         })
-    ));
+    );
 }

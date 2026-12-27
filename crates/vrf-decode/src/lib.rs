@@ -117,10 +117,27 @@ pub use overlay::{
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
 
-/// Hex fixtures for array, effect and struct-blob tests.
-#[cfg(all(test, any(feature = "array", feature = "effect", feature = "structs")))]
+#[cfg(test)]
 pub(crate) mod test_bits {
-    /// Bytes from hex digits; whitespace between them is ignored.
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    pub(crate) fn array(count: u32, rows: impl IntoIterator<Item = (u32, BitWriter)>) -> BitWriter {
+        let mut w = BitWriter::new();
+        w.int_packed(count);
+        for (index, fields) in rows {
+            w.int_packed(index + 1).extend_bits(&fields).int_packed(0);
+        }
+        w.int_packed(0);
+        w
+    }
+
+    pub(crate) fn field(w: &mut BitWriter, handle: u32, bits: &[bool]) {
+        w.int_packed(handle + 1)
+            .int_packed(bits.len() as u32)
+            .extend_bits(bits);
+    }
+
+    #[cfg(any(feature = "array", feature = "effect", feature = "structs"))]
     pub(crate) fn hex(digits: &str) -> Vec<u8> {
         let clean: Vec<u8> = digits
             .bytes()

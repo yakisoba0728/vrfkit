@@ -26,7 +26,7 @@ pub use round_results::{
 pub use team_economy::{TeamEconomyUpdate, decode_team_economy_declared};
 
 /// Errors that can occur while decoding a struct-array blob.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StructBlobError {
     #[error("bit read: {0}")]
     BitIo(#[from] vrf_bitio::BitError),
