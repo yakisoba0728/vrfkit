@@ -23,16 +23,24 @@
 //! [`firing`] checks shot references and every projectile direction.
 //! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
-//! timestamp order.
+//! timestamp order. Histories that join by time reject a summary with a
+//! non-finite frame time. The low-level reader retains the original rows.
 
-// A builder mutates its own evidence. Run the callback only while healthy,
-// including when a consumer keeps sending events after a failure.
+// Preserve the first callback error through completion.
 macro_rules! checked_observation {
     ($builder:ident, $operation:expr) => {{
         let result = $builder.error.map_or_else(|| $operation, Err);
         $builder.error = result.err();
         result
     }};
+}
+
+fn check_clock<E>(first: Option<E>, non_finite_times: u64, clock_error: E) -> Result<(), E> {
+    match first {
+        Some(error) => Err(error),
+        None if non_finite_times != 0 => Err(clock_error),
+        None => Ok(()),
+    }
 }
 
 pub mod abilities;

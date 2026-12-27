@@ -287,6 +287,8 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("score layout not measured on this branch")]
     Unsupported,
     #[error("both damage wire routes are required for score comparisons")]
@@ -351,9 +353,7 @@ impl Builder {
     /// Compare against the counters in this read's own main stream. The
     /// caller selects the baseline explicitly, independently of file length.
     pub fn finish(mut self, replay: &ReplaySummary, origin: Origin) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let counts = replay.wire_counts.as_ref().ok_or(Error::MissingWire)?;
         if !self.stream.complete(replay, origin)
             || Self::WIRE_ROUTES.iter().any(|&r| {

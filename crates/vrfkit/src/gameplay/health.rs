@@ -214,6 +214,8 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("health call layout not measured on this branch")]
     Unsupported,
     #[error("health wire routes were not all selected")]
@@ -351,9 +353,7 @@ impl Builder {
         mut self,
         replay: &ReplaySummary,
     ) -> Result<(History, Actors), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let counts = replay.wire_counts.as_ref().ok_or(Error::MissingWire)?;
         if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
             || self.fields != replay.field_rows

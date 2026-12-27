@@ -137,6 +137,8 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("gameplay effect observations were not enabled")]
     MissingWire,
     #[error("incomplete or inconsistent gameplay effect callbacks")]
@@ -258,9 +260,7 @@ impl Builder {
     ///
     /// Rejects missing callbacks, missing routes or conflicting definitions.
     pub fn finish(mut self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let counts = replay
             .wire_counts
             .as_ref()

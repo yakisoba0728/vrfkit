@@ -106,9 +106,7 @@ impl SnapshotBuilder {
     }
 
     pub fn finish(self, summary: &CheckpointSummary) -> Result<Snapshot, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::super::check_clock(self.error, summary.non_finite_frame_times, Error::Clock)?;
         if !self.matches(&summary.metadata)
             || !self.population.stream.covers(
                 summary.field_rows,

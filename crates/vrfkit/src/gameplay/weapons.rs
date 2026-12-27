@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unmeasured weapon branch")]
     Unsupported,
     #[error("missing, repeated or inconsistent weapon observations")]
@@ -264,9 +266,7 @@ impl Builder {
     }
 
     pub fn finish(mut self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(e) = self.error {
-            return Err(e);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         if !self.stream.complete(replay, Origin::FirstWrite) {
             return Err(Error::Incomplete);
         }

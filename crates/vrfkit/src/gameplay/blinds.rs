@@ -33,6 +33,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unmeasured blind branch")]
     Unsupported,
     #[error("ActiveBlinds route was not enabled")]
@@ -274,9 +276,7 @@ impl Builder {
     }
 
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         if !self.population.stream.complete(replay, Origin::FirstWrite) {
             return Err(Error::Incomplete);
         }

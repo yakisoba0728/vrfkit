@@ -31,6 +31,8 @@ pub use vrf_decode::{FRotator, FVector};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unmeasured firing branch")]
     Unsupported,
     #[error("location play observations were not enabled")]
@@ -181,9 +183,7 @@ impl Builder {
     }
 
     pub fn finish(self, r: &ReplaySummary) -> Result<History, Error> {
-        if let Some(e) = self.error {
-            return Err(e);
-        }
+        super::check_clock(self.error, r.non_finite_frame_times, Error::Clock)?;
         let counts = r
             .wire_counts
             .as_ref()

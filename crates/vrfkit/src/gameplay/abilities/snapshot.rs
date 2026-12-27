@@ -248,11 +248,13 @@ impl SnapshotBuilder {
 
     /// Resolve only evidence from this snapshot, including later claims.
     pub fn finish(mut self, summary: &CheckpointSummary) -> Result<Snapshot> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::super::check_clock(self.error, summary.non_finite_frame_times, Error::Clock)?;
         let fields = summary.field_rows;
-        if !self.matches(&summary.metadata)
+        if self
+            .time
+            .zip(summary.frame_time_ms())
+            .is_some_and(|(row, frame)| row != frame)
+            || !self.matches(&summary.metadata)
             || !self
                 .stream
                 .covers(fields, summary.actor_rows, summary.packets)

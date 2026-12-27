@@ -1,6 +1,13 @@
 use super::*;
 
 fn saved(f: &Fixture) -> Result<Snapshot> {
+    snapshot_with(f, |_| {})
+}
+
+fn snapshot_with(
+    f: &Fixture,
+    adjust: impl FnOnce(&mut crate::CheckpointSummary),
+) -> Result<Snapshot> {
     let mut reader = SnapshotBuilder::new(&f.summary.metadata.header.replay_version.branch, 3)?;
     let mut summary = crate::gameplay::tests::empty_snapshot(3);
     summary.actor_rows = f.actors.len() as u64;
@@ -21,6 +28,7 @@ fn saved(f: &Fixture) -> Result<Snapshot> {
             },
         )?;
     }
+    adjust(&mut summary);
     reader.finish(&summary)
 }
 
@@ -226,5 +234,36 @@ fn location_destroyed_effect_presence_and_different_identities_are_separate() {
     assert_eq!(
         m.positions,
         [PositionMatch::DifferentCast, PositionMatch::MissingMain]
+    );
+}
+
+#[test]
+fn real_zero_clock_matches_but_a_non_finite_clock_on_either_side_is_refused() {
+    fn at_zero() -> Fixture {
+        let mut f = Fixture::new();
+        f.add(array(1, [(0, initial())]));
+        f.events = vec![round(0, 0)];
+        f.summary.frame_times = Some(crate::FrameTimeRange::at(0));
+        for row in &mut f.fields {
+            row.time_ms = 0;
+        }
+        f
+    }
+    let mut f = at_zero();
+    let saved = snapshot_with(&f, |s| s.frame_times = f.summary.frame_times).unwrap();
+    assert_eq!(
+        snapshot_with(&f, |s| s.non_finite_frame_times = 1),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        snapshot_with(&f, |s| s.frame_times = Some(crate::FrameTimeRange::at(1))),
+        Err(Error::Incomplete)
+    );
+    f.summary.non_finite_frame_times = 1;
+    assert_eq!(f.collect(), Err(Error::Clock));
+    let main = at_zero().collect().unwrap();
+    assert_eq!(
+        main.compare_snapshot(&saved).next().unwrap().positions,
+        [PositionMatch::Equal]
     );
 }

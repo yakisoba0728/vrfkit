@@ -33,6 +33,8 @@ pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum MatchError {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error(transparent)]
     Roster(#[from] RosterError),
     #[error(transparent)]
@@ -232,9 +234,7 @@ impl MatchBuilder {
     ///
     /// Rejects an earlier refusal, missing input or inconsistent joins.
     pub fn finish(self, replay: &ReplaySummary) -> Result<MatchSummary, MatchError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, MatchError::Clock)?;
         let branch = &replay.metadata.header.replay_version.branch;
         if self.branch.as_ref() != Some(branch)
             || self.events != replay.event_chunks

@@ -192,7 +192,7 @@ fn collect(change: &str) -> Result<Vec<Arena>, Error> {
     } else {
         BUILD
     };
-    builder.complete(build, n + u64::from(change == "count"), 4, 3)
+    builder.complete(build, n + u64::from(change == "count"), 4, 3, 0)
 }
 
 #[test]

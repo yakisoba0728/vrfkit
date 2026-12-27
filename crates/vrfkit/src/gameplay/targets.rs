@@ -175,6 +175,8 @@ impl History {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unmeasured target layout on this branch or stream")]
     Unsupported,
     #[error("missing or out-of-order target observations")]
@@ -264,6 +266,9 @@ impl Builder {
                 current.observe(layout, *records, &mut self.checkpoint_counts)?;
             }
             CheckpointEvent::Summary(summary) => {
+                if summary.non_finite_frame_times != 0 {
+                    return Err(Error::Clock);
+                }
                 let (id, current) = self.current.take().ok_or(Error::Incomplete)?;
                 let index = summary.metadata.identity.checkpoint_index;
                 self.fields = self
@@ -298,9 +303,7 @@ impl Builder {
     /// Reject incomplete input, ambiguous reuse, missing confirmations
     /// and inconsistent snapshots. Counts do not authenticate the input.
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         if self.layout.is_none()
             || self.current.is_some()
             || self.branch != replay.metadata.header.replay_version.branch

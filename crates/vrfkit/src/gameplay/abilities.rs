@@ -344,6 +344,8 @@ impl History {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error(transparent)]
     Health(#[from] health::Error),
     #[error("missing or inconsistent ability callbacks")]
@@ -537,9 +539,7 @@ impl Builder {
         mut self,
         replay: &ReplaySummary,
     ) -> Result<(History, super::actors::Actors, loadout::Loadout)> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let wire = replay.wire_counts.as_ref().ok_or(Error::Incomplete)?;
         if self.events != replay.event_chunks
             || !wire.routes.contains(Route::MultiContents)

@@ -184,6 +184,8 @@ pub struct History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("ultimate layout not measured on this branch")]
     Unsupported,
     #[error("missing or inconsistent main-stream evidence")]
@@ -236,9 +238,7 @@ impl Builder {
 
     /// Resolve native events only after both timelines are complete.
     pub fn finish(mut self, replay: &ReplaySummary, origin: Origin) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         if self.events != replay.event_chunks || !self.stream.complete(replay, origin) {
             return Err(Error::Incomplete);
         }

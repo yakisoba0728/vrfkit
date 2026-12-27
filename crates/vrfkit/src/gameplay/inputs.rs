@@ -90,6 +90,8 @@ pub struct InputSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InputTimelineError {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("input and inventory tracking requires InputCapture and MultiContents wire routes")]
     MissingWire,
     #[error("the branch has no measured inventory layout")]
@@ -369,9 +371,11 @@ impl InputTimeline {
     ///
     /// Returns the first observation error or rejects missing evidence.
     pub fn finish(self, replay: &ReplaySummary) -> Result<InputSummary, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(
+            self.error,
+            replay.non_finite_frame_times,
+            InputTimelineError::Clock,
+        )?;
         let counts = replay.wire_counts.as_ref().ok_or(Error::MissingWire)?;
         Self::require_routes(counts.routes)?;
         let complete = |route, n| {

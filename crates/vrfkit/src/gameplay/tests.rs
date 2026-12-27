@@ -129,9 +129,10 @@ fn failed_observations_survive_later_callbacks_and_completion() {
     };
     use crate::{ReplayEvent, ReplayReader};
 
-    let replay = ReplayReader
+    let mut replay = ReplayReader
         .read(&vrf_testkit::replay_preamble(), |_| Ok::<_, ()>(()))
         .unwrap();
+    replay.non_finite_frame_times = 1;
     let premature = ReplayEvent::Records(batch(&[], &[]));
     let valid = ReplayEvent::Metadata(&replay.metadata);
     macro_rules! check {
@@ -156,4 +157,67 @@ fn failed_observations_survive_later_callbacks_and_completion() {
     check!(weapons::Builder);
     check!(InputTimeline);
     check!(MatchBuilder);
+}
+
+#[test]
+fn invalid_frame_clocks_never_supply_gameplay_timestamps() {
+    use super::*;
+    let mut replay = ReplayReader
+        .read_with_options(
+            &vrf_testkit::replay_preamble(),
+            ReadOptions::default().with_wire_routes(crate::wire::Route::SUPPORTED),
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    replay.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+    replay.non_finite_frame_times = 1;
+    let metadata = ReplayEvent::Metadata(&replay.metadata);
+    macro_rules! check {
+        ($module:ident $(, $arg:expr)?) => {{
+            let mut builder = $module::Builder::default();
+            builder.observe(&metadata).unwrap();
+            assert_eq!(builder.finish(&replay $(, $arg)?).err(), Some($module::Error::Clock));
+        }};
+    }
+    check!(abilities);
+    check!(blinds);
+    check!(connections);
+    check!(economy);
+    check!(effects);
+    check!(firing);
+    check!(health);
+    check!(scores, scores::Origin::FirstWrite);
+    check!(targets);
+    check!(ultimates, ultimates::Origin::FirstWrite);
+    check!(weapons);
+    let mut input = InputTimeline::default();
+    input.observe(&metadata).unwrap();
+    assert_eq!(input.finish(&replay).err(), Some(InputTimelineError::Clock));
+    let mut game = MatchBuilder::default();
+    game.observe(&metadata).unwrap();
+    assert_eq!(game.finish(&replay).err(), Some(MatchError::Clock));
+    assert_eq!(
+        arenas::Builder::default().finish(&replay).err(),
+        Some(arenas::Error::Clock)
+    );
+    let branch = &replay.metadata.header.replay_version.branch;
+    let mut snapshot = empty_snapshot(0);
+    snapshot.non_finite_frame_times = 1;
+    assert_eq!(
+        arenas::Builder::default()
+            .finish_checkpoint(branch, &snapshot)
+            .err(),
+        Some(arenas::Error::Clock)
+    );
+    assert_eq!(
+        blinds::SnapshotBuilder::new(branch, 0)
+            .unwrap()
+            .finish(&snapshot)
+            .err(),
+        Some(blinds::Error::Clock)
+    );
+    let mut targets = targets::Builder::default();
+    targets.observe(&metadata).unwrap();
+    let end = ReplayEvent::Checkpoint(crate::CheckpointEvent::Summary(&snapshot));
+    assert_eq!(targets.observe(&end), Err(targets::Error::Clock));
 }

@@ -29,6 +29,8 @@ pub use super::counters::Position;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unsupported arena branch")]
     Branch,
     #[error("missing, duplicated or out-of-order arena observations")]
@@ -190,6 +192,7 @@ impl Builder {
             replay.field_rows,
             replay.actor_rows,
             replay.packets,
+            replay.non_finite_frame_times,
         )
     }
 
@@ -204,6 +207,7 @@ impl Builder {
             snapshot.field_rows,
             snapshot.actor_rows,
             snapshot.packets,
+            snapshot.non_finite_frame_times,
         )
     }
 
@@ -213,10 +217,9 @@ impl Builder {
         fields: u64,
         actors: u64,
         packets: u32,
+        non_finite_times: u64,
     ) -> Result<Vec<Arena>, Error> {
-        if let Some(err) = self.error {
-            return Err(err);
-        }
+        super::check_clock(self.error, non_finite_times, Error::Clock)?;
         let version = vrf_decode::measured_version(branch).ok_or(Error::Branch)?;
         let has_covers = !self.arenas.is_empty() || !self.children.is_empty();
         if has_covers

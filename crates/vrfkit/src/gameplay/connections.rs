@@ -32,6 +32,8 @@ use source::Source;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("unsupported connection layout")]
     Unsupported,
     #[error("incomplete main-stream observation")]
@@ -288,7 +290,8 @@ impl Builder {
     ///
     /// Rejects an earlier failure, incomplete input or inconsistent evidence.
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
-        self.error.map_or_else(|| self.source.finish(replay), Err)
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
+        self.source.finish(replay)
     }
 }
 
