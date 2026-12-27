@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 
+from export_scan import is_u32
 from hold_interactions import ACTIVE, POINTS
 from wire_bits import WireError
 
@@ -12,6 +13,7 @@ HELD, ACQUIRED = POINTS
 TIME = itemgetter("time_ms")
 ROW = itemgetter("physical_row_ordinal")
 SERIES = itemgetter("actor_net_guid", "field_name")
+WINDOW_MS = 50
 
 
 def group_payloads(events, uses):
@@ -41,9 +43,12 @@ def _check_pair(rows, previous, held, acquired, origin):
         return "invalid_operand"
     if len({r["field_name"] for r in rows}) != len(rows):
         return "timestamp_collision"
-    if len(rows) == 2 and (rows[0]["field_name"] != HELD or ROW(rows[1]) != ROW(rows[0])+1
-                           or rows[0]["packet_id"] > rows[1]["packet_id"]):
-        return "nonadjacent_pair"
+    if len(rows) == 2:
+        first, second = rows
+        if (first["field_name"] != HELD or ROW(second) != ROW(first) + 1
+                or any(not is_u32(first.get(key)) or not is_u32(second.get(key)) or first[key] != second[key]
+                       for key in ("packet_id", "channel_index"))):
+            return "nonadjacent_pair"
     if held is None or acquired is None or (origin and held != acquired):
         return "unseen_first_pair"
     if not 0 <= held <= 9 or acquired <= 0 or held > acquired:
@@ -54,8 +59,10 @@ def _check_pair(rows, previous, held, acquired, origin):
     return "decoded"
 
 
-def steps(writes):
-    """Union by owner and millisecond. Only a complete initial pair gets a zero origin."""
+def steps(writes, *, basis="conditional_zero"):
+    """Compare complete pairs from an assumed zero or use the first observed pair as a baseline."""
+    if basis not in ("conditional_zero", "first_write"):
+        raise ValueError("unknown ultimate counter basis")
     groups = defaultdict(list)
     for row in writes:
         if row["field_name"] in POINTS:
@@ -67,10 +74,11 @@ def steps(writes):
         seen = {r["field_name"]: r for r in rows}
         held = seen[HELD]["value"] if HELD in seen else previous and previous["held"]
         acquired = seen[ACQUIRED]["value"] if ACQUIRED in seen else previous and previous["acquired"]
-        origin = actor not in last
+        origin = actor not in last and basis == "conditional_zero"
         status = _check_pair(rows, prior, held, acquired, origin)
         record = dict(actor_net_guid=actor, time_ms=ms, first_row_ordinal=ROW(rows[0]),
-                      last_row_ordinal=ROW(rows[-1]), last_packet_id=rows[-1]["packet_id"],
+                      last_row_ordinal=ROW(rows[-1]), last_packet_id=rows[-1]["packet_id"], basis=basis,
+                      channel_index=rows[0].get("channel_index"), first_packet_id=rows[0]["packet_id"],
                       held_present=HELD in seen, acquired_present=ACQUIRED in seen,
                       held=held, acquired=acquired, status=status,
                       previous_row_ordinal=previous and previous["last_row_ordinal"],
@@ -135,7 +143,7 @@ class History:
                 "next_one_row_ordinal": through and ROW(through), "next_one_equal": plus_one,
                 "overshoot": exact and not plus_one}
 
-    def corroborate(self, actor, ms, *, delay=50):
+    def corroborate(self, actor, ms, *, delay=WINDOW_MS):
         """A false write at the boundary supersedes a prior true flag."""
         key = actor, ACTIVE
         series = self.series.get(key, ()) if key not in self.unordered else ()
@@ -143,15 +151,16 @@ class History:
         through = _last(series, ms)
         active = through["value"] if self._usable(through) else None
         starts = [ROW(r) for r in _within(series, ms, ms+delay) if self._usable(r) and r["value"]]
-        decreases = [r["first_row_ordinal"] for r in _within(self.decreases.get(actor, ()), ms, ms+50)]
-        return {"prior_flag": before["value"] if self._usable(before) else None,
+        decreases = [r["first_row_ordinal"] for r in _within(self.decreases.get(actor, ()), ms, ms+WINDOW_MS)]
+        return {"flag_window_ms": delay, "held_decrease_window_ms": WINDOW_MS,
+                "prior_flag": before["value"] if self._usable(before) else None,
                 "prior_flag_row_ordinal": before and ROW(before),
                 "flag_at_start": active, "flag_at_start_row_ordinal": through and ROW(through),
                 "true_row_ordinals": starts, "held_decrease_row_ordinals": decreases,
                 "corroborated": active is True or bool(starts)}
 
     def spans(self, events):
-        """Retain open intervals and every event associated with a sustained true flag."""
+        """Association includes the closing write. Active state ends immediately before it."""
         by_state = defaultdict(list)
         for event in events:
             if event["status"] == "decoded":
@@ -170,10 +179,13 @@ class History:
                 elif start is not None:
                     end = TIME(write) if usable else None
                     limit = end if usable else TIME(write)-1 if write else 0xFFFFFFFF
-                    matched = _within(by_state.get(actor, ()), TIME(start)-50, limit)
+                    matched = _within(by_state.get(actor, ()), TIME(start)-WINDOW_MS, limit)
                     yield dict(actor_net_guid=actor, start_ms=TIME(start), start_row_ordinal=ROW(start),
                                end_ms=end, end_row_ordinal=ROW(write) if usable else None,
                                interrupted=write is not None and not usable,
+                               association_lead_ms=WINDOW_MS, association_through_ms=limit if write else None,
+                               active_event_row_ordinals=[e["event_row_ordinal"] for e in matched
+                                                          if TIME(e) >= TIME(start) and TIME(e) != end],
                                event_row_ordinals=[e["event_row_ordinal"] for e in matched])
                     start = None
 

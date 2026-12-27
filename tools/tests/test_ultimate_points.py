@@ -9,7 +9,7 @@ from ultimate_points import ACQUIRED, ACTIVE, HELD, History, claims, steps
 
 def write(name, value, ms, i, actor=30, **extra):
     item = dict(field_name=name, value=value, time_ms=ms, physical_row_ordinal=i, packet_id=ms,
-                actor_net_guid=actor, status="decoded")
+                actor_net_guid=actor, channel_index=7, status="decoded")
     item.update(extra)
     return item
 
@@ -44,6 +44,20 @@ class BalanceTests(unittest.TestCase):
                 self.assertIsNone(c["grant"])
                 self.assertEqual(d["removed"], 1)
 
+    def test_first_write_basis_never_infers_an_initial_grant(self):
+        for acquired in (2, 9):
+            rows = [*pair(2, acquired), *pair(1, acquired + 2, 200, 3)]
+            initial, change = steps(rows, basis="first_write")
+            self.assertEqual(initial["status"], "decoded")
+            self.assertFalse(initial["zero_origin"])
+            self.assertIsNone(initial["grant"])
+            self.assertEqual((change["grant"], change["held_delta"], change["removed"]), (2, -1, 3))
+            assumed = next(steps(rows))
+            self.assertEqual(assumed["basis"], "conditional_zero")
+            self.assertEqual(assumed["grant"], 2 if acquired == 2 else None)
+        with self.assertRaisesRegex(ValueError, "basis"):
+            list(steps(rows, basis="inferred"))
+
     def test_negative_grant_or_residual_keeps_the_signed_value_and_invalidates_carry(self):
         for change, grant, removed in ((pair(0, 3, 200, 3), -1, 3), ([write(HELD, 3, 200, 4)], 0, -1)):
             with self.subTest(change=change):
@@ -59,6 +73,9 @@ class BalanceTests(unittest.TestCase):
         for rows, reason in (([a, b, b], "timestamp_collision"), ([b, a], "nonadjacent_pair"),
                              ([a, dict(b, physical_row_ordinal=3)], "nonadjacent_pair"),
                              ([a, dict(b, packet_id=9)], "nonadjacent_pair"),
+                             ([a, dict(b, packet_id=101)], "nonadjacent_pair"),
+                             ([a, dict(b, channel_index=8)], "nonadjacent_pair"),
+                             ([a, dict(b, channel_index=None)], "nonadjacent_pair"),
                              ([a, b, write(HELD, 2, 99, 3)], "counter_order"),
                              ([a, b, write(HELD, 2, 101, 2)], "counter_order"),
                              ([a, b, write(HELD, 2, 101, 3, packet_id=99)], "counter_order"),
@@ -110,6 +127,10 @@ class EvidenceTests(unittest.TestCase):
         events.append(dict(status="rejected"))
         a, b, c, d = history.spans(events)
         self.assertEqual((a["start_ms"], a["end_ms"], a["event_row_ordinals"]), (100, 150, [1, 2]))
+        self.assertEqual((a["association_lead_ms"], a["association_through_ms"]), (50, 150))
+        self.assertEqual(a["active_event_row_ordinals"], [])
+        self.assertEqual(b["active_event_row_ordinals"], [4])
+        self.assertEqual(d["active_event_row_ordinals"], [6])
         self.assertEqual((b["end_ms"], b["interrupted"], b["event_row_ordinals"]), (None, True, [4]))
         self.assertEqual(c["event_row_ordinals"], [])
         self.assertEqual((d["end_ms"], d["interrupted"], d["event_row_ordinals"]), (None, False, [6]))
@@ -123,6 +144,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(match["flag_at_start"])
         self.assertEqual(match["flag_at_start_row_ordinal"], 2)
         self.assertFalse(match["corroborated"])
+        self.assertEqual((match["flag_window_ms"], match["held_decrease_window_ms"]), (500, 50))
+        events = [dict(status="decoded", player_state_net_guid=30, time_ms=t, event_row_ordinal=i)
+                  for i, t in enumerate((100, 199, 200))]
+        span = next(history.spans(events))
+        self.assertEqual(span["event_row_ordinals"], [0, 1, 2])
+        self.assertEqual(span["active_event_row_ordinals"], [0, 1])
         self.assertTrue(history.corroborate(30, 199)["corroborated"])
         self.assertTrue(history.corroborate(30, 201, delay=500)["corroborated"])
         for extra in (write(ACTIVE, True, 200, 4), write(ACTIVE, None, 200, 4, status="bad")):

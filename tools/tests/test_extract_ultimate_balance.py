@@ -85,6 +85,12 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(doc["saved_fields"], dict.fromkeys(tool.MEASURES, 0))
         counts = doc["counts"]
         self.assertEqual([counts[n] for n in ("grants", "removed", "last_held", "players")], [12, 12, 0, 1])
+        self.assertEqual([counts[n] for n in ("first_write_grants", "first_write_removed",
+                                              "first_write_baselines", "first_write_rejected")], [8, 12, 1, 0])
+        initial, second, _ = load(dst, "balances")
+        self.assertEqual(initial["basis"], "conditional_zero")
+        self.assertIsNone(initial["first_write"]["grant"])
+        self.assertEqual(second["first_write"]["grant"], 8)
         self.assertEqual([counts[n] for n in ("first_pairs", "held_only", "acquired_only", "half_near_switch",
                                               "decrease_within_50", "true_within_50", "flag_within_500")], [1]*7)
         use, = load(dst, "uses")
@@ -93,6 +99,8 @@ class ReportTests(TempDirTestCase):
         self.assertFalse(use["plus_2s"]["corroborated"])
         run, = load(dst, "spans")
         self.assertEqual((run["start_ms"], run["end_ms"], run["event_row_ordinals"]), (2010, 2300, [2]))
+        self.assertEqual(run["active_event_row_ordinals"], [])
+        self.assertEqual(use["within_500"]["held_decrease_window_ms"], 50)
         self.assertEqual(load(dst, "snapshots"), [])
         writes = load(dst, "writes")
         self.assertEqual(len(writes), 7)
@@ -160,6 +168,21 @@ class ReportTests(TempDirTestCase):
         data = [observed(fields.score(value), t) for value, t in ((15, 1000), (10, 1300), (20, 1300))]
         _, doc = self.report(fixture(self.tmp(), rows=data), expected=1)
         self.assertEqual(doc["rejection_reasons"], {"score_not_increasing": 1, "timestamp_collision": 1})
+
+    def test_event_binding_requires_an_earlier_pair_and_only_identical_retransmissions(self):
+        def tied(actor, prop, value):
+            return people.row(actor, prop, value, 100, 12)
+
+        spawn, link = tied(30, tool.SPAWN, 20), tied(20, "PlayerState", 30)
+        rows = [dict(spawn, time_ms=50), dict(link, time_ms=50)]
+        expected = dict(player_state_net_guid=30, player_state_row_ordinal=1, spawn_row_ordinal=0)
+        for extra in ([], [spawn], [link, spawn, link]):
+            self.assertEqual(tool._state_at(people.read(rows + extra)[0], 20, 100), expected)
+        foreign = tied(90, tool.SPAWN, 20)
+        for writes in ([spawn, link], [rows[0], link], [rows[1], spawn],
+                       [*rows, tied(20, "PlayerState", 90), link], [*rows, tied(30, tool.SPAWN, 0), spawn],
+                       [*rows, foreign, tied(90, tool.SPAWN, 80)], [*rows, tied(20, "PlayerState", 90), foreign]):
+            self.assertIsNone(tool._state_at(people.read(writes)[0], 20, 100))
 
     def test_body_requires_unique_live_reciprocal_evidence_through_event_time(self):
         spawn, link = casts.health.inputs()[:2]

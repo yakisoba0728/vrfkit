@@ -1,13 +1,13 @@
 """Reconcile ultimate-point grants, removals, flags and server-use events.
 
-Each step is the union of held and cumulative counter writes on one player
-state at one millisecond. Removals include resets. Event and flag evidence
-remains separate. With --with-checkpoints, compare the latest state through
-each saved frame and report a one-millisecond lookahead independently.
+The primary balance assumes zero before an equal initial pair. The first_write
+comparison starts at the observed balance. A removal is the residual of grants
+less the change in held points and includes resets. With --with-checkpoints,
+compare through each saved frame and report a separate one-millisecond lookahead.
 """
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from operator import itemgetter
 
@@ -38,6 +38,7 @@ MEASURES = (*STATE_FIELDS, "Score")
 INPUTS = (*combat_stream.INPUTS, "events.parquet")
 OUTPUTS = ("writes", "balances", "spans", "uses", "snapshots")
 COUNTS = (*OUTPUTS, "rejected", "players", "first_pairs", "held_only", "acquired_only",
+          "first_write_baselines", "first_write_grants", "first_write_removed", "first_write_rejected",
           "held_gain", "held_loss", "grants", "removed", "last_held", "both_directions",
           "half_grant", "half_near_switch", "repeated_debit", "distinct_payloads", "repeated_payloads",
           "distinct_payload_repeated_debit", "prior_true", "true_within_50",
@@ -157,25 +158,32 @@ def _saved(export, manifest):
 
 
 def _state_at(roster, pawn, ms):
-    """Event chunks have no field ordinal. Require live reciprocal links through their own clock."""
+    """Event chunks have no field ordinal. Same-time writes may only repeat an earlier binding."""
     def live(actor):
         actors = roster.actors
         first, end = actors.opens.get(actor), actors.closes.get(actor)
         return (actor not in actors.conflicts and first and TIME(first) <= ms and (not end or TIME(end) > ms))
 
-    def last(actor, prop):
+    def boundary(actor, prop):
         rows = roster.history.get((actor, prop), ())
-        n = bisect_right(rows, ms, key=itemgetter(1))
-        return rows[n-1] if n else None
+        first = bisect_left(rows, ms, key=itemgetter(1))
+        last = bisect_right(rows, ms, lo=first, key=itemgetter(1))
+        return (rows[first-1] if first else None), rows[first:last]
 
-    source = last(pawn, "PlayerState")
-    if not source or not live(pawn) or source[3] not in roster.states or not live(source[3]):
+    source, tied = boundary(pawn, "PlayerState")
+    if (not source or not live(pawn) or source[3] not in roster.states or not live(source[3])
+            or any(r[3] != source[3] for r in tied)):
         return None
-    owners = [(a, r[0]) for a in roster.states if (r := last(a, SPAWN)) and r[3] == pawn and live(a)]
-    if len(owners) != 1 or owners[0][0] != source[3]:
+    spawn, tied = boundary(source[3], SPAWN)
+    if not spawn or spawn[3] != pawn or any(r[3] != pawn for r in tied):
         return None
+    for actor in roster.states - {source[3]}:
+        if live(actor):
+            prior, tied = boundary(actor, SPAWN)
+            if (prior and prior[3] == pawn) or any(r[3] == pawn for r in tied):
+                return None
     return {"player_state_net_guid": source[3], "player_state_row_ordinal": source[0],
-            "spawn_row_ordinal": owners[0][1]}
+            "spawn_row_ordinal": spawn[0]}
 
 
 def _phase(timeline, ms):
@@ -209,12 +217,21 @@ class Ledger(Report):
         self.main = Counter(dict.fromkeys(MEASURES, 0))
         self.saved = Counter(dict.fromkeys(MEASURES, 0))
 
-    def _points(self, balances, timeline, switches):
+    def _points(self, balances, alternate, timeline, switches):
         counts = self.counts
         last = {}
         starts = timeline.starts
-        for step in balances:
+        for step, observed in zip(balances, alternate, strict=True):
             actor, ms = step["actor_net_guid"], TIME(step)
+            step["first_write"] = {k: observed[k] for k in ("status", "previous_row_ordinal", "held_delta",
+                                                            "grant", "removed")}
+            if observed["status"] != "decoded":
+                counts["first_write_rejected"] += 1
+            elif observed["grant"] is None:
+                counts["first_write_baselines"] += 1
+            else:
+                counts["first_write_grants"] += observed["grant"]
+                counts["first_write_removed"] += observed["removed"]
             last.pop(actor, None)
             step["phase"] = _phase(timeline, ms)
             step["rounds_started"] = bisect_right(starts, ms, key=TIME)
@@ -293,7 +310,7 @@ class Ledger(Report):
             self.counts[key] = len(entries)
             if entries:
                 self.reject(key, len(entries))
-        self._points(balances, timeline, switches)
+        self._points(balances, steps(writes, basis="first_write"), timeline, switches)
         uses = list(_uses(roster, history, events, timeline))
         group_payloads(events, uses)
         self._events(history, uses)
