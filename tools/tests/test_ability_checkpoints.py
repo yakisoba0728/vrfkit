@@ -110,10 +110,14 @@ class ComparisonTests(unittest.TestCase):
                 rounds.at.return_value = {"round": event} if event is not None else None
                 timeline.at.return_value = {"round": phase}
                 tracker, history = Snapshots(rounds, timeline), History()
-                remember(tracker, history, {0: frames.cast(1)})
+                frames.step(history, {0: frames.cast(1)}, at=50, t=100)
+                tracker.observe(dict(frames.parent(100), first_row_ordinal=12, last_row_ordinal=50,
+                                     status="decoded"), history)
                 timeline.at.return_value = {"round": 5}
                 remember(tracker, history, {}, size=1, t=200, i=100)
                 slot, = tracker.compare(snapshot(t=210), frames.array({0: frames.cast(1)}, ordinal=70))["slots"]
+                rounds.at.assert_called_once_with(100)
+                timeline.at.assert_called_once_with(12, 100, 20)
                 self.assertIs(slot["round_agrees"], result)
                 self.assertEqual((slot["event_round"], slot["phase_round"]), (event, phase))
 
@@ -138,6 +142,21 @@ def saved_export(root, *, copies=1, identities=(30,), scope=1, time=2100, label=
 
 
 class ReportTests(TempDirTestCase):
+    ENVELOPE = {"time_ms", "packet_id", "actor_net_guid", "channel_index", "object_net_guid", "checkpoint_index",
+                "first_row_ordinal", "last_row_ordinal", "redacted", "status", "declaration_members"}
+
+    def assert_equal_snapshot_shape(self, row):
+        self.assertIs(row["redacted"], True)
+        self.assertEqual(set(row), self.ENVELOPE | {"main_time_ms", "main_parent_row_ordinal", "main_capacity",
+                                                    "saved_capacity", "capacity_agrees", "later_main_update", "slots"})
+        slot, = row["slots"]
+        self.assertEqual(set(slot), {
+            "position", "rank_from_end", "main_rank_from_end", "identity_row_ordinal", "comparison",
+            "identity_agrees", "rank_agrees", "ordinal_round_agrees", "saved_round", "main_round",
+            "event_round", "phase_round", "round_agrees", "main_cast_index", "changed_handles", "empty_presence_only",
+        })
+        return slot
+
     def test_snapshot_cli_uses_local_forward_identity_and_never_copies_identity_or_array(self):
         src = saved_export(self.tmp())
         out = src.parent / "report"
@@ -150,7 +169,7 @@ class ReportTests(TempDirTestCase):
         c = receipt["counts"]
         self.assertEqual([c[k] for k in ("cast_snapshots", "saved_casts", "saved_exact", "casts")], [1, 1, 1, 1])
         row, = load(out, "cast_snapshots")
-        slot, = row["slots"]
+        slot = self.assert_equal_snapshot_shape(row)
         self.assertEqual((row["status"], row["main_time_ms"], row["later_main_update"]), ("decoded", 2100, True))
         self.assertGreater(slot["identity_row_ordinal"], row["last_row_ordinal"])
         self.assertTrue(slot["identity_agrees"])
@@ -173,17 +192,29 @@ class ReportTests(TempDirTestCase):
                 self.assertIs(slot["round_agrees"], True)
 
     def test_same_frame_and_same_label_in_distinct_checkpoint_scopes(self):
-        src = saved_export(self.tmp(), scope=0)
-        for file in CHECKPOINTS:
-            table = read_parquet(src / file)
-            rows = table.to_pylist()
-            write(src, file.removesuffix(".parquet"), [*rows, *(dict(r, checkpoint_index=4) for r in rows)],
-                  table.schema)
-        out = src.parent / "report"
-        result = tool.extract(src, out, with_checkpoints=True)
-        self.assertEqual(result["counts"]["saved_exact"], 2)
-        self.assertEqual(result["counts"]["saved_rejected"], 0)
-        self.assertEqual([r["checkpoint_index"] for r in load(out, "cast_snapshots")], [0, 4])
+        for bad, identities, reason in ((None, (30,), None), (0, (), "missing_player"), (4, (), "missing_player"),
+                                        (0, (30, 90), "ambiguous_player"), (4, (30, 90), "ambiguous_player")):
+            with self.subTest(bad_scope=bad, reason=reason):
+                src, neighbor = [saved_export(self.tmp(), scope=i, identities=identities if i == bad else (30,))
+                                 for i in (0, 4)]
+                for file in CHECKPOINTS:
+                    table = read_parquet(src / file)
+                    rows = [*table.to_pylist(), *read_parquet(neighbor / file).to_pylist()]
+                    write(src, file.removesuffix(".parquet"), rows, table.schema)
+                out = src.parent / "report"
+                result = tool.extract(src, out, with_checkpoints=True)
+                rejected = int(bad is not None)
+                self.assert_fields(result["counts"], saved_exact=2-rejected, saved_rejected=rejected,
+                                   cast_snapshots=2, casts=1, matched_heals=3)
+                for i, row in zip((0, 4), load(out, "cast_snapshots"), strict=True):
+                    self.assertEqual(row["checkpoint_index"], i)
+                    if i == bad:
+                        self.assertEqual(row["status"], "cast_snapshot_" + reason)
+                        self.assertIs(row["redacted"], True)
+                        self.assertEqual(set(row), self.ENVELOPE)
+                    else:
+                        self.assertEqual(row["status"], "decoded")
+                        self.assertEqual(self.assert_equal_snapshot_shape(row)["comparison"], "equal")
 
     def test_duplicate_roots_ambiguous_and_missing_identity_never_confirm(self):
         for options, expected in (({"copies": 2}, "duplicate"),
