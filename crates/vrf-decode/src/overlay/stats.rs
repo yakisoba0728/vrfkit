@@ -74,6 +74,7 @@ impl DecodeErrorKind {
             BitError::Eof { .. } => Self::Eof,
             BitError::MalformedIntPacked { .. }
             | BitError::IntPackedOverflow { .. }
+            | BitError::InvalidVectorComponent { .. }
             | BitError::InvalidLength { .. }
             | BitError::InvalidBitLength { .. }
             | BitError::InvalidString { .. } => Self::Malformed,
@@ -640,6 +641,10 @@ mod tests {
                     requested: 16,
                     available: 8,
                 },
+                DecodeErrorKind::Malformed,
+            ),
+            (
+                BitError::InvalidVectorComponent { position: 0 },
                 DecodeErrorKind::Malformed,
             ),
             (

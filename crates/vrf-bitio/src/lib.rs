@@ -75,6 +75,11 @@ pub enum BitError {
         /// The rejected scale.
         scale: u32,
     },
+    /// A vector component would be non-finite in a checked f32 projection.
+    InvalidVectorComponent {
+        /// Where the vector header started.
+        position: u64,
+    },
     /// A length prefix beyond the caller's cap or the remaining stream.
     InvalidLength {
         /// Where the length prefix started.
@@ -124,6 +129,12 @@ impl fmt::Display for BitError {
             }
             Self::InvalidVectorScale { scale } => {
                 write!(f, "quantized vector scale must be positive, got {scale}")
+            }
+            Self::InvalidVectorComponent { position } => {
+                write!(
+                    f,
+                    "vector at position {position} has a non-finite f32 component"
+                )
             }
             Self::InvalidLength { position, length } => {
                 write!(f, "invalid length {length} at position {position}")
@@ -531,21 +542,41 @@ impl<'a> BitReader<'a> {
     /// A zero `scale` returns [`BitError::InvalidVectorScale`] before reading.
     #[inline(always)]
     pub fn read_quantized_vector(&mut self, scale: u32) -> Result<[f64; 3]> {
+        self.quantized_vector::<false>(scale)
+    }
+
+    /// Like [`Self::read_quantized_vector`], retaining f64 precision but
+    /// requiring each component to remain finite when narrowed to f32.
+    /// A range error consumes the complete uncompressed vector.
+    #[inline(always)]
+    pub fn read_quantized_vector_for_f32(&mut self, scale: u32) -> Result<[f64; 3]> {
+        self.quantized_vector::<true>(scale)
+    }
+
+    #[inline(always)]
+    fn quantized_vector<const CHECK_F32: bool>(&mut self, scale: u32) -> Result<[f64; 3]> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
         }
         let (components, scaled) = if let Some(vector) = self.try_small_vector() {
             vector
         } else {
+            let position = self.position();
             let info = self.read_serialized_int(128)?;
             let bits = info & 63;
             let scaled = info & 64 != 0;
             if bits == 0 {
-                if scaled {
-                    return Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?]);
+                // Only the uncompressed fallback can exceed f32 range.
+                let vector = if scaled {
+                    [self.read_f64()?, self.read_f64()?, self.read_f64()?]
+                } else {
+                    let mut component = || self.read_f32().map(f64::from);
+                    [component()?, component()?, component()?]
+                };
+                if CHECK_F32 && vector.iter().any(|&v| !(v as f32).is_finite()) {
+                    return Err(BitError::InvalidVectorComponent { position });
                 }
-                let mut component = || self.read_f32().map(f64::from);
-                return Ok([component()?, component()?, component()?]);
+                return Ok(vector);
             }
             (self.read_quantized_components(bits)?, scaled)
         };
@@ -1586,7 +1617,17 @@ mod tests {
                     let mut parent = BitReader::new(bytes);
                     parent.skip_bits(offset).unwrap();
                     let mut r = parent.sub_reader(size).unwrap();
+                    let mut checked = r.clone();
                     let got = r.read_quantized_vector(100).unwrap();
+                    assert_eq!(
+                        checked.read_quantized_vector_for_f32(100),
+                        if expected.iter().all(|&v| (v as f32).is_finite()) {
+                            Ok(expected)
+                        } else {
+                            Err(BitError::InvalidVectorComponent { position: 0 })
+                        }
+                    );
+                    assert!(checked.at_end());
                     assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
                     assert_eq!(r.position(), size);
                 }
@@ -1618,6 +1659,32 @@ mod tests {
                     assert_eq!(r.position(), position);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn checked_vector_reports_the_header_and_preserves_full_double_precision() {
+        for y in [f64::NAN, f64::NEG_INFINITY, f64::MAX, f64::from(f32::MAX)] {
+            let mut data = [0u8; 25];
+            data[0] = 64 << 1;
+            let expected = [1.0 + f64::EPSILON, y, -1.0];
+            for (chunk, value) in data[1..].chunks_exact_mut(8).zip(expected) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            let mut r = BitReader::new(&data);
+            r.skip_bits(1).unwrap();
+            let raw = r.clone().read_quantized_vector(10).unwrap();
+            assert_eq!(raw.map(f64::to_bits), expected.map(f64::to_bits));
+            let checked = r.read_quantized_vector_for_f32(10);
+            if (y as f32).is_finite() {
+                assert_eq!(checked, Ok(expected));
+            } else {
+                assert_eq!(
+                    checked,
+                    Err(BitError::InvalidVectorComponent { position: 1 })
+                );
+            }
+            assert!(r.at_end());
         }
     }
 

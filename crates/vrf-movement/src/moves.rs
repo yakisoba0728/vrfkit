@@ -159,7 +159,6 @@ fn parse_single_move<const RAW: bool>(
         wire.unused_byte = unused_byte;
     }
 
-    // rotationInput, exported only through the raw decode.
     if RAW {
         wire.rotation_input = reader.read_bits(48)?;
     } else {
@@ -167,7 +166,7 @@ fn parse_single_move<const RAW: bool>(
     }
     let timestamp = reader.read_int_packed()?;
 
-    let [pos_x, pos_y, pos_z] = reader.read_quantized_vector(100)?;
+    let [pos_x, pos_y, pos_z] = reader.read_quantized_vector_for_f32(100)?;
 
     let flag_and_angles = angle_word::<RAW>(reader, move_type_flag, &mut wire)?;
     if RAW {
@@ -182,7 +181,7 @@ fn parse_single_move<const RAW: bool>(
     let pitch = f64::from(raw_pitch) * ANGLE_SCALE;
 
     let [vel_x, vel_y, vel_z] = if move_type_flag {
-        reader.read_quantized_vector(10)?
+        reader.read_quantized_vector_for_f32(10)?
     } else {
         // Variant 0: 33-bit packed angles, no velocity.
         let variant0_data = reader.read_bits(33)?;

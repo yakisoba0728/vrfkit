@@ -891,6 +891,58 @@ fn movement_context_move_index_does_not_wrap_with_markers() {
 }
 
 #[test]
+fn nonfinite_movement_retains_the_prefix_and_following_update_and_requires_raw() {
+    use crate::RpcDecodeReport;
+
+    let valid = build_move(true, 7, 1.0, 2.0, 3.0);
+    let mut bad_velocity = valid.clone();
+    let mut velocity = BitWriter::new();
+    velocity
+        .serialized_int(64, 128)
+        .bits(0, 64)
+        .bits(f64::MAX.to_bits(), 64)
+        .bits(0, 64);
+    let end = bad_velocity.len() - 1; // Sentinel follows the velocity.
+    bad_velocity.splice(end - (7 + 3 * 10)..end, velocity);
+    for invalid in [
+        build_move(false, 8, f32::NAN, 2.0, 3.0),
+        build_move(true, 8, 1.0, 2.0, f32::INFINITY),
+        bad_velocity,
+    ] {
+        let failed = real_stream(&[valid.clone(), invalid, valid.clone()]);
+        let good = real_stream(std::slice::from_ref(&valid));
+        let rpc = wrap_updates_array(&updates_array(&[
+            update_with_stream(11, &failed),
+            update_with_stream(22, &good),
+        ]));
+        let (bytes, bits) = rpc.finish();
+        let r = BitReader::with_bit_len(&bytes, bits.into()).unwrap();
+        let mut rows = Vec::new();
+        let plain = RpcDecodeReport::decode(&mut r.clone(), |m, c| {
+            rows.push((m.shooter_character_net_guid, c.update_index, c.move_index));
+        });
+        let mut detailed = Vec::new();
+        let raw = RpcDecodeReport::decode_raw(&mut r.clone(), |m, c| {
+            detailed.push((
+                m.movement.shooter_character_net_guid,
+                c.update_index,
+                c.move_index,
+            ));
+        });
+        assert_eq!(rows, [(11, 0, 0), (22, 1, 0)]);
+        assert_eq!(detailed, rows);
+        for report in [plain, raw] {
+            assert!(report.requires_raw());
+            assert!(report.failure.is_none());
+            assert_eq!(report.counts.total_moves, 2);
+            assert_eq!(report.counts.component_complete, 1);
+            assert_eq!(report.counts.component_errors, 1);
+            assert_eq!(report.counts.error_count, 1);
+        }
+    }
+}
+
+#[test]
 fn movement_context_retains_a_decoded_prefix_before_a_component_error() {
     let good_move = build_move(true, 17, 1.0, 2.0, 3.0);
     let mut bad_move = build_move(true, 18, 4.0, 5.0, 6.0);
@@ -998,6 +1050,8 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
         wire[0].rotation_input_bytes(),
         [0x23, 0x01, 0xEF, 0xBE, 0xFF, 0xFF]
     );
+    assert_eq!(wire[0].rotation_input_words(), extras.rotation_words);
+    assert_eq!(wire[2].rotation_input_words(), [1, 2, 3]);
     assert_eq!(wire[3].rotation_input, rotation([0x8000; 3]));
 }
 
