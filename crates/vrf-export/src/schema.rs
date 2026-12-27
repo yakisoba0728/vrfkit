@@ -2,145 +2,19 @@
 //! file it did not write. Every schema compiles under `parquet` alone; a
 //! table's array builder compiles only with the features that write it.
 
-use arrow_array::builder::{BinaryBuilder, StringBuilder};
-use arrow_array::{BinaryArray, BooleanArray, StringArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
 
-use crate::ExportError;
-
-/// Utf8 and Binary use signed 32-bit offsets. Check lengths before reserving
-/// the Arrow buffer, including repeated references to one shared string.
-fn column_bytes(mut lengths: impl Iterator<Item = usize>) -> Result<usize, ExportError> {
-    lengths
-        .try_fold(0usize, usize::checked_add)
-        .filter(|&bytes| bytes <= i32::MAX as usize)
-        .ok_or_else(offset_overflow)
-}
-
-pub(crate) fn offset_overflow() -> ExportError {
-    ExportError::Usage("Arrow column exceeds the signed 32-bit offset limit".into())
-}
-
-/// Collect values directly into the final buffer. Record validity in the
-/// same pass, keeping Arrow's physical default in each null slot.
-#[allow(dead_code)]
-fn optional_primitive<T: arrow_array::types::ArrowPrimitiveType>(
-    values: impl ExactSizeIterator<Item = Option<T::Native>>,
-) -> arrow_array::PrimitiveArray<T> {
-    let n = values.len();
-    let mut valid = vec![0u8; n.div_ceil(8)];
-    let data = values
-        .enumerate()
-        .map(|(i, v)| {
-            if v.is_some() {
-                arrow_buffer::bit_util::set_bit(&mut valid, i);
-            }
-            v.unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    let valid = BooleanBuffer::new(valid.into(), 0, n);
-    arrow_array::PrimitiveArray::new(data.into(), nulls(valid))
-}
-
-fn nulls(valid: BooleanBuffer) -> Option<NullBuffer> {
-    let nulls = NullBuffer::new(valid);
-    (nulls.null_count() != 0).then_some(nulls)
-}
-
-fn bitmap(mut values: impl ExactSizeIterator<Item = bool>) -> BooleanBuffer {
-    BooleanBuffer::collect_bool(values.len(), |_| values.next().expect("exact row count"))
-}
-
-#[allow(dead_code)]
-fn boolean_values(values: impl ExactSizeIterator<Item = bool>) -> BooleanArray {
-    BooleanArray::new(bitmap(values), None)
-}
-
-#[allow(dead_code)]
-fn optional_boolean_values(values: impl ExactSizeIterator<Item = Option<bool>>) -> BooleanArray {
-    let n = values.len();
-    let mut bits = vec![0u8; n.div_ceil(8)];
-    let valid = bitmap(values.enumerate().map(|(i, v)| {
-        if v == Some(true) {
-            arrow_buffer::bit_util::set_bit(&mut bits, i);
-        }
-        v.is_some()
-    }));
-    BooleanArray::new(BooleanBuffer::new(bits.into(), 0, n), nulls(valid))
-}
-
-/// A non-null UTF-8 column, with its value buffer sized from the actual rows:
-/// `from_iter_values` starts at 1024 bytes and doubles, copying every realloc.
-#[allow(dead_code)]
-fn string_values<'a>(
-    values: impl ExactSizeIterator<Item = &'a str> + Clone,
-) -> Result<StringArray, ExportError> {
-    let rows = values.len();
-    let bytes = column_bytes(values.clone().map(str::len))?;
-    let mut builder = StringBuilder::with_capacity(rows, bytes);
-    for value in values {
-        builder.append_value(value);
-    }
-    Ok(builder.finish())
-}
-
-/// A nullable UTF-8 column, sized like [`string_values`].
-#[allow(dead_code)]
-fn optional_string_values<'a>(
-    values: impl ExactSizeIterator<Item = Option<&'a str>> + Clone,
-) -> Result<StringArray, ExportError> {
-    let rows = values.len();
-    let bytes = column_bytes(values.clone().map(|value| value.map_or(0, str::len)))?;
-    let mut builder = StringBuilder::with_capacity(rows, bytes);
-    for value in values {
-        match value {
-            Some(value) => builder.append_value(value),
-            None => builder.append_null(),
-        }
-    }
-    Ok(builder.finish())
-}
-
-/// A non-null binary column, sized like [`string_values`].
-#[allow(dead_code)]
-fn binary_values<'a>(
-    values: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
-) -> Result<BinaryArray, ExportError> {
-    let rows = values.len();
-    let bytes = column_bytes(values.clone().map(<[u8]>::len))?;
-    let mut builder = BinaryBuilder::with_capacity(rows, bytes);
-    for value in values {
-        builder.append_value(value);
-    }
-    Ok(builder.finish())
-}
-
-/// A nullable binary column, sized like [`string_values`].
-#[allow(dead_code)]
-fn optional_binary_values<'a>(
-    values: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
-) -> Result<BinaryArray, ExportError> {
-    let rows = values.len();
-    let bytes = column_bytes(values.clone().map(|value| value.map_or(0, <[u8]>::len)))?;
-    let mut offsets = Vec::with_capacity(rows + 1);
-    let mut data = Vec::with_capacity(bytes);
-    offsets.push(0);
-    let valid = bitmap(values.map(|value| {
-        if let Some(slice) = value {
-            data.extend_from_slice(slice);
-        }
-        // column_bytes checked every prefix fits an Arrow i32 offset.
-        offsets.push(data.len() as i32);
-        value.is_some()
-    }));
-    Ok(BinaryArray::new(
-        OffsetBuffer::new(offsets.into()),
-        data.into(),
-        nulls(valid),
-    ))
-}
+#[cfg(any(
+    test,
+    feature = "fields",
+    feature = "actors",
+    feature = "net-guids",
+    feature = "events",
+    feature = "partials",
+    feature = "checkpoint-context"
+))]
+pub(crate) mod buffers;
 
 /// Declares a table's columns once, in file order. `$schema()` is the Arrow
 /// schema and `$row::columns(rows)` builds the matching arrays, so a column's
@@ -175,9 +49,7 @@ macro_rules! columns {
     };
 }
 
-/// One column of [`columns!`]: its Arrow type, its nullability, or its array.
-/// The string and binary builders produce the same arrays `from_iter_values`
-/// and `from_iter` did, with their value buffers pre-sized.
+/// Arrow type, nullability and buffer construction for [`columns!`].
 macro_rules! column {
     (@nullable) => { false };
     (@nullable $kind:ident) => { true };
@@ -204,33 +76,39 @@ macro_rules! column {
     // A column read through a closure, for a value the row stores in another
     // shape (the typed value is one enum, not four options).
     ($rows:ident $name:ident @opt bool @get $get:expr) => {
-        column!(@array optional_boolean_values($rows.clone().map($get)))
+        column!(@array buffers::optional_boolean_values($rows.clone().map($get)))
     };
     ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal) @get $get:expr) => {
         column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes)?)
     };
     ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
-        column!(@array optional_primitive::<column!(@prim $prim)>(
+        column!(@array buffers::optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map($get),
         ))
     };
     ($rows:ident $name:ident @kind bool) => {
-        column!(@array boolean_values($rows.clone().map(|r| r.$name)))
+        column!(@array buffers::boolean_values($rows.clone().map(|r| r.$name)))
     };
     ($rows:ident $name:ident @opt bool) => {
-        column!(@array optional_boolean_values($rows.clone().map(|r| r.$name)))
+        column!(@array buffers::optional_boolean_values($rows.clone().map(|r| r.$name)))
     };
     ($rows:ident $name:ident @kind str) => {
-        column!(@array string_values($rows.clone().map(|r| &*r.$name))?)
+        column!(@array buffers::byte_values::<arrow_array::types::Utf8Type>(
+            $rows.clone().map(|r| Some(&*r.$name))
+        )?)
     };
     ($rows:ident $name:ident @opt str) => {
-        column!(@array optional_string_values($rows.clone().map(|r| r.$name.as_deref()))?)
+        column!(@array buffers::byte_values::<arrow_array::types::Utf8Type>(
+            $rows.clone().map(|r| r.$name.as_deref())
+        )?)
     };
     ($rows:ident $name:ident @kind bytes) => {
-        column!(@array binary_values($rows.clone().map(|r| &*r.$name))?)
+        column!(@array buffers::byte_values::<arrow_array::types::BinaryType>(
+            $rows.clone().map(|r| Some(&*r.$name))
+        )?)
     };
     ($rows:ident $name:ident @opt bytes) => {
-        column!(@array optional_binary_values($rows.clone().map(|r| r.$name.as_deref()))?)
+        column!(@array buffers::optional_binary_values($rows.clone().map(|r| r.$name.as_deref()))?)
     };
     ($rows:ident $name:ident @kind dict($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_strs(
@@ -266,7 +144,7 @@ macro_rules! column {
         ))
     };
     ($rows:ident $name:ident @opt $prim:ident) => {
-        column!(@array optional_primitive::<column!(@prim $prim)>(
+        column!(@array buffers::optional_primitive::<column!(@prim $prim)>(
             $rows.clone().map(|r| r.$name),
         ))
     };
@@ -566,7 +444,8 @@ columns! {
 mod tests {
     use super::*;
     use arrow_array::types::Int64Type;
-    use arrow_array::{Array, Int64Array};
+    use arrow_array::{Array, BinaryArray, BooleanArray, Int64Array};
+    use buffers::*;
 
     #[test]
     fn checkpoint_schemas_only_prepend_the_identity_columns() {
