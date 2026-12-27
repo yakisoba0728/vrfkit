@@ -26,7 +26,7 @@ pub use rounds::{
     AresRoundOutcome, AresTeamRole, PlayedRound, RoundCounts, RoundStart, RoundTable, RoundWin,
     Team,
 };
-pub use spike::{PlantSite, SiteSource, Spike};
+pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 
 /// Contradictory, incomplete or malformed evidence. No account identifiers,
 /// field payloads or file names are retained in these errors.

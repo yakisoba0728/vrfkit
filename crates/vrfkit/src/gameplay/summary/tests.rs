@@ -337,6 +337,7 @@ fn spike_row(name: &str, time: u32, value: u8) -> FieldRecord {
         "BombPlantedRPC.BombPlanter" => (CALL, 10, Some(2_737_763_130), 8),
         "BombPlantedRPC" => (CALL, 10, None, 0),
         "BombPlantStartRPC.Planter" => (CALL, 12, Some(3_204_108_415), 8),
+        "BombPlantStartRPC.PlantSite" => (CALL, 12, Some(2_721_616_182), 2),
         "BombDefuseStartRPC.Defuser" => (CALL, 4, Some(1_324_040_165), 8),
         "BombDefuseStopRPC" => (CALL, 5, None, 0),
         "PlantedAtSite" => (BOMB, 16, Some(1_767_712_565), 2),
@@ -529,10 +530,83 @@ fn defuse_taps_match_same_component_and_keep_latest_write_through_slack() {
     }
     let (s, c) = settle(b).unwrap();
     assert_eq!(s.plant_attempts, Some(2));
+    assert_eq!(s.plant_start_calls, Some(3));
     assert_eq!(s.defuse_taps, Some(2));
     assert_eq!(c.recovered_defuse_taps, 1);
     assert_eq!(s.defuse_reached_half, Some(true));
     assert_eq!(s.defuser_guid, Some(16));
+}
+
+#[test]
+fn plant_starts_use_contiguous_parameters_and_preserve_the_packet_count() {
+    let planter = spike_row("BombPlantStartRPC.Planter", 12, 18);
+    let site = spike_row("BombPlantStartRPC.PlantSite", 12, 1);
+    for i in 0..4 {
+        let mut tail = site.clone();
+        match i {
+            0 => tail.object_net_guid = Some(12),
+            1 => tail.actor_net_guid += 2,
+            2 => tail.channel_index += 1,
+            _ => (),
+        }
+        let rows = [planter.clone(), site.clone(), planter.clone(), tail];
+        let mut b = spike::Builder::default();
+        for (index, row) in rows.iter().enumerate() {
+            b.field(
+                row,
+                row.field_name.as_deref().unwrap(),
+                rows[..index].last(),
+            )
+            .unwrap();
+        }
+        let (s, _) = settle(b).unwrap();
+        assert_eq!(s.plant_attempts, Some(1));
+        assert_eq!(s.plant_start_calls, Some(if i == 3 { 2 } else { 3 }));
+    }
+}
+
+#[test]
+fn defuse_pair_direction_and_ambiguity_remain_visible() {
+    let mut b = spike::Builder::default();
+    b.planted(1);
+    for (time, order) in [
+        (2, "AB"),
+        (3, "BA"),
+        (4, "BAB"),
+        (5, "BBA"),
+        (6, "AB"),
+        (7, "AB"),
+    ] {
+        for token in order.chars() {
+            let mut row = if token == 'A' {
+                spike_row(
+                    "BombDefuseStartRPC.Defuser",
+                    time,
+                    if time == 6 { 0 } else { 14 },
+                )
+            } else {
+                spike_row("BombDefuseStopRPC", time, 0)
+            };
+            if time == 7 && token == 'B' {
+                row.channel_index += 1;
+            }
+            apply(&mut b, row).unwrap();
+        }
+    }
+    apply(&mut b, spike_row("BombDefuseState", 8, 1)).unwrap();
+    let (s, c) = settle(b).unwrap();
+    let e = s.defuse_evidence.unwrap();
+    assert_eq!(
+        (e.defusing_writes, e.start_stop, e.stop_start, e.ambiguous),
+        (1, 1, 1, 2)
+    );
+    assert_eq!(c.recovered_defuse_taps, 4);
+    assert_eq!(s.defuse_taps, Some(5));
+    for id in [None, Some(0), Some(1), Some(22)] {
+        let mut row = spike_row("BombDefuseStopRPC", 1, 0);
+        row.object_net_guid = id;
+        assert!(apply(&mut spike::Builder::default(), row).is_err());
+    }
 }
 
 #[test]

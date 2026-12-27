@@ -65,10 +65,10 @@ pub use inputs::{
 
 pub use summary::{
     AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
-    DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation, MatchBuilder, MatchError,
-    MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition,
-    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody,
-    SpikeHolder, Team, read_path,
+    DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch, KillObservation,
+    MatchBuilder, MatchError, MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger,
+    RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike,
+    SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
 };
 
 pub use roster::{

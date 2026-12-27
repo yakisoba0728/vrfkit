@@ -1,6 +1,6 @@
 //! Spike fields and native declarations retain their separate sources.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::rounds::{PlayedRound, RoundCounts, locate};
 use super::{MatchError, same_source};
@@ -44,9 +44,35 @@ pub struct Spike {
     /// Last CurrentDefuser from plant (or round opening) through 100 ms
     /// after the defuse declaration, inclusive. A zero clears the estimate.
     pub defuser_guid: Option<u32>,
+    /// Distinct plant-start packet/time pairs, as in the v1 CLI.
     pub plant_attempts: Option<u64>,
+    /// Physical plant-start parameter groups, including repeated calls in one packet.
+    pub plant_start_calls: Option<u64>,
+    /// The v1 sum of defusing writes and same-frame paired RPC observations.
     pub defuse_taps: Option<u64>,
+    pub defuse_evidence: Option<DefuseEvidence>,
     pub defuse_reached_half: Option<bool>,
+}
+
+/// Distinct sources of the round tap estimate. Paired calls establish
+/// ordering only. They cannot independently prove a hold or cancellation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DefuseEvidence {
+    pub defusing_writes: u64,
+    /// One same-source start followed by a stop without a defusing write.
+    pub start_stop: u64,
+    /// One stop followed by a start, a possible restart.
+    pub stop_start: u64,
+    /// A single start with a matching stop and additional stops.
+    pub ambiguous: u64,
+}
+
+impl DefuseEvidence {
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.defusing_writes + self.start_stop + self.stop_start + self.ambiguous
+    }
 }
 
 const BOMB: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
@@ -67,20 +93,21 @@ enum Fact {
     Truncated,
 }
 
-type Source = (u32, u32);
+type Source = (u32, u32, u32);
 
 #[derive(Default)]
 struct Taps {
     starts: u64,
     started: Option<Source>,
-    stops: BTreeSet<Source>,
+    prior_stop: bool,
+    stops: Vec<Source>,
     writes: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Builder {
     facts: Vec<(u32, Fact)>,
-    attempts: BTreeSet<(u32, u32)>,
+    attempts: BTreeMap<(u32, u32), u64>,
     taps: BTreeMap<u32, Taps>,
     state_seen: bool,
     section_seen: bool,
@@ -144,7 +171,9 @@ impl Builder {
         if field.group_path.as_ref() != group
             || field.actor_net_guid == 0
             || (group == CALL) != field.object_net_guid.is_some()
-            || field.object_net_guid == Some(0)
+            || field
+                .object_net_guid
+                .is_some_and(|id| id == 0 || id == field.actor_net_guid || id & 1 != 0)
             || field.handle != handle
             || field.compatible_checksum != checksum
         {
@@ -154,6 +183,7 @@ impl Builder {
         let source = (
             field.actor_net_guid,
             field.object_net_guid.unwrap_or_default(),
+            field.channel_index,
         );
         let guid = || checked_guid(field).map_err(|_| err);
         let fact = match name {
@@ -191,26 +221,37 @@ impl Builder {
                 return Ok(());
             }
             "BombDefuseStartRPC.Defuser" => {
-                guid()?;
+                let defuser = guid()?;
                 let tap = self.taps.entry(time).or_default();
                 tap.starts += 1;
-                tap.started = Some(source);
+                tap.started = (defuser != 0).then_some(source);
+                tap.prior_stop = !tap.stops.is_empty();
                 return Ok(());
             }
             "BombDefuseStopRPC" => {
                 if field.bit_count != 0 {
                     return Err(err);
                 }
-                self.taps.entry(time).or_default().stops.insert(source);
+                self.taps.entry(time).or_default().stops.push(source);
                 return Ok(());
             }
             "BombPlantStartRPC.PlantSite" | "BombPlantStartRPC.Planter" => {
-                if name.ends_with(".Planter") {
+                let planter = name.ends_with(".Planter");
+                if planter {
                     guid()?;
                 } else {
                     site(field).ok_or(err)?;
                 }
-                self.attempts.insert((field.packet_id, time));
+                let continuation = !planter
+                    && previous.is_some_and(|row| {
+                        row.field_name.as_deref() == Some("BombPlantStartRPC.Planter")
+                            && row.group_path == field.group_path
+                            && row.handle == field.handle
+                            && row.time_ms == time
+                            && same_source(row, field)
+                    });
+                *self.attempts.entry((field.packet_id, time)).or_default() +=
+                    u64::from(!continuation);
                 return Ok(());
             }
             _ => unreachable!("selected names only"),
@@ -233,9 +274,10 @@ impl Builder {
             }
         }
         let attempts_seen = !self.attempts.is_empty();
-        for (_, time) in self.attempts {
+        for ((_, time), calls) in self.attempts {
             if let Some(i) = locate(rounds, time) {
                 buckets[i].attempts += 1;
+                buckets[i].plant_start_calls += calls;
             }
         }
         for (time, tap) in self.taps {
@@ -249,7 +291,15 @@ impl Builder {
             self.state_seen |= recovered;
             counts.recovered_defuse_taps += u64::from(recovered);
             if let Some(i) = locate(rounds, time) {
-                buckets[i].taps += tap.writes + u64::from(recovered);
+                let evidence = &mut buckets[i].taps;
+                evidence.defusing_writes += tap.writes;
+                if recovered {
+                    match (tap.stops.len(), tap.prior_stop) {
+                        (1, false) => evidence.start_stop += 1,
+                        (1, true) => evidence.stop_start += 1,
+                        _ => evidence.ambiguous += 1,
+                    }
+                }
             }
         }
         for (round, bucket) in rounds.iter_mut().zip(buckets) {
@@ -299,7 +349,8 @@ struct Bucket {
     truncated: bool,
     half: bool,
     attempts: u64,
-    taps: u64,
+    plant_start_calls: u64,
+    taps: DefuseEvidence,
 }
 
 impl Bucket {
@@ -371,7 +422,9 @@ impl Bucket {
             planter_guid: self.planter.value.map(|p| p.0).filter(|&guid| guid != 0),
             defuser_guid,
             plant_attempts: attempts.then_some(self.attempts),
-            defuse_taps: (planted && taps).then_some(self.taps),
+            plant_start_calls: attempts.then_some(self.plant_start_calls),
+            defuse_taps: (planted && taps).then_some(self.taps.total()),
+            defuse_evidence: (planted && taps).then_some(self.taps),
             defuse_reached_half: (planted && section).then_some(self.half),
         })
     }
