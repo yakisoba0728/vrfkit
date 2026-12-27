@@ -1,7 +1,6 @@
 """Plant, defuse and bomb lifetime evidence across continuous and tied packets."""
 from __future__ import annotations
 
-import json
 import struct
 from collections import Counter
 
@@ -9,7 +8,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import ExportTestCase, read_parquet, replace_column_value
-from wire_fixtures import FIELD_SCHEMA, field_row, packed
+from wire_fixtures import (FIELD_SCHEMA, field_row, packed, write_guid_paths, write_player_fields,
+                           write_round_starts)
 import extract_spike_interactions as spike
 import extract_rounds
 
@@ -105,24 +105,14 @@ class SpikeFixture(ExportTestCase):
                 for p in (A, B)]
 
     def write(self, rows, *, net_guids=None, spawns=None, rounds=ROUNDS):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
-        names = NAMES if net_guids is None else net_guids
-        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
-                                 "path": list(names.values())}), self.export / "net_guids.parquet")
+        write_player_fields(self.export, (A, B), rows)
+        write_guid_paths(self.export, names=NAMES if net_guids is None else net_guids)
         spawns = {BOMB_1: 6000, BOMB_2: 56000} if spawns is None else spawns
         pq.write_table(pa.table({
             "actor_net_guid": pa.array(list(spawns), pa.uint32()), "event": ["open"] * len(spawns),
             "time_ms": pa.array(list(spawns.values()), pa.uint32()),
             "class_path": [TIMED_CLASS] * len(spawns)}), self.export / "actors.parquet")
-        pq.write_table(pa.table({
-            "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
-            "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
-        manifest = {"replay_build": "++Ares-Core+release-test",
-                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
-                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
-                                for p in (A, B)]}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_round_starts(self.export, rounds)
         return self.export
 
     def actor_rows(self, *rows, channels=None):

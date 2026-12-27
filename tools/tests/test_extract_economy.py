@@ -9,7 +9,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import ExportTestCase, denied_stat, run_cli
-from wire_fixtures import FIELD_SCHEMA, array, field_row, write_checkpoint_declarations
+from wire_fixtures import (FIELD_SCHEMA, array, field_row, write_checkpoint_declarations,
+                           write_guid_paths, write_player_fields, write_round_starts)
 import extract_economy as economy
 
 PS_GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -60,29 +61,15 @@ class EconomyFixture(ExportTestCase):
                      row(8, 2, player["info"], economy.OEPI_GROUP, "Owner", value_i64=player["ctrl"])]
         return rows
 
-    def write(self, rows, *, declared=True, events=ROUNDS, switches=(), actors=None, net_guids=None,
-              extra_manifest=None):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
-        pq.write_table(pa.table({"group": ["roundStarted"] * len(events) + ["switchTeams"] * len(switches),
-                                 "time1": pa.array([t for t, _ in events] + list(switches), pa.uint32()),
-                                 "word0": pa.array([n for _, n in events] + [None] * len(switches),
-                                                   pa.uint32())}),
-                       self.export / "events.parquet")
+    def write(self, rows, *, declared=True, events=ROUNDS, switches=(), actors=None, net_guids=None):
         actors = {500: VANDAL, 501: VANDAL, 502: VANDAL} if actors is None else actors
-        pq.write_table(pa.table({"actor_net_guid": pa.array(list(actors), pa.uint32()),
-                                 "class_path": list(actors.values())}), self.export / "actors.parquet")
         names = {7001: "Default__AK47WeaponPurchase_C"} if net_guids is None else net_guids
-        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
-                                 "path": list(names.values())}), self.export / "net_guids.parquet")
         groups = [{"path": "/Script/ShooterGame.OwnerExclusivePlayerInfo",
                    "fields": [{"handle": h, "name": n, "compatible_checksum": 1}
                               for n, h in HANDLES.items()] if declared else []}]
-        manifest = {"replay_build": "++Ares-Core+release-test", "net_field_export_groups": groups,
-                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
-                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
-                                for p in (A, B)], **(extra_manifest or {})}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_player_fields(self.export, (A, B), rows, net_field_export_groups=groups)
+        write_round_starts(self.export, events, switches)
+        write_guid_paths(self.export, actors=actors, names=names)
         return self.export
 
     def money(self, player, t, name, value, packet=50):

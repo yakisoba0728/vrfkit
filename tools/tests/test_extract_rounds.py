@@ -8,6 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import ExportTestCase, TempDirTestCase, denied_stat, read_parquet, retained_parquet_readers, run_cli
+from wire_fixtures import write_guid_paths, write_round_events
 import extract_rounds as rounds
 
 
@@ -97,10 +98,7 @@ class ExtractRoundsTests(ExportTestCase):
             "field_name": pa.array([r[1] for r in fields], pa.string()).dictionary_encode(),
             "value_i64": pa.array([r[2] for r in fields], pa.int64()),
             "value_str": pa.array([r[3] for r in fields], pa.string())}), self.export / "fields.parquet")
-        pq.write_table(pa.table({
-            "group": pa.array([e[0] for e in events], pa.string()),
-            "time1": pa.array([e[1] for e in events], pa.uint32()),
-            "word0": pa.array([e[2] for e in events], pa.uint32())}), self.export / "events.parquet")
+        write_round_events(self.export, events)
         return self.export
 
     def two_rounds(self, extra=(), events=EVENTS, *, move_buy_end=0):
@@ -419,22 +417,12 @@ class BombColumnsTests(ExportTestCase):
             "value_i64": pa.array([r[4] for r in rows], pa.int64()),
             "value_str": pa.array([r[5] for r in rows], pa.string())}),
             self.export / "fields.parquet")
-        pq.write_table(pa.table({
-            "group": pa.array([e[0] for e in events], pa.string()),
-            "time1": pa.array([e[1] for e in events], pa.uint32()),
-            "word0": pa.array([e[2] for e in events], pa.uint32())}), self.export / "events.parquet")
+        write_round_events(self.export, events)
         guids = {self.SITE_A: "BombDestination_A3", self.SITE_B: "BombDestination_B3"}
-        pq.write_table(pa.table({
-            "net_guid": pa.array(list(guids if net_guids is None else net_guids), pa.uint32()),
-            "path": pa.array(list((guids if net_guids is None else net_guids).values()), pa.string())
-            .dictionary_encode()}), self.export / "net_guids.parquet")
+        write_guid_paths(self.export, names=guids if net_guids is None else net_guids, dictionary=True)
         classes = {self.CEREMONY_ACTOR: "/Game/Ceremonies/DefaultCeremony.DefaultCeremony_C",
                    306: "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C"}
-        classes = classes if actors is None else actors
-        pq.write_table(pa.table({
-            "actor_net_guid": pa.array(list(classes), pa.uint32()),
-            "class_path": pa.array(list(classes.values()), pa.string()).dictionary_encode()}),
-            self.export / "actors.parquet")
+        write_guid_paths(self.export, actors=classes if actors is None else actors, dictionary=True)
 
     @staticmethod
     def plant(t, site_actor, where, *, planter=1220, rpc_site=None, packet=100):
