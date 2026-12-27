@@ -1,0 +1,220 @@
+"""A request is distinct from delivery, a debit, and the current inventory."""
+from __future__ import annotations
+
+import json
+import struct
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase
+from combat_actors import Roster
+import extract_match_observations as observations
+import gun_requests as gun
+from movement_evidence import Actors
+import test_combat_actors as f
+from test_combat_reports import actor
+from wire_bits import WireError
+from test_extract_match_observations import write_export
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
+
+ITEM = "/Game/Test/Rifle.Rifle_C"
+GUN, PACKAGE = 501, 503
+TEAM = "/Script/ShooterGame.BombTeamComponent"
+REQUEST = "/Script/ShooterGame.GunRequestComponent"
+MAKE, CANCEL, FULFILL = ("NetMulticast" + s + "GunRequest" for s in ("Make", "Cancel", "Fulfill"))
+PARAMS = {0: ("RequestedGun", 2534735593), 1: ("RequestState", 2305320373)}
+MEMBERS = {MAKE: PARAMS, CANCEL: PARAMS, FULFILL: PARAMS | {2: ("FulfillingPlayer", 570991431)}}
+REQUESTERS = {30: (4, 34, 20), 90: (8, 94, 80), 200: (9, 204, 100)}
+
+
+def fixture():
+    declared = f.declarations()
+    declared[TEAM] = {2: ("241", 965928656)}
+    declared[REQUEST + "_ClassNetCache"] = {0: (CANCEL, 4271824674),
+                                          1: (FULFILL, 1564672233), 2: (MAKE, 1542813171)}
+    declared.update({REQUEST + ":" + name: fields.copy() for name, fields in MEMBERS.items()})
+    declared[gun.PURCHASE] = {2: ("Purchaseable", 1335589074), 4: ("PurchasingPlayerState", 1171100612)}
+    declared[gun.MONEY] = {2: ("Money", 2437143533)}
+    declared[ITEM] = {11: ("Owner", 1022089157)}
+    actors = Actors([*f.ACTORS, actor(400, 12, ITEM), actor(402, 14, ITEM)])
+    registry = {GUN: ("Default__MiXeD_C", PACKAGE), PACKAGE: ("/Game/Test/MiXeD", None),
+                206: ("MoneyManagementComponent", 200)}
+    for state, (_, component, _) in REQUESTERS.items():
+        registry[component] = ("GunRequestComponent", state)
+        registry[component + 4] = ("BombTeam", state)
+    return Roster(f.BUILD, declared, registry, actors)
+
+
+def request(fn, i, *, player=30, payer=200, time=120):
+    channel, obj, _ = REQUESTERS[player]
+    args = [(0 if fn == CANCEL else GUN), int(fn != CANCEL), payer]
+    out = []
+    for j, (name, checksum) in MEMBERS[fn].items():
+        raw = bytes([args[j]]) if j == 1 else packed(args[j])
+        out.append((i + j, field_row(time_ms=time, packet_id=time, actor_net_guid=player,
+                                     channel_index=channel, group_path=REQUEST + "_ClassNetCache",
+                                     handle={MAKE: 2, CANCEL: 0, FULFILL: 1}[fn],
+                                     compatible_checksum=checksum, object_net_guid=obj,
+                                     field_name=fn + "." + name, raw_bits=raw, value_i64=args[j],
+                                     bit_count=2 if j == 1 else len(raw) * 8)))
+    return out
+
+
+def delivery(ledger, i, *, owner=20, payer=200, item=400, component=410, at=120):
+    for j, (name, value) in enumerate((("Owner", owner), ("Purchaseable", GUN), ("PurchasingPlayerState", payer))):
+        group = ITEM if name == "Owner" else gun.PURCHASE
+        h, crc = {"Owner": (11, 1022089157), "Purchaseable": (2, 1335589074),
+                  "PurchasingPlayerState": (4, 1171100612)}[name]
+        data = packed(value)
+        row = field_row(time_ms=at, packet_id=at, actor_net_guid=item, channel_index=12 if item == 400 else 14,
+                        group_path=group, handle=h, compatible_checksum=crc,
+                        object_net_guid=component if j else None, field_name=name,
+                        raw_bits=data, bit_count=8 * len(data))
+        ledger.evidence.observe(ledger.roster, i + j, row)
+
+
+def prepared(opponent=0):
+    roster = fixture()
+    for j, (state, (channel, obj, pawn)) in enumerate(REQUESTERS.items()):
+        row = field_row(time_ms=12, packet_id=3, actor_net_guid=state, channel_index=channel,
+                        group_path=TEAM, field_name="241", handle=2, compatible_checksum=965928656,
+                        object_net_guid=obj + 4, raw_bits=bytes([opponent if state == 200 else 0]), bit_count=8)
+        roster.observe(j, row)
+        roster.observe(4 + j, f.row(state, "SpawnedCharacter", pawn))
+        roster.observe(8 + j, f.row(pawn, "PlayerState", state))
+    return gun.Ledger(roster)
+
+
+def sequence(ledger, i=20, **kwargs):
+    for k, fn in enumerate((MAKE, CANCEL, FULFILL)):
+        ledger.call(request(fn, i + 3 * k, **kwargs))
+
+
+class DecodeTests(unittest.TestCase):
+    def test_default_object_needs_an_exact_label_and_root_package(self):
+        roster = fixture()
+        self.assertEqual(gun.decode(roster, request(MAKE, 1))["requested_gun"], "Default__MiXeD_C")
+        self.assertIsNone(gun.decode(roster, request(CANCEL, 3))["requested_gun"])
+        for changes in ({GUN: ("Default__Mixed_C", PACKAGE)}, {GUN: ("MiXeD_C", PACKAGE)},
+                        {PACKAGE: ("/Game/Test/MiXeD", 99)}, {34: ("GunRequestComponent", 90)}):
+            with self.subTest(changes=changes), self.assertRaises(WireError):
+                roster = fixture()
+                roster.registry.update(changes)
+                gun.decode(roster, request(MAKE, 10))
+        a, b = request(MAKE, 0)
+        roster = fixture()
+        roster.registry[51] = roster.registry[GUN]
+        with self.assertRaisesRegex(WireError, "request_width"):
+            gun.decode(roster, [(0, a[1] | dict(raw_bits=packed(51), bit_count=8, value_i64=51)), b])
+
+    def test_truncated_nonadjacent_reordered_or_contradictory_arguments_fail(self):
+        roster = fixture()
+        a, b, c = request(FULFILL, 0)
+        for parts in ([a, c], [a, (3, b[1]), c], [b, a, c], [a, b, c, c],
+                      [a, (1, b[1] | dict(raw_bits=bytes(1), value_i64=0)), c]):
+            with self.subTest(parts=parts), self.assertRaises(WireError):
+                gun.decode(roster, parts)
+        for changes in (dict(compatible_checksum=1), dict(handle=3), dict(time_ms=121),
+                        dict(object_net_guid=94), dict(bit_count=12), dict(value_bool=False)):
+            with self.subTest(changes=changes), self.assertRaises(WireError):
+                gun.decode(roster, [a, b, (2, c[1] | changes)])
+        roster.declared[REQUEST + ":" + FULFILL].pop(2)
+        with self.assertRaises(WireError):
+            gun.decode(roster, [a, b, c])
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_same_gun_two_recipients_one_payer_and_an_independent_debit(self):
+        ledger = prepared()
+        ledger.call(request(MAKE, 20, time=90))
+        ledger.call(request(MAKE, 22, player=90, time=100))
+        ledger.call(request(CANCEL, 24))
+        ledger.call(request(CANCEL, 26, player=90))
+        ledger.call(request(FULFILL, 28))
+        ledger.call(request(FULFILL, 31, player=90))
+        delivery(ledger, 40, owner=80, item=402, component=412)
+        delivery(ledger, 50)
+        for i, time, value in ((18, 110, 1800), (60, 120, 0)):
+            ledger.evidence.observe(ledger.roster, i, field_row(
+                time_ms=time, packet_id=time, actor_net_guid=200, object_net_guid=206,
+                group_path=gun.MONEY, field_name="Money", channel_index=9, handle=2,
+                compatible_checksum=2437143533, raw_bits=struct.pack("<i", value), bit_count=32))
+        result = ledger.results()
+        a, b = result["calls"][-2:]
+        self.assertEqual([c["purchase"]["actor_net_guid"] for c in (a, b)], [400, 402])
+        self.assertEqual((a["make_row_ordinal"], a["cancel_row_ordinal"]), (20, 24))
+        self.assertEqual(a["same_time_debits"], [{"row_ordinal": 60, "prior_row_ordinal": 18, "amount": 1800}])
+        self.assertEqual(result["counts"]["exact_purchase"], 2)
+        self.assertEqual(result, ledger.results())
+
+    def test_a_cancellation_can_end_without_a_delivery(self):
+        ledger = prepared()
+        ledger.call(request(MAKE, 16))
+        ledger.call(request(CANCEL, 18))
+        ledger.call(request(MAKE, 20))
+        ledger.call(request(CANCEL, 22))
+        counts = ledger.results()["counts"]
+        self.assertEqual((counts["superseded_request"], counts["pending_at_end"], counts["live_at_end"]), (1, 1, 0))
+        self.assertEqual(counts["fulfill"], 0)
+
+    def test_no_fulfillment_from_a_future_or_different_participant(self):
+        for option in ("early", "time", "enemy", "self", "other_payer", "wrong_owner", "cancel", "broken", "clear"):
+            ledger = prepared(opponent=int(option == "enemy"))
+            if option == "clear":
+                ledger.roster.observe(16, f.row(30, "SpawnedCharacter", 0))
+            ledger.call(request(MAKE, 20, time=80))
+            ledger.call(request(CANCEL, 24, time=100 if option == "cancel" else 120))
+            if option == "broken":
+                ledger.call(request(MAKE, 26)[:1])
+            ledger.call(request(FULFILL, 30, payer=30 if option == "self" else 200))
+            delivery(ledger, 10 if option == "early" else 40, at=119 if option == "time" else 120,
+                     owner=80 if option == "wrong_owner" else 20, payer=90 if option == "other_payer" else 200)
+            result = ledger.results()
+            with self.subTest(option=option):
+                self.assertIsNone(result["calls"][-1]["purchase"])
+                self.assertEqual(result["counts"]["no_purchase"], 1)
+                self.assertEqual(result["counts"]["fulfill"], 1)
+
+    def test_multiple_candidates_and_multiple_claims_preserve_ambiguity(self):
+        for repeated in (True, False):
+            ledger = prepared()
+            sequence(ledger)
+            if repeated:
+                sequence(ledger, 32)
+            else:
+                delivery(ledger, 42, item=402, component=412)
+            delivery(ledger, 50)
+            result = ledger.results()
+            self.assertEqual(result["counts"]["exact_purchase"], 0)
+            self.assertEqual(result["counts"]["used_purchase"], 2 if repeated else 0)
+            self.assertEqual(result["counts"]["ambiguous_purchase"], 0 if repeated else 1)
+
+
+class RequestExportTests(TempDirTestCase):
+    def test_optional_manifest_and_physical_gaps_in_a_real_parquet_scan(self):
+        root = self.tmp()
+        write_export(root)
+        roster = fixture()
+        pq.write_table(pa.Table.from_pylist(f.ACTORS), root / "actors.parquet")
+        pq.write_table(pa.Table.from_pylist([
+            {"net_guid": guid, "path": name, "outer_net_guid": outer}
+            for guid, (name, outer) in roster.registry.items()]), root / "net_guids.parquet")
+        decl = [{"path": path, "fields": [
+            {"handle": h, "name": name, "compatible_checksum": crc} for h, (name, crc) in headers.items()]}
+                for path, headers in roster.declared.items()]
+        first, second = (r for _, r in request(MAKE, 1))
+        gap = field_row(field_name="Unrelated", group_path="Other")
+        path = root / "fields.parquet"
+        pq.write_table(pa.Table.from_pylist([gap, first, second], schema=FIELD_SCHEMA), path)
+        self.assertIsNone(observations.build(root)["gun_requests"])
+        (root / "manifest.json").write_text(json.dumps({
+            "replay_build": f.BUILD, "net_field_export_groups": decl}), encoding="utf8")
+        doc = observations.extract(root)
+        self.assertIn("manifest.json", doc["provenance"]["input_sha256"])
+        self.assertEqual(doc["gun_requests"]["calls"][0]["first_row_ordinal"], 1)
+        self.assertEqual(doc["gun_requests"]["counts"]["make"], 1)
+        pq.write_table(pa.Table.from_pylist([first, gap, second], schema=FIELD_SCHEMA), path)
+        counts = observations.build(root)["gun_requests"]["counts"]
+        self.assertEqual((counts["make"], counts["rejected_calls"]), (0, 2))

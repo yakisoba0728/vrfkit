@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Extract conservative, joined match observations from a vrfkit export.
 
-Publishes observations and their evidence, never a game metric the replay
-cannot support. PurchasedItemComponent rows are snapshots; only Money
-decreases are economic events, except those between `switchTeams` and the
-next `roundStarted` (no buy phase is open): the team-switch credit reset,
-published as `money_decreases_in_team_switch_window`, never as purchases.
+PurchasedItemComponent rows are snapshots. Preserve the ordered gun requests,
+deliveries and same-time payer debits as distinct evidence. Money decreases
+between a team switch and the next round start are listed separately.
 
 RoundInfos start money was populated through 12.03. From 12.04 through
 13.11 every start was zero. Suppress all-zero starts and count them. Keep
@@ -33,6 +31,7 @@ import pyarrow.compute as pc
 from atomic_io import is_file, run_json_cli, sha256_file
 from domain_report import source_files
 from export_scan import is_u32
+import gun_requests
 import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
@@ -86,6 +85,8 @@ EVIDENCE_RULES = {
                           "one unambiguous start in this export was nonzero"),
     "defuse_completion": "events.spikeDefused is authoritative; progress is never completion",
     "purchase": "PurchasedItemComponent rows are snapshots; Money decreases are separate events",
+    "gun_requests": ("Keep the make, cancel and fulfillment in order. A same-time debit is independent "
+                     "of the matched gun, payer and recipient."),
     "money_team_switch": ("a Money decrease at or after switchTeams and before the "
                           "next roundStarted (or the end of the stream) is published "
                           "in money_decreases_in_team_switch_window, not "
@@ -193,7 +194,9 @@ def _event_times(path):
 
 
 def _observation_fields(path):
-    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD])
+    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD,
+                       "SpawnedCharacter", "PlayerState"])
+    groups = pa.array([gun_requests.CACHE, gun_requests.TEAM])
     arrays = (r"^(?:RoundInfos\[.*\]\.(?:StartOfRoundMoney|EndOfRoundMoney)"
               r"|TeamEconomy\[.*\]\.(?:LoadoutValue|AverageLoadoutValue))$")
 
@@ -206,7 +209,8 @@ def _observation_fields(path):
     optional = ("bit_count", "raw_bits", "value_bool", "value_str", *player_info.EXTRAS)
 
     def mask(batch):
-        selected = text_mask(batch, "field_name", observed)
+        selected = pc.or_kleene(text_mask(batch, "field_name", observed),
+                                text_mask(batch, "group_path", pc.is_in, groups))
         require_selected_keys(batch, selected, keys, ("object_net_guid",))
         return selected
 
@@ -267,6 +271,7 @@ class _Streams:
         self.balances = defaultdict(list)
         self.balance_rows = {}
         self.links = []
+        self.request_evidence = []
         self.team_samples = defaultdict(list)
         self.purchase_updates = defaultdict(list)
         self.owner_info_controllers = defaultdict(list)
@@ -325,6 +330,11 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     streams = _Streams()
     owners = {}
     for ordinal, row in _observation_fields(export_dir / "fields.parquet"):
+        if gun_requests.relevant(row):
+            streams.request_evidence.append((ordinal, row))
+        if row["group_path"] in (gun_requests.CACHE, gun_requests.TEAM) or row["field_name"] in (
+                "SpawnedCharacter", "PlayerState"):
+            continue
         if row["field_name"] == player_info.FIELD:
             if row["group_path"] in PLAYER_STATE_GROUPS:
                 streams.links.append((ordinal, row))
@@ -819,6 +829,7 @@ def build(export_dir: Path) -> dict:
             "closed_by_round_start": closed, "closed_by_end_of_stream": len(switch_windows) - closed,
         },
         "transaction_snapshots": _stable_rows(snapshots),
+        "gun_requests": gun_requests.build(export_dir, streams.request_evidence, net, bindings.actors),
         "attribution_coverage": _attribution_coverage(equip_intervals, round_balances),
         "equip_end_boundary_counts": {
             boundary: sum(row["end_boundary"] == boundary for row in equip_intervals)
@@ -863,8 +874,9 @@ def summary(result, out):
 
 def _input_hashes(export_dir):
     files = list(_REQUIRED)
-    if is_file(export_dir / "actors.parquet"):
-        files.append("actors.parquet")
+    for name in ("actors.parquet", "manifest.json"):
+        if is_file(export_dir / name):
+            files.append(name)
     return {name: sha256_file(export_dir / name) for name in files}
 
 

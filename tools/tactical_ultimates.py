@@ -83,7 +83,7 @@ class Ultimates:
             if not flag["in_live_window"]:
                 counts["ultimate_outside_live"] += 1
                 continue
-            body = tactics.body(match.roster, state, write, i)
+            body = match.roster.current_body(state, write, i)
             flag["body_at_write"] = body
             if body:
                 hits = [e for e in by_body[n, body["character_net_guid"]]

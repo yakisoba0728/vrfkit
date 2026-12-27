@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from math import dist
 
-from tactical_rounds import body, live, side
+from tactical_rounds import live, side
 from tactical_signals import ALARM, KILL
 
 COUNTS = ("damage_calls", "non_body_damage", "body_damage", "unplaced_damage", "positive_enemy_damage",
@@ -159,7 +159,7 @@ class Evidence:
         i = record["damage_row_ordinal"]
         links = self.match.combat.links_by_hit[i]
         killer = links["credit_player_state_net_guid"] or None
-        pawn = body(self.match.roster, killer, hit, i) if killer else None
+        pawn = self.match.roster.current_body(killer, hit, i) if killer else None
         team = _team(self.match, killer, hit, i)
         enemy = _enemy(killer, record["victim"], team, record["victim_team"])
         counts["unresolved_killer_body"] += pawn is None

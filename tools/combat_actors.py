@@ -143,6 +143,12 @@ class Roster:
                     "player_state_row_ordinal": prior, "spawned_row_ordinal": spawn}
         return None
 
+    def current_body(self, state, row, i):
+        """Require earlier reciprocal player and pawn references for this state."""
+        pawn, _ = self._prior(state, SPAWN, row, i)
+        body = self.body(pawn, row, i) if pawn else None
+        return body if body and body["player_state_net_guid"] == state else None
+
     def pawn_state(self, pawn, hit):
         """An instigator can have a PlayerState without being its current body."""
         state, ordinal = self._prior(pawn, "PlayerState", hit, hit["first_row_ordinal"])
