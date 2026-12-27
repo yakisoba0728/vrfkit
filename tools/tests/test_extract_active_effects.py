@@ -13,9 +13,9 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import ability_classes
 from support import (DEEP_JSON, TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
                      retained_parquet_readers, run_cli)
+import ability_classes
 import extract_active_effects as effects
 
 
