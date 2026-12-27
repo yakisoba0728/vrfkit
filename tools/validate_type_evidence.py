@@ -46,13 +46,7 @@ def _signed(value: int, width: int) -> int:
 
 
 class Bits(wire_bits.Bits):
-    """`wire_bits.Bits` over exactly ``bit_count`` bits of one payload, with this
-    tool's rejection reasons and the one extra rule below.
-
-    Reading past ``bit_count`` raises, and so does nonzero padding above it:
-    the exporter zero-fills it, so a set bit means the window is not the one
-    the type describes.
-    """
+    """Exact bit window with zero high padding and evidence-specific rejection reasons."""
 
     TRUNCATED = OVERRUN = "truncated payload: read past the end of the payload"
     PACKED_OVERFLOW = "overflowing IntPacked"
@@ -88,10 +82,6 @@ class Bits(wire_bits.Bits):
     def ieee(self, size: int) -> float:
         """A little-endian float of 32 or 64 bits."""
         return struct.unpack("<f" if size == 32 else "<d", self.bits(size).to_bytes(size // 8, "little"))[0]
-
-    def serialized_int(self, max_value: int) -> int:
-        """``FBitReader::SerializeInt``; a maximum under 2 has no bits to read."""
-        return self.serialize_int(max_value) if max_value >= 2 else 0
 
 
 def fname(reader: Bits) -> str:
