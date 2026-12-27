@@ -48,6 +48,10 @@ fn cache(bad: &str) -> NetGuidCache {
             (6, "FXC.EffectContext", u32::from(bad == "crc")),
             (7, "FiringState.AmmoRemaining", 0),
             (8, "Gameplay.PlayPingChatMsg", 0),
+            (9, "FiringState.AttackVector.2", 0),
+            (10, "FiringState.BurstShotNumber", 0),
+            (11, "FiringState.TracerOption", 0),
+            (12, "FiringState.YawSwitch", 0),
         ],
     );
     for (id, name, outer) in [
@@ -169,19 +173,48 @@ pub(crate) fn example_location(
         if bad == "ping" {
             tagged(6, array(6, &[(8, float(1.))]));
         } else {
-            let n = if bad == "count" { 2. } else { 1. };
+            let n = if matches!(bad, "count" | "two") {
+                2.
+            } else {
+                1.
+            };
             let mut values = vec![(1, float(n)), (2, float(-42.))];
             if bad != "absent" {
                 values.insert(
                     if bad == "reversed" { 2 } else { 1 },
-                    (7, float(if bad == "fraction" { 2.5 } else { 2. })),
+                    (
+                        7,
+                        float(match bad {
+                            "fraction" => 2.5,
+                            "ammo100" => 100.,
+                            "bounds" => 99.,
+                            _ => 2.,
+                        }),
+                    ),
                 );
+            }
+            if matches!(bad, "bounds" | "burst100" | "tracer2" | "yaw32") {
+                values.insert(1, (10, float(if bad == "burst100" { 100. } else { 99. })));
+                values.insert(3, (11, float(if bad == "tracer2" { 2. } else { 1. })));
+                values.push((12, float(if bad == "yaw32" { 32. } else { 31. })));
+            }
+            if bad == "no_seed" {
+                values.pop();
             }
             tagged(6, array(6, &values));
             let mut v = BitWriter::new();
             v.bits(if bad == "vector" { 0 } else { 1f64.to_bits() }, 64)
                 .repeat(false, 128);
-            tagged(10, array(10, &[(3, v)]));
+            let mut vectors = vec![(3, v)];
+            if bad == "two" {
+                let mut other = BitWriter::new();
+                other
+                    .repeat(false, 64)
+                    .bits((-1f64).to_bits(), 64)
+                    .repeat(false, 64);
+                vectors.push((9, other));
+            }
+            tagged(10, array(10, &vectors));
             let mut refs = vec![
                 (4, packed(10)),
                 (5, packed(14)),
@@ -199,7 +232,8 @@ pub(crate) fn example_location(
         }
         arg(29, float(2.5), FieldValue::F64(2.5));
     } else {
-        arg(4, float(-1.), FieldValue::F64(-1.));
+        let time = if bad == "clock" { -2. } else { -1. };
+        arg(4, float(time), FieldValue::F64(time.into()));
     }
     w.int_packed(0);
     match bad {
@@ -318,6 +352,40 @@ fn the_replay_effect_declaration_payload_and_all_firing_evidence_must_agree() {
     ] {
         assert!(invoke(true, bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn complete_but_unmeasured_numbers_are_never_firing_evidence() {
+    let profile = Err(Error::ContinuousEffect(EffectError::LocationProfile));
+    assert_eq!(invoke(false, "clock"), profile);
+    for case in [
+        "ammo100", "burst100", "tracer2", "yaw32", "fraction", "vector",
+    ] {
+        let (rows, obs) = example_location(true, case);
+        assert_eq!(obs.value, profile, "{case}");
+        assert_eq!(obs.source(&rows).unwrap().len(), 13);
+        assert!(rows.iter().all(|f| f.raw_bits.is_some()));
+    }
+    assert_eq!(invoke(true, "no_seed"), Err(Error::Declaration));
+    let Value::LocationPlay(p) = invoke(true, "bounds").unwrap() else {
+        panic!()
+    };
+    let f = p.firing.unwrap();
+    assert_eq!(
+        (
+            f.ammo_remaining,
+            f.burst_shot_number,
+            f.tracer_option,
+            f.yaw_switch
+        ),
+        (Some(99), Some(99), Some(1), Some(31))
+    );
+    let Value::LocationPlay(p) = invoke(true, "two").unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.firing.unwrap().projectile_count, 2);
+    assert_eq!(p.values.vectors[0].value, [1., 0., 0.]);
+    assert_eq!(p.values.vectors[1].value, [0., -1., 0.]);
 }
 
 #[test]

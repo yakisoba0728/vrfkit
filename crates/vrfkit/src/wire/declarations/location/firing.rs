@@ -33,7 +33,9 @@ const NOISE: &str = "";
 
 /// Wire references and tagged numbers for one firing play. Projectile
 /// vectors remain in [`super::LocationPlay::values`] in attack order.
-/// A missing ammo or burst tag has no numeric value.
+/// A missing ammo or burst tag has no numeric value. The observed profile
+/// bounds ammo and burst at 99, tracer at 1 and yaw switch at 31. These
+/// bounds describe the measured tags, not engine limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FiringParameters {
@@ -146,7 +148,7 @@ fn numbers(tags: &[&str], floats: &[Tagged<f32>]) -> Result<[Option<f32>; 6], Er
             _ => false,
         };
         if !valid || n.fract() != 0. {
-            return Err(EffectError::Value.into());
+            return Err(EffectError::LocationProfile.into());
         }
         result[i] = Some(n);
     }
@@ -166,7 +168,7 @@ fn vectors(tags: &[&str], vectors: &[Tagged<[f64; 3]>], count: u8) -> Result<(),
         )?;
         let [x, y, z] = v.value;
         if ((x * x + y * y + z * z).sqrt() - 1.).abs() > 1e-6 {
-            return Err(EffectError::Value.into());
+            return Err(EffectError::LocationProfile.into());
         }
     }
     Ok(())

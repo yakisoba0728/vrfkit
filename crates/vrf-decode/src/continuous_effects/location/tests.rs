@@ -166,6 +166,33 @@ fn complete_location_plays_require_the_measured_id_order_lists_and_pose() {
 }
 
 #[test]
+fn location_support_and_profile_refusals_are_independent_of_framing() {
+    for (version, plays, stops) in [
+        ("11.11", true, true),
+        ("12.00", true, true),
+        ("12.09", true, true),
+        ("12.10", true, false),
+        ("12.11", true, false),
+        ("13.00", false, false),
+        ("13.01", true, true),
+        ("china-13.11", true, true),
+    ] {
+        let l = layout(version);
+        assert_eq!(
+            (l.has_location_play(), l.has_location_stop()),
+            (plays, stops)
+        );
+    }
+    let l = layout("13.08");
+    for case in ["flag", "time", "omitted", "code"] {
+        let mut w = play(false, true, case);
+        assert_eq!(read(l, &w), Err(Error::LocationProfile), "{case}");
+        w.bit(false);
+        assert_eq!(read(l, &w), Err(Error::Framing), "{case}");
+    }
+}
+
+#[test]
 fn an_unaligned_play_requires_the_exact_outer_window() {
     let bits = play(false, true, "");
     for start in 0..8 {
@@ -209,8 +236,9 @@ fn location_stops_keep_both_transient_values_and_the_minus_one_clock() {
             let s = run(version, -1.).unwrap();
             assert_eq!(s.id.transient, transient);
             assert_eq!(s.stop_movement_time, -1.);
-            for clock in [f32::INFINITY, -2., 0., 1.] {
-                assert!(run(version, clock).is_err());
+            assert_eq!(run(version, f32::INFINITY), Err(Error::Value));
+            for clock in [-2., 0., 1.] {
+                assert_eq!(run(version, clock), Err(Error::LocationProfile));
             }
             for missing in ["12.10", "12.11", "13.00"] {
                 assert!(run(missing, -1.).is_err());

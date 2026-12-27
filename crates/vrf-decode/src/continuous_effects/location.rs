@@ -117,11 +117,13 @@ fn end(r: &mut BitReader<'_>) -> Result<(), Error> {
 }
 
 impl Layout {
+    /// Location plays occur on all supported builds except 13.00.
     #[must_use]
     pub fn has_location_play(self) -> bool {
         self.location != Support::None
     }
 
+    /// No stops were observed on 12.10, 12.11 or 13.00.
     #[must_use]
     pub fn has_location_stop(self) -> bool {
         matches!(self.location, Support::Legacy | Support::Full)
@@ -150,10 +152,7 @@ impl Layout {
             if width != 3 {
                 return Err(Error::Framing);
             }
-            match r.read_bits(3)? as u8 {
-                v @ (1 | 3) => Some(v),
-                _ => return Err(Error::Value),
-            }
+            Some(r.read_bits(3)? as u8)
         } else {
             None
         };
@@ -165,12 +164,13 @@ impl Layout {
             vectors.is_empty() && (!floats.is_empty() || !objects.is_empty())
         };
         if !measured_lists
+            || !matches!(alliance_filter, None | Some(1 | 3))
             || !id.transient
             || effect_container_net_guid & 1 == 0
             || wait_on_actor_net_guid & 1 != 0
             || start_movement_time <= 0.
         {
-            return Err(Error::Value);
+            return Err(Error::LocationProfile);
         }
         Ok(LocationPlay {
             effect_container_net_guid,
@@ -195,7 +195,7 @@ impl Layout {
         let stop_movement_time = float(member(&mut r, 4)?)?;
         end(&mut r)?;
         if stop_movement_time != -1. {
-            return Err(Error::Value);
+            return Err(Error::LocationProfile);
         }
         Ok(LocationStop {
             id,

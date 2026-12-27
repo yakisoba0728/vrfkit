@@ -89,6 +89,10 @@ pub enum Error {
     Framing,
     #[error("unmeasured continuous-effect value")]
     Value,
+    /// The complete location call was framed, but a tagged number, pose
+    /// or argument combination is outside the measured profile.
+    #[error("location effect outside the measured profile")]
+    LocationProfile,
 }
 
 /// Measured order and FName representation on one exact replay branch.
