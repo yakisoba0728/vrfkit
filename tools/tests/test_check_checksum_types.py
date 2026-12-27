@@ -19,6 +19,7 @@ from unittest import mock
 
 from support import TempDirTestCase, run_cli
 import check_checksum_types as cct
+from checksum_model import EnumSignature
 
 
 # A second implementation of the formula, written from UE 5.3 FCrc rather than
@@ -149,6 +150,33 @@ class FormulaTests(unittest.TestCase):
         for bits, parent in ((0, 0), (9, 0), (True, 0), (2., 0), (3, False), (3, -1), (3, 1 << 32)):
             with self.assertRaises(ValueError):
                 cct.compatible_enum_checksum("Role", "TEnumAsByte<ENetRole>", bits, parent)
+        for invalid in ("", "X\0", "\0X", "É", None, b"Role"):
+            for name, cpp in ((invalid, "E"), ("Property", invalid)):
+                with self.subTest(name=name, cpp=cpp), self.assertRaises(ValueError):
+                    cct.compatible_enum_checksum(name, cpp, 3)
+
+    def test_generated_enum_shape_and_checksum_are_independent_checks(self):
+        suffix = "Ab07" * 8
+        name = "Fixture_" + suffix
+        base = ue_checksum(name, "EExample", parent=81)
+        expected = ue_mem_crc32_u32(0, ue_mem_crc32_u32(3, base))
+        item = EnumSignature("Fixture", "EExample", 3, 81, expected, generated=True)
+        self.assertEqual(item.classify(name, expected), "accepted")
+        for bad in ("Other_" + suffix, name[:-1], name + "4", name[:-1] + "g", "Fixture"):
+            # A recomputed checksum cannot make a malformed generated spelling valid.
+            checksum = cct.compatible_enum_checksum(bad, item.cpp_type, 3, 81)
+            self.assertEqual(item._replace(checksum=checksum).classify(bad, checksum), "refused")
+        for bad in (item._replace(parent=82), item._replace(width=4), item._replace(generated=False)):
+            self.assertEqual(bad.classify(name, expected), "refused")
+
+    def test_named_and_expected_slots_remain_visible_when_a_checksum_drifts(self):
+        sig = EnumSignature("Role", "TEnumAsByte<ENetRole>", 3, 0, 1710918439)
+        self.assertEqual(sig.classify("215", sig.checksum), "accepted")
+        self.assertEqual(sig.classify("Another", sig.checksum), "refused")
+        for changed in (None, sig.checksum + 1, float(sig.checksum)):
+            self.assertEqual(sig.classify("215", changed), "unmatched")
+            self.assertEqual(sig.classify("Other", changed, expected_slot=True), "unmatched")
+            self.assertEqual(sig.classify("Opaque", changed), "unrelated")
 
     def test_the_two_implementations_agree(self):
         """zlib over UTF-32LE against the per-TCHAR FCrc loop, 2,000 inputs."""

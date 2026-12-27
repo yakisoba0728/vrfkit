@@ -31,6 +31,8 @@ def compatible_checksum(name: str, cpp_type: str, static_index: int = 0,
 
 def compatible_enum_checksum(name: str, cpp_type: str, width: int, parent: int = 0) -> int:
     """Reproduce measured index-zero enum declarations with an explicit bit width."""
+    if any(not isinstance(s, str) or not s or "\0" in s or not s.isascii() for s in (name, cpp_type)):
+        raise ValueError("expected nonempty ASCII enum spellings without NUL")
     if type(width) is not int or not 1 <= width <= 8:
         raise ValueError("expected a measured enum width from 1 to 8 bits")
     if type(parent) is not int or not 0 <= parent < 1 << 32:
@@ -57,6 +59,28 @@ HARDCODED_FNAMES = {
     "215": "Role", "216": "RemoteRole", "241": "Team", "248": "Location",
     "249": "Rotation", "253": "ID",
 }
+
+
+class EnumSignature(NamedTuple):
+    """Audit one in-scope declaration independently of its value or opaque siblings."""
+
+    name: str
+    cpp_type: str
+    width: int
+    parent: int
+    checksum: int
+    generated: bool = False
+
+    def classify(self, rendered, checksum, *, expected_slot=False):
+        """Keep named or expected slots in the denominator even if their checksum drifts."""
+        name = HARDCODED_FNAMES.get(rendered, rendered) if isinstance(rendered, str) else ""
+        candidate = name == self.name or (self.generated and name.startswith(self.name + "_"))
+        if type(checksum) is not int or checksum != self.checksum:
+            return "unmatched" if candidate or expected_slot else "unrelated"
+        if not candidate or (self.generated and not re.fullmatch(r"_[0-9a-fA-F]{32}", name[len(self.name):])):
+            return "refused"
+        actual = compatible_enum_checksum(name, self.cpp_type, self.width, self.parent)
+        return "accepted" if actual == checksum else "refused"
 
 
 class Chain(NamedTuple):
