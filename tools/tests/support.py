@@ -113,6 +113,43 @@ def link_denied(exc):
             or exc.errno in (errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)))
 
 
+def try_symlink(link, target, *, directory=False):
+    """Some Windows filesystems report success without creating an entry."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        if link_denied(exc):
+            return False
+        raise
+    try:
+        mode = link.lstat().st_mode
+    except FileNotFoundError:
+        if os.name == "nt":
+            return False
+        raise
+    if not stat.S_ISLNK(mode):
+        raise AssertionError("expected a symlink")
+    return True
+
+
+@contextlib.contextmanager
+def dangling_file(link, target):
+    """Preserve a directory entry while simulating its missing target if needed."""
+    if try_symlink(link, target):
+        yield
+        return
+    link.touch(exist_ok=False)
+    original = Path.stat
+
+    def lookup(path, *args, **kwargs):
+        if path == link and kwargs.get("follow_symlinks", True):
+            raise FileNotFoundError(errno.ENOENT, "missing link target", str(target))
+        return original(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "stat", lookup):
+        yield
+
+
 @contextlib.contextmanager
 def linked_output(source, output):
     """Use a hard link when possible. Otherwise verify the old bytes survive until replace."""
@@ -146,12 +183,7 @@ def linked_output(source, output):
 @contextlib.contextmanager
 def refused_symlink(link, target, mode, *, directory=False):
     """Check that refusal leaves a symlink intact. Simulate the query if necessary."""
-    try:
-        link.symlink_to(target, target_is_directory=directory)
-    except OSError as exc:
-        if not link_denied(exc):
-            raise
-    else:
+    if try_symlink(link, target, directory=directory):
         try:
             yield
             if not link.is_symlink():

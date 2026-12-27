@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 
 from support import (CONSOLE_CASES, TOOLS, TempDirTestCase, denied_listing, denied_lstat,
                      denied_stat, link_denied, linked_output, read_parquet, refused_symlink,
-                     run_cli)
+                     run_cli, try_symlink)
 from test_check_export_baseline import AGREEING_COUNTERS, manifest_quality
 from test_check_metrics_baseline import RAW_METRICS
 import atomic_io
@@ -446,11 +446,7 @@ class AtomicOutputTests(TempDirTestCase):
 
     def test_alias_check_refuses_a_link_cycle(self):
         link = self.tmp() / "cycle"
-        try:
-            link.symlink_to(link)
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        if not try_symlink(link, link):
             # Older pathlib raises RuntimeError for a link cycle.
             self.enterContext(mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")))
         with self.assertRaises((ValueError, OSError)):

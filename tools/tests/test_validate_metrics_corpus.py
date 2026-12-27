@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import (DEEP_JSON, TempDirTestCase, denied_listing, denied_stat, link_denied,
+from support import (DEEP_JSON, TempDirTestCase, dangling_file, denied_listing, denied_stat,
                      refused_symlink, run_cli)
 import validate_metrics_corpus as guard
 
@@ -285,12 +285,8 @@ class MainWiringTests(TempDirTestCase):
             export = guard.EXPORTS / name
             export.mkdir()
             (guard.VRF_DIR / f"{name}.vrf").write_bytes(b"replay")
-        try:
-            (guard.EXPORTS / "dangling" / "metrics.json").symlink_to(self.root / "absent")
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
-        self.assertEqual(guard.discover(), ["a"])
+        with dangling_file(guard.EXPORTS / "dangling" / "metrics.json", self.root / "absent"):
+            self.assertEqual(guard.discover(), ["a"])
 
     def test_discovery_matches_the_suffix_in_any_case_and_counts_references_without_a_replay(self):
         for name in ("b", "c"):

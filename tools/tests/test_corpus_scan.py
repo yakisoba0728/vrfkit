@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import TempDirTestCase, denied_listing, denied_stat, link_denied
+from support import TempDirTestCase, denied_listing, denied_stat, try_symlink
 import atomic_io
 import corpus_scan
 
@@ -55,14 +55,9 @@ class DiscoverTests(TempDirTestCase):
         directory.mkdir()
         (directory / ".hidden.VrF").touch()
         (self.root / ".vrf").touch()
-        expected = ["a.vrf", "b.vrf", ".hidden.VrF", "c.vrf", "d.vrf", "e.vrf"]
-        try:
-            (self.root / "link").symlink_to(directory, target_is_directory=True)
-            (self.root / "link.vrf").symlink_to(self.root / "a.vrf")
-            expected.append("link.vrf")
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        expected = ["a.vrf", "b.vrf", ".hidden.VrF", "c.vrf", "d.vrf", "e.vrf", "link.vrf"]
+        self._link(self.root / "link", directory, directory=True)
+        self._link(self.root / "link.vrf", self.root / "a.vrf")
         scan = corpus_scan.discover(self.root, True)
         self.assertCountEqual((p.name for p in scan.files), expected)
         self.assertEqual(scan.files, sorted(scan.files))
@@ -70,19 +65,13 @@ class DiscoverTests(TempDirTestCase):
     def test_a_linked_directory_is_counted_rather_than_silently_skipped(self):
         elsewhere = self.tmp()
         (elsewhere / "f.vrf").touch()
-        linked = 0
-        try:
-            for link in (self.root / "link", self.root / "old" / "link"):
-                link.symlink_to(elsewhere, target_is_directory=True)
-                linked += 1
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        for link in (self.root / "link", self.root / "old" / "link"):
+            self._link(link, elsewhere, directory=True)
         for recursive in (False, True):
             with self.subTest(recursive=recursive):
                 scan = corpus_scan.discover(self.root, recursive)
                 self.assertTrue(corpus_scan.scope_line(scan).endswith(
-                    f"; {linked} linked directories not followed"), corpus_scan.scope_line(scan))
+                    "; 2 linked directories not followed"), corpus_scan.scope_line(scan))
                 self.assertNotIn("f.vrf", [p.name for p in scan.files])
 
     def test_a_link_whose_target_cannot_be_examined_is_counted_as_not_followed(self):
@@ -135,21 +124,31 @@ class DiscoverTests(TempDirTestCase):
             scan = corpus_scan.discover(root, recursive=True)
         self.assertEqual(scan.files, sorted([lower, upper]))
 
+    def _link(self, link, target, *, directory=False):
+        if not try_symlink(link, target, directory=directory):
+            self._simulate_link(link, directory=directory)
+
     def _junction(self, link):
         result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
                                 cwd=self.root, capture_output=True)
-        if result.returncode == 0:
+        if result.returncode == 0 and link.is_dir():
             self.addCleanup(link.rmdir)
             return
-        # Some Windows filesystems and runtimes lack reparse-point creation.
-        # Supply the two metadata queries while scanning a real directory.
-        link.mkdir()
-        (link / "excluded.vrf").touch()
-        info = SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
-        lstat, junction = Path.lstat, atomic_io._junction
+        self._simulate_link(link, directory=True, mount=True)
+
+    def _simulate_link(self, link, *, directory, mount=False):
+        if directory:
+            link.mkdir()
+            (link / "excluded.vrf").touch()
+            junction = atomic_io._junction
+            self.enterContext(mock.patch.object(atomic_io, "_junction",
+                                                lambda entry: Path(entry.path) == link or junction(entry)))
+        else:
+            link.touch(exist_ok=False)
+        info = (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
+                if mount else SimpleNamespace(st_mode=stat.S_IFLNK))
+        lstat = Path.lstat
         self.enterContext(mock.patch.object(Path, "lstat", lambda p: info if p == link else lstat(p)))
-        self.enterContext(mock.patch.object(atomic_io, "_junction",
-                                            lambda entry: Path(entry.path) == link or junction(entry)))
 
     def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
         link = self.root / "linked"

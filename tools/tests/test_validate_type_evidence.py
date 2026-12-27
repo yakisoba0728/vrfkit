@@ -11,7 +11,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import (TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied,
+from support import (TOOLS, TempDirTestCase, dangling_file, denied_listing, denied_stat,
                      read_parquet, refused_symlink, run_cli)
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
@@ -447,11 +447,7 @@ class ExportDiscoveryTests(TempDirTestCase):
         root = self.tmp()
         export = root / "id"
         write_int_export(export)
-        try:
-            (export / "checkpoint_fields.parquet").symlink_to(root / "absent")
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        self.enterContext(dangling_file(export / "checkpoint_fields.parquet", root / "absent"))
         expected = [*root.rglob("fields.parquet"), *root.rglob("checkpoint_fields.parquet")]
         self.assertEqual(list(validate_type_evidence.parquet_files(root)), expected)
         spec = root / "spec.json"

@@ -1,9 +1,44 @@
-"""Check that the encoding and row-group variants used in reader tests differ."""
+"""Check the Parquet and filesystem fixtures used by reader tests."""
+
+from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, rewrite_parquet, write_rows
+from support import TempDirTestCase, dangling_file, rewrite_parquet, try_symlink, write_rows
+
+
+class LinkFixtureTests(TempDirTestCase):
+    def test_a_missing_entry_is_a_fallback_only_on_windows(self):
+        root = self.tmp()
+        with mock.patch.object(Path, "symlink_to"), mock.patch("support.os") as platform:
+            platform.name = "nt"
+            self.assertFalse(try_symlink(root / "link", root / "target"))
+            platform.name = "posix"
+            with self.assertRaises(FileNotFoundError):
+                try_symlink(root / "link", root / "target")
+
+    def test_wrong_entry_types_and_unexpected_io_errors_still_fail(self):
+        root = self.tmp()
+        link = root / "link"
+        link.touch()
+        with mock.patch.object(Path, "symlink_to"), self.assertRaises(AssertionError):
+            try_symlink(link, root / "target")
+        with mock.patch.object(Path, "symlink_to", side_effect=OSError("unexpected")):
+            with self.assertRaisesRegex(OSError, "unexpected"):
+                try_symlink(link, root / "target")
+
+    def test_fallback_preserves_the_entry_but_hides_the_target(self):
+        root = self.tmp()
+        link = root / "link"
+        with mock.patch.object(Path, "symlink_to", side_effect=PermissionError):
+            with dangling_file(link, root / "absent"):
+                self.assertIn(link, list(root.iterdir()))
+                self.assertEqual(link.lstat().st_size, 0)
+                with self.assertRaises(FileNotFoundError):
+                    link.stat()
+                self.assertTrue(root.is_dir())
 
 
 class ParquetFixtureTests(TempDirTestCase):
