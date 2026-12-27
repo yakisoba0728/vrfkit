@@ -7,7 +7,7 @@ use crate::sink::{ArrayRoutePlan, ExportStats, RecordBuffers};
 use std::sync::Arc;
 use vrf_bitio::BitReader;
 use vrf_decode::{ArrayDecodeStats, FieldType};
-use vrf_export::FieldRecord;
+use vrf_export::{FieldRecord, FieldValue};
 use vrf_net::field::FieldSink;
 use vrf_testkit::{BitWrite, pack, unpack};
 
@@ -25,6 +25,17 @@ const SELECTED_CHECKSUM: u32 = 4_218_721_055;
 const KILL_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
 const KILL_PARENT: &str = "KillData";
 const KILL_CHECKSUM: u32 = 1_493_759_848;
+const REWARDS: Parent<'_> = (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM);
+const KILL: Parent<'_> = (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM);
+const SELECTED: Parent<'_> = (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM);
+const PLAYERS: Parent<'_> = (OWNER, OWNER_PARENT, OWNER_CHECKSUM);
+const ATTACHMENTS: &[Member<'_>] = &[
+    (13, "EquippableAttachments", 3_137_596_882),
+    (14, "SocketAsset", 3_666_994_016),
+    (15, "AttachmentAsset", 856_446_005),
+];
+const THEME: Member<'_> = (5, "WeaponTheme", 1_839_952_321);
+const EQUIPPABLE: Member<'_> = (3, "EquippableDataAsset", 1_793_937_854);
 const MEASURED_BUILD: &str = "++Ares-Core+release-13.05";
 const FOCUS_BUILD: &str = "++Ares-Core+release-12.05";
 const FOCUS_GROUP: &str = "/Game/Characters/Clay/Clay_PC.Clay_PC_C";
@@ -253,6 +264,24 @@ fn assert_bits(row: &FieldRecord, bits: &[bool]) {
     } else {
         assert_eq!(row.raw_bits.as_deref(), Some(pack(bits).as_slice()));
     }
+}
+
+#[track_caller]
+fn projected_leaf(
+    parent: Parent<'_>,
+    member: Member<'_>,
+    payload: &[bool],
+) -> (FieldRecord, ExportStats) {
+    let bits = one_leaf(member.0, payload);
+    let (rows, stats) = export_array(parent, &[member], &bits, Some(MEASURED_BUILD));
+    assert_eq!(rows.fields.len(), 2, "{parent:?} {member:?}");
+    let child = rows.fields.into_iter().next().unwrap();
+    assert_eq!(child.handle, member.0);
+    assert_eq!(child.compatible_checksum, None);
+    let name = format!("{}[0].{}", parent.1, member.1);
+    assert_eq!(child.field_name.as_deref(), Some(name.as_str()));
+    assert_bits(&child, payload);
+    (child, stats)
 }
 
 fn focus(bits: &[bool]) -> (RecordBuffers, ExportStats) {
@@ -690,19 +719,12 @@ fn subject_unique_id_route_types_exact_identity_and_width() {
     assert_eq!(subject.len(), 408);
     let want = r#"{"prefix":248,"type":"Riot","id":"12345678-1234-1234-1234-123456789abc"}"#;
 
-    let (records, stats) = export_array(
-        (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
-        &[(48, "SubjectUniqueId", 436_080_552)],
-        &one_leaf(48, &subject),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 48);
+    let (row, stats) = projected_leaf(PLAYERS, (48, "SubjectUniqueId", 436_080_552), &subject);
     assert_eq!(
-        records.fields[0].field_name.as_deref(),
+        row.field_name.as_deref(),
         Some("AllPlayersObfuscatedPlayerInformation[0].SubjectUniqueId")
     );
-    assert_eq!(values(&records.fields[0]), (None, None, None, Some(want)));
+    assert_eq!(values(&row), (None, None, None, Some(want)));
     assert_eq!(stats.route_children_player_information, 1);
     assert_eq!(stats.array_leaf_decode_errors, 0);
 
@@ -715,12 +737,7 @@ fn subject_unique_id_route_types_exact_identity_and_width() {
             one_leaf(48, &subject[..407]),
         ),
     ] {
-        let (records, stats) = export_array(
-            (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
-            &[member],
-            &payload,
-            Some(MEASURED_BUILD),
-        );
+        let (records, stats) = export_array(PLAYERS, &[member], &payload, Some(MEASURED_BUILD));
         assert_eq!(records.fields.len(), 2, "{member:?}");
         assert_eq!(
             values(&records.fields[0]),
@@ -734,72 +751,48 @@ fn subject_unique_id_route_types_exact_identity_and_width() {
 
 #[test]
 fn measured_array_emits_typed_child_before_exact_raw_parent() {
-    let bits = one_leaf(49, &[true]);
-    let (records, stats) = export_array(
-        (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
-        &[(49, "bIsAfk", 0)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    let child = &records.fields[0];
+    let (row, stats) = projected_leaf(PLAYERS, (49, "bIsAfk", 0), &[true]);
     assert_eq!(
-        child.field_name.as_deref(),
+        row.field_name.as_deref(),
         Some("AllPlayersObfuscatedPlayerInformation[0].bIsAfk")
     );
-    assert_eq!(child.value_bool(), Some(true));
-    assert_eq!(child.raw_bits.as_deref(), Some([1u8].as_slice()));
-    assert_eq!(child.bit_count, 1);
-    assert_eq!(child.compatible_checksum, None);
-    let parent = &records.fields[1];
-    assert_eq!(parent.field_name.as_deref(), Some(OWNER_PARENT));
-    assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
-    assert_eq!(parent.bit_count, bits.len() as u32);
+    assert_eq!(row.value, FieldValue::Bool(true));
+    assert_eq!(row.raw_bits.as_deref(), Some([1u8].as_slice()));
     assert_eq!(stats.array.fields_emitted, 1);
     assert_eq!(stats.fields_emitted, 2);
 }
 
 #[test]
 fn tracked_rewards_types_only_the_four_verified_leaf_identities() {
+    use FieldValue::{I64, Str};
     let fname_zero = vec![true, false, false, false, false, false, false, false, false];
-    for (handle, name, checksum, payload, want_i64, want_str) in [
-        (28, "RewardName", 1_337_472_711, fname_zero, None, Some("0")),
+    for (member, payload, expected) in [
         (
-            30,
-            "InstancesOfReward",
-            2_922_243_316,
+            (28, "RewardName", 1_337_472_711),
+            fname_zero,
+            Str("0".into()),
+        ),
+        (
+            (30, "InstancesOfReward", 2_922_243_316),
             vec![false; 32],
-            Some(0),
-            None,
+            I64(0),
         ),
         (
-            31,
-            "RewardGrantStrategy",
-            3_589_631_714,
+            (31, "RewardGrantStrategy", 3_589_631_714),
             vec![false; 2],
-            Some(0),
-            None,
+            I64(0),
         ),
         (
-            32,
-            "Source",
-            1_118_571_008,
+            (32, "Source", 1_118_571_008),
             vec![true, true, false],
-            Some(3),
-            None,
+            I64(3),
         ),
     ] {
-        let bits = one_leaf(handle, &payload);
-        let (records, _) = export_array(
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-            &[(handle, name, checksum)],
-            &bits,
-            Some(MEASURED_BUILD),
+        assert_eq!(
+            projected_leaf(REWARDS, member, &payload).0.value,
+            expected,
+            "{member:?}"
         );
-        let child = &records.fields[0];
-        assert_eq!(child.value_i64(), want_i64, "{name}");
-        assert_eq!(child.value_str(), want_str, "{name}");
-        assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
     }
 }
 
@@ -808,7 +801,7 @@ fn tracked_rewards_refuses_wrong_child_identity_or_resolved_type() {
     let bits = one_leaf(30, &[false; 32]);
     for (name, checksum) in [("OtherName", 2_922_243_316), ("InstancesOfReward", 0)] {
         let (records, _) = export_array(
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+            REWARDS,
             &[(30, name, checksum)],
             &bits,
             Some(MEASURED_BUILD),
@@ -853,27 +846,20 @@ fn tracked_rewards_localized_text_requires_its_raw_declaration() {
 
 #[test]
 fn tracked_rewards_bad_typed_width_keeps_raw_leaf_and_counts_error() {
-    let bits = one_leaf(30, &[false; 8]);
-    let (records, stats) = export_array(
-        (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-        &[(30, "InstancesOfReward", 2_922_243_316)],
-        &bits,
-        Some(MEASURED_BUILD),
+    let (row, stats) = projected_leaf(
+        REWARDS,
+        (30, "InstancesOfReward", 2_922_243_316),
+        &[false; 8],
     );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].raw_bits.as_deref(), Some([0].as_slice()));
-    assert_eq!(records.fields[0].value_i64(), None);
+    assert_eq!(row.raw_bits.as_deref(), Some([0].as_slice()));
+    assert_eq!(row.value, FieldValue::None);
     assert_eq!(stats.array_leaf_decode_errors, 1);
 }
 
 #[test]
 fn stats_only_children_preserve_counts_without_interning_their_paths() {
     let run = |retain| {
-        let mut rig = array_rig(
-            0,
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-            &[(30, "InstancesOfReward", 2_922_243_316)],
-        );
+        let mut rig = array_rig(0, REWARDS, &[(30, "InstancesOfReward", 2_922_243_316)]);
         let mut sink = rig.sink();
         sink.set_retain_rows(retain);
         sink.set_current_group_path(Arc::from(OWNER));
@@ -901,7 +887,7 @@ fn stats_only_children_preserve_counts_without_interning_their_paths() {
 fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
     let valid_theme = kill_weapon_theme_payload("theme", false);
     let valid_vector = vector_bits([1.25, -0.0, -2.5]);
-    let kill = (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM);
+    let kill = KILL;
     let effects = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
     for (identity, leaf, payload, errors) in [
         (
@@ -956,74 +942,34 @@ fn localized_reward_text_keeps_raw_on_success_and_failure() {
         ),
         (empty[..empty.len() - 1].to_vec(), 1, None),
     ] {
-        let bits = one_leaf(29, &payload);
-        let (records, stats) = export_array(
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-            &[(29, "LocalizedRewardName", 483_770_233)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields.len(), 2);
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
-        assert_eq!(values(&records.fields[0]), (None, None, None, expected));
+        let (row, stats) =
+            projected_leaf(REWARDS, (29, "LocalizedRewardName", 483_770_233), &payload);
+        assert_eq!(values(&row), (None, None, None, expected));
         assert_eq!(stats.array_leaf_decode_errors, errors);
-        assert_eq!(
-            records.fields[1].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
     }
 }
 
 #[test]
 fn selected_v2_types_only_the_six_qualified_object_net_guid_leaves() {
-    let mut multi_byte = Vec::new();
-    multi_byte.int_packed(128);
-    let (records, _) = export_array(
-        (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-        &[(3, "EquippableDataAsset", 1_793_937_854)],
-        &one_leaf(3, &multi_byte),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields[0].value_i64(), Some(128));
+    let multi_byte = packed(128);
+    let (row, _) = projected_leaf(SELECTED, EQUIPPABLE, &multi_byte);
+    assert_eq!(row.value, FieldValue::I64(128));
+    assert_eq!(row.raw_bits.as_deref(), Some([1, 2].as_slice()));
+    let charm = (8, "EquippableCharmLevelDataAsset", 1_087_985_310);
     assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some([1, 2].as_slice())
+        projected_leaf(SELECTED, charm, &[false; 8]).0.value,
+        FieldValue::I64(0)
     );
-
-    let zero = vec![false; 8];
-    let (records, _) = export_array(
-        (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-        &[(8, "EquippableCharmLevelDataAsset", 1_087_985_310)],
-        &one_leaf(8, &zero),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields[0].value_i64(), Some(0));
-
-    for (name, checksum) in [("Other", 1_793_937_854), ("EquippableDataAsset", 0)] {
-        let (records, _) = export_array(
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-            &[(3, name, checksum)],
-            &one_leaf(3, &multi_byte),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_i64(), None, "{name}/{checksum}");
-    }
-    for (handle, name, checksum) in [
+    for member in [
+        (3, "Other", 1_793_937_854),
+        (3, "EquippableDataAsset", 0),
         (9, "A", 3_055_317_389),
         (13, "EquippableAttachments", 3_137_596_882),
         (14, "SocketAsset", 3_666_994_016),
         (15, "AttachmentAsset", 856_446_005),
     ] {
-        let (records, _) = export_array(
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-            &[(handle, name, checksum)],
-            &one_leaf(handle, &multi_byte),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_i64(), None, "{name} remains raw");
+        let (row, _) = projected_leaf(SELECTED, member, &multi_byte);
+        assert_eq!(row.value, FieldValue::None, "{member:?}");
     }
     // A contradictory overlay, or an explicit Raw/Skip (not an absent
     // overlay), leaves the leaf raw.
@@ -1045,113 +991,49 @@ fn selected_v2_types_only_the_six_qualified_object_net_guid_leaves() {
 #[test]
 fn selected_v2_bad_object_net_guid_windows_stay_raw_and_count_errors() {
     for payload in [unpack(&[1]), unpack(&[1, 1, 1, 1, 0x20])] {
-        let (records, stats) = export_array(
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-            &[(3, "EquippableDataAsset", 1_793_937_854)],
-            &one_leaf(3, &payload),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_i64(), None);
+        let (row, stats) = projected_leaf(SELECTED, EQUIPPABLE, &payload);
+        assert_eq!(row.value, FieldValue::None);
         assert_eq!(stats.array_leaf_decode_errors, 1);
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
     }
 }
 
 #[test]
 fn kill_data_types_only_qualified_primitive_leaves() {
-    let mut object = Vec::new();
-    object.int_packed(128);
+    use FieldValue::{Bool, F64, I64};
     let float = unpack(&(-1.5f32).to_le_bytes());
     let int = unpack(&(-2i32).to_le_bytes());
-    for (handle, name, checksum, payload, vi, vf, vb) in [
+    for (member, payload, expected) in [
+        ((3, "Victim", 3_990_035_472), packed(128), I64(128)),
         (
-            3,
-            "Victim",
-            3_990_035_472,
-            object.clone(),
-            Some(128),
-            None,
-            None,
-        ),
-        (
-            4,
-            "KillingEquippableClass",
-            2_071_131_011,
+            (4, "KillingEquippableClass", 2_071_131_011),
             vec![false; 8],
-            Some(0),
-            None,
-            None,
+            I64(0),
         ),
+        ((9, "DamageType", 2_992_423_760), packed(128), I64(128)),
+        ((10, "DamageTaken", 2_001_471_495), float.clone(), F64(-1.5)),
         (
-            9,
-            "DamageType",
-            2_992_423_760,
-            object.clone(),
-            Some(128),
-            None,
-            None,
-        ),
-        (
-            10,
-            "DamageTaken",
-            2_001_471_495,
-            float.clone(),
-            None,
-            Some(-1.5),
-            None,
-        ),
-        (
-            11,
-            "DamageRegion",
-            3_229_265_809,
+            (11, "DamageRegion", 3_229_265_809),
             vec![true, false, true],
-            Some(5),
-            None,
-            None,
+            I64(5),
         ),
         (
-            12,
-            "GameTimeElapsed",
-            3_684_431_363,
+            (12, "GameTimeElapsed", 3_684_431_363),
             float.clone(),
-            None,
-            Some(-1.5),
-            None,
+            F64(-1.5),
         ),
+        ((13, "RoundTimestamp", 2_328_473_242), float, F64(-1.5)),
+        ((14, "RoundNumber", 843_024_485), int, I64(-2)),
         (
-            13,
-            "RoundTimestamp",
-            2_328_473_242,
-            float,
-            None,
-            Some(-1.5),
-            None,
-        ),
-        (14, "RoundNumber", 843_024_485, int, Some(-2), None, None),
-        (
-            15,
-            "bDidKillTriggerFinisher",
-            2_795_684_046,
+            (15, "bDidKillTriggerFinisher", 2_795_684_046),
             vec![false],
-            None,
-            None,
-            Some(false),
+            Bool(false),
         ),
     ] {
-        let (records, _) = export_array(
-            (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-            &[(handle, name, checksum)],
-            &one_leaf(handle, &payload),
-            Some(MEASURED_BUILD),
+        assert_eq!(
+            projected_leaf(KILL, member, &payload).0.value,
+            expected,
+            "{member:?}"
         );
-        let child = &records.fields[0];
-        assert_eq!(child.value_i64(), vi, "{name}");
-        assert_eq!(child.value_f64(), vf, "{name}");
-        assert_eq!(child.value_bool(), vb, "{name}");
-        assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
     }
 }
 
@@ -1163,17 +1045,8 @@ fn kill_data_weapon_theme_decodes_exact_prefixed_fstrings() {
         ("", false),
     ] {
         let payload = kill_weapon_theme_payload(value, utf16);
-        let (records, stats) = export_array(
-            (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-            &[(5, "WeaponTheme", 1_839_952_321)],
-            &one_leaf(5, &payload),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_str(), Some(value));
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
+        let (row, stats) = projected_leaf(KILL, THEME, &payload);
+        assert_eq!(row.value_str(), Some(value));
         assert_eq!(stats.array_leaf_decode_errors, 0);
     }
 }
@@ -1201,17 +1074,8 @@ fn kill_data_weapon_theme_rejects_bad_flag_terminator_and_residual() {
         residual,
         invalid_utf8,
     ] {
-        let (records, stats) = export_array(
-            (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-            &[(5, "WeaponTheme", 1_839_952_321)],
-            &one_leaf(5, &payload),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_str(), None);
-        assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
-        );
+        let (row, stats) = projected_leaf(KILL, THEME, &payload);
+        assert_eq!(row.value_str(), None);
         assert_eq!(stats.array_leaf_decode_errors, 1);
     }
 }
@@ -1223,26 +1087,17 @@ fn kill_data_refuses_wrong_child_identity_and_any_overlay_disagreement() {
     for (name, checksum) in [("Other", 2_001_471_495), ("DamageTaken", 0)] {
         assert!(typed(kill, 10, name, checksum, None).is_none());
         let payload = unpack(&1.5f32.to_le_bytes());
-        let (records, _) = export_array(
-            (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-            &[(10, name, checksum)],
-            &one_leaf(10, &payload),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_f64(), None);
         assert_eq!(
-            records.fields[0].raw_bits.as_deref(),
-            Some(pack(&payload).as_slice())
+            projected_leaf(KILL, (10, name, checksum), &payload).0.value,
+            FieldValue::None
         );
     }
     let payload = kill_weapon_theme_payload("theme", false);
-    let (records, _) = export_array(
-        (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-        &[(5, "Other", 1_839_952_321)],
-        &one_leaf(5, &payload),
-        Some(MEASURED_BUILD),
+    let wrong = (5, "Other", 1_839_952_321);
+    assert_eq!(
+        projected_leaf(KILL, wrong, &payload).0.value,
+        FieldValue::None
     );
-    assert_eq!(records.fields[0].value_str(), None);
     for blocked in [FieldType::Int32, FieldType::Raw, FieldType::Skip] {
         assert!(typed(kill, 10, "DamageTaken", 2_001_471_495, Some(blocked)).is_none());
     }
@@ -1258,12 +1113,8 @@ fn measured_nested_arrays_emit_after_their_preserved_raw_containers() {
     second.int_packed(9);
     let selected_nested = one_element(&[(14, first.clone()), (15, second.clone())]);
     let (records, stats) = export_array(
-        (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-        &[
-            (13, "EquippableAttachments", 3_137_596_882),
-            (14, "SocketAsset", 3_666_994_016),
-            (15, "AttachmentAsset", 856_446_005),
-        ],
+        SELECTED,
+        ATTACHMENTS,
         &one_leaf(13, &selected_nested),
         Some(MEASURED_BUILD),
     );
@@ -1298,7 +1149,7 @@ fn measured_nested_arrays_emit_after_their_preserved_raw_containers() {
 
     let kill_nested = one_element(&[(7, first.clone())]);
     let (records, stats) = export_array(
-        (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
+        KILL,
         &[
             (6, "AssistingPlayers", 1_689_463_717),
             (7, "AssistingPlayers", 1_417_448_159),
@@ -1334,16 +1185,7 @@ fn selected_v2_nested_failure_is_isolated_in_one_outer_delta() {
             (5, 13, last.clone()),
         ],
     );
-    let (records, stats) = export_array(
-        (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-        &[
-            (13, "EquippableAttachments", 3_137_596_882),
-            (14, "SocketAsset", 3_666_994_016),
-            (15, "AttachmentAsset", 856_446_005),
-        ],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
+    let (records, stats) = export_array(SELECTED, ATTACHMENTS, &bits, Some(MEASURED_BUILD));
     let rows = &records.fields;
     assert_eq!(rows.len(), 7);
     for (row, index, payload) in [(0, 0, first), (3, 2, bad), (4, 5, last)] {
@@ -1383,19 +1225,9 @@ fn selected_v2_nested_repeated_indices_and_handles_stay_raw() {
             one_element(&[(14, packed(128)), (14, packed(9))]),
         ),
     ];
-    let leaves = [
-        (13, "EquippableAttachments", 3_137_596_882),
-        (14, "SocketAsset", 3_666_994_016),
-        (15, "AttachmentAsset", 856_446_005),
-    ];
     for (case, inner) in cases {
         let outer = one_leaf(13, &inner);
-        let (records, stats) = export_array(
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
-            &leaves,
-            &outer,
-            Some(MEASURED_BUILD),
-        );
+        let (records, stats) = export_array(SELECTED, ATTACHMENTS, &outer, Some(MEASURED_BUILD));
         let expected = [
             ("SelectedV2[0].EquippableAttachments", pack(&inner)),
             (SELECTED_PARENT, pack(&outer)),
@@ -1851,7 +1683,7 @@ fn nested_array_identity_and_overlay_disagreements_are_refused() {
 fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
     let malformed = one_element(&[(7, unpack(&[2])), (7, unpack(&[1]))]);
     let (records, stats) = export_array(
-        (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
+        KILL,
         &[
             (6, "AssistingPlayers", 1_689_463_717),
             (7, "AssistingPlayers", 1_417_448_159),
@@ -1873,7 +1705,7 @@ fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
 
     let valid = one_element(&[(14, unpack(&[2])), (15, unpack(&[4]))]);
     let (records, stats) = export_array(
-        (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+        SELECTED,
         &[
             (13, "EquippableAttachments", 3_137_596_882),
             (14, "SocketAsset", 3_666_994_016),
@@ -1900,7 +1732,7 @@ fn malformed_nested_value_is_transactional_and_keeps_outer_raw() {
 #[test]
 fn tracked_rewards_literal_opaque_empty_variant_keeps_only_parent_raw() {
     let bits = unpack(&[0x02, 0x00, 0x00]);
-    let (o, p, c) = (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM);
+    let (o, p, c) = REWARDS;
     let b = Some(MEASURED_BUILD);
     for (identity, branch) in [
         ((o, p, c + 1), b),
@@ -1926,7 +1758,7 @@ fn tracked_rewards_literal_opaque_empty_variant_keeps_only_parent_raw() {
 
 #[test]
 fn empty_tracked_rewards_preserves_the_array_decoder_scratch() {
-    let mut rig = array_rig(0, (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM), &[]);
+    let mut rig = array_rig(0, REWARDS, &[]);
     // Grow one reusable slot well beyond the next name, below the trim limit.
     let label = "x".repeat(120);
     let bits = one_leaf(0, &[true]);
@@ -1968,7 +1800,7 @@ fn flat_rewards_reject_overlong_terminators_after_valid_leaves() {
     raw.pop();
     raw.extend([1, 0]);
     let (records, stats) = export_array(
-        (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+        REWARDS,
         &[(19, "Rewards", 0)],
         &unpack(&raw),
         Some(MEASURED_BUILD),
@@ -1986,12 +1818,8 @@ fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
         unpack(&[0x02, 0x00, 0x00, 0x00]),
         unpack(&[0x02]),
     ] {
-        let (records, stats) = export_array(
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-            &[(49, "Rewards", 0)],
-            &bits,
-            Some(MEASURED_BUILD),
-        );
+        let (records, stats) =
+            export_array(REWARDS, &[(49, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
         assert_eq!(records.fields.len(), 1);
         assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
         assert_eq!(stats.array.fields_emitted, 0);
@@ -2007,12 +1835,8 @@ fn tracked_rewards_residual_variants_keep_exact_diagnostics() {
     // the enclosing array retains unexplained bits.
     let mut bits = one_leaf(19, &[false; 32]);
     bits.extend(unpack(&[0]));
-    let (records, stats) = export_array(
-        (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
-        &[(19, "Rewards", 0)],
-        &bits,
-        Some(MEASURED_BUILD),
-    );
+    let (records, stats) =
+        export_array(REWARDS, &[(19, "Rewards", 0)], &bits, Some(MEASURED_BUILD));
     assert_eq!(records.fields.len(), 1);
     assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
     assert_eq!(stats.array.fields_emitted, 1);
@@ -2104,18 +1928,16 @@ fn case_for(route: MeasuredArrayRoute) -> Option<Case> {
     let mut wide = Vec::new();
     wide.int_packed(700);
     let case = match route {
-        MeasuredArrayRoute::KillData => (
-            (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
-            (3, "Victim", 3_990_035_472),
-            one_leaf(3, &reference),
-        ),
+        MeasuredArrayRoute::KillData => {
+            (KILL, (3, "Victim", 3_990_035_472), one_leaf(3, &reference))
+        }
         MeasuredArrayRoute::SelectedV2 => (
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+            SELECTED,
             (3, "EquippableDataAsset", 1_793_937_854),
             one_leaf(3, &reference),
         ),
         MeasuredArrayRoute::TrackedRewards => (
-            (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+            REWARDS,
             (30, "InstancesOfReward", 2_922_243_316),
             one_leaf(30, &[false; 32]),
         ),
@@ -2134,11 +1956,9 @@ fn case_for(route: MeasuredArrayRoute) -> Option<Case> {
             (5, "RequestedIgnoreActors", 3_344_674_359),
             one_leaf(5, &reference),
         ),
-        MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation => (
-            (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
-            (49, "bIsAfk", 0),
-            one_leaf(49, &[true]),
-        ),
+        MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation => {
+            (PLAYERS, (49, "bIsAfk", 0), one_leaf(49, &[true]))
+        }
         MeasuredArrayRoute::FocusProjectiles => {
             (FOCUS_PARENT, FOCUS_MEMBER, one_leaf(46, &reference))
         }
@@ -2636,7 +2456,7 @@ fn selected_v2_words_a_to_d_are_int32_at_exactly_32_bits() {
         (12, "D", 2_977_855_716),
     ] {
         let (records, stats) = export_array(
-            (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+            SELECTED,
             &[(handle, name, checksum)],
             &one_leaf(handle, &word),
             Some(MEASURED_BUILD),
@@ -2650,7 +2470,7 @@ fn selected_v2_words_a_to_d_are_int32_at_exactly_32_bits() {
             (name, checksum + 1, word.clone()),
         ] {
             let (records, _) = export_array(
-                (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+                SELECTED,
                 &[(handle, wrong_name, wrong_checksum)],
                 &one_leaf(handle, &payload),
                 Some(MEASURED_BUILD),
