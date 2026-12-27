@@ -6,22 +6,11 @@
 //! | `TeamEconomy` | `BombGameState` | Team loadout value per round | `team_economy` |
 //! | `RoundInfos` | `OwnerExclusivePlayerInfo` | Per-player per-round credit | `round_infos` |
 //!
-//! All three use the RepLayout dynamic-array framing the effect arrays use
-//! (diagrammed in the `effect` module docs); an FName member goes through
-//! `FieldType::FName`'s reader with a 1024-byte string cap.
+//! The decoders use RepLayout dynamic-array framing and resolve each member
+//! by its declared name in the enclosing group. Missing declarations are
+//! errors. Member handles vary by build. FName strings are capped at 1024 bytes.
 //!
-//! # Members are selected by DECLARED NAME, not by handle number
-//!
-//! Handle numbers are a per-build layout detail: 13.02 moved `RoundResults`'
-//! members down by eight, which a handle-keyed decoder reads as nothing. So the
-//! decoders take, besides a `reader` over exactly the blob's declared bits,
-//! `declared`: the enclosing group's field export names indexed by handle. An
-//! empty declaration is an error, never a fallback to build-specific numbers.
-//!
-//! Members and payload types, with each build's handles as a reading aid ONLY:
-//!
-//! - RoundResults (`BombGameState`; 13.01: 93..=96, 13.02: 81..=84,
-//!   13.09: 82..=93):
+//! - RoundResults (`BombGameState`) includes
 //!   `WinningTeam` (FName), `WinningTeamRole` and `RoundResult` (enum bytes of
 //!   variable width), `EliminatedTeams` (decoded by [`RoundResultLayout`]
 //!   with separate list and element declarations). 13.09 adds

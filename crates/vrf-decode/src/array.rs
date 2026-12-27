@@ -1856,12 +1856,8 @@ mod tests {
         assert_eq!(stats.errors, 0, "{stats:?}");
     }
 
-    /// The zero trailer is real: an `Effects[]` window off the wire, pinned so a
-    /// tighter trailer rule has to face it. Carved from an
-    /// `AbilityCastsThisRound` parent of 13.01 replay `b9d2fac4`: 168 bits, one
-    /// effect element (`Value`, `Time`, then an `AffectedTargetsArray` whose
-    /// 24-bit window is `02 00 00` -- capacity one, no changed element, the zero
-    /// trailer). All 240 trailers in the 1,018-replay audit corpus are this.
+    /// A nested AffectedTargetsArray can have capacity one, no edits
+    /// and a final zero trailer.
     #[test]
     fn a_real_zero_trailer_is_consumed_and_a_flipped_one_is_not() {
         let mut raw = [

@@ -250,9 +250,7 @@ fn no_scoped_identity_is_shadowed_by_the_table() {
     }
 }
 
-/// Payloads an independent parser's tests recorded from replay 42e03082 (not
-/// in the local corpus), decoded through the overlay: exact widths,
-/// exact values.
+/// Exact widths and values from independent parser fixtures.
 #[test]
 fn recorded_raze_payloads_decode_through_the_overlay() {
     let mut stats = OverlayStats::default();

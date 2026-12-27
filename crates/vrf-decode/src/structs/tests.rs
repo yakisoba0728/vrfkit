@@ -1,15 +1,9 @@
-//! Pinned rows from replay `02d4d478`, with the values an independent parser
-//! produced for the same bytes.
+//! Pinned fixtures with expected values from an independent parser.
 
 use super::*;
 use crate::test_bits::hex;
 use vrf_bitio::BitReader;
 use vrf_testkit::{BitWrite, BitWriter};
-
-// -- Declarations ---------------------------------------------------------
-//
-// Every test supplies the declaration its bytes were recorded under: the same
-// members sit at different handles on 13.01 and 13.02.
 
 /// `BombGameState_C` on build 13.01: RoundResults members at 93..=96.
 fn bomb_game_state_1301() -> Vec<Option<&'static str>> {
@@ -26,9 +20,7 @@ fn bomb_game_state_1301() -> Vec<Option<&'static str>> {
     d
 }
 
-/// `BombGameState_C` on build 13.02: the same members, eight handles lower.
-///
-/// 13.02 dropped `TeamEconomy` and `TeamComponents` and added `TeamStates`.
+/// `BombGameState_C` on 13.02 has RoundResults members at 81..=84.
 fn bomb_game_state_1302() -> Vec<Option<&'static str>> {
     let mut d = vec![None; 86];
     d[80] = Some("RoundResults");
@@ -90,8 +82,7 @@ fn reader(data: &[u8]) -> BitReader<'_> {
 
 // -- RoundResults ---------------------------------------------------------
 
-/// Round 0 of `02d4d478` on 13.01 (t=84942ms) and of `f1110ea5` on 13.02
-/// (t=72684ms), where the same members sit at 81..=84.
+/// Round zero with the respective 13.01 and 13.02 member declarations.
 const ROUND_RESULTS_1301: &str =
     "0202bcc208000000a4cac800000000007c0d028c00c2800202c420250400000000";
 const ROUND_RESULTS_1302: &str =
@@ -102,7 +93,6 @@ fn round_results_rows_decode_to_the_pinned_values() {
     use AresRoundOutcome::{Defuse, Elimination, TimeExpired};
     use AresTeamRole::{Attacker, Defender};
     let (d1301, d1302) = (bomb_game_state_1301(), bomb_game_state_1302());
-    // Rounds 4 and 6 of 02d4d478, t=580448ms and t=796414ms.
     let row4 = "0a0abcd20a00000084d8eaca00000000007c0d048c300000";
     let row6 = "0e0ebcd20a00000084d8eaca00000000007c0d048c100000";
     for (digits, declared, (round_number, team, role, outcome)) in [
@@ -249,8 +239,7 @@ fn a_zero_bit_blob_is_an_error_for_every_decoder() {
 
 // -- TeamEconomy and RoundInfos -------------------------------------------
 
-/// `02d4d478` at t=7ms (initial team references), t=62ms and
-/// t=92033ms; per element: team reference, loadout value, average loadout.
+/// Each element carries the team reference and both loadout values.
 #[test]
 fn team_economy_rows_decode_to_the_pinned_values() {
     let spawn = "0402722021047440000000007640000000000004722025047440000000007640000000000000";
