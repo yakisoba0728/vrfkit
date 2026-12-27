@@ -406,6 +406,12 @@ def declaration_fields(triples):
     return [{"handle": h, "name": name, "compatible_checksum": crc} for h, name, crc in triples]
 
 
+def declaration_groups(groups):
+    """Expand {path: {handle: (name, checksum)}} in insertion order."""
+    return [{"path": path, "fields": declaration_fields((h, n, c) for h, (n, c) in members.items())}
+            for path, members in groups.items()]
+
+
 def write_manifest(directory, manifest):
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 

@@ -7,9 +7,9 @@ from unittest import mock
 
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, declaration_fields, read_parquet, run_cli, write_manifest, write_rows
+from support import ExportTestCase, declaration_fields, read_parquet, run_cli, write_manifest
 from wire_bits import MAX_ELEMENTS
-from wire_fixtures import FIELD_SCHEMA, array, field_row
+from wire_fixtures import array, field_row, write_ordered_fields
 import extract_ability_stats as ability
 
 HANDLES = {"Effects": 13, "AffectedTargetsArray": 18}
@@ -99,8 +99,7 @@ def element_rows(t, packet, actor, index, *points, shown=None):
 
 class AbilityFixture(ExportTestCase):
     def write(self, rows, *, declared=True, players=None):
-        ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
-        write_rows(self.export / "fields.parquet", ordered, FIELD_SCHEMA)
+        write_ordered_fields(self.export, rows)
         fields = ([{"handle": h, "name": n, "compatible_checksum": 1} for n, h in HANDLES.items()]
                   + [{"handle": h, "name": "EffectLocations", "compatible_checksum": 1}
                      for h in (LOCATIONS_ARRAY, LOCATIONS_ELEMENT)]) if declared else []

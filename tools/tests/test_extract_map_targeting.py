@@ -7,8 +7,9 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, run_cli
-from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row
+from support import ExportTestCase, run_cli, write_rows
+from wire_fixtures import (BitWriter, FIELD_SCHEMA, array, field_row, write_player_fields,
+                           write_round_starts)
 import extract_map_targeting as targeting
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -79,21 +80,13 @@ class TargetingFixture(ExportTestCase):
                       object_net_guid=None) for p in (A, B)), owner(1, 2, A["pawn"])]
 
     def write(self, rows, *, actors=None, rounds=ROUNDS):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        write_player_fields(self.export, (A, B), rows, net_field_export_groups=[])
         actors = {ABILITY: [SMOKE]} if actors is None else actors
         flat_actors = [(guid, path) for guid, paths in actors.items() for path in paths]
         pq.write_table(pa.table({"actor_net_guid": pa.array([g for g, _ in flat_actors], pa.uint32()),
                                  "class_path": [p for _, p in flat_actors]}),
                        self.export / "actors.parquet")
-        pq.write_table(pa.table({
-            "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
-            "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
-        manifest = {"replay_build": "++Ares-Core+release-test", "net_field_export_groups": [],
-                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
-                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
-                                for p in (A, B)]}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_round_starts(self.export, rounds)
         return self.export
 
     def build(self, *parts, **kw):
@@ -112,8 +105,8 @@ class CursorTests(TargetingFixture):
         document = self.build(cursor(2000, 5, P1), cursor(60000, 90, P2))
         first, second = document["cursor_samples"]
         self.assertEqual((first["x"], first["y"], first["z"]), P1)
-        self.assertEqual((first["subject"], first["ability"], first["round_number"], first["source"]),
-                         ("subject-a", "Ability_Smonk_E_MapTargetSmokeV2_C", 0, "named"))
+        self.assert_fields(first, subject="subject-a", ability="Ability_Smonk_E_MapTargetSmokeV2_C",
+                           round_number=0, source="named")
         self.assertEqual(second["round_number"], 1)
         self.assertEqual(document["counts"]["cursor rows"], 2)
 
@@ -147,7 +140,7 @@ class CursorTests(TargetingFixture):
         nan = cursor(2000, 5, (float("nan"), 1.0, 2.0), typed=False)
         document = self.build(nan)
         sample = document["cursor_samples"][0]
-        self.assertEqual((sample["x"], sample["y"], sample["z"]), (None, None, None))
+        self.assert_fields(sample, x=None, y=None, z=None)
         c = document["counts"]
         self.assertEqual((c["vector rows that are not finite"], c["cursor rows without a usable vector"]),
                          (1, 1))
@@ -178,8 +171,7 @@ class CursorTests(TargetingFixture):
                                   object_net_guid=None),
                               actors={ABILITY: [SMOKE], OTHER: ["/Game/Other.Other_C"]})
         a = self.player(document, "subject-a")
-        self.assertEqual((a["cursor_samples"], a["first_cursor_time_ms"], a["last_cursor_time_ms"]),
-                         (2, 2000, 2400))
+        self.assert_fields(a, cursor_samples=2, first_cursor_time_ms=2000, last_cursor_time_ms=2400)
         self.assertEqual(a["abilities"], {"Ability_Smonk_E_MapTargetSmokeV2_C": {
             "cursor_samples": 2, "click_events": 0}})
         b = self.player(document, "subject-b")
@@ -237,8 +229,7 @@ class RecoveredClickTests(TargetingFixture):
                          ["subject-a", "subject-a", "subject-b", "subject-b"])
         self.assertEqual([r["source_row_ordinal"] for r in doc["clicks"][:3]], [4, 5, 9])
         recovered = doc["recovery"]
-        self.assertEqual(recovered["rejected"], 1)
-        self.assertEqual(recovered["decoded"], 4)
+        self.assert_fields(recovered, rejected=1, decoded=4)
         self.assertEqual(recovered["windows"][3]["raw_bits_hex"], raw.hex())
         self.assertEqual(recovered["windows"][3]["status"], "call_length")
         self.assertEqual(self.player(doc, "subject-a")["stop_fx_rpcs"], 1)
@@ -338,33 +329,26 @@ class ClickTests(TargetingFixture):
                          ([xyz(P1), xyz(P2)], "child rows (window disagrees)"))
         self.assertEqual(document["counts"]["multi click calls with child rows and a window (disagreeing)"], 1)
 
-    def test_a_window_that_does_not_decode_is_counted_and_has_no_locations(self):
-        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=8, raw_bits=b"\xff")
+    def assert_bad_window(self, raw, count):
+        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
         document = self.build(bad)
-        click = document["clicks"][0]
-        self.assertEqual((click["locations"], click["locations_source"]), ([], "unreadable"))
+        self.assert_fields(document["clicks"][0], locations=[], locations_source="unreadable")
         self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+        return document
+
+    def test_a_window_that_does_not_decode_is_counted_and_has_no_locations(self):
+        self.assert_bad_window(b"\xff", 8)
 
     def test_a_window_element_of_another_width_does_not_decode(self):
-        raw, count = array([(0, [(1, 32, b"\x00\x00\x00\x00")])])
-        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
-        document = self.build(bad)
-        self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+        self.assert_bad_window(*array([(0, [(1, 32, bytes(4))])]))
 
     def test_a_window_element_of_another_handle_does_not_decode(self):
-        raw, count = array([(0, [(2, 192, struct.pack("<3d", *P1))])])
-        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
-        document = self.build(bad)
-        click = document["clicks"][0]
-        self.assertEqual((click["locations"], click["locations_source"]), ([], "unreadable"))
-        self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+        self.assert_bad_window(*array([(0, [(2, 192, struct.pack("<3d", *P1))])]))
 
     def test_a_rejected_window_does_not_keep_earlier_vector_counters(self):
-        raw, count = array([(0, [(1, 192, struct.pack("<3d", *P1))]),
-                            (1, [(2, 192, struct.pack("<3d", *P2))])])
-        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
-        document = self.build(bad)
-        self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+        window = array([(0, [(1, 192, struct.pack("<3d", *P1))]),
+                        (1, [(2, 192, struct.pack("<3d", *P2))])])
+        document = self.assert_bad_window(*window)
         self.assertEqual(document["counts"]["vector rows read from raw bits"], 0)
 
     def test_single_clicks_on_two_channels_in_one_packet_are_not_shared(self):
@@ -428,7 +412,7 @@ class ClickTests(TargetingFixture):
         self.assertEqual((c["clear RPCs"], c["stop FX RPCs"], c["map closed RPCs"],
                           c["map targeting unrecognised rows"]), (1, 1, 1, 1))
         a = self.player(document, "subject-a")
-        self.assertEqual((a["clear_rpcs"], a["stop_fx_rpcs"]), (1, 1))
+        self.assert_fields(a, clear_rpcs=1, stop_fx_rpcs=1)
 
 
 class CasterTests(TargetingFixture):
@@ -447,8 +431,7 @@ class CasterTests(TargetingFixture):
     def test_same_packet_owner_writes_keep_file_order_even_when_guid_decreases(self):
         document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, A["pawn"]),
                               single(3000, 15, P1))
-        self.assertEqual(document["clicks"][0]["owner_net_guid"], A["pawn"])
-        self.assertEqual(document["clicks"][0]["subject"], "subject-a")
+        self.assert_fields(document["clicks"][0], owner_net_guid=A["pawn"], subject="subject-a")
 
     def test_owner_at_the_physical_row_is_the_same_in_both_modes(self):
         for late, expected in ((True, "subject-a"), (False, "subject-b")):
@@ -501,7 +484,7 @@ class CasterTests(TargetingFixture):
         document = self.build(owner(1500, 4, 777), single(2000, 5, P1), single(2100, 6, P2, actor=OTHER),
                               actors={ABILITY: [SMOKE], OTHER: [SMOKE]})
         by_actor = {c["actor_net_guid"]: c for c in document["clicks"]}
-        self.assertEqual((by_actor[ABILITY]["owner_net_guid"], by_actor[ABILITY]["subject"]), (777, None))
+        self.assert_fields(by_actor[ABILITY], owner_net_guid=777, subject=None)
         c = document["counts"]
         self.assertEqual((c["records whose owner is not a player body"], c["records without an owner write"]),
                          (1, 1))
@@ -514,8 +497,7 @@ class CasterTests(TargetingFixture):
     def test_a_row_before_the_first_round_and_an_actor_without_a_class_are_counted(self):
         document = self.build(cursor(500, 3, P1), actors={})
         sample = document["cursor_samples"][0]
-        self.assertEqual((sample["round_number"], sample["ability"], sample["actor_class_path"]),
-                         (None, None, None))
+        self.assert_fields(sample, round_number=None, ability=None, actor_class_path=None)
         c = document["counts"]
         self.assertEqual((c["records before the first round"], c["actors without an actors row"]), (1, 1))
 
@@ -530,7 +512,7 @@ class CasterTests(TargetingFixture):
             with self.subTest(paths=paths):
                 document = self.build(cursor(2000, 5, P1), actors={ABILITY: paths})
                 sample = document["cursor_samples"][0]
-                self.assertEqual((sample["actor_class_path"], sample["ability"]), (None, None))
+                self.assert_fields(sample, actor_class_path=None, ability=None)
                 c = document["counts"]
                 self.assertEqual((c["actors with more than one class path"],
                                   c["actors without an actors row"]), (1, 0))
@@ -538,8 +520,8 @@ class CasterTests(TargetingFixture):
     def test_identical_duplicate_class_paths_are_not_a_conflict(self):
         document = self.build(cursor(2000, 5, P1), actors={ABILITY: [SMOKE, SMOKE]})
         sample = document["cursor_samples"][0]
-        self.assertEqual((sample["actor_class_path"], sample["ability"]),
-                         (SMOKE, "Ability_Smonk_E_MapTargetSmokeV2_C"))
+        self.assert_fields(sample, actor_class_path=SMOKE,
+                           ability="Ability_Smonk_E_MapTargetSmokeV2_C")
         self.assertEqual(document["counts"]["actors with more than one class path"], 0)
 
     def test_a_present_actor_row_with_a_null_class_path_is_not_missing(self):
@@ -553,7 +535,7 @@ class CasterTests(TargetingFixture):
     def test_a_packet_that_goes_backwards_is_counted(self):
         self.write(self.base_rows())
         rows = [*self.base_rows(), cursor(2000, 9, P1), cursor(2100, 5, P2)]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        write_rows(self.export / "fields.parquet", rows, FIELD_SCHEMA)
         self.assertEqual(targeting.build(self.export)["counts"]["rows out of packet order"], 1)
 
 

@@ -132,6 +132,10 @@ def write_player_fields(root, players, rows, **manifest):
                "character_net_guids": [p["pawn"]]} for p in players]
     info = {"replay_build": "++Ares-Core+release-test", **manifest, "players": roster}
     (root / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
+    write_ordered_fields(root, rows)
+
+
+def write_ordered_fields(root, rows):
     ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
     pq.write_table(pa.Table.from_pylist(ordered, schema=FIELD_SCHEMA), root / "fields.parquet")
 

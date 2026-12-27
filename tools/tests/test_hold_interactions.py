@@ -4,10 +4,7 @@ import json
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_groups, run_cli, write_manifest, write_rows
 from wire_fixtures import FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
 import hold_interactions as wire
@@ -99,17 +96,13 @@ def capture(code, pressed, **meta):
 def emit(root, rows, *, declarations=NAMES, net=NET, build=BUILD, target_class=ORB):
     export = root / "export"
     export.mkdir()
-    groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)
-                                   for h, (n, c) in members.items()])
-              for g, members in declarations.items()]
-    (export / "manifest.json").write_text(json.dumps(dict(replay_build=build, net_field_export_groups=groups)),
-                                          encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet")
+    write_manifest(export, {"replay_build": build, "net_field_export_groups": declaration_groups(declarations)})
+    write_rows(export / "fields.parquet", rows, FIELD_SCHEMA)
     actors = [dict(event="open", actor_net_guid=a, class_path=path)
               for a, path in [(90, PS), (200, PAWN), (400, target_class)]]
-    pq.write_table(pa.Table.from_pylist(actors), export / "actors.parquet")
+    write_rows(export / "actors.parquet", actors)
     paths = [dict(net_guid=v, path=p, outer_net_guid=o) for v, (p, o) in net.items()]
-    pq.write_table(pa.Table.from_pylist(paths), export / "net_guids.parquet")
+    write_rows(export / "net_guids.parquet", paths)
     return export
 
 
@@ -277,12 +270,10 @@ class Reports(TempDirTestCase):
 
     def test_reciprocal_orb_with_progress_and_same_time_points(self):
         doc, dest = self.analyze(scenario())
-        self.assertEqual(doc["counts"]["rejected"], 0)
-        self.assertEqual(doc["counts"]["reciprocal_starts"], 1)
+        self.assert_fields(doc["counts"], rejected=0, reciprocal_starts=1)
         h, = read(dest, "holds")
-        self.assertEqual((h["status"], h["elapsed_ms"], h["finish_type"]), ("closed", 2000, 1))
-        self.assertEqual(h["target_actor_net_guid"], 400)
-        self.assertEqual(h["target_class"], ORB)
+        self.assert_fields(h, status="closed", elapsed_ms=2000, finish_type=1,
+                           target_actor_net_guid=400, target_class=ORB)
         self.assertEqual(h["target_confirmation"]["user_net_guid"], 202)
         self.assertEqual(h["start_clock_offset_seconds"], 0.0)
         self.assertEqual(h["progress"]["positive_samples"], 2)
@@ -293,8 +284,7 @@ class Reports(TempDirTestCase):
         for k in ("NumUltimatePoints", "TotalAcquiredUltimatePoints"):
             self.assertEqual(h["ultimate_points"][k]["difference"], 1)
         first, last = read(dest, "users")
-        self.assertEqual(h["start_user_index"], 0)
-        self.assertEqual(h["end_user_index"], 1)
+        self.assert_fields(h, start_user_index=0, end_user_index=1)
         self.assertEqual(first["windows"][0]["raw_bits_hex"], packed(404).hex())
         self.assertEqual(last["values"]["CurrentUsingComponent"], 0)
 
@@ -302,7 +292,7 @@ class Reports(TempDirTestCase):
         doc, dest = self.analyze(scenario(True), target_class=BOMB)
         self.assertEqual(doc["counts"]["rejected"], 0)
         h, = read(dest, "holds")
-        self.assertEqual((h["elapsed_ms"], h["start_clock_offset_seconds"]), (3500, 3.5))
+        self.assert_fields(h, elapsed_ms=3500, start_clock_offset_seconds=3.5)
         self.assertEqual(h["progress"]["peak"]["value"], 7.0)
         self.assertEqual(h["progress"]["max_absolute_error_seconds"], 0.0)
         self.assertEqual(h["start_inputs"][0]["input"]["code"], 1)
@@ -343,8 +333,7 @@ class Reports(TempDirTestCase):
         rows = [field(USER, 4, i32(3), packet=8), *packet(change=4),
                 *packet(True, change=6, packet=12), *packet(change=7, packet=14)]
         doc, dest = self.analyze(rows)
-        self.assertEqual(doc["counts"]["change_only"], 1)
-        self.assertEqual(doc["counts"]["orphan_clears"], 1)
+        self.assert_fields(doc["counts"], change_only=1, orphan_clears=1)
         self.assertEqual([x["status"] for x in read(dest, "holds")], ["interrupted", "open_at_end"])
         for end in (packet(True, ms=99, packet=11), packet(True, channel_index=7, packet=11)):
             doc, dest = self.analyze([*packet(), *end])
@@ -362,12 +351,9 @@ class Reports(TempDirTestCase):
         doc, dest = self.analyze(data)
         self.assertEqual(doc["counts"]["rewrites"], 1)
         before, after = read(dest, "holds")
-        self.assertEqual((before["status"], before["elapsed_ms"], before["finish_type"]),
-                         ("clock_replaced", 250, None))
-        self.assertEqual((after["status"], after["elapsed_ms"], after["finish_type"]),
-                         ("closed", 1750, 1))
-        self.assertEqual(after["target_user_index"], 0)
-        self.assertEqual(after["target_confirmation"], before["target_confirmation"])
+        self.assert_fields(before, status="clock_replaced", elapsed_ms=250, finish_type=None)
+        self.assert_fields(after, status="closed", elapsed_ms=1750, finish_type=1, target_user_index=0,
+                           target_confirmation=before["target_confirmation"])
         self.assertEqual(after["progress"]["first"]["value"], 1.75)
         self.assertEqual(before["progress"]["positive_samples"], 1)
         self.assertNotIn("CurrentUsingComponent", read(dest, "users")[1]["values"])
@@ -499,7 +485,7 @@ class InteractionEffectTests(TempDirTestCase):
         self.assertEqual(result["effect_counts"]["holds_with_observations"], 1)
         hold, = read(out, "holds")
         entry, = hold["interaction_effects"]
-        self.assertEqual((entry["history"]["first_row_ordinal"], entry["history"]["replication_id"]), (12, 7))
+        self.assert_fields(entry["history"], first_row_ordinal=12, replication_id=7)
         self.assertEqual((hold["end_ms"], entry["history"]["delete_time_ms"],
                           entry["delete_minus_end_ms"]), (2100, 2084, -16))
         self.assertEqual(read(out / "effects", "histories"), [entry["history"]])
@@ -526,8 +512,7 @@ class InteractionEffectTests(TempDirTestCase):
             with self.subTest(effect=effect):
                 source, out = self.source(name=effect)
                 doc = tool.extract(source, out, with_effects=True)
-                self.assertEqual(doc["effect_counts"]["histories"], 1)
-                self.assertEqual(doc["effect_counts"]["histories_without_start"], 0)
+                self.assert_fields(doc["effect_counts"], histories=1, histories_without_start=0)
                 hold, = read(out, "holds")
                 history, = read(out / "effects", "histories")
                 self.assertEqual(history["definition_path"], effect)
@@ -537,8 +522,7 @@ class InteractionEffectTests(TempDirTestCase):
     def test_multiple_matches_keep_both_ids_and_absent_deletions(self):
         source, out = self.source(duplicate=True, name="Default__BombInteractionBuff_C", deleted=False)
         doc = tool.extract(source, out, with_effects=True)
-        self.assertEqual(doc["effect_counts"]["holds_with_multiple"], 1)
-        self.assertEqual(doc["effect_counts"]["same_end"], 0)
+        self.assert_fields(doc["effect_counts"], holds_with_multiple=1, same_end=0)
         items = read(out, "holds")[0]["interaction_effects"]
         self.assertEqual([x["history"]["replication_id"] for x in items], [7, 8])
         self.assertEqual([x["delete_minus_end_ms"] for x in items], [None, None])
