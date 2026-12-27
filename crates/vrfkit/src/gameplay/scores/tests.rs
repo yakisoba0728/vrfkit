@@ -17,7 +17,7 @@ fn at(actor: u32, field_row_ordinal: u64) -> Position {
     }
 }
 
-fn hit(victim: u32, amount: f32, kills: i32, row: u64) -> Hit {
+pub(crate) fn hit(victim: u32, amount: f32, kills: i32, row: u64) -> Hit {
     let pawn = victim + 200;
     let damage = Damage {
         damage_taken: amount,

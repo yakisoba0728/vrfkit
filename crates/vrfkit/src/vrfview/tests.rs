@@ -375,3 +375,215 @@ fn shots_publish_one_direction_and_only_observed_labels_and_tags() {
     assert_eq!(bundle.counts()["shot"], 1);
     assert_eq!(bundle.layers()["shot"], "present");
 }
+
+fn death(t: u32) -> gameplay::Death {
+    let participant = |id| gameplay::DeathIdentity {
+        pawn: gameplay::ActorReference { net_guid: id + 200 },
+        status: gameplay::IdentityStatus::Resolved,
+        player_state_net_guid: Some(id),
+        actor_open_row: Some(0),
+        actor_class: None,
+        mapping_time_ms: Some(0),
+        mapping_packet_id: Some(0),
+        mapping_field_rows: vec![0].into(),
+    };
+    gameplay::Death {
+        event_row_ordinal: 0,
+        time_ms: t,
+        killer: participant(2),
+        victim: participant(4),
+        round: gameplay::DeathRound::Resolved(RoundStart {
+            time_ms: 100,
+            event_row_ordinal: 0,
+            round_number: 0,
+        }),
+        corroboration: gameplay::KillMatch::NoCandidate,
+    }
+}
+
+fn lethal(t: u32) -> scores::Hit {
+    let mut h = scores::example_hit(4, 5., 1, 0);
+    h.position.source.time_ms = t;
+    h.damage.equippable_used = 8;
+    h
+}
+
+fn combat(hits: Vec<scores::Hit>, deaths: Vec<gameplay::Death>) -> Timeline {
+    let p = Players {
+        states: BTreeMap::from([(2, 1), (4, 2)]),
+        bodies: BTreeMap::from([(202, 1), (204, 2), (302, 1), (304, 2)]),
+        ..Default::default()
+    };
+    let mut classes = Classes::default();
+    classes.observe(&[actor(
+        8,
+        "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C",
+    )]);
+    let mut out = Timeline::default();
+    for start in [100, 500] {
+        out.rounds.push(Round {
+            start,
+            end: u64::from(start) + 400,
+            ..Default::default()
+        });
+    }
+    out.combat(
+        &p,
+        &classes,
+        &scores::History {
+            hits,
+            ..Default::default()
+        },
+        &gameplay::DeathLedger {
+            kill_data_supported: true,
+            kill_data_parents: 0,
+            actor_wakes: 0,
+            deaths,
+            observations: vec![],
+        },
+    );
+    out
+}
+
+#[test]
+fn a_roster_body_never_overrides_a_refused_death_identity() {
+    use gameplay::IdentityStatus::*;
+    for killer in [false, true] {
+        for status in [
+            NoPriorActorOpen,
+            NoPriorPlayerState,
+            NullPlayerState,
+            EventTimeMappingBoundary,
+            EventTimeLifecycleBoundary,
+            ActorClosed,
+            AmbiguousPlayerState,
+            Resolved,
+        ] {
+            let mut d = death(250);
+            let who = if killer { &mut d.killer } else { &mut d.victim };
+            who.status = status;
+            who.player_state_net_guid = None;
+            let out = combat(vec![lethal(250)], vec![d]);
+            let kill = &out.events[1];
+            assert_eq!(kill.kind, "kill");
+            assert_eq!(kill.p, (!killer).then_some(1));
+            assert_eq!(kill.target, killer.then_some(2));
+            assert_eq!(kill.weapon, None);
+            assert_eq!(out.diagnostics["unmatchedKillDamage"], 1);
+            let reason = if status == Resolved {
+                "unresolvedDeathRoster"
+            } else {
+                status.as_str()
+            };
+            assert_eq!(out.diagnostics[reason], 1);
+        }
+    }
+    for status in [ActorClosed, Resolved] {
+        let mut d = death(250);
+        d.victim.status = status;
+        if status == Resolved {
+            d.victim.player_state_net_guid = Some(2);
+        }
+        let out = combat(vec![lethal(250)], vec![d]);
+        assert_eq!(out.events[1].target, None);
+    }
+}
+
+#[test]
+fn damage_and_death_need_mutual_uniqueness_in_one_open_round() {
+    for (hits, deaths, attached, ambiguous) in [
+        (&[250][..], &[150][..], 1, 0),
+        (&[150], &[250], 1, 0),
+        (&[149], &[250], 0, 0),
+        (&[250], &[210, 290], 0, 2),
+        (&[250], &[250, 250], 0, 2),
+        (&[290, 210], &[250], 0, 1),
+        (&[210, 350], &[150, 280], 0, 2),
+        (&[390, 150], &[350, 160], 2, 0),
+        (&[500], &[499], 0, 0),
+        (&[501], &[495], 0, 0),
+        (&[100], &[110], 0, 0),
+    ] {
+        let out = combat(
+            hits.iter().copied().map(lethal).collect(),
+            deaths.iter().copied().map(death).collect(),
+        );
+        let kills = &out.events[hits.len()..];
+        assert_eq!(kills.len(), deaths.len());
+        assert!(kills.iter().all(|k| (k.p, k.target) == (Some(1), Some(2))));
+        assert_eq!(
+            kills.iter().filter(|k| k.weapon == Some("Classic")).count(),
+            attached
+        );
+        assert_eq!(
+            out.diagnostics
+                .get("ambiguousKillDamage")
+                .copied()
+                .unwrap_or_default(),
+            ambiguous
+        );
+        assert_eq!(
+            out.diagnostics
+                .get("unmatchedKillDamage")
+                .copied()
+                .unwrap_or_default() as usize,
+            deaths.len() - attached
+        );
+    }
+}
+
+#[test]
+fn combat_does_not_merge_body_lifetimes_or_fill_missing_attackers() {
+    for bad in 0..6 {
+        let mut h = lethal(250);
+        let mut d = death(250);
+        match bad {
+            0 => h.damage.event_instigator_pawn = 302,
+            1 => h.damage.character = 304,
+            2 => h.damage.damager_player_state = 0,
+            3 => h.damage.event_instigator_pawn = 0,
+            4 => d.round = gameplay::DeathRound::Boundary,
+            _ => d.round = gameplay::DeathRound::Ambiguous,
+        }
+        let out = combat(vec![h], vec![d]);
+        assert_eq!(out.events[0].weapon, Some("Classic"));
+        assert_eq!(out.events[1].weapon, None);
+        assert_eq!(out.diagnostics["unmatchedKillDamage"], 1);
+    }
+}
+
+#[test]
+fn refused_layers_are_partial_even_without_a_single_emitted_event() {
+    let replay = summary();
+    for (layer, reason) in [
+        ("ability", "unplacedCast"),
+        ("carry", "unresolvedCarrier"),
+        ("damage", "unresolvedVictim"),
+        ("damage", "damageWithoutPlayer"),
+        ("revive", "unknownRevive"),
+    ] {
+        for (accepted, refused, expected) in [
+            (false, false, "empty"),
+            (false, true, "partial"),
+            (true, true, "partial"),
+            (true, false, "present"),
+        ] {
+            let mut out = Timeline::default();
+            if accepted {
+                out.events.push(Event {
+                    kind: layer,
+                    ..Default::default()
+                });
+            }
+            if refused {
+                count(&mut out.diagnostics, reason, 1);
+            }
+            let bundle = out.finish(vec![], vec![], &replay, 0);
+            assert_eq!(bundle.counts()[layer], u64::from(accepted));
+            assert_eq!(
+                to_value(bundle).unwrap()["provenance"]["layers"][layer],
+                expected
+            );
+        }
+    }
+}

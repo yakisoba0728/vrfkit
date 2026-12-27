@@ -18,6 +18,8 @@ mod ledger;
 mod source;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "export"))]
+pub(crate) use tests::hit as example_hit;
 
 use super::{Team, counters::Stream};
 use crate::wire::{self, Route, Routes, health::Damage};

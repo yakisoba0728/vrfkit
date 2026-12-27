@@ -285,14 +285,21 @@ impl Timeline {
                 "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => "unavailable",
                 "teams" | "loadouts" if n == 0 => "unavailable",
                 "ability" if self.diagnostics.contains_key("missingCastClock") => "unavailable",
+                "ability" if self.diagnostics.contains_key("unplacedCast") => "partial",
+                "carry" if self.diagnostics.contains_key("unresolvedCarrier") => "partial",
+                "kill" if self.diagnostics.contains_key("unmatchedKillDamage") => "partial",
+                "damage"
+                    if self.diagnostics.contains_key("unresolvedVictim")
+                        || self.diagnostics.contains_key("damageWithoutPlayer") =>
+                {
+                    "partial"
+                }
+                "revive" if self.diagnostics.contains_key("unknownRevive") => "partial",
                 _ if n == 0 => "empty",
                 "movement" if tracks.len() != players.len() => "partial",
                 "teams" if n < players.len() as u64 => "partial",
                 "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
                 "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
-                "ability" if self.diagnostics.contains_key("unplacedCast") => "partial",
-                "carry" if self.diagnostics.contains_key("unresolvedCarrier") => "partial",
-                "kill" if self.diagnostics.contains_key("unmatchedKillDamage") => "partial",
                 "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon" => "partial",
                 _ => "present",
             };

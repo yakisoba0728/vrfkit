@@ -2,15 +2,15 @@
 //! independent sources of state changes at equal timestamps.
 
 use super::{
-    Classes, Players, count,
+    Players, count,
     model::{Change, Event, Round, Timeline},
     motion::spatial,
 };
 use crate::{
     FieldRecord, PacketSchema,
     gameplay::{
-        AresRoundOutcome, DeathLedger, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team,
-        abilities, blinds, economy, firing, scores, ultimates,
+        AresRoundOutcome, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team, abilities,
+        blinds, economy, firing, scores, ultimates,
     },
     groups::{BOMB_STATE_CNC, SWIFT_STATE_CNC},
     wire::health::field_guid,
@@ -430,83 +430,6 @@ impl Timeline {
             } else {
                 count(&mut self.diagnostics, "unplacedCast", 1);
             }
-        }
-    }
-
-    pub fn combat(
-        &mut self,
-        players: &Players,
-        classes: &Classes,
-        score: &scores::History,
-        ledger: &DeathLedger,
-    ) {
-        let segment = |t| self.rounds.partition_point(|r| r.start <= t);
-        let mut lethal = BTreeMap::<u32, Vec<usize>>::new();
-        for hit in &score.hits {
-            let d = &hit.damage;
-            let Some(target) = players
-                .body(d.character)
-                .filter(|&p| Some(p) == players.state(hit.victim_player_state))
-            else {
-                count(&mut self.diagnostics, "unresolvedVictim", 1);
-                continue;
-            };
-            let point = d.point.as_ref();
-            if d.killed_target {
-                lethal.entry(target).or_default().push(self.events.len());
-            }
-            self.events.push(Event {
-                kind: "damage",
-                p: players.state(d.damager_player_state),
-                target: Some(target),
-                ordinal: hit.fields.start,
-                t: hit.position.source.time_ms,
-                weapon: classes.weapon(d.equippable_used),
-                amount: Some(d.damage_dealt.into()),
-                lethal: Some(d.killed_target),
-                at: point
-                    .map(|p| p.impact_location.to_array())
-                    .filter(|a| a.iter().copied().all(spatial)),
-                wallbang: point.map(|p| p.wall_penetration),
-                head: point
-                    .and_then(|p| p.damaged_bone.as_deref())
-                    .map(|s| s.eq_ignore_ascii_case("head")),
-                ..Default::default()
-            });
-        }
-        for d in &ledger.deaths {
-            let resolve = |who: &crate::gameplay::DeathIdentity| {
-                players.body(who.pawn.net_guid).filter(|&p| {
-                    who.player_state_net_guid
-                        .is_none_or(|s| players.state(s) == Some(p))
-                })
-            };
-            let mut kill = Event {
-                kind: "kill",
-                p: resolve(&d.killer),
-                target: resolve(&d.victim),
-                t: d.time_ms,
-                ordinal: d.event_row_ordinal,
-                ..Default::default()
-            };
-            let mut hits = kill
-                .target
-                .and_then(|p| lethal.get(&p))
-                .into_iter()
-                .flatten()
-                .map(|&i| &self.events[i])
-                .filter(|e| e.t.abs_diff(d.time_ms) <= 100 && segment(e.t) == segment(d.time_ms));
-            if let Some(hit) = hits.next().filter(|hit| {
-                hits.next().is_none() && (hit.p.is_none() || kill.p.is_none() || hit.p == kill.p)
-            }) {
-                kill.weapon = hit.weapon;
-                kill.at = hit.at;
-                kill.head = hit.head;
-                kill.wallbang = hit.wallbang;
-            } else {
-                count(&mut self.diagnostics, "unmatchedKillDamage", 1);
-            }
-            self.events.push(kill);
         }
     }
 }

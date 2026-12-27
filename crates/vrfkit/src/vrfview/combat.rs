@@ -1,0 +1,182 @@
+//! Native deaths keep their own identities even when a damage event is nearby.
+
+use super::{Classes, Counters, Event, Players, Timeline, count, motion::spatial};
+use crate::gameplay::{DeathIdentity, DeathLedger, DeathRound, IdentityStatus, scores};
+use std::collections::BTreeMap;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Pair {
+    round_start: u32,
+    killer: (u32, u32),
+    victim: (u32, u32),
+}
+
+type Stamp = (u32, usize);
+
+#[derive(Default)]
+struct Candidates {
+    hits: Vec<Stamp>,
+    kills: Vec<Stamp>,
+}
+
+fn nearby(rows: &[Stamp], t: u32) -> &[Stamp] {
+    let lo = rows.partition_point(|r| r.0 < t.saturating_sub(100));
+    let hi = rows.partition_point(|r| r.0 <= t.saturating_add(100));
+    &rows[lo..hi]
+}
+
+impl Candidates {
+    fn attach(mut self, out: &mut Timeline) -> usize {
+        self.hits.sort_unstable();
+        self.kills.sort_unstable();
+        let mut matched = 0;
+        for &(t, kill) in &self.kills {
+            let hit = match nearby(&self.hits, t) {
+                &[(time, i)] if nearby(&self.kills, time).len() == 1 => i,
+                [] => continue,
+                _ => {
+                    count(&mut out.diagnostics, "ambiguousKillDamage", 1);
+                    continue;
+                }
+            };
+            // All damage events precede the native kills until the final sort.
+            let (before, tail) = out.events.split_at_mut(kill);
+            let damage = &before[hit];
+            let event = &mut tail[0];
+            event.weapon = damage.weapon;
+            event.at = damage.at;
+            event.head = damage.head;
+            event.wallbang = damage.wallbang;
+            matched += 1;
+        }
+        matched
+    }
+}
+
+impl Players {
+    fn participant(&self, who: &DeathIdentity, diag: &mut Counters) -> Option<u32> {
+        if who.status != IdentityStatus::Resolved {
+            count(diag, who.status.as_str(), 1);
+            return None;
+        }
+        let p = who.player_state_net_guid.and_then(|s| self.state(s));
+        if p.is_none() || p != self.body(who.pawn.net_guid) {
+            count(diag, "unresolvedDeathRoster", 1);
+            return None;
+        }
+        p
+    }
+}
+
+impl Timeline {
+    fn combat_round(&self, time: u32) -> Option<u32> {
+        let i = self.rounds.partition_point(|r| r.start <= time);
+        let round = self.rounds.get(i.checked_sub(1)?)?;
+        (round.start < time && u64::from(time) < round.end).then_some(round.start)
+    }
+
+    pub(super) fn combat(
+        &mut self,
+        players: &Players,
+        classes: &Classes,
+        score: &scores::History,
+        ledger: &DeathLedger,
+    ) {
+        let mut pairs = BTreeMap::<Pair, Candidates>::new();
+        if score.coverage.without_player > 0 {
+            count(
+                &mut self.diagnostics,
+                "damageWithoutPlayer",
+                score.coverage.without_player,
+            );
+        }
+        for hit in &score.hits {
+            let d = &hit.damage;
+            let Some(target) = players
+                .body(d.character)
+                .filter(|&p| Some(p) == players.state(hit.victim_player_state))
+            else {
+                count(&mut self.diagnostics, "unresolvedVictim", 1);
+                continue;
+            };
+            let point = d.point.as_ref();
+            let t = hit.position.source.time_ms;
+            if d.killed_target {
+                if let Some(round_start) = self.combat_round(t) {
+                    let key = Pair {
+                        round_start,
+                        killer: (d.event_instigator_pawn, d.damager_player_state),
+                        victim: (d.character, hit.victim_player_state),
+                    };
+                    pairs
+                        .entry(key)
+                        .or_default()
+                        .hits
+                        .push((t, self.events.len()));
+                }
+            }
+            self.events.push(Event {
+                kind: "damage",
+                p: players.state(d.damager_player_state),
+                target: Some(target),
+                ordinal: hit.fields.start,
+                t,
+                weapon: classes.weapon(d.equippable_used),
+                amount: Some(d.damage_dealt.into()),
+                lethal: Some(d.killed_target),
+                at: point
+                    .map(|p| p.impact_location.to_array())
+                    .filter(|a| a.iter().copied().all(spatial)),
+                wallbang: point.map(|p| p.wall_penetration),
+                head: point
+                    .and_then(|p| p.damaged_bone.as_deref())
+                    .map(|s| s.eq_ignore_ascii_case("head")),
+                ..Default::default()
+            });
+        }
+        for d in &ledger.deaths {
+            let p = players.participant(&d.killer, &mut self.diagnostics);
+            let target = players.participant(&d.victim, &mut self.diagnostics);
+            if p.is_none() {
+                count(&mut self.diagnostics, "unresolvedDeathKiller", 1);
+            }
+            if target.is_none() {
+                count(&mut self.diagnostics, "unresolvedDeathVictim", 1);
+            }
+            if let (DeathRound::Resolved(round), Some(killer), Some(victim)) = (
+                d.round,
+                p.and(d.killer.player_state_net_guid),
+                target.and(d.victim.player_state_net_guid),
+            ) {
+                if self.combat_round(d.time_ms) == Some(round.time_ms) {
+                    let key = Pair {
+                        round_start: round.time_ms,
+                        killer: (d.killer.pawn.net_guid, killer),
+                        victim: (d.victim.pawn.net_guid, victim),
+                    };
+                    pairs
+                        .entry(key)
+                        .or_default()
+                        .kills
+                        .push((d.time_ms, self.events.len()));
+                }
+            }
+            self.events.push(Event {
+                kind: "kill",
+                p,
+                target,
+                t: d.time_ms,
+                ordinal: d.event_row_ordinal,
+                ..Default::default()
+            });
+        }
+        let matched: usize = pairs.into_values().map(|c| c.attach(self)).sum();
+        if matched < ledger.deaths.len() {
+            count(
+                &mut self.diagnostics,
+                "unmatchedKillDamage",
+                (ledger.deaths.len() - matched) as u64,
+            );
+        }
+    }
+}
